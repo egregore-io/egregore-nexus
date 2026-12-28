@@ -12,7 +12,7 @@ import { ensureOperatorLinkPrincipal, linkImIdentity, LOCAL_OPERATOR_LINK_PRINCI
 import { mapImRoom } from "@server/im/rooms";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { createGatewayStore } from "@server/store/client";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent } from "@server/store/tests/durableTestSchema";
 import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import {
   createTransportHost,
@@ -36,7 +36,7 @@ const APP = "xapp-test-app-token";
 
 describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM accounts, Slack decision)", { timeout: 20_000 }, () => {
   it("starts a per-account controller with credentials in init (not env), then mirrors a thread into a new room as its sender", async () => {
-    const { db, host, frames } = await accountHost({ config: { mirrorThreads: true } });
+    const { db, host, frames, logs: capturedLogs } = await accountHost({ config: { mirrorThreads: true } });
     const init = (await frames()).find((frame) => frame.t === "transport/init")!;
     expect(init).toMatchObject({ protocolVersions: [1, 2], credentials: { botToken: BOT, appToken: APP },
       account: { accountId: "slack-main", provider: "slack", mode: "relay" } });
@@ -62,7 +62,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     await eventually(async () => expect((await frames()).filter((frame) => frame.t === "transport/deliver")).toHaveLength(2));
     expect((await frames()).filter((frame) => frame.t === "transport/query")).toHaveLength(1);
 
-    const logs = JSON.stringify((await db.execute("SELECT message, data FROM logs")).rows);
+    const logs = JSON.stringify(capturedLogs);
     expect(logs).not.toContain(BOT);
     expect(logs).not.toContain(APP);
   });
@@ -129,11 +129,11 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
   });
 
   it("reports needs_auth as the account state without a crash loop", async () => {
-    const { db, host } = await accountHost({ config: { needsAuth: true }, expectReady: false });
+    const { db, host, logs } = await accountHost({ config: { needsAuth: true }, expectReady: false });
     await eventually(async () => expect(await getImAccount(db, "slack-main")).toMatchObject({ state: "needs_auth", stateReason: "invalid_auth" }));
     expect(host.states()).toContainEqual({ name: "fake-v2:slack-main", state: "disabled" });
-    const errors = await db.execute("SELECT COUNT(*) AS n FROM logs WHERE scope = 'transport' AND level = 'error'");
-    expect(Number(errors.rows[0]!.n)).toBe(0);
+    const errors = logs.filter((entry) => entry.component === "transport" && entry.level === "error");
+    expect(errors).toHaveLength(0);
   });
 
   it("a retry hands the obligation back without settling it, frees the slot, and a later drain delivers it once", async () => {
@@ -260,11 +260,13 @@ async function linkOperator(db: Client): Promise<void> {
 
 let projectionSeq = 0;
 async function post(db: Client, messageId: string, thread: string, fromName: string, body: string) {
-  await applyCanonicalProjection(db, {
+  const event = {
     eventId: `message:${messageId}`, daemonEpoch: "boot-v2", seq: ++projectionSeq, occurredAt: Date.now(),
-    kind: "message.accepted", version: 1,
-    payload: { messageId, scope: "thread", toName: thread, fromName, fromAgentId: `a_${fromName}`, body },
-  });
+    kind: "message.accepted" as const, version: 1,
+    payload: { messageId, scope: "thread", threadId: `th_${thread}`, toName: thread, fromName, fromAgentId: `a_${fromName}`, body },
+  };
+  await mirrorTestProjectionEvent(db, event);
+  await applyCanonicalProjection(db, event);
 }
 
 async function accountHost(input: {

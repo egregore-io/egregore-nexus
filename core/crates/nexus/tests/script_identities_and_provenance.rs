@@ -272,6 +272,8 @@ fn cli_parses_both_flag_and_subcommand_register_forms() {
         cmd_flag,
         ScriptsCmd::Register(ScriptRegisterArgs {
             name: None,
+            unit: None,
+            parent: None,
             paths: vec![PathBuf::from("/tmp/a.sh"), PathBuf::from("/tmp/b.sh")],
         })
     );
@@ -294,6 +296,8 @@ fn cli_parses_both_flag_and_subcommand_register_forms() {
         cmd_sub,
         ScriptsCmd::Register(ScriptRegisterArgs {
             name: Some("install-notifier".into()),
+            unit: None,
+            parent: None,
             paths: vec![PathBuf::from("/tmp/notify-install.sh")],
         })
     );
@@ -697,7 +701,7 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
 #[tokio::test]
 async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
     let tmp = std::env::temp_dir().join(format!(
-        "nexus-t1225-notify-inv-{}",
+        "nexus-notify-inv-{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&tmp).unwrap();

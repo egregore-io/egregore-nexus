@@ -47,13 +47,18 @@ fn adopted_claude_bus_restarts_from_completed_native_turn_without_replay() {
         owner.recovery_idle(),
         "idle adopted Claude must admit queued bus input"
     );
-    assert_eq!(owner.observe_turn().state, TurnState::Unknown);
+    assert_eq!(owner.observe_turn().state, TurnState::VerifiedIdle);
     assert_eq!(owner.submission_snapshot(), 0);
     assert_eq!(owner.snapshot(), 0);
     append(&path, CLAUDE_START);
     assert!(
         !owner.recovery_idle(),
         "an unread native start invalidates the proof"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::Unknown,
+        "an unread native start invalidates adopted VerifiedIdle"
     );
 }
 
@@ -70,13 +75,18 @@ fn adopted_agy_bus_requires_current_exact_native_stop() {
         owner.recovery_idle(),
         "idle adopted agy must admit queued bus input"
     );
-    assert_eq!(owner.observe_turn().state, TurnState::Unknown);
+    assert_eq!(owner.observe_turn().state, TurnState::VerifiedIdle);
     assert_eq!(owner.submission_snapshot(), 0);
     fs::write(temp.path().join("replacement"), &history).unwrap();
     fs::rename(temp.path().join("replacement"), &path).unwrap();
     assert!(
         !owner.recovery_idle(),
         "same bytes at a different inode prove nothing"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::Unknown,
+        "inode replacement invalidates adopted VerifiedIdle"
     );
 }
 
@@ -142,7 +152,14 @@ fn respawned_claude_refreshes_idle_only_on_matching_resume() {
             true,
         );
         assert_eq!(owner.recovery_idle(), expected_idle);
-        assert_eq!(owner.observe_turn().state, TurnState::Unknown);
+        assert_eq!(
+            owner.observe_turn().state,
+            if expected_idle {
+                TurnState::VerifiedIdle
+            } else {
+                TurnState::Unknown
+            }
+        );
         assert_eq!(owner.submission_snapshot(), 0);
     }
 }

@@ -518,10 +518,12 @@ it("cancels endpoint retry cleanly when stopped before gateway-stream-endpoint.j
   const f = await fixture();
   const manifestPath = join(f.directory, "gateway-stream-endpoint.json");
   await rm(manifestPath);
+  const fakePython = join(f.directory, "fake-python");
+  await writeFile(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   resetSharedDaemonPushConnectorForTests();
   try {
     const attachment = attachGatewayHookRecording(f.server, {
-      env: { NEXUS_RECORDING_PYTHON: process.execPath, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
       transportRetryMs: 25,
     });
     await f.listen();
@@ -537,11 +539,13 @@ it("retries past recording_hook_transport_unavailable once gateway-stream-endpoi
   const manifestPath = join(f.directory, "gateway-stream-endpoint.json");
   const manifestBytes = await readFile(manifestPath, "utf8");
   await rm(manifestPath);
+  const fakePython = join(f.directory, "fake-python");
+  await writeFile(fakePython, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   resetSharedDaemonPushConnectorForTests();
   const dbSpy = vi.fn().mockRejectedValue(new Error("reached_db_after_manifest_appeared"));
   try {
     const attachment = attachGatewayHookRecording(f.server, {
-      env: { NEXUS_RECORDING_PYTHON: process.execPath, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
+      env: { NEXUS_RECORDING_PYTHON: fakePython, NEXUS_RECORDING_ROOT: f.root, NEXUS_HOME: f.directory },
       db: dbSpy,
       transportRetryMs: 25,
     });

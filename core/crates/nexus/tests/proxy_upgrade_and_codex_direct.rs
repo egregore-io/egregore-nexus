@@ -164,9 +164,12 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
         .wait_initial_ready(Duration::from_secs(10))
         .await
         .expect("v1 supervisor ready");
-    let orig_grant = legacy_supervisor.provisioned().grant_id.clone();
-    let orig_model_port = legacy_supervisor.provisioned().model_port;
-    let orig_control_port = legacy_supervisor.provisioned().control_port;
+    let orig_prov = legacy_supervisor
+        .provisioned()
+        .expect("legacy supervisor provisioned");
+    let orig_grant = orig_prov.grant_id.clone();
+    let orig_model_port = orig_prov.model_port;
+    let orig_control_port = orig_prov.control_port;
     let (ready_port_v1, _) = wait_for_ready_proxy(&state).await;
     assert_eq!(ready_port_v1, orig_model_port);
 
@@ -207,18 +210,21 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
         .wait_initial_ready(Duration::from_secs(10))
         .await
         .expect("v2 supervisor ready");
+    let current_prov = current_supervisor
+        .provisioned()
+        .expect("current supervisor provisioned");
     assert_eq!(
-        current_supervisor.provisioned().grant_id,
+        current_prov.grant_id,
         orig_grant,
         "in-place upgrade must preserve grant_id"
     );
     assert_eq!(
-        current_supervisor.provisioned().model_port,
+        current_prov.model_port,
         orig_model_port,
         "in-place upgrade must preserve model_port so live headed agents never hit a dead port"
     );
     assert_eq!(
-        current_supervisor.provisioned().control_port,
+        current_prov.control_port,
         orig_control_port,
         "in-place upgrade must preserve control_port"
     );

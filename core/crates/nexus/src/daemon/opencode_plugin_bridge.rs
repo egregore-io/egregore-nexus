@@ -437,6 +437,31 @@ impl OpenCodePluginBridge {
         })
     }
 
+    /// Register an active turn handle for integration tests exercising `/turn/:id/error`.
+    pub fn register_turn_for_test(&self) -> (String, oneshot::Receiver<Result<(), String>>) {
+        let turn_id = format!("turn_test_{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        let mut turns = self.state.turns.lock().unwrap();
+        turns.active.insert(
+            turn_id.clone(),
+            ActiveTurn {
+                text: String::new(),
+                receipt_kind: InputReceiptKind::exact_prompt(),
+                completion: tx,
+                observer: None,
+                accepted_signal: None,
+                binding: None,
+                selection_checked: true,
+                selection: None,
+                accepting: false,
+                accepted: true,
+                acp: None,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            },
+        );
+        (turn_id, rx)
+    }
+
     /// Loopback address and bearer token that the native plugin must use.
     pub fn endpoint(&self) -> &OpenCodePluginEndpoint {
         &self.endpoint
@@ -445,6 +470,67 @@ impl OpenCodePluginBridge {
     /// Bound transport input. The daemon registers this under the session's [`PtyTransport`].
     pub fn input(&self) -> Arc<OpenCodePluginInput> {
         self.input.clone()
+    }
+
+    /// Seed adopted turn state (`VerifiedIdle` or `NativeOpen`) from OpenCode's native SQLite
+    /// `event` table when the bridge has not yet received a live `/status` or `/complete` callback.
+    /// Never overwrites live plugin status and returns `None` if the history is empty or unclear.
+    pub async fn seed_adopted_turn_state_from_db(
+        &self,
+        db_path: &std::path::Path,
+        opencode_session_id: &str,
+    ) -> Option<bool> {
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+            || self.state.status_observed.load(Ordering::SeqCst)
+            || opencode_session_id.trim().is_empty()
+            || !db_path.exists()
+        {
+            return None;
+        }
+        let db = nexus_store::Store::open(&db_path.to_string_lossy()).await.ok()?;
+        let mut rows = db
+            .conn
+            .query(
+                "SELECT seq, type, data FROM event
+                 WHERE aggregate_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 256",
+                libsql::params![opencode_session_id],
+            )
+            .await
+            .ok()?;
+        let mut parsed = Vec::new();
+        while let Some(row) = rows.next().await.ok()? {
+            let seq: i64 = row.get(0).ok()?;
+            let event_type: String = row.get(1).ok()?;
+            let data_raw: String = row.get(2).ok()?;
+            let data: Value = serde_json::from_str(&data_raw).ok()?;
+            parsed.push(nexus_agent::adapter::opencode::native::OpenCodeEventRow {
+                seq,
+                event_type,
+                data,
+            });
+        }
+        parsed.reverse();
+        let busy = classify_opencode_adopted_events(&parsed)?;
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        if self
+            .state
+            .status_observed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.state.native_busy.store(busy, Ordering::SeqCst);
+            self.state.revision.fetch_add(1, Ordering::SeqCst);
+            Some(busy)
+        } else {
+            None
+        }
     }
 
     /// Acquire exclusive mode-switch teardown admission for a live headed OpenCode plugin bridge
@@ -677,18 +763,21 @@ impl HarnessInput for OpenCodePluginInput {
                 state: nexus_contracts::TurnState::NativeOpen,
                 stamp,
                 steer_capability: nexus_contracts::SteerCapability::InterruptAndSend,
+                ..Default::default()
             }
         } else if self.state.status_observed.load(Ordering::SeqCst) {
             nexus_contracts::TurnObservation {
                 state: nexus_contracts::TurnState::VerifiedIdle,
                 stamp,
                 steer_capability: nexus_contracts::SteerCapability::InterruptAndSend,
+                ..Default::default()
             }
         } else {
             nexus_contracts::TurnObservation {
                 state: nexus_contracts::TurnState::Unknown,
                 stamp: None,
                 steer_capability: nexus_contracts::SteerCapability::None,
+                ..Default::default()
             }
         }
     }
@@ -1522,6 +1611,10 @@ async fn complete_turn(
     if let Some(turn) = turn {
         state.status_observed.store(true, Ordering::SeqCst);
         state.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some((_, sink)) = state.subagents.get() {
+            sink.registry()
+                .record_hook_event(&state.session_id.0, "Stop", None);
+        }
         let native_session_id = turn
             .binding
             .as_ref()
@@ -1574,6 +1667,10 @@ async fn error_turn(
     if let Some(turn) = turn {
         state.status_observed.store(true, Ordering::SeqCst);
         state.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some((_, sink)) = state.subagents.get() {
+            sink.registry()
+                .record_hook_event(&state.session_id.0, "StopFailure", None);
+        }
         let native_session_id = turn
             .binding
             .as_ref()
@@ -1583,7 +1680,49 @@ async fn error_turn(
             .provider_error
             .as_ref()
             .is_some_and(|value| !value.is_null());
+        let raw_reason = body.error.clone();
         let message = plugin_turn_error_message(body);
+        if let Some(nexus_contracts::ports::InjectError::ProviderLimit(limit)) =
+            nexus_harness_opencode::plugin_bridge::classify_provider_error(
+                &state.session_id,
+                &message,
+            )
+        {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let reason_text = raw_reason
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{:?}", limit.reason));
+            let mut event_data = json!({
+                "kind": "proxy_error",
+                "state": "failed",
+                "tier": "proxy",
+                "errorKind": "rate_limit",
+                "status": 429,
+                "quotaExhausted": true,
+                "ts": now_ms,
+                "sessionId": state.session_id.0,
+                "harness": "opencode",
+                "provider": limit.provider.unwrap_or_else(|| "opencode".into()),
+                "model": limit.model,
+                "resetAt": limit.reset_hint.as_ref().map(|h| h.unix_ms),
+                "source": limit.source,
+                "reason": reason_text,
+            });
+            if let Some(hint) = limit.reset_hint.as_ref() {
+                event_data["retryAfterMs"] = json!(hint.unix_ms.saturating_sub(now_ms));
+            }
+            state
+                .events
+                .emit(WsEvent::AgentUpdate {
+                    session_id: state.session_id.clone(),
+                    kind: AgentUpdateKind::DeliveryStatus,
+                    data: event_data,
+                })
+                .await;
+        }
         let _ = turn.completion.send(Err(message));
         let mut payload = json!({
             "turnId": id,
@@ -1615,6 +1754,12 @@ async fn plugin_status(
         let prev_busy = state.native_busy.swap(body.busy, Ordering::SeqCst);
         let was_observed = state.status_observed.swap(true, Ordering::SeqCst);
         state.revision.fetch_add(1, Ordering::SeqCst);
+        if !body.busy {
+            if let Some((_, sink)) = state.subagents.get() {
+                sink.registry()
+                    .record_hook_event(&state.session_id.0, "Stop", None);
+            }
+        }
         if !was_observed || prev_busy != body.busy {
             let native_root = state.child_root.lock().unwrap().clone();
             let mut payload = json!({ "busy": body.busy });
@@ -2077,6 +2222,92 @@ fn spawn_bridge_hook_record(state: &Arc<BridgeState>, event: &'static str, paylo
             handle.spawn(persist_bridge_hook_record(port, record, timeout));
         }
     }
+}
+
+/// Classify an ordered tail of OpenCode native `event` table rows into `Some(true)` (open turn),
+/// `Some(false)` (verified idle), or `None` (inconclusive / empty).
+pub(crate) fn classify_opencode_adopted_events(
+    rows: &[nexus_agent::adapter::opencode::native::OpenCodeEventRow],
+) -> Option<bool> {
+    let mut busy: Option<bool> = None;
+    for row in rows {
+        match row.event_type.as_str() {
+            "session.idle" | "session.idle.1" | "session.error" | "session.error.1"
+            | "turn.completed" | "turn.error" | "turn.end" => {
+                busy = Some(false);
+            }
+            "session.status" | "session.status.1" => {
+                if let Some(status_type) = row.data.pointer("/status/type").and_then(Value::as_str)
+                {
+                    match status_type {
+                        "idle" => busy = Some(false),
+                        "busy" | "retry" => busy = Some(true),
+                        _ => {}
+                    }
+                } else if let Some(flag) = row.data.get("busy").and_then(Value::as_bool) {
+                    busy = Some(flag);
+                }
+            }
+            "message.updated" | "message.updated.1" => {
+                if let Some(info) = row.data.get("info") {
+                    match info.get("role").and_then(Value::as_str) {
+                        Some("user") => busy = Some(true),
+                        Some("assistant") => {
+                            if info.get("error").is_some_and(|v| !v.is_null()) {
+                                busy = Some(false);
+                            } else if let Some(finish) = info.get("finish").and_then(Value::as_str)
+                            {
+                                if finish == "tool-calls" {
+                                    busy = Some(true);
+                                } else if matches!(
+                                    finish,
+                                    "stop"
+                                        | "end_turn"
+                                        | "length"
+                                        | "content-filter"
+                                        | "error"
+                                        | "cancelled"
+                                        | "aborted"
+                                ) {
+                                    busy = Some(false);
+                                }
+                            } else if info
+                                .pointer("/time/completed")
+                                .is_some_and(|v| v.is_i64() || v.is_u64())
+                            {
+                                busy = Some(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message.part.updated" | "message.part.updated.1" => {
+                if let Some(part) = row.data.get("part") {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("step-start") => busy = Some(true),
+                        Some("step-finish") => {
+                            let reason = part
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("stop");
+                            if reason == "tool-calls" {
+                                busy = Some(true);
+                            } else if matches!(
+                                reason,
+                                "stop" | "end_turn" | "length" | "error" | "cancelled" | "aborted"
+                            ) {
+                                busy = Some(false);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    busy
 }
 
 #[allow(dead_code)]

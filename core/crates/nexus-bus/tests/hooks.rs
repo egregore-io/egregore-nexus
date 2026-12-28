@@ -239,9 +239,47 @@ async fn before_send_transforms_message_and_metadata_in_one_canonical_commit() {
     assert_eq!(row.get::<String>(0).unwrap(), "transformed by hook");
     assert_eq!(row.get::<String>(1).unwrap(), "hook summary");
     let metadata: serde_json::Value = serde_json::from_str(&row.get::<String>(2).unwrap()).unwrap();
+    let meta_obj = metadata.as_object().expect("metadata object");
+    assert_eq!(meta_obj.get("reviewed"), Some(&serde_json::json!(true)));
+    assert_eq!(meta_obj.get("source"), Some(&serde_json::json!("test")));
+    assert!(meta_obj.get("stepNumber").and_then(|v| v.as_u64()).is_some());
+    assert!(meta_obj.get("stepId").and_then(|v| v.as_str()).is_some());
+    assert!(meta_obj.get("turnId").and_then(|v| v.as_str()).is_some());
+    for key in meta_obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "reviewed"
+                    | "source"
+                    | "stepNumber"
+                    | "stepId"
+                    | "turnId"
+                    | "recipientSteps"
+                    | "_nexus"
+            ),
+            "unexpected metadata key after transform + step stamping: {key}"
+        );
+    }
+    let hooks_meta = meta_obj
+        .get("_nexus")
+        .and_then(|v| v.get("hooks"))
+        .expect("hooks metadata");
+    assert_eq!(hooks_meta.get("bodyChanged"), Some(&serde_json::json!(true)));
     assert_eq!(
-        metadata,
-        serde_json::json!({"reviewed": true, "source": "test"})
+        hooks_meta.get("summaryChanged"),
+        Some(&serde_json::json!(true))
+    );
+    assert!(
+        hooks_meta.get("originalBody").is_none(),
+        "pre-hook body must never be stored in metadata_json"
+    );
+    assert!(
+        hooks_meta.get("originalSummary").is_none(),
+        "pre-hook summary must never be stored in metadata_json"
+    );
+    assert!(
+        !row.get::<String>(2).unwrap().contains("original body"),
+        "metadata_json must never retain pre-hook text removed or redacted by a hook"
     );
     let mention: Vec<String> = serde_json::from_str(&row.get::<String>(3).unwrap()).unwrap();
     assert_eq!(mention, vec!["ben"]);
@@ -344,6 +382,7 @@ async fn notification_source_uses_the_same_before_send_boundary() {
                 source: Some("buildbot".into()),
                 body: "build finished".into(),
                 idempotency_key: Some("hook-notify-1".into()),
+                quiet: false,
             },
         )
         .await

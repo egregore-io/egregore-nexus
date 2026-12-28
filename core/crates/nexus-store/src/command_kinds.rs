@@ -115,8 +115,16 @@ pub mod harness {
     pub const WARM: &str = "harness.warm";
     /// Trigger native context compaction on a harness session.
     pub const COMPACT: &str = "harness.compact";
+    /// Switch the model on a harness session without sending user chat text.
+    pub const MODEL: &str = "harness.model";
+    /// Clear conversation context on a harness session without sending user chat text.
+    pub const CLEAR: &str = "harness.clear";
+    /// Execute a named slash command as a structured non-message action.
+    pub const SLASH_COMMAND: &str = "harness.slash_command";
     /// Read host-local availability of built-in harnesses without starting any harness.
     pub const AVAILABILITY: &str = "harness.availability";
+    /// Read cached pre-session model catalog for one harness without blocking page load.
+    pub const MODELS: &str = "harness.models";
 }
 
 /// Admin command kinds.

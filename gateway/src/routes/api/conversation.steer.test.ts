@@ -1,63 +1,16 @@
-import { createClient, type Client } from "@libsql/client";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { localOperatorCaller } from "@server/auth/webAuthMode";
+import { DaemonIpcError } from "@server/daemon/ipc";
+import { GatewayError } from "@server/api/http";
 import { handleConversationSteerPost } from "./conversation.steer";
 import { asLocalOperatorHandler } from "../../test/localOperator";
-
-const COMMAND_DDL = `
-CREATE TABLE IF NOT EXISTS command_intents (
-  command_id        TEXT PRIMARY KEY,
-  kind              TEXT NOT NULL,
-  status            TEXT NOT NULL,
-  project           TEXT NOT NULL,
-  caller_name       TEXT NOT NULL,
-  caller_session_id TEXT,
-  caller_agent_id   TEXT,
-  caller_runtime_id TEXT,
-  caller_client_key TEXT,
-  caller_principal_id TEXT,
-  caller_kind       TEXT,
-  caller_tier       TEXT,
-  idempotency_key   TEXT,
-  request_json      TEXT NOT NULL,
-  result_json       TEXT,
-  error_json        TEXT,
-  attempts          INTEGER NOT NULL DEFAULT 0,
-  revision          INTEGER NOT NULL DEFAULT 1,
-  created_at        INTEGER NOT NULL,
-  claimed_at        INTEGER,
-  started_at        INTEGER,
-  lease_until       INTEGER,
-  completed_at      INTEGER
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_command_intents_idempotency_scope
-  ON command_intents(project, kind, COALESCE(caller_client_key, caller_session_id, caller_name), idempotency_key)
-  WHERE idempotency_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS command_intent_events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  project TEXT NOT NULL,
-  session_id TEXT,
-  command_id TEXT NOT NULL,
-  client_message_id TEXT,
-  state TEXT NOT NULL,
-  mode TEXT NOT NULL,
-  revision INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
-);
-`;
-
-async function makeCommandDb(): Promise<Client> {
-  const db = createClient({ url: ":memory:" });
-  await db.executeMultiple(COMMAND_DDL);
-  return db;
-}
 
 describe("POST /api/conversation/steer", () => {
   it.each([{ delivery: "auto" }, { modelSelection: { modelId: "other" } }])(
     "rejects unsupported intent before enqueue %j",
     async (options) => {
-      const db = await makeCommandDb();
+      const daemonCommand = vi.fn();
       const response = await asLocalOperatorHandler(handleConversationSteerPost)(
         new Request("http://localhost/api/conversation/steer", {
           method: "POST",
@@ -71,14 +24,11 @@ describe("POST /api/conversation/steer", () => {
         }),
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
-          commandIngress: { db, timeoutMs: 0 },
+          commandIngress: { daemonCommand, timeoutMs: 0 },
         },
       );
       expect(response.status).toBe(400);
-      expect(
-        (await db.execute("SELECT * FROM command_intents")).rows,
-      ).toHaveLength(0);
-      db.close();
+      expect(daemonCommand).not.toHaveBeenCalled();
     },
   );
   it("gives native steer acceptance longer than the generic daemon IPC deadline", async () => {
@@ -112,8 +62,7 @@ describe("POST /api/conversation/steer", () => {
   });
 
   it("waits for done and returns the native steer result with an idempotent command", async () => {
-    const db = await makeCommandDb();
-    const clock = [1_000, 1_000, 2_000];
+    const calls: Array<{ kind: string; request: unknown; caller: unknown; options: unknown }> = [];
 
     const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
@@ -128,22 +77,11 @@ describe("POST /api/conversation/steer", () => {
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         commandIngress: {
-          db,
           genCommandId: () => "cmd_steer_done",
           timeoutMs: 50,
-          pollIntervalMs: 1,
-          now: () => clock.shift() ?? 2_000,
-          sleep: async () => {
-            await db.execute({
-              sql:
-                "UPDATE command_intents SET status = 'done', result_json = ?, completed_at = ? " +
-                "WHERE command_id = ?",
-              args: [
-                JSON.stringify({ accepted: true, delivery: "steered", turnId: "turn_7" }),
-                1_010,
-                "cmd_steer_done",
-              ],
-            });
+          daemonCommand: async (kind, request, caller, options) => {
+            calls.push({ kind, request, caller, options });
+            return { accepted: true, delivery: "steered", turnId: "turn_7" };
           },
         },
       },
@@ -155,29 +93,28 @@ describe("POST /api/conversation/steer", () => {
       result: { accepted: true, delivery: "steered", turnId: "turn_7" },
     });
 
-    const rows = await db.execute("SELECT * FROM command_intents");
     const local = localOperatorCaller();
-    expect(rows.rows).toHaveLength(1);
-    expect(rows.rows[0]).toMatchObject({
-      command_id: "cmd_steer_done",
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
       kind: "harness.steer",
-      status: "done",
-      caller_name: local.name,
-      caller_session_id: "local-operator",
-      idempotency_key: "cm_steer_1",
-    });
-    expect(JSON.parse(String(rows.rows[0]!.request_json))).toEqual({
-      name: "a_ellie",
-      agentId: "a_ellie",
-      text: "check the active migration first",
-      clientMessageId: "cm_steer_1",
+      caller: {
+        name: local.name,
+        sessionId: "local-operator",
+      },
+      options: {
+        commandId: "cmd_steer_done",
+        idempotencyKey: "cm_steer_1",
+      },
+      request: {
+        name: "a_ellie",
+        agentId: "a_ellie",
+        text: "check the active migration first",
+        clientMessageId: "cm_steer_1",
+      },
     });
   });
 
-  it("does not report a claimed steer as accepted", async () => {
-    const db = await makeCommandDb();
-    const clock = [1_000, 1_000, 2_000];
-
+  it("does not report a timed-out steer as accepted", async () => {
     const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
@@ -187,18 +124,10 @@ describe("POST /api/conversation/steer", () => {
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         commandIngress: {
-          db,
           genCommandId: () => "cmd_steer_claimed",
           timeoutMs: 50,
-          pollIntervalMs: 1,
-          now: () => clock.shift() ?? 2_000,
-          sleep: async () => {
-            await db.execute({
-              sql:
-                "UPDATE command_intents SET status = 'claimed', claimed_at = ?, lease_until = ? " +
-                "WHERE command_id = ?",
-              args: [1_010, 61_010, "cmd_steer_claimed"],
-            });
+          daemonCommand: async () => {
+            throw new GatewayError(504, "command intent timed out after 50ms");
           },
         },
       },
@@ -211,9 +140,6 @@ describe("POST /api/conversation/steer", () => {
   });
 
   it("maps an inactive-turn daemon rejection to an HTTP conflict", async () => {
-    const db = await makeCommandDb();
-    const clock = [1_000, 1_000, 2_000];
-
     const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
@@ -227,25 +153,10 @@ describe("POST /api/conversation/steer", () => {
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         commandIngress: {
-          db,
           genCommandId: () => "cmd_stale_steer",
           timeoutMs: 50,
-          pollIntervalMs: 1,
-          now: () => clock.shift() ?? 2_000,
-          sleep: async () => {
-            await db.execute({
-              sql:
-                "UPDATE command_intents SET status = 'error', error_json = ?, completed_at = ? " +
-                "WHERE command_id = ?",
-              args: [
-                JSON.stringify({
-                  code: -32006,
-                  message: "no active turn to steer",
-                }),
-                1_010,
-                "cmd_stale_steer",
-              ],
-            });
+          daemonCommand: async () => {
+            throw new DaemonIpcError("no active turn to steer", -32006);
           },
         },
       },
@@ -258,7 +169,7 @@ describe("POST /api/conversation/steer", () => {
   });
 
   it("rejects unauthenticated remote requests before command ingress", async () => {
-    const db = await makeCommandDb();
+    const daemonCommand = vi.fn();
     const res = await handleConversationSteerPost(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
@@ -267,13 +178,12 @@ describe("POST /api/conversation/steer", () => {
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "remote" },
-        commandIngress: { db },
+        commandIngress: { daemonCommand },
       },
     );
 
     expect(res.status).toBe(401);
     await expect(res.json()).resolves.toEqual({ error: "not logged in" });
-    const rows = await db.execute("SELECT command_id FROM command_intents");
-    expect(rows.rows).toHaveLength(0);
+    expect(daemonCommand).not.toHaveBeenCalled();
   });
 });

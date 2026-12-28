@@ -363,6 +363,8 @@ pub struct PtySupervisor {
     /// once after daemon wiring; launches before it is attached decline approvals fail-closed.
     hook_decisions:
         Arc<std::sync::OnceLock<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>>,
+    /// The daemon's one delivery confirmation, attached once after daemon wiring.
+    delivery_confirmation: crate::daemon::delivery_confirmation::SharedTracker,
     /// Shared per-session ephemeral Ed25519 key & root process start-ticks registry (T-1241).
     session_key_proofs:
         Arc<std::sync::OnceLock<Arc<crate::daemon::session_key_proof::SessionKeyProofRegistry>>>,
@@ -370,6 +372,25 @@ pub struct PtySupervisor {
     /// headed launches (`T-1866` / `T-1858`).
     plugin_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
+    /// Shared per-slot proxy lifecycles attached from `AppState` so headed launches consult the
+    /// exact same slot-aware proxy readiness helper as headless launches.
+    proxy_lifecycles: Arc<
+        std::sync::RwLock<
+            Option<(
+                Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+                Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+            )>,
+        >,
+    >,
+    /// Shared session -> proxy slot table attached from `AppState` so detaching or retiring a
+    /// proxy route automatically clears stale slot ownership.
+    session_proxy_slots: Arc<
+        std::sync::RwLock<
+            Option<
+                Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>>,
+            >,
+        >,
+    >,
     /// Shared handle to the daemon's [`WsSink`] for live `RuntimeUpserted` projection after
     /// launch-time observed login handle capture (`T-1927`).
     ws_sink: Arc<std::sync::RwLock<Option<crate::WsSink>>>,
@@ -955,6 +976,16 @@ pub(super) trait HeadedTurnState: Send + Sync {
     fn match_unsubmitted_placeholder(&self, _key_seq: u64) -> Option<String> {
         None
     }
+    /// The first key that takes our own unsubmitted paste apart is about to be written.
+    fn mark_unsubmitted_paste_clearing(&self, _key_seq: u64) {}
+    /// Name the message whose text is about to be typed, for [`Self::typed_seen`].
+    fn begin_typed(&self, _text: &str) -> Option<u64> {
+        None
+    }
+    /// Which sign outside this terminal says that the harness already has that message.
+    fn typed_seen(&self, _serial: u64) -> Option<&'static str> {
+        None
+    }
     fn match_interrupted_readable(
         &self,
         _box_text: &str,
@@ -1017,6 +1048,15 @@ pub(super) trait HeadedTurnState: Send + Sync {
 }
 
 impl HeadedTurnState for ClaudeTurnCompletion {
+    fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
+        self.unsubmitted_paste.lock().unwrap().mark_clearing(key_seq);
+    }
+    fn begin_typed(&self, text: &str) -> Option<u64> {
+        self.typed_inputs.begin(text)
+    }
+    fn typed_seen(&self, serial: u64) -> Option<&'static str> {
+        self.typed_inputs.seen(serial)
+    }
     fn supports_native_queue_evidence(&self) -> bool {
         true
     }
@@ -1218,6 +1258,15 @@ impl HeadedTurnState for ClaudeTurnCompletion {
 }
 
 impl HeadedTurnState for AntigravityTurnCompletion {
+    fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
+        self.unsubmitted_paste.lock().unwrap().mark_clearing(key_seq);
+    }
+    fn begin_typed(&self, text: &str) -> Option<u64> {
+        self.typed_inputs.begin(text)
+    }
+    fn typed_seen(&self, serial: u64) -> Option<&'static str> {
+        self.typed_inputs.seen(serial)
+    }
     fn recovery_owner(&self) -> Option<String> {
         Some(self.owner_id().to_string())
     }
@@ -2362,6 +2411,7 @@ async fn write_headed_raw_prompt_with_recovery_inner(
             }
             let verify_deadline = Instant::now() + config.submit_verify_timeout;
             let mut last_enter = Instant::now();
+            let mut entered_again = false;
             while Instant::now() < verify_deadline {
                 tokio::time::sleep(config.poll_interval).await;
                 if !turn_state.is_current() {
@@ -2385,7 +2435,20 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                     accepted = true;
                     break;
                 }
-                if last_enter.elapsed() >= config.submit_retry {
+                // The text on the screen may be older than our Enter: press it again only once
+                // the harness has painted since, and only once.
+                if !entered_again
+                    && last_enter.elapsed() >= config.submit_retry
+                    && terminal.painted_since(last_enter + config.poll_interval)
+                {
+                    entered_again = true;
+                    tracing::warn!(
+                        target: "nexus::delivery",
+                        event = "delivery.typed_again",
+                        what = "enter",
+                        label = profile.label,
+                        "the harness has read our key and shows our text still unsent"
+                    );
                     if let Err(error) = send_enter().await {
                         if let Some(draft) = saved_draft.as_deref() {
                             terminal.save_draft_for_operator(draft);
@@ -2407,6 +2470,14 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                     }
                     last_enter = Instant::now();
                 }
+            }
+            if !accepted && !terminal.painted_since(last_enter + config.poll_interval) {
+                remember_displaced_draft();
+                return Err(nexus_pty::headed_delivery_uncertain_error(format!(
+                    "{} has not answered since Enter; it is not known whether the input arrived, \
+                     and it is not typed again",
+                    profile.label
+                )));
             }
         }
     }
@@ -3397,6 +3468,17 @@ impl HarnessInput for ClaudeRawPtyInput {
         self.send_turn("/compact").await
     }
 
+    async fn compact_with_instructions(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<nexus_pty::HeadedCompactOutcome, String> {
+        let cmd = format_claude_compact_command(instructions);
+        self.send_turn(&cmd).await?;
+        Ok(nexus_pty::HeadedCompactOutcome::Started {
+            evidence: "command-sent".into(),
+        })
+    }
+
     fn is_alive(&self) -> bool {
         self.input.is_alive()
     }
@@ -4288,7 +4370,14 @@ impl ClaudeNativeHarness {
             }
             match self
                 .completion
-                .before_model_sensitive_input(&*self.input)
+                .before_model_sensitive_input_for(
+                    &*self.input,
+                    if bus {
+                        crate::daemon::claude_native_forwarder::ModelSensitiveCaller::Bus
+                    } else {
+                        crate::daemon::claude_native_forwarder::ModelSensitiveCaller::Operator
+                    },
+                )
                 .await
             {
                 Ok(()) => {}
@@ -4696,6 +4785,110 @@ impl ClaudeNativeHarness {
         drop(lane);
         Ok(())
     }
+
+    async fn stop_active_turn_bounded(
+        &self,
+        deliver_queued: bool,
+        proof_window: Duration,
+        final_settle: Duration,
+    ) -> Result<nexus_pty::HeadedStopOutcome, String> {
+        if !self.completion.is_current() {
+            return Err("native binding was replaced".into());
+        }
+        let initial_obs = self.completion.observe_turn();
+        if initial_obs.state == nexus_contracts::TurnState::VerifiedIdle
+            && !self.completion.has_open_turn()
+        {
+            return Ok(nexus_pty::HeadedStopOutcome::AlreadyIdle);
+        }
+        let captured = if deliver_queued {
+            self.input
+                .operator_prompt_screen()
+                .and_then(|terminal| capture_claude_stop_queue(terminal, self.completion.as_ref()))
+        } else {
+            None
+        };
+        Box::pin(self.interrupt_active_turn_inner(captured.is_none())).await?;
+        self.completion.request_fast_observation_poll();
+
+        if self.completion.wait_for_stop_idle(proof_window).await? {
+            if let Some((captured, human)) = captured {
+                tokio::spawn(continue_claude_stop_queue(
+                    self.input.clone(),
+                    self.completion.clone(),
+                    captured,
+                    human,
+                ));
+            }
+            return Ok(nexus_pty::HeadedStopOutcome::Stopped {
+                evidence: "native-turn-ended".into(),
+            });
+        }
+
+        let after_first = self.completion.observe_turn();
+        if after_first.state != nexus_contracts::TurnState::NativeOpen {
+            if let Some((captured, human)) = captured {
+                tokio::spawn(continue_claude_stop_queue(
+                    self.input.clone(),
+                    self.completion.clone(),
+                    captured,
+                    human,
+                ));
+            }
+            return Ok(nexus_pty::HeadedStopOutcome::Sent);
+        }
+
+        // Last step inside the adapter when Claude gave no sign in time: press the interrupt key
+        // once more through the guarded interrupt path, then fail only if Claude genuinely
+        // continues running.
+        Box::pin(self.interrupt_active_turn_inner(false)).await?;
+        self.completion.request_fast_observation_poll();
+        if self.completion.wait_for_stop_idle(final_settle).await? {
+            if let Some((captured, human)) = captured {
+                tokio::spawn(continue_claude_stop_queue(
+                    self.input.clone(),
+                    self.completion.clone(),
+                    captured,
+                    human,
+                ));
+            }
+            return Ok(nexus_pty::HeadedStopOutcome::Stopped {
+                evidence: "fallback-interrupt-key".into(),
+            });
+        }
+        let final_obs = self.completion.observe_turn();
+        if final_obs.state == nexus_contracts::TurnState::NativeOpen {
+            return Err(
+                "stop_failed: Claude turn is still running after interrupt and fallback key press"
+                    .into(),
+            );
+        }
+        if let Some((captured, human)) = captured {
+            tokio::spawn(continue_claude_stop_queue(
+                self.input.clone(),
+                self.completion.clone(),
+                captured,
+                human,
+            ));
+        }
+        Ok(nexus_pty::HeadedStopOutcome::Sent)
+    }
+}
+
+const CLAUDE_STOP_PROOF_WINDOW: Duration = Duration::from_millis(2500);
+const CLAUDE_STOP_FINAL_SETTLE: Duration = Duration::from_millis(2500);
+const CLAUDE_COMPACT_SIGN_WINDOW: Duration = Duration::from_secs(10);
+
+fn format_claude_compact_command(instructions: Option<&str>) -> String {
+    let Some(note) = instructions.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "/compact".into();
+    };
+    let single_line: String = note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.is_empty() {
+        "/compact".into()
+    } else {
+        format!("/compact {single_line}")
+    }
 }
 
 fn retain_agy_operator(
@@ -5060,7 +5253,10 @@ impl HarnessInput for ClaudeNativeHarness {
             ));
         }
         self.completion
-            .before_model_sensitive_input(&*self.input)
+            .before_model_sensitive_input_for(
+                &*self.input,
+                crate::daemon::claude_native_forwarder::ModelSensitiveCaller::Bus,
+            )
             .await?;
         let expected = self.input.submitted_text(text);
         let accepted = self
@@ -5092,7 +5288,11 @@ impl HarnessInput for ClaudeNativeHarness {
     async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
         let (_, native_session_before, _) = self.completion.switch_state();
         let catalog = if native_session_before.is_some() {
-            self.completion.discover_model_catalog().await
+            let cached = self.completion.cached_model_catalog();
+            if cached.is_none() {
+                self.completion.trigger_background_model_catalog_discovery();
+            }
+            cached
         } else {
             None
         };
@@ -5368,6 +5568,18 @@ impl HarnessInput for ClaudeNativeHarness {
         Ok(())
     }
 
+    async fn stop_active_turn_with_outcome(
+        &self,
+        deliver_queued: bool,
+    ) -> Result<nexus_pty::HeadedStopOutcome, String> {
+        self.stop_active_turn_bounded(
+            deliver_queued,
+            CLAUDE_STOP_PROOF_WINDOW,
+            CLAUDE_STOP_FINAL_SETTLE,
+        )
+        .await
+    }
+
     async fn compact(&self) -> Result<(), String> {
         let hold_timeout = nexus_harness_claude::native::model_switch::HOLD_TIMEOUT;
         // Never wait out a held delivery or hold the input lane past HOLD_TIMEOUT (8s).
@@ -5387,6 +5599,57 @@ impl HarnessInput for ClaudeNativeHarness {
         .map_err(|_| {
             "compact_not_executed: timed out after 8s; input lane released".to_owned()
         })?
+    }
+
+    async fn compact_with_instructions(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<nexus_pty::HeadedCompactOutcome, String> {
+        let hold_timeout = nexus_harness_claude::native::model_switch::HOLD_TIMEOUT;
+        let before_seq = {
+            let _lane =
+                tokio::time::timeout(CONTROL_LANE_WAIT, self.completion.lock_operator_input())
+                    .await
+                    .map_err(|_| nexus_pty::headed_pre_entry_deferred_error(INPUT_LANE_BUSY))?;
+            if !self.completion.is_current() {
+                return Err("native binding was replaced".into());
+            }
+            let seq = self.completion.compaction_seq();
+            tokio::time::timeout(hold_timeout, async {
+                self.completion
+                    .before_model_sensitive_input(&*self.input)
+                    .await?;
+                self.input.compact_with_instructions(instructions).await
+            })
+            .await
+            .map_err(|_| {
+                "compact_not_executed: timed out after 8s; input lane released".to_owned()
+            })??;
+            seq
+        };
+        self.completion.request_fast_observation_poll();
+        match self
+            .completion
+            .wait_for_compaction_sign(before_seq, CLAUDE_COMPACT_SIGN_WINDOW)
+            .await?
+        {
+            Some(crate::daemon::claude_native_forwarder::ClaudeCompactionSignal::Ended) => {
+                Ok(nexus_pty::HeadedCompactOutcome::Compacted {
+                    evidence: "claude-compact-hook".into(),
+                })
+            }
+            Some(crate::daemon::claude_native_forwarder::ClaudeCompactionSignal::Started) => {
+                Ok(nexus_pty::HeadedCompactOutcome::Started {
+                    evidence: "pre-compact-hook".into(),
+                })
+            }
+            Some(crate::daemon::claude_native_forwarder::ClaudeCompactionSignal::Refused(
+                detail,
+            )) => Err(format!("compact_refused: {detail}")),
+            None => Ok(nexus_pty::HeadedCompactOutcome::Unknown {
+                reason: "unknown, no sign from Claude".into(),
+            }),
+        }
     }
 
     fn is_alive(&self) -> bool {
@@ -6305,7 +6568,11 @@ impl HarnessInput for AntigravityNativeHarness {
     async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
         let root = self.completion.model_binding();
         let catalog_ref = if root.is_some() && self.terminal.is_some() {
-            self.model_choice.catalog().await
+            let cached = self.model_choice.cached_catalog();
+            if cached.is_none() {
+                self.model_choice.trigger_background_catalog_discovery();
+            }
+            cached
         } else {
             None
         };
@@ -7142,8 +7409,11 @@ impl Default for PtySupervisor {
             gateway_stream: None,
             subagents,
             hook_decisions: Arc::new(std::sync::OnceLock::new()),
+            delivery_confirmation: Arc::default(),
             session_key_proofs: Arc::new(std::sync::OnceLock::new()),
             plugin_runtime: Arc::new(std::sync::RwLock::new(None)),
+            proxy_lifecycles: Arc::new(std::sync::RwLock::new(None)),
+            session_proxy_slots: Arc::new(std::sync::RwLock::new(None)),
             ws_sink: Arc::new(std::sync::RwLock::new(None)),
             pty_backends: Arc::new(Mutex::new(HashMap::new())),
             viewer_bindings: Arc::new(Mutex::new(())),
@@ -7454,6 +7724,8 @@ async fn spawn_mux_cmd(
         cfg.args = args.to_vec();
         cfg.env = final_env;
         cfg.env_remove = env_remove;
+        cfg.ctrl_c_rule = nexus_mux::ViewerCtrlCRule::DropOrClearInput;
+        cfg.clear_input_bytes = Some(vec![0x15]);
         MuxHarness::spawn_in_process_checked(cfg)
             .await
             .map(Arc::new)
@@ -7492,11 +7764,23 @@ impl PtySupervisor {
             .map(|r| r.base_url.clone())
     }
 
+    fn clear_session_proxy_slot(&self, session: &SessionId) {
+        if let Ok(guard) = self.session_proxy_slots.read() {
+            if let Some(slots) = guard.as_ref() {
+                slots.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+            }
+        }
+    }
+
     pub fn detach_claude_proxy_route(
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::claude_route::ClaudeProxyRoute> {
-        self.claude_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.claude_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     pub fn attach_codex_proxy_route(
@@ -7522,7 +7806,11 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::codex_route::CodexProxyRoute> {
-        self.codex_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.codex_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     pub fn attach_agy_proxy_route(
@@ -7545,7 +7833,11 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::agy_route::AgyProxyRoute> {
-        self.agy_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.agy_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     pub fn attach_opencode_proxy_route(
@@ -7567,11 +7859,27 @@ impl PtySupervisor {
             .map(|r| r.base_url.clone())
     }
 
+    pub fn opencode_proxy_providers_env(&self, session: &SessionId) -> Option<&'static str> {
+        self.opencode_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| {
+                crate::daemon::proxy_control::opencode_route::providers_env_for_account(
+                    r.has_attached_account,
+                )
+            })
+    }
+
     pub fn detach_opencode_proxy_route(
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::opencode_route::OpenCodeProxyRoute> {
-        self.opencode_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.opencode_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     pub fn attach_hermes_proxy_route(
@@ -7600,7 +7908,11 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::hermes_route::HermesProxyRoute> {
-        self.hermes_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.hermes_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     pub fn attach_pi_proxy_route(
@@ -7653,7 +7965,11 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::pi_route::PiProxyRoute> {
-        self.pi_proxy_routes.lock().unwrap().remove(session)
+        let removed = self.pi_proxy_routes.lock().unwrap().remove(session);
+        if removed.is_some() && !self.has_proxy_route(session) {
+            self.clear_session_proxy_slot(session);
+        }
+        removed
     }
 
     /// True when any of the 6 harness proxy route maps currently holds an attached route for
@@ -7788,6 +8104,22 @@ impl PtySupervisor {
         }
     }
 
+    pub fn attach_proxy_lifecycles(
+        &self,
+        legacy: Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+        generic: Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+        session_slots: Arc<
+            Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>,
+        >,
+    ) {
+        if let Ok(mut guard) = self.proxy_lifecycles.write() {
+            *guard = Some((legacy, generic));
+        }
+        if let Ok(mut guard) = self.session_proxy_slots.write() {
+            *guard = Some(session_slots);
+        }
+    }
+
     /// Attach the shared [`crate::daemon::services::WsSink`] used to emit live `RuntimeUpserted`
     /// projections when launch-time observed login handles are captured (`T-1927`).
     pub fn attach_ws_sink(&self, ws: crate::WsSink) {
@@ -7832,7 +8164,7 @@ impl PtySupervisor {
 
     fn attach_catalog_cache_to_completion(
         &self,
-        owner: &ClaudeTurnCompletion,
+        owner: &Arc<ClaudeTurnCompletion>,
         account_ref: Option<&str>,
         env: &[(String, String)],
     ) {
@@ -7860,6 +8192,23 @@ impl PtySupervisor {
                     nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY.to_owned()
                 });
             owner.set_shared_catalog_cache(cache, account_key, None);
+        }
+        // Record the launched Claude CLI version in adapter state (non-blocking; no behavior
+        // hangs on whether the version is in the checked list).
+        let version_owner = owner.clone();
+        let probe_env = env.to_vec();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut ctx = version_owner.probe_context_snapshot();
+                if ctx.env.is_empty() && !probe_env.is_empty() {
+                    ctx.env = probe_env;
+                }
+                if let Some(version) =
+                    nexus_harness_claude::native::catalog_cache::detect_claude_version(&ctx).await
+                {
+                    version_owner.record_launch_claude_version(version);
+                }
+            });
         }
     }
 
@@ -7942,6 +8291,13 @@ impl PtySupervisor {
 
     /// Attach the broker used for headed Codex requests and bus admission across headed harnesses.
     /// The first attachment wins; later calls are ignored.
+    pub(crate) fn attach_delivery_confirmation(
+        &self,
+        tracker: Arc<crate::daemon::delivery_confirmation::DeliveryConfirmationTracker>,
+    ) {
+        let _ = self.delivery_confirmation.set(tracker);
+    }
+
     pub fn attach_hook_decisions(
         &self,
         broker: Arc<crate::daemon::hook_decisions::HookDecisionBroker>,
@@ -8298,7 +8654,10 @@ impl PtySupervisor {
             )
         };
         if runtime == HeadedRuntimeKind::ClaudeNative {
-            seed_claude_trust(t.cwd);
+            let effective_config_dir = effective_claude_config_dir(
+                &resolved_account.env_overrides,
+                &resolved_account.env_unset,
+            );
             let paths = self
                 .prepare_claude_native_runtime_with_mcp_hub(
                     t.session,
@@ -8318,6 +8677,12 @@ impl PtySupervisor {
                 args.extend(harness_args.iter().cloned());
                 nexus_harness_claude::headed::keep_tail_permission_mode(&mut args);
             }
+            let trust_dirs = claude_trust_dirs_for_launch(
+                t.cwd,
+                &args,
+                &nexus_harness_claude::skill::shared_claude_bus_dir(),
+            );
+            seed_claude_trust_dirs(&trust_dirs, effective_config_dir.as_deref());
             append_claude_settings_arg(&mut args, &paths);
             let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
                 &default_nexus_state_dir(),
@@ -8397,6 +8762,7 @@ impl PtySupervisor {
             }
             args = remaining_args;
         }
+        let agent_proxy_enabled = self.agent_proxy_enabled(t.agent_id).await;
         if agent == "codex" {
             let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
                 &default_nexus_state_dir(),
@@ -8425,7 +8791,10 @@ impl PtySupervisor {
             if let Some(base_url) = self.codex_proxy_base_url(t.session) {
                 nexus_harness_codex::headed::append_codex_proxy_args(&mut args, &base_url)
                     .map_err(PtyError::Spawn)?;
-            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                "codex",
+                agent_proxy_enabled,
+            ) {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
                 ));
@@ -8453,7 +8822,10 @@ impl PtySupervisor {
             }
             if let Some(base_url) = self.agy_proxy_base_url(t.session) {
                 env.push(("CLOUD_CODE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("agy") {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                "agy",
+                agent_proxy_enabled,
+            ) {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Antigravity requires an active proxy route when NEXUS_PROXY_AGY_ENABLED=1".into(),
                 ));
@@ -8467,7 +8839,10 @@ impl PtySupervisor {
             env.push(("CLAUDE_CODE_DISABLE_BACKGROUND_DAEMON".into(), "1".into()));
             if let Some(base_url) = self.claude_proxy_base_url(t.session) {
                 env.push(("ANTHROPIC_BASE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("claude") {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                "claude",
+                agent_proxy_enabled,
+            ) {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Claude requires an active proxy route when NEXUS_PROXY_CLAUDE_ENABLED=1".into(),
                 ));
@@ -8496,7 +8871,10 @@ impl PtySupervisor {
             }
             if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
                 env.extend(proxy_env);
-            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("pi") {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                "pi",
+                agent_proxy_enabled,
+            ) {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Pi requires an active proxy route when NEXUS_PROXY_PI_ENABLED=1".into(),
                 ));
@@ -9284,6 +9662,9 @@ impl PtySupervisor {
         // be attached after launch, so the probe reads it at each check.
         let broker = self.hook_decisions.clone();
         let probe_session = session.clone();
+        owner
+            .typed_inputs
+            .attach(&session.0, self.delivery_confirmation.clone());
         owner.set_question_probe(Arc::new(move || {
             broker
                 .get()
@@ -9467,6 +9848,9 @@ impl PtySupervisor {
         // may be attached after launch, so the probe reads it at each check.
         let broker = self.hook_decisions.clone();
         let probe_session = session.clone();
+        owner
+            .typed_inputs
+            .attach(&session.0, self.delivery_confirmation.clone());
         owner.set_question_probe(Arc::new(move || {
             broker
                 .get()
@@ -10251,6 +10635,45 @@ impl PtySupervisor {
             }
         }
 
+        #[cfg(windows)]
+        if tokio::time::Instant::now() < deadline
+            && current.pid != 0
+            && current.pid != 4
+            && current.pid != std::process::id()
+        {
+            Self::revalidate_upstream_death_witness(
+                session,
+                upstream_sock,
+                expected_witness,
+                deadline,
+                budget,
+                "before TerminateProcess",
+            )
+            .await?;
+            Self::assert_upstream_witness_matches(
+                session,
+                upstream_sock,
+                expected_witness,
+                "immediately before TerminateProcess",
+            )?;
+            // SAFETY: `current.pid` excludes system PIDs (0, 4) and this process, and the
+            // upstream death witness was re-verified immediately before terminating.
+            unsafe {
+                let handle = windows_sys::Win32::System::Threading::OpenProcess(
+                    windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
+                    0,
+                    current.pid,
+                );
+                if !handle.is_null() {
+                    let _ = windows_sys::Win32::System::Threading::TerminateProcess(handle, 1);
+                    let _ = windows_sys::Win32::Foundation::CloseHandle(handle);
+                }
+            }
+            if tokio::time::Instant::now() < deadline {
+                let _ = wait_until_no_owner(Duration::from_millis(800)).await;
+            }
+        }
+
         let _ = remaining_or_err()?;
         let final_probe = tokio::time::timeout_at(deadline, self.probe_mux_owner(session))
             .await
@@ -10539,6 +10962,35 @@ impl PtySupervisor {
         if let Some(route) = self.detach_codex_proxy_route(id) {
             route.retire_in_background();
         }
+        if let Some(route) = self.detach_agy_proxy_route(id) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = route.retire().await;
+                });
+            }
+        }
+        if let Some(route) = self.detach_opencode_proxy_route(id) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = route.retire().await;
+                });
+            }
+        }
+        if let Some(route) = self.detach_hermes_proxy_route(id) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = route.retire().await;
+                });
+            }
+        }
+        if let Some(route) = self.detach_pi_proxy_route(id) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = route.retire().await;
+                });
+            }
+        }
+        self.clear_session_proxy_slot(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -10581,6 +11033,19 @@ impl PtySupervisor {
         if let Some(route) = self.detach_codex_proxy_route(id) {
             let _ = route.retire().await;
         }
+        if let Some(route) = self.detach_agy_proxy_route(id) {
+            let _ = route.retire().await;
+        }
+        if let Some(route) = self.detach_opencode_proxy_route(id) {
+            let _ = route.retire().await;
+        }
+        if let Some(route) = self.detach_hermes_proxy_route(id) {
+            let _ = route.retire().await;
+        }
+        if let Some(route) = self.detach_pi_proxy_route(id) {
+            let _ = route.retire().await;
+        }
+        self.clear_session_proxy_slot(id);
         if let Some(owner) = self.antigravity_completions.lock().unwrap().remove(id) {
             owner.invalidate();
         }
@@ -10765,6 +11230,14 @@ impl PtySupervisor {
         id: &SessionId,
     ) -> Result<nexus_harness_codex::app_server::transport::CodexIdleTeardownGuard, String> {
         self.codex_transport().try_acquire_idle_teardown_guard(id)
+    }
+
+    /// Return the live headed OpenCode plugin bridge handle for `id`, if bound.
+    pub(crate) fn opencode_plugin_bridge(
+        &self,
+        id: &SessionId,
+    ) -> Option<Arc<OpenCodePluginBridge>> {
+        self.opencode_plugins.lock().unwrap().get(id).cloned()
     }
 
     /// Acquire mode-switch teardown admission for a live headed OpenCode plugin runtime.
@@ -11099,8 +11572,29 @@ impl PtySupervisor {
         for (_, owner) in self.claude_completions.lock().unwrap().drain() {
             owner.invalidate();
         }
-        for (_, route) in self.claude_proxy_routes.lock().unwrap().drain() {
+        for (session, route) in self.claude_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
             route.retire_in_background();
+        }
+        for (session, route) in self.codex_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
+            route.retire_in_background();
+        }
+        for (session, route) in self.agy_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
+            drop(route);
+        }
+        for (session, route) in self.opencode_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
+            drop(route);
+        }
+        for (session, route) in self.hermes_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
+            drop(route);
+        }
+        for (session, route) in self.pi_proxy_routes.lock().unwrap().drain() {
+            self.clear_session_proxy_slot(&session);
+            drop(route);
         }
         for (_, owner) in self.antigravity_completions.lock().unwrap().drain() {
             owner.invalidate();
@@ -11498,7 +11992,10 @@ impl PtySupervisor {
         bridge_options.memory_limits = shared_memory.scope_limits();
         bridge_options.launch_config = launch_config;
         if codex_proxy_url.is_none()
-            && crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
+            && crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                "codex",
+                self.agent_proxy_enabled(agent_id).await,
+            )
         {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
@@ -11816,7 +12313,10 @@ impl PtySupervisor {
             }
         } else {
             if codex_proxy_url.is_none()
-                && crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
+                && crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                    "codex",
+                    self.agent_proxy_enabled(t.agent_id).await,
+                )
             {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Codex revive requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1"
@@ -11960,6 +12460,31 @@ impl PtySupervisor {
         Ok(())
     }
 
+    async fn agent_proxy_enabled(&self, agent_id: &str) -> bool {
+        self.agent_proxy_slot_and_enabled(agent_id).await.1
+    }
+
+    async fn agent_proxy_slot_and_enabled(
+        &self,
+        agent_id: &str,
+    ) -> (crate::daemon::proxy_control::lifecycle::ProxySlot, bool) {
+        let Some(store) = self.runtime_store.as_ref() else {
+            return (crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy, true);
+        };
+        let lifecycles = self.proxy_lifecycles.read().ok().and_then(|g| g.clone());
+        if let Some((legacy, generic)) = lifecycles {
+            return crate::daemon::account_launch::resolve_agent_proxy_slot_enabled(
+                store, agent_id, &legacy, &generic,
+            )
+            .await;
+        }
+        let slot =
+            crate::daemon::account_launch::agent_proxy_choice_in_store(store, agent_id).await;
+        let enabled =
+            crate::daemon::account_launch::agent_proxy_enabled_in_store(store, agent_id).await;
+        (slot, enabled)
+    }
+
     async fn prepare_codex_opts_resolved(
         &self,
         t: SpawnTarget<'_>,
@@ -11978,6 +12503,7 @@ impl PtySupervisor {
             .and_then(|guard| guard.clone());
         let proxy_ctx = proxy_ctx_override
             .unwrap_or_else(|| self.prepared_proxy_launch_context(t.session, "codex"));
+        let (proxy_slot, agent_proxy_enabled) = self.agent_proxy_slot_and_enabled(t.agent_id).await;
         let resolved_account = if let Some(store) = self.runtime_store.as_ref() {
             let home = self
                 .nexus_home
@@ -11999,18 +12525,24 @@ impl PtySupervisor {
         };
         let (effective_proxy_url, use_proxy_isolated_auth) = if let Some(rt) = runtime_opt.as_deref()
         {
-            let decision = crate::daemon::account_launch::resolve_launch_proxy_decision(
-                "codex",
-                rt,
-                &proxy_ctx,
-            );
+            let decision =
+                crate::daemon::account_launch::resolve_launch_proxy_decision_for_agent_slot(
+                    "codex",
+                    agent_proxy_enabled,
+                    Some(proxy_slot),
+                    rt,
+                    &proxy_ctx,
+                );
             if rt.has_enabled_capability("proxy.routing") {
                 if decision.proxy_routing_enabled {
                     (decision.proxy_base_url, true)
                 } else {
                     (None, false)
                 }
-            } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route("codex") {
+            } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route_for_agent(
+                "codex",
+                agent_proxy_enabled,
+            ) {
                 let legacy_url = match &proxy_ctx {
                     crate::daemon::account_launch::ProxyLaunchContext::Active { base_url }
                         if !base_url.trim().is_empty() =>
@@ -12023,7 +12555,10 @@ impl PtySupervisor {
             } else {
                 (None, false)
             }
-        } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route("codex") {
+        } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route_for_agent(
+            "codex",
+            agent_proxy_enabled,
+        ) {
             let legacy_url = match &proxy_ctx {
                 crate::daemon::account_launch::ProxyLaunchContext::Active { base_url }
                     if !base_url.trim().is_empty() =>
@@ -12938,6 +13473,11 @@ impl PtySupervisor {
         .map_err(|e| PtyError::Spawn(e.to_string()))?;
         let opencode_bin = resolve_opencode_executable_in_context(Some(Path::new(t.cwd)), &[])
             .map_err(PtyError::Spawn)?;
+        if nexus_harness_opencode::opencode_requires_headless_mode(Path::new(&opencode_bin)) {
+            return Err(PtyError::Spawn(
+                nexus_harness_opencode::OPENCODE_HEADED_UNSUPPORTED_MESSAGE.to_string(),
+            ));
+        }
         let observed = reporting.is_some();
         let bridge = Arc::new(
             OpenCodePluginBridge::start_with_acp_policy(
@@ -13126,7 +13666,13 @@ impl PtySupervisor {
         ]);
         if let Some(base_url) = self.opencode_proxy_base_url(t.session) {
             env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
-        } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("opencode") {
+            if let Some(providers) = self.opencode_proxy_providers_env(t.session) {
+                env.push(("NEXUS_PROXY_OPENCODE_PROVIDERS".into(), providers.into()));
+            }
+        } else if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+            "opencode",
+            self.agent_proxy_enabled(t.agent_id).await,
+        ) {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed OpenCode requires an active proxy route when NEXUS_PROXY_OPENCODE_ENABLED=1".into(),
             ));
@@ -14032,9 +14578,9 @@ fn opencode_plugin_ready_is_complete(ready_path: &Path) -> bool {
     read_opencode_plugin_ready(ready_path).is_ok()
 }
 
-/// Merge a workspace-trust entry for `cwd` into a parsed `~/.claude.json` value, preserving every
+/// Merge workspace-trust entries for `dirs` into a parsed `~/.claude.json` value, preserving every
 /// other key (the user's other projects + top-level state). Pure, so it's unit-tested.
-fn merge_claude_trust(mut root: serde_json::Value, cwd: &str) -> serde_json::Value {
+fn merge_claude_trust_dirs(mut root: serde_json::Value, dirs: &[&str]) -> serde_json::Value {
     if !root.is_object() {
         root = serde_json::json!({});
     }
@@ -14045,19 +14591,81 @@ fn merge_claude_trust(mut root: serde_json::Value, cwd: &str) -> serde_json::Val
     if !projects.is_object() {
         *projects = serde_json::json!({});
     }
-    let entry = projects
-        .as_object_mut()
-        .unwrap()
-        .entry(cwd.to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if let Some(e) = entry.as_object_mut() {
-        e.insert("hasTrustDialogAccepted".into(), serde_json::json!(true));
-        e.insert(
-            "hasCompletedProjectOnboarding".into(),
-            serde_json::json!(true),
-        );
+    let projects_obj = projects.as_object_mut().unwrap();
+    for dir in dirs {
+        if dir.trim().is_empty() {
+            continue;
+        }
+        let entry = projects_obj
+            .entry((*dir).to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(e) = entry.as_object_mut() {
+            e.insert("hasTrustDialogAccepted".into(), serde_json::json!(true));
+            e.insert(
+                "hasCompletedProjectOnboarding".into(),
+                serde_json::json!(true),
+            );
+        }
     }
     root
+}
+
+/// Merge a workspace-trust entry for `cwd` into a parsed `~/.claude.json` value, preserving every
+/// other key (the user's other projects + top-level state). Pure, so it's unit-tested.
+#[cfg(test)]
+fn merge_claude_trust(root: serde_json::Value, cwd: &str) -> serde_json::Value {
+    merge_claude_trust_dirs(root, &[cwd])
+}
+
+/// Collect the directories Nexus may pre-trust in Claude's user config for this headed launch:
+/// the launch `cwd` and, if present in `--add-dir`, strictly Nexus's own internal `shared_bus_dir`
+/// (never arbitrary user-supplied `--add-dir` paths).
+fn claude_trust_dirs_for_launch(
+    cwd: &str,
+    args: &[String],
+    shared_bus_dir: &Path,
+) -> Vec<String> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.trim().is_empty() && !dirs.iter().any(|existing| existing == &candidate) {
+            dirs.push(candidate);
+        }
+    };
+    push_unique(cwd.to_string());
+
+    let shared_canon = std::fs::canonicalize(shared_bus_dir).ok();
+    for target in add_dir_targets(args) {
+        let target_path = Path::new(&target);
+        let target_canon = std::fs::canonicalize(target_path).ok();
+        let matches_shared = target_path == shared_bus_dir
+            || (shared_canon.is_some() && target_canon == shared_canon);
+        if matches_shared {
+            push_unique(target);
+            if let Some(canon) = target_canon {
+                push_unique(canon.to_string_lossy().into_owned());
+            }
+        }
+    }
+    dirs
+}
+
+/// Resolve the effective `CLAUDE_CONFIG_DIR` for a headed Claude launch, honoring account env
+/// overrides and unsets before falling back to the daemon process environment.
+fn effective_claude_config_dir(
+    env_overrides: &[(String, String)],
+    env_unset: &[String],
+) -> Option<String> {
+    if let Some((_, value)) = env_overrides
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
+    {
+        return (!value.trim().is_empty()).then(|| value.clone());
+    }
+    if env_unset.iter().any(|key| key == "CLAUDE_CONFIG_DIR") {
+        return None;
+    }
+    std::env::var("CLAUDE_CONFIG_DIR").ok()
 }
 
 fn claude_user_config_path(config_dir: Option<&str>, home: Option<&str>) -> PathBuf {
@@ -14070,38 +14678,42 @@ fn claude_user_config_path(config_dir: Option<&str>, home: Option<&str>) -> Path
         .join(".claude.json")
 }
 
-/// Best-effort: ensure claude trusts `cwd` (skip the "trust this folder?" dialog) by merging a
-/// trust entry into Claude's active user config. `CLAUDE_CONFIG_DIR` owns that config when set;
-/// otherwise it is `~/.claude.json`. Reads → [`merge_claude_trust`] → atomic write (tmp+rename).
-/// A process-wide lock serializes the daemon's own concurrent launches; racing with claude itself
-/// is avoided by seeding BEFORE spawn. Failures are logged, never fatal.
-fn seed_claude_trust(cwd: &str) {
+/// Best-effort: ensure claude trusts `dirs` (skip the "trust this folder?" and Nexus-owned
+/// `claude-bus` "Adding a new directory" dialogs) by merging trust entries into Claude's active
+/// user config. `CLAUDE_CONFIG_DIR` owns that config when set; otherwise it is `~/.claude.json`.
+/// Reads → [`merge_claude_trust_dirs`] → atomic write (tmp+rename). A process-wide lock serializes
+/// the daemon's own concurrent launches; racing with claude itself is avoided by seeding BEFORE
+/// spawn. Failures are logged, never fatal.
+fn seed_claude_trust_dirs(dirs: &[String], config_dir: Option<&str>) {
     use std::sync::OnceLock;
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
 
-    let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
     let home = nexus_common::user_home_dir().map(|p| p.to_string_lossy().into_owned());
-    let path = claude_user_config_path(config_dir.as_deref(), home.as_deref());
+    let path = claude_user_config_path(config_dir, home.as_deref());
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let root: serde_json::Value = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    let merged = merge_claude_trust(root, cwd);
+    let dir_refs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    let merged = merge_claude_trust_dirs(root, &dir_refs);
     let serialized = match serde_json::to_string(&merged) {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(target: "nexus::pty", error = %e, "seed_claude_trust: serialize failed");
+            tracing::warn!(target: "nexus::pty", error = %e, "seed_claude_trust_dirs: serialize failed");
             return;
         }
     };
     let tmp = path.with_extension("json.nexus-tmp");
     if std::fs::write(&tmp, &serialized).is_err() {
-        tracing::warn!(target: "nexus::pty", "seed_claude_trust: write failed");
+        tracing::warn!(target: "nexus::pty", "seed_claude_trust_dirs: write failed");
         return;
     }
     if std::fs::rename(&tmp, &path).is_err() {
-        tracing::warn!(target: "nexus::pty", "seed_claude_trust: rename failed");
+        tracing::warn!(target: "nexus::pty", "seed_claude_trust_dirs: rename failed");
         let _ = std::fs::remove_file(&tmp);
     }
 }

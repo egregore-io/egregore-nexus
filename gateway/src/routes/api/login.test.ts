@@ -174,16 +174,16 @@ describe("POST /api/login", () => {
 
     expect((await login("alex")).status).toBe(200);
     const account = (await db.execute(
-      "SELECT human_user_id FROM human_user WHERE name_key = 'alex'",
+      "SELECT human_user_id FROM gateway_human_user WHERE name_key = 'alex'",
     )).rows[0]!;
     await db.execute({
-      sql: "UPDATE human_user SET name_key = ?, name = ? WHERE human_user_id = ?",
+      sql: "UPDATE gateway_human_user SET name_key = ?, name = ? WHERE human_user_id = ?",
       args: ["alex-renamed", "Alex Renamed", String(account.human_user_id)],
     });
     expect((await login("alex-renamed")).status).toBe(200);
 
     const sessions = await db.execute(
-      `SELECT human_user_id, principal_id FROM human_session
+      `SELECT human_user_id, principal_id FROM gateway_human_session
        ORDER BY cookie_token`,
     );
     expect(sessions.rows).toHaveLength(2);
@@ -191,7 +191,7 @@ describe("POST /api/login", () => {
       new Set([String(account.human_user_id)]),
     );
     expect(new Set(sessions.rows.map((row) => String(row.principal_id))).size).toBe(1);
-    const principals = await db.execute("SELECT COUNT(*) AS n FROM principals");
+    const principals = await db.execute("SELECT COUNT(*) AS n FROM gateway_principals");
     expect(Number(principals.rows[0]!.n)).toBe(1);
   });
 
@@ -266,7 +266,7 @@ describe("POST /api/login", () => {
     const wrongPwBody = (await wrongPwRes.json()) as { error: string; code?: string };
     expect(wrongPwBody).toEqual(unknownBody);
 
-    const users = await db.execute("SELECT name_key FROM human_user");
+    const users = await db.execute("SELECT name_key FROM gateway_human_user");
     expect(users.rows.map((r) => String(r.name_key))).toEqual(["existing-admin"]);
   });
 

@@ -86,7 +86,15 @@ pub fn harness_explicit_disable(harness: &str) -> bool {
 
 /// Effective routing mode for `harness`.
 pub fn route_mode_for_harness(harness: &str) -> ProxyRouteMode {
-    if !proxy_enabled_env() || harness_explicit_disable(harness) {
+    route_mode_for_agent(harness, true)
+}
+
+/// Effective routing mode for `harness` given the durable per-agent proxy switch (`proxy_enabled`).
+///
+/// When `agent_proxy_enabled` is `false`, returns [`ProxyRouteMode::Disabled`] regardless of
+/// global/per-harness `Auto` or `Strict` flags so the agent talks straight to its provider.
+pub fn route_mode_for_agent(harness: &str, agent_proxy_enabled: bool) -> ProxyRouteMode {
+    if !agent_proxy_enabled || !proxy_enabled_env() || harness_explicit_disable(harness) {
         return ProxyRouteMode::Disabled;
     }
     if proxy_strict_env() || harness_legacy_opt_in(harness) {
@@ -101,12 +109,28 @@ pub fn route_mode_for_harness(harness: &str) -> ProxyRouteMode {
 
 /// True when Nexus should attempt to attach a proxy route for `harness` (`Auto` or `Strict`).
 pub fn should_attempt_proxy_route(harness: &str) -> bool {
-    !matches!(route_mode_for_harness(harness), ProxyRouteMode::Disabled)
+    should_attempt_proxy_route_for_agent(harness, true)
+}
+
+/// Per-agent variant of [`should_attempt_proxy_route`].
+pub fn should_attempt_proxy_route_for_agent(harness: &str, agent_proxy_enabled: bool) -> bool {
+    !matches!(
+        route_mode_for_agent(harness, agent_proxy_enabled),
+        ProxyRouteMode::Disabled
+    )
 }
 
 /// True when a missing or unhealthy proxy must fail the launch closed (`Strict`).
 pub fn is_strict_proxy_route(harness: &str) -> bool {
-    matches!(route_mode_for_harness(harness), ProxyRouteMode::Strict)
+    is_strict_proxy_route_for_agent(harness, true)
+}
+
+/// Per-agent variant of [`is_strict_proxy_route`].
+pub fn is_strict_proxy_route_for_agent(harness: &str, agent_proxy_enabled: bool) -> bool {
+    matches!(
+        route_mode_for_agent(harness, agent_proxy_enabled),
+        ProxyRouteMode::Strict
+    )
 }
 
 /// Log a structured warning when auto mode falls back to direct upstream launch.
@@ -142,7 +166,22 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<T, ContractError>>,
 {
-    match route_mode_for_harness(harness) {
+    try_prepare_route_for_agent(harness, agent_id, session_id, true, prepare).await
+}
+
+/// Per-agent variant of [`try_prepare_route`].
+pub async fn try_prepare_route_for_agent<T, F, Fut>(
+    harness: &str,
+    agent_id: &str,
+    session_id: &str,
+    agent_proxy_enabled: bool,
+    prepare: F,
+) -> Result<Option<T>, ContractError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T, ContractError>>,
+{
+    match route_mode_for_agent(harness, agent_proxy_enabled) {
         ProxyRouteMode::Disabled => Ok(None),
         ProxyRouteMode::Strict => prepare().await.map(Some),
         ProxyRouteMode::Auto => match prepare().await {

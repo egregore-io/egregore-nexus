@@ -11,10 +11,10 @@ describe("runtime.accountLoginHandle (observed-only, fleet + runtime.snapshot)",
     const db = createClient({ url: ":memory:" });
     await bootstrapGatewayCutoverTestDb(db);
 
-    await seedSharedIdentity(db, { agentId: "a_agy", name: "rover", harness: "agy" });
-    await seedSharedIdentity(db, { agentId: "a_unknown", name: "vector", harness: "agy" });
-    await seedSharedIdentity(db, { agentId: "a_stopped", name: "kernel", harness: "agy" });
-    await seedSharedIdentity(db, { agentId: "a_stale", name: "runner", harness: "agy" });
+    await seedSharedIdentity(db, { agentId: "a_agy", name: "rover" });
+    await seedSharedIdentity(db, { agentId: "a_unknown", name: "vector" });
+    await seedSharedIdentity(db, { agentId: "a_stopped", name: "kernel" });
+    await seedSharedIdentity(db, { agentId: "a_stale", name: "runner" });
 
     // Mismatch case: bound accountRef is work, observed login is personal — must preserve observed login.
     await seedSharedRuntime(db, {
@@ -186,6 +186,98 @@ describe("runtime.accountLoginHandle (observed-only, fleet + runtime.snapshot)",
     const snap = frames[0] as { t: string; runtimes: Array<Record<string, unknown>> };
     expect(snap.t).toBe("runtime.snapshot");
     expect(snap.runtimes[0]?.accountLoginHandle).toBe("operator@example.com");
+    expect(snap.runtimes[0]?.accountLoginName).toBe("operator@example.com");
     expect(snap.runtimes[1]?.accountLoginHandle).toBeUndefined();
+    expect(snap.runtimes[1]?.accountLoginName).toBeUndefined();
+  });
+
+  it("propagates accountLoginName separately from accountLoginHandle (including host-own display text with null handle)", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_host_own", name: "host-worker" });
+    await seedSharedRuntime(db, {
+      runtimeId: "rt_host_own",
+      agentId: "a_host_own",
+      harness: "agy",
+      status: "online",
+      startedAt: 1000,
+      updatedAt: 2000,
+      accountLoginHandle: null,
+      accountLoginName: "This computer's login",
+    });
+
+    const rows = await canonicalRuntimes(db, { includeStopped: true });
+    expect(rows[0]?.accountLoginHandle).toBeUndefined();
+    expect(rows[0]?.accountLoginName).toBe("This computer's login");
+
+    const store = createGatewayNowStore();
+    store.upsertIdentity({ agentId: "a_host_own", name: "host-worker" }, 1000, false);
+    store.upsertRuntime(
+      {
+        runtimeId: "rt_host_own",
+        agentId: "a_host_own",
+        harness: "agy",
+        presence: "online",
+        active: true,
+        startedAt: 1000,
+        updatedAt: 1000,
+        accountLoginHandle: null,
+        accountLoginName: "This computer's login",
+      },
+      1000,
+      false,
+    );
+    expect(store.getRuntimes({ includeStopped: true })[0]?.accountLoginHandle).toBeUndefined();
+    expect(store.getRuntimes({ includeStopped: true })[0]?.accountLoginName).toBe(
+      "This computer's login",
+    );
+
+    store.updatePresence({ runtimeId: "rt_host_own", presence: "stale" }, 1100, false);
+    expect(store.getRuntimes({ includeStopped: true })[0]?.accountLoginName).toBeUndefined();
+  });
+
+  it("reads runtimes cleanly on an older daemon schema lacking account_login_name (mixed rollback)", async () => {
+    const db = createClient({ url: ":memory:" });
+    await db.executeMultiple(`
+      CREATE TABLE core_shared_runtime_status_v1 (
+        runtime_id TEXT PRIMARY KEY,
+        session_id TEXT,
+        agent_id TEXT NOT NULL,
+        harness TEXT,
+        mode TEXT,
+        backend TEXT,
+        status TEXT,
+        started_at INTEGER,
+        updated_at INTEGER,
+        account_ref TEXT,
+        account_login_handle TEXT,
+        model_report_revision INTEGER,
+        model_report_json TEXT,
+        supervision_revision INTEGER,
+        supervision_report_json TEXT
+      );
+      CREATE TABLE core_shared_sessions_v1 (
+        session_id TEXT PRIMARY KEY,
+        name TEXT,
+        cwd TEXT
+      );
+      INSERT INTO core_shared_sessions_v1 (session_id, name, cwd)
+        VALUES ('rt_legacy', 'legacy-worker', '/tmp');
+      INSERT INTO core_shared_runtime_status_v1 (
+        runtime_id, session_id, agent_id, harness, mode, backend, status,
+        started_at, updated_at, account_ref, account_login_handle,
+        model_report_revision, supervision_revision
+      ) VALUES (
+        'rt_legacy', 'rt_legacy', 'a_legacy', 'claude', 'headless', 'acp', 'online',
+        1000, 2000, 'acc_work', 'operator@example.com',
+        0, 0
+      );
+    `);
+
+    const rows = await canonicalRuntimes(db, { includeStopped: true });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.runtimeId).toBe("rt_legacy");
+    expect(rows[0]?.accountLoginHandle).toBe("operator@example.com");
+    expect(rows[0]?.accountLoginName).toBe("operator@example.com");
   });
 });

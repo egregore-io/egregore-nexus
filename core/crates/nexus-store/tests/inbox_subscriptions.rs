@@ -82,7 +82,6 @@ fn message() -> Message {
         created_at: 250,
         auto_reply: false,
         relay: None,
-        relay: None,
     }
 }
 

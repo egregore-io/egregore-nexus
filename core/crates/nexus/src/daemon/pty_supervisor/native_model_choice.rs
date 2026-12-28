@@ -8,6 +8,7 @@ use nexus_harness_antigravity::native::model_selection::{
     discover, ModelCatalog, Selection, CONFIRMATION_SOURCE,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,7 @@ impl SwitchPhase {
 #[derive(Default)]
 pub(super) struct NativeModelChoice {
     discovery: tokio::sync::OnceCell<Option<ModelCatalog>>,
+    discovery_in_flight: AtomicBool,
     state: Mutex<Switch>,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -67,6 +69,38 @@ impl NativeModelChoice {
         if let Some(cb) = self.on_change.lock().unwrap().clone() {
             cb();
         }
+    }
+
+    pub(super) fn cached_catalog(&self) -> Option<&ModelCatalog> {
+        self.discovery.get().and_then(Option::as_ref)
+    }
+
+    pub(super) fn trigger_background_catalog_discovery(self: &Arc<Self>) {
+        if self.discovery.get().is_some() {
+            return;
+        }
+        if self
+            .discovery_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.discovery_in_flight.store(false, Ordering::Release);
+            return;
+        };
+        let this = Arc::clone(self);
+        handle.spawn(async move {
+            struct DiscoveryInFlightGuard(Arc<NativeModelChoice>);
+            impl Drop for DiscoveryInFlightGuard {
+                fn drop(&mut self) {
+                    self.0.discovery_in_flight.store(false, Ordering::Release);
+                }
+            }
+            let _guard = DiscoveryInFlightGuard(Arc::clone(&this));
+            let _ = this.catalog().await;
+        });
     }
 
     pub(super) async fn catalog(&self) -> Option<&ModelCatalog> {

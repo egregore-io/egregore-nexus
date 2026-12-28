@@ -5,7 +5,7 @@ use libsql::params;
 
 use nexus_common::NexusError;
 use nexus_contracts::enums::Scope;
-use nexus_contracts::ids::{MessageId, ProjectId, ThreadId, TopicId};
+use nexus_contracts::ids::{AgentId, MessageId, ProjectId, ThreadId, TopicId};
 use nexus_contracts::message::{Message, Provenance};
 use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, Kind};
 
@@ -140,6 +140,52 @@ impl<'a> Messages<'a> {
         Ok(msg.id.clone())
     }
 
+    /// Atomically claim the one-time live-event push for a committed message.
+    ///
+    /// Returns `Ok(true)` the first time this `message_id` is claimed, and `Ok(false)` on any
+    /// subsequent attempt (including after an idempotent retry or post-commit recovery). The
+    /// helper table is created lazily in the transport database without bumping `schema_marker`,
+    /// preserving rollback compatibility with older releases.
+    pub async fn claim_committed_message_push(
+        &self,
+        message_id: &MessageId,
+        pushed_at: i64,
+    ) -> Result<bool, NexusError> {
+        let txn = self
+            .store
+            .begin_write_txn("messages.claim_committed_push")
+            .await?;
+        let outcome = async {
+            txn.execute(
+                "CREATE TABLE IF NOT EXISTS committed_message_pushes (\
+                     message_id TEXT PRIMARY KEY,\
+                     pushed_at INTEGER NOT NULL\
+                 )",
+                (),
+            )
+            .await?;
+            let inserted = txn
+                .execute(
+                    "INSERT OR IGNORE INTO committed_message_pushes (message_id, pushed_at) \
+                     VALUES (?1, ?2)",
+                    params![message_id.0.clone(), pushed_at],
+                )
+                .await?;
+            Ok::<bool, NexusError>(inserted > 0)
+        }
+        .await;
+        match outcome {
+            Ok(claimed) => {
+                txn.commit().await?;
+                Ok(claimed)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
     /// Fetch a message by id, scoped to the project. `None` if missing or in another project.
     pub async fn get(&self, project: &str, id: &MessageId) -> Result<Option<Message>, NexusError> {
         let mut rows = self
@@ -157,6 +203,35 @@ impl<'a> Messages<'a> {
             Some(row) => Ok(Some(row_to_message(&row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Fetch the committed post-hook `(body, summary, mention)` for a message by id across
+    /// projects. Used after `send_in_context` so downstream wake/handoff paths observe the
+    /// exact post-hook text and mentions rather than pre-hook input.
+    pub async fn get_committed_content(
+        &self,
+        id: &MessageId,
+    ) -> Result<Option<(String, Option<String>, Vec<String>)>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT body, summary, mention_json FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![id.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        let body = get_text(&row, 0)?;
+        let summary = get_opt_text(&row, 1)?;
+        let mention = get_opt_text(&row, 2)?
+            .map(|raw| serde_json::from_str::<Vec<String>>(&raw))
+            .transpose()
+            .map_err(store_msg)?
+            .unwrap_or_default();
+        Ok(Some((body, summary, mention)))
     }
 
     /// Build the immutable Gateway facts for one already-committed message.
@@ -199,7 +274,7 @@ impl<'a> Messages<'a> {
             .transpose()
             .map_err(store_msg)?
             .unwrap_or_default();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "messageId": message_id,
             "fromName": get_text(&row, 1)?,
             "fromAgentId": get_opt_text(&row, 2)?,
@@ -218,6 +293,10 @@ impl<'a> Messages<'a> {
             "autoReply": auto_reply,
             "mention": mention,
         });
+        drop(rows);
+        if let Some(answers) = self.answers(id).await? {
+            payload["answers"] = answers;
+        }
         let mut effects = vec![GatewayProjectionEffect {
             event_id: format!("message:{message_id}"),
             occurred_at,
@@ -233,6 +312,76 @@ impl<'a> Messages<'a> {
             });
         }
         Ok(effects)
+    }
+
+    /// The messages this one answers, as Nexus found when it accepted it.
+    async fn answers(&self, id: &MessageId) -> Result<Option<serde_json::Value>, NexusError> {
+        if !self.store.has_split_authority() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT answers_json FROM message_answers WHERE message_id = ?1",
+                params![id.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => serde_json::from_str(&get_text(&row, 0)?)
+                .map(Some)
+                .map_err(store_msg),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `id` is part of the conversation between these two, or of this thread.
+    pub async fn is_in_conversation(
+        &self,
+        id: &MessageId,
+        between: Option<(&AgentId, &AgentId)>,
+        thread: Option<&ThreadId>,
+    ) -> Result<bool, NexusError> {
+        let (sources, args) = match (between, thread) {
+            (Some((one, other)), _) => (
+                [
+                    (self.store.conn.clone(), "messages"),
+                    (self.store.identity_conn(), "core_non_thread_messages"),
+                ],
+                [one.0.clone(), other.0.clone()],
+            ),
+            (None, Some(thread)) => (
+                [
+                    (self.store.conn.clone(), "messages"),
+                    (self.store.identity_conn(), "core_thread_messages"),
+                ],
+                [thread.0.clone(), String::new()],
+            ),
+            (None, None) => return Ok(false),
+        };
+        let condition = if between.is_some() {
+            "kind = 'dm' AND ((from_agent_id = ?2 AND to_agent_id = ?3)
+              OR (from_agent_id = ?3 AND to_agent_id = ?2))"
+        } else {
+            "thread_id = ?2 AND ?3 = ''"
+        };
+        for (conn, table) in sources {
+            if table != "messages" && !self.store.has_split_authority() {
+                continue;
+            }
+            let mut rows = conn
+                .query(
+                    &format!("SELECT 1 FROM {table} WHERE message_id = ?1 AND {condition}"),
+                    params![id.0.clone(), args[0].clone(), args[1].clone()],
+                )
+                .await
+                .map_err(store_err)?;
+            if rows.next().await.map_err(store_err)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Map a row whose message columns start at index 1 (used by joined queries that select an
@@ -344,23 +493,59 @@ impl<'a> Messages<'a> {
         )
         .await
     }
+
+    /// Keyset-paginated read of durable thread history (`kind = 'thread'`) in `nexus.db`
+    /// (`core_thread_messages`), sharing the same filter/search/keyset engine.
+    pub async fn page_durable_thread_messages(
+        &self,
+        query: &LocalMessagePageQuery,
+    ) -> Result<Vec<LocalMessageRow>, NexusError> {
+        query_local_message_rows(
+            &self.store.identity_conn(),
+            "core_thread_messages",
+            "provenance_json",
+            query,
+        )
+        .await
+    }
 }
 
-fn push_in_clause(
-    clauses: &mut Vec<String>,
+fn push_actor_side_expr(
     args: &mut Vec<libsql::Value>,
-    values: &[String],
-    build_expr: impl Fn(&str) -> String,
-) {
-    if values.is_empty() {
-        return;
+    name_col: &str,
+    id_col: &str,
+    proven_agent_id: Option<&str>,
+    legacy_keys: &[String],
+) -> Option<String> {
+    if let Some(pid) = proven_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(libsql::Value::Text(pid.to_string()));
+        let pid_ph = format!("?{}", args.len());
+        if legacy_keys.is_empty() {
+            Some(format!("{id_col} = {pid_ph}"))
+        } else {
+            let mut key_ph = Vec::with_capacity(legacy_keys.len());
+            for v in legacy_keys {
+                args.push(libsql::Value::Text(v.clone()));
+                key_ph.push(format!("?{}", args.len()));
+            }
+            let key_list = key_ph.join(", ");
+            Some(format!(
+                "({id_col} = {pid_ph} OR (({id_col} IS NULL OR {id_col} = '') AND {name_col} IN ({key_list})))"
+            ))
+        }
+    } else if !legacy_keys.is_empty() {
+        let mut key_ph = Vec::with_capacity(legacy_keys.len());
+        for v in legacy_keys {
+            args.push(libsql::Value::Text(v.clone()));
+            key_ph.push(format!("?{}", args.len()));
+        }
+        let key_list = key_ph.join(", ");
+        Some(format!(
+            "({name_col} IN ({key_list}) OR {id_col} IN ({key_list}))"
+        ))
+    } else {
+        None
     }
-    let mut placeholders = Vec::with_capacity(values.len());
-    for v in values {
-        args.push(libsql::Value::Text(v.clone()));
-        placeholders.push(format!("?{}", args.len()));
-    }
-    clauses.push(build_expr(&placeholders.join(", ")));
 }
 
 fn collect_actor_keys(primary: Option<&str>, aliases: &[String]) -> Vec<String> {
@@ -421,56 +606,103 @@ async fn query_local_message_rows(
         clauses.push(format!("project = ?{}", args.len()));
     }
 
+    let p_aid = query
+        .participant_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let q_aid = query
+        .peer_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let p_keys = collect_actor_keys(query.participant.as_deref(), &query.participant_aliases);
     let q_keys = collect_actor_keys(query.peer.as_deref(), &query.peer_aliases);
-    match (!p_keys.is_empty(), !q_keys.is_empty()) {
+    let p_has = p_aid.is_some() || !p_keys.is_empty();
+    let q_has = q_aid.is_some() || !q_keys.is_empty();
+    match (p_has, q_has) {
         (true, true) => {
-            let mut p_ph = Vec::with_capacity(p_keys.len());
-            for v in &p_keys {
-                args.push(libsql::Value::Text(v.clone()));
-                p_ph.push(format!("?{}", args.len()));
-            }
-            let mut q_ph = Vec::with_capacity(q_keys.len());
-            for v in &q_keys {
-                args.push(libsql::Value::Text(v.clone()));
-                q_ph.push(format!("?{}", args.len()));
-            }
-            let p_list = p_ph.join(", ");
-            let q_list = q_ph.join(", ");
-            clauses.push(format!(
-                "(((from_name IN ({p_list}) OR from_agent_id IN ({p_list})) AND (to_name IN ({q_list}) OR to_agent_id IN ({q_list}))) \
-                  OR ((from_name IN ({q_list}) OR from_agent_id IN ({q_list})) AND (to_name IN ({p_list}) OR to_agent_id IN ({p_list}))))"
-            ));
+            let p_from = push_actor_side_expr(
+                &mut args,
+                "from_name",
+                "from_agent_id",
+                p_aid,
+                &p_keys,
+            )
+            .expect("p_has");
+            let q_to =
+                push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
+                    .expect("q_has");
+            let q_from = push_actor_side_expr(
+                &mut args,
+                "from_name",
+                "from_agent_id",
+                q_aid,
+                &q_keys,
+            )
+            .expect("q_has");
+            let p_to =
+                push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+                    .expect("p_has");
+            clauses.push(format!("(({p_from} AND {q_to}) OR ({q_from} AND {p_to}))"));
         }
         (true, false) => {
-            push_in_clause(&mut clauses, &mut args, &p_keys, |list| {
-                format!(
-                    "(from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
-                )
-            });
+            let p_from = push_actor_side_expr(
+                &mut args,
+                "from_name",
+                "from_agent_id",
+                p_aid,
+                &p_keys,
+            )
+            .expect("p_has");
+            let p_to =
+                push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+                    .expect("p_has");
+            clauses.push(format!("({p_from} OR {p_to})"));
         }
         (false, true) => {
-            push_in_clause(&mut clauses, &mut args, &q_keys, |list| {
-                format!(
-                    "(from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
-                )
-            });
+            let q_from = push_actor_side_expr(
+                &mut args,
+                "from_name",
+                "from_agent_id",
+                q_aid,
+                &q_keys,
+            )
+            .expect("q_has");
+            let q_to =
+                push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
+                    .expect("q_has");
+            clauses.push(format!("({q_from} OR {q_to})"));
         }
         (false, false) => {}
     }
 
+    let vis_aid = query
+        .visibility_participant_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let vis_keys = collect_actor_keys(
         query.visibility_participant.as_deref(),
         &query.visibility_participant_aliases,
     );
     if query.exclude_dms {
         clauses.push("kind != 'dm'".to_string());
-    } else if !vis_keys.is_empty() {
-        push_in_clause(&mut clauses, &mut args, &vis_keys, |list| {
-            format!(
-                "(kind != 'dm' OR from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
-            )
-        });
+    } else if vis_aid.is_some() || !vis_keys.is_empty() {
+        let v_from = push_actor_side_expr(
+            &mut args,
+            "from_name",
+            "from_agent_id",
+            vis_aid,
+            &vis_keys,
+        )
+        .expect("vis_has");
+        let v_to =
+            push_actor_side_expr(&mut args, "to_name", "to_agent_id", vis_aid, &vis_keys)
+                .expect("vis_has");
+        clauses.push(format!(
+            "(kind NOT IN ('dm', 'notification') OR {v_from} OR {v_to})"
+        ));
     }
 
     if let Some(ref search) = query.search {
@@ -569,10 +801,13 @@ pub struct LocalMessagePageQuery {
     pub thread_id: Option<String>,
     pub project: Option<String>,
     pub participant: Option<String>,
+    pub participant_agent_id: Option<String>,
     pub participant_aliases: Vec<String>,
     pub peer: Option<String>,
+    pub peer_agent_id: Option<String>,
     pub peer_aliases: Vec<String>,
     pub visibility_participant: Option<String>,
+    pub visibility_participant_agent_id: Option<String>,
     pub visibility_participant_aliases: Vec<String>,
     pub exclude_dms: bool,
     pub search: Option<String>,

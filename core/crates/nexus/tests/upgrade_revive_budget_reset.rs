@@ -186,9 +186,9 @@ async fn upgraded_daemon_boot_resets_transient_failed_revive_budget_and_resumes_
     let store = Arc::new(daemon.compatibility_store());
     let cfg = revive_config();
 
-    let (aid_tr, sid_tr) = ("a_t1932_transient", "s_t1932_transient");
-    let (aid_nt, sid_nt) = ("a_t1932_nontransient", "s_t1932_nontransient");
-    let (aid_st, sid_st) = ("a_t1932_stopped", "s_t1932_stopped");
+    let (aid_tr, sid_tr) = ("a_revive_transient", "s_revive_transient");
+    let (aid_nt, sid_nt) = ("a_revive_nontransient", "s_revive_nontransient");
+    let (aid_st, sid_st) = ("a_revive_stopped", "s_revive_stopped");
 
     seed_acp_agent(&store, aid_tr, "transient-agent", sid_tr).await;
     seed_acp_agent(&store, aid_nt, "nontransient-agent", sid_nt).await;

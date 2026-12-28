@@ -3,6 +3,8 @@
 //! Gateway evaluates these contracts only at canonical Message Post boundaries. Agent-session
 //! updates and token streams deliberately do not use them.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
@@ -80,6 +82,9 @@ pub struct HookMessage {
     #[typeshare(serialized_as = "Record<string, unknown>")]
     #[serde(default)]
     pub metadata: serde_json::Map<String, serde_json::Value>,
+    /// The messages this one answers, when it is a reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<MessageId>,
 }
 
 /// Compact, signed execution provenance attached by Gateway after validating hook output.
@@ -147,7 +152,7 @@ pub struct HookAfterReceiptResult {
 
 /// Hook capability advertised by the local Gateway during stream negotiation.
 #[typeshare]
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayHookCapabilities {
     pub protocol_version: u32,
@@ -158,6 +163,15 @@ pub struct GatewayHookCapabilities {
     /// `Some(active)` lets the daemon bypass round-trips for supported events with zero hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_events: Option<Vec<String>>,
+    /// Subset of `events` with at least one enabled hook configured to fail closed (`on_failure = "reject"`).
+    /// When present and an event is listed, attempted evaluations fail closed on timeout,
+    /// disconnect, or backpressure even in `HookGatewayMode::Optional`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_closed_events: Option<Vec<String>>,
+    /// Per-event evaluation budget in milliseconds derived from enabled hook `timeout_ms` values.
+    #[typeshare(serialized_as = "Option<Record<string, number>>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_timeouts_ms: Option<BTreeMap<String, u32>>,
 }
 
 /// Distinct origin conversation that triggered a daemon auto-reply evaluation.

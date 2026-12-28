@@ -963,3 +963,39 @@ async fn agent_avatar_metadata_validates_identicon_and_bounded_raster_images() {
         .unwrap();
     assert!(cleared.metadata.get("avatar").is_none());
 }
+
+#[tokio::test]
+async fn thread_metadata_refuses_ambiguous_id_vs_name_collision() {
+    let store = migrated().await;
+    store
+        .conn
+        .execute(
+            "INSERT INTO threads (thread_id, project, name, created_at) VALUES (?1, 'nexus', ?2, 1000)",
+            libsql::params!["th_collide", "alpha"],
+        )
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO threads (thread_id, project, name, created_at) VALUES (?1, 'nexus', ?2, 1001)",
+            libsql::params!["th_other", "th_collide"],
+        )
+        .await
+        .unwrap();
+
+    let repo = Metadata::new(&store);
+    let err = repo
+        .set(
+            "nexus",
+            MetadataEntity::Thread,
+            "th_collide",
+            &serde_json::json!({ "owner": "ambiguous" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, NexusError::Ambiguous(_)),
+        "expected Ambiguous when untyped identifier matches one thread's id and another's name, got: {err:?}"
+    );
+}

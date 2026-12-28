@@ -5,12 +5,23 @@ harness_conformance!(ClaudeHarness);
 
 #[test]
 fn claude_slash_commands_inject_verbatim() {
-    let command = SlashCommand::parse("/compact").expect("slash command");
+    let command = SlashCommand::parse("/clear").expect("slash command");
     let action = ClaudeHarness
         .translate_slash_command(&command)
-        .expect("claude should accept slash commands verbatim");
+        .expect("claude should accept non-native slash commands verbatim");
 
     assert_eq!(action, SlashCommandAction::InjectVerbatim);
+}
+
+#[test]
+fn claude_compact_maps_to_native_action() {
+    for raw in ["/compact", "/compact keep auth decisions"] {
+        let command = SlashCommand::parse(raw).expect("slash command");
+        let action = ClaudeHarness
+            .translate_slash_command(&command)
+            .expect("claude should map /compact to native compact");
+        assert_eq!(action, SlashCommandAction::NativeCompact);
+    }
 }
 
 #[test]

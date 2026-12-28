@@ -235,6 +235,14 @@ const customEvent = (name: string, value: unknown): BaseEvent =>
 
 // --- helpers ----------------------------------------------------------------
 
+/** Other ids of the same item, beside the id it was given out with first. */
+const withAliases = (event: BaseEvent, data: Record<string, unknown>): BaseEvent => {
+  const aliases = Array.isArray(data.aliases)
+    ? data.aliases.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  return aliases.length > 0 ? ({ ...event, aliases } as BaseEvent) : event;
+};
+
 const asRecord = (v: unknown): Record<string, unknown> =>
   typeof v === "object" && v !== null ? (v as Record<string, unknown>) : {};
 
@@ -277,6 +285,11 @@ function userInputMetadata(data: Record<string, unknown>): Record<string, unknow
   if (harness) metadata.harness = harness;
   const runtimeId = str(data.runtimeId) ?? str(data.runtime_id);
   if (runtimeId) metadata.runtimeId = runtimeId;
+  const turnOrigin = str(data.turnOrigin) ?? str(data.turn_origin);
+  if (turnOrigin) metadata.turnOrigin = turnOrigin;
+  if (data.isMeta === true || data.is_meta === true) metadata.isMeta = true;
+  const wakeupSource = str(data.wakeupSource) ?? str(data.wakeup_source);
+  if (wakeupSource) metadata.wakeupSource = wakeupSource;
   return metadata;
 }
 
@@ -286,10 +299,40 @@ function streamEventId(data: Record<string, unknown>): number | undefined {
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+function positiveInt(raw: unknown): number | undefined {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+function nonEmptyStr(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
 function withStreamEventId(events: BaseEvent[], data: Record<string, unknown>): BaseEvent[] {
   const id = streamEventId(data);
-  if (id === undefined) return events;
-  return events.map((ev) => ({ ...(ev as Record<string, unknown>), streamEventId: id }) as unknown as BaseEvent);
+  const stepNumber = positiveInt(data.stepNumber ?? data.step_number);
+  const stepId = nonEmptyStr(data.stepId ?? data.step_id);
+  const turnId = nonEmptyStr(data.turnId ?? data.turn_id);
+  const helperId = nonEmptyStr(data.helperId ?? data.helper_id);
+  const parentTurnId = nonEmptyStr(data.parentTurnId ?? data.parent_turn_id);
+  if (
+    id === undefined &&
+    stepNumber === undefined &&
+    stepId === undefined &&
+    turnId === undefined &&
+    helperId === undefined &&
+    parentTurnId === undefined
+  ) {
+    return events;
+  }
+  const extra: Record<string, unknown> = {};
+  if (id !== undefined) extra.streamEventId = id;
+  if (stepNumber !== undefined) extra.stepNumber = stepNumber;
+  if (stepId !== undefined) extra.stepId = stepId;
+  if (turnId !== undefined) extra.turnId = turnId;
+  if (helperId !== undefined) extra.helperId = helperId;
+  if (parentTurnId !== undefined) extra.parentTurnId = parentTurnId;
+  return events.map((ev) => ({ ...(ev as Record<string, unknown>), ...extra }) as unknown as BaseEvent);
 }
 
 /** Non-crashing guard id for pre-cutover rows that predate producer-stamped IDs. */
@@ -403,6 +446,16 @@ export function acpToAguiEvents(
         // never cut an open streaming text/reasoning block.
         break;
       }
+      if (ev.kind === "text" && Array.isArray(data.aliases) && !str(data.text)) {
+        // A later copy of an answer that is already out: the same id, its own ids beside it, and
+        // no text, because the text went out with the first copy.
+        const messageId = str(data.itemId)?.trim();
+        if (messageId) {
+          if (b.openChannel) endOpenChannel(b, out);
+          out.push(withAliases(textStart(messageId, createdAt), data), textEnd(messageId, createdAt));
+        }
+        break;
+      }
       const channel: OpenChannel = ev.kind === "text" ? "text" : "reasoning";
       const rawItemId = str(data.itemId) ?? str(data.item_id);
       const itemId = rawItemId && rawItemId.trim().length > 0 ? rawItemId.trim() : null;
@@ -422,7 +475,7 @@ export function acpToAguiEvents(
         b.messageBlockId = itemId === null ? blockId ?? null : null;
         out.push(
           channel === "text"
-            ? textStart(messageId, createdAt)
+            ? withAliases(textStart(messageId, createdAt), data)
             : reasoningStart(messageId, createdAt),
         );
       }
@@ -466,7 +519,7 @@ export function acpToAguiEvents(
         // (for ACP harnesses it is the whole command line) and only a fallback here.
         const name = str(data.tool) ?? str(data.title) ?? str(data.kind) ?? "tool";
         b.openToolIds.add(id);
-        out.push(toolStart(id, name, createdAt));
+        out.push(withAliases(toolStart(id, name, createdAt), data));
       }
 
       // Structured args (`input`, an object) → ARGS, stringified exactly ONCE — the
@@ -601,7 +654,7 @@ export function acpToAguiEvents(
       }
       const metadata = userInputMetadata(data);
       out.push(
-        { ...(userStart(messageId, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        withAliases({ ...(userStart(messageId, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent, data),
         { ...(textContent(messageId, text, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
         { ...(textEnd(messageId, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
       );

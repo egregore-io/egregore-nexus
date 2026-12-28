@@ -11,6 +11,7 @@ import { handleMemberEvents } from "./stream/memberEvents";
 import { GatewayChangeBus } from "./store/changeBus";
 import { makeDispatch } from "./httpApi/v1/$";
 import { migrateGatewayStore } from "./store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "./store/tests/durableTestSchema";
 import { issueBearerToken } from "./identity/bearer";
 import { mintCredential } from "./identity/credentials";
 import { classifyTunnelHttpRoute } from "./remote/tunnelProtocol";
@@ -187,26 +188,25 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
     // Isolated in-memory Gateway DB (never touches ~/.nexus/gateway.db).
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     cleanups.push(() => db.close());
 
     const harnesses = ["codex", "agy", "claude", "opencode"] as const;
     const now = Date.now();
     for (const h of harnesses) {
-      await db.execute({
-        sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-              VALUES (?, ?, 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', ?)`,
-        args: [`a_guard_${h}`, h, now],
+      await seedTestIdentity(db, {
+        agentId: `a_guard_${h}`, name: h, owner: "owner", role: "agent", tier: "agent",
+        metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: now,
       });
-      await db.execute({
-        sql: `INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-              VALUES (?, ?, ?, ?, 'headless', 'online', ?)`,
-        args: [`s_guard_${h}`, `a_guard_${h}`, `s_guard_${h}`, h, now],
+      await seedTestRuntime(db, {
+        runtimeId: `s_guard_${h}`, agentId: `a_guard_${h}`, sessionId: `s_guard_${h}`,
+        harness: h, mode: "headless", status: "online", updatedAt: now,
       });
     }
 
     // Enable remote access policy so enrolled phone devices authenticate through the real T-1234 verifier.
     await db.execute({
-      sql: `INSERT OR REPLACE INTO remote_access_policy (id, enabled, policy_revision, updated_at)
+      sql: `INSERT OR REPLACE INTO gateway_remote_access_policy (id, enabled, policy_revision, updated_at)
             VALUES (1, 1, 1, ?)`,
       args: [now],
     });
@@ -222,18 +222,18 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
     const phoneToken = "nx_dev_phone_e2e_guard_token_1234567890";
     const phoneHash = createHash("sha256").update(phoneToken).digest("hex");
     await db.execute({
-      sql: `INSERT INTO owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, resources_json, operate_expires_at, approved_at, created_at)
-            VALUES ('dev_phone', 'Owner Phone', 'phone', 'ed25519', 'AAAA', 1, 'device', 'active', 1, ?, ?, ?, ?)`,
+      sql: `INSERT INTO gateway_owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, last_synced_grant_revision, resources_json, operate_expires_at, approved_at, created_at)
+            VALUES ('dev_phone', 'Owner Phone', 'phone', 'ed25519', 'AAAA', 1, 'device', 'active', 1, 1, ?, ?, ?, ?)`,
       args: [resourcesJson, now + 3_600_000, now, now],
     });
     for (const scope of ["read", "message", "operate"]) {
       await db.execute({
-        sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_phone', ?, ?, ?)`,
+        sql: `INSERT INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_phone', ?, ?, ?)`,
         args: [scope, now, now],
       });
     }
     await db.execute({
-      sql: `INSERT INTO device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+      sql: `INSERT INTO gateway_device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
             VALUES ('ds_phone', ?, 'dev_phone', 1, 1, ?, ?, ?, ?)`,
       args: [phoneHash, now + 3_600_000, now, now, now],
     });
@@ -250,16 +250,16 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
     const roToken = "nx_dev_ro_e2e_guard_token_1234567890";
     const roHash = createHash("sha256").update(roToken).digest("hex");
     await db.execute({
-      sql: `INSERT INTO owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, resources_json, approved_at, created_at)
-            VALUES ('dev_ro', 'Read Only', 'phone', 'ed25519', 'BBBB', 1, 'device', 'active', 1, ?, ?, ?)`,
+      sql: `INSERT INTO gateway_owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, last_synced_grant_revision, resources_json, approved_at, created_at)
+            VALUES ('dev_ro', 'Read Only', 'phone', 'ed25519', 'BBBB', 1, 'device', 'active', 1, 1, ?, ?, ?)`,
       args: [resourcesJson, now, now],
     });
     await db.execute({
-      sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_ro', 'read', ?, ?)`,
+      sql: `INSERT INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_ro', 'read', ?, ?)`,
       args: [now, now],
     });
     await db.execute({
-      sql: `INSERT INTO device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+      sql: `INSERT INTO gateway_device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
             VALUES ('ds_ro', ?, 'dev_ro', 1, 1, ?, ?, ?, ?)`,
       args: [roHash, now + 3_600_000, now, now, now],
     });
@@ -465,8 +465,8 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
     const restrictedToken = "nx_dev_restricted_e2e_guard_1234567890";
     const restrictedHash = createHash("sha256").update(restrictedToken).digest("hex");
     await db.execute({
-      sql: `INSERT INTO owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, resources_json, approved_at, created_at)
-            VALUES ('dev_restricted', 'Scoped Phone', 'phone', 'ed25519', 'CCCC', 1, 'device', 'active', 1, ?, ?, ?)`,
+      sql: `INSERT INTO gateway_owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, last_synced_grant_revision, resources_json, approved_at, created_at)
+            VALUES ('dev_restricted', 'Scoped Phone', 'phone', 'ed25519', 'CCCC', 1, 'device', 'active', 1, 1, ?, ?, ?)`,
       args: [
         JSON.stringify({
           agentIds: ["a_guard_opencode"],
@@ -480,11 +480,11 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
       ],
     });
     await db.execute({
-      sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_restricted', 'read', ?, ?)`,
+      sql: `INSERT INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_restricted', 'read', ?, ?)`,
       args: [now, now],
     });
     await db.execute({
-      sql: `INSERT INTO device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+      sql: `INSERT INTO gateway_device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
             VALUES ('ds_restricted', ?, 'dev_restricted', 1, 1, ?, ?, ?, ?)`,
       args: [restrictedHash, now + 3_600_000, now, now, now],
     });

@@ -345,6 +345,12 @@ async fn product_history_tables_exist_in_neither_daemon_store() {
     assert!(table_exists(daemon.identity(), "identity_sessions").await);
     assert!(table_exists(daemon.identity(), "delivery_obligations").await);
     assert!(table_exists(daemon.transport(), "live_sessions").await);
+    assert!(table_exists(daemon.transport(), "agent_session_turns").await);
+    assert!(table_exists(daemon.transport(), "agent_session_messages").await);
+    assert!(table_exists(daemon.transport(), "agent_session_stream_cursors").await);
+    assert!(!table_exists(daemon.identity(), "agent_session_turns").await);
+    assert!(!table_exists(daemon.identity(), "agent_session_messages").await);
+    assert!(!table_exists(daemon.identity(), "agent_session_stream_cursors").await);
 
     drop(daemon);
     let _ = std::fs::remove_file(&path);

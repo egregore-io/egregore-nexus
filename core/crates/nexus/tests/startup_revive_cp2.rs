@@ -655,6 +655,8 @@ async fn pending_mail_overlap_and_tmux_default_removal_invariants() {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     assert_eq!(hermes_req.resolved_backend(None), "pty");
     let explicit_tmux = SpawnRequest {
@@ -1215,6 +1217,8 @@ async fn exhausted_crash_loop_retires_witness_and_never_recaptures_with_mirrors(
                 backend: None,
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "proj",
             Some(&admin_caller("proj")),
@@ -1888,6 +1892,8 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
                         backend: None,
                         auto_reply: None,
                         launch_config: None,
+                        model: None,
+                        effort: None,
                     },
                     "proj",
                     Some(&admin_caller("proj")),
@@ -2174,6 +2180,8 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
                     backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2296,6 +2304,8 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
             backend: None,
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
         let err = state
             .launch_agent(req.clone(), "proj", Some(&admin_caller("proj")))
@@ -2389,6 +2399,8 @@ async fn n4_launch_tail_never_erases_newer_operator_stop_with_normal_and_clear_f
                     backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2559,6 +2571,8 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
                     backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2680,6 +2694,8 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
                     backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "proj",
                 Some(&admin_caller("proj")),
@@ -2785,6 +2801,8 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
             backend: None,
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
         let err = state
             .launch_agent(req.clone(), "proj", Some(&admin_caller("proj")))
@@ -3197,6 +3215,8 @@ async fn explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_reset
                     initial_prompt: None, resume: None, harness_args: Vec::new(), headless: true, backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 }, "proj", Some(&admin_caller("proj"))).await
             }));
             wait_for(Duration::from_secs(2), || async { probe.spawns.load(Ordering::SeqCst) == 1 }).await;

@@ -61,6 +61,369 @@ fn skill_md_contains_required_content() {
 }
 
 #[test]
+fn merge_codex_home_skills_delivers_extra_skills_and_preserves_user_skill() {
+    let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::clear();
+    let nexus_home = temp_dir("merge-extra-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
+
+    let real_codex = temp_dir("merge-extra-real");
+    let extra = temp_dir("merge-extra-src");
+    let extra_pages = extra.join("lens-pages");
+    let extra_mockups = extra.join("lens-mockups");
+    std::fs::create_dir_all(&extra_pages).unwrap();
+    std::fs::create_dir_all(&extra_mockups).unwrap();
+    let synthetic = temp_dir("merge-extra-synth");
+
+    // Pre-existing unmanaged skill folder must never be deleted or overwritten.
+    let unmanaged = synthetic.join("skills/hand-placed");
+    std::fs::create_dir_all(&unmanaged).unwrap();
+    std::fs::write(unmanaged.join("SKILL.md"), "keep-me").unwrap();
+
+    // Relaunch 1: extra v1 -> reads v1.
+    std::fs::write(extra_pages.join("SKILL.md"), "v1").unwrap();
+    std::fs::write(extra_mockups.join("SKILL.md"), "bundled-ok").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "v1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-mockups/SKILL.md")).unwrap(),
+        "bundled-ok"
+    );
+
+    // Relaunch 2: extra updated to v2 on SAME home -> reads v2.
+    std::fs::write(extra_pages.join("SKILL.md"), "v2").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "v2"
+    );
+
+    // Relaunch 3: user adds override on SAME home -> user wins over v2.
+    let user_pages = real_codex.join("skills/lens-pages");
+    std::fs::create_dir_all(&user_pages).unwrap();
+    std::fs::write(user_pages.join("SKILL.md"), "user-wins").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "user-wins"
+    );
+
+    // Relaunch 4: user removes override and extra disables lens-pages -> managed copy removed; unmanaged kept.
+    std::fs::remove_dir_all(&user_pages).unwrap();
+    std::fs::remove_dir_all(&extra_pages).unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert!(!synthetic.join("skills/lens-pages").exists());
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/hand-placed/SKILL.md")).unwrap(),
+        "keep-me"
+    );
+
+    // Also verify default platform merge_codex_home_skills on reused home.
+    std::fs::create_dir_all(&extra_pages).unwrap();
+    std::fs::write(extra_pages.join("SKILL.md"), "platform-v1").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "platform-v1"
+    );
+    std::fs::write(extra_pages.join("SKILL.md"), "platform-v2").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills(
+        &synthetic,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(synthetic.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "platform-v2"
+    );
+
+    // Replace/edit preservation (copy path): move managed copy aside, write personal file, relaunch with no extras -> preserved.
+    let copy_synth = temp_dir("merge-copy-preserve");
+    std::fs::write(extra_pages.join("SKILL.md"), "managed-copy-v1").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &copy_synth,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    let moved_copy = copy_synth.join("moved-copy");
+    std::fs::rename(copy_synth.join("skills/lens-pages"), &moved_copy).unwrap();
+    std::fs::create_dir_all(copy_synth.join("skills/lens-pages")).unwrap();
+    std::fs::write(copy_synth.join("skills/lens-pages/SKILL.md"), "personal-replacement").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(&copy_synth, Some(&real_codex), &[])
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(copy_synth.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "personal-replacement"
+    );
+
+    // In-place edit preservation (copy path): edit managed copy directly, relaunch with no extras -> preserved.
+    let edit_synth = temp_dir("merge-copy-edit");
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &edit_synth,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    std::fs::write(edit_synth.join("skills/lens-pages/SKILL.md"), "personal-edit").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(&edit_synth, Some(&real_codex), &[])
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(edit_synth.join("skills/lens-pages/SKILL.md")).unwrap(),
+        "personal-edit"
+    );
+
+    // Extra file preservation (copy path): add a personal note file inside managed copy -> preserved.
+    let note_synth = temp_dir("merge-copy-note");
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(
+        &note_synth,
+        Some(&real_codex),
+        &[extra.as_path()],
+    )
+    .unwrap();
+    std::fs::write(note_synth.join("skills/lens-pages/notes.txt"), "keep-note").unwrap();
+    nexus_harness_codex::skill::merge_codex_home_skills_copy(&note_synth, Some(&real_codex), &[])
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(note_synth.join("skills/lens-pages/notes.txt")).unwrap(),
+        "keep-note"
+    );
+
+    // Replace/retarget preservation (link path on Unix): move link aside, create personal dir, relaunch with no extras -> preserved.
+    #[cfg(unix)]
+    {
+        let link_synth = temp_dir("merge-link-preserve");
+        nexus_harness_codex::skill::merge_codex_home_skills(
+            &link_synth,
+            Some(&real_codex),
+            &[extra.as_path()],
+        )
+        .unwrap();
+        let moved_link = link_synth.join("moved-link");
+        std::fs::rename(link_synth.join("skills/lens-pages"), &moved_link).unwrap();
+        std::fs::create_dir_all(link_synth.join("skills/lens-pages")).unwrap();
+        std::fs::write(link_synth.join("skills/lens-pages/SKILL.md"), "personal-dir-over-link")
+            .unwrap();
+        nexus_harness_codex::skill::merge_codex_home_skills(&link_synth, Some(&real_codex), &[])
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(link_synth.join("skills/lens-pages/SKILL.md")).unwrap(),
+            "personal-dir-over-link"
+        );
+
+        // Retargeted symlink preservation (link path).
+        let retarget_synth = temp_dir("merge-link-retarget");
+        let personal_target = temp_dir("merge-link-personal-target");
+        std::fs::write(personal_target.join("SKILL.md"), "personal-link-target").unwrap();
+        nexus_harness_codex::skill::merge_codex_home_skills(
+            &retarget_synth,
+            Some(&real_codex),
+            &[extra.as_path()],
+        )
+        .unwrap();
+        std::fs::remove_file(retarget_synth.join("skills/lens-pages")).unwrap();
+        std::os::unix::fs::symlink(&personal_target, retarget_synth.join("skills/lens-pages"))
+            .unwrap();
+        nexus_harness_codex::skill::merge_codex_home_skills(
+            &retarget_synth,
+            Some(&real_codex),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(retarget_synth.join("skills/lens-pages/SKILL.md")).unwrap(),
+            "personal-link-target"
+        );
+
+        let _ = std::fs::remove_dir_all(&link_synth);
+        let _ = std::fs::remove_dir_all(&retarget_synth);
+        let _ = std::fs::remove_dir_all(&personal_target);
+    }
+
+    let _ = std::fs::remove_dir_all(&copy_synth);
+    let _ = std::fs::remove_dir_all(&edit_synth);
+    let _ = std::fs::remove_dir_all(&note_synth);
+    let _ = std::fs::remove_dir_all(&nexus_home);
+    let _ = std::fs::remove_dir_all(&real_codex);
+    let _ = std::fs::remove_dir_all(&extra);
+    let _ = std::fs::remove_dir_all(&synthetic);
+}
+
+#[test]
+fn merge_codex_home_skills_tracks_and_preserves_all_sources_copy_and_link() {
+    let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::clear();
+    let nexus_home = temp_dir("merge-matrix-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
+
+    type MergeFn = fn(&std::path::Path, Option<&std::path::Path>, &[&std::path::Path]) -> std::io::Result<()>;
+    let mut modes: Vec<(&str, MergeFn)> = vec![(
+        "copy",
+        nexus_harness_codex::skill::merge_codex_home_skills_copy,
+    )];
+    #[cfg(unix)]
+    modes.push(("link", nexus_harness_codex::skill::merge_codex_home_skills));
+
+    for (mode_name, merge_fn) in modes {
+        for source_kind in ["user", "shared", "extra"] {
+            let skill_name = if source_kind == "shared" {
+                "nexus-bus"
+            } else {
+                "lens-pages"
+            };
+            let real_codex = temp_dir(&format!("mx-real-{mode_name}-{source_kind}"));
+            let extra = temp_dir(&format!("mx-extra-{mode_name}-{source_kind}"));
+            let shared_root = shared_skills_dir();
+            let _ = std::fs::remove_dir_all(&shared_root);
+            let source_dir = match source_kind {
+                "user" => real_codex.join("skills").join(skill_name),
+                "shared" => shared_root.join(skill_name),
+                _ => extra.join(skill_name),
+            };
+            let run_merge = |synth: &std::path::Path, with_source: bool| {
+                let real_opt = if source_kind == "user" && !with_source {
+                    None
+                } else {
+                    Some(real_codex.as_path())
+                };
+                let extras: Vec<&std::path::Path> = if source_kind == "extra" && with_source {
+                    vec![extra.as_path()]
+                } else {
+                    vec![]
+                };
+                merge_fn(synth, real_opt, &extras).unwrap();
+            };
+
+            // 1. Fresh install -> v1, update -> v2, disable -> removed.
+            let synth = temp_dir(&format!("mx-life-{mode_name}-{source_kind}"));
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("SKILL.md"), "v1").unwrap();
+            run_merge(&synth, true);
+            assert_eq!(
+                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md")).unwrap(),
+                "v1",
+                "{mode_name}/{source_kind} fresh"
+            );
+            std::fs::write(source_dir.join("SKILL.md"), "v2").unwrap();
+            run_merge(&synth, true);
+            assert_eq!(
+                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md")).unwrap(),
+                "v2",
+                "{mode_name}/{source_kind} update"
+            );
+            if source_kind == "shared" {
+                let _ = std::fs::remove_dir_all(&shared_root);
+            }
+            run_merge(&synth, false);
+            assert!(
+                !synth.join("skills").join(skill_name).exists(),
+                "{mode_name}/{source_kind} disable removes unchanged managed entry"
+            );
+
+            // 2. Untracked pre-existing directory with personal notes.txt is preserved.
+            let untracked = temp_dir(&format!("mx-untracked-{mode_name}-{source_kind}"));
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("SKILL.md"), "incoming").unwrap();
+            let dst = untracked.join("skills").join(skill_name);
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::write(dst.join("notes.txt"), "personal-note").unwrap();
+            run_merge(&untracked, true);
+            assert_eq!(
+                std::fs::read_to_string(dst.join("notes.txt")).unwrap(),
+                "personal-note",
+                "{mode_name}/{source_kind} untracked preserved"
+            );
+            assert!(!dst.join("SKILL.md").exists(), "{mode_name}/{source_kind} incoming skipped");
+
+            // 3. Managed entry moved aside and replaced with personal directory -> preserved.
+            let replaced = temp_dir(&format!("mx-replaced-{mode_name}-{source_kind}"));
+            run_merge(&replaced, true);
+            let moved = replaced.join("moved-aside");
+            std::fs::rename(replaced.join("skills").join(skill_name), &moved).unwrap();
+            let rdst = replaced.join("skills").join(skill_name);
+            std::fs::create_dir_all(&rdst).unwrap();
+            std::fs::write(rdst.join("notes.txt"), "personal-replacement").unwrap();
+            if source_kind == "shared" {
+                let _ = std::fs::remove_dir_all(&shared_root);
+            }
+            run_merge(&replaced, false);
+            assert_eq!(
+                std::fs::read_to_string(rdst.join("notes.txt")).unwrap(),
+                "personal-replacement",
+                "{mode_name}/{source_kind} replacement preserved"
+            );
+
+            // 4. Copy edited in place / extra file added, or link retargeted -> preserved.
+            let edited = temp_dir(&format!("mx-edited-{mode_name}-{source_kind}"));
+            std::fs::create_dir_all(&source_dir).unwrap();
+            std::fs::write(source_dir.join("SKILL.md"), "managed-v1").unwrap();
+            run_merge(&edited, true);
+            let edst = edited.join("skills").join(skill_name);
+            if mode_name == "copy" {
+                std::fs::write(edst.join("notes.txt"), "personal-edit").unwrap();
+            } else {
+                #[cfg(unix)]
+                {
+                    let alt = edited.join("personal-target");
+                    std::fs::create_dir_all(&alt).unwrap();
+                    std::fs::write(alt.join("notes.txt"), "personal-edit").unwrap();
+                    std::fs::remove_file(&edst).unwrap();
+                    std::os::unix::fs::symlink(&alt, &edst).unwrap();
+                }
+            }
+            if source_kind == "shared" {
+                let _ = std::fs::remove_dir_all(&shared_root);
+            }
+            run_merge(&edited, false);
+            assert_eq!(
+                std::fs::read_to_string(edst.join("notes.txt")).unwrap(),
+                "personal-edit",
+                "{mode_name}/{source_kind} edited/retargeted preserved"
+            );
+
+            let _ = std::fs::remove_dir_all(&synth);
+            let _ = std::fs::remove_dir_all(&untracked);
+            let _ = std::fs::remove_dir_all(&replaced);
+            let _ = std::fs::remove_dir_all(&edited);
+            let _ = std::fs::remove_dir_all(&real_codex);
+            let _ = std::fs::remove_dir_all(&extra);
+            let _ = std::fs::remove_dir_all(&shared_root);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&nexus_home);
+}
+
+#[test]
 fn preservation_codex_bootstrap_never_writes_user_hooks() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();

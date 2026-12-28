@@ -396,7 +396,7 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
       CREATE VIEW core_shared_runtime_status_v1 AS
       SELECT
         runtime_id, NULL AS session_id, agent_id, harness, mode, backend, status,
-        started_at, updated_at, NULL AS account_ref, NULL AS account_login_handle, model_report_revision,
+        started_at, updated_at, NULL AS account_ref, NULL AS account_login_handle, NULL AS account_login_name, model_report_revision,
         0 AS supervision_revision
       FROM core_runtime_backing;
 

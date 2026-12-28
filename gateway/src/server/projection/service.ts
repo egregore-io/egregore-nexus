@@ -27,7 +27,7 @@ import {
   type GatewayProjectionRetentionConfig,
 } from "../store/config";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
-import { canonicalMemberByTarget } from "../read/canonical";
+import { canonicalMemberByTarget, hasRuntimeAccountLoginNameColumn } from "../read/canonical";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { listProjectedRemoteAgents } from "../peer/store";
 import {
@@ -372,11 +372,11 @@ export class GatewayProjectionService {
   private readonly onDurableEventCommitted?: DurableEventCommittedListener;
   private pumping?: Promise<void>;
   private retryTimer?: ReturnType<typeof setTimeout>;
-  private reconcileTimer?: ReturnType<typeof setInterval>;
   private reconcileRunning?: Promise<ReconcileDurableAgentsResult>;
-  private startupPruneTimer?: ReturnType<typeof setTimeout>;
-  private pruneTimer?: ReturnType<typeof setInterval>;
+  private pruneTimer?: ReturnType<typeof setTimeout>;
   private pruneRunning?: Promise<void>;
+  private retentionDirty = false;
+  private hasSeenBootstrap = false;
   private retentionAgeCursor: PruneScanCursor | null = null;
   private retentionExcessCursor: PruneScanCursor | null = null;
   private readonly yieldResolvers = new Set<() => void>();
@@ -522,6 +522,7 @@ export class GatewayProjectionService {
           if (FLEET_ROSTER_EVENT_KINDS.has(event.kind)) changeBus.publish("fleet-roster");
           if (event.kind === "identity.removed") changeBus.publish("identity-removed");
           for (const key of projectionChangeKeys(event)) changeBus.publish(key);
+          this.markRetentionDirty();
           await publishProjectionPushEvents(this.db, event, this.nowStore).catch(() => undefined);
         }
       },
@@ -643,10 +644,15 @@ export class GatewayProjectionService {
     this.unsubscribe = this.connection.subscribeProjections({
       onFrame: (frame) => {
         if (isBootstrapSnapshotFrame(frame)) {
+          const isReconnect = this.hasSeenBootstrap;
+          this.hasSeenBootstrap = true;
           this.nowStore?.applyBootstrapSnapshot(frame);
           this.changeBus.publish("runtime-snapshots");
           this.changeBus.publish("fleet-roster");
           this.changeBus.publish("runtimes");
+          if (isReconnect && !this.closed && this.fetchDurableAgentIds) {
+            void this.reconcileMembersNow();
+          }
           return;
         }
         const typedFrame = frame as ProjectionFrame;
@@ -696,32 +702,28 @@ export class GatewayProjectionService {
     }
     if (!this.closed && this.fetchDurableAgentIds) {
       await this.reconcileMembersNow();
-      if (!this.closed && this.reconcileIntervalMs > 0) {
-        this.reconcileTimer = setInterval(() => {
-          if (!this.closed) {
-            void this.reconcileMembersNow();
-          }
-        }, this.reconcileIntervalMs);
-        this.reconcileTimer.unref?.();
-      }
     }
-    if (!this.closed && this.retentionEnabled) {
-      this.startupPruneTimer = setTimeout(() => {
-        this.startupPruneTimer = undefined;
-        if (!this.closed) {
-          void this.runRetentionPass();
-        }
-      }, this.startupPruneDelayMs);
-      this.startupPruneTimer.unref?.();
-      if (this.retentionConfig.pruneIntervalMs > 0) {
-        this.pruneTimer = setInterval(() => {
-          if (!this.closed) {
-            void this.runRetentionPass();
-          }
-        }, this.retentionConfig.pruneIntervalMs);
-        this.pruneTimer.unref?.();
-      }
+    if (!this.closed && this.retentionEnabled && this.retentionDirty) {
+      this.scheduleRetentionPrune();
     }
+  }
+
+  private markRetentionDirty(): void {
+    if (!this.retentionEnabled || this.closed) return;
+    this.retentionDirty = true;
+    this.scheduleRetentionPrune();
+  }
+
+  private scheduleRetentionPrune(): void {
+    if (this.closed || !this.retentionEnabled || this.pruneTimer || this.pruneRunning) return;
+    if (this.retentionConfig.pruneIntervalMs <= 0) return;
+    this.pruneTimer = setTimeout(() => {
+      this.pruneTimer = undefined;
+      if (!this.closed && this.retentionDirty) {
+        void this.runRetentionPass();
+      }
+    }, this.retentionConfig.pruneIntervalMs);
+    this.pruneTimer.unref?.();
   }
 
   /** Run one bounded retention + incremental vacuum pass (serialized, non-blocking). */
@@ -732,6 +734,9 @@ export class GatewayProjectionService {
       if (this.pruneRunning === run) {
         this.pruneRunning = undefined;
       }
+      if (!this.closed && this.retentionDirty) {
+        this.scheduleRetentionPrune();
+      }
     });
     this.pruneRunning = run;
     return run;
@@ -739,6 +744,7 @@ export class GatewayProjectionService {
 
   private async executeRetentionPass(): Promise<void> {
     if (this.closed) return;
+    this.retentionDirty = false;
     try {
       const config = this.retentionConfig;
       const isPluginDb = Boolean(getPluginDbAdapterMetadata(this.db));
@@ -1253,6 +1259,10 @@ export class GatewayProjectionService {
 
   private async hydrateNowStoreFromDbFallback(): Promise<void> {
     if (!this.nowStore || this.nowStore.hydrated) return;
+    const hasLoginNameColumn = await hasRuntimeAccountLoginNameColumn(this.db);
+    const accountLoginNameSql = hasLoginNameColumn
+      ? "r.account_login_name"
+      : "NULL AS account_login_name";
     const [idRows, rtRows] = await Promise.all([
       this.db.execute(
         `SELECT d.agent_id, d.name, d.tier, d.updated_at, m.metadata_json
@@ -1269,6 +1279,7 @@ export class GatewayProjectionService {
                 ) AS session_id,
                 r.harness, r.mode, r.backend, s.cwd,
                 r.status, r.started_at, r.updated_at, r.account_login_handle,
+                ${accountLoginNameSql},
                 r.model_report_revision, r.model_report_json,
                 r.supervision_revision, r.supervision_report_json
          FROM core_shared_runtime_status_v1 r
@@ -1355,6 +1366,7 @@ export class GatewayProjectionService {
           startedAt: row.started_at !== null && row.started_at !== undefined ? Number(row.started_at) : null,
           updatedAt: Number(row.updated_at ?? this.now()),
           ...(row.account_login_handle ? { accountLoginHandle: String(row.account_login_handle) } : {}),
+          ...(row.account_login_name ? { accountLoginName: String(row.account_login_name) } : {}),
           ...(modelReport ? { modelReport } : {}),
           ...(supervisionReport ? { supervisionReport } : {}),
         },
@@ -1488,19 +1500,9 @@ export class GatewayProjectionService {
     }
     const durableTopic = durableTopicForKind(event.kind);
     if (durableTopic) {
-      const committed = {
-        seq: event.seq,
-        durableEpoch: event.daemonEpoch,
-        eventId: event.eventId,
-        daemonEpoch: event.daemonEpoch,
-        daemonSeq: event.seq,
-        topic: durableTopic,
-        kind: event.kind,
-        occurredAt: event.occurredAt,
-        payload,
-      };
-      this.onDurableEventCommitted?.(committed);
-      notifyDurableEventCommitted(committed);
+      const notice = { topic: durableTopic };
+      this.onDurableEventCommitted?.(notice);
+      notifyDurableEventCommitted(notice);
     }
   }
 
@@ -1510,18 +1512,11 @@ export class GatewayProjectionService {
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
     }
-    if (this.reconcileTimer) {
-      clearInterval(this.reconcileTimer);
-      this.reconcileTimer = undefined;
-    }
-    if (this.startupPruneTimer) {
-      clearTimeout(this.startupPruneTimer);
-      this.startupPruneTimer = undefined;
-    }
     if (this.pruneTimer) {
-      clearInterval(this.pruneTimer);
+      clearTimeout(this.pruneTimer);
       this.pruneTimer = undefined;
     }
+    this.retentionDirty = false;
     for (const resolveYield of [...this.yieldResolvers]) {
       resolveYield();
     }

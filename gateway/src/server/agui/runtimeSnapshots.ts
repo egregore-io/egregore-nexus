@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Presence, RuntimeSubagentKind, type AgentRuntimeSummary, type RuntimeSnapshotFrame as Snapshot,
   type RuntimeUnavailableFrame as Unavailable, type RuntimeUnavailableReason } from "@shared/types";
+import { deriveSocketRequest } from "../auth/requestIdentity";
 import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
 import { parseRuntimeModelReport } from "../projection/modelReport";
 import { parseRuntimeSupervisionReport } from "../projection/supervisionReport";
@@ -32,6 +33,7 @@ const runtimeRow = z.object({
   supervisionReport:z.unknown().optional(),
   subagents:z.array(runtimeSubagentSchema).optional(),
   accountLoginHandle:z.string().min(1).nullable().optional(),
+  accountLoginName:z.string().min(1).nullable().optional(),
   remote:z.boolean().optional(),
   node:z.string().optional(),
 });
@@ -44,10 +46,16 @@ function parseRows(value:unknown,agentId:string):AgentRuntimeSummary[] {
   return parsed.runtimes.map(row => {
     if((agentId!=="*" && row.agentId!==agentId) || seen.has(row.runtimeId)) throw new Error("canonical runtime ownership mismatch");
     seen.add(row.runtimeId);
-    const {subagents,accountLoginHandle,...rest}=row;
+    const {subagents,accountLoginHandle,accountLoginName,...rest}=row;
     const normalizedLoginHandle =
       row.active && typeof accountLoginHandle === "string" && accountLoginHandle.trim().length > 0
         ? accountLoginHandle.trim()
+        : undefined;
+    const normalizedLoginName =
+      row.active
+        ? (typeof accountLoginName === "string" && accountLoginName.trim().length > 0
+          ? accountLoginName.trim()
+          : normalizedLoginHandle)
         : undefined;
     return {
       ...rest,
@@ -56,6 +64,7 @@ function parseRows(value:unknown,agentId:string):AgentRuntimeSummary[] {
       supervisionReport:row.supervisionReport==null ? undefined : parseRuntimeSupervisionReport(row.supervisionReport),
       ...(row.active && subagents && subagents.length > 0 ? {subagents} : {}),
       ...(normalizedLoginHandle ? {accountLoginHandle: normalizedLoginHandle} : {}),
+      ...(normalizedLoginName ? {accountLoginName: normalizedLoginName} : {}),
     };
   });
 }
@@ -108,7 +117,7 @@ export function createRuntimeSnapshotSource(options:{fetchHandler(request:Reques
           const url=agentId==="*"
             ? new URL("/api/v1/runtimes?includeStopped=true",request.url)
             : new URL(`/api/v1/agents/${encodeURIComponent(agentId)}/runtimes?includeStopped=true`,request.url);
-          const response=await options.fetchHandler(new Request(url,{method:"GET",headers:request.headers,signal:abort.signal}));
+          const response=await options.fetchHandler(deriveSocketRequest(request,url,{method:"GET",headers:request.headers,signal:abort.signal}));
           if(stopped || expired) return;
           if(revision!==bus.revision("runtime-snapshots")) {rerun=true;return;}
           if(!response.ok) {

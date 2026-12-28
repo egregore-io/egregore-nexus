@@ -9,9 +9,10 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use nexus_contracts::{
-    codes, Ack, AgentId, ContractError, DaemonIpcCall, DaemonIpcRequest, HistoryEntry,
-    HistoryRequest, HistoryResponse, Locality, MemberSummary, Message, SearchHit, SearchMode,
-    SearchRequest, SearchResponse, SendRequest, SessionId, DAEMON_IPC_PROTOCOL_VERSION,
+    codes, Ack, AgentId, ContractError, DaemonIpcCall, DaemonIpcRequest, DaemonIpcResponse,
+    HistoryEntry, HistoryRequest, HistoryResponse, Locality, MemberSummary, Message, MessageId,
+    NameKind, NameResolution, SearchHit, SearchMode, SearchRequest, SearchResponse, SendRequest,
+    SessionId, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -127,6 +128,8 @@ pub struct GatewayReadClient {
     local_bus_token: Option<String>,
     bearer_token: Option<String>,
     client: Client<HttpConnector, Full<Bytes>>,
+    #[cfg(test)]
+    operator_probe: Option<std::sync::Arc<dyn crate::operator_provenance::ProcessProvenanceProbe>>,
 }
 
 impl GatewayReadClient {
@@ -163,7 +166,18 @@ impl GatewayReadClient {
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty()),
             client: Client::builder(TokioExecutor::new()).build_http(),
+            #[cfg(test)]
+            operator_probe: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_operator_provenance_probe(
+        mut self,
+        probe: std::sync::Arc<dyn crate::operator_provenance::ProcessProvenanceProbe>,
+    ) -> Self {
+        self.operator_probe = Some(probe);
+        self
     }
 
     pub(crate) fn discover_loopback(home: &Path) -> Result<Self, ContractError> {
@@ -176,6 +190,10 @@ impl GatewayReadClient {
             ),
         })?;
         Ok(client)
+    }
+
+    pub(crate) fn has_bearer_token(&self) -> bool {
+        self.bearer_token.is_some()
     }
 
     pub(crate) async fn search(
@@ -389,13 +407,69 @@ impl GatewayReadClient {
         .await
     }
 
+    /// Resolve one name through the Gateway, as the calling agent or the verified local operator.
+    pub(crate) async fn resolve_name(
+        &self,
+        auth: &GatewayLocalAuth,
+        name: &str,
+        kind: Option<NameKind>,
+    ) -> Result<NameResolution, ContractError> {
+        // The Gateway refuses mixed credentials: an agent uses local IPC, a person the operator proof.
+        let headers = match auth {
+            GatewayLocalAuth::Agent { .. } => self.local_auth_headers(auth).await?,
+            GatewayLocalAuth::LocalOperator => self.local_admin_headers().await,
+        };
+        let suppress_bearer = !headers.is_empty();
+        let mut query = vec![("name", name.to_string())];
+        push_opt(&mut query, "kind", kind.map(|kind| kind.token().to_string()));
+        self.request_json_with_headers(
+            Method::GET,
+            "/api/v1/identities/resolve",
+            &query,
+            None,
+            &headers,
+            suppress_bearer,
+        )
+        .await
+    }
+
+    /// Send to an exact ID. The Gateway translates it once, without any name lookup.
+    pub(crate) async fn send_to_id(
+        &self,
+        auth: &GatewayLocalAuth,
+        kind: NameKind,
+        id: &str,
+        node: Option<&str>,
+        body: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<Ack, ContractError> {
+        let headers = self.local_auth_headers(auth).await?;
+        let mut to = serde_json::json!({ "verb": "route", "kind": kind, "id": id });
+        if let Some(node) = node {
+            to["nodeId"] = node.into();
+        }
+        let mut request = serde_json::json!({ "to": to, "body": body });
+        if let Some(key) = idempotency_key {
+            request["idempotencyKey"] = key.into();
+        }
+        self.request_json_with_headers(
+            Method::POST,
+            "/api/v1/messages",
+            &[],
+            Some(&request),
+            &headers,
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn send_message(
         &self,
         req: &SendRequest,
         idempotency_key: Option<&str>,
         auth: &GatewayLocalAuth,
     ) -> Result<Ack, ContractError> {
-        self.send_message_with_expected_thread_id(req, None, idempotency_key, auth)
+        self.send_message_with_expected_thread_id(req, None, &[], idempotency_key, auth)
             .await
     }
 
@@ -403,6 +477,7 @@ impl GatewayReadClient {
         &self,
         req: &SendRequest,
         expected_thread_id: Option<&str>,
+        answers: &[MessageId],
         idempotency_key: Option<&str>,
         auth: &GatewayLocalAuth,
     ) -> Result<Ack, ContractError> {
@@ -418,6 +493,12 @@ impl GatewayReadClient {
                     serde_json::Value::String(thread_id.to_string()),
                 );
             }
+        }
+        if !answers.is_empty() {
+            body["answers"] = serde_json::json!(answers);
+        }
+        if let Some(proof) = self.origin_proof().await? {
+            body["originProof"] = serde_json::json!(proof);
         }
         if let Some(key) = idempotency_key
             .or(req.idempotency_key.as_deref())
@@ -435,6 +516,50 @@ impl GatewayReadClient {
             true,
         )
         .await
+    }
+
+    /// Nexus sees the Gateway as the sender of what goes through it. A program of a plugin gets
+    /// this from Nexus to show where the message comes from; everybody else gets nothing.
+    async fn origin_proof(&self) -> Result<Option<String>, ContractError> {
+        let answer = crate::daemon::daemon_ipc::call_daemon_ipc(
+            &self.nexus_home,
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: String::new(),
+                request_id: format!("origin-proof-{}", uuid::Uuid::new_v4()),
+                caller: None,
+                call: DaemonIpcCall::Query {
+                    method: "local.send.originProof".into(),
+                    params: serde_json::Value::Null,
+                },
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        let reason = match answer {
+            Ok(DaemonIpcResponse {
+                result: Some(result),
+                ..
+            }) => match result["originProof"].as_str() {
+                Some(proof) => return Ok(Some(proof.to_string())),
+                None => "it does not know this program as one of a plugin that runs".into(),
+            },
+            Ok(response) => response
+                .error
+                .map_or_else(|| "it gave no answer".into(), |error| error.message),
+            Err(error) => error.to_string(),
+        };
+        // Nexus gives this name to every program it runs for a plugin. Sent without its origin, the
+        // message would come back to the plugin that wrote it.
+        if std::env::var_os("NEXUS_PLUGIN_ID").is_none() {
+            return Ok(None);
+        }
+        Err(ContractError {
+            code: codes::INTERNAL_ERROR,
+            message: format!(
+                "not sent: Nexus could not say which plugin the message comes from ({reason})"
+            ),
+        })
     }
 
     pub(crate) async fn remote_members(
@@ -483,10 +608,27 @@ impl GatewayReadClient {
         if self.bearer_token.is_some() {
             return None;
         }
-        if crate::operator_provenance::check_current_process_operator_eligibility().is_err() {
+        #[cfg(test)]
+        let probe_ref: &dyn crate::operator_provenance::ProcessProvenanceProbe =
+            match self.operator_probe.as_deref() {
+                Some(probe) => probe,
+                None => &crate::operator_provenance::OsProcessProvenanceProbe,
+            };
+        #[cfg(not(test))]
+        let probe_ref: &dyn crate::operator_provenance::ProcessProvenanceProbe =
+            &crate::operator_provenance::OsProcessProvenanceProbe;
+        if crate::operator_provenance::verify_operator_provenance_with_probe(
+            &crate::operator_provenance::PeerProvenance::CurrentProcess,
+            probe_ref,
+        )
+        .is_err()
+        {
             return None;
         }
-        if !matches!(crate::cli::ambient::identity_from_env_result(), Ok(None)) {
+        if !matches!(
+            crate::cli::ambient::identity_from_env_result_with_probe(probe_ref),
+            Ok(None)
+        ) {
             return None;
         }
         if let Some(secret) = nexus_common::read_session_operator_secret(&self.nexus_home) {
@@ -542,30 +684,35 @@ impl GatewayReadClient {
             .await
     }
 
+    fn require_local_bus_token(&self) -> Result<&str, ContractError> {
+        self.local_bus_token.as_deref().ok_or_else(|| ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "Gateway discovery is missing localBusToken; refusing local IPC auth".into(),
+        })
+    }
+
     async fn local_auth_headers(
         &self,
         auth: &GatewayLocalAuth,
     ) -> Result<Vec<(&'static str, String)>, ContractError> {
         ensure_loopback_for_local_auth(&self.base_url)?;
-        let bus_token = self
-            .local_bus_token
-            .as_deref()
-            .ok_or_else(|| ContractError {
-                code: codes::UNAUTHORIZED,
-                message: "Gateway discovery is missing localBusToken; refusing local IPC auth"
-                    .into(),
-            })?;
         Ok(match auth {
-            GatewayLocalAuth::Agent { client_key } => vec![
-                (LOCAL_IPC_TOKEN_HEADER, bus_token.to_string()),
-                (LOCAL_CLIENT_KEY_HEADER, client_key.clone()),
-            ],
+            GatewayLocalAuth::Agent { client_key } => {
+                let bus_token = self.require_local_bus_token()?;
+                vec![
+                    (LOCAL_IPC_TOKEN_HEADER, bus_token.to_string()),
+                    (LOCAL_CLIENT_KEY_HEADER, client_key.clone()),
+                ]
+            }
             GatewayLocalAuth::LocalOperator => {
-                let mut headers = vec![(LOCAL_IPC_TOKEN_HEADER, bus_token.to_string())];
+                // Gateway refuses combining x-nexus-operator-token with x-nexus-local-ipc-token;
+                // send only one local credential.
                 if let Some(op_token) = self.resolve_local_operator_token().await {
-                    headers.push((LOCAL_OPERATOR_TOKEN_HEADER, op_token));
+                    vec![(LOCAL_OPERATOR_TOKEN_HEADER, op_token)]
+                } else {
+                    let bus_token = self.require_local_bus_token()?;
+                    vec![(LOCAL_IPC_TOKEN_HEADER, bus_token.to_string())]
                 }
-                headers
             }
         })
     }
@@ -941,6 +1088,10 @@ mod tests {
         .unwrap();
 
         let home_path = home.path().to_path_buf();
+        let probe_for_client: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
+            Arc::new(CleanTerminalProbe {
+                uid: unsafe { libc::geteuid() },
+            });
         let resolved_token = tokio::task::spawn_blocking(move || {
             with_test_env_vars(
                 &[
@@ -964,7 +1115,9 @@ mod tests {
                         .build()
                         .unwrap();
                     rt.block_on(async move {
-                        let client = GatewayReadClient::discover_loopback(&home_path).unwrap();
+                        let client = GatewayReadClient::discover_loopback(&home_path)
+                            .unwrap()
+                            .with_operator_provenance_probe(probe_for_client);
                         let tok = client
                             .resolve_local_operator_token()
                             .await
@@ -1017,17 +1170,171 @@ mod tests {
 
         let entries = recorded.entries.lock().unwrap();
         assert_eq!(entries.len(), 11);
-        for (method, op_tok, _ipc_tok) in entries.iter() {
+        for (method, op_tok, ipc_tok) in entries.iter() {
             assert_eq!(
                 op_tok.as_deref(),
                 Some(resolved_token.as_str()),
                 "method {method} must attach x-nexus-operator-token"
             );
+            assert!(
+                ipc_tok.is_none(),
+                "method {method} must not combine x-nexus-operator-token with x-nexus-local-ipc-token"
+            );
         }
-        assert_eq!(entries[9].2.as_deref(), Some("bus-tok-unit"));
-        assert!(entries[10].2.is_none(), "bus must use one auth mode");
 
         server.abort();
         ipc.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn local_operator_send_uses_single_credential_and_falls_back_to_ipc_when_unavailable() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &Config::default());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let probe = Arc::new(CleanTerminalProbe {
+            uid: unsafe { libc::geteuid() },
+        });
+        let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+            state,
+            "boot-gw-post-unit".into(),
+            home.path(),
+            probe,
+        )
+        .unwrap();
+
+        let recorded = RecordedRequests::default();
+        let app = Router::new()
+            .route(
+                "/api/v1/messages",
+                axum::routing::post({
+                    let recorded = recorded.clone();
+                    move |headers: HeaderMap| async move {
+                        let op = headers
+                            .get(LOCAL_OPERATOR_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        let ipc = headers
+                            .get(LOCAL_IPC_TOKEN_HEADER)
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToString::to_string);
+                        recorded
+                            .entries
+                            .lock()
+                            .unwrap()
+                            .push(("POST".into(), op, ipc));
+                        Json(json!({ "messageId": "m_unit_1" }))
+                    }
+                }),
+            )
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        std::fs::write(
+            home.path().join("gateway.json"),
+            serde_json::to_vec(&json!({
+                "pid": std::process::id(),
+                "url": format!("http://{addr}"),
+                "localBusToken": "bus-tok-unit"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let req = SendRequest {
+            to: nexus_contracts::SendTarget::Post {
+                thread: "general".into(),
+            },
+            summary: None,
+            body: "hello".into(),
+            mention: vec![],
+            metadata: None,
+            idempotency_key: None,
+            auto_reply: false,
+        };
+
+        let home_for_op = home.path().to_path_buf();
+        let req_for_op = req.clone();
+        let probe_for_op: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
+            Arc::new(CleanTerminalProbe {
+                uid: unsafe { libc::geteuid() },
+            });
+        let op_tok = tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[
+                    ("NEXUS_REST_TOKEN", None),
+                    ("NEXUS_NAME", None),
+                    ("NEXUS_AGENT_ID", None),
+                    ("NEXUS_CLIENT_KEY", None),
+                    ("NEXUS_SESSION_ID", None),
+                    ("NEXUS_AGENT", None),
+                    ("NEXUS_MCP_TOKEN", None),
+                    ("CLAUDECODE", None),
+                    ("CODEX_THREAD_ID", None),
+                    ("OPENCODE_SESSION_ID", None),
+                    ("ANTIGRAVITY_AGENT", None),
+                    ("GEMINI_CLI_SESSION_ID", None),
+                    ("HERMES_SESSION_ID", None),
+                ],
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let client = GatewayReadClient::discover_loopback(&home_for_op)
+                            .unwrap()
+                            .with_operator_provenance_probe(probe_for_op);
+                        let tok = client.resolve_local_operator_token().await.unwrap();
+                        client
+                            .send_message(&req_for_op, None, &GatewayLocalAuth::LocalOperator)
+                            .await
+                            .unwrap();
+                        tok
+                    })
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        ipc.shutdown().await;
+
+        let home_for_fallback = home.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[("NEXUS_REST_TOKEN", None), ("NEXUS_CLIENT_KEY", None)],
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let client =
+                            GatewayReadClient::discover_loopback(&home_for_fallback).unwrap();
+                        client
+                            .send_message(&req, None, &GatewayLocalAuth::LocalOperator)
+                            .await
+                            .unwrap();
+                    })
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        let entries = recorded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].1.as_deref(), Some(op_tok.as_str()));
+        assert!(entries[0].2.is_none(), "must not send local-ipc with operator token");
+        assert!(entries[1].1.is_none());
+        assert_eq!(entries[1].2.as_deref(), Some("bus-tok-unit"));
+
+        server.abort();
     }
 }

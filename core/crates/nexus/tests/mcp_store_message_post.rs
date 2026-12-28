@@ -203,7 +203,10 @@ async fn mcp_message_post_tools_submit_through_store_ingress() {
     let row = wait_for_nth_command(&store, 1).await;
     assert_eq!(row.project, "demo");
     assert_eq!(row.caller_name, "alpha");
-    assert_eq!(row.caller_client_key.as_deref(), Some("ck_alpha"));
+    assert_eq!(
+        row.caller_client_key.as_deref(),
+        Some(nexus_store::client_key::hash("ck_alpha").as_str())
+    );
     assert_eq!(row.caller_kind.as_deref(), Some("local.agent"));
     assert_eq!(row.caller_tier.as_deref(), Some("agent"));
 }

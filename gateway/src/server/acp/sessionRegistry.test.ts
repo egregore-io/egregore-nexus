@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Client, InStatement } from "@libsql/client";
 import { createGatewayStore } from "../store/client";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { initializeAcpContextStore } from "./contextStore";
 import { makeAcpSessionRegistry, type AcpContextBinding, type AcpNativeContextDescriptor } from "./sessionRegistry";
 import { makeAcpContextOwnerResolver, type AcpContextOwner } from "./contextOwner";
@@ -147,10 +148,23 @@ it("rechecks authority after an awaited alias lookup and does not disclose remov
 
 it("uses real request authorization and refuses a canonical grant removed during the awaited lookup", async () => {
   const f = await fixture();
-  await f.db.batch([
-    `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES('agent','agent','default','agent','{"ownerAgentId":"native-owner","accessGrants":[{"principalAgentId":"reader","principalName":"reader","principalProject":"default","role":"co_owner"}]}',1)`,
-    `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('runtime','agent','session','other','headless','online',1)`,
-  ], "write");
+  await applyGatewayDurableTestSchema(f.db);
+  await seedTestIdentity(f.db, {
+    agentId: "agent",
+    name: "agent",
+    tier: "agent",
+    metadataJson: '{"ownerAgentId":"native-owner","accessGrants":[{"principalAgentId":"reader","principalName":"reader","principalProject":"default","role":"co_owner"}]}',
+    updatedAt: 1,
+  });
+  await seedTestRuntime(f.db, {
+    runtimeId: "runtime",
+    agentId: "agent",
+    sessionId: "session",
+    harness: "other",
+    mode: "headless",
+    status: "online",
+    updatedAt: 1,
+  });
   const scopes = ["agent:read", "message:send", "agent:configure"];
   const token = await issueBearerToken({ actor: { name: "reader", project: "default", agentId: "reader", kind: Kind.Agent, tier: Tier.Agent, credentialFacet: "machine", scopes }, scopes }, { db: f.db, now: () => 10_000 });
   const request = new Request("http://localhost/acp", { headers: { authorization: `Bearer ${token.accessToken}` } });
@@ -166,7 +180,7 @@ it("uses real request authorization and refuses a canonical grant removed during
   const db = new Proxy(f.db, { get(target, key) {
     if (key === "execute") return async (stmt: InStatement) => {
       const result = await target.execute(stmt);
-      if (typeof stmt !== "string" && stmt.sql.includes("FROM gateway_acp_context_aliases")) await target.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"native-owner"}'`);
+      if (typeof stmt !== "string" && stmt.sql.includes("FROM gateway_acp_context_aliases")) await target.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"ownerAgentId":"native-owner"}'`);
       return result;
     };
     const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;

@@ -1932,6 +1932,16 @@ impl Adapter for ClaudeAdapter {
         true
     }
 
+    fn install_unsolicited_relay(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>> {
+        Some(self.engine.install_unsolicited_relay())
+    }
+
+    fn clear_unsolicited_relay(&self) {
+        self.engine.clear_unsolicited_relay();
+    }
+
     async fn inject_with_owned_live_relay(
         &self,
         prompt: String,

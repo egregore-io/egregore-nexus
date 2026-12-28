@@ -202,4 +202,35 @@ async fn proxy_id_wins_and_only_verified_fifo_head_can_fill_an_empty_id() {
             .as_deref(),
         Some("claude2")
     );
+
+    // With a position the oldest message with these words is meant, and the harness repeating
+    // that input in its next request never confirms the other one.
+    tracker
+        .register_dispatch(
+            &state,
+            "s_1",
+            Some("a_1"),
+            Some("claude3"),
+            Some(&("claude3".into(), 1)),
+            "run task\nnext line",
+            999,
+            Some(&binding),
+            SingleClaude,
+            state.stop_fence().epoch("s_1"),
+        )
+        .await;
+    event.native_position = Some(crate::daemon::delivery_confirmation::NativeDeliveryPosition {
+        index: Some(5),
+        ts_ms: None,
+    });
+    for (ts, expected) in [(1003, Some("claude2")), (1004, None)] {
+        event.ts = Some(ts);
+        assert_eq!(
+            tracker
+                .proxy_message_id(&state, "s_1", &event)
+                .await
+                .as_deref(),
+            expected
+        );
+    }
 }

@@ -22,27 +22,29 @@ use serde_json::{json, Value};
 
 use nexus_common::NexusError;
 use nexus_contracts::{
-    is_remote_qualified_name, validate_send_request, AckRequest, AckThreadsRequest,
-    AdminAssignRequest, AdminGroupAssignRequest, AdminRenameRequest, AgentAccessGrantRequest,
-    AgentAccessRevokeRequest, AgentCreateRequest, AgentCredentialCreateRequest,
-    AgentCredentialRevokeRequest, AgentListRequest, AgentOwnerTransferRequest,
-    AgentRuntimeListRequest, AgentShowRequest, AgentUpdateKind, ArchiveThreadRequest,
-    AssignProjectRequest, AssignRoleRequest, Caller, ChannelRequest, ConsumeRequest, ContractError,
-    CreateThreadRequest, DeleteThreadRequest, DlqEntry, DlqListRequest, DlqListResponse,
-    DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest, HistoryRequest,
-    InboxSubscribeRequest, InboxSubscribeResponse, InboxSubscriptionAckRequest,
-    InboxSubscriptionBatch, InboxSubscriptionNextRequest, InboxSubscriptionNextResponse,
-    InboxSubscriptionStatusResponse, InboxUnsubscribeRequest, InterruptRequest, InterruptResponse,
-    JoinThreadRequest, LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect,
-    McpGrantEffectiveRequest, McpGrantGlobalRequest, McpGrantListRequest,
-    McpGrantMigrateAuthorityRequest, McpGrantResetRequest, McpGrantSetGlobalRequest,
-    McpGrantSetRequest,
-    MemberListRequest, MessageMetadataMergeRequest, MetadataGetRequest, MetadataSetRequest,
-    MonitorRequest, NexusBatch, NotifyRequest, NotifySendRequest, NotifyTarget, PushRequest,
-    ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse, RenameThreadRequest, Request,
-    Response, RouteForwardRequest, RpcError, SearchRequest, SendRequest, SourceRef,
-    SourceRegisterRequest, SpawnRequest, StatusRequest, SteerRequest, SubscribeRequest,
-    ThreadMembersRequest, Tier, UnsubscribeRequest, WsEvent,
+    extract_action_id_from_params, is_remote_qualified_name, normalize_slash_command_name,
+    resolve_action_id, validate_send_request, AckRequest, AckThreadsRequest, ActionOutcome,
+    ActionOutcomeStatus, AdminAssignRequest, AdminGroupAssignRequest, AdminRenameRequest,
+    AgentAccessGrantRequest, AgentAccessRevokeRequest, AgentCreateRequest,
+    AgentCredentialCreateRequest, AgentCredentialRevokeRequest, AgentListRequest,
+    AgentOwnerTransferRequest, AgentRuntimeListRequest, AgentShowRequest, AgentUpdateKind,
+    ArchiveThreadRequest, AssignProjectRequest, AssignRoleRequest, Caller, ChannelRequest,
+    ClearActionRequest, ConsumeRequest, ContractError, CreateThreadRequest, DeleteThreadRequest,
+    DlqEntry, DlqListRequest, DlqListResponse, DlqMutationResponse, DlqPurgeRequest,
+    DlqRequeueRequest, GrantTierRequest, HistoryRequest, InboxSubscribeRequest,
+    InboxSubscribeResponse, InboxSubscriptionAckRequest, InboxSubscriptionBatch,
+    InboxSubscriptionNextRequest, InboxSubscriptionNextResponse, InboxSubscriptionStatusResponse,
+    InboxUnsubscribeRequest, InterruptRequest, InterruptResponse, JoinThreadRequest,
+    LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect, McpGrantEffectiveRequest,
+    McpGrantGlobalRequest, McpGrantListRequest, McpGrantMigrateAuthorityRequest,
+    McpGrantResetRequest, McpGrantSetGlobalRequest, McpGrantSetRequest, MemberListRequest,
+    MessageMetadataMergeRequest, MetadataGetRequest, MetadataSetRequest, ModelActionRequest,
+    MonitorRequest, NexusBatch, NonMessageActionCode, NotifyRequest, NotifySendRequest,
+    NotifyTarget, PushRequest, ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse,
+    RenameThreadRequest, Request, Response, RouteForwardRequest, RpcError, SearchRequest,
+    SendRequest, SlashCommandActionRequest, SourceRef, SourceRegisterRequest, SpawnRequest,
+    StatusRequest, SteerRequest, SubscribeRequest, ThreadMembersRequest, Tier,
+    UnsubscribeRequest, WsEvent,
 };
 use nexus_store::repos::{
     caller_subscription_id, subscription_now, Agents, DeadLetterFilter, DeadLetterMutation,
@@ -58,6 +60,18 @@ use crate::daemon::slash_commands::{
 };
 use crate::error::{contract_to_rpc, invalid_params, method_not_found, unauthorized};
 
+fn map_job_rpc_error(err: String) -> RpcError {
+    if err == "forbidden" || err.starts_with("forbidden:") {
+        RpcError {
+            code: nexus_contracts::codes::FORBIDDEN,
+            message: err,
+            data: None,
+        }
+    } else {
+        invalid_params(err)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AttachLifecycleRequest {
@@ -69,6 +83,86 @@ fn bad_request(message: impl Into<String>) -> ContractError {
         code: nexus_contracts::codes::INVALID_PARAMS,
         message: message.into(),
     }
+}
+
+/// Remove envelope action/trace IDs (`actionId`, `traceId`) from a JSON params object once,
+/// returning any normalized ID that was present before stripping.
+pub(crate) fn take_envelope_action_trace_ids(params: &mut Value) -> Option<String> {
+    let extracted = extract_action_id_from_params(params);
+    if let Some(fields) = params.as_object_mut() {
+        fields.remove("actionId");
+        fields.remove("traceId");
+    }
+    extracted
+}
+
+fn resolved_action_id(explicit_action_id: Option<&str>) -> String {
+    resolve_action_id(explicit_action_id, nexus_common::new_trace_id)
+}
+
+fn outcome_status_for_error(code: i32) -> ActionOutcomeStatus {
+    match code {
+        nexus_contracts::codes::INVALID_PARAMS
+        | nexus_contracts::codes::UNAUTHORIZED
+        | nexus_contracts::codes::FORBIDDEN
+        | nexus_contracts::codes::PAUSED
+        | nexus_contracts::codes::ACTIVE_TURN_REQUIRED
+        | nexus_contracts::codes::CONFLICT
+        | nexus_contracts::codes::PRECONDITION_FAILED
+        | nexus_contracts::codes::NOT_FOUND => ActionOutcomeStatus::Refused,
+        _ => ActionOutcomeStatus::NotPossible,
+    }
+}
+
+fn attach_action_outcome(mut value: Value, outcome: ActionOutcome) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("actionId".to_string(), Value::String(outcome.action_id.clone()));
+        obj.insert(
+            "actionOutcome".to_string(),
+            serde_json::to_value(outcome).unwrap_or(Value::Null),
+        );
+    }
+    value
+}
+
+fn rpc_error_with_action_outcome(mut error: RpcError, outcome: ActionOutcome) -> RpcError {
+    let outcome_value = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+    error.data = Some(match error.data.take() {
+        Some(Value::Object(mut map)) => {
+            map.insert("actionId".to_string(), Value::String(outcome.action_id));
+            map.insert("actionOutcome".to_string(), outcome_value);
+            Value::Object(map)
+        }
+        _ => json!({
+            "actionId": outcome.action_id,
+            "actionOutcome": outcome_value,
+        }),
+    });
+    error
+}
+
+fn action_outcome_for_error(
+    action_id: String,
+    code: NonMessageActionCode,
+    command_name: Option<&str>,
+    session_id: Option<nexus_contracts::SessionId>,
+    error: &RpcError,
+) -> ActionOutcome {
+    let status = outcome_status_for_error(error.code);
+    let mut outcome = match status {
+        ActionOutcomeStatus::Refused => ActionOutcome::refused(action_id, code, &error.message),
+        ActionOutcomeStatus::NotPossible => {
+            ActionOutcome::not_possible(action_id, code, &error.message)
+        }
+        ActionOutcomeStatus::Done => ActionOutcome::done(action_id, code),
+    };
+    if let Some(name) = command_name {
+        outcome = outcome.with_command_name(name);
+    }
+    if let Some(sid) = session_id {
+        outcome = outcome.with_session(sid);
+    }
+    outcome
 }
 
 fn require_gateway_read(state: &AppState, method: &str) -> Result<(), RpcError> {
@@ -140,6 +234,7 @@ async fn notify_thread_add(
                 source: Some("nexus-thread".into()),
                 body,
                 idempotency_key: None,
+                quiet: true,
             },
         )
         .await
@@ -193,24 +288,29 @@ fn extract_expected_thread_id(params: Option<&Value>) -> Result<Option<String>, 
     Ok(Some(thread_id.to_string()))
 }
 
+/// The messages a send says it answers. Whether that is true, the bus finds out.
+fn extract_answers(params: Option<&Value>) -> Result<Vec<nexus_contracts::MessageId>, RpcError> {
+    match params.and_then(|value| value.get("answers")) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(raw) => serde_json::from_value(raw.clone())
+            .map_err(|_| invalid_params("answers must be a list of message IDs")),
+    }
+}
+
 /// Exact selectors authorize dispatch against existing identity, never resurrection.
-/// Enforce the shared T-1184 idleness guard for background-work-gated actions (such as native
-/// compaction): refuse when live subagents or background processes are still running.
-async fn ensure_no_live_background_work_for_idle_action(
+/// Compaction needs only the foreground turn to be finished. Live background work never blocks
+/// it; the harness refuses on its own if it cannot compact. During a foreground turn the request
+/// is held (nothing is sent) and the command worker sends it once the turn ends.
+fn hold_compact_until_foreground_turn_ends(
     state: &AppState,
     session: &nexus_contracts::SessionId,
 ) -> Result<(), RpcError> {
-    let os_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
-        .find_by_runtime_id(&session.0)
-        .await
-        .map_err(|error| contract_to_rpc(&error.to_contract_error()))?
-        .and_then(|rt| rt.os_pid)
-        .and_then(|pid| u32::try_from(pid).ok())
-        .filter(|pid| *pid > 0);
-    if crate::daemon::idle::has_live_background_work(&state.subagents, &session.0, os_pid) {
+    if state.ws.is_foreground_turn_active(&session.0) == Some(true) {
         return Err(contract_to_rpc(&nexus_contracts::ContractError {
             code: nexus_contracts::codes::CONFLICT,
-            message: crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT.into(),
+            message: crate::daemon::idle::foreground_turn_hold_error(
+                crate::daemon::idle::COMPACT_HELD_FOR_TURN,
+            ),
         }));
     }
     Ok(())
@@ -441,6 +541,34 @@ fn require_admin_or_owner_peer<'a>(caller: &'a Option<Caller>) -> Result<&'a Cal
     } else {
         Err(unauthorized("admin tier required"))
     }
+}
+
+async fn authorize_conversation_steps_read(
+    state: &AppState,
+    caller: &Caller,
+    session_id: &str,
+) -> Result<(), RpcError> {
+    if caller.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(caller)
+    {
+        return Ok(());
+    }
+    if caller.session.0 == session_id {
+        return Ok(());
+    }
+    if let Some(caller_agent) = caller.agent_id.as_ref().map(|a| a.0.as_str()) {
+        let owns_session = Sessions::new(&state.store)
+            .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.agent_id.as_deref() == Some(caller_agent));
+        if owns_session {
+            return Ok(());
+        }
+    }
+    Err(unauthorized(
+        "not authorized to read conversation steps for another session",
+    ))
 }
 
 fn parse_dlq_since(raw: Option<&str>) -> Result<Option<i64>, ContractError> {
@@ -857,6 +985,7 @@ pub(crate) async fn route_request_with_sender_kind(
             kind: sender_kind,
             via: None,
             node: None,
+            plugin: None,
         },
     )
     .await
@@ -865,11 +994,13 @@ pub(crate) async fn route_request_with_sender_kind(
 pub(crate) async fn route_request_with_provenance(
     state: &AppState,
     caller: Option<Caller>,
-    req: Request,
+    mut req: Request,
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
     provenance: nexus_contracts::VerifiedMessageProvenance,
 ) -> Response {
     let id = req.id.clone();
+    // Strip envelope tracing IDs once at the router entry before any command parses its own fields.
+    let explicit_action_id = req.params.as_mut().and_then(take_envelope_action_trace_ids);
     // Launch can descend through cold revival into native process setup. Do not stack
     // that path beneath the large general registry's poll frame. Both handlers remain
     // one awaited operation with the same borrowed owner/attempt and cancellation lifetime.
@@ -880,10 +1011,112 @@ pub(crate) async fn route_request_with_provenance(
         "recoverySnapshot" | "recover" => Box::pin(route_recovery(state, &caller, &req)).await,
         "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
         "restart" => Box::pin(route_restart(state, &caller, &req)).await,
-        "stop" => Box::pin(route_stop(state, &caller, &req)).await,
+        "stop" => {
+            Box::pin(route_stop(
+                state,
+                &caller,
+                &req,
+                explicit_action_id.as_deref(),
+            ))
+            .await
+        }
         "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
-        "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
-        "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
+        "steer" => {
+            Box::pin(route_steer(
+                state,
+                &caller,
+                &req,
+                attempt,
+                explicit_action_id.as_deref(),
+            ))
+            .await
+        }
+        "interrupt" => {
+            Box::pin(route_interrupt(
+                state,
+                &caller,
+                &req,
+                explicit_action_id.as_deref(),
+            ))
+            .await
+        }
+        "channels.list" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_channels_list(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "thread.history" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_thread_history(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "dm.history" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_dm_history(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "dm.recency" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_dm_recency(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "messages.read" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_messages_read(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "messages.search" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_messages_search(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        "thread.metadata.get" => match require(&caller) {
+            Ok(c) => {
+                Box::pin(super::messaging_views::handle_thread_metadata_get(
+                    state,
+                    c,
+                    req.params.as_ref(),
+                ))
+                .await
+            }
+            Err(e) => Err(e),
+        },
         _ => {
             Box::pin(route_request_inner(
                 state,
@@ -891,6 +1124,7 @@ pub(crate) async fn route_request_with_provenance(
                 &req,
                 attempt,
                 provenance,
+                explicit_action_id.as_deref(),
             ))
             .await
         }
@@ -1162,8 +1396,21 @@ async fn route_stop(
     state: &AppState,
     caller: &Option<Caller>,
     req: &Request,
+    explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
-    let caller = require_operator_authority(state, caller, "stop").await?;
+    let action_id = resolved_action_id(explicit_action_id);
+    let caller = require_operator_authority(state, caller, "stop")
+        .await
+        .map_err(|error| {
+            let outcome = action_outcome_for_error(
+                action_id.clone(),
+                NonMessageActionCode::Stop,
+                None,
+                None,
+                &error,
+            );
+            rpc_error_with_action_outcome(error, outcome)
+        })?;
     let request: nexus_contracts::StopRequest = parse(&req.params)?;
     let session_agent_id = Sessions::new(&state.store)
         .find_by_session_id(&request.session_id)
@@ -1174,7 +1421,17 @@ async fn route_stop(
     let response = state
         .stop_agent_session(caller, &request.session_id)
         .await
-        .map_err(|error| contract_to_rpc(&error))?;
+        .map_err(|error| {
+            let rpc = contract_to_rpc(&error);
+            let outcome = action_outcome_for_error(
+                action_id.clone(),
+                NonMessageActionCode::Stop,
+                None,
+                Some(request.session_id.clone()),
+                &rpc,
+            );
+            rpc_error_with_action_outcome(rpc, outcome)
+        })?;
     if state
         .plugin_runtime
         .has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::LifecycleTransition)
@@ -1187,10 +1444,16 @@ async fn route_stop(
                 "state": "stopped",
                 "to": "stopped",
                 "exitReason": "operator_stop",
+                "actionId": action_id,
             }))
             .await;
     }
-    Ok(serde_json::to_value(response).unwrap())
+    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+        .with_session(request.session_id);
+    Ok(attach_action_outcome(
+        serde_json::to_value(response).unwrap(),
+        outcome,
+    ))
 }
 
 #[inline(never)]
@@ -1222,6 +1485,11 @@ async fn route_prompt(
     )
     .await?;
     let session = row.session_id.clone();
+    if row.presence.as_deref() == Some("quota_exhausted")
+        && !crate::daemon::quota_exhausted::has_reset_timer(&session)
+    {
+        crate::daemon::quota_exhausted::clear_for_next_message_retry(state, &session).await;
+    }
     let timing = crate::daemon::prompt_timing::current();
     if let Some(timing) = timing.as_ref() {
         timing.set_target(&session.0, row.agent.as_deref().unwrap_or("unknown"));
@@ -1248,10 +1516,15 @@ async fn route_prompt(
                 )
                 .await;
         }
-        Some(PromptSlashAction::NativeCompact) => {
-            ensure_no_live_background_work_for_idle_action(state, &session).await?;
+        Some(PromptSlashAction::NativeCompact(instructions)) => {
+            hold_compact_until_foreground_turn_ends(state, &session)?;
             state
-                .prompt_entry_before_shutdown(attempt, state.agent.compact(&session))
+                .prompt_entry_before_shutdown(
+                    attempt,
+                    state
+                        .agent
+                        .compact_with_instructions(&session, instructions.as_deref()),
+                )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             return Ok(serde_json::to_value(nexus_contracts::PromptResponse {
@@ -1467,6 +1740,46 @@ async fn route_prompt(
         }));
     }
     let headed_claude = watch_headed && watch_harness == "claude" && tracked_command.is_some();
+    if watch_headed {
+        // The proxy or the recording can see this message while the terminal still waits for its
+        // own sign, so it is made known before anything is typed.
+        if let Some(id) = r.client_message_id.as_deref().filter(|id| {
+            state
+                .delivery_confirmation
+                .is_delivery_confirmed_or_in_context(&session.0, id)
+        }) {
+            tracing::warn!(target: "nexus::delivery", event = "delivery.retype.refused",
+                session_id = %session.0, client_message_id = id,
+                "the harness already has this message; it is not typed again");
+            return Ok(serde_json::to_value(nexus_contracts::PromptResponse {
+                delivered: true,
+                session_id: Some(session),
+            })
+            .unwrap());
+        }
+        state.delivery_confirmation.expect_typed(
+            &session.0,
+            &native_text,
+            r.client_message_id.as_deref(),
+        );
+        if headed_claude {
+            state
+                .delivery_confirmation
+                .register_dispatch(
+                    state,
+                    &session.0,
+                    watch_agent_id.as_deref(),
+                    r.client_message_id.as_deref(),
+                    tracked_command,
+                    &watch_text,
+                    dispatch_started,
+                    captured_binding_epoch.as_deref(),
+                    super::delivery_confirmation::Correlation::SingleClaude,
+                    dispatch_fence,
+                )
+                .await;
+        }
+    }
     let _acceptance =
         headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
     let admission = state
@@ -1680,8 +1993,10 @@ async fn route_steer(
     caller: &Option<Caller>,
     req: &Request,
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+    explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
+    let action_id = resolved_action_id(explicit_action_id);
     let c = require(caller)?;
     if let Some(params) = p {
         nexus_contracts::prompt::validate_expected_session(params)
@@ -1778,8 +2093,26 @@ async fn route_steer(
                         .confirm_foreground_turn_idle(&session, Some("steer_no_active_turn"))
                         .await;
                 }
+                let outcome = ActionOutcome::refused(
+                    action_id.clone(),
+                    NonMessageActionCode::Steer,
+                    "No active turn to steer; send it as a new message instead.",
+                )
+                .with_session(session.clone());
+                return Err(rpc_error_with_action_outcome(
+                    contract_to_rpc(&error),
+                    outcome,
+                ));
             }
-            return Err(contract_to_rpc(&error));
+            let rpc = contract_to_rpc(&error);
+            let outcome = action_outcome_for_error(
+                action_id.clone(),
+                NonMessageActionCode::Steer,
+                None,
+                Some(session.clone()),
+                &rpc,
+            );
+            return Err(rpc_error_with_action_outcome(rpc, outcome));
         }
     };
     state
@@ -1797,8 +2130,12 @@ async fn route_steer(
             Some(steer_client_message_id),
             steer_watch_text,
         );
-    response.session_id = Some(session);
-    Ok(serde_json::to_value(response).unwrap())
+    response.session_id = Some(session.clone());
+    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Steer).with_session(session);
+    Ok(attach_action_outcome(
+        serde_json::to_value(response).unwrap(),
+        outcome,
+    ))
 }
 
 #[inline(never)]
@@ -1806,8 +2143,10 @@ async fn route_interrupt(
     state: &AppState,
     caller: &Option<Caller>,
     req: &Request,
+    explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
+    let _action_id = resolved_action_id(explicit_action_id);
     let c = require(caller)?;
     if let Some(params) = p {
         nexus_contracts::prompt::validate_expected_session(params)
@@ -1824,23 +2163,33 @@ async fn route_interrupt(
         expected_runtime_id.as_deref(),
     )
     .await?;
-    prompt_target_row_by_session(state, &session).await?;
+    let target_row = prompt_target_row_by_session(state, &session).await?;
     let request_fallback = serde_json::to_string(&req.id).unwrap_or_default();
-    let diagnostic = super::app::stop_observation::StopDiagnostic::new(
+    let diagnostic = super::app::stop_observation::StopDiagnostic::with_action_id(
         &session,
+        explicit_action_id,
         r.client_message_id.as_deref().unwrap_or(&request_fallback),
     );
+    let action_id = diagnostic.stop_id.clone();
     diagnostic.record("stop.dispatch");
     let cancelled_now = nexus_common::now();
     let _stop_guard = {
         let _claim_and_ingress_fence = state.store.write_lock().lock_owned().await;
-        let guard = state.begin_session_stop(&session.0);
+        let guard = state.begin_session_stop_with_identity(
+            &session.0,
+            target_row.agent_id.as_deref(),
+            target_row.name.as_deref(),
+        );
         nexus_store::repos::CommandIntents::new(&state.store)
             .cancel_pending_prompts_for_session_under_write_lock(&session.0, cancelled_now)
             .await
             .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
         guard
     };
+    let expected_stop_turn_id = state.ws.active_foreground_turn_id(&session);
+    state
+        .ws
+        .mark_foreground_stop_requested(&session, expected_stop_turn_id.as_deref());
     let obs = state.agent.observe_turn(&session);
     if obs.state == nexus_contracts::TurnState::VerifiedIdle {
         diagnostic.record("stop.already_idle");
@@ -1853,37 +2202,68 @@ async fn route_interrupt(
         }
         state
             .ws
-            .confirm_foreground_turn_idle(&session, Some("interrupted"))
+            .confirm_foreground_turn_idle_for_turn(
+                &session,
+                expected_stop_turn_id.as_deref(),
+                Some("interrupted"),
+            )
             .await;
-        return Ok(serde_json::to_value(InterruptResponse {
-            interrupted: false,
-            held: Some(true),
-            reason: Some("idle".into()),
-            session_id: Some(session),
-        })
-        .unwrap());
+        let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+            .with_reason("Already idle; no active turn to stop.")
+            .with_session(session.clone());
+        return Ok(attach_action_outcome(
+            serde_json::to_value(InterruptResponse {
+                interrupted: false,
+                held: Some(true),
+                reason: Some("idle".into()),
+                session_id: Some(session),
+                turn_id: None,
+                turn_origin: None,
+            })
+            .unwrap(),
+            outcome,
+        ));
     }
     if state.has_pending_stop_observation(&session) {
-        // T-1789: Retry while a cancel observation is actively pending must be idempotent rather
+        // Retry while a cancel observation is actively pending must be idempotent rather
         // than fanning out duplicate interrupts.
         diagnostic.record("stop.cancel_already_pending");
-        return Ok(serde_json::to_value(InterruptResponse {
-            interrupted: false,
-            held: Some(true),
-            reason: Some("cancel_pending".into()),
-            session_id: Some(session),
-        })
-        .unwrap());
+        let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+            .with_reason("Stop is already in progress for this session.")
+            .with_session(session.clone());
+        return Ok(attach_action_outcome(
+            serde_json::to_value(InterruptResponse {
+                interrupted: false,
+                held: Some(true),
+                reason: Some("cancel_pending".into()),
+                session_id: Some(session),
+                turn_id: obs.turn_id.clone(),
+                turn_origin: obs.turn_origin,
+            })
+            .unwrap(),
+            outcome,
+        ));
     }
     if !state.allow_interrupt_now(&session) {
         diagnostic.record("stop.repeat_cooldown");
-        return Ok(serde_json::to_value(InterruptResponse {
-            interrupted: false,
-            held: Some(true),
-            reason: Some("repeat_cooldown".into()),
-            session_id: Some(session),
-        })
-        .unwrap());
+        let outcome = ActionOutcome::refused(
+            action_id,
+            NonMessageActionCode::Stop,
+            "Stop was just sent; wait a moment before repeating.",
+        )
+        .with_session(session.clone());
+        return Ok(attach_action_outcome(
+            serde_json::to_value(InterruptResponse {
+                interrupted: false,
+                held: Some(true),
+                reason: Some("repeat_cooldown".into()),
+                session_id: Some(session),
+                turn_id: obs.turn_id.clone(),
+                turn_origin: obs.turn_origin,
+            })
+            .unwrap(),
+            outcome,
+        ));
     }
     let observation_watch = state.begin_fast_stop_observation(&session, &obs, &diagnostic);
     let span =
@@ -1970,20 +2350,39 @@ async fn route_interrupt(
             }
             state
                 .ws
-                .confirm_foreground_turn_idle(&session, Some("interrupted"))
+                .confirm_foreground_turn_idle_for_turn(
+                    &session,
+                    expected_stop_turn_id.as_deref(),
+                    Some("interrupted"),
+                )
                 .await;
-            return Ok(serde_json::to_value(InterruptResponse {
-                interrupted: true,
-                held: None,
-                reason: Some("idle".into()),
-                session_id: Some(session),
-            })
-            .unwrap());
+            let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+                .with_session(session.clone());
+            return Ok(attach_action_outcome(
+                serde_json::to_value(InterruptResponse {
+                    interrupted: true,
+                    held: None,
+                    reason: Some("idle".into()),
+                    session_id: Some(session),
+                    turn_id: obs.turn_id.clone(),
+                    turn_origin: obs.turn_origin,
+                })
+                .unwrap(),
+                outcome,
+            ));
         }
         // Turn is genuinely still running (or binding moved / lane locked): refund cooldown and
         // surface the real adapter error.
         state.refund_interrupt(&session);
-        return Err(contract_to_rpc(&error));
+        let rpc = contract_to_rpc(&error);
+        let outcome = action_outcome_for_error(
+            action_id,
+            NonMessageActionCode::Stop,
+            None,
+            Some(session),
+            &rpc,
+        );
+        return Err(rpc_error_with_action_outcome(rpc, outcome));
     }
     let post_obs = state.agent.observe_turn(&session);
     if post_obs.state == nexus_contracts::TurnState::VerifiedIdle {
@@ -1997,26 +2396,47 @@ async fn route_interrupt(
         }
         state
             .ws
-            .confirm_foreground_turn_idle(&session, Some("interrupted"))
+            .confirm_foreground_turn_idle_for_turn(
+                &session,
+                expected_stop_turn_id.as_deref(),
+                Some("interrupted"),
+            )
             .await;
         let was_active = obs.state == nexus_contracts::TurnState::NativeOpen;
-        return Ok(serde_json::to_value(InterruptResponse {
-            interrupted: was_active,
-            held: if was_active { None } else { Some(true) },
-            reason: Some("idle".into()),
-            session_id: Some(session),
-        })
-        .unwrap());
+        let mut outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+            .with_session(session.clone());
+        if !was_active {
+            outcome = outcome.with_reason("Already idle; no active turn to stop.");
+        }
+        return Ok(attach_action_outcome(
+            serde_json::to_value(InterruptResponse {
+                interrupted: was_active,
+                held: if was_active { None } else { Some(true) },
+                reason: Some("idle".into()),
+                session_id: Some(session),
+                turn_id: obs.turn_id.clone(),
+                turn_origin: obs.turn_origin,
+            })
+            .unwrap(),
+            outcome,
+        ));
     }
     diagnostic.record("stop.adapter_acknowledged");
     observation_watch.retain();
-    Ok(serde_json::to_value(InterruptResponse {
-        interrupted: true,
-        held: None,
-        reason: None,
-        session_id: Some(session),
-    })
-    .unwrap())
+    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
+        .with_session(session.clone());
+    Ok(attach_action_outcome(
+        serde_json::to_value(InterruptResponse {
+            interrupted: true,
+            held: None,
+            reason: None,
+            session_id: Some(session),
+            turn_id: obs.turn_id,
+            turn_origin: obs.turn_origin,
+        })
+        .unwrap(),
+        outcome,
+    ))
 }
 
 /// Inner registry: returns the success `Value` or an `RpcError`. Splitting it keeps the `match`
@@ -2027,6 +2447,7 @@ async fn route_request_inner(
     req: &Request,
     _attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
     provenance: nexus_contracts::VerifiedMessageProvenance,
+    explicit_action_id: Option<&str>,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
     match req.method.as_str() {
@@ -2093,12 +2514,25 @@ async fn route_request_inner(
                 .ingest(r, false)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
-            // Revive any DEAD recipient so a routed notification wakes a dead agent — the SAME
-            // mechanism as DMs/threads. `ensure_harness_live` resolves the name across projects and
-            // its respawn re-rings the drain, so the just-ingested notification lands once the
-            // harness is back. No-op for live agents / non-agents.
+            // Wake routed notification recipients unless they are archived; direct routed
+            // notifications create pending `in_flight` rows that need delivery.
             if !state.is_startup_revive_degraded() {
                 for name in &out.routed_to {
+                    if let Ok(Some(row)) = Sessions::new(&state.store)
+                        .find_by_name_any_project(name)
+                        .await
+                    {
+                        let away = nexus_store::repos::agent_away_status(
+                            &state.store,
+                            row.agent_id.as_deref(),
+                            &row.session_id,
+                        )
+                        .await
+                        .unwrap_or(nexus_store::repos::AgentAwayStatus::Live);
+                        if matches!(away, nexus_store::repos::AgentAwayStatus::Archived) {
+                            continue;
+                        }
+                    }
                     let _ = state.ensure_alive(name, "default").await;
                 }
             }
@@ -2121,6 +2555,22 @@ async fn route_request_inner(
                 .whoami(c)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "identities.list" => {
+            let c = require(caller)?;
+            let r: nexus_contracts::LocalIdentityListRequest = parse(p)?;
+            let out = nexus_bus::name_resolver::list(&state.store, c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "identities.resolve" => {
+            let c = require(caller)?;
+            let r: nexus_contracts::ResolveRequest = parse(p)?;
+            let out = nexus_bus::name_resolver::resolve(&state.store, c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
             Ok(serde_json::to_value(out).unwrap())
         }
         "members" => {
@@ -2161,6 +2611,23 @@ async fn route_request_inner(
             }
             Ok(serde_json::to_value(out).unwrap())
         }
+        "daemon.memory" => {
+            let c = require_admin(caller)?;
+            let is_human = state
+                .identity_admin
+                .caller_is_human_admin(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            if !is_human {
+                return Err(RpcError {
+                    code: nexus_contracts::codes::FORBIDDEN,
+                    message: "daemon.memory requires a human operator".into(),
+                    data: None,
+                });
+            }
+            let report = crate::daemon::memory::collect_daemon_memory_report(state).await;
+            Ok(serde_json::to_value(report).unwrap())
+        }
         "heartbeat" => {
             let c = require(caller)?;
             let out = state
@@ -2191,7 +2658,33 @@ async fn route_request_inner(
         "metadata.set" => {
             let c = require(caller)?;
             let r: MetadataSetRequest = parse(p)?;
+            let is_thread_meta = r.entity == nexus_contracts::MetadataEntityKind::Thread;
+            let meta_target = r.id.clone();
+            let meta_id_kind = r.id_kind.clone();
             let out = state.set_entity_metadata(c, r).await?;
+            if is_thread_meta {
+                let selector = match meta_id_kind.as_deref() {
+                    Some("id") => nexus_store::repos::metadata::ThreadSelector::Id(&meta_target),
+                    Some("name") => nexus_store::repos::metadata::ThreadSelector::Name(&meta_target),
+                    _ => nexus_store::repos::metadata::ThreadSelector::IdOrName(&meta_target),
+                };
+                let resolved_tid = Metadata::new(&state.store)
+                    .resolve_thread_selector(selector)
+                    .await
+                    .ok()
+                    .flatten();
+                Box::pin(
+                    super::messaging_views::publish_thread_lifecycle_event_with_id(
+                        state,
+                        "metadata_updated",
+                        &meta_target,
+                        resolved_tid,
+                        None,
+                        None,
+                    ),
+                )
+                .await;
+            }
             Ok(serde_json::to_value(out).unwrap())
         }
         "hook.metadata.merge" => {
@@ -2230,6 +2723,18 @@ async fn route_request_inner(
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
+        }
+        "agents.roster" => {
+            let c = require(caller)?;
+            super::session_views::handle_agents_roster(state, c, p.as_ref()).await
+        }
+        "session.history" => {
+            let c = require(caller)?;
+            super::session_views::handle_session_history(state, c, p.as_ref()).await
+        }
+        "session.history.block" => {
+            let c = require(caller)?;
+            super::session_views::handle_session_history_block(state, c, p.as_ref()).await
         }
         "agent.show" => {
             let c = require(caller)?;
@@ -2317,22 +2822,64 @@ async fn route_request_inner(
             Ok(serde_json::to_value(out).unwrap())
         }
         "agent.doctor" => {
-            let _c = require(caller)?;
+            let c = require(caller)?;
             let r: super::app::agents_doctor::AgentsDoctorRequest = match p {
                 Some(v) if !v.is_null() => serde_json::from_value(v.clone())
                     .map_err(|e| invalid_params(format!("invalid agent.doctor params: {e}")))?,
                 _ => Default::default(),
             };
-            let out = state
+            if c.tier != Tier::Admin {
+                let self_target = r
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|target| !target.is_empty() && target == c.name);
+                if !self_target {
+                    return Err(RpcError {
+                        code: nexus_contracts::codes::FORBIDDEN,
+                        message: "agent.doctor requires admin authority for other agents".into(),
+                        data: None,
+                    });
+                }
+            }
+            let mut out = state
                 .agents_doctor(r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            if c.tier != Tier::Admin {
+                let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
+                let caller_sid = c.session.0.as_str();
+                out.agents.retain(|entry| {
+                    caller_aid.is_some_and(|aid| !aid.is_empty() && entry.agent_id == aid)
+                        || entry.session_id == caller_sid
+                });
+                out.total_agents = out.agents.len();
+                out.unhealthy_agents = out.agents.iter().filter(|a| !a.healthy).count();
+                out.healthy = out.unhealthy_agents == 0;
+            }
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "harness.availability" => {
+            let _c = require_admin(caller)?;
+            let out = state
+                .harness_availability()
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
         }
-        "harness.availability" => {
-            let _c = require(caller)?;
+        "harness.models" => {
+            let _c = require_admin(caller)?;
+            let r: super::app::harness_models::HarnessModelsRequest = match p {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                    .map_err(|e| invalid_params(format!("invalid harness.models params: {e}")))?,
+                _ => {
+                    return Err(invalid_params(
+                        "invalid harness.models params: kind is required",
+                    ))
+                }
+            };
             let out = state
-                .harness_availability()
+                .harness_models(r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
@@ -2402,9 +2949,72 @@ async fn route_request_inner(
             ))
             .await
         }
+        "jobs.list" => {
+            let c = require(caller)?;
+            crate::daemon::jobs::rpc_jobs_list(state, c)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.get" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_get(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.create" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_create(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.update" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_update(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.pause" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_set_enabled(state, c, &params, false)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.resume" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_set_enabled(state, c, &params, true)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.delete" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_delete(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.runNow" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_run_now(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.runs" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs::rpc_jobs_runs(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
         "send" => {
             let c = require(caller)?;
             let expected_thread_id = extract_expected_thread_id(p.as_ref())?;
+            let answers = extract_answers(p.as_ref())?;
             let r: SendRequest = parse(p)?;
             validate_send_request(&r).map_err(|e| contract_to_rpc(&e))?;
             // A thread post must reach its agent MEMBERS, not just sit in their inboxes. After the
@@ -2426,30 +3036,48 @@ async fn route_request_inner(
                 }
                 _ => None,
             };
-            let dm_body_for_inbox = if dm_target.is_some()
-                && state.plugin_runtime.has_identities_inbox()
-            {
-                Some((r.body.clone(), r.summary.clone()))
-            } else {
-                None
-            };
-            if let Some((name, agent_id)) = &dm_target {
-                state
-                    .hold_cold_dm_target(name.as_deref(), agent_id.as_ref())
-                    .await;
+            let need_dm_inbox_handoff =
+                dm_target.is_some() && state.plugin_runtime.has_identities_inbox();
+            let is_quiet_delivery = r
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get(nexus_bus::broadcast_messages::MESSAGE_DELIVERY_METADATA_KEY))
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| d.trim().eq_ignore_ascii_case("quiet"));
+            if !is_quiet_delivery {
+                if let Some((name, agent_id)) = &dm_target {
+                    state
+                        .hold_cold_dm_target(name.as_deref(), agent_id.as_ref())
+                        .await;
+                }
             }
             let send_started = std::time::Instant::now();
             let out = state
                 .bus
-                .send_with_expected_thread_id_and_provenance(
+                .send_in_context(
                     c,
                     r,
-                    expected_thread_id.clone(),
-                    provenance,
+                    nexus_contracts::SendContext {
+                        expected_thread_id: expected_thread_id.clone(),
+                        provenance,
+                        answers,
+                    },
                 )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             let accept_duration_ms = send_started.elapsed().as_millis() as u64;
+            // Read the committed post-hook text & mentions from the durable message row so
+            // `identities` DM handoff and thread `@mention` wake decisions always reflect
+            // hook redactions/mutations rather than pre-hook input.
+            let committed_content = if need_dm_inbox_handoff || post_thread.is_some() {
+                nexus_store::repos::Messages::new(&state.store)
+                    .get_committed_content(&out.message_id)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
             if let Some((name, agent_id)) = dm_target {
                 let to_label = name
                     .as_deref()
@@ -2464,44 +3092,90 @@ async fn route_request_inner(
                 );
                 // T-1867 production wiring: persist addressed DM into `identities` persistent
                 // `inbox.db` (idempotent on `(message_id, agent_id)`), zero overhead when disabled.
-                if let Some((body_text, summary_text)) = dm_body_for_inbox {
-                    let resolved_aid = if let Some(ref aid) = agent_id {
-                        Some(aid.0.clone())
-                    } else if let Some(ref target_name) = name {
-                        Sessions::new(&state.store)
-                            .find_by_name(&c.project, target_name)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|row| row.agent_id)
-                    } else {
-                        None
-                    };
-                    if let Some(target_aid) = resolved_aid {
-                        if let Err(err) = state
-                            .plugin_runtime
-                            .dispatch_inbox_handoff(json!({
-                                "messageId": out.message_id.0,
-                                "agentId": target_aid,
-                                "fromName": c.name,
-                                "scope": "dm",
-                                "body": body_text,
-                                "summary": summary_text,
-                                "createdAtMs": nexus_common::now(),
-                            }))
-                            .await
-                        {
-                            tracing::warn!(
-                                target: "nexus::delivery",
-                                message_id = %out.message_id,
-                                agent_id = %target_aid,
-                                error = %err.message,
-                                "identities inbox handoff failed; core transport retains message"
-                            );
+                if need_dm_inbox_handoff {
+                    if let Some((body_text, summary_text, _)) = committed_content.as_ref() {
+                        let resolved_aid = if let Some(ref aid) = agent_id {
+                            Some(aid.0.clone())
+                        } else if let Some(ref target_name) = name {
+                            let sessions = Sessions::new(&state.store);
+                            match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                                Some(row) => row.agent_id,
+                                None => sessions
+                                    .find_by_name_any_project(target_name)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|row| row.agent_id),
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(target_aid) = resolved_aid {
+                            if let Err(err) = state
+                                .plugin_runtime
+                                .dispatch_inbox_handoff(json!({
+                                    "messageId": out.message_id.0,
+                                    "agentId": target_aid,
+                                    "fromName": c.name,
+                                    "scope": "dm",
+                                    "body": body_text,
+                                    "summary": summary_text,
+                                    "createdAtMs": nexus_common::now(),
+                                }))
+                                .await
+                            {
+                                tracing::warn!(
+                                    target: "nexus::delivery",
+                                    message_id = %out.message_id,
+                                    agent_id = %target_aid,
+                                    error = %err.message,
+                                    "identities inbox handoff failed; core transport retains message"
+                                );
+                            }
                         }
                     }
                 }
-                state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
+                let mut should_wake_dm = true;
+                if is_quiet_delivery {
+                    let target_row = if let Some(ref aid) = agent_id {
+                        Sessions::new(&state.store)
+                            .find_by_agent_id(&aid.0)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else if let Some(ref target_name) = name {
+                        let sessions = Sessions::new(&state.store);
+                        match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                            Some(row) => Some(row),
+                            None => sessions
+                                .find_by_name_any_project(target_name)
+                                .await
+                                .ok()
+                                .flatten(),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(row) = target_row {
+                        let away = nexus_store::repos::agent_away_status(
+                            &state.store,
+                            row.agent_id.as_deref(),
+                            &row.session_id,
+                        )
+                        .await
+                        .unwrap_or(nexus_store::repos::AgentAwayStatus::Live);
+                        if matches!(
+                            away,
+                            nexus_store::repos::AgentAwayStatus::Away
+                                | nexus_store::repos::AgentAwayStatus::Archived
+                        ) {
+                            should_wake_dm = false;
+                        }
+                    }
+                }
+                if should_wake_dm {
+                    state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
+                }
             }
             if let Some(thread) = post_thread {
                 crate::daemon::delivery_timeline::log_accepted_timed(
@@ -2511,13 +3185,19 @@ async fn route_request_inner(
                     "thread",
                     accept_duration_ms,
                 );
+                let (post_body, post_mention) = match committed_content {
+                    Some((body, _, mention)) => (Some(body), mention),
+                    None => (None, Vec::new()),
+                };
                 state
-                    .wake_thread_agents_checked(
+                    .wake_thread_agents_for_message(
                         &thread,
                         expected_thread_id.as_deref(),
                         &c.project,
                         &c.name,
                         &out.message_id,
+                        post_body.as_deref(),
+                        &post_mention,
                     )
                     .await;
             }
@@ -2528,6 +3208,7 @@ async fn route_request_inner(
         // headed PTY types `/compact`). Transports without a compact verb error loudly instead of
         // injecting literal text the model would just read as chat.
         "compact" => {
+            let action_id = resolved_action_id(explicit_action_id);
             let c = require(caller)?;
             if let Some(params) = p {
                 nexus_contracts::prompt::validate_expected_session(params)
@@ -2543,17 +3224,353 @@ async fn route_request_inner(
                 None,
             )
             .await?;
-            ensure_no_live_background_work_for_idle_action(state, &session).await?;
+            hold_compact_until_foreground_turn_ends(state, &session).map_err(|error| {
+                let outcome = action_outcome_for_error(
+                    action_id.clone(),
+                    NonMessageActionCode::Compact,
+                    None,
+                    Some(session.clone()),
+                    &error,
+                );
+                rpc_error_with_action_outcome(error, outcome)
+            })?;
             state
                 .agent
-                .compact(&session)
+                .compact_with_instructions(&session, r.instructions.as_deref())
                 .await
-                .map_err(|e| contract_to_rpc(&e))?;
-            Ok(serde_json::to_value(nexus_contracts::CompactResponse {
-                started: true,
-                session_id: Some(session),
-            })
-            .unwrap())
+                .map_err(|e| {
+                    let rpc = contract_to_rpc(&e);
+                    let outcome = action_outcome_for_error(
+                        action_id.clone(),
+                        NonMessageActionCode::Compact,
+                        None,
+                        Some(session.clone()),
+                        &rpc,
+                    );
+                    rpc_error_with_action_outcome(rpc, outcome)
+                })?;
+            let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Compact)
+                .with_session(session.clone());
+            Ok(attach_action_outcome(
+                serde_json::to_value(nexus_contracts::CompactResponse {
+                    started: true,
+                    session_id: Some(session),
+                })
+                .unwrap(),
+                outcome,
+            ))
+        }
+        "model" => {
+            let action_id = resolved_action_id(explicit_action_id);
+            let c = require(caller)?;
+            if let Some(params) = p {
+                nexus_contracts::prompt::validate_expected_session(params)
+                    .map_err(|error| contract_to_rpc(&error))?;
+            }
+            let r: ModelActionRequest = parse(p)?;
+            let model_id = r.model_id.trim();
+            if model_id.is_empty() {
+                let error = invalid_params("modelId is required");
+                let outcome = action_outcome_for_error(
+                    action_id,
+                    NonMessageActionCode::Model,
+                    None,
+                    None,
+                    &error,
+                );
+                return Err(rpc_error_with_action_outcome(error, outcome));
+            }
+            let session = resolve_session_dispatch_target(
+                state,
+                c,
+                r.agent_id.as_ref(),
+                &r.name,
+                r.expected_session_id.as_ref(),
+                None,
+            )
+            .await?;
+            let row = prompt_target_row_by_session(state, &session).await?;
+            if !has_headed_model_switch(&row) {
+                let outcome = ActionOutcome::not_possible(
+                    action_id,
+                    NonMessageActionCode::Model,
+                    "This session transport does not support switching models in place.",
+                )
+                .with_session(session);
+                return Ok(attach_action_outcome(json!({ "ok": false }), outcome));
+            }
+            let agent_id = match row.agent_id {
+                Some(id) => id,
+                None => {
+                    let error = invalid_params("model switch requires an agentId");
+                    let outcome = action_outcome_for_error(
+                        action_id,
+                        NonMessageActionCode::Model,
+                        None,
+                        Some(session),
+                        &error,
+                    );
+                    return Err(rpc_error_with_action_outcome(error, outcome));
+                }
+            };
+            let result = state
+                .acp_session_call(
+                    c,
+                    super::services::acp_session::CallRequest {
+                        agent_id,
+                        expected_session_id: session.0.clone(),
+                        method: nexus_contracts::headed_models::QUEUE_MODEL_SWITCH.to_owned(),
+                        params: json!({
+                            "sessionId": session.0,
+                            "modelId": model_id,
+                            "actionId": action_id,
+                        }),
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    let outcome = action_outcome_for_error(
+                        action_id.clone(),
+                        NonMessageActionCode::Model,
+                        None,
+                        Some(session.clone()),
+                        &error,
+                    );
+                    rpc_error_with_action_outcome(error, outcome)
+                })?;
+            let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Model)
+                .with_session(session);
+            Ok(attach_action_outcome(result, outcome))
+        }
+        "clear" => {
+            let action_id = resolved_action_id(explicit_action_id);
+            let c = require(caller)?;
+            if let Some(params) = p {
+                nexus_contracts::prompt::validate_expected_session(params)
+                    .map_err(|error| contract_to_rpc(&error))?;
+            }
+            let r: ClearActionRequest = parse(p)?;
+            let session = resolve_session_dispatch_target(
+                state,
+                c,
+                r.agent_id.as_ref(),
+                &r.name,
+                r.expected_session_id.as_ref(),
+                None,
+            )
+            .await?;
+            let row = prompt_target_row_by_session(state, &session).await?;
+            match prompt_slash_action(&row, "/clear") {
+                Ok(Some(PromptSlashAction::PromptVerbatim)) => {
+                    state
+                        .agent
+                        .prompt(&session, "/clear".to_string())
+                        .await
+                        .map_err(|error| {
+                            let rpc = contract_to_rpc(&error);
+                            let outcome = action_outcome_for_error(
+                                action_id.clone(),
+                                NonMessageActionCode::Clear,
+                                None,
+                                Some(session.clone()),
+                                &rpc,
+                            );
+                            rpc_error_with_action_outcome(rpc, outcome)
+                        })?;
+                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Clear)
+                        .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "cleared": true, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+                Ok(_) => {
+                    let outcome = ActionOutcome::not_possible(
+                        action_id,
+                        NonMessageActionCode::Clear,
+                        "This session transport cannot clear conversation context.",
+                    )
+                    .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "cleared": false, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+                Err(error) => {
+                    let outcome = ActionOutcome::not_possible(
+                        action_id,
+                        NonMessageActionCode::Clear,
+                        error.message,
+                    )
+                    .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "cleared": false, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+            }
+        }
+        "slash_command" => {
+            let action_id = resolved_action_id(explicit_action_id);
+            let c = require(caller)?;
+            if let Some(params) = p {
+                nexus_contracts::prompt::validate_expected_session(params)
+                    .map_err(|error| contract_to_rpc(&error))?;
+            }
+            let r: SlashCommandActionRequest = parse(p)?;
+            let Some(command_name) = normalize_slash_command_name(&r.command_name) else {
+                let error = invalid_params("commandName must be a valid slash command name");
+                let outcome = action_outcome_for_error(
+                    action_id,
+                    NonMessageActionCode::SlashCommand,
+                    None,
+                    None,
+                    &error,
+                );
+                return Err(rpc_error_with_action_outcome(error, outcome));
+            };
+            let session = resolve_session_dispatch_target(
+                state,
+                c,
+                r.agent_id.as_ref(),
+                &r.name,
+                r.expected_session_id.as_ref(),
+                None,
+            )
+            .await?;
+            let row = prompt_target_row_by_session(state, &session).await?;
+            let rendered = match r.args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                Some(args) => format!("/{command_name} {args}"),
+                None => format!("/{command_name}"),
+            };
+            match prompt_slash_action(&row, &rendered) {
+                Ok(Some(PromptSlashAction::NativeCompact(instructions))) => {
+                    hold_compact_until_foreground_turn_ends(state, &session).map_err(|error| {
+                        let outcome = action_outcome_for_error(
+                            action_id.clone(),
+                            NonMessageActionCode::SlashCommand,
+                            Some(&command_name),
+                            Some(session.clone()),
+                            &error,
+                        );
+                        rpc_error_with_action_outcome(error, outcome)
+                    })?;
+                    state
+                        .agent
+                        .compact_with_instructions(&session, instructions.as_deref())
+                        .await
+                        .map_err(|e| {
+                            let rpc = contract_to_rpc(&e);
+                            let outcome = action_outcome_for_error(
+                                action_id.clone(),
+                                NonMessageActionCode::SlashCommand,
+                                Some(&command_name),
+                                Some(session.clone()),
+                                &rpc,
+                            );
+                            rpc_error_with_action_outcome(rpc, outcome)
+                        })?;
+                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                        .with_command_name(command_name)
+                        .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "executed": true, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+                Ok(Some(PromptSlashAction::QueueModelSwitch(model))) => {
+                    let agent_id = match row.agent_id {
+                        Some(id) => id,
+                        None => {
+                            let error = invalid_params("/model requires agentId");
+                            let outcome = action_outcome_for_error(
+                                action_id,
+                                NonMessageActionCode::SlashCommand,
+                                Some(&command_name),
+                                Some(session),
+                                &error,
+                            );
+                            return Err(rpc_error_with_action_outcome(error, outcome));
+                        }
+                    };
+                    let result = state
+                        .acp_session_call(
+                            c,
+                            super::services::acp_session::CallRequest {
+                                agent_id,
+                                expected_session_id: session.0.clone(),
+                                method: nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
+                                    .to_owned(),
+                                params: json!({
+                                    "sessionId": session.0,
+                                    "modelId": model,
+                                    "actionId": action_id,
+                                }),
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            let outcome = action_outcome_for_error(
+                                action_id.clone(),
+                                NonMessageActionCode::SlashCommand,
+                                Some(&command_name),
+                                Some(session.clone()),
+                                &error,
+                            );
+                            rpc_error_with_action_outcome(error, outcome)
+                        })?;
+                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                        .with_command_name(command_name)
+                        .with_session(session);
+                    Ok(attach_action_outcome(result, outcome))
+                }
+                Ok(Some(PromptSlashAction::PromptVerbatim)) => {
+                    state.agent.prompt(&session, rendered).await.map_err(|error| {
+                        let rpc = contract_to_rpc(&error);
+                        let outcome = action_outcome_for_error(
+                            action_id.clone(),
+                            NonMessageActionCode::SlashCommand,
+                            Some(&command_name),
+                            Some(session.clone()),
+                            &rpc,
+                        );
+                        rpc_error_with_action_outcome(rpc, outcome)
+                    })?;
+                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                        .with_command_name(command_name)
+                        .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "executed": true, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+                Ok(None) => {
+                    let outcome = ActionOutcome::not_possible(
+                        action_id,
+                        NonMessageActionCode::SlashCommand,
+                        format!("Command /{command_name} is not supported on this session."),
+                    )
+                    .with_command_name(command_name)
+                    .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "executed": false, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+                Err(error) => {
+                    let outcome = ActionOutcome::not_possible(
+                        action_id,
+                        NonMessageActionCode::SlashCommand,
+                        error.message,
+                    )
+                    .with_command_name(command_name)
+                    .with_session(session.clone());
+                    Ok(attach_action_outcome(
+                        json!({ "executed": false, "sessionId": session.0 }),
+                        outcome,
+                    ))
+                }
+            }
         }
         // Send a natively queued input now (a headed harness's Ctrl+Enter "send now" control).
         // Writes only while a native queue entry is visible; `sent: false` means nothing was queued.
@@ -2667,11 +3684,20 @@ async fn route_request_inner(
         "thread.new" => {
             let c = require(caller)?;
             let r: CreateThreadRequest = parse(p)?;
+            let thread_name = r.name.clone();
             state
                 .bus
                 .create_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "created",
+                &thread_name,
+                None,
+                None,
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.join" => {
@@ -2683,46 +3709,98 @@ async fn route_request_inner(
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             notify_thread_add(state, c, &c.name, &r.name).await?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "member_added",
+                &r.name,
+                None,
+                Some(&c.name),
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.leave" => {
             let c = require(caller)?;
             let r: LeaveThreadRequest = parse(p)?;
+            let thread_name = r.name.clone();
             state
                 .bus
                 .leave_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "member_removed",
+                &thread_name,
+                None,
+                Some(&c.name),
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.archive" => {
             let c = require(caller)?;
             let r: ArchiveThreadRequest = parse(p)?;
+            let thread_name = r.name.clone();
             state
                 .bus
                 .archive_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "archived",
+                &thread_name,
+                None,
+                None,
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.delete" => {
             let c = require(caller)?;
             let r: DeleteThreadRequest = parse(p)?;
+            let thread_name = r.name.clone();
+            let deleted_thread_id = nexus_store::repos::RoutingThreads::new(&state.store)
+                .find_by_name_or_id(&thread_name)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| row.thread_id.0);
             state
                 .bus
                 .delete_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event_with_id(
+                state,
+                "deleted",
+                &thread_name,
+                deleted_thread_id,
+                None,
+                None,
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.rename" => {
             let c = require_user_reach(caller)?;
             let r: RenameThreadRequest = parse(p)?;
+            let old_name = r.name.clone();
+            let new_name = r.new_name.clone();
             state
                 .bus
                 .rename_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "renamed",
+                &new_name,
+                Some(&old_name),
+                None,
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.addMember" => {
@@ -2748,17 +3826,35 @@ async fn route_request_inner(
             if !is_remote_qualified_name(&r.member) {
                 notify_thread_add(state, c, &r.member, &r.name).await?;
             }
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "member_added",
+                &r.name,
+                None,
+                Some(&r.member),
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.removeMember" => {
             let c = require(caller)?;
             let expected_thread_id = extract_expected_thread_id(p.as_ref())?;
             let r: nexus_contracts::ThreadMemberRequest = parse(p)?;
+            let thread_name = r.name.clone();
+            let member_name = r.member.clone();
             state
                 .bus
                 .remove_thread_member_checked(c, r, expected_thread_id)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            Box::pin(super::messaging_views::publish_thread_lifecycle_event(
+                state,
+                "member_removed",
+                &thread_name,
+                None,
+                Some(&member_name),
+            ))
+            .await;
             Ok(Value::Null)
         }
         "thread.members" => {
@@ -3209,8 +4305,7 @@ async fn route_request_inner(
         "admin.evict" => {
             let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
-            let name = state
-                .evict_agent(r.agent_id.as_ref(), &r.name, &c.project)
+            let name = Box::pin(state.evict_agent(r.agent_id.as_ref(), &r.name, &c.project))
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(RemoveResponse {
@@ -3223,8 +4318,7 @@ async fn route_request_inner(
         "admin.delete" => {
             let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
-            let out = state
-                .delete_agent(c, r.agent_id.as_ref(), &r.name)
+            let out = Box::pin(state.delete_agent(c, r.agent_id.as_ref(), &r.name))
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
@@ -3414,6 +4508,87 @@ async fn route_request_inner(
                 .map_err(|error| contract_to_rpc(&error))?;
             Ok(serde_json::to_value(ack).unwrap())
         }
+        "proxy.raw_stream.ingest" => {
+            let caller = require(caller)?;
+            let record: super::proxy_control::raw_stream::RawStreamRecord = parse(p)?;
+            let published = super::proxy_control::raw_stream::handle_ingest_rpc(state, caller, record)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(published).unwrap())
+        }
+        "proxy.raw_stream.read" => {
+            let caller = require(caller)?;
+            let req: super::proxy_control::raw_stream::RawStreamReadRequest = parse(p)?;
+            let resp = super::proxy_control::raw_stream::handle_read_rpc(state, caller, req)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(resp).unwrap())
+        }
+        "conversation.steps.list" => {
+            let caller = require(caller)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ListStepsReq {
+                session_id: String,
+                #[serde(default)]
+                helper_id: Option<String>,
+                #[serde(default)]
+                after_number: u64,
+                #[serde(default)]
+                limit: Option<usize>,
+            }
+            let req: ListStepsReq = parse(p)?;
+            authorize_conversation_steps_read(state, caller, &req.session_id).await?;
+            let steps = nexus_store::repos::ConversationSteps::new(&state.store)
+                .list_steps(
+                    &req.session_id,
+                    req.helper_id.as_deref(),
+                    req.after_number,
+                    req.limit.unwrap_or(500),
+                )
+                .await
+                .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+            Ok(serde_json::json!({ "steps": steps }))
+        }
+        "conversation.steps.helpers" => {
+            let caller = require(caller)?;
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ListHelpersReq {
+                session_id: String,
+            }
+            let req: ListHelpersReq = parse(p)?;
+            authorize_conversation_steps_read(state, caller, &req.session_id).await?;
+            let helpers = nexus_store::repos::ConversationSteps::new(&state.store)
+                .list_helper_streams(&req.session_id)
+                .await
+                .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+            Ok(serde_json::json!({ "helpers": helpers }))
+        }
+        "proxy.mode.get" => {
+            let caller = require(caller)?;
+            let req: super::proxy_control::lifecycle::ProxyModeGetRequest = parse(p)?;
+            let resp = super::proxy_control::lifecycle::handle_mode_get_rpc(state, caller, req)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(resp).unwrap())
+        }
+        "proxy.mode.set" => {
+            let caller = require(caller)?;
+            let req: super::proxy_control::lifecycle::ProxyModeSetRequest = parse(p)?;
+            let resp = super::proxy_control::lifecycle::handle_mode_set_rpc(state, caller, req)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(resp).unwrap())
+        }
+        "proxy.exchange.stop" => {
+            let caller = require(caller)?;
+            let req: super::proxy_control::lifecycle::ProxyExchangeStopRequest = parse(p)?;
+            let resp = super::proxy_control::lifecycle::handle_exchange_stop_rpc(state, caller, req)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(resp)
+        }
         "mcp_hub.grant" => {
             let c = require(caller)?;
             state
@@ -3597,22 +4772,44 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
 
     async fn input_interrupted(
         &self,
-        event: WsEvent,
+        mut event: WsEvent,
         reason: &str,
         delivered: bool,
     ) -> Result<(), String> {
+        stamp_proven_turn_end_marker(
+            &mut event,
+            if delivered {
+                "_provenBoundary"
+            } else {
+                "_provenPreWriteSettlement"
+            },
+        );
         self.settle_interrupted_with_accepted(event, reason, delivered, true)
             .await?;
         Ok(())
     }
 }
 
+fn stamp_proven_turn_end_marker(event: &mut WsEvent, marker: &str) {
+    if let WsEvent::AgentUpdate {
+        kind: AgentUpdateKind::TurnEnd,
+        data,
+        ..
+    } = event
+    {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert(marker.to_string(), Value::Bool(true));
+        }
+    }
+}
+
 impl PromptDeliveryEvents {
     pub(super) async fn settle_pre_write_interrupted(
         &self,
-        event: WsEvent,
+        mut event: WsEvent,
         reason: &str,
     ) -> Result<(), String> {
+        stamp_proven_turn_end_marker(&mut event, "_provenPreWriteSettlement");
         let updated = self
             .settle_interrupted_with_accepted(event, reason, false, false)
             .await?;
@@ -3782,5 +4979,344 @@ impl PromptDeliveryEvents {
             "sessionId": self.pending.session,
             "clientMessageId": self.pending.message_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod action_params_tests {
+    use super::{parse, take_envelope_action_trace_ids};
+    use serde_json::json;
+
+    #[test]
+    fn stop_and_switch_take_the_id_that_the_command_queue_adds() {
+        let mut stop = json!({ "sessionId": "s_1", "actionId": "act-1", "traceId": "act-1" });
+        assert_eq!(
+            take_envelope_action_trace_ids(&mut stop).as_deref(),
+            Some("act-1")
+        );
+        let parsed: nexus_contracts::StopRequest = parse(&Some(stop)).unwrap();
+        assert_eq!(parsed.session_id.0, "s_1");
+
+        let mut foreign = json!({ "sessionId": "s_1", "force": true });
+        assert_eq!(take_envelope_action_trace_ids(&mut foreign), None);
+        assert!(parse::<nexus_contracts::StopRequest>(&Some(foreign)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pre_write_settlement_tests {
+    use super::{settle_tracked_interrupted, PromptDeliveryEvents};
+    use crate::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
+    use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+    use crate::daemon::services::ws_sink::WsSink;
+    use nexus_contracts::{AgentUpdateKind, EventSink, SessionId, WsEvent};
+    use nexus_store::repos::daemon_state::PendingPromptReceipt;
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, CommandIntents, NewAgent, NewAgentRuntime, NewCommandIntent,
+        NewSession, Sessions,
+    };
+    use nexus_store::Store;
+    use serde_json::{json, Value};
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Weak};
+
+    async fn setup_claimed_prompt(
+        store: &Arc<Store>,
+        ws: &WsSink,
+        agent_id: &str,
+        session_id: &SessionId,
+        command_id: &str,
+        client_message_id: &str,
+    ) -> Arc<PromptDeliveryEvents> {
+        let repo = CommandIntents::new(store);
+        repo.insert_pending(NewCommandIntent {
+            command_id: command_id.to_string(),
+            kind: nexus_store::command_kinds::harness::PROMPT.to_string(),
+            project: "default".to_string(),
+            caller_name: "operator".to_string(),
+            caller_session_id: Some("local-operator".to_string()),
+            caller_runtime_id: Some("local-operator".to_string()),
+            caller_agent_id: None,
+            caller_principal_id: None,
+            caller_client_key: None,
+            caller_kind: Some("human".to_string()),
+            caller_tier: Some("admin".to_string()),
+            idempotency_key: None,
+            request_json: json!({
+                "name": "worker",
+                "agentId": agent_id,
+                "expectedSessionId": session_id.0,
+                "sessionId": session_id.0,
+                "text": "interrupted before write",
+                "clientMessageId": client_message_id,
+            })
+            .to_string(),
+            created_at: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+        let claim = repo
+            .claim_next_kind(
+                nexus_common::now(),
+                60_000,
+                nexus_store::command_kinds::harness::PROMPT,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(repo
+            .mark_prompt_started_for_claim(&claim, nexus_common::now())
+            .await
+            .unwrap());
+        let pending = PendingPromptReceipt {
+            command_id: claim.command_id.clone(),
+            attempt: claim.attempts,
+            message_id: client_message_id.to_string(),
+            session: session_id.0.clone(),
+            harness: "claude".to_string(),
+        };
+        pending.arm(store).await.unwrap();
+        Arc::new(PromptDeliveryEvents {
+            tracker: Weak::new(),
+            store: store.clone(),
+            events: ws.clone(),
+            pending,
+            arm_pending: true,
+            delivered: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
+            settlement_lock: tokio::sync::Mutex::new(()),
+            timing: None,
+        })
+    }
+
+    async fn setup_store_and_session(agent_id: &str, session_id: &SessionId) -> Arc<Store> {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: agent_id.to_string(),
+                project: "default".to_string(),
+                name: Some("worker".to_string()),
+                default_harness: Some("claude".to_string()),
+                role: None,
+                tier: Some("agent".to_string()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&store)
+            .create(NewAgentRuntime {
+                runtime_id: session_id.0.clone(),
+                agent_id: agent_id.to_string(),
+                harness: "claude".to_string(),
+                cwd: None,
+                transport: Some("pty".to_string()),
+                presence: Some("online".to_string()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: session_id.clone(),
+                name: Some("worker".to_string()),
+                agent: Some("claude".to_string()),
+                kind: "agent".to_string(),
+                role: None,
+                tier: "agent".to_string(),
+                harness_session_id: None,
+                client_key: None,
+                cwd: None,
+                project: "default".to_string(),
+                transport: Some("pty".to_string()),
+            })
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET agent_id = ?1, presence = 'online' WHERE session_id = ?2",
+                libsql::params![agent_id, session_id.0.clone()],
+            )
+            .await
+            .unwrap();
+        store
+    }
+
+    #[tokio::test]
+    async fn pre_write_interrupted_settlement_reaches_gateway_and_ws_on_idle_lane() {
+        let session = SessionId("s_pre_write_idle".into());
+        let store = setup_store_and_session("ag_pre_write_idle", &session).await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let gw = GatewayStreamPublisher::new(64);
+        let mut gw_rx = gw.subscribe();
+        let ws = WsSink::new(64, Some(store.clone())).with_gateway_stream(gw);
+        ws.attach_core_events(hub.clone());
+        let mut ws_rx = ws.subscribe();
+        let (live_sub, _) = hub.subscribe(CoreEventFilter {
+            events: ["live.piece"].into_iter().map(str::to_string).collect::<HashSet<_>>(),
+            sessions: None,
+            agents: None,
+        });
+
+        // 1. Real pre-write interrupted prompt settlement on an idle lane MUST reach Gateway & WS.
+        let tracked = Some(
+            setup_claimed_prompt(
+                &store,
+                &ws,
+                "ag_pre_write_idle",
+                &session,
+                "cmd_pre_write_idle",
+                "cm_pre_write_idle",
+            )
+            .await,
+        );
+        settle_tracked_interrupted(&tracked, &session, "cm_pre_write_idle")
+            .await
+            .unwrap();
+
+        let mut gw_turn_ends = Vec::new();
+        while let Ok(frame) = gw_rx.try_recv() {
+            if let GatewayStreamFrame::AgentUpdate {
+                kind: AgentUpdateKind::TurnEnd,
+                data,
+                ..
+            } = frame
+            {
+                gw_turn_ends.push(data);
+            }
+        }
+        assert_eq!(
+            gw_turn_ends.len(),
+            1,
+            "pre-write interrupted settlement must reach Gateway on an idle lane"
+        );
+        assert_eq!(gw_turn_ends[0]["status"], "interrupted");
+        assert_eq!(gw_turn_ends[0]["clientMessageId"], "cm_pre_write_idle");
+        assert_eq!(gw_turn_ends[0]["pieceSeq"], 1);
+        assert_eq!(gw_turn_ends[0]["pieceCount"], 1);
+        assert!(gw_turn_ends[0]["turnId"].is_string());
+        assert!(gw_turn_ends[0].get("_provenBoundary").is_none());
+        assert!(gw_turn_ends[0].get("_provenPreWriteSettlement").is_none());
+
+        let mut ws_turn_ends = Vec::new();
+        while let Ok(notif) = ws_rx.try_recv() {
+            if let Some(Ok(WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::TurnEnd,
+                data,
+                ..
+            })) = notif.params.map(serde_json::from_value::<WsEvent>)
+            {
+                ws_turn_ends.push(data);
+            }
+        }
+        assert_eq!(
+            ws_turn_ends.len(),
+            1,
+            "pre-write interrupted settlement must reach WS subscribers on an idle lane"
+        );
+        assert_eq!(ws_turn_ends[0]["clientMessageId"], "cm_pre_write_idle");
+
+        let mut live_turn_ends = Vec::new();
+        while let Ok(delivery) =
+            tokio::time::timeout(std::time::Duration::from_millis(30), live_sub.next()).await
+        {
+            if let SubscriberDelivery::Frame { frame, .. } = delivery {
+                let wire: Value = frame.to_wire_json(1);
+                if wire["event"] == "live.piece" && wire["data"]["pieceKind"] == "turn_end" {
+                    live_turn_ends.push(wire);
+                }
+            }
+        }
+        assert_eq!(live_turn_ends.len(), 1);
+
+        // 2. A stray untagged interrupted TurnEnd on the idle lane MUST still be dropped.
+        ws.emit(WsEvent::AgentUpdate {
+            session_id: session.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+                "clientMessageId": "cm_stray_idle",
+            }),
+        })
+        .await;
+        assert!(
+            gw_rx.try_recv().is_err(),
+            "stray untagged TurnEnd on an idle lane must remain dropped"
+        );
+        assert!(ws_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn pre_write_interrupted_settlement_does_not_seal_unrelated_active_turn() {
+        let session = SessionId("s_pre_write_active".into());
+        let store = setup_store_and_session("ag_pre_write_active", &session).await;
+
+        let gw = GatewayStreamPublisher::new(64);
+        let mut gw_rx = gw.subscribe();
+        let ws = WsSink::new(64, Some(store.clone())).with_gateway_stream(gw);
+
+        // Start an unrelated foreground turn.
+        ws.emit(WsEvent::AgentUpdate {
+            session_id: session.clone(),
+            kind: AgentUpdateKind::Text,
+            data: json!({ "text": "active reply in flight" }),
+        })
+        .await;
+        let active_turn_id = ws
+            .active_foreground_turn_id(&session)
+            .expect("active foreground turn must exist");
+
+        // Settle a separate queued prompt interrupted before write while the foreground turn runs.
+        let tracked = Some(
+            setup_claimed_prompt(
+                &store,
+                &ws,
+                "ag_pre_write_active",
+                &session,
+                "cmd_pre_write_queued",
+                "cm_pre_write_queued",
+            )
+            .await,
+        );
+        settle_tracked_interrupted(&tracked, &session, "cm_pre_write_queued")
+            .await
+            .unwrap();
+
+        // Active foreground turn must stay open and active!
+        assert_eq!(
+            ws.active_foreground_turn_id(&session).as_deref(),
+            Some(active_turn_id.as_str()),
+            "pre-write settlement for another prompt must never seal an unrelated active turn"
+        );
+        assert_eq!(ws.is_foreground_turn_active(&session.0), Some(true));
+
+        let mut settled_ends = Vec::new();
+        while let Ok(frame) = gw_rx.try_recv() {
+            if let GatewayStreamFrame::AgentUpdate {
+                kind: AgentUpdateKind::TurnEnd,
+                data,
+                ..
+            } = frame
+            {
+                settled_ends.push(data);
+            }
+        }
+        assert_eq!(settled_ends.len(), 1);
+        assert_eq!(settled_ends[0]["clientMessageId"], "cm_pre_write_queued");
+        assert_ne!(settled_ends[0]["turnId"].as_str(), Some(active_turn_id.as_str()));
+
+        // Active foreground turn still completes cleanly afterward.
+        ws.emit(WsEvent::AgentUpdate {
+            session_id: session.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({ "status": "completed" }),
+        })
+        .await;
+        assert!(ws.active_foreground_turn_id(&session).is_none());
+        assert!(ws.is_foreground_turn_sealed(&session, &active_turn_id));
     }
 }

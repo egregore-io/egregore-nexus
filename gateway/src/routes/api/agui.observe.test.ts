@@ -6,6 +6,7 @@ import type { GatewayCallerIdentity } from "@server/api/http";
 import type { AgentAccessGrantRow, AgentOwnerRow } from "@server/read/queries";
 import { Kind, Tier } from "@shared/types";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { sessionFanout } from "@server/stream/sessionFanout";
 import { EventEmitter } from "node:events";
 import { CommandQueueHub, handleWs } from "@server/agui/ws.mjs";
@@ -183,16 +184,26 @@ describe("canObserveAgentSession", () => {
     ).toBe(true);
   });
 
-  it("allows agent-admin observe override only for ordinary managed targets", () => {
+  it("allows system-tier observe override only for ordinary managed targets and admin-tier for all targets", () => {
+    const systemAgent = identity("agent-system", "default", {
+      kind: Kind.Agent,
+      tier: Tier.System,
+    });
+    expect(canObserveAgentSession(ownedBy("owner"), systemAgent)).toBe(true);
+    expect(canObserveAgentSession(ownedBy("owner", "default", { tier: "admin" }), systemAgent))
+      .toBe(false);
+    expect(canObserveAgentSession(ownedBy("owner", "default", { sessionKind: "human" }), systemAgent))
+      .toBe(false);
+
     const agentAdmin = identity("agent-admin", "default", {
       kind: Kind.Agent,
       tier: Tier.Admin,
     });
     expect(canObserveAgentSession(ownedBy("owner"), agentAdmin)).toBe(true);
     expect(canObserveAgentSession(ownedBy("owner", "default", { tier: "admin" }), agentAdmin))
-      .toBe(false);
+      .toBe(true);
     expect(canObserveAgentSession(ownedBy("owner", "default", { sessionKind: "human" }), agentAdmin))
-      .toBe(false);
+      .toBe(true);
   });
 });
 
@@ -201,9 +212,12 @@ describe("observeScoped cursor compatibility", () => {
     vi.stubEnv("NEXUS_WEB_AUTH_MODE", "local");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.executeMultiple(`INSERT INTO identities (agent_id,name,metadata_json,updated_at) VALUES ('a_exact','renamed','{}',1), ('a_other','other','{}',1);
-      INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES
-      ('r_old','a_exact','s_old','codex','headless','stopped',1), ('r_new','a_exact','s_new','codex','headless','online',2), ('s_collision','a_other','s_other','codex','headless','online',3);`);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_exact", name: "renamed" });
+    await seedTestIdentity(db, { agentId: "a_other", name: "other" });
+    await seedTestRuntime(db, { runtimeId: "r_old", agentId: "a_exact", sessionId: "s_old", harness: "codex", mode: "headless", status: "stopped", updatedAt: 1 });
+    await seedTestRuntime(db, { runtimeId: "r_new", agentId: "a_exact", sessionId: "s_new", harness: "codex", mode: "headless", status: "online", updatedAt: 2 });
+    await seedTestRuntime(db, { runtimeId: "s_collision", agentId: "a_other", sessionId: "s_other", harness: "codex", mode: "headless", status: "online", updatedAt: 3 });
     const subscribed: string[] = [];
     vi.spyOn(sessionFanout, "subscribe").mockImplementation((sessionId) => {
       subscribed.push(sessionId);
@@ -345,21 +359,9 @@ describe("observeScoped cursor compatibility", () => {
     vi.stubEnv("NEXUS_WEB_AUTH_MODE", "local");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch([
-      {
-        sql:
-          "INSERT INTO identities (agent_id, name, metadata_json, updated_at) " +
-          "VALUES (?, ?, ?, ?)",
-        args: ["a_alpha", "alpha", "{}", 1],
-      },
-      {
-        sql:
-          "INSERT INTO runtime_descriptors " +
-          "(runtime_id, agent_id, session_id, harness, mode, status, updated_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        args: ["r_alpha", "a_alpha", "s_alpha", "codex", "headless", "online", 1],
-      },
-    ]);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedTestRuntime(db, { runtimeId: "r_alpha", agentId: "a_alpha", sessionId: "s_alpha", harness: "codex", mode: "headless", status: "online", updatedAt: 1 });
     let captured: Record<string, unknown> | undefined;
     vi.spyOn(sessionFanout, "subscribe").mockImplementation((_sessionId, subscriber) => {
       captured = subscriber as unknown as Record<string, unknown>;

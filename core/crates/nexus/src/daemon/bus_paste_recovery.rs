@@ -13,13 +13,19 @@ use std::time::Duration;
 pub(crate) struct PasteRecoveryReporter {
     store: Arc<Store>,
     bus: Arc<dyn BusPort>,
+    notice_target: Option<String>,
     flushing: tokio::sync::Mutex<()>,
 }
 impl PasteRecoveryReporter {
-    pub(crate) fn new(store: Arc<Store>, bus: Arc<dyn BusPort>) -> Self {
+    pub(crate) fn new(
+        store: Arc<Store>,
+        bus: Arc<dyn BusPort>,
+        notice_target: Option<String>,
+    ) -> Self {
         Self {
             store,
             bus,
+            notice_target,
             flushing: tokio::sync::Mutex::new(()),
         }
     }
@@ -77,6 +83,39 @@ impl BusPasteRecovery for PasteRecoveryReporter {
                 return;
             }
         };
+        let target_name = if let Some(configured) = self
+            .notice_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            configured.to_string()
+        } else {
+            let agents = nexus_store::repos::Agents::new(&self.store);
+            let owner_from_agent = agents
+                .find_by_id(&record.agent_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.owner_name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(owner) = owner_from_agent {
+                owner
+            } else if let Some(human_owner) = agents
+                .find_human_owner()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                human_owner
+            } else {
+                "operator".to_string()
+            }
+        };
         let actor = record.agent_name.as_deref().unwrap_or(&record.agent_id);
         let outcome = match record.outcome {
             PasteRetryOutcome::Aborted => {
@@ -106,11 +145,12 @@ impl BusPasteRecovery for PasteRecoveryReporter {
                 &caller,
                 NotifySendRequest {
                     target: NotifyTarget::Name {
-                        name: "trisha".into(),
+                        name: target_name.into(),
                     },
                     source: Some("daemon-paste-recovery".into()),
                     body,
                     idempotency_key: Some(format!("bus-paste-recovery:{}", record.claim.id())),
+                    quiet: false,
                 },
             ),
         )

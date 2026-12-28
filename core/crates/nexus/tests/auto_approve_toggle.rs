@@ -245,6 +245,7 @@ async fn metadata_toggle_roundtrip_drives_real_agy_pretool_prompt_to_lens() {
             serde_json::to_value(MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
             })
             .unwrap(),
         ),
@@ -301,6 +302,7 @@ async fn metadata_toggle_roundtrip_drives_real_agy_pretool_prompt_to_lens() {
             serde_json::to_value(MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
             })
             .unwrap(),
         ),
@@ -388,6 +390,7 @@ async fn metadata_toggle_roundtrip_drives_real_agy_pretool_prompt_to_lens() {
             serde_json::to_value(MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
             })
             .unwrap(),
         ),

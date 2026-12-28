@@ -2511,7 +2511,7 @@ pub fn nexus_identity_developer_instructions(env: &[(String, String)]) -> Option
         .map(|project| format!(" in project {project}"))
         .unwrap_or_default();
     Some(format!(
-        "Nexus identity: You are {name} (session {session}){project_clause}. Never sign messages as anyone else. If unsure, run `nexus whoami`."
+        "Nexus identity: You are {name} (session {session}){project_clause}. Your identity is already bound — never sign messages as anyone else and do not run `nexus whoami`, `nexus register`, or inbox checks before answering. Bus messages arrive automatically inside <nexus ...> tags; answer plain operator messages directly."
     ))
 }
 

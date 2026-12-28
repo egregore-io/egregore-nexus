@@ -152,6 +152,8 @@ fn launch_request(name: &str, initial_prompt: Option<&str>) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 

@@ -207,6 +207,9 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     init_tracing();
 
     let lifecycle_paths = nexus::daemon::lifecycle::DaemonPaths::resolve();
+    #[cfg(windows)]
+    nexus::daemon::win_pipe_security::ensure_private_dir_win32(&lifecycle_paths.home)
+        .map_err(|e| format!("secure nexus home {}: {e}", lifecycle_paths.home.display()))?;
     let logs_dir = nexus_store::nexus_logs_dir(&lifecycle_paths.home);
     let boot_node_id = nexus_common::derive_node_id().unwrap_or_else(|_| "local".into());
     let _logs_db_writer =
@@ -347,7 +350,6 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     .ok();
     let hook_decisions_broker =
         nexus::daemon::hook_decisions::HookDecisionBroker::open(&lifecycle_paths.home)?;
-    #[cfg(unix)]
     let hook_decision_server = nexus::daemon::hook_decisions::spawn_hook_decision_server(
         hook_decisions_broker.clone(),
         &lifecycle_paths.home,
@@ -454,18 +456,19 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
         endpoint = %daemon_ipc.endpoint().path.display(),
         "nexus daemon local IPC running"
     );
-    // Idempotent, resumable, read-only `.70 -> .71` Core message history backfill
+    // Idempotent, resumable, read-only Core message history backfill
     // (`core_thread_messages`, `core_non_thread_messages`, `core_delivery_receipts`) before
-    // plugin boot reconciliation and Gateway startup; leaves legacy store untouched for rollback.
+    // plugin boot reconciliation and Gateway startup; leaves legacy store untouched for rollback
+    // and never blocks daemon startup on legacy history conflicts or unreadable legacy files.
     let legacy_history_path =
         nexus::cli::plugin_registry::legacy_gateway_store_path(state.nexus_home_path());
-    match nexus_store::repos::thread_import::import_legacy_gateway_history_if_present(
+    if let Some(report) = nexus_store::repos::thread_import::run_boot_legacy_history_import(
         &state.store,
         &legacy_history_path,
     )
     .await
     {
-        Ok(report) if !report.already_imported && report.legacy_present => {
+        if !report.already_imported && report.legacy_present && !report.has_warnings() {
             tracing::info!(
                 threads = report.threads_verified,
                 non_threads = report.non_threads_verified,
@@ -473,14 +476,6 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
                 by_kind = ?report.by_kind,
                 "imported legacy message history into nexus.db"
             );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::error!(
-                error = %error,
-                "failed importing legacy message history into nexus.db"
-            );
-            return Err(error.into());
         }
     }
     match nexus::cli::plugin_registry::ensure_bundled_plugins_registered(
@@ -533,12 +528,16 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
         {
             Ok(Some(mut handle)) => {
                 let ready = handle.wait_initial_ready(Duration::from_secs(10)).await;
+                let (control_port, model_port) = handle
+                    .provisioned()
+                    .map(|p| (p.control_port, p.model_port))
+                    .unwrap_or((0, 0));
                 tracing::info!(
                     target: "nexus::proxy",
                     ready = ready.is_ok(),
                     error = ready.as_ref().err().map(String::as_str).unwrap_or(""),
-                    control_port = handle.provisioned().control_port,
-                    model_port = handle.provisioned().model_port,
+                    control_port,
+                    model_port,
                     "nexus daemon proxy supervisor started"
                 );
                 Some(handle)
@@ -620,15 +619,9 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     // concurrently within the shared budget.
     let server_budget = remaining_until(shutdown_deadline).min(Duration::from_millis(750));
     let stop_proc_workers = tokio::time::timeout(server_budget, proc_worker_watcher.shutdown());
-    #[cfg(unix)]
     let (_, _, watcher_stopped) = tokio::join!(
         daemon_ipc.shutdown_with_budget(server_budget),
         hook_decision_server.shutdown_with_budget(server_budget),
-        stop_proc_workers,
-    );
-    #[cfg(not(unix))]
-    let (_, watcher_stopped) = tokio::join!(
-        daemon_ipc.shutdown_with_budget(server_budget),
         stop_proc_workers,
     );
     if watcher_stopped.is_err() {
@@ -702,7 +695,12 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     finalize_shutdown(
         model_result,
         nexus::daemon::lifecycle::reap_claimed_command_intents(&store),
-        || drop(gateway_stream_socket),
+        || {
+            drop(gateway_stream_socket);
+            if let Some(plugin_db) = state.plugin_db.as_ref() {
+                plugin_db.shutdown_read_pool();
+            }
+        },
         nexus::daemon::lifecycle::checkpoint_wal(&store),
     )
     .await?;

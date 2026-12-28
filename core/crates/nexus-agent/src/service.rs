@@ -212,6 +212,181 @@ impl Drop for PendingObservation {
     }
 }
 
+fn update_unsolicited_open_tools(
+    open_tools: &mut std::collections::HashSet<String>,
+    ev: &crate::adapter::StreamEvent,
+) {
+    if ev.kind != AgentUpdateKind::ToolCall {
+        return;
+    }
+    let Some(call_id) = ev
+        .data
+        .get("toolCallId")
+        .or_else(|| ev.data.get("tool_call_id"))
+        .or_else(|| ev.data.get("id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let status = ev
+        .data
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    let terminal = matches!(
+        status.as_deref(),
+        Some("completed" | "done" | "succeeded" | "success" | "ok" | "error" | "failed" | "stopped" | "cancelled" | "canceled" | "rejected")
+    );
+    if terminal {
+        open_tools.remove(call_id);
+    } else {
+        open_tools.insert(call_id.to_string());
+    }
+}
+
+/// Persistent per-session relay for unsolicited ACP `session/update` notifications arriving
+/// outside an active `session/prompt` turn (e.g. background task completions or reminders).
+///
+/// Never cuts a turn on silence: a turn stays open in live WAL while streaming or waiting on a
+/// slow tool, seals as `completed` on an explicit program signal (`ProgramEnd` / `UsageUpdate`),
+/// or seals as `incomplete` right before the next prompt (`SealBeforePrompt`) or session close.
+/// Late trailing pieces from a just-cancelled prompt (`lateAfterEnd`) are forwarded as-is without
+/// opening a new self-started turn.
+fn spawn_unsolicited_acp_relay(
+    session_id: SessionId,
+    events: Arc<dyn EventSink>,
+    projection_tail: Arc<ProjectionTail>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<crate::adapter::UnsolicitedRelayItem>,
+) {
+    tokio::spawn(async move {
+        let mut active_slot: Option<ProjectionSlotGuard> = None;
+        let mut active_turn_key: Option<String> = None;
+        let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        while let Some(item) = rx.recv().await {
+            match item {
+                crate::adapter::UnsolicitedRelayItem::Event(mut ev) => {
+                    let is_late_after_end = ev
+                        .data
+                        .get("lateAfterEnd")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                        || ev
+                            .data
+                            .get("scopedAfterEnd")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    if ev.kind == AgentUpdateKind::Commands || is_late_after_end {
+                        events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session_id.clone(),
+                                kind: ev.kind,
+                                data: ev.data,
+                            })
+                            .await;
+                        continue;
+                    }
+                    if active_slot.is_none() {
+                        let mut slot = projection_tail.reserve();
+                        slot.wait_for_predecessor().await;
+                        active_slot = Some(slot);
+                        active_turn_key = Some(format!("acp_self_{}", uuid::Uuid::new_v4().simple()));
+                    }
+                    if let (Some(key), Some(obj)) =
+                        (active_turn_key.as_deref(), ev.data.as_object_mut())
+                    {
+                        obj.entry("producerTurnId".to_string())
+                            .or_insert_with(|| serde_json::Value::String(key.to_string()));
+                    }
+                    update_unsolicited_open_tools(&mut open_tools, &ev);
+                    events
+                        .emit(WsEvent::AgentUpdate {
+                            session_id: session_id.clone(),
+                            kind: ev.kind,
+                            data: ev.data,
+                        })
+                        .await;
+                }
+                crate::adapter::UnsolicitedRelayItem::ProgramEnd => {
+                    if open_tools.is_empty() {
+                        if let Some(slot) = active_slot.take() {
+                            let turn_key = active_turn_key.take();
+                            let mut data = serde_json::json!({
+                                "status": "completed",
+                                "source": "unsolicited_program_end",
+                            });
+                            if let (Some(key), Some(obj)) = (turn_key, data.as_object_mut()) {
+                                obj.insert(
+                                    "producerTurnId".to_string(),
+                                    serde_json::Value::String(key),
+                                );
+                            }
+                            events
+                                .emit(WsEvent::AgentUpdate {
+                                    session_id: session_id.clone(),
+                                    kind: AgentUpdateKind::TurnEnd,
+                                    data,
+                                })
+                                .await;
+                            drop(slot);
+                        }
+                    }
+                }
+                crate::adapter::UnsolicitedRelayItem::SealBeforePrompt => {
+                    if let Some(slot) = active_slot.take() {
+                        let turn_key = active_turn_key.take();
+                        open_tools.clear();
+                        let mut data = serde_json::json!({
+                            "status": "incomplete",
+                            "incomplete": true,
+                            "source": "unsolicited_before_next_prompt",
+                        });
+                        if let (Some(key), Some(obj)) = (turn_key, data.as_object_mut()) {
+                            obj.insert(
+                                "producerTurnId".to_string(),
+                                serde_json::Value::String(key),
+                            );
+                        }
+                        events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session_id.clone(),
+                                kind: AgentUpdateKind::TurnEnd,
+                                data,
+                            })
+                            .await;
+                        drop(slot);
+                    }
+                }
+            }
+        }
+
+        if let Some(slot) = active_slot.take() {
+            let turn_key = active_turn_key.take();
+            let mut data = serde_json::json!({
+                "status": "incomplete",
+                "incomplete": true,
+                "source": "unsolicited_close",
+            });
+            if let (Some(key), Some(obj)) = (turn_key, data.as_object_mut()) {
+                obj.insert(
+                    "producerTurnId".to_string(),
+                    serde_json::Value::String(key),
+                );
+            }
+            events
+                .emit(WsEvent::AgentUpdate {
+                    session_id: session_id.clone(),
+                    kind: AgentUpdateKind::TurnEnd,
+                    data,
+                })
+                .await;
+            drop(slot);
+        }
+    });
+}
+
 /// One registered agent session: its live adapter, the bound name + project (the agent's own
 /// identity, used as the `from`/caller for OUTBOUND sends), and the errored flag.
 #[derive(Clone)]
@@ -238,11 +413,157 @@ impl SessionEntry {
     }
     fn close_observer(&self) {
         self.binding.retire();
+        self.adapter.clear_unsolicited_relay();
         if let Some(sender) = &self.acp_sender {
             sender.revoke();
         }
         if let Some(sink) = &self.reporting {
             sink.revoke();
+        }
+    }
+}
+
+/// Default upper limit for the pre-handover initial-prompt bus-delivery hold.
+/// In normal operation the hold is released within milliseconds (as soon as `session/prompt` is
+/// written and flushed to stdin), and it always expires at this upper bound or on drop/failure.
+pub const DEFAULT_INITIAL_PROMPT_BUS_HOLD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Bounded, per-session hold preventing an already-running [`EventLoop`] from draining bus
+/// messages ahead of a fresh launch's initial prompt during the brief handover window.
+#[derive(Clone, Default)]
+pub struct InitialPromptBusHoldRegistry {
+    holds: Arc<Mutex<HashMap<SessionId, (u64, std::time::Instant)>>>,
+    next_token: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl InitialPromptBusHoldRegistry {
+    pub fn arm(
+        &self,
+        session: SessionId,
+        max_duration: std::time::Duration,
+        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> InitialPromptBusHoldGuard {
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .saturating_add(1);
+        let deadline = std::time::Instant::now() + max_duration;
+        self.holds
+            .lock()
+            .unwrap()
+            .insert(session.clone(), (token, deadline));
+        let watchdog = if tokio::runtime::Handle::try_current().is_ok() {
+            let holds = Arc::clone(&self.holds);
+            let sid = session.clone();
+            let cb = on_release.clone();
+            let handle = tokio::spawn(async move {
+                tokio::time::sleep(max_duration).await;
+                let removed = {
+                    let mut map = holds.lock().unwrap();
+                    if map.get(&sid).is_some_and(|(t, _)| *t == token) {
+                        map.remove(&sid);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    tracing::warn!(
+                        target: "nexus_agent::launch",
+                        session = %sid,
+                        timeout_ms = max_duration.as_millis() as u64,
+                        "initial-prompt bus-delivery hold reached upper limit; releasing"
+                    );
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+            });
+            Some(handle.abort_handle())
+        } else {
+            None
+        };
+        InitialPromptBusHoldGuard {
+            holds: Arc::clone(&self.holds),
+            session,
+            token,
+            on_release,
+            watchdog,
+            released: false,
+        }
+    }
+
+    pub fn is_held(&self, session: &SessionId) -> bool {
+        let mut map = self.holds.lock().unwrap();
+        let Some(&(_, deadline)) = map.get(session) else {
+            return false;
+        };
+        if std::time::Instant::now() < deadline {
+            true
+        } else {
+            map.remove(session);
+            false
+        }
+    }
+}
+
+/// RAII guard for a pre-handover initial-prompt bus-delivery hold. Always releases the hold
+/// (and wakes the session's event loop unless explicitly disarmed after runtime teardown).
+pub struct InitialPromptBusHoldGuard {
+    holds: Arc<Mutex<HashMap<SessionId, (u64, std::time::Instant)>>>,
+    session: SessionId,
+    token: u64,
+    on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    watchdog: Option<tokio::task::AbortHandle>,
+    released: bool,
+}
+
+impl InitialPromptBusHoldGuard {
+    fn clear_entry(&mut self) -> bool {
+        if let Some(watchdog) = self.watchdog.take() {
+            watchdog.abort();
+        }
+        let mut map = self.holds.lock().unwrap();
+        if map
+            .get(&self.session)
+            .is_some_and(|(t, _)| *t == self.token)
+        {
+            map.remove(&self.session);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release the hold after initial-prompt handover succeeded and wake any waiting EventLoop.
+    pub fn release_and_ring(mut self) {
+        self.released = true;
+        self.clear_entry();
+        if let Some(cb) = self.on_release.take() {
+            cb();
+        }
+    }
+
+    /// Release the hold after a failed pre-handover launch has already torn down the runtime.
+    pub fn release_without_ring(mut self) {
+        self.released = true;
+        self.clear_entry();
+        self.on_release = None;
+    }
+}
+
+impl Drop for InitialPromptBusHoldGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let removed = self.clear_entry();
+        if removed {
+            if let Some(cb) = self.on_release.take() {
+                cb();
+            }
         }
     }
 }
@@ -255,6 +576,7 @@ pub struct Agent {
     events: Arc<dyn EventSink>,
     sessions: Arc<initial_launch::SessionRegistry>,
     active_turns: ActiveTurnTracker,
+    initial_prompt_bus_holds: InitialPromptBusHoldRegistry,
     acp_session_creation: crate::adapter::engine::AcpSessionCreation,
     pending_projections: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     next_projection_gates: Arc<Mutex<HashMap<SessionId, tokio::sync::oneshot::Receiver<()>>>>,
@@ -329,6 +651,7 @@ impl Agent {
             events,
             sessions: Arc::new(initial_launch::SessionRegistry::default()),
             active_turns: ActiveTurnTracker::default(),
+            initial_prompt_bus_holds: InitialPromptBusHoldRegistry::default(),
             acp_session_creation: Default::default(),
             pending_projections: Arc::new(Mutex::new(Vec::new())),
             next_projection_gates: Arc::new(Mutex::new(HashMap::new())),
@@ -348,6 +671,24 @@ impl Agent {
     pub fn with_bus_turn_observer(self, observer: Arc<dyn BusTurnCompletionObserver>) -> Self {
         let _ = self.set_bus_turn_observer(observer);
         self
+    }
+
+    /// Arm a bounded RAII hold that pauses EventLoop bus-inbox draining for `session` while its
+    /// fresh initial prompt is being handed over, so an already-running EventLoop never overtakes
+    /// Turn 1. Automatically releases on drop, explicit release, or `max_duration` expiry.
+    pub fn arm_initial_prompt_bus_hold(
+        &self,
+        session: &SessionId,
+        max_duration: std::time::Duration,
+        on_release: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> InitialPromptBusHoldGuard {
+        self.initial_prompt_bus_holds
+            .arm(session.clone(), max_duration, on_release)
+    }
+
+    /// Whether `session` currently has an active pre-handover initial-prompt bus-delivery hold.
+    pub fn is_initial_prompt_bus_held(&self, session: &SessionId) -> bool {
+        self.initial_prompt_bus_holds.is_held(session)
     }
 
     /// Late composition shares the same slot across all service clones. Existing native
@@ -479,6 +820,7 @@ impl Agent {
             adapter,
             errored,
             reporting,
+            &self.events,
         )
     }
 
@@ -490,6 +832,7 @@ impl Agent {
         adapter: Arc<dyn Adapter>,
         errored: bool,
         reporting: Option<Arc<dyn ModelObservationSink>>,
+        events: &Arc<dyn EventSink>,
     ) -> Arc<SessionBinding> {
         // Close the captured OLD sink before publishing its replacement under the same exclusion.
         let old_deferred = sessions.get(&session).and_then(|old| old.deferred.clone());
@@ -497,6 +840,17 @@ impl Agent {
             old.close_observer();
         }
         let binding = Arc::new(SessionBinding::default());
+        let projection_tail = Arc::new(ProjectionTail::default());
+        if !errored {
+            if let Some(rx) = adapter.install_unsolicited_relay() {
+                spawn_unsolicited_acp_relay(
+                    session.clone(),
+                    Arc::clone(events),
+                    Arc::clone(&projection_tail),
+                    rx,
+                );
+            }
+        }
         sessions.insert(
             session,
             SessionEntry {
@@ -512,7 +866,7 @@ impl Agent {
                 reporting,
                 binding: binding.clone(),
                 acp_sender: None,
-                projection_tail: Arc::new(ProjectionTail::default()),
+                projection_tail,
             },
         );
         drop(sessions);
@@ -1138,6 +1492,7 @@ impl Agent {
                 u.adapter.clone(),
                 false,
                 u.pending.0.clone(),
+                &self.events,
             )
         };
         Ok(self.finish_session_publication(u, binding).await)
@@ -1975,11 +2330,19 @@ async fn relay_turn(
     // error — so the web console closes its streaming row (the gateway maps this to AG-UI
     // `RUN_FINISHED`). Skip only on pre-write `Deferred`, where no turn ever started.
     if !matches!(result, Err(InjectError::Deferred { .. })) {
+        let turn_end_data = if outcome == BusTurnOutcome::Cancelled {
+            serde_json::json!({
+                "status": "cancelled",
+                "reason": "cancelled",
+            })
+        } else {
+            serde_json::json!({})
+        };
         events
             .emit(WsEvent::AgentUpdate {
                 session_id: recipient.clone(),
                 kind: AgentUpdateKind::TurnEnd,
-                data: serde_json::json!({}),
+                data: turn_end_data,
             })
             .await;
     }
@@ -2222,6 +2585,12 @@ impl AgentTurnExecutionPort for Agent {
     /// adapter's explicit cancel/steer support must not turn ordinary mail into cancellation.
     fn busy_input_behavior(&self, _recipient: &SessionId) -> nexus_contracts::BusyInputBehavior {
         nexus_contracts::BusyInputBehavior::NexusMainTurnQueue
+    }
+
+    /// Hold bus-inbox draining during the brief bounded window while a freshly launched session's
+    /// EventLoop is already live and its initial prompt is being handed over.
+    fn bus_delivery_held(&self, recipient: &SessionId) -> bool {
+        self.initial_prompt_bus_holds.is_held(recipient)
     }
 
     /// Dispatch's choice for interrupt-timed bus input while a turn runs. Headless ACP adapters

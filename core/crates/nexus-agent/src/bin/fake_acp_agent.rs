@@ -602,6 +602,12 @@ async fn main() -> Result<()> {
                     .ok()
                     .and_then(|raw| raw.parse::<u64>().ok())
                     .unwrap_or(25);
+                if let Some(delay_ms) = std::env::var("FAKE_ACP_LOAD_DELAY_MS")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
                 let session_id = req.session_id.clone();
                 let result = responder.respond(LoadSessionResponse::new());
                 if let Some(body) = replay {

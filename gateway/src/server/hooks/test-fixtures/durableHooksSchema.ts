@@ -134,8 +134,11 @@ const SHARED_VIEW_BRIDGE_STATEMENTS: readonly string[] = [
           r.updated_at,
           NULL AS account_ref,
           NULL AS account_login_handle,
+          NULL AS account_login_name,
           COALESCE(r.model_report_revision, 0) AS model_report_revision,
-          COALESCE(r.supervision_revision, 0) AS supervision_revision
+          COALESCE(r.supervision_revision, 0) AS supervision_revision,
+          r.model_report_json AS model_report_json,
+          r.supervision_report_json AS supervision_report_json
    FROM runtime_descriptors r`,
 ];
 

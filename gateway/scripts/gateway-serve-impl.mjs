@@ -23,6 +23,7 @@ let servingClientDir = DIST_CLIENT_DIR;
 let runDistDir = null;
 const GATEWAY_CLOSE_TIMEOUT_MS =
   parsePositiveInt(process.env.NEXUS_GATEWAY_CLOSE_TIMEOUT_MS) ?? 5_000;
+const SOCKET_LOCALITY_KEY = Symbol.for("nexus.gateway.socketLocality");
 
 // Route handlers already return failures to callers. Rejections escaping that boundary
 // are logged without terminating the serving process.
@@ -534,13 +535,19 @@ async function waitForGateway(port, controller) {
   const { signal } = controller;
   const healthUrl = `http://127.0.0.1:${port}/api/v1/health`;
   const capabilitiesUrl = `http://127.0.0.1:${port}/api/v1/capabilities`;
+  // A first start prepares every plugin's storage, which can outlast the limit on a slow computer.
+  // The server says so meanwhile; only silence or a missing route table counts against the limit.
   const timeout = setTimeout(() => controller.abort(), 10_000);
+  const migrationDeadline = Date.now() + 300_000;
   let lastHealth = "not reached";
   let lastCapabilities = "not reached";
   try {
     while (!signal.aborted) {
       try {
         const health = await fetch(healthUrl, { signal });
+        if (health.headers.get("x-nexus-gateway-state") === "migrating" && Date.now() < migrationDeadline) {
+          timeout.refresh();
+        }
         const capabilities = await fetch(capabilitiesUrl, { signal });
         lastHealth = `${health.status} ${await health.text()}`;
         lastCapabilities = `${capabilities.status} ${await capabilities.text()}`;
@@ -664,8 +671,6 @@ async function atomicJsonWrite(path, value) {
   await chmod(tmp, 0o600);
   await rename(tmp, path);
 }
-
-const SOCKET_LOCALITY_KEY = Symbol.for("nexus.gateway.socketLocality");
 
 function runWithSocketLocality(req, fn) {
   const g = globalThis;

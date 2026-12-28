@@ -25,7 +25,7 @@ pub enum ClaudeNativeTurnRecordKind {
     },
     Link,
     Interrupted {
-        prompt_id: String,
+        prompt_id: Option<String>,
         message_id: String,
     },
 }
@@ -83,8 +83,15 @@ pub fn parse_native_turn_record(value: &Value) -> Option<ClaudeNativeTurnRecord>
             {
                 return None;
             }
+            let prompt_id = match (value.get("promptId"), value.get("prompt_id")) {
+                (None, None)
+                | (Some(Value::Null), None)
+                | (None, Some(Value::Null))
+                | (Some(Value::Null), Some(Value::Null)) => None,
+                _ => Some(exact_alias(value, &["promptId", "prompt_id"])?),
+            };
             ClaudeNativeTurnRecordKind::Interrupted {
-                prompt_id: exact_alias(value, &["promptId", "prompt_id"])?,
+                prompt_id,
                 message_id: id(value.get("interruptedMessageId")?)?,
             }
         }
@@ -101,8 +108,12 @@ pub fn parse_native_turn_record(value: &Value) -> Option<ClaudeNativeTurnRecord>
                         .any(|item| item.get("type") == Some(&Value::String("tool_result".into())))
                 });
             let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
+            let valid_input_row_source = match value.get("rowSource") {
+                None => true,
+                Some(raw) => raw.as_str() == Some("recorded"),
+            };
             match exact_alias(value, &["promptId", "prompt_id"]) {
-                Some(prompt_id) if !tool_result && !is_meta && value.get("rowSource").is_none() => {
+                Some(prompt_id) if !tool_result && !is_meta && valid_input_row_source => {
                     ClaudeNativeTurnRecordKind::Input { prompt_id }
                 }
                 _ => ClaudeNativeTurnRecordKind::Link,

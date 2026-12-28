@@ -26,7 +26,7 @@ describe.sequential("gateway Vitest Nexus env isolation", () => {
 
   it("still isolates gatewayStoreConfig inside NEXUS_HOME when NEXUS_GATEWAY_DB is deleted", () => {
     delete process.env.NEXUS_GATEWAY_DB;
-    expect(gatewayStoreConfig().url).toBe(`file:${join(process.env.NEXUS_HOME!, "gateway.db")}`);
+    expect(gatewayStoreConfig().url).toBe(`file:${join(process.env.NEXUS_HOME!, "stream.db")}`);
   });
 
   it("allows a test to set Nexus env explicitly", () => {

@@ -168,10 +168,10 @@ export function resolveAccountRuntimeCredentials(
       if (!st.isFile()) {
         return { ok: false, reason: "credentials_file_invalid" };
       }
-      if ((st.mode & 0o077) !== 0) {
+      if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
         return { ok: false, reason: "credentials_file_insecure" };
       }
-      if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      if (process.platform !== "win32" && typeof process.getuid === "function" && st.uid !== process.getuid()) {
         return { ok: false, reason: "credentials_file_owner_mismatch" };
       }
       if (st.size > MAX_CREDENTIALS_FILE_BYTES) {

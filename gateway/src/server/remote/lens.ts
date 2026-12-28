@@ -17,8 +17,11 @@ import { resolveActiveDeviceSession, type ResolvedDeviceSession } from "../devic
 import { loadOrCreateNodeSigningIdentity, type NodeSigningIdentity } from "../peer/nodeIdentity";
 import { trackLensBackpressure } from "./responseDrain";
 import { monitorLensConnection, type LensCloseCause } from "./lensConnection";
+import { createLensOutboundQueue, LENS_PER_MESSAGE_DEFLATE } from "./lensOutbound";
 import { currentLensTunnelTrace, type LensTunnelTrace } from "./lensTunnelTrace";
 import { inspectTunnelAuthHeaders } from "./tunnelProtocol";
+
+export { LENS_PER_MESSAGE_DEFLATE };
 
 const login = "/login?mode=device&returnTo=%2Flens%2F";
 // Vite's assets/[name]-[hash:8].[ext]. Do not cache entry HTML, dynamic
@@ -251,9 +254,14 @@ function bridgeSocket(
   let closed = false;
   let passiveRefresh: ReturnType<typeof setInterval> | undefined;
   const note = monitorLensConnection(browser, session.deviceId, tunnel);
+  const outbound = createLensOutboundQueue(browser, {
+    maxBytes: MAX_BYTES,
+    onOverflow: () => stop("slow_client", 1013, "Slow client"),
+  });
   const stop = (cause?: LensCloseCause, code = 1011, reason = "Lens disconnected") => {
     if (closed) return;
     closed = true;
+    outbound.clear();
     if (passiveRefresh) {
       clearInterval(passiveRefresh);
       passiveRefresh = undefined;
@@ -302,14 +310,13 @@ function bridgeSocket(
     lens.once("close", () => stop("lens_close"));
     lens.on("message", (data, binary) => {
       if (closed) return;
-      if (browser.bufferedAmount + frameSize(data) > MAX_BYTES) return stop("slow_client", 1013, "Slow client");
       if (negotiateCache && !binary && frameSize(data) < 64 && data.toString() === '{"type":"pong"}') {
         negotiateCache = false;
         const cacheKey = deriveLensCacheKey(session);
-        browser.send(JSON.stringify({ type: "pong", cacheKey }));
+        outbound.enqueue(Buffer.from(JSON.stringify({ type: "pong", cacheKey })), false);
         return;
       }
-      browser.send(data, { binary });
+      outbound.enqueue(data, binary);
     });
     await once(lens, "open");
   }

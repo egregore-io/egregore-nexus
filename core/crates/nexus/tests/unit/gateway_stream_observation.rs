@@ -9,6 +9,7 @@ fn terminal() -> TurnObservation {
             revision: 2,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     }
 }
 

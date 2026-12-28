@@ -120,9 +120,11 @@ pub struct ControlClient {
     core_epoch: u64,
     control_key: ControlKey,
     replay_fence: Mutex<ControlReplayFence>,
+    discovered_instance_id: Mutex<Option<String>>,
     envelope_ttl_ms: u64,
     request_timeout_ms: u64,
     clock: ControlClock,
+    generic_slot: bool,
 }
 
 impl fmt::Debug for ControlClient {
@@ -189,10 +191,37 @@ impl ControlClient {
             core_epoch: config.core_epoch,
             control_key: config.control_key,
             replay_fence: Mutex::new(replay_fence),
+            discovered_instance_id: Mutex::new(None),
             envelope_ttl_ms: ttl_ms,
             request_timeout_ms: timeout_ms,
             clock,
+            generic_slot: false,
         })
+    }
+
+    /// Mark this control client as targeting the generic proxy slot so account-bound routes
+    /// carry `binding.failMode = "closed"` without touching legacy strict-schema payloads.
+    pub fn with_generic_slot(mut self, enabled: bool) -> Self {
+        self.generic_slot = enabled;
+        self
+    }
+
+    fn prepare_binding_payload(&self, payload: &Value) -> Value {
+        if !self.generic_slot {
+            return payload.clone();
+        }
+        let mut out = payload.clone();
+        if let Some(binding) = out.get_mut("binding").and_then(Value::as_object_mut) {
+            let has_account = binding
+                .get("accountRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_account && !binding.contains_key("failMode") {
+                binding.insert("failMode".to_string(), Value::String("closed".to_string()));
+            }
+        }
+        out
     }
 
     /// Authenticated health discovery. The reply's signed instance must match its health body.
@@ -220,6 +249,10 @@ impl ControlClient {
                 "health body does not match its authenticated interface/instance",
             ));
         }
+        *self
+            .discovered_instance_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(response.instance_id.clone());
         Ok(response)
     }
 
@@ -232,10 +265,11 @@ impl ControlClient {
         instance_id: &str,
         payload: &Value,
     ) -> Result<Value, ControlClientError> {
+        let prepared = self.prepare_binding_payload(payload);
         self.execute_json_op(
             ProxyControlOperation::Launch,
             instance_id,
-            payload,
+            &prepared,
             self.request_timeout_ms,
         )
         .await
@@ -260,10 +294,11 @@ impl ControlClient {
         instance_id: &str,
         payload: &Value,
     ) -> Result<Value, ControlClientError> {
+        let prepared = self.prepare_binding_payload(payload);
         self.execute_json_op(
             ProxyControlOperation::Rebind,
             instance_id,
-            payload,
+            &prepared,
             self.request_timeout_ms,
         )
         .await
@@ -321,6 +356,55 @@ impl ControlClient {
             ProxyControlOperation::Retire,
             instance_id,
             payload,
+            self.request_timeout_ms,
+        )
+        .await
+    }
+
+    pub async fn stop_exchange(
+        &self,
+        exchange_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, ControlClientError> {
+        if !is_valid_opaque_id(exchange_id) {
+            return Err(ControlClientError::new(
+                ControlClientErrorKind::InvalidConfig,
+                "exchange_id must be a 32-char lowercase hex opaqueId",
+            ));
+        }
+        let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(r) = clean_reason {
+            if r.len() > 512 {
+                return Err(ControlClientError::new(
+                    ControlClientErrorKind::InvalidConfig,
+                    "reason must be <= 512 bytes",
+                ));
+            }
+        }
+        let instance_id = {
+            let cached = self
+                .discovered_instance_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match cached {
+                Some(id) => id,
+                None => self.health_discover().await?.instance_id,
+            }
+        };
+        let payload = match clean_reason {
+            Some(r) => serde_json::json!({
+                "exchangeId": exchange_id,
+                "reason": r,
+            }),
+            None => serde_json::json!({
+                "exchangeId": exchange_id,
+            }),
+        };
+        self.execute_json_op(
+            ProxyControlOperation::ExchangeStop,
+            &instance_id,
+            &payload,
             self.request_timeout_ms,
         )
         .await
@@ -683,4 +767,185 @@ fn verify_unix_peer_uid(stream: &UnixStream) -> Result<(), ControlClientError> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::hmac_signing::{
+        control_signing_bytes, decode_control_header, parse_control_json,
+    };
+    use nexus_common::sha256_hex;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn stop_exchange_discovers_instance_and_posts_signed_control_request() {
+        let key = ControlKey::from_bytes(&[7u8; 32]).unwrap();
+        let grant_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let manifest_digest = "b".repeat(64);
+        let instance_id = "cccccccccccccccccccccccccccccccc".to_string();
+        let exchange_id = "dddddddddddddddddddddddddddddddd";
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_key = key.clone();
+        let server_instance = instance_id.clone();
+        let server_grant = grant_id.clone();
+        let server_manifest = manifest_digest.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .to_string();
+                let mut proof_hdr = String::new();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr).await.unwrap();
+                    let trimmed = hdr.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case(CONTROL_PROOF_HEADER) {
+                            proof_hdr = v.trim().to_string();
+                        } else if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).await.unwrap();
+
+                let proof = decode_control_header(&proof_hdr).unwrap();
+                let req_signing = control_signing_bytes(&proof, "POST", &path, &body).unwrap();
+                let req_digest = sha256_hex(&req_signing);
+
+                let reply_body = match proof.operation {
+                    ProxyControlOperation::Health => serde_json::to_vec(&serde_json::json!({
+                        "pluginInterface": 1,
+                        "instanceId": server_instance,
+                        "protocols": ["anthropic.messages"]
+                    }))
+                    .unwrap(),
+                    ProxyControlOperation::ExchangeStop => {
+                        assert_eq!(path, "/nexus/v1/exchange.stop");
+                        assert_eq!(proof.instance_id.as_deref(), Some(server_instance.as_str()));
+                        let payload = parse_control_json(&body, MAX_BODY_BYTES).unwrap();
+                        assert_eq!(payload["exchangeId"], serde_json::json!(exchange_id));
+                        assert_eq!(payload["reason"], serde_json::json!("hook_stop"));
+                        serde_json::to_vec(&serde_json::json!({
+                            "stopped": true,
+                            "exchangeId": exchange_id
+                        }))
+                        .unwrap()
+                    }
+                    other => panic!("unexpected control op: {other}"),
+                };
+
+                let now = system_clock_ms();
+                let signed = sign_control(
+                    UnsignedControlProof {
+                        plugin_interface: PluginInterfaceVersion::V1,
+                        direction: ControlDirection::PluginToCore,
+                        grant_id: server_grant.clone(),
+                        manifest_digest: server_manifest.clone(),
+                        request_id: proof.request_id,
+                        issued_at_ms: now,
+                        expires_at_ms: now + 10_000,
+                        nonce: new_proxy_opaque_id(),
+                        instance_id: Some(server_instance.clone()),
+                        core_epoch: proof.core_epoch,
+                        operation: proof.operation,
+                        status: Some(200),
+                        request_digest: Some(req_digest),
+                    },
+                    "POST",
+                    &path,
+                    &reply_body,
+                    &server_key,
+                )
+                .unwrap();
+
+                let mut stream = reader.into_inner();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}: {}\r\nConnection: close\r\n\r\n",
+                    signed.body.len(),
+                    CONTROL_PROOF_HEADER,
+                    signed.header
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(&signed.body).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        let client = ControlClient::new(ControlClientConfig {
+            grant_id,
+            manifest_digest,
+            endpoint: ControlEndpoint::Http {
+                host: "127.0.0.1".into(),
+                port,
+            },
+            core_epoch: 1,
+            control_key: key,
+            envelope_ttl_ms: 10_000,
+            request_timeout_ms: 3_000,
+            replay_fence_capacity: 64,
+            clock: None,
+        })
+        .unwrap();
+
+        let res = client
+            .stop_exchange(exchange_id, Some("hook_stop"))
+            .await
+            .expect("stop_exchange must succeed");
+        assert_eq!(res["stopped"], serde_json::json!(true));
+        assert_eq!(res["exchangeId"], serde_json::json!(exchange_id));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn generic_slot_marks_account_bound_route_fail_closed_while_leaving_legacy_unchanged() {
+        let base_client = ControlClient::new(ControlClientConfig {
+            grant_id: "11".repeat(16),
+            manifest_digest: "22".repeat(32),
+            endpoint: ControlEndpoint::Http {
+                host: "127.0.0.1".into(),
+                port: 1,
+            },
+            core_epoch: 1,
+            control_key: ControlKey::from_bytes(&[0x5a; 32]).unwrap(),
+            envelope_ttl_ms: 10_000,
+            request_timeout_ms: 3_000,
+            replay_fence_capacity: 64,
+            clock: None,
+        })
+        .unwrap();
+
+        let with_account = serde_json::json!({
+            "binding": { "bindingId": "aa", "accountRef": "acc_example" }
+        });
+        let without_account = serde_json::json!({
+            "binding": { "bindingId": "aa", "accountRef": null }
+        });
+
+        let legacy_out = base_client.prepare_binding_payload(&with_account);
+        assert!(legacy_out["binding"].get("failMode").is_none());
+
+        let generic_client = base_client.with_generic_slot(true);
+        let generic_bound = generic_client.prepare_binding_payload(&with_account);
+        assert_eq!(generic_bound["binding"]["failMode"], "closed");
+
+        let generic_unbound = generic_client.prepare_binding_payload(&without_account);
+        assert!(generic_unbound["binding"].get("failMode").is_none());
+    }
 }

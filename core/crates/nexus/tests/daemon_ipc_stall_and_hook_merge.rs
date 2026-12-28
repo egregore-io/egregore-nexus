@@ -128,6 +128,7 @@ async fn optional_before_send_stall_must_not_exceed_ipc_budget_or_hol_block_cont
         generation: "t1153-stall-gen".to_string(),
         events: vec!["before_send".to_string()],
         active_events: None,
+        ..Default::default()
     });
 
     // Simulate a Gateway SQLite-worker stall matching live 0.2.6 before_send latency (5s).
@@ -322,6 +323,16 @@ async fn split_authority_hook_metadata_merge_succeeds_after_settled_message_disc
         )
         .await
         .unwrap();
+    // Simulate history outbox drain completing before settled-message discard check.
+    state
+        .store
+        .conn
+        .execute(
+            "DELETE FROM history_outbox WHERE message_id = ?1",
+            libsql::params![ack.message_id.0.clone()],
+        )
+        .await
+        .unwrap();
     let discarded = Inbox::new(&state.store)
         .discard_settled_message_if_complete(&ack.message_id)
         .await
@@ -368,6 +379,7 @@ async fn zero_active_hooks_skips_gateway_round_trip_in_optional_and_required_mod
         generation: "gen-zero-hooks".to_string(),
         events: vec!["before_send".to_string(), "before_auto_reply".to_string()],
         active_events: Some(Vec::new()),
+        ..Default::default()
     });
 
     let req = HookBeforeSendRequest {
@@ -382,6 +394,7 @@ async fn zero_active_hooks_skips_gateway_round_trip_in_optional_and_required_mod
             summary: None,
             mention: Vec::new(),
             metadata: Default::default(),
+            answers: Vec::new(),
         },
     };
 
@@ -411,6 +424,7 @@ async fn zero_active_hooks_skips_gateway_round_trip_in_optional_and_required_mod
         generation: "gen-one-hook".to_string(),
         events: vec!["before_send".to_string()],
         active_events: Some(vec!["before_send".to_string()]),
+        ..Default::default()
     });
     let responder = tokio::spawn(async move {
         let eval = active_incoming
@@ -502,6 +516,15 @@ async fn split_authority_hook_metadata_merge_preserves_patch_is_idempotent_and_r
         .conn
         .execute(
             "UPDATE in_flight SET state = 'delivered' WHERE message_id = ?1",
+            libsql::params![ack.message_id.0.clone()],
+        )
+        .await
+        .unwrap();
+    state
+        .store
+        .conn
+        .execute(
+            "DELETE FROM history_outbox WHERE message_id = ?1",
             libsql::params![ack.message_id.0.clone()],
         )
         .await

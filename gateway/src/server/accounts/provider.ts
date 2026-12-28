@@ -16,6 +16,7 @@ import path from "node:path";
 import { z } from "zod";
 import { GatewayError } from "@server/api/http";
 import { emitGatewayLog, truncateStderrTail } from "../logging/nexusLogsDb";
+import { resolveHarnessBinary } from "./loginManager";
 import {
   findEnabledPluginByCapability,
   type StoredPluginRecord,
@@ -27,6 +28,18 @@ const SAFE_CLI_SUBCOMMAND_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_RPC_TIMEOUT_MS = 5_000;
 const REFRESH_USAGE_TIMEOUT_MS = 15_000;
+const REMOVE_ACCOUNT_TIMEOUT_MS = 30_000;
+
+export const ACCOUNT_REMOVAL_ERROR_CODES = [
+  "agents_attached",
+  "agents_running",
+  "own_account",
+  "only_copy_in_folder",
+  "changed",
+  "signing_in",
+] as const;
+
+export type AccountRemovalErrorCode = (typeof ACCOUNT_REMOVAL_ERROR_CODES)[number];
 
 export interface AccountsProviderCapabilitySurface {
   available: boolean;
@@ -43,10 +56,18 @@ export const AllowanceWindowSchema = z.object({
 
 export type AllowanceWindow = z.infer<typeof AllowanceWindowSchema>;
 
+export const SameLoginRefSchema = z.object({
+  id: z.string().min(1).max(128),
+  label: z.string().min(1).max(64),
+});
+
+export type SameLoginRef = z.infer<typeof SameLoginRefSchema>;
+
 const AttachedIdentityViewSchema = z.object({
   agentId: z.string().min(1).max(128),
   name: z.string().min(1).max(128).optional(),
   presence: z.string().max(64).optional(),
+  running: z.boolean().optional(),
 });
 
 const AccountUsageViewSchema = z.object({
@@ -75,6 +96,7 @@ export const AccountViewSchema = z.object({
   configDrifted: z.boolean().default(false),
   authRevision: z.number().int().nonnegative().default(0),
   lastVerifiedAt: z.string().nullable().optional(),
+  sameLoginAs: z.array(SameLoginRefSchema).default([]),
   attachedIdentities: z.array(AttachedIdentityViewSchema).default([]),
   usage: AccountUsageViewSchema.default({ windows: [], stale: false }),
 });
@@ -95,7 +117,53 @@ export type AccountDetailView = z.infer<typeof AccountDetailViewSchema>;
 
 const AccountsListResultSchema = z.object({
   accounts: z.array(AccountViewSchema),
+  canRemove: z.boolean().optional(),
 });
+
+export const RemovalAgentViewSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  name: z.string().min(1).max(128),
+  running: z.boolean(),
+});
+
+export type RemovalAgentView = z.infer<typeof RemovalAgentViewSchema>;
+
+export const RemovalErrorAgentSchema = z.object({
+  agentId: z.string().min(1).max(128),
+  name: z.string().min(1).max(128),
+  running: z.boolean().optional(),
+});
+
+export type RemovalErrorAgent = z.infer<typeof RemovalErrorAgentSchema>;
+
+export const AccountRemovalPlanSchema = z.object({
+  removable: z.boolean(),
+  reason: z.enum(["own_account", "signing_in"]).nullable(),
+  revision: z.string().min(1).max(256),
+  agents: z.array(RemovalAgentViewSchema).default([]),
+  folderBytes: z.number().int().nonnegative().nullable(),
+  onlyCopyInFolder: z.boolean().nullable(),
+  sameLoginAs: z.array(SameLoginRefSchema).default([]),
+});
+
+export type AccountRemovalPlan = z.infer<typeof AccountRemovalPlanSchema>;
+
+export const AccountRemovalResultSchema = z.object({
+  removed: z.literal(true),
+  folderRemoved: z.boolean(),
+  keptAt: z.string().nullable(),
+});
+
+export type AccountRemovalResult = z.infer<typeof AccountRemovalResultSchema>;
+
+export const SetOwnLoginResultSchema = z.object({
+  ok: z.literal(true),
+  agentId: z.string().min(1),
+  harness: z.string().min(1),
+  own: z.boolean(),
+});
+
+export type SetOwnLoginResult = z.infer<typeof SetOwnLoginResultSchema>;
 
 const IdentityAttachResultSchema = z.object({
   agentId: z.string().min(1),
@@ -132,8 +200,14 @@ export interface AccountsProviderPort {
   capability(): AccountsProviderCapabilitySurface;
   /** Declared CLI subcommand for the enabled accounts.provider plugin (e.g. from registry manifest). */
   getCliSubcommand?(): string;
-  listAccounts(): Promise<{ accounts: AccountView[]; providerAvailable: boolean }>;
+  listAccounts(): Promise<{ accounts: AccountView[]; providerAvailable: boolean; canRemove?: boolean }>;
   getAccount(id: string): Promise<AccountDetailView>;
+  getAccountRemoval?(id: string, opts?: { signingIn?: boolean }): Promise<AccountRemovalPlan>;
+  removeAccount?(
+    id: string,
+    revision: string,
+    opts?: { signingIn?: boolean },
+  ): Promise<AccountRemovalResult>;
   renameAccount(id: string, label: string): Promise<AccountView>;
   pauseAccount(id: string): Promise<AccountView>;
   resumeAccount(id: string): Promise<AccountView>;
@@ -149,6 +223,11 @@ export interface AccountsProviderPort {
     replace?: boolean,
   ): Promise<IdentityAttachResult>;
   detachIdentityAccount(agentId: string, harness: string): Promise<IdentityAttachResult>;
+  setIdentityOwnLogin?(
+    agentId: string,
+    harness: string,
+    own: boolean,
+  ): Promise<{ ok: true; agentId: string; harness: string; own: boolean }>;
   setAccountProxy?(id: string, proxyUrl: string | null): Promise<AccountView>;
   prepareLogin?(params: PrepareLoginParams): Promise<PreparedLogin>;
   completeLogin?(id: string): Promise<AccountView>;
@@ -265,15 +344,50 @@ export function verifyPluginBinary(nexusHome: string, record: StoredPluginRecord
   return realBin;
 }
 
-function scrubbedPluginEnv(nexusHome: string): NodeJS.ProcessEnv {
+const WINDOWS_PLUGIN_ENV_KEYS = [
+  "USERPROFILE",
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "APPDATA",
+  "LOCALAPPDATA",
+] as const;
+
+export function scrubbedPluginEnv(
+  nexusHome: string,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const pathVal =
+    sourceEnv.PATH ??
+    sourceEnv.Path ??
+    (platform === "win32" ? "" : "/usr/local/bin:/usr/bin:/bin");
   const env: NodeJS.ProcessEnv = {
     NEXUS_HOME: nexusHome,
-    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-    HOME: process.env.HOME ?? os.homedir(),
+    PATH: pathVal,
+    HOME: sourceEnv.HOME ?? sourceEnv.USERPROFILE ?? os.homedir(),
   };
-  if (process.env.NEXUS_BIN?.trim()) env.NEXUS_BIN = process.env.NEXUS_BIN.trim();
-  if (process.env.NEXUS_GATEWAY_URL?.trim()) {
-    env.NEXUS_GATEWAY_URL = process.env.NEXUS_GATEWAY_URL.trim();
+  if (platform === "win32") {
+    for (const key of WINDOWS_PLUGIN_ENV_KEYS) {
+      const val = sourceEnv[key];
+      if (val !== undefined && val !== "") {
+        env[key] = val;
+      }
+    }
+  }
+  if (sourceEnv.NEXUS_BIN?.trim()) env.NEXUS_BIN = sourceEnv.NEXUS_BIN.trim();
+  if (sourceEnv.NEXUS_GATEWAY_URL?.trim()) {
+    env.NEXUS_GATEWAY_URL = sourceEnv.NEXUS_GATEWAY_URL.trim();
+  }
+  const claudeBin =
+    sourceEnv.NEXUS_ACCOUNTS_CLAUDE_BIN?.trim() ||
+    resolveHarnessBinary("claude", sourceEnv, platform);
+  if (claudeBin) {
+    env.NEXUS_ACCOUNTS_CLAUDE_BIN = claudeBin;
   }
   return env;
 }
@@ -310,11 +424,22 @@ function classifyPluginErrorStatus(message: string): number {
 
 function extractStructuredPluginError(
   rawErr: string,
-): { status: number; message: string } | null {
+): {
+  status: number;
+  message: string;
+  details?: { errorCode?: AccountRemovalErrorCode; agents?: RemovalErrorAgent[] };
+} | null {
   if (!rawErr) return null;
   try {
     const parsed = JSON.parse(rawErr) as {
-      error?: string | { code?: number; message?: string };
+      error?:
+        | string
+        | {
+            code?: number;
+            message?: string;
+            errorCode?: unknown;
+            agents?: unknown;
+          };
     };
     if (typeof parsed?.error === "string") {
       const message = parsed.error.trim().slice(0, 300);
@@ -336,7 +461,25 @@ function extractStructuredPluginError(
                   : parsed.error.code === 503
                     ? 503
                     : classifyPluginErrorStatus(message);
-        return { status, message };
+        const rawErrorCode =
+          typeof parsed.error.errorCode === "string" ? parsed.error.errorCode.trim() : undefined;
+        const errorCode =
+          rawErrorCode && (ACCOUNT_REMOVAL_ERROR_CODES as readonly string[]).includes(rawErrorCode)
+            ? (rawErrorCode as AccountRemovalErrorCode)
+            : undefined;
+        const parsedAgents =
+          parsed.error.agents !== undefined
+            ? z.array(RemovalErrorAgentSchema).safeParse(parsed.error.agents)
+            : undefined;
+        const agents = parsedAgents?.success ? parsedAgents.data : undefined;
+        const details =
+          errorCode !== undefined || agents !== undefined
+            ? {
+                ...(errorCode !== undefined ? { errorCode } : {}),
+                ...(agents !== undefined ? { agents } : {}),
+              }
+            : undefined;
+        return { status, message, ...(details ? { details } : {}) };
       }
     }
   } catch {
@@ -442,7 +585,9 @@ function execBoundedJsonRpc(
           return;
         }
         if (structuredErr) {
-          finish(new GatewayError(structuredErr.status, structuredErr.message));
+          finish(
+            new GatewayError(structuredErr.status, structuredErr.message, structuredErr.details),
+          );
           return;
         }
         finish(new GatewayError(502, `plugin error: ${fallbackLine}`));
@@ -542,14 +687,37 @@ export function createPluginAccountsProvider(
     async listAccounts() {
       const record = findEnabledPluginByCapability(home(), ACCOUNTS_PROVIDER_CAPABILITY);
       if (!record) {
-        return { accounts: [], providerAvailable: false };
+        return { accounts: [], providerAvailable: false, canRemove: false };
       }
       const data = await callAccountsRpc("accounts.list", {}, AccountsListResultSchema);
-      return { accounts: data.accounts, providerAvailable: true };
+      return {
+        accounts: data.accounts,
+        providerAvailable: true,
+        // Account removal stays disabled on Windows until junction/hard-link-safe cleanup is verified.
+        canRemove: process.platform === "win32" ? false : Boolean(data.canRemove),
+      };
     },
 
     async getAccount(id: string) {
       return callAccountsRpc("accounts.get", { id }, AccountDetailViewSchema);
+    },
+
+    async getAccountRemoval(id: string, opts?: { signingIn?: boolean }) {
+      return callAccountsRpc(
+        "accounts.removalPlan",
+        { id, signingIn: Boolean(opts?.signingIn) },
+        AccountRemovalPlanSchema,
+        DEFAULT_RPC_TIMEOUT_MS,
+      );
+    },
+
+    async removeAccount(id: string, revision: string, opts?: { signingIn?: boolean }) {
+      return callAccountsRpc(
+        "accounts.remove",
+        { id, revision, signingIn: Boolean(opts?.signingIn) },
+        AccountRemovalResultSchema,
+        REMOVE_ACCOUNT_TIMEOUT_MS,
+      );
     },
 
     async renameAccount(id: string, label: string) {
@@ -598,6 +766,15 @@ export function createPluginAccountsProvider(
         "--",
         agentId,
       ]);
+    },
+
+    async setIdentityOwnLogin(agentId: string, harness: string, own: boolean) {
+      return callAccountsRpc(
+        "accounts.setOwnLogin",
+        { agentId, harness, own },
+        SetOwnLoginResultSchema,
+        DEFAULT_RPC_TIMEOUT_MS,
+      );
     },
 
     async setAccountProxy(id: string, proxyUrl: string | null) {

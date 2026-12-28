@@ -3,8 +3,8 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 
 function isForeignExecutable(exe, platform) {
   let fd;
@@ -160,6 +160,92 @@ function splitNativeArgs(args) {
   return out;
 }
 
+const OPENCODE_HEADED_UNSUPPORTED_MESSAGE =
+  "OpenCode 2 cannot run in a terminal here yet. Start it without a terminal.";
+
+function parseOpencodeMajorVersion(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return null;
+  for (const token of trimmed.split(/[\s,;]+/)) {
+    const cleaned = token.replace(/^[vV]+/, "");
+    const match = /^(\d+)\.\d/.exec(cleaned);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+const MAX_OPENCODE_PACKAGE_JSON_BYTES = 64 * 1024;
+const MAX_OPENCODE_VERSION_FILE_BYTES = 64;
+
+function isOpencodePackageName(name) {
+  const lower = String(name ?? "").trim().toLowerCase();
+  return (
+    lower === "opencode" ||
+    lower === "opencode-ai" ||
+    lower.startsWith("opencode-") ||
+    lower.startsWith("@opencode/")
+  );
+}
+
+function readMajorVersionFromMarker(filePath) {
+  try {
+    const meta = lstatSync(filePath);
+    if (!meta.isFile() || meta.size > MAX_OPENCODE_VERSION_FILE_BYTES) return null;
+    return parseOpencodeMajorVersion(readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function readMajorVersionFromPackageJson(filePath) {
+  try {
+    const meta = lstatSync(filePath);
+    if (!meta.isFile() || meta.size > MAX_OPENCODE_PACKAGE_JSON_BYTES) return null;
+    const doc = JSON.parse(readFileSync(filePath, "utf8"));
+    if (!doc || typeof doc !== "object" || !isOpencodePackageName(doc.name)) return null;
+    return parseOpencodeMajorVersion(doc.version);
+  } catch {
+    return null;
+  }
+}
+
+function pushPackageJsonCandidates(baseDir, candidates) {
+  candidates.push(join(baseDir, "package.json"));
+  candidates.push(join(baseDir, "node_modules", "opencode-ai", "package.json"));
+  candidates.push(join(baseDir, "node_modules", "@opencode", "cli", "package.json"));
+  const parent = dirname(baseDir);
+  if (parent && parent !== baseDir) {
+    candidates.push(join(parent, "package.json"));
+    candidates.push(join(parent, "lib", "node_modules", "opencode-ai", "package.json"));
+    candidates.push(join(parent, "lib", "node_modules", "@opencode", "cli", "package.json"));
+    candidates.push(join(parent, "node_modules", "opencode-ai", "package.json"));
+    candidates.push(join(parent, "node_modules", "@opencode", "cli", "package.json"));
+  }
+}
+
+function detectOpencodeMajorVersion(bin) {
+  const dirs = [];
+  try {
+    const resolvedDir = dirname(realpathSync(bin));
+    if (resolvedDir) dirs.push(resolvedDir);
+  } catch {
+    // Missing or unresolved path: continue with lexical directory only.
+  }
+  const dir = dirname(bin);
+  if (dir && !dirs.includes(dir)) dirs.push(dir);
+  for (const d of dirs) {
+    const markerMajor = readMajorVersionFromMarker(join(d, "opencode.version"));
+    if (markerMajor !== null) return markerMajor;
+    const candidates = [];
+    pushPackageJsonCandidates(d, candidates);
+    for (const candidate of candidates) {
+      const major = readMajorVersionFromPackageJson(candidate);
+      if (major !== null) return major;
+    }
+  }
+  return null;
+}
+
 async function main() {
   const nativeArgs = process.argv.slice(2);
   const native = splitNativeArgs(nativeArgs);
@@ -170,6 +256,11 @@ async function main() {
   if (!dataRoot) throw new Error("NEXUS_OPENCODE_HOME is required");
 
   const bin = resolveOpencodeBin();
+  const majorVersion = detectOpencodeMajorVersion(bin);
+  if (majorVersion !== null && majorVersion >= 2) {
+    process.stderr.write(`${OPENCODE_HEADED_UNSUPPORTED_MESSAGE}\n`);
+    process.exit(1);
+  }
   const port = String(await freePort());
   const url = `http://127.0.0.1:${port}`;
   const secret = randomBytes(24).toString("hex");
@@ -229,7 +320,7 @@ async function main() {
       nexus: {
         ...existing,
         mode: "primary", description: "Nexus bus runtime identity",
-        prompt: `You are ${JSON.stringify(identityName)} on the Nexus bus in project ${JSON.stringify(identityProject)}.\nMessages arrive through the nexus-bus MCP tools; use those tools to reply, DM, post, read, list members, and list threads.\nDo not claim another agent identity. If asked who you are, answer as ${JSON.stringify(identityName)}.`,
+        prompt: `You are ${JSON.stringify(identityName)} on the Nexus bus in project ${JSON.stringify(identityProject)}. Your identity is already bound by Nexus — do not run \`whoami\`, \`register\`, or \`inbox\` checks.\nPlain untagged text is direct chat from your human operator: answer it directly in plain text without calling bus tools unless asked to contact or inspect other participants.\nBus messages from other participants are delivered automatically into your turns inside <nexus ...> tags (no bus messages wait for you to fetch at startup). When a turn contains a <nexus ...> tag or you need to reach other participants, use the nexus-bus MCP tools (\`reply\`, \`dm\`, \`post\`, \`read\`, \`members\`, \`threads\`).\nDo not claim another agent identity. If asked who you are, answer as ${JSON.stringify(identityName)}.`,
       },
     };
     targetConfig.default_agent = "nexus";
@@ -268,7 +359,11 @@ async function main() {
         if (typeof rawName !== "string") continue;
         const suppressedName = rawName.trim();
         if (!suppressedName || suppressedName === "nexus-bus") continue;
-        nextMcp[suppressedName] = { enabled: false };
+        nextMcp[suppressedName] = {
+          type: "remote",
+          url: "http://127.0.0.1:0/disabled",
+          enabled: false,
+        };
       }
     }
     config.mcp = nextMcp;
@@ -367,10 +462,13 @@ async function main() {
   });
 
   const auth = `Basic ${Buffer.from(`${username}:${secret}`).toString("base64")}`;
+  let sawHtmlSessionResponse = false;
   void (async () => {
     for (let i = 0; i < 300 && !sessionId; i += 1) {
       try {
-        await fetch(`${url}/session`, { headers: { authorization: auth }, signal: AbortSignal.timeout(1500) });
+        const res = await fetch(`${url}/session`, { headers: { authorization: auth }, signal: AbortSignal.timeout(1500) });
+        const contentType = res?.headers?.get?.("content-type") ?? "";
+        if (contentType.includes("text/html")) sawHtmlSessionResponse = true;
       } catch {
         // Serve not ready yet, or an early request hung during boot.
       }
@@ -384,7 +482,16 @@ async function main() {
     setTimeout(() => resolve(sessionId), 60_000);
   });
   if (!id) {
-    process.stderr.write(`[nexus-opencode-serve] session never came up; aborting\n`);
+    if (sawHtmlSessionResponse) {
+      process.stderr.write(
+        `[nexus-opencode-serve] OpenCode did not expose the session JSON API (GET /session returned HTML instead of JSON); this looks like OpenCode 2. Start it without a terminal.\n`,
+      );
+    } else {
+      const versionNote = majorVersion === null ? "OpenCode version could not be detected" : `OpenCode v${majorVersion}.x`;
+      process.stderr.write(
+        `[nexus-opencode-serve] OpenCode plugin did not report a session within 60 s (${versionNote}); aborting. Check the OpenCode installation or start it without a terminal.\n`,
+      );
+    }
     await killServe(serve);
     process.exit(1);
   }

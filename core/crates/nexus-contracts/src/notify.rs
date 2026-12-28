@@ -44,6 +44,9 @@ pub struct NotifySendRequest {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// When true, the notification does not wake an away agent and is counted in its away summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
 }
 
 /// The HTTP header carrying the public v0.1 timestamped HMAC (backend §7). The gateway rejects a

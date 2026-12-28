@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from .messaging import Messaging
     from .bus import Bus
     from .agents import Agents
+    from .identities import BoundIdentities, Identities, IdentityError, bind_identities
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
     from .acp_channel import AcpChannel, AcpRemoteError, AcpClosedError, AcpCapacityError, AcpIncompleteCloseError, AcpCloseError
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Nexus", "NexusConfigError", "nexus", "Messaging", "Bus", "Agents",
+    "BoundIdentities", "Identities", "IdentityError", "bind_identities",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
     "AcpClosedError", "AcpCapacityError", "AcpIncompleteCloseError", "AcpCloseError", "AcpFeatureError",
@@ -53,6 +55,9 @@ def __getattr__(name):
     elif name == "Agents":
         from .agents import Agents
         value = Agents
+    elif name in ("BoundIdentities", "Identities", "IdentityError", "bind_identities"):
+        from . import identities
+        value = getattr(identities, name)
     elif name in ("NexusError", "ProtocolError", "TransportError"):
         from . import errors
         value = getattr(errors, name)

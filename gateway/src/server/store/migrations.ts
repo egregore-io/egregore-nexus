@@ -39,6 +39,11 @@ const ADDITIVE_GATEWAY_COLUMN_MIGRATIONS: readonly AdditiveGatewayColumnMigratio
     column: "caller_principal_id",
     definition: "TEXT",
   },
+  {
+    table: "gateway_remote_access_policy",
+    column: "chosen_at",
+    definition: "BIGINT",
+  },
 ]);
 
 const TABLE_CONSTRAINT_PREFIXES = new Set([

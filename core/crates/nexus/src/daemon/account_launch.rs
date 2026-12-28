@@ -104,8 +104,8 @@ pub struct LaunchProxyDecision {
 /// revive, resume, and direct calls).
 ///
 /// Placeholders are emitted ONLY when ALL FOUR hold simultaneously:
-/// 1. Global & per-harness policy allows routing (`NEXUS_PROXY_ENABLED!=0`,
-///    `NEXUS_PROXY_<HARNESS>_ENABLED!=0`),
+/// 1. Global, per-harness, and per-agent policy allows routing (`agent_proxy_enabled`,
+///    `NEXUS_PROXY_ENABLED!=0`, `NEXUS_PROXY_<HARNESS>_ENABLED!=0`),
 /// 2. An enabled plugin provides neutral capability `"proxy.routing"`,
 /// 3. The daemon's live proxy supervisor is currently ready (`rt.is_proxy_routing_ready()`), AND
 /// 4. This specific session has an active prepared proxy route (`ProxyLaunchContext::Active`).
@@ -116,10 +116,43 @@ pub fn resolve_launch_proxy_decision(
     rt: &crate::daemon::plugin_runtime::PluginRuntime,
     proxy_context: &ProxyLaunchContext,
 ) -> LaunchProxyDecision {
+    resolve_launch_proxy_decision_for_agent(harness, true, rt, proxy_context)
+}
+
+/// Per-agent variant of [`resolve_launch_proxy_decision`].
+pub fn resolve_launch_proxy_decision_for_agent(
+    harness: &str,
+    agent_proxy_enabled: bool,
+    rt: &crate::daemon::plugin_runtime::PluginRuntime,
+    proxy_context: &ProxyLaunchContext,
+) -> LaunchProxyDecision {
+    resolve_launch_proxy_decision_for_agent_slot(
+        harness,
+        agent_proxy_enabled,
+        None,
+        rt,
+        proxy_context,
+    )
+}
+
+/// Per-agent, per-proxy-slot variant of [`resolve_launch_proxy_decision`].
+pub fn resolve_launch_proxy_decision_for_agent_slot(
+    harness: &str,
+    agent_proxy_enabled: bool,
+    slot: Option<crate::daemon::proxy_control::lifecycle::ProxySlot>,
+    rt: &crate::daemon::plugin_runtime::PluginRuntime,
+    proxy_context: &ProxyLaunchContext,
+) -> LaunchProxyDecision {
     let policy_allows_proxy =
-        crate::daemon::proxy_control::policy::should_attempt_proxy_route(harness);
+        crate::daemon::proxy_control::policy::should_attempt_proxy_route_for_agent(
+            harness,
+            agent_proxy_enabled,
+        );
     let plugin_has_proxy_cap = rt.has_enabled_capability("proxy.routing");
-    let supervisor_ready = rt.is_proxy_routing_ready();
+    let supervisor_ready = match slot {
+        Some(slot) => rt.is_proxy_routing_ready_for(slot),
+        None => rt.is_proxy_routing_ready(),
+    };
     let (session_route_active, session_base_url) = match proxy_context {
         ProxyLaunchContext::Active { base_url } if !base_url.trim().is_empty() => {
             (true, Some(base_url.clone()))
@@ -140,6 +173,250 @@ pub fn resolve_launch_proxy_decision(
         supervisor_ready,
         session_route_active,
     }
+}
+
+/// Read the durable per-agent proxy switch from `agents.metadata_json` (defaults to `true`).
+pub async fn agent_proxy_enabled_in_store(store: &Store, agent_id: &str) -> bool {
+    Agents::new(store)
+        .find_by_id(agent_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| nexus_store::repos::resolve_agent_proxy_enabled(row.metadata_json.as_deref()))
+        .unwrap_or(true)
+}
+
+/// Read the durable per-agent proxy package choice from `agents.metadata_json` (defaults to
+/// [`ProxySlot::Legacy`]).
+pub async fn agent_proxy_choice_in_store(
+    store: &Store,
+    agent_id: &str,
+) -> crate::daemon::proxy_control::lifecycle::ProxySlot {
+    Agents::new(store)
+        .find_by_id(agent_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| {
+            crate::daemon::proxy_control::lifecycle::ProxySlot::parse(
+                nexus_store::repos::resolve_agent_proxy_choice(row.metadata_json.as_deref()),
+            )
+        })
+        .unwrap_or(crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy)
+}
+
+/// Single source of truth for whether `agent_id`'s selected proxy slot is enabled:
+/// checks ONLY the agent's own slot (`Legacy` by default or `Generic`), never the other slot
+/// or "either slot", combined with the durable per-agent `proxyEnabled` metadata flag.
+pub async fn resolve_agent_proxy_slot_enabled(
+    store: &Store,
+    agent_id: &str,
+    legacy_lifecycle: &crate::daemon::proxy_control::lifecycle::ProxyLifecycle,
+    generic_lifecycle: &crate::daemon::proxy_control::lifecycle::ProxyLifecycle,
+) -> (crate::daemon::proxy_control::lifecycle::ProxySlot, bool) {
+    let slot = agent_proxy_choice_in_store(store, agent_id).await;
+    let slot_lifecycle = match slot {
+        crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy => legacy_lifecycle,
+        crate::daemon::proxy_control::lifecycle::ProxySlot::Generic => generic_lifecycle,
+    };
+    if !slot_lifecycle.is_global_enabled() {
+        return (slot, false);
+    }
+    let enabled = agent_proxy_enabled_in_store(store, agent_id).await;
+    (slot, enabled)
+}
+
+fn core_binding_has_direct_isolation(row: &nexus_store::repos::AccountBindingRow) -> bool {
+    let env_map = &row.env_overrides;
+    let has_existing_dir = |keys: &[&str]| {
+        keys.iter().any(|k| {
+            env_map
+                .get(*k)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .is_some_and(|p| Path::new(p).is_dir())
+        })
+    };
+    let has_non_empty = |keys: &[&str]| {
+        keys.iter().any(|k| {
+            env_map
+                .get(*k)
+                .map(|v| v.trim())
+                .is_some_and(|v| !v.is_empty())
+        })
+    };
+    match row.harness.as_str() {
+        "claude" => {
+            has_non_empty(&["ANTHROPIC_API_KEY"])
+                || has_existing_dir(&["CLAUDE_CONFIG_DIR"])
+        }
+        "codex" => {
+            has_non_empty(&["OPENAI_API_KEY"]) || has_existing_dir(&["CODEX_HOME"])
+        }
+        "antigravity" => has_existing_dir(&["HOME"]),
+        "opencode" => has_existing_dir(&["XDG_DATA_HOME", "XDG_CONFIG_HOME"]),
+        "hermes" => has_existing_dir(&["HERMES_HOME"]),
+        _ => false,
+    }
+}
+
+/// Validate that disabling the local model proxy for `agent_id` (optionally scoped to
+/// `harness_filter`) will never silently fall back an attached account to the host user's own
+/// sign-in.
+///
+/// Checked both when toggling `proxyEnabled = false` and immediately before launching/resuming
+/// with proxy disabled. Fails closed on storage errors or unverifiable managed bindings.
+pub async fn validate_agent_proxy_disable_allowed(
+    store: &Store,
+    agent_id: &str,
+    harness_filter: Option<&str>,
+) -> Result<(), NexusError> {
+    let canonical_filter = match harness_filter {
+        Some(raw) => Some(canonical_harness_name(raw).unwrap_or(raw).to_string()),
+        None => None,
+    };
+
+    // 1. Check core `account_bindings` rows (if any).
+    let core_bindings = AccountBindings::new(store)
+        .get(agent_id, canonical_filter.as_deref())
+        .await?;
+    for row in core_bindings {
+        if matches!(
+            row.status,
+            AccountBindingStatus::Archived | AccountBindingStatus::Disabled
+        ) {
+            continue;
+        }
+        if row.profile_mode == AccountProfileMode::Isolated
+            && !core_binding_has_direct_isolation(&row)
+        {
+            return Err(NexusError::Invalid(format!(
+                "cannot disable proxy for agent '{agent_id}': attached isolated {} account '{}' \
+                 has no valid isolated sign-in folder or API key; refusing to risk falling back \
+                 to the machine's own sign-in",
+                row.harness, row.account_id
+            )));
+        }
+    }
+
+    // 2. Check plugin `accounts_bindings` joined with `accounts_items` and `accounts_credentials`
+    //    in the persistent identity DB (fails closed on unexpected DB errors).
+    let sql = "SELECT b.harness, b.account_id, COALESCE(i.harness, ''), \
+                      COALESCE(i.is_default, 0), COALESCE(i.profile_summary_json, '{}'), \
+                      COALESCE(c.format_tag, '') \
+               FROM accounts_bindings b \
+               LEFT JOIN accounts_items i ON i.account_id = b.account_id \
+               LEFT JOIN accounts_credentials c ON c.account_id = b.account_id \
+               WHERE b.agent_id = ?1";
+    let mut rows = match store.identity_conn().query(sql, [agent_id]).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("no such table") {
+                return Ok(());
+            }
+            return Err(NexusError::Invalid(format!(
+                "cannot verify attached accounts before disabling proxy for agent '{agent_id}': {err}"
+            )));
+        }
+    };
+
+    while let Some(row) = rows.next().await.map_err(|e| {
+        NexusError::Invalid(format!(
+            "cannot read attached accounts before disabling proxy for agent '{agent_id}': {e}"
+        ))
+    })? {
+        let binding_harness: String = row.get(0).unwrap_or_default();
+        let account_id: String = row.get(1).unwrap_or_default();
+        let item_harness: String = row.get(2).unwrap_or_default();
+        let is_default: i64 = row.get(3).unwrap_or(0);
+        let summary_raw: String = row.get(4).unwrap_or_else(|_| "{}".to_string());
+        let cred_format_tag: String = row.get(5).unwrap_or_default();
+
+        let effective_harness_raw = if !binding_harness.trim().is_empty() {
+            binding_harness.as_str()
+        } else {
+            item_harness.as_str()
+        };
+        let effective_harness =
+            canonical_harness_name(effective_harness_raw).unwrap_or(effective_harness_raw);
+        if let Some(filter) = canonical_filter.as_deref() {
+            if !effective_harness.is_empty() && effective_harness != filter {
+                continue;
+            }
+        }
+
+        let summary: serde_json::Value =
+            serde_json::from_str(&summary_raw).unwrap_or_else(|_| serde_json::json!({}));
+        let profile_mode = summary
+            .get("profileMode")
+            .or_else(|| summary.get("profile_mode"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let profile_home = summary
+            .get("profileHome")
+            .or_else(|| summary.get("profile_home"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let summary_format_tag = summary
+            .get("formatTag")
+            .or_else(|| summary.get("format_tag"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let format_tag = if !cred_format_tag.trim().is_empty() {
+            cred_format_tag.trim()
+        } else {
+            summary_format_tag.trim()
+        };
+
+        // Antigravity vault-backed accounts rely exclusively on proxy-side OAuth2 refresh,
+        // Authorization header injection, and Cloud Code project routing.
+        if format_tag == "antigravity_oauth_vault" {
+            return Err(NexusError::Invalid(format!(
+                "cannot disable proxy for agent '{agent_id}': attached Antigravity vault account \
+                 '{account_id}' requires the local proxy for Google OAuth token refresh and \
+                 project routing"
+            )));
+        }
+
+        // Isolated profile with an existing sign-in directory can run directly without proxy.
+        if profile_mode.eq_ignore_ascii_case("isolated") {
+            let Some(dir) = profile_home else {
+                return Err(NexusError::Invalid(format!(
+                    "cannot disable proxy for agent '{agent_id}': attached isolated {effective_harness} \
+                     account '{account_id}' is missing its isolated sign-in folder; refusing to risk \
+                     falling back to the machine's own sign-in"
+                )));
+            };
+            if !Path::new(dir).is_dir() {
+                return Err(NexusError::Invalid(format!(
+                    "cannot disable proxy for agent '{agent_id}': attached isolated {effective_harness} \
+                     account '{account_id}' sign-in folder does not exist; refusing to risk falling \
+                     back to the machine's own sign-in"
+                )));
+            }
+            continue;
+        }
+
+        // Direct API keys inject explicit credentials without using host sign-in.
+        if format_tag == "api_key" || format_tag.starts_with("api_key_") {
+            continue;
+        }
+
+        // Explicitly bound host-default account already uses the host's default login.
+        if profile_mode.eq_ignore_ascii_case("host_default") && is_default != 0 {
+            continue;
+        }
+
+        return Err(NexusError::Invalid(format!(
+            "cannot disable proxy for agent '{agent_id}': attached {effective_harness} account \
+             '{account_id}' requires the local proxy because it does not have an isolated sign-in \
+             folder or API key; refusing to risk falling back to the machine's own sign-in"
+        )));
+    }
+
+    Ok(())
 }
 
 /// Direct (no-session-route) launch account resolution convenience wrapper. Always passes
@@ -311,8 +588,12 @@ pub async fn resolve_launch_account_with_proxy_context(
     plugin_runtime: Option<&crate::daemon::plugin_runtime::PluginRuntime>,
     proxy_context: ProxyLaunchContext,
 ) -> Result<ResolvedLaunchAccount, NexusError> {
+    let eff_harness = canonical_harness_name(harness).unwrap_or(harness);
+    let agent_proxy_enabled = agent_proxy_enabled_in_store(store, agent_id).await;
+    if !agent_proxy_enabled {
+        validate_agent_proxy_disable_allowed(store, agent_id, Some(eff_harness)).await?;
+    }
     if let Some(rt) = plugin_runtime {
-        let eff_harness = canonical_harness_name(harness).unwrap_or(harness);
         // Wait for post-IPC plugin storage migrations and verify fail-closed boot fences.
         // If an `accounts.provider` plugin failed boot activation and this launch has NO attached
         // account binding, pass through to the harness's own native sign-in and emit one clear
@@ -346,7 +627,14 @@ pub async fn resolve_launch_account_with_proxy_context(
             return Err(NexusError::Invalid(fence_err.message));
         }
         if rt.has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials) {
-            let decision = resolve_launch_proxy_decision(eff_harness, rt, &proxy_context);
+            let proxy_slot = agent_proxy_choice_in_store(store, agent_id).await;
+            let decision = resolve_launch_proxy_decision_for_agent_slot(
+                eff_harness,
+                agent_proxy_enabled,
+                Some(proxy_slot),
+                rt,
+                &proxy_context,
+            );
 
             if decision.plugin_has_proxy_cap && !decision.proxy_routing_enabled {
                 tracing::info!(
@@ -524,7 +812,7 @@ pub async fn resolve_launch_account_with_proxy_context(
                         .as_ref()
                         .is_some_and(|row| row.profile_mode == AccountProfileMode::Isolated));
             let proxy_swapped =
-                matches!(proxy_context, ProxyLaunchContext::Active { .. })
+                decision.proxy_routing_enabled
                     && matches!(eff_harness, "claude" | "codex" | "antigravity");
             if proxy_swapped && (eff_harness != "antigravity" || !has_home_override) {
                 // Under active proxy credential-swap (Claude/Codex placeholder tokens or shared-
@@ -536,34 +824,47 @@ pub async fn resolve_launch_account_with_proxy_context(
                 resolved.expected_handle = None;
             }
             if is_isolated && !proxy_swapped {
-                let required_var = match eff_harness {
-                    "antigravity" => Some("HOME"),
-                    "codex" => Some("CODEX_HOME"),
-                    "claude" => Some("CLAUDE_CONFIG_DIR"),
-                    _ => None,
+                let required_vars: &[&str] = match eff_harness {
+                    "antigravity" => &["HOME"],
+                    "codex" => &["CODEX_HOME"],
+                    "claude" => &["CLAUDE_CONFIG_DIR"],
+                    "opencode" => &["XDG_DATA_HOME", "XDG_CONFIG_HOME"],
+                    "hermes" => &["HERMES_HOME"],
+                    _ => &[],
                 };
-                if let Some(var_name) = required_var {
-                    let val = resolved
-                        .env_overrides
-                        .iter()
-                        .find(|(k, _)| k == var_name)
-                        .map(|(_, v)| v.as_str());
-                    match val {
-                        Some(dir) if !dir.trim().is_empty() && Path::new(dir).is_dir() => {}
-                        Some(dir) => {
+                if !required_vars.is_empty() {
+                    let matched = required_vars.iter().find_map(|var_name| {
+                        resolved
+                            .env_overrides
+                            .iter()
+                            .find(|(k, _)| k == var_name)
+                            .map(|(_, v)| (*var_name, v.as_str()))
+                    });
+                    match matched {
+                        Some((_, dir)) if !dir.trim().is_empty() && Path::new(dir).is_dir() => {}
+                        Some((var_name, dir)) => {
                             return Err(NexusError::Invalid(format!(
                                 "isolated {eff_harness} account '{}' for agent '{agent_id}' requires existing {var_name} directory, got '{dir}'; refusing fallback to host login",
                                 resolved.account_ref.as_deref().unwrap_or("unknown")
                             )));
                         }
                         None => {
+                            let label = required_vars.join(" or ");
                             return Err(NexusError::Invalid(format!(
-                                "isolated {eff_harness} account '{}' for agent '{agent_id}' is missing required {var_name} env override; refusing fallback to host login",
+                                "isolated {eff_harness} account '{}' for agent '{agent_id}' is missing required {label} env override; refusing fallback to host login",
                                 resolved.account_ref.as_deref().unwrap_or("unknown")
                             )));
                         }
                     }
                 }
+            }
+            // Defense-in-depth when proxy routing is inactive for this agent's selected slot
+            // (e.g. proxy away/degraded/off or switched to an absent slot): let `nexus-accounts`
+            // hold the gate and isolated profile-env validation report specific missing env vars
+            // first, then fail closed here if an older accounts plugin returned non-isolated or
+            // vault credentials without refusing.
+            if !decision.proxy_routing_enabled {
+                validate_agent_proxy_disable_allowed(store, agent_id, Some(eff_harness)).await?;
             }
             // T-1864: Never launch a relaunched agent with an empty `account_ref` AND zero
             // credential overrides when an active registered account exists (e.g. after an
@@ -593,6 +894,9 @@ pub async fn resolve_launch_account_with_proxy_context(
             }
             return Ok(resolved);
         }
+    }
+    if matches!(proxy_context, ProxyLaunchContext::Inactive) {
+        validate_agent_proxy_disable_allowed(store, agent_id, Some(eff_harness)).await?;
     }
     resolve_launch_account_binding(store, nexus_home, agent_id, harness).await
 }
@@ -993,12 +1297,56 @@ pub async fn verify_harness_account_prelaunch(
         String::from_utf8_lossy(&out),
         String::from_utf8_lossy(&err)
     );
-    if !combined.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()) {
-        return Err(format!(
-            "{canonical} is not signed in as {expected}: sign in as {expected}"
-        ));
+    if combined.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()) {
+        return Ok(());
     }
-    Ok(())
+    // Without the proxy the accounts plugin hands the login of this very account over by the
+    // environment. Claude then says that it is signed in, but no longer as whom.
+    let login_handed_over = canonical == "claude"
+        && env
+            .iter()
+            .any(|(key, value)| key == "CLAUDE_CODE_OAUTH_TOKEN" && !value.trim().is_empty());
+    if login_handed_over && signed_in_without_a_name(&out) {
+        return Ok(());
+    }
+    Err(format!(
+        "{canonical} is not signed in as {expected}: sign in as {expected}"
+    ))
+}
+
+fn signed_in_without_a_name(status: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(status).is_ok_and(|status| {
+        status["loggedIn"] == true && status.get("email").is_none_or(serde_json::Value::is_null)
+    })
+}
+
+#[cfg(all(test, unix))]
+mod prelaunch_sign_in_tests {
+    use super::verify_harness_account_prelaunch;
+    use std::os::unix::fs::PermissionsExt;
+
+    async fn check(answer: &str, login_in_env: bool) -> Result<(), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("claude");
+        std::fs::write(&program, format!("#!/bin/sh\ncat <<'END'\n{answer}\nEND\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = if login_in_env {
+            vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "made-up".to_string())]
+        } else {
+            Vec::new()
+        };
+        let program = program.to_str().unwrap();
+        verify_harness_account_prelaunch("claude", program, None, &env, &[], Some("sender@example.com"))
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_login_handed_over_counts_although_claude_names_nobody() {
+        assert_eq!(check(r#"{"loggedIn": true}"#, true).await, Ok(()));
+        assert!(check(r#"{"loggedIn": false}"#, true).await.is_err());
+        assert!(check(r#"{"loggedIn": true, "email": "peer@example.com"}"#, true).await.is_err());
+        assert!(check(r#"{"loggedIn": true}"#, false).await.is_err());
+    }
 }
 
 fn extract_email_token(text: &str) -> Option<String> {
@@ -1261,6 +1609,16 @@ async fn call_accounts_provider_rpc(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if std::env::var("NEXUS_ACCOUNTS_CLAUDE_BIN")
+        .ok()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        if let Some(claude_bin) = crate::daemon::account_login::resolve_harness_binary(
+            crate::daemon::account_login::LoginHarness::Claude,
+        ) {
+            cmd.env("NEXUS_ACCOUNTS_CLAUDE_BIN", claude_bin);
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn accounts provider {}: {e}", binary.display()))?;

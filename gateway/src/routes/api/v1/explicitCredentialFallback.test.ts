@@ -11,7 +11,7 @@ const now = () => 10_000;
 const rows = async (db: Client) => (await db.execute(`SELECT credential_id AS token_id, scopes_json, expires_at, revoked_at,
   json_extract(metadata_json, '$.actor_name') AS actor_name,
   json_extract(metadata_json, '$.actor_session_id') AS actor_session_id
-  FROM credentials WHERE kind = 'bearer' ORDER BY credential_id`)).rows;
+  FROM gateway_credentials WHERE kind = 'bearer' ORDER BY credential_id`)).rows;
 
 async function human(db: Client) {
   let id = 0;
@@ -55,7 +55,7 @@ describe("credential management never acquires local authority from invalid expl
     await initSchema(db);
     try {
       const login = await human(db);
-      await db.execute("DELETE FROM human_session");
+      await db.execute("DELETE FROM gateway_human_session");
       const dispatch = makeDispatch({ db: async () => db, authMode: "local", now });
       const before = await rows(db);
       const response = await dispatch(request("/api/v1/auth/tokens", `nexus_human=${login.cookieToken}`));

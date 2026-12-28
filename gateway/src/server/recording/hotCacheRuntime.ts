@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import type { Client } from "@libsql/client";
 
@@ -37,9 +37,9 @@ let closingHotCache: Promise<void> | undefined;
 
 export function resolveGatewayHotCacheDir(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.NEXUS_HOTCACHE_ROOT?.trim();
-  if (override) return override;
+  if (override) return resolve(override);
   const nexusHome = env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
-  return join(nexusHome, "gateway", "hotcache");
+  return resolve(join(nexusHome, "gateway", "hotcache"));
 }
 
 function parsePositiveIntegerEnv(raw: string): number {

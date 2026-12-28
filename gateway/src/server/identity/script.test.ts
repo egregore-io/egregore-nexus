@@ -12,7 +12,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { SYSTEM_IDENTITY_SCOPES } from "../auth/principal";
 import { identityFromBearer } from "../auth/requestIdentity";
 import { initSchema } from "../conversation/store";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import {
   currentScript,
   issueScriptCredential,
@@ -29,7 +29,7 @@ async function freshDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   dbs.push(db);
   await initSchema(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   return db;
 }
 

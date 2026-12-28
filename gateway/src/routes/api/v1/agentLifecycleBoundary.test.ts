@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { makeDispatch } from "./$";
 import type { CommandIntentSender } from "@server/api/http";
 import { asLocalOperator, testLocalOperatorDeps } from "../../../test/localOperator";
@@ -12,13 +13,15 @@ const databases: Client[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 async function fixture() {
-  const db = createClient({ url: ":memory:" }); databases.push(db); await migrateGatewayStore(db);
+  const db = createClient({ url: ":memory:" }); databases.push(db);
+  await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
+  await seedTestIdentity(db, { agentId: "a_local", name: "local", role: "default", tier: "agent" });
+  await seedTestRuntime(db, { runtimeId: "s_local", agentId: "a_local", sessionId: "s_local", harness: "claude", mode: "headless", status: "online" });
   await db.batch([
-    `INSERT INTO identities (agent_id,name,owner,role,tier,metadata_json,updated_at) VALUES ('a_local','local',NULL,'default','agent','{}',1)`,
-    `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('s_local','a_local','s_local','claude','headless','online',1)`,
-    `INSERT INTO peer_links (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, created_at, updated_at)
+    `INSERT INTO gateway_peer_links (node_name, link_id, direction, mode, approval_state, generation, token_hash, status, roster_synced, roster_revision, created_at, updated_at)
        VALUES ('box', 'lnk_box', 'outbound', 'talk', 'approved', 1, 'h', 'connected', 1, 1, 1, 1)`,
-    `INSERT INTO peer_remote_agents (node_name, agent_id, remote_name, session_id, runtime_id, harness, mode, presence, active, started_at, updated_at)
+    `INSERT INTO gateway_peer_remote_agents (node_name, agent_id, remote_name, session_id, runtime_id, harness, mode, presence, active, started_at, updated_at)
        VALUES ('box', 'a_remote', 'remote', 's_remote', 's_remote', 'claude', 'headless', 'online', 1, 1, 1)`,
   ], "write");
   const enqueue = vi.fn(async () => ({ commandId: "cmd_lc", status: "pending", createdAt: 1, revision: 1, seq: 0 }));

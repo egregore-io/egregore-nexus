@@ -35,7 +35,8 @@ import { TunnelRelay } from "@server/remote/tunnelRelay";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { runWithSocketLocality } from "@server/auth/requestIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
+import { seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { makeDispatch } from "../../routes/api/v1/$";
 import {
   canonicalDeviceAuthPayload,
@@ -72,7 +73,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   return { dir, db };
 }
 
@@ -606,7 +607,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       directLoopback: true,
     });
 
-    // Enable remote access locally first (so WebAuthn rpId is valid for localhost/remote testing) — default direct mode.
+    // Enable remote access locally first (so WebAuthn rpId is valid for localhost/remote testing) — explicit direct mode.
     const enableRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
@@ -614,7 +615,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
           "content-type": "application/json",
           "x-nexus-operator-token": opToken,
         },
-        body: JSON.stringify({ enabled: true }),
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
       }),
     );
     expect(enableRes.status).toBe(200);
@@ -854,18 +855,10 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       tempDirs.push(dir);
       const db = createClient({ url: pathToFileURL(join(dir, "gw.sqlite")).href });
       await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
       cleanups.push(() => db.close());
-      await db.batch(
-        [
-          `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-           VALUES ('a_agent', 'alpha', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-          `INSERT INTO runtime_descriptors
-             (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-           VALUES ('r_agent', 'a_agent', 's_alpha', 'codex', 'headless', 'online', 100)`,
-        ],
-        "write",
-      );
+      await seedTestIdentity(db, { agentId: "a_agent", name: "alpha", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+      await seedTestRuntime(db, { runtimeId: "r_agent", agentId: "a_agent", sessionId: "s_alpha", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
       const signing = loadOrCreateNodeSigningIdentity({
         nexusHome: dir,
         readMachineId: () => `machine-${name}-${dir}`,
@@ -982,8 +975,8 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       publicUrl: `http://127.0.0.1:${nodeB.port}`,
     });
     await nodeA.manager.acceptInvite({ inviteCode: invite.inviteCode! });
-    await updateRemoteAccessPolicy(nodeA.db, { enabled: true, actorId: "op", now });
-    await updateRemoteAccessPolicy(nodeB.db, { enabled: true, actorId: "op", now });
+    await updateRemoteAccessPolicy(nodeA.db, { enabled: true, carrierMode: "direct", actorId: "op", now });
+    await updateRemoteAccessPolicy(nodeB.db, { enabled: true, carrierMode: "direct", actorId: "op", now });
 
     await vi.waitFor(
       async () => {
@@ -1140,16 +1133,8 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
   it("(d) allows outside owner passkey through tunnelClient, Terminal WS, switch-mode, lifecycle, devices/*, peer/links, sessionProxy while role=device stays 403", { timeout: 15_000 }, async () => {
     const { db: relayDb } = await createTempDb("nexus-t1108-d-relay-");
     const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-t1108-d-node-");
-    await nodeDb.batch(
-      [
-        `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-         VALUES ('a_triage', 'triage', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-        `INSERT INTO runtime_descriptors
-           (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-         VALUES ('r_triage', 'a_triage', 's_triage', 'codex', 'headless', 'online', 100)`,
-      ],
-      "write",
-    );
+    await seedTestIdentity(nodeDb, { agentId: "a_triage", name: "triage", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+    await seedTestRuntime(nodeDb, { runtimeId: "r_triage", agentId: "a_triage", sessionId: "s_triage", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: nodeDir,
       readMachineId: () => `t1108-d-${nodeDir}`,
@@ -1530,9 +1515,12 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       verifyLocalOperatorToken: async (tok: string) => tok === opToken,
     } as Parameters<typeof makeDispatch>[0]);
 
-    // Default policy has relayUrl=null, defaultRelayUrl=null, zero egregorelabs.io.
+    // Brand-new untouched computer defaults to carrierMode="relay" with default relay URL, enabled=false, chosenAt=null.
     const initialPolicy = await readRemoteAccessPolicy(db);
-    expect(initialPolicy.relayUrl).toBeNull();
+    expect(initialPolicy.enabled).toBe(false);
+    expect(initialPolicy.carrierMode).toBe("relay");
+    expect(initialPolicy.relayUrl).toBeTruthy();
+    expect(initialPolicy.chosenAt).toBeNull();
 
     const getRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
@@ -1541,16 +1529,29 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     );
     expect(getRes.status).toBe(200);
     expect(await getRes.json()).toMatchObject({
-      relayUrl: null,
-      defaultRelayUrl: null,
+      enabled: false,
+      carrierMode: "relay",
+      relayUrl: initialPolicy.relayUrl,
+      defaultRelayUrl: initialPolicy.relayUrl,
+      chosenAt: null,
     });
 
-    // Enabling without carrierMode does NOT auto-select any relay.
-    const enableDirect = await dispatch(
+    // Enabling without relayConsentAccepted on default relay mode is rejected (400 relay_consent_required).
+    const enableDefaultNoConsent = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
         headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
         body: JSON.stringify({ enabled: true }),
+      }),
+    );
+    expect(enableDefaultNoConsent.status).toBe(400);
+
+    // Explicitly choosing carrierMode="direct" enables direct mode with relayUrl=null and stamps chosenAt.
+    const enableDirect = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json", "x-nexus-operator-token": opToken },
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
       }),
     );
     expect(enableDirect.status).toBe(200);
@@ -1558,7 +1559,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       enabled: true,
       carrierMode: "direct",
       relayUrl: null,
-      defaultRelayUrl: null,
+      defaultRelayUrl: initialPolicy.relayUrl,
     });
 
     // Setting carrierMode="relay" without relayConsentAccepted=true is rejected (400).
@@ -1901,10 +1902,10 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     // lacking relay_consent_at / relay_consent_host columns) with enabled=1, carrier_mode='relay',
     // relay_url='https://node.egregorelabs.io'.
     await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
-    await db.execute("DROP TABLE remote_access_policy");
+  await applyGatewayDurableTestSchema(db);
+    await db.execute("DROP TABLE gateway_remote_access_policy");
     await db.execute(`
-      CREATE TABLE remote_access_policy (
+      CREATE TABLE gateway_remote_access_policy (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         enabled INTEGER NOT NULL DEFAULT 0,
         carrier_mode TEXT NOT NULL DEFAULT 'none',
@@ -1917,12 +1918,12 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       )
     `);
     await db.execute(`
-      INSERT INTO remote_access_policy (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+      INSERT INTO gateway_remote_access_policy (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
       VALUES (1, 1, 'relay', NULL, 'https://node.egregorelabs.io', 3, 1700000000000)
     `);
 
     await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
 
     const migratedPolicy = await readRemoteAccessPolicy(db);
     expect(migratedPolicy.carrierMode).toBe("direct");
@@ -1998,7 +1999,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
     cleanups.push(() => db.close());
     await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
     await initSchema(db);
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,

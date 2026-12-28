@@ -1,5 +1,6 @@
 import type { Client } from "@libsql/client";
 import { parseSessionAcpState, projectSessionModels } from "../acp/session";
+import { deriveSocketRequest } from "../auth/requestIdentity";
 import { canonicalAgentSessionTarget, canonicalSessionModelReport } from "../read/canonical";
 import { gatewayNowStore, type GatewayNowStore } from "../now/index";
 import {
@@ -101,7 +102,7 @@ export function createSessionModelSource(options: {
           );
           url.searchParams.set("agentId", binding.agentId);
           const response = await options.fetchHandler(
-            new Request(url, {
+            deriveSocketRequest(request, url, {
               method: "GET",
               headers: request.headers,
               signal: currentAbort.signal,

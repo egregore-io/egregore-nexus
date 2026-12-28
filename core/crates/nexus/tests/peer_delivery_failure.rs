@@ -1282,6 +1282,8 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
                 thread: None,
                 topic: None,
                 stamp: None,
+                node: None,
+                via: None,
             },
             body: format!("boot test {msg_id}"),
             created_at: now(),

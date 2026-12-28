@@ -643,12 +643,14 @@ fn opencode_acp_and_headed_env_wire_single_nexus_and_suppress_duplicates() {
         mcp[MCP_HUB_ENTRY_NAME]["headers"]["Authorization"],
         format!("Bearer {}", hub.token)
     );
-    assert_eq!(mcp["nexus_bus"], serde_json::json!({ "enabled": false }));
-    assert_eq!(mcp["playwright"], serde_json::json!({ "enabled": false }));
-    assert_eq!(
-        mcp["custom.dotted-server"],
-        serde_json::json!({ "enabled": false })
-    );
+    let disabled_entry = serde_json::json!({
+        "type": "remote",
+        "url": "http://127.0.0.1:0/disabled",
+        "enabled": false
+    });
+    assert_eq!(mcp["nexus_bus"], disabled_entry);
+    assert_eq!(mcp["playwright"], disabled_entry);
+    assert_eq!(mcp["custom.dotted-server"], disabled_entry);
 
     let adapter = OpenCodeAdapter::new(ctx);
     assert_no_token_in_args(&adapter.command().args, &hub.token);
@@ -662,10 +664,7 @@ fn opencode_acp_and_headed_env_wire_single_nexus_and_suppress_duplicates() {
         .unwrap();
     let env_json: serde_json::Value = serde_json::from_str(env_cfg).unwrap();
     assert_eq!(env_json["mcp"][MCP_HUB_ENTRY_NAME]["type"], "remote");
-    assert_eq!(
-        env_json["mcp"]["nexus_bus"],
-        serde_json::json!({ "enabled": false })
-    );
+    assert_eq!(env_json["mcp"]["nexus_bus"], disabled_entry);
 
     // Decision 5: skip-install flags must NOT suppress OpenCode MCP Hub routing or suppressions.
     let skip_ctx = LaunchCtx {
@@ -685,10 +684,7 @@ fn opencode_acp_and_headed_env_wire_single_nexus_and_suppress_duplicates() {
     let skip_parsed: serde_json::Value = serde_json::from_str(&skip_content).unwrap();
     assert_eq!(skip_parsed["mcp"][MCP_HUB_ENTRY_NAME]["type"], "remote");
     assert_eq!(skip_parsed["mcp"][MCP_HUB_ENTRY_NAME]["enabled"], true);
-    assert_eq!(
-        skip_parsed["mcp"]["playwright"],
-        serde_json::json!({ "enabled": false })
-    );
+    assert_eq!(skip_parsed["mcp"]["playwright"], disabled_entry);
     assert!(
         skip_parsed.get("agent").is_none(),
         "agent identity prompt stays gated on skip flags"
@@ -707,10 +703,7 @@ fn opencode_acp_and_headed_env_wire_single_nexus_and_suppress_duplicates() {
         skip_env_json["mcp"][MCP_HUB_ENTRY_NAME]["type"],
         "remote"
     );
-    assert_eq!(
-        skip_env_json["mcp"]["playwright"],
-        serde_json::json!({ "enabled": false })
-    );
+    assert_eq!(skip_env_json["mcp"]["playwright"], disabled_entry);
 
     // Headed plugin env helper
     let sid = SessionId("s_opencode_hub".into());
@@ -783,8 +776,8 @@ globalThis.capture = (_bin, args, options) => {{
     enabled: true,
     headers: {{ Authorization: 'Bearer nxmcp_secret_serve_tok' }},
   }});
-  assert.deepEqual(config.mcp.nexus_bus, {{ enabled: false }});
-  assert.deepEqual(config.mcp.playwright, {{ enabled: false }});
+  assert.deepEqual(config.mcp.nexus_bus, {{ type: 'remote', url: 'http://127.0.0.1:0/disabled', enabled: false }});
+  assert.deepEqual(config.mcp.playwright, {{ type: 'remote', url: 'http://127.0.0.1:0/disabled', enabled: false }});
   assert.deepEqual(config.mcp['user-tool'], {{ type: 'local', command: ['keep'] }});
   if ({expect_agent}) {{
     assert.equal(config.default_agent, 'nexus');

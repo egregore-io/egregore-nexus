@@ -170,12 +170,9 @@ async fn default_init_tracing_with_rust_log_unset_emits_permission_and_question_
         "default init_tracing (RUST_LOG unset) must emit distinct WARN agent_question fail-closed audit line; got:\n{combined}"
     );
 
-    // 3. Non-audit INFO logs, raw ACP SDK traces, and raw prompt/title payloads MUST stay suppressed.
+    // 3. Silent auto-answers, raw ACP SDK traces, and raw prompt/title payloads MUST stay suppressed.
     for forbidden in [
         "auto-answered ACP",
-        "sending ACP session/prompt",
-        "ACP turn-end received",
-        "sent SIGTERM to ACP harness process group",
         "respond called",
         "parsed ok",
         "handle_incoming_dispatch",

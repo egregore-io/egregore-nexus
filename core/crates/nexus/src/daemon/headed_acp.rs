@@ -32,6 +32,12 @@ use super::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
 pub const SETTING: &str = "NEXUS_ACP_HEADED_TERMINAL";
 /// Push the harness's natively queued input into its context now.
 pub const SEND_QUEUED_NOW: &str = "_nexus/session/send_queued_now";
+/// Bounded active-turn stop returning structured proof or failure.
+pub const STOP: &str = "_nexus/session/stop";
+/// Bounded context compaction (with optional instructions) returning structured outcome.
+pub const COMPACT: &str = "_nexus/session/compact";
+/// Queue a native model/effort switch through the headed ACP session port.
+pub const QUEUE_MODEL_SWITCH: &str = nexus_contracts::headed_models::QUEUE_MODEL_SWITCH;
 /// Move an active foreground task into the background when supported by the headed binding.
 pub const BACKGROUND_TASK: &str = nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASK;
 /// Reception facts for one pending prompt: `terminal_received`, then `api_accepted`.
@@ -96,6 +102,18 @@ pub trait HeadedTurnPort: Send + Sync {
         self.admit_prompt(text, observer).await
     }
     async fn interrupt(&self) -> Result<(), String>;
+    async fn stop(&self, deliver_queued: bool) -> Result<nexus_pty::HeadedStopOutcome, String> {
+        let _ = deliver_queued;
+        self.interrupt().await?;
+        Ok(nexus_pty::HeadedStopOutcome::Sent)
+    }
+    async fn compact(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<nexus_pty::HeadedCompactOutcome, String> {
+        let _ = instructions;
+        Err("this terminal backend does not support compact".into())
+    }
     async fn send_queued_now(&self) -> Result<bool, String>;
     fn uses_native_result(&self) -> bool {
         false
@@ -108,6 +126,12 @@ pub trait HeadedTurnPort: Send + Sync {
     }
     async fn background_active_task(&self) -> Result<bool, String> {
         Err("this terminal backend does not support backgrounding active tasks".into())
+    }
+    fn supports_model_switch(&self) -> bool {
+        false
+    }
+    async fn queue_model_switch(&self, _params: Value) -> Result<Value, String> {
+        Err("this terminal backend does not support model switching".into())
     }
 }
 
@@ -369,10 +393,18 @@ fn profile(
     let mut send_methods: std::collections::BTreeSet<String> =
         ["initialize", "session/prompt"].into_iter().map(Into::into).collect();
     if port.supports_prompt_controls() {
-        send_methods.extend(["session/cancel".into(), SEND_QUEUED_NOW.into()]);
+        send_methods.extend([
+            "session/cancel".into(),
+            STOP.into(),
+            COMPACT.into(),
+            SEND_QUEUED_NOW.into(),
+        ]);
     }
     if has_background_task {
         send_methods.insert(BACKGROUND_TASK.into());
+    }
+    if port.supports_model_switch() {
+        send_methods.insert(QUEUE_MODEL_SWITCH.into());
     }
     AcpCapabilityProfile {
         protocol_version: 1,
@@ -1362,6 +1394,256 @@ impl Sender {
         Ok(())
     }
 
+    fn stop(&self, id: String, params: &Value) -> AcpPortResult<()> {
+        if params["sessionId"].as_str() != Some(PRIMARY) {
+            let mut state = self.0.state.lock().unwrap();
+            self.0
+                .error_locked(&mut state, &id, "unknown sessionId", json!({}));
+            return Ok(());
+        }
+        if let Some(prompt) = self.0.state.lock().unwrap().prompt.as_mut() {
+            prompt.cancel_requested = true;
+        }
+        let deliver_queued = self.0.allow_internal_dispatch_kind
+            && params["deliverQueued"].as_bool().unwrap_or(false);
+        let weak = Arc::downgrade(&self.0);
+        let port = self.0.port.clone();
+        tokio::spawn(async move {
+            let outcome = port.stop(deliver_queued).await;
+            let Some(scope) = weak.upgrade() else {
+                return;
+            };
+            let mut state = scope.state.lock().unwrap();
+            match outcome {
+                Ok(nexus_pty::HeadedStopOutcome::Stopped { evidence }) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "stop",
+                        outcome = "stopped",
+                        %evidence,
+                        "headed ACP stop confirmed"
+                    );
+                    scope.result_locked(
+                        &mut state,
+                        &id,
+                        json!({"outcome": "stopped", "evidence": evidence}),
+                    );
+                }
+                Ok(nexus_pty::HeadedStopOutcome::AlreadyIdle) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "stop",
+                        outcome = "idle",
+                        "headed ACP stop already idle"
+                    );
+                    scope.result_locked(&mut state, &id, json!({"outcome": "idle"}));
+                }
+                Ok(nexus_pty::HeadedStopOutcome::Sent) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "stop",
+                        outcome = "sent",
+                        "headed ACP stop sent"
+                    );
+                    scope.result_locked(&mut state, &id, json!({"outcome": "sent"}));
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "stop",
+                        outcome = "failed",
+                        %reason,
+                        "headed ACP stop failed"
+                    );
+                    scope.error_locked(
+                        &mut state,
+                        &id,
+                        "stop failed",
+                        json!({"outcome": "failed", "reason": reason}),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn compact(&self, id: String, params: &Value) -> AcpPortResult<()> {
+        if params["sessionId"].as_str() != Some(PRIMARY) {
+            let mut state = self.0.state.lock().unwrap();
+            self.0
+                .error_locked(&mut state, &id, "unknown sessionId", json!({}));
+            return Ok(());
+        }
+        let instructions = params
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let weak = Arc::downgrade(&self.0);
+        let port = self.0.port.clone();
+        tokio::spawn(async move {
+            let outcome = port.compact(instructions.as_deref()).await;
+            let Some(scope) = weak.upgrade() else {
+                return;
+            };
+            let mut state = scope.state.lock().unwrap();
+            match outcome {
+                Ok(nexus_pty::HeadedCompactOutcome::Compacted { evidence }) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "compact",
+                        outcome = "done",
+                        %evidence,
+                        "headed ACP compact completed"
+                    );
+                    scope.result_locked(
+                        &mut state,
+                        &id,
+                        json!({"outcome": "done", "evidence": evidence}),
+                    );
+                }
+                Ok(nexus_pty::HeadedCompactOutcome::Started { evidence }) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "compact",
+                        outcome = "started",
+                        %evidence,
+                        "headed ACP compact started"
+                    );
+                    scope.result_locked(
+                        &mut state,
+                        &id,
+                        json!({"outcome": "started", "evidence": evidence}),
+                    );
+                }
+                Ok(nexus_pty::HeadedCompactOutcome::Unknown { reason }) => {
+                    tracing::warn!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "compact",
+                        outcome = "unknown",
+                        %reason,
+                        "headed ACP compact ended without native sign"
+                    );
+                    scope.result_locked(
+                        &mut state,
+                        &id,
+                        json!({"outcome": "unknown", "reason": reason}),
+                    );
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "compact",
+                        outcome = "failed",
+                        %reason,
+                        "headed ACP compact failed"
+                    );
+                    scope.error_locked(
+                        &mut state,
+                        &id,
+                        "compact failed",
+                        json!({"outcome": "failed", "reason": reason}),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn queue_model_switch(&self, id: String, params: &Value) -> AcpPortResult<()> {
+        if !self.0.port.supports_model_switch() {
+            return Err(AcpPortError::UnsupportedMethod);
+        }
+        let session_id = params.get("sessionId").and_then(Value::as_str);
+        if session_id.is_some_and(|s| s != PRIMARY && s != self.0.session_id) {
+            let mut state = self.0.state.lock().unwrap();
+            self.0
+                .error_locked(&mut state, &id, "unknown sessionId", json!({}));
+            return Ok(());
+        }
+        let mut forwarded = params.clone();
+        if let Some(obj) = forwarded.as_object_mut() {
+            obj.insert("sessionId".into(), json!(self.0.session_id));
+        }
+        let weak = Arc::downgrade(&self.0);
+        let port = self.0.port.clone();
+        tokio::spawn(async move {
+            let outcome = port.queue_model_switch(forwarded).await;
+            let Some(scope) = weak.upgrade() else {
+                return;
+            };
+            let mut state = scope.state.lock().unwrap();
+            match outcome {
+                Ok(result) => {
+                    tracing::info!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "queue_model_switch",
+                        outcome = "queued",
+                        "headed ACP model switch queued"
+                    );
+                    scope.result_locked(&mut state, &id, result);
+                }
+                Err(reason) => {
+                    tracing::warn!(
+                        session_id = %scope.session_id,
+                        runtime_id = %scope.runtime_id,
+                        transport = "structured-bridge",
+                        msg_id = %id,
+                        stage = "control",
+                        action = "queue_model_switch",
+                        outcome = "failed",
+                        %reason,
+                        "headed ACP model switch failed"
+                    );
+                    scope.error_locked(
+                        &mut state,
+                        &id,
+                        "model switch failed",
+                        json!({"outcome": "failed", "reason": reason}),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
     fn cancel(&self, params: &Value) {
         if params["sessionId"].as_str() != Some(PRIMARY) {
             return;
@@ -1373,16 +1655,15 @@ impl Sender {
         let session_id = self.0.session_id.clone();
         let runtime_id = self.0.runtime_id.clone();
         tokio::spawn(async move {
-            match port.interrupt().await {
-                Ok(()) => tracing::info!(
+            match port.stop(false).await {
+                Ok(outcome) => tracing::info!(
                     %session_id,
                     %runtime_id,
                     transport = "structured-bridge",
                     stage = "control",
                     action = "cancel",
-                    outcome = "sent",
-                    reason = "interrupt-key-sent",
-                    "headed ACP cancel sent"
+                    ?outcome,
+                    "headed ACP cancel completed"
                 ),
                 Err(reason) => tracing::warn!(
                     %session_id,
@@ -1392,7 +1673,7 @@ impl Sender {
                     action = "cancel",
                     outcome = "failed",
                     %reason,
-                    "headed ACP cancel: native interrupt was not sent"
+                    "headed ACP cancel: native interrupt failed"
                 ),
             }
         });
@@ -1465,10 +1746,15 @@ impl AcpMessageSender for Sender {
                     "initialize" => {
                         let mut extensions = vec![RECEPTION];
                         if self.0.port.supports_prompt_controls() {
+                            extensions.insert(0, COMPACT);
+                            extensions.insert(0, STOP);
                             extensions.insert(0, SEND_QUEUED_NOW);
                         }
                         if self.0.port.supports_background_active_task() {
                             extensions.push(BACKGROUND_TASK);
+                        }
+                        if self.0.port.supports_model_switch() {
+                            extensions.push(QUEUE_MODEL_SWITCH);
                         }
                         if self.0.requests.is_some() {
                             extensions.push(REQUEST_SETTLED);
@@ -1491,11 +1777,16 @@ impl AcpMessageSender for Sender {
                         Ok(())
                     }
                     "session/prompt" => self.prompt(id, &params),
+                    STOP if self.0.port.supports_prompt_controls() => self.stop(id, &params),
+                    COMPACT if self.0.port.supports_prompt_controls() => {
+                        self.compact(id, &params)
+                    }
                     SEND_QUEUED_NOW if self.0.port.supports_prompt_controls() => {
                         self.send_queued_now(id);
                         Ok(())
                     }
                     BACKGROUND_TASK => self.background_task(id, &params),
+                    QUEUE_MODEL_SWITCH => self.queue_model_switch(id, &params),
                     _ => Err(AcpPortError::UnsupportedMethod),
                 }
             }

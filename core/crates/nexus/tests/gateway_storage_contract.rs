@@ -163,6 +163,7 @@ fn gateway_manifest() -> PluginManifest {
             consumes,
         }),
         provides: vec![],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: Default::default(),
         capabilities: vec![],

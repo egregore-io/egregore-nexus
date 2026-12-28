@@ -15,7 +15,8 @@ import { createImAccount, setImAccountEnabled } from "@server/im/accounts";
 import { ensureOperatorLinkPrincipal, linkImIdentity, LOCAL_OPERATOR_LINK_PRINCIPAL_ID } from "@server/im/identityLinks";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { migrateGatewayStore } from "@server/store/migrations";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent } from "@server/store/tests/durableTestSchema";
+import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import { builtinImAdapterPath, createTransportHost, type TransportHost, type TransportIngressEvent } from "./host";
 
 const BOT = "xoxb-e2e-bot-token";
@@ -29,6 +30,9 @@ afterEach(async () => {
 describe.skipIf(process.platform === "win32")("Slack bot bridge end to end (real host + real adapter, mock Slack)", { timeout: 15_000 }, () => {
   it("mirrors a thread into a new channel as its sender, and routes the operator's reply back as the operator", async () => {
     expect(builtinImAdapterPath("slack")).toMatch(/scripts\/im-adapters\/slack\.mjs$/);
+    const emitted: StructuredLogRecord[] = [];
+    const unsubLogs = subscribeGatewayLogs((rec) => emitted.push(rec));
+    cleanups.push(() => unsubLogs());
     const slack = await mockSlack();
     const { db, ingress } = await slackHost(slack.apiBase);
 
@@ -54,7 +58,7 @@ describe.skipIf(process.platform === "win32")("Slack bot bridge end to end (real
       lane: { laneKind: "thread", laneName: "release notes" },
     });
 
-    const logs = JSON.stringify((await db.execute("SELECT message, data FROM logs")).rows);
+    const logs = JSON.stringify(emitted);
     expect(logs).not.toContain(BOT);
     expect(logs).not.toContain(APP);
     expect(slack.authHeaders.every((header) => header === `Bearer ${BOT}` || header === `Bearer ${APP}`)).toBe(true);
@@ -87,11 +91,13 @@ async function slackHost(apiBase: string) {
 
 let projectionSeq = 0;
 async function post(db: Client, _n: number, messageId: string, thread: string, fromName: string, body: string) {
-  await applyCanonicalProjection(db, {
+  const event = {
     eventId: `message:${messageId}`, daemonEpoch: "boot-slack-e2e", seq: ++projectionSeq, occurredAt: Date.now(),
-    kind: "message.accepted", version: 1,
-    payload: { messageId, scope: "thread", toName: thread, fromName, fromAgentId: `a_${fromName}`, body },
-  });
+    kind: "message.accepted" as const, version: 1,
+    payload: { messageId, scope: "thread", threadId: `th_${thread}`, toName: thread, fromName, fromAgentId: `a_${fromName}`, body },
+  };
+  await mirrorTestProjectionEvent(db, event);
+  await applyCanonicalProjection(db, event);
 }
 
 async function mockSlack() {

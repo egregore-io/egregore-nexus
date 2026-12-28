@@ -330,9 +330,15 @@ export async function pruneDurableEventsBatch(
   const maxBytes = Math.max(0, Math.floor(options.maxBytes));
   const now = options.now ?? Date.now();
 
+  const meta = await getDurableQueueMeta(db);
+
+  let deleted = 0;
+  let nextFloorSeq = meta.durableFloorSeq;
+  let beforeRows = 0;
+  let selectedCount = 0;
+
   const tx = await db.transaction("write");
   try {
-    const meta = await getDurableQueueMeta(tx);
     const candidatesRes = await tx.execute({
       sql: `SELECT de.seq, de.occurred_at, de.payload_bytes
             FROM gateway_durable_events AS de
@@ -347,7 +353,8 @@ export async function pruneDurableEventsBatch(
     const statsRes = await tx.execute(
       "SELECT COUNT(*) AS row_count, COALESCE(SUM(payload_bytes), 0) AS payload_bytes FROM gateway_durable_events",
     );
-    let currentRows = Math.max(0, Number(statsRes.rows[0]?.row_count ?? 0));
+    beforeRows = Math.max(0, Number(statsRes.rows[0]?.row_count ?? 0));
+    let currentRows = beforeRows;
     let currentBytes = Math.max(0, Number(statsRes.rows[0]?.payload_bytes ?? 0));
 
     const toDeleteSeqs: number[] = [];
@@ -364,8 +371,7 @@ export async function pruneDurableEventsBatch(
       currentBytes = Math.max(0, currentBytes - payloadBytes);
     }
 
-    let deleted = 0;
-    let nextFloorSeq = meta.durableFloorSeq;
+    selectedCount = toDeleteSeqs.length;
     if (toDeleteSeqs.length > 0) {
       const placeholders = toDeleteSeqs.map(() => "?").join(", ");
       const delRes = await tx.execute({
@@ -384,40 +390,7 @@ export async function pruneDurableEventsBatch(
       });
     }
 
-    const afterStats = await tx.execute(
-      "SELECT COUNT(*) AS row_count, COALESCE(SUM(payload_bytes), 0) AS payload_bytes FROM gateway_durable_events",
-    );
-    const remainingRows = Math.max(0, Number(afterStats.rows[0]?.row_count ?? 0));
-    const remainingPayloadBytes = Math.max(0, Number(afterStats.rows[0]?.payload_bytes ?? 0));
-
-    // Check if another eligible batch remains due to age, row count, or byte cap.
-    let hasMore = false;
-    if (deleted > 0 && toDeleteSeqs.length === batchSize) {
-      if (remainingRows > maxRows || remainingPayloadBytes > maxBytes) {
-        hasMore = true;
-      } else {
-        const nextOldest = await tx.execute({
-          sql: `SELECT 1 FROM gateway_durable_events AS de
-                WHERE de.occurred_at < ?
-                  AND NOT EXISTS (
-                    SELECT 1 FROM gateway_after_commit_obligations AS o
-                    WHERE o.event_id = de.event_id
-                  )
-                LIMIT 1`,
-          args: [options.cutoffMs],
-        });
-        hasMore = nextOldest.rows.length > 0;
-      }
-    }
-
     await tx.commit();
-    return {
-      deleted,
-      hasMore,
-      durableFloorSeq: nextFloorSeq,
-      remainingRows,
-      remainingPayloadBytes,
-    };
   } catch (error) {
     try {
       await tx.rollback();
@@ -426,6 +399,46 @@ export async function pruneDurableEventsBatch(
     }
     throw error;
   }
+
+  // Read post-commit stats outside the write transaction so PluginDbClientAdapter never
+  // interleaves SELECT statements after buffered writes.
+  const afterStats = await db.execute(
+    "SELECT COUNT(*) AS row_count, COALESCE(SUM(payload_bytes), 0) AS payload_bytes FROM gateway_durable_events",
+  );
+  const remainingRows = Math.max(0, Number(afterStats.rows[0]?.row_count ?? 0));
+  const remainingPayloadBytes = Math.max(0, Number(afterStats.rows[0]?.payload_bytes ?? 0));
+  if (selectedCount > 1 && deleted === 1) {
+    // PluginDbClientAdapter reports placeholder rowsAffected=1 per buffered statement before commit.
+    deleted = Math.max(1, Math.min(selectedCount, beforeRows - remainingRows));
+  }
+
+  // Check if another eligible batch remains due to age, row count, or byte cap.
+  let hasMore = false;
+  if (deleted > 0 && selectedCount === batchSize) {
+    if (remainingRows > maxRows || remainingPayloadBytes > maxBytes) {
+      hasMore = true;
+    } else {
+      const nextOldest = await db.execute({
+        sql: `SELECT 1 FROM gateway_durable_events AS de
+              WHERE de.occurred_at < ?
+                AND NOT EXISTS (
+                  SELECT 1 FROM gateway_after_commit_obligations AS o
+                  WHERE o.event_id = de.event_id
+                )
+              LIMIT 1`,
+        args: [options.cutoffMs],
+      });
+      hasMore = nextOldest.rows.length > 0;
+    }
+  }
+
+  return {
+    deleted,
+    hasMore,
+    durableFloorSeq: nextFloorSeq,
+    remainingRows,
+    remainingPayloadBytes,
+  };
 }
 
 function safeJsonParse(raw: unknown): unknown {

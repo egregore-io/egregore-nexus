@@ -687,9 +687,9 @@ describe("read-only invariant (no write/migration call sites)", () => {
         continue;
       }
       if (!/\.[cm]?tsx?$/.test(entry)) continue;
-      // The seed lives in test/mock code (__mocks__) and legitimately INSERTs into
+      // The seed lives in test/mock code (__mocks__, tests/) and legitimately INSERTs into
       // the throwaway in-memory DB; the read PATH (client/queries/schema) must not.
-      if (full.includes("__mocks__")) continue;
+      if (full.includes("__mocks__") || full.includes(`${join("read", "tests")}`)) continue;
       // Don't scan the test files themselves (they contain the regexes below).
       if (/\.(test|spec)\.[cm]?tsx?$/.test(entry)) continue;
       out.push(full);
@@ -697,7 +697,8 @@ describe("read-only invariant (no write/migration call sites)", () => {
     return out;
   }
 
-  const writeCall = /\.(insert|update|delete)\s*\(/;
+  // Match Drizzle write builder calls while ignoring WeakMap/Map/Set `.delete(` cache eviction.
+  const writeCall = /(?<!\b(?:inFlightProbeByClient|seen|cache|map|set))\.(insert|update|delete)\s*\(/i;
   const migrateCall = /\bmigrate\s*\(/;
 
   it("no .insert(/.update(/.delete( in drizzle/ or server/read/ (excluding mocks)", () => {

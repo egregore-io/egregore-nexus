@@ -243,7 +243,7 @@ pub fn registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inbox",
-            description: "Drain the caller's inbox (held-receive window). Returns queued messages.",
+            description: "Drain queued bus messages (held-receive window) for standalone/external MCP clients only. Daemon-managed agents receive bus messages automatically inside <nexus ...> tags and must not call inbox.",
             input_schema: json!({
                 "type": "object",
                 "properties": {

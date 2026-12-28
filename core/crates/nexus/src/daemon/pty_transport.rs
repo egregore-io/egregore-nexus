@@ -251,6 +251,22 @@ impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
         self.binding.input.interrupt_active_turn().await
     }
 
+    async fn stop(&self, deliver_queued: bool) -> Result<nexus_pty::HeadedStopOutcome, String> {
+        self.check()?;
+        self.binding
+            .input
+            .stop_active_turn_with_outcome(deliver_queued)
+            .await
+    }
+
+    async fn compact(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<nexus_pty::HeadedCompactOutcome, String> {
+        self.check()?;
+        compact_with_instructions_and_retries(self.binding.input.clone(), instructions).await
+    }
+
     async fn send_queued_now(&self) -> Result<bool, String> {
         self.check()?;
         self.binding.input.send_queued_now().await
@@ -263,6 +279,22 @@ impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
     async fn background_active_task(&self) -> Result<bool, String> {
         self.check()?;
         self.binding.input.background_active_task().await
+    }
+
+    fn supports_model_switch(&self) -> bool {
+        self.binding
+            .input
+            .acp_config_methods()
+            .contains(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH)
+    }
+
+    async fn queue_model_switch(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.check()?;
+        self.binding
+            .input
+            .acp_call(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH, params)
+            .await
+            .map_err(|error| error.message)
     }
 }
 
@@ -652,6 +684,14 @@ impl EmitAcceptedEvent {
 
 #[async_trait]
 impl TurnAcceptanceObserver for EmitAcceptedEvent {
+    fn client_message_id(&self) -> Option<String> {
+        self.interrupt_target
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, _, cid)| cid.clone())
+    }
+
     async fn accepted(&self) {
         if self.interrupted.load(Ordering::SeqCst) {
             return;
@@ -738,10 +778,19 @@ impl TurnAcceptanceObserver for EmitAcceptedEvent {
 }
 
 async fn compact_with_prompt_retries(input: Arc<dyn HarnessInput>) -> Result<(), String> {
+    compact_with_instructions_and_retries(input, None)
+        .await
+        .map(|_| ())
+}
+
+async fn compact_with_instructions_and_retries(
+    input: Arc<dyn HarnessInput>,
+    instructions: Option<&str>,
+) -> Result<nexus_pty::HeadedCompactOutcome, String> {
     let mut last_error = None;
     for attempt in 0..=PROMPT_READY_RETRY_DELAYS.len() {
-        match input.compact().await {
-            Ok(()) => return Ok(()),
+        match input.compact_with_instructions(instructions).await {
+            Ok(outcome) => return Ok(outcome),
             Err(error) if prompt_readiness_error(&error) => {
                 last_error = Some(error);
                 if let Some(delay) = PROMPT_READY_RETRY_DELAYS.get(attempt) {
@@ -1128,8 +1177,16 @@ impl AgentTurnExecutionPort for PtyTransport {
     /// command. The default command is `/compact`, though individual harnesses may override it
     /// (for example, to `/compress`).
     async fn compact(&self, recipient: &SessionId) -> PortResult<()> {
+        self.compact_with_instructions(recipient, None).await
+    }
+
+    async fn compact_with_instructions(
+        &self,
+        recipient: &SessionId,
+        instructions: Option<&str>,
+    ) -> PortResult<()> {
         let input = self.harness_for(recipient)?;
-        compact_with_prompt_retries(input)
+        compact_with_instructions_and_retries(input, instructions)
             .await
             .map_err(|e| ContractError {
                 code: -32004,

@@ -28,6 +28,7 @@ function makeAccount(overrides: Partial<AccountView> = {}): AccountView {
     authRevision: 1,
     lastVerifiedAt: null,
     attachedIdentities: [],
+    sameLoginAs: [],
     usage: { windows: [], observedAt: null, stale: false },
     ...overrides,
   };
@@ -226,7 +227,7 @@ describe("quotaMerge", () => {
     const fakeDb = {
       execute: vi.fn(async (stmt: string | { sql: string }) => {
         const sql = typeof stmt === "string" ? stmt : stmt.sql;
-        if (sql.includes("FROM runtime_descriptors")) {
+        if (sql.includes("FROM core_shared_runtime_status_v1")) {
           return {
             rows: [
               {

@@ -90,6 +90,14 @@ pub struct SpawnRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launch_config: Option<LaunchConfig>,
+    /// Optional model identifier to select on initial launch (`None` = harness default).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Optional reasoning effort level to select on initial launch (`None` = harness default).
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl SpawnRequest {

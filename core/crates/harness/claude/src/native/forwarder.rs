@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use crate::native::bridge::ClaudeNativeBridgePaths;
 use crate::native::codec::{
     text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
-    unresolved_text_pairing_event, user_input_event, user_input_event_with_lineage,
+    text_alias_event, unresolved_text_pairing_event, user_input_event, user_input_event_with_lineage,
     ClaudeNativeEvent,
 };
 use crate::native::compaction::{
@@ -39,9 +39,10 @@ use crate::native::model_reporting::{
 };
 use crate::native::transcript::{
     parse_hook_record, parse_transcript_value, transcript_queue_operation,
-    transcript_root_user_branch_row, transcript_user_input_row, AssistantText, ClaudeHookRecord,
-    ClaudeToolUpdate, CompactionPhase, RootUserBranchRow, TranscriptQueueOperation,
-    TranscriptRecord, TranscriptUserInputRow, TurnBoundary,
+    transcript_root_user_branch_row, transcript_user_input_row, transcript_user_origin_marks,
+    AssistantText, ClaudeHookRecord, ClaudeToolUpdate, CompactionPhase, RootUserBranchRow,
+    TranscriptQueueOperation, TranscriptRecord, TranscriptUserInputRow, TurnBoundary,
+    UserInputOriginMarks,
 };
 use crate::storage::{
     ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch,
@@ -242,6 +243,10 @@ struct SessionUserBranchState {
     emitted_by_parent: HashMap<String, EmittedUserBranch>,
     emitted_order: VecDeque<String>,
     last_emitted_parent: Option<String>,
+    origin_marks_by_prompt_id: HashMap<String, UserInputOriginMarks>,
+    origin_marks_prompt_order: VecDeque<String>,
+    origin_marks_by_text: HashMap<String, UserInputOriginMarks>,
+    origin_marks_text_order: VecDeque<String>,
 }
 
 impl SessionUserBranchState {
@@ -258,6 +263,10 @@ impl SessionUserBranchState {
             emitted_by_parent: HashMap::new(),
             emitted_order: VecDeque::new(),
             last_emitted_parent: None,
+            origin_marks_by_prompt_id: HashMap::new(),
+            origin_marks_prompt_order: VecDeque::new(),
+            origin_marks_by_text: HashMap::new(),
+            origin_marks_text_order: VecDeque::new(),
         }
     }
 
@@ -304,9 +313,52 @@ impl SessionUserBranchState {
         );
     }
 
+    fn observe_origin_marks(
+        &mut self,
+        prompt_id: Option<String>,
+        text: String,
+        marks: UserInputOriginMarks,
+    ) {
+        if let Some(pid) = prompt_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            Self::insert_bounded(
+                &mut self.origin_marks_by_prompt_id,
+                &mut self.origin_marks_prompt_order,
+                pid,
+                marks,
+            );
+            return;
+        }
+        Self::insert_bounded(
+            &mut self.origin_marks_by_text,
+            &mut self.origin_marks_text_order,
+            text,
+            marks,
+        );
+    }
+
+    fn resolve_origin_marks(&self, prompt_text: &str, prompt_id: Option<&str>) -> UserInputOriginMarks {
+        if let Some(pid) = prompt_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .origin_marks_by_prompt_id
+                .get(pid)
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.origin_marks_by_text
+            .get(prompt_text)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     fn seed_prior_records(&mut self, values: &[Value]) {
         self.seeded = true;
         for value in values {
+            if let Some((pid, text, marks)) = transcript_user_origin_marks(value) {
+                self.observe_origin_marks(pid, text, marks);
+            }
             if let Some(row) = transcript_root_user_branch_row(value) {
                 let pu = row.parent_uuid.clone();
                 let pid = row.prompt_id.clone();
@@ -511,6 +563,200 @@ fn clear_user_branch_state(session: &SessionId) {
         .clear(session);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdoptedContinuation {
+    Clear,
+    Pending { prove_lone_turn_end: bool },
+}
+
+#[derive(Default)]
+struct AdoptedContinuationRegistry {
+    sessions: HashMap<SessionId, AdoptedContinuation>,
+}
+
+fn adopted_continuation_registry() -> &'static Mutex<AdoptedContinuationRegistry> {
+    static REGISTRY: OnceLock<Mutex<AdoptedContinuationRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(AdoptedContinuationRegistry::default()))
+}
+
+fn has_adopted_continuation_entry(session: &SessionId) -> bool {
+    adopted_continuation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .sessions
+        .contains_key(session)
+}
+
+fn set_adopted_continuation(session: &SessionId, state: AdoptedContinuation) {
+    let mut reg = adopted_continuation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if reg.sessions.len() >= 1_024 && !reg.sessions.contains_key(session) {
+        reg.sessions.clear();
+    }
+    reg.sessions.insert(session.clone(), state);
+}
+
+fn clear_adopted_continuation(session: &SessionId) {
+    set_adopted_continuation(session, AdoptedContinuation::Clear);
+}
+
+fn clear_idle_adopted_continuation(session: &SessionId) {
+    let mut reg = adopted_continuation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if matches!(
+        reg.sessions.get(session),
+        Some(AdoptedContinuation::Pending {
+            prove_lone_turn_end: false
+        })
+    ) {
+        reg.sessions
+            .insert(session.clone(), AdoptedContinuation::Clear);
+    }
+}
+
+fn apply_adopted_continuation(
+    session: &SessionId,
+    kind: nexus_contracts::AgentUpdateKind,
+    data: &mut Value,
+) {
+    use nexus_contracts::AgentUpdateKind;
+    let is_helper = data
+        .get("helperId")
+        .or_else(|| data.get("helper_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if is_helper {
+        return;
+    }
+    let mut reg = adopted_continuation_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(state) = reg.sessions.get_mut(session) else {
+        return;
+    };
+    let AdoptedContinuation::Pending {
+        prove_lone_turn_end,
+    } = *state
+    else {
+        return;
+    };
+    match kind {
+        AgentUpdateKind::UserInput => {
+            *state = AdoptedContinuation::Clear;
+        }
+        AgentUpdateKind::Text
+        | AgentUpdateKind::Thinking
+        | AgentUpdateKind::ToolCall
+        | AgentUpdateKind::Plan
+        | AgentUpdateKind::Compaction => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("incompleteContinuation".to_string(), Value::Bool(true));
+            }
+        }
+        AgentUpdateKind::TurnEnd => {
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("incompleteContinuation".to_string(), Value::Bool(true));
+                if prove_lone_turn_end {
+                    obj.insert("_provenBoundary".to_string(), Value::Bool(true));
+                }
+            }
+            *state = AdoptedContinuation::Clear;
+        }
+        AgentUpdateKind::Commands | AgentUpdateKind::DeliveryStatus => {}
+    }
+}
+
+fn adopted_record_timestamp_ms(value: &Value) -> Option<u64> {
+    value
+        .get("at")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            parse_transcript_value(value).and_then(|rec| rec.hook_at_ms.or(rec.timestamp_ms))
+        })
+}
+
+fn detect_adopted_open_turn_before_cursors(
+    hook_path: &Path,
+    hook_start: u64,
+    delta_path: &Path,
+    delta_start: u64,
+    transcript_path: &Path,
+    transcript_start: u64,
+) -> bool {
+    let mut hook_turn_open = false;
+    let mut saw_terminal_hook = false;
+    let mut last_terminal_at: Option<u64> = None;
+
+    if hook_start > 0 {
+        for value in read_transcript_tail_before(hook_path, hook_start) {
+            match hook_event_name(&value).as_deref() {
+                Some("UserPromptSubmit" | "PreToolUse" | "PostToolUse" | "PermissionRequest") => {
+                    hook_turn_open = true;
+                    last_terminal_at = None;
+                }
+                Some("Stop") => {
+                    hook_turn_open = false;
+                    saw_terminal_hook = true;
+                    last_terminal_at = adopted_record_timestamp_ms(&value);
+                }
+                Some("SessionStart") if !is_compact_session_start(&value) => {
+                    hook_turn_open = false;
+                    saw_terminal_hook = true;
+                    last_terminal_at = adopted_record_timestamp_ms(&value);
+                }
+                _ => {}
+            }
+        }
+    }
+    if hook_turn_open {
+        return true;
+    }
+
+    if delta_start > 0 {
+        let prior_deltas = read_transcript_tail_before(delta_path, delta_start);
+        if let Some(last_delta) = prior_deltas.last() {
+            if !saw_terminal_hook {
+                return true;
+            }
+            if let (Some(delta_ms), Some(stop_ms)) =
+                (adopted_record_timestamp_ms(last_delta), last_terminal_at)
+            {
+                if delta_ms >= stop_ms {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if transcript_start > 0 {
+        let prior_transcript = read_transcript_tail_before(transcript_path, transcript_start);
+        if let Some(last_main) = prior_transcript
+            .iter()
+            .rev()
+            .filter_map(parse_transcript_value)
+            .find(|rec| rec.sidechain.is_none())
+        {
+            let has_open_turn_content = last_main.user_prompt.is_some()
+                || !last_main.assistant_text.is_empty()
+                || !last_main.tool_updates.is_empty();
+            if has_open_turn_content && last_main.boundary.is_none() {
+                if !saw_terminal_hook {
+                    return true;
+                }
+                if let (Some(ts_ms), Some(stop_ms)) = (last_main.timestamp_ms, last_terminal_at) {
+                    if ts_ms >= stop_ms {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
 fn needs_user_branch_seed(session: &SessionId, transcript_path: &Path) -> bool {
     let reg = user_branch_registry()
         .lock()
@@ -574,10 +820,26 @@ fn observe_user_branch_transcript(
         }
     }
     for value in current_values {
+        if let Some((pid, text, marks)) = transcript_user_origin_marks(value) {
+            entry.observe_origin_marks(pid, text, marks);
+        }
         if let Some(row) = transcript_root_user_branch_row(value) {
             entry.observe_root_row(row);
         }
     }
+}
+
+fn resolve_user_origin_marks(
+    session: &SessionId,
+    transcript_path: &Path,
+    prompt_text: &str,
+    prompt_id: Option<&str>,
+) -> UserInputOriginMarks {
+    user_branch_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry_mut(session, transcript_path)
+        .resolve_origin_marks(prompt_text, prompt_id)
 }
 
 fn is_user_branch_superseded_in_transcript(
@@ -946,6 +1208,10 @@ pub struct ClaudeForwarderStats {
     /// `MessageDisplay` occurrence where both candidate origins were preserved without claiming
     /// a definite duplicate.
     pub unresolved_text_pairings: usize,
+    /// True when the pass observed a non-compact `SessionStart` hook with no subsequent prompt
+    /// or tool-start hook in the same batch (indicating a fresh or revived process at its idle
+    /// composer).
+    pub non_compact_session_start_idle: bool,
 }
 
 /// Observation-only sink for Claude native tool-call phases.
@@ -961,11 +1227,48 @@ pub trait ClaudeToolObservationSink: Send + Sync {
     fn reset_tool_call_dedupe(&self, _session: &SessionId) {}
 }
 
+/// Decision recorded by `ClaudeTurnCompletion::observe_hooks` for a `Stop`/`StopFailure`/
+/// `Interrupted` boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaudeStopHookDecision {
+    PassThrough,
+    EndsTurn { turn_key: String },
+    SuppressStale,
+}
+
 /// Native hook facts are ingested synchronously before any presentation await. Acceptance
 /// receives that same record, never a later text-only reconstruction from a public event.
 #[async_trait::async_trait]
 pub trait ClaudeHookObservationSink: Send + Sync {
+    /// The id of the message Nexus typed and Claude now records as this prompt, if it is one.
+    fn typed_message_id(&self, _prompt: &str) -> Option<String> {
+        None
+    }
     fn observe_hooks(&self, records: &[ClaudeHookRecord], file_len: Option<u64>, complete: bool);
+    /// Return the opaque owner turn key minted for a `UserPromptSubmit` hook at `end_offset`.
+    fn submit_turn_key(&self, _end_offset: u64) -> Option<String> {
+        None
+    }
+    /// Return the completion owner's verdict for a `Stop`/`StopFailure` hook at `end_offset`.
+    fn stop_hook_decision(&self, _end_offset: u64) -> ClaudeStopHookDecision {
+        ClaudeStopHookDecision::PassThrough
+    }
+    /// Return the completion owner's verdict for a transcript `Interrupted` row carrying `prompt_id`.
+    fn interrupted_turn_decision(&self, _prompt_id: Option<&str>) -> ClaudeStopHookDecision {
+        ClaudeStopHookDecision::PassThrough
+    }
+    /// Absorb a hook submit matching a previously accepted Lens/DM prompt and return its exact
+    /// `clientMessageId` when known so the sink can bind the opaque turn key in either order.
+    async fn accept_input_client_message_id(
+        &self,
+        record: &ClaudeHookRecord,
+    ) -> Option<Option<String>> {
+        if self.accept_input(record).await {
+            Some(None)
+        } else {
+            None
+        }
+    }
     /// A captured reporting floor may precede a display cursor that intentionally skips history.
     fn model_byte_floor(&self, _path: &Path) -> Option<u64> {
         None
@@ -1019,6 +1322,9 @@ pub trait ClaudeHookObservationSink: Send + Sync {
         _record_offset: Option<u64>,
     ) {
     }
+    /// Compaction lifecycle event settled from Claude's hooks and transcript
+    /// (`"started"`, `"ended"`, or `"cleared"` with optional refusal detail).
+    fn observe_compaction_event(&self, _phase: &str, _detail: Option<&str>) {}
 }
 
 /// Forward newly appended Claude native bridge records into Nexus events once.
@@ -1252,6 +1558,47 @@ async fn forward_pass(
         retain_owned_hooks_with_starts(hook_values, hook_records, hook_starts, &owned_sessions);
     let message_values = retain_owned_values(message_values, &owned_sessions);
     let current_root = owned_sessions.last().cloned();
+    let stored_session_before = state_ref.and_then(|s| s.claude_session_id.as_deref());
+    let switched_existing_session = transcript_rebound && stored_session_before.is_some();
+    let has_non_compact_session_start = hook_values.iter().any(|value| {
+        hook_event_name(value).as_deref() == Some("SessionStart")
+            && !is_compact_session_start(value)
+    });
+    if !has_adopted_continuation_entry(&session) {
+        let hook_start_pos = u64::try_from(hook_start.max(0)).unwrap_or(0);
+        let delta_start_pos = u64::try_from(delta_start.max(0)).unwrap_or(0);
+        let transcript_start_pos = u64::try_from(transcript_start_cursor.max(0)).unwrap_or(0);
+        let adopted_non_zero =
+            hook_start_pos > 0 || delta_start_pos > 0 || transcript_start_pos > 0;
+        if !adopted_non_zero || has_non_compact_session_start || switched_existing_session {
+            set_adopted_continuation(&session, AdoptedContinuation::Clear);
+        } else {
+            let hpath = paths.hook_log_path.clone();
+            let dpath = paths.message_delta_log_path.clone();
+            let tpath = transcript_path.clone();
+            let prove_lone_turn_end = tokio::task::spawn_blocking(move || {
+                detect_adopted_open_turn_before_cursors(
+                    &hpath,
+                    hook_start_pos,
+                    &dpath,
+                    delta_start_pos,
+                    &tpath,
+                    transcript_start_pos,
+                )
+            })
+            .await
+            .map_err(|e| NexusError::Internal(format!("join claude adoption probe: {e}")))?;
+            set_adopted_continuation(
+                &session,
+                AdoptedContinuation::Pending {
+                    prove_lone_turn_end,
+                },
+            );
+        }
+    } else if has_non_compact_session_start || switched_existing_session {
+        clear_adopted_continuation(&session);
+    }
+
     // Isolate old-generation hook tool observations from the new generation on a rebind poll:
     // evaluate old-session hooks against the superseded generation's dedupe state before resetting,
     // and defer only current-generation hooks until after both rebind and transcript-file resets.
@@ -1381,6 +1728,7 @@ async fn forward_pass(
     let transcript_file_id = transcript_read.file_id;
     let transcript_file_len = transcript_read.file_len;
     if transcript_reset {
+        clear_adopted_continuation(&session);
         clear_tool_phase_dedupe(&session);
         clear_user_branch_state(&session);
         clear_transcript_stat_cache(&session);
@@ -1580,6 +1928,8 @@ async fn forward_pass(
             &mut stats,
         )
         .await?;
+    } else if combined_split > 0 {
+        clear_idle_adopted_continuation(&session);
     }
 
     let StreamedMessages {
@@ -1660,6 +2010,8 @@ async fn forward_pass(
             &paths.message_delta_log_path,
             events.as_ref(),
             &combined_values[combined_split..],
+            &combined_records[combined_split..],
+            hooks.as_deref(),
             has_delta_backlog,
             &mut stats,
         )
@@ -1707,6 +2059,12 @@ async fn forward_pass(
         .map_err(|e| NexusError::Internal(format!("join claude deferred hooks clear: {e}")))??;
     }
     for event in settle_compaction(&paths.bridge_dir, &session.0, compaction_signals) {
+        if let Some(observer) = hooks.as_deref() {
+            if let Some(phase) = event.data.get("phase").and_then(Value::as_str) {
+                let detail = event.data.get("detail").and_then(Value::as_str);
+                observer.observe_compaction_event(phase, detail);
+            }
+        }
         emit_claude_event(&session, events.as_ref(), event).await;
         stats.compaction_events += 1;
     }
@@ -1772,10 +2130,24 @@ struct StreamedMessages {
 }
 
 fn count_hook_session_starts(values: &[Value], stats: &mut ClaudeForwarderStats) {
-    stats.session_start_events += values
-        .iter()
-        .filter(|value| hook_event_name(value).as_deref() == Some("SessionStart"))
-        .count();
+    let mut idle_after_session_start = false;
+    for value in values {
+        match hook_event_name(value).as_deref() {
+            Some("SessionStart") => {
+                stats.session_start_events += 1;
+                if !is_compact_session_start(value) {
+                    idle_after_session_start = true;
+                }
+            }
+            Some("UserPromptSubmit" | "PreToolUse" | "PermissionRequest") => {
+                idle_after_session_start = false;
+            }
+            _ => {}
+        }
+    }
+    if idle_after_session_start {
+        stats.non_compact_session_start_idle = true;
+    }
 }
 
 fn hook_event_name(value: &Value) -> Option<String> {
@@ -2146,8 +2518,13 @@ struct PendingMessage {
     created_at_ms: Option<u64>,
     final_seen: bool,
     emitted_any: bool,
+    /// Text of this copy was passed on under its own id.
+    gave_text_out: bool,
+    given: String,
     wait_polls: usize,
     wait_started: Option<Instant>,
+    /// The transcript already gave this answer out: what of it this copy has repeated so far.
+    repeats: Option<(EarlyText, usize)>,
 }
 
 struct TranscriptFallbackOccurrence {
@@ -2155,6 +2532,16 @@ struct TranscriptFallbackOccurrence {
     text: String,
     transcript_message_id: Option<String>,
 }
+
+/// An answer that went out from the transcript before its hook copy had begun.
+struct EarlyText {
+    item_id: String,
+    text: String,
+    at: Instant,
+}
+
+/// How long a hook copy may trail the transcript copy of its answer.
+const EARLY_TEXT_WINDOW: Duration = Duration::from_secs(60);
 
 struct UnresolvedFallbackPairing {
     seq: u64,
@@ -2177,9 +2564,29 @@ struct SessionMessageBuffer {
     /// from the same turn are still open (`!final_seen` or buffered out-of-order chunks) or while
     /// `message_display.jsonl` still has unread deltas (T-1318).
     pending_turn_ends: VecDeque<PendingTurnEnd>,
+    early_texts: VecDeque<EarlyText>,
+    /// Answers given out whole from their hook copy, so that the transcript copy is only named
+    /// an alias of the same words.
+    given_texts: VecDeque<(String, String)>,
 }
 
 impl SessionMessageBuffer {
+    fn has_early_text(&self, now: Instant) -> bool {
+        self.early_texts
+            .iter()
+            .any(|early| now.saturating_duration_since(early.at) < EARLY_TEXT_WINDOW)
+    }
+
+    fn take_early_text(&mut self, first_piece: &str, now: Instant) -> Option<EarlyText> {
+        self.early_texts
+            .retain(|early| now.saturating_duration_since(early.at) < EARLY_TEXT_WINDOW);
+        let at = self
+            .early_texts
+            .iter()
+            .position(|early| early.text.starts_with(first_piece))?;
+        self.early_texts.remove(at)
+    }
+
     fn mark_completed(&mut self, message_id: String) {
         if self.completed_set.insert(message_id.clone()) {
             self.completed_order.push_back(message_id);
@@ -2192,7 +2599,21 @@ impl SessionMessageBuffer {
     }
 
     fn record_fallback_text(&mut self, transcript_message_id: Option<&str>, text: &str) {
-        if self.messages.is_empty() || text.is_empty() {
+        if text.is_empty() {
+            return;
+        }
+        if self.messages.is_empty() {
+            // The hook copy has not begun. It must find out later that this answer is out.
+            if let Some(item_id) = transcript_message_id.filter(|id| !id.trim().is_empty()) {
+                self.early_texts.push_back(EarlyText {
+                    item_id: item_id.to_owned(),
+                    text: text.to_owned(),
+                    at: Instant::now(),
+                });
+                while self.early_texts.len() > MAX_FALLBACK_TEXTS_PER_SESSION {
+                    self.early_texts.pop_front();
+                }
+            }
             return;
         }
         self.next_msg_seq = self.next_msg_seq.saturating_add(1);
@@ -2264,10 +2685,29 @@ fn record_transcript_fallback_text(
     let mut registry = message_reorder_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(session_buf) = registry.sessions.get_mut(&key) else {
-        return;
+    registry
+        .sessions
+        .entry(key)
+        .or_default()
+        .record_fallback_text(transcript_message_id, text);
+}
+
+/// Whether the hook copy `item_id` gave out exactly `text`.
+fn gave_text_as(session: &SessionId, log_path: &Path, item_id: &str, text: &str) -> bool {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: log_path.to_path_buf(),
     };
-    session_buf.record_fallback_text(transcript_message_id, text);
+    message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .sessions
+        .get(&key)
+        .is_some_and(|buf| {
+            buf.given_texts
+                .iter()
+                .any(|(id, given)| id == item_id && given == text)
+        })
 }
 
 struct EmittedMessageUnit {
@@ -2286,6 +2726,7 @@ fn collect_ordered_message_deltas(
     Vec<(Option<String>, String, Option<u64>)>,
     Vec<String>,
     Vec<UnresolvedFallbackPairing>,
+    Vec<(String, String)>,
 ) {
     let mut registry = message_reorder_registry()
         .lock()
@@ -2295,6 +2736,8 @@ fn collect_ordered_message_deltas(
 
     let mut emissions: Vec<EmittedMessageUnit> = Vec::new();
     let mut unresolved_pairings: Vec<UnresolvedFallbackPairing> = Vec::new();
+    // `(id given out first, id of this later copy)`
+    let mut aliases: Vec<(String, String)> = Vec::new();
 
     {
         let session_buf = registry.sessions.entry(key.clone()).or_default();
@@ -2331,8 +2774,11 @@ fn collect_ordered_message_deltas(
                                 created_at_ms: delta.at_ms,
                                 final_seen: false,
                                 emitted_any: false,
+                                gave_text_out: false,
+                                given: String::new(),
                                 wait_polls: 0,
                                 wait_started: None,
+                                repeats: None,
                             });
                     msg.last_touched_seq = seq;
                     if msg.created_at_ms.is_none() {
@@ -2377,7 +2823,7 @@ fn collect_ordered_message_deltas(
 
         let mut finished_ids = Vec::new();
         for (first_seen_seq, message_id) in ordered_ids {
-            let (piece_text, finished, complete_from_start, created_at_ms) = {
+            let (mut piece_text, finished, complete_from_start, created_at_ms) = {
                 let Some(msg) = session_buf.messages.get_mut(&message_id) else {
                     continue;
                 };
@@ -2415,6 +2861,35 @@ fn collect_ordered_message_deltas(
             if finished {
                 finished_ids.push(message_id.clone());
             }
+            let first_piece = !piece_text.is_empty()
+                && session_buf.messages.get(&message_id).is_some_and(|msg| {
+                    msg.repeats.is_none() && !msg.gave_text_out
+                });
+            if first_piece {
+                if let Some(early) = session_buf.take_early_text(&piece_text, now) {
+                    aliases.push((early.item_id.clone(), message_id.clone()));
+                    if let Some(msg) = session_buf.messages.get_mut(&message_id) {
+                        msg.repeats = Some((early, 0));
+                    }
+                }
+            }
+            if let Some(msg) = session_buf.messages.get_mut(&message_id) {
+                if let Some((early, repeated)) = &mut msg.repeats {
+                    if early.text[*repeated..].starts_with(&piece_text) {
+                        // The transcript copy already gave this text out, and paired itself
+                        // with no hook copy, so nothing is left for a producer identity.
+                        *repeated += piece_text.len();
+                        continue;
+                    }
+                    // Another answer that only began alike: give it out whole under its own id.
+                    piece_text.insert_str(0, &early.text[..*repeated]);
+                    let first_id = early.item_id.clone();
+                    msg.repeats = None;
+                    aliases.retain(|(first, own)| *first != first_id || *own != message_id);
+                }
+                msg.gave_text_out |= !piece_text.is_empty();
+                msg.given.push_str(&piece_text);
+            }
             if complete_from_start {
                 if let Some(fallback) =
                     session_buf.consume_matching_fallback(first_seen_seq, &piece_text)
@@ -2445,7 +2920,14 @@ fn collect_ordered_message_deltas(
         }
 
         for message_id in finished_ids {
-            session_buf.messages.remove(&message_id);
+            if let Some(msg) = session_buf.messages.remove(&message_id) {
+                if msg.gave_text_out {
+                    session_buf.given_texts.push_back((message_id.clone(), msg.given));
+                    while session_buf.given_texts.len() > MAX_FALLBACK_TEXTS_PER_SESSION {
+                        session_buf.given_texts.pop_front();
+                    }
+                }
+            }
             session_buf.mark_completed(message_id);
         }
 
@@ -2513,6 +2995,7 @@ fn collect_ordered_message_deltas(
         buf.messages.is_empty()
             && buf.completed_set.is_empty()
             && buf.pending_turn_ends.is_empty()
+            && !buf.has_early_text(now)
     });
     if is_empty {
         registry.sessions.remove(key);
@@ -2538,7 +3021,12 @@ fn collect_ordered_message_deltas(
     }
 
     unresolved_pairings.sort_by_key(|pairing| pairing.seq);
-    (grouped_chunks, completed_message_ids, unresolved_pairings)
+    (
+        grouped_chunks,
+        completed_message_ids,
+        unresolved_pairings,
+        aliases,
+    )
 }
 
 fn has_pending_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> bool {
@@ -2622,6 +3110,7 @@ fn take_ready_pending_turn_ends(
         session_buf.fallback_texts.clear();
     }
     let is_empty = session_buf.messages.is_empty()
+        && !session_buf.has_early_text(now)
         && session_buf.completed_set.is_empty()
         && session_buf.pending_turn_ends.is_empty();
     if is_empty {
@@ -2741,8 +3230,11 @@ async fn emit_message_deltas(
         session_id: session.0.clone(),
         log_path: message_delta_log_path.to_path_buf(),
     };
-    let (groups, completed_message_ids, unresolved_pairings) =
+    let (groups, completed_message_ids, unresolved_pairings, aliases) =
         collect_ordered_message_deltas(&key, values, Instant::now());
+    for (first_id, own_id) in aliases {
+        emit_claude_event(session, events, text_alias_event(&first_id, &[&own_id])).await;
+    }
     for pairing in unresolved_pairings {
         emit_claude_event(
             session,
@@ -3071,8 +3563,17 @@ async fn emit_transcript_record_slice(
         // displayed occurrence pairs with the next non-empty assistant transcript group.
         let suppressed = if text.is_empty() {
             false
+        } else if let Some(first_id) = producer_ids.consume_oldest(&session.0).await? {
+            // The displayed copy went out first; its id stays, the transcript's becomes an alias.
+            let first_id = first_id.producer_id;
+            if let Some(own_id) = message_id.filter(|id| {
+                *id != first_id && gave_text_as(session, message_delta_log_path, &first_id, &text)
+            }) {
+                emit_claude_event(session, events, text_alias_event(&first_id, &[own_id])).await;
+            }
+            true
         } else {
-            producer_ids.consume_oldest(&session.0).await?.is_some()
+            false
                 || Some(text.as_str()) == streamed_text
         };
         let group_timestamp_ms = group.iter().find_map(|(record, _)| record.timestamp_ms);
@@ -3130,16 +3631,18 @@ async fn emit_transcript_record_slice(
         // completions, while unmatched transcript-only text retains one fallback boundary.
         if !suppressed && (!text.is_empty() || message_id.is_none()) {
             if let Some(boundary) = group.iter().find_map(|(record, _)| record.boundary.as_ref()) {
-                for ready in defer_or_ready_turn_boundary(
-                    session,
-                    message_delta_log_path,
-                    boundary,
-                    false,
-                    true,
-                    Instant::now(),
-                ) {
-                    emit_claude_event(session, events, turn_boundary_event(&ready)).await;
-                    stats.turn_end_events += 1;
+                if let Some(resolved) = resolve_boundary_with_hooks(boundary, None, hooks) {
+                    for ready in defer_or_ready_turn_boundary(
+                        session,
+                        message_delta_log_path,
+                        &resolved,
+                        false,
+                        true,
+                        Instant::now(),
+                    ) {
+                        emit_claude_event(session, events, turn_boundary_event(&ready)).await;
+                        stats.turn_end_events += 1;
+                    }
                 }
             }
         }
@@ -3177,17 +3680,35 @@ async fn emit_hook_prefix(
                 stats,
             )
             .await?;
+            clear_adopted_continuation(session);
             if is_user_branch_superseded_in_transcript(
                 session,
                 transcript_path,
                 &prompt.text,
                 prompt.prompt_id.as_deref(),
             ) {
-                emit_record_lifecycle(session, events, &record, stats).await;
+                emit_record_lifecycle(
+                    session,
+                    events,
+                    &record,
+                    Some(provenance.end_offset),
+                    hooks,
+                    stats,
+                )
+                .await;
                 continue;
             }
             if let Some(hooks) = hooks {
-                if hooks.accept_input(provenance).await {
+                if let Some(matched_cmsg_id) = hooks.accept_input_client_message_id(provenance).await
+                {
+                    if let (Some(cmsg_id), Some(turn_key)) = (
+                        matched_cmsg_id.as_deref(),
+                        hooks.submit_turn_key(provenance.end_offset),
+                    ) {
+                        events
+                            .bind_producer_turn_id_for_client_message(session, cmsg_id, &turn_key)
+                            .await;
+                    }
                     record_absorbed_user_branch(
                         session,
                         transcript_path,
@@ -3195,7 +3716,15 @@ async fn emit_hook_prefix(
                         prompt.prompt_id.as_deref(),
                     );
                     stats.user_input_events += 1;
-                    emit_record_lifecycle(session, events, &record, stats).await;
+                    emit_record_lifecycle(
+                        session,
+                        events,
+                        &record,
+                        Some(provenance.end_offset),
+                        Some(hooks),
+                        stats,
+                    )
+                    .await;
                     continue;
                 }
             }
@@ -3216,26 +3745,91 @@ async fn emit_hook_prefix(
                         .hook_at_ms
                         .or(provenance.hook_at_ms)
                         .or(record.timestamp_ms);
-                    emit_claude_event(
+                    let mut origin_marks = prompt.origin_marks.clone();
+                    let transcript_marks = resolve_user_origin_marks(
                         session,
-                        events,
-                        user_input_event_with_lineage(
-                            &prompt.text,
-                            prompt.prompt_id.as_deref(),
-                            Some(provenance.end_offset),
-                            parent_uuid.as_deref(),
-                            supersedes.as_deref(),
-                        )
-                        .with_created_at(prompt_created_at_ms),
+                        transcript_path,
+                        &prompt.text,
+                        prompt.prompt_id.as_deref(),
+                    );
+                    origin_marks.merge(&transcript_marks);
+                    let mut row = user_input_event_with_lineage(
+                        &prompt.text,
+                        prompt.prompt_id.as_deref(),
+                        Some(provenance.end_offset),
+                        parent_uuid.as_deref(),
+                        supersedes.as_deref(),
                     )
-                    .await;
+                    .with_created_at(prompt_created_at_ms)
+                    .with_origin_marks(&origin_marks);
+                    if let Some(id) = hooks.and_then(|hooks| hooks.typed_message_id(&prompt.text)) {
+                        row = row.as_message(&id);
+                    }
+                    if let Some(turn_key) =
+                        hooks.and_then(|hooks| hooks.submit_turn_key(provenance.end_offset))
+                    {
+                        if let Some(obj) = row.data.as_object_mut() {
+                            obj.insert(
+                                "producerTurnId".to_string(),
+                                serde_json::Value::String(turn_key),
+                            );
+                        }
+                    }
+                    emit_claude_event(session, events, row).await;
                     stats.user_input_events += 1;
                 }
             }
         }
-        emit_record_lifecycle(session, events, &record, stats).await;
+        emit_record_lifecycle(
+            session,
+            events,
+            &record,
+            Some(provenance.end_offset),
+            hooks,
+            stats,
+        )
+        .await;
     }
     Ok(())
+}
+
+fn resolve_boundary_with_hooks(
+    boundary: &TurnBoundary,
+    hook_end_offset: Option<u64>,
+    hooks: Option<&dyn ClaudeHookObservationSink>,
+) -> Option<TurnBoundary> {
+    let mut resolved = boundary.clone();
+    let Some(sink) = hooks else {
+        return Some(resolved);
+    };
+    let decision = if let Some(end_offset) = hook_end_offset {
+        sink.stop_hook_decision(end_offset)
+    } else if let TurnBoundary::Interrupted { prompt_id, .. } = &resolved {
+        let pid = Some(prompt_id.as_str()).filter(|s| !s.trim().is_empty());
+        sink.interrupted_turn_decision(pid)
+    } else {
+        ClaudeStopHookDecision::PassThrough
+    };
+    match decision {
+        ClaudeStopHookDecision::SuppressStale => None,
+        ClaudeStopHookDecision::EndsTurn { turn_key } => {
+            match &mut resolved {
+                TurnBoundary::Stop {
+                    producer_turn_id, ..
+                }
+                | TurnBoundary::StopFailure {
+                    producer_turn_id, ..
+                }
+                | TurnBoundary::Interrupted {
+                    producer_turn_id, ..
+                } => {
+                    *producer_turn_id = Some(turn_key);
+                }
+            }
+            Some(resolved)
+        }
+        ClaudeStopHookDecision::PassThrough => Some(resolved),
+    }
 }
 
 async fn emit_hook_lifecycle_records(
@@ -3243,15 +3837,25 @@ async fn emit_hook_lifecycle_records(
     message_delta_log_path: &Path,
     events: &dyn EventSink,
     values: &[Value],
+    records: &[ClaudeHookRecord],
+    hooks: Option<&dyn ClaudeHookObservationSink>,
     has_delta_backlog: bool,
     stats: &mut ClaudeForwarderStats,
 ) {
-    for record in values.iter().filter_map(parse_transcript_value) {
-        if let Some(boundary) = &record.boundary {
+    for (idx, value) in values.iter().enumerate() {
+        let Some(record) = parse_transcript_value(value) else {
+            continue;
+        };
+        if let Some(boundary) = record.boundary {
+            let hook_end_offset = records.get(idx).map(|hook_rec| hook_rec.end_offset);
+            let Some(resolved) = resolve_boundary_with_hooks(&boundary, hook_end_offset, hooks)
+            else {
+                continue;
+            };
             for ready in defer_or_ready_turn_boundary(
                 session,
                 message_delta_log_path,
-                boundary,
+                &resolved,
                 has_delta_backlog,
                 false,
                 Instant::now(),
@@ -3278,11 +3882,16 @@ async fn emit_record_lifecycle(
     session: &SessionId,
     events: &dyn EventSink,
     record: &TranscriptRecord,
+    hook_end_offset: Option<u64>,
+    hooks: Option<&dyn ClaudeHookObservationSink>,
     stats: &mut ClaudeForwarderStats,
 ) {
     if let Some(boundary) = &record.boundary {
+        let Some(resolved) = resolve_boundary_with_hooks(boundary, hook_end_offset, hooks) else {
+            return;
+        };
         note_user_branch_response(session);
-        emit_claude_event(session, events, turn_boundary_event(boundary)).await;
+        emit_claude_event(session, events, turn_boundary_event(&resolved)).await;
         stats.turn_end_events += 1;
     }
 }
@@ -3360,7 +3969,12 @@ async fn emit_tool_updates(
     }
 }
 
-async fn emit_claude_event(session: &SessionId, events: &dyn EventSink, event: ClaudeNativeEvent) {
+async fn emit_claude_event(
+    session: &SessionId,
+    events: &dyn EventSink,
+    mut event: ClaudeNativeEvent,
+) {
+    apply_adopted_continuation(session, event.kind, &mut event.data);
     events
         .emit(WsEvent::AgentUpdate {
             session_id: session.clone(),

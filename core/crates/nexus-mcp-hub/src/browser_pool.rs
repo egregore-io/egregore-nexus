@@ -121,19 +121,29 @@ pub struct PlaywrightPoolConfig {
     pub static_tools: Option<Vec<ToolSpec>>,
 }
 
+/// Sentinel command used by [`PlaywrightPoolConfig::default_npx`] to resolve an installed
+/// or npx-cached `@playwright/mcp` binary dynamically, falling back to a non-blocking
+/// background install instead of stalling any agent on `npx`.
+pub const PLAYWRIGHT_AUTO_RESOLVE: &str = "__nexus_auto_playwright__";
+
+const PINNED_PLAYWRIGHT_MCP_PKG: &str = "@playwright/mcp@0.0.68";
+
+static PLAYWRIGHT_BG_INSTALLING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl PlaywrightPoolConfig {
     /// Default production configuration launching `@playwright/mcp` lazily in headless isolated mode.
+    /// Prefers an already-installed or npx-cached `playwright-mcp` / `mcp-server-playwright` binary,
+    /// and if none is present starts a non-blocking background install instead of stalling agents.
     pub fn default_npx() -> Self {
+        let command = find_installed_or_cached_playwright_binary()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| PLAYWRIGHT_AUTO_RESOLVE.to_string());
         Self {
             id: default_playwright_id(),
             display_name: default_playwright_display(),
-            command: "npx".to_string(),
-            args: vec![
-                "-y".to_string(),
-                "@playwright/mcp@latest".to_string(),
-                "--headless".to_string(),
-                "--isolated".to_string(),
-            ],
+            command,
+            args: vec!["--headless".to_string(), "--isolated".to_string()],
             env: HashMap::new(),
             endpoint_path: default_endpoint_path(),
             context_idle_ttl_sec: default_context_idle_ttl(),
@@ -143,6 +153,190 @@ impl PlaywrightPoolConfig {
             static_tools: None,
         }
     }
+}
+
+fn playwright_bin_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            "mcp-server-playwright.cmd",
+            "playwright-mcp.cmd",
+            "mcp-server-playwright",
+            "playwright-mcp",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &["mcp-server-playwright", "playwright-mcp"]
+    }
+}
+
+fn managed_playwright_install_dir() -> std::path::PathBuf {
+    crate::service::default_nexus_home()
+        .join("mcp-hub")
+        .join("playwright-mcp")
+}
+
+/// Search an npm `_npx` cache directory (`<root>/*/node_modules/.bin/<bin>`) for the newest
+/// already-cached Playwright MCP executable without invoking `npx` or touching the network.
+pub fn find_playwright_binary_in_npx_root(npx_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(npx_root).ok()?;
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for entry in entries.flatten() {
+        let bin_dir = entry.path().join("node_modules").join(".bin");
+        if !bin_dir.is_dir() {
+            continue;
+        }
+        for name in playwright_bin_names() {
+            let cand = bin_dir.join(name);
+            if cand.is_file() {
+                let mtime = std::fs::metadata(&cand)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+                    best = Some((mtime, cand));
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn default_npx_cache_roots() -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(cache) = std::env::var("NPM_CONFIG_CACHE") {
+        let trimmed = cache.trim();
+        if !trimmed.is_empty() {
+            roots.push(std::path::PathBuf::from(trimmed).join("_npx"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            roots.push(std::path::PathBuf::from(trimmed).join(".npm").join("_npx"));
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            roots.push(
+                std::path::PathBuf::from(trimmed)
+                    .join("npm-cache")
+                    .join("_npx"),
+            );
+        }
+    }
+    roots
+}
+
+/// Find an already-installed Playwright MCP binary in PATH, in Nexus's managed pinned install
+/// directory, or in npm's local `_npx` cache. Never triggers a network fetch.
+pub fn find_installed_or_cached_playwright_binary() -> Option<std::path::PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for bin in playwright_bin_names() {
+                let full = dir.join(bin);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    let managed_bin = managed_playwright_install_dir()
+        .join("node_modules")
+        .join(".bin");
+    for bin in playwright_bin_names() {
+        let full = managed_bin.join(bin);
+        if full.is_file() {
+            return Some(full);
+        }
+    }
+    for root in default_npx_cache_roots() {
+        if let Some(found) = find_playwright_binary_in_npx_root(&root) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn spawn_background_playwright_install() {
+    if PLAYWRIGHT_BG_INSTALLING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let install_dir = managed_playwright_install_dir();
+    tokio::spawn(async move {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                PLAYWRIGHT_BG_INSTALLING.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard;
+        let _ = std::fs::create_dir_all(&install_dir);
+        tracing::info!(
+            target: "nexus.structured",
+            event = "mcp_hub.provider.bg_install_start",
+            provider_id = DEFAULT_BROWSER_PROVIDER_ID,
+            package = PINNED_PLAYWRIGHT_MCP_PKG,
+            install_dir = %install_dir.display(),
+            "Playwright MCP server not found in PATH or npx cache; installing pinned package in background"
+        );
+        let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        let output = Command::new(npm_bin)
+            .args([
+                "install",
+                "--prefix",
+                &install_dir.to_string_lossy(),
+                "--no-audit",
+                "--no-fund",
+                PINNED_PLAYWRIGHT_MCP_PKG,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .await;
+        match output {
+            Ok(out) if out.status.success() => {
+                tracing::info!(
+                    target: "nexus.structured",
+                    event = "mcp_hub.provider.bg_install_ok",
+                    provider_id = DEFAULT_BROWSER_PROVIDER_ID,
+                    package = PINNED_PLAYWRIGHT_MCP_PKG,
+                    "Playwright MCP background install finished"
+                );
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                tracing::warn!(
+                    target: "nexus.structured",
+                    event = "mcp_hub.provider.bg_install_failed",
+                    provider_id = DEFAULT_BROWSER_PROVIDER_ID,
+                    status = %out.status,
+                    stderr = %stderr.trim(),
+                    "Playwright MCP background install failed"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus.structured",
+                    event = "mcp_hub.provider.bg_install_failed",
+                    provider_id = DEFAULT_BROWSER_PROVIDER_ID,
+                    error = %err,
+                    "Failed to launch npm for Playwright MCP background install"
+                );
+            }
+        }
+    });
 }
 
 fn default_playwright_id() -> String {
@@ -357,6 +551,8 @@ pub struct SharedPlaywrightProvider {
     client: Client<HttpConnector, Full<Bytes>>,
     shutdown_tx: watch::Sender<bool>,
     cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Backoff state after a failed browser start: `(failed_at, consecutive_failures, last_error)`.
+    start_backoff: StdMutex<Option<(Instant, u32, String)>>,
 }
 
 impl Drop for SharedPlaywrightProvider {
@@ -397,6 +593,7 @@ impl SharedPlaywrightProvider {
             client,
             shutdown_tx,
             cleanup_tasks: StdMutex::new(Vec::new()),
+            start_backoff: StdMutex::new(None),
         })
     }
 
@@ -494,13 +691,45 @@ impl SharedPlaywrightProvider {
             }
         }
 
+        // Enforce exponential backoff after a failed start (30s, 60s, 120s, capped at 300s)
+        // so a broken provider is never respawned on every `tools/list`.
+        if let Ok(backoff_guard) = self.start_backoff.lock() {
+            if let Some((failed_at, failures, ref last_err)) = *backoff_guard {
+                let wait_secs = (30_u64.saturating_mul(1_u64 << failures.saturating_sub(1).min(4)))
+                    .min(300);
+                let elapsed = failed_at.elapsed();
+                if elapsed < Duration::from_secs(wait_secs) {
+                    let remaining = wait_secs.saturating_sub(elapsed.as_secs());
+                    return Err(HubError::ProviderOffline(format!(
+                        "provider '{}' in start backoff ({remaining}s remaining after {failures} failure(s)): {last_err}",
+                        self.config.id
+                    )));
+                }
+            }
+        }
+
         // Reserve an ephemeral loopback port.
+        let resolved_command = if self.config.command == PLAYWRIGHT_AUTO_RESOLVE {
+            match find_installed_or_cached_playwright_binary() {
+                Some(bin) => bin.to_string_lossy().into_owned(),
+                None => {
+                    spawn_background_playwright_install();
+                    return Err(HubError::ProviderOffline(
+                        "playwright MCP server is not cached locally yet; installing in background"
+                            .to_string(),
+                    ));
+                }
+            }
+        } else {
+            self.config.command.clone()
+        };
+
         let port = reserve_ephemeral_loopback_port()?;
         let endpoint_uri: Uri = format!("http://127.0.0.1:{port}{}", self.endpoint_path)
             .parse()
             .map_err(|err| HubError::Internal(format!("invalid browser endpoint URI: {err}")))?;
 
-        let mut cmd = Command::new(&self.config.command);
+        let mut cmd = Command::new(&resolved_command);
         cmd.args(&self.config.args);
         if !self.config.args.iter().any(|a| a == "--isolated") {
             cmd.arg("--isolated");
@@ -508,7 +737,7 @@ impl SharedPlaywrightProvider {
         cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
         {
@@ -518,30 +747,100 @@ impl SharedPlaywrightProvider {
             cmd.env(k, v);
         }
 
-        let child = cmd.spawn().map_err(|err| {
-            HubError::Upstream(format!(
-                "failed to spawn shared browser '{}': {err}",
-                self.config.id
-            ))
-        })?;
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let reason = format!("failed to spawn shared browser '{}': {err}", self.config.id);
+                self.record_start_failure(&reason);
+                tracing::warn!(
+                    target: "nexus.structured",
+                    event = "mcp_hub.provider.start_failed",
+                    provider_id = %self.config.id,
+                    command = %self.config.command,
+                    error = %reason,
+                    "MCP provider failed to spawn"
+                );
+                return Err(HubError::Upstream(reason));
+            }
+        };
+        let stderr_buf: Arc<StdMutex<String>> = Arc::new(StdMutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let buf_clone = Arc::clone(&stderr_buf);
+            let drain_handle = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut reader = stderr;
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = reader.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    if let Ok(mut buf) = buf_clone.lock() {
+                        buf.push_str(&text);
+                        if buf.len() > 4096 {
+                            let mut trim = buf.len() - 4096;
+                            while trim < buf.len() && !buf.is_char_boundary(trim) {
+                                trim += 1;
+                            }
+                            buf.drain(..trim);
+                        }
+                    }
+                }
+            });
+            if let Ok(mut tasks) = self.cleanup_tasks.lock() {
+                tasks.push(drain_handle);
+            }
+        }
         let pgid = child.id();
-        let spawn_guard = BrowserSpawnGuard {
+        let mut spawn_guard = BrowserSpawnGuard {
             pgid,
             child: Some(child),
         };
         self.spawn_count.fetch_add(1, Ordering::SeqCst);
 
-        // Wait for loopback TCP readiness under caller deadline, startup budget, and shutdown.
+        // Wait for loopback TCP readiness under caller deadline, startup budget, and shutdown,
+        // failing immediately if the child process exits early.
         let startup_cap = TokioInstant::now()
             + Duration::from_millis(self.config.startup_timeout_ms.clamp(500, MAX_TOOL_TIMEOUT_MS));
         let ready_deadline = deadline.min(startup_cap);
 
-        let ready_res = wait_for_loopback_ready(port, ready_deadline, timeout_ms, &mut shutdown_rx).await;
+        let ready_res = wait_for_loopback_ready(
+            port,
+            ready_deadline,
+            timeout_ms,
+            &mut shutdown_rx,
+            &mut spawn_guard.child,
+        )
+        .await;
         if let Err(err) = ready_res {
+            // Brief yield so the stderr reader task flushes the final error lines.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let stderr_tail = stderr_buf
+                .lock()
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let reason = if stderr_tail.is_empty() {
+                err.to_string()
+            } else {
+                format!("{err}; stderr: {stderr_tail}")
+            };
+            self.record_start_failure(&reason);
+            tracing::warn!(
+                target: "nexus.structured",
+                event = "mcp_hub.provider.start_failed",
+                provider_id = %self.config.id,
+                command = %self.config.command,
+                stderr = %stderr_tail,
+                error = %err,
+                "MCP provider failed during startup"
+            );
             self.enqueue_spawn_cleanup(spawn_guard);
-            return Err(err);
+            return Err(HubError::Upstream(reason));
         }
 
+        if let Ok(mut backoff_guard) = self.start_backoff.lock() {
+            *backoff_guard = None;
+        }
         let (pgid, child) = spawn_guard.disarm();
         let generation = self.generation_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let last_activity = Arc::new(StdMutex::new(Instant::now()));
@@ -559,6 +858,16 @@ impl SharedPlaywrightProvider {
             stopped: false,
         });
         Ok(handle)
+    }
+
+    fn record_start_failure(&self, reason: &str) {
+        if let Ok(mut backoff_guard) = self.start_backoff.lock() {
+            let next_failures = backoff_guard
+                .as_ref()
+                .map(|(_, count, _)| count.saturating_add(1))
+                .unwrap_or(1);
+            *backoff_guard = Some((Instant::now(), next_failures, reason.to_string()));
+        }
     }
 
     async fn post_upstream_mcp(
@@ -1202,10 +1511,18 @@ async fn wait_for_loopback_ready(
     deadline: TokioInstant,
     timeout_ms: u64,
     shutdown_rx: &mut watch::Receiver<bool>,
+    child: &mut Option<Child>,
 ) -> Result<(), HubError> {
     loop {
         if *shutdown_rx.borrow() {
             return Err(HubError::ProviderOffline("browser shutting down".into()));
+        }
+        if let Some(proc) = child.as_mut() {
+            if let Ok(Some(status)) = proc.try_wait() {
+                return Err(HubError::Upstream(format!(
+                    "browser process exited before becoming ready ({status})"
+                )));
+            }
         }
         if TokioInstant::now() >= deadline {
             return Err(HubError::Timeout(timeout_ms));

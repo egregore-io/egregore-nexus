@@ -194,6 +194,9 @@ transport-unavailable error. The Gateway never opens the daemon database directl
 
 ### Message-hook boundary
 
+Plugins are told by the daemon, without the Gateway; see [Hooks for plugins](hooks.md#hooks-for-plugins).
+This section is about hook files.
+
 Gateway owns local message-hook discovery, execution, audit persistence, and signing. Every new
 logical send converges at the daemon's canonical bus boundary; before acceptance, the daemon uses a
 correlated capability-negotiated stream request to ask Gateway for one `before_send` pipeline
@@ -211,7 +214,7 @@ message source -> daemon canonical send -> Gateway before_send -> atomic accepta
 accepted projection -> Gateway persistence -> after_receipt + signed audit
 ```
 
-Hooks never run in the daemon and never observe the agent-session/token-stream lane. If a
+Hook files never run in the daemon and never observe the agent-session/token-stream lane. If a
 hook-capable Gateway is unavailable, `NEXUS_HOOK_GATEWAY_MODE=optional` (the default) preserves
 transport with an explicit bypass, while `required` rejects new canonical sends. See
 [Message hooks](hooks.md) for the executable protocol and timing semantics.

@@ -1,7 +1,9 @@
 //! First operator registration caller. Filesystem publication is not atomic with SQLite:
 //! commit the existing command effect arm first; retain unknown receipts after possible effects.
 use crate::daemon::AppState;
-use nexus_common::{new_proxy_opaque_id, now, proxy_owned_path_metadata, NexusError};
+use nexus_common::{
+    new_proxy_opaque_id, now, proxy_owned_path_metadata, strip_windows_verbatim_path, NexusError,
+};
 use nexus_contracts::{codes, Caller, ContractError, PluginRegistration, RegisterPlugin};
 use nexus_store::repos::proxy_state::ProxyState;
 use nexus_store::repos::{CommandIntentRow, CommandIntents};
@@ -66,9 +68,16 @@ pub async fn register(
             .await
             .map_err(|_| invalid())?
             .map_err(|_| invalid())?;
-    let plugin_root = state.nexus_home_path().join("plugins/egregore.proxy");
+    let plugin_root = state
+        .nexus_home_path()
+        .join("plugins")
+        .join("egregore.proxy");
     let canonical_plugin_root = std::fs::canonicalize(state.nexus_home_path())
-        .map(|h| h.join("plugins/egregore.proxy"))
+        .map(|h| {
+            strip_windows_verbatim_path(&h)
+                .join("plugins")
+                .join("egregore.proxy")
+        })
         .unwrap_or_else(|_| plugin_root.clone());
     let installation = grant.installation.as_ref().ok_or_else(invalid)?;
     let pkg_root = Path::new(&installation.package_root);
@@ -127,7 +136,9 @@ pub async fn register(
         grant.grant_id = new_proxy_opaque_id();
         let path = state
             .nexus_home_path()
-            .join("plugins/egregore.proxy/grants")
+            .join("plugins")
+            .join("egregore.proxy")
+            .join("grants")
             .join(&grant.grant_id)
             .join("control.key");
         let mut key = [0u8; 32];
@@ -229,13 +240,61 @@ fn provision_key(
     lease: i64,
     possible_effect: &mut bool,
 ) -> Result<(), NexusError> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        // SAFE-IGNORE: unused parameters on non-Unix platforms before returning explicit unsupported error.
+        // SAFE-IGNORE: unused parameters on unsupported platforms before returning explicit error.
         let _ = (home, path, key, lease, possible_effect);
         return Err(NexusError::Invalid(
-            "proxy private provisioning requires Unix ownership proof".into(),
+            "proxy private provisioning is not supported on this platform".into(),
         ));
+    }
+    #[cfg(windows)]
+    {
+        let refused = || NexusError::Invalid("proxy private provisioning refused".into());
+        let home_meta = proxy_owned_path_metadata(home, true)?;
+        if !home_meta.is_dir() {
+            return Err(refused());
+        }
+        let parent = path.parent().ok_or_else(refused)?;
+        let relative = parent.strip_prefix(home).map_err(|_| refused())?;
+        let mut current = home.to_path_buf();
+        for part in relative.components() {
+            if !matches!(part, std::path::Component::Normal(_)) {
+                return Err(refused());
+            }
+            current.push(part);
+            if now() >= lease {
+                return Err(stale());
+            }
+            let possible_before_create = *possible_effect;
+            *possible_effect = true;
+            match std::fs::DirBuilder::new().create(&current) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    *possible_effect = possible_before_create;
+                }
+                Err(_) => return Err(refused()),
+            }
+            if !proxy_owned_path_metadata(&current, true)?.is_dir() {
+                return Err(refused());
+            }
+        }
+        if now() >= lease {
+            return Err(stale());
+        }
+        *possible_effect = true;
+        nexus_common::write_private_file_atomic_with_replace(
+            path,
+            key,
+            |temporary, destination| {
+                // Atomic create-if-absent, never rename-overwrite an existing control key.
+                std::fs::hard_link(temporary, destination)?;
+                std::fs::remove_file(temporary)?;
+                Ok(())
+            },
+        )
+        .map_err(|_| refused())?;
+        Ok(())
     }
     #[cfg(unix)]
     {

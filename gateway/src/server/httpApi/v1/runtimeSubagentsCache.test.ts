@@ -18,19 +18,19 @@ describe("createCachedRuntimeSubagentsFetcher", () => {
     );
 
     // 5 concurrent + sequential calls within 1.5s trigger exactly 1 daemon IPC call.
-    const [r1, r2, r3] = await Promise.all([fetchCached(), fetchCached(), fetchCached()]);
+    const [firstCall, secondCall, thirdCall] = await Promise.all([fetchCached(), fetchCached(), fetchCached()]);
     now += 1_000;
-    const r4 = await fetchCached();
-    expect(r1).toEqual(sampleA);
-    expect(r2).toEqual(sampleA);
-    expect(r3).toEqual(sampleA);
-    expect(r4).toEqual(sampleA);
+    const cachedCall = await fetchCached();
+    expect(firstCall).toEqual(sampleA);
+    expect(secondCall).toEqual(sampleA);
+    expect(thirdCall).toEqual(sampleA);
+    expect(cachedCall).toEqual(sampleA);
     expect(fetchUncached).toHaveBeenCalledTimes(1);
 
     // After TTL expires, next call refreshes from daemon.
     now += 600;
-    const r5 = await fetchCached();
-    expect(r5).toEqual(sampleB);
+    const refreshedCall = await fetchCached();
+    expect(refreshedCall).toEqual(sampleB);
     expect(fetchUncached).toHaveBeenCalledTimes(2);
   });
 

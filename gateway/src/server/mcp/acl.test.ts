@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { mcpAclDocumentSchema, mcpAclPreviewSchema } from "@server/api/schemas";
 import { migrateGatewayStore } from "@server/store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { Kind, Locality, Tier } from "@shared/types";
 import {
   createDbMcpAclStore,
@@ -233,7 +233,7 @@ describe("MCP ACL audit diff", () => {
 async function migratedDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   return db;
 }
 

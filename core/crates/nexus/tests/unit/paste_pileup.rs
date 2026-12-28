@@ -362,7 +362,7 @@ fn fast_timing() -> DeliveryTiming {
         paste_settle: Duration::from_millis(10),
         paste_visible: Duration::from_secs(2),
         enter_retry: Duration::from_millis(150),
-        max_enter_retries: 2,
+        answer_after: Duration::from_millis(40),
         receipt_wait: Duration::from_secs(2),
         restore_empty: Duration::from_secs(1),
         unreadable_alert_after: Duration::from_secs(1),

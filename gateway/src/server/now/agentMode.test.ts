@@ -16,5 +16,12 @@ describe("hydrated agent show", () => {
 
     store.upsertIdentity({ agentId: "a_plain", name: "plain", agentMetadata: {} }, 3, false);
     expect(store.getAgentShow("a_plain")?.agent.defaultMode).toBeUndefined();
+    expect(store.getAgentShow("a_plain")?.agent.proxyEnabled).toBeUndefined();
+
+    store.updateIdentityMetadata("a_mode", { auto_reply: "all", default_mode: "skip-all", proxyEnabled: false }, 3, 4, false);
+    expect(store.getAgentShow("a_mode")?.agent.proxyEnabled).toBe(false);
+
+    store.updateIdentityMetadata("a_mode", { auto_reply: "all", default_mode: "skip-all", proxyEnabled: true }, 4, 5, false);
+    expect(store.getAgentShow("a_mode")?.agent.proxyEnabled).toBe(true);
   });
 });

@@ -43,12 +43,25 @@ export type Decision =
   | { allow: true }
   | { allow: false; status: 403; reason: "tier" | "locality" | "scope" | "link-admin"; message: string };
 
+/** True when `principal` is a verified local registered system program holding active `full_operator` delegation. */
+export function hasFullOperatorDelegation(principal: GatewayCallerIdentity | undefined): boolean {
+  return (
+    !principal?.pendingOperatorProof &&
+    principal?.kind === Kind.System &&
+    principal?.tier === Tier.System &&
+    (principal?.locality ?? Locality.Local) === Locality.Local &&
+    Boolean(principal?.agentId) &&
+    principal?.delegationScope === "full_operator" &&
+    principal?.contentChanged !== true
+  );
+}
+
 /** The tier half of a rule; the daemon applies exactly this half (nexus-identity permissions.rs).
- *  T-940: a canonical `system` sender (`Kind.System` or legacy `Kind.Notification`) can never pass
- *  an admin-only action even if a legacy caller carries `Tier.Admin`. */
+ *  A canonical `system` sender (`Kind.System` or legacy `Kind.Notification`) is capped at
+ *  system reach unless it holds verified `full_operator` delegation on a `Tier.System` principal. */
 function passesTier(principal: GatewayCallerIdentity | undefined, rule: ActionRule): boolean {
   if (principal?.kind === Kind.System || principal?.kind === Kind.Notification) {
-    return rule.tier === Tier.Agent || rule.userReach === true;
+    return rule.tier === Tier.Agent || rule.userReach === true || hasFullOperatorDelegation(principal);
   }
   return principalMeetsTier(principal, rule.tier)
     || (rule.userReach === true && tierHasUserReach(principal?.tier));

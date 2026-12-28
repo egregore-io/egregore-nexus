@@ -50,6 +50,20 @@ nexus whoami
 nexus rename new-name
 ```
 
+`whoami` ends with the caller's durable ID, for a person as well as an agent. `nexus resolve` finds
+the ID behind a name:
+
+```bash
+nexus resolve review                    # person, agent, thread, group or topic
+nexus resolve review --kind agent --json
+nexus resolve review@desk               # on a linked computer
+```
+
+It never guesses: a name that fits more than one identity prints the choices, and every answer but
+a single match exits with 1. A linked computer that cannot be reached is listed as `not checked`.
+`nexus msg send-to --kind <kind> --id <id> [--node <computer ID>]` sends stdin to an exact ID;
+programs build that command, people use `nexus msg dm` and `post`.
+
 Manual integrations may export a daemon-issued `NEXUS_CLIENT_KEY` together with their assigned
 name and runtime fields. A name, copied session ID, or borrowed key alone is not proof of identity.
 The hidden `nexus register` command is bootstrap plumbing for already-running harness processes;

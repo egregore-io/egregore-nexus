@@ -55,9 +55,12 @@ export async function initializeAcpContextStore(db: Client): Promise<string> {
     const existing = await tx.execute(`SELECT name FROM sqlite_master WHERE name IN
       ('gateway_acp_context_schema','gateway_acp_context_instance','gateway_acp_context_aliases','idx_gateway_acp_context_native_identity')`);
     if (existing.rows.length === 0) {
+      const instanceId = `aci_${randomUUID()}`;
       for (const sql of Object.values(definitions)) await tx.execute(sql);
       await tx.execute("INSERT INTO gateway_acp_context_schema(singleton,version) VALUES(1,1)");
-      await tx.execute({ sql: "INSERT INTO gateway_acp_context_instance(singleton,instance_id) VALUES(1,?)", args: [`aci_${randomUUID()}`] });
+      await tx.execute({ sql: "INSERT INTO gateway_acp_context_instance(singleton,instance_id) VALUES(1,?)", args: [instanceId] });
+      await tx.commit();
+      return instanceId;
     }
     const instance = await readAcpStoreInstance(tx);
     await tx.commit();

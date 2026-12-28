@@ -35,7 +35,8 @@ pub use session::{PtyError, PtySession};
 pub use subagent_view::{SubagentExitKey, TerminalViewState};
 pub use tmux::{
     codex_prompt_rendered, detect_codex_quota_screen, detect_codex_setup_screen,
-    extract_quota_reset_hint, ComposerDraftState, ComposerInk, QuotaScreenHit, TuiSubmitStrategy,
+    detect_opencode_quota_screen, extract_quota_reset_hint, ComposerDraftState, ComposerInk,
+    QuotaScreenHit, TuiSubmitStrategy,
 };
 
 use std::borrow::Cow;
@@ -44,6 +45,28 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, mpsc};
+
+/// Structured outcome returned by [`HarnessInput::stop_active_turn_with_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadedStopOutcome {
+    /// Harness hooks/transcript confirmed the turn ended.
+    Stopped { evidence: String },
+    /// Harness was already verified idle; no interrupt key needed.
+    AlreadyIdle,
+    /// Interrupt key was sent (harnesses without bounded stop proof, or unknown state).
+    Sent,
+}
+
+/// Structured outcome returned by [`HarnessInput::compact_with_instructions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadedCompactOutcome {
+    /// Compaction completed and was confirmed by the harness's own hooks/transcript.
+    Compacted { evidence: String },
+    /// Compaction started (hook confirmed) or was submitted on a harness without hook proof.
+    Started { evidence: String },
+    /// Command was written, but no hook/transcript sign arrived within the bounded window.
+    Unknown { reason: String },
+}
 
 /// Shared notice state for the terminal driver and its attached viewers.
 pub struct WaitingDeliveryNotice {
@@ -165,6 +188,20 @@ pub fn parse_headed_delivery_uncertain(error: &str) -> Option<&str> {
     error
         .strip_prefix(HEADED_DELIVERY_UNCERTAIN_PREFIX)
         .map(str::trim)
+}
+
+/// Structured error prefix for a delivery that ended with nothing written and must not be
+/// retried by itself: the caller gets the reason and decides.
+pub const HEADED_NOT_SENT_PREFIX: &str = "headed_not_sent:";
+
+/// Format a final "nothing was sent" headed delivery error.
+pub fn headed_not_sent_error(reason: impl std::fmt::Display) -> String {
+    format!("{HEADED_NOT_SENT_PREFIX} {reason}")
+}
+
+/// Extract the reason if `error` proves that nothing was sent and the delivery is over.
+pub fn parse_headed_not_sent(error: &str) -> Option<&str> {
+    error.strip_prefix(HEADED_NOT_SENT_PREFIX).map(str::trim)
 }
 
 /// Structured error prefix returned ONLY for pre-entry headed holds caused by an interactive
@@ -342,6 +379,12 @@ impl HumanInputTracker {
 #[async_trait::async_trait]
 pub trait TurnAcceptanceObserver: Send + Sync {
     async fn accepted(&self);
+
+    /// Optional client message ID carried by the canonical accepted event so the native forwarder
+    /// can bind the producer turn key to that exact accepted message in either order.
+    fn client_message_id(&self) -> Option<String> {
+        None
+    }
 
     /// The harness definitively settled this exact native input. A text
     /// projection or an input receipt alone must never call this method.
@@ -711,6 +754,21 @@ pub trait HarnessInput: Send + Sync {
         self.interrupt_active_turn().await
     }
 
+    /// Bounded stop through the headed ACP adapter port. Harnesses that can observe native
+    /// turn-end proof override this to settle on their own hooks/transcript with a fallback
+    /// interrupt key press inside the adapter before failing only if the turn still runs.
+    async fn stop_active_turn_with_outcome(
+        &self,
+        deliver_queued: bool,
+    ) -> Result<HeadedStopOutcome, String> {
+        if deliver_queued {
+            self.stop_active_turn().await?;
+        } else {
+            self.interrupt_active_turn().await?;
+        }
+        Ok(HeadedStopOutcome::Sent)
+    }
+
     /// Submit a prompt and report how it was confirmed. `accepted` is the caller's exact receipt
     /// for this input (native submit hook or transcript record). A terminal that can see its
     /// harness's own input queue returns `NativeQueued` when the input was queued natively; the
@@ -759,6 +817,20 @@ pub trait HarnessInput: Send + Sync {
     /// this method while keeping ordinary prompt delivery unchanged.
     async fn compact(&self) -> Result<(), String> {
         self.send_turn("/compact").await
+    }
+
+    /// Bounded compaction through the headed ACP adapter port, optionally carrying a focus note.
+    async fn compact_with_instructions(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<HeadedCompactOutcome, String> {
+        if instructions.is_some_and(|s| !s.trim().is_empty()) {
+            return Err("compact instructions are not supported on this terminal backend".into());
+        }
+        self.compact().await?;
+        Ok(HeadedCompactOutcome::Started {
+            evidence: "command-sent".into(),
+        })
     }
 
     /// Is the harness process/session still alive? The daemon uses this for TRUTHFUL presence (a

@@ -616,7 +616,7 @@ impl AgentTurnExecutionPort for FailingTurnExec {
         self.started.notify_one();
         Err(ContractError {
             code: -32004,
-            message: "agent session is not receiving turns".into(),
+            message: "harness protocol rejected turn payload".into(),
         })
     }
     async fn launch(&self, _req: SpawnRequest) -> Result<SpawnResponse, ContractError> {
@@ -878,6 +878,8 @@ fn message(id: &str, from: &str, body: &str, kind: Kind) -> Message {
             kind,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -2819,7 +2821,7 @@ async fn failed_injection_is_terminal_and_is_not_retried() {
     assert_eq!(row.get::<Option<i64>>(1).unwrap(), None);
     assert_eq!(row.get::<Option<i64>>(2).unwrap(), None);
     assert_eq!(row.get::<i64>(3).unwrap(), 1);
-    assert_eq!(row.get::<String>(4).unwrap(), "target_unreachable");
+    assert_eq!(row.get::<String>(4).unwrap(), "contract_error");
 
     // Even another bell must not make the terminal row eligible again.
     service.deps().bell.ring(&session);
@@ -3645,7 +3647,7 @@ async fn assert_dead_runtime_failure(remote_sender: bool) {
             self.attempts.fetch_add(1, Ordering::SeqCst);
             Err(InjectError::Contract(ContractError {
                 code: -32004,
-                message: "headed raw PTY exited before its input prompt rendered".into(),
+                message: "harness protocol rejected turn injection".into(),
             }))
         }
 
@@ -3747,7 +3749,7 @@ async fn assert_dead_runtime_failure(remote_sender: bool) {
         .await
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
-    assert_eq!(row.get::<String>(0).unwrap(), "target_unreachable");
+    assert_eq!(row.get::<String>(0).unwrap(), "contract_error");
 
     if remote_sender {
         let effect = Inbox::new(&store)
@@ -3759,7 +3761,7 @@ async fn assert_dead_runtime_failure(remote_sender: bool) {
         assert_eq!(effect.payload["recipientSessionId"], recipient.0);
         assert_eq!(effect.payload["state"], "error");
         assert_eq!(effect.payload["attempt"], 1);
-        assert_eq!(effect.payload["errorCode"], "target_unreachable");
+        assert_eq!(effect.payload["errorCode"], "contract_error");
         let mut notices = store
             .conn
             .query("SELECT COUNT(*) FROM messages WHERE kind = 'notification'", ())
@@ -3794,7 +3796,7 @@ async fn assert_dead_runtime_failure(remote_sender: bool) {
         "sender must be notified when delivery fails terminally"
     );
     assert!(
-        notices[0].contains("failed (target_unreachable)"),
+        notices[0].contains("failed (contract_error)"),
         "sender notice should report failure code, got: {}",
         notices[0]
     );
@@ -6112,7 +6114,7 @@ async fn native_binding_replaced_holds_and_redelivers_on_revival() {
         state, "error",
         "native binding replacement must hold delivery, never settle as terminal"
     );
-    assert_eq!(err_code, None);
+    assert_eq!(err_code.as_deref(), Some("delivery_waiting"));
 
     // Simulate revival completing and ringing the bell -> held message redelivers automatically.
     bell.ring(&session);

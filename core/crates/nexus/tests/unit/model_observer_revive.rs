@@ -982,6 +982,24 @@ async fn seam4_headed_claude_live_revive_reattaches_revoked_model_observer() {
         .lock()
         .unwrap()
         .insert(session.clone(), owner.clone());
+    // Bind a prompt-ready HarnessInput (raw `cat` has no Claude prompt parser, so same-mode
+    // live revive fails closed with `generic_mux_no_prompt_parser`).
+    struct ReadyLiveHarnessInput;
+    #[async_trait::async_trait]
+    impl nexus_pty::HarnessInput for ReadyLiveHarnessInput {
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            nexus_pty::PromptReadiness::Ready
+        }
+    }
+    supervisor
+        .transport
+        .bind(session.clone(), Arc::new(ReadyLiveHarnessInput));
     store
         .conn
         .execute(

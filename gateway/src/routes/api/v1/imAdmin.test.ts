@@ -71,14 +71,13 @@ describe("IM admin REST (local human operator only)", () => {
       const refused = await call("POST", "/admin/im/policy", { subject, resource: "im:slack/*", action: "send", effect: "deny" });
       expect(refused.status, subject).toBe(400);
     }
-    expect((await db.execute("SELECT COUNT(*) AS n FROM im_policy")).rows[0]!.n).toBe(0);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_im_policy")).rows[0]!.n).toBe(0);
     expect((await call("POST", "/admin/im/policy", { subject: "agent:nimbus", resource: "im:slack/*", action: "send", effect: "deny" })).status).toBe(201);
     expect((await call("POST", "/admin/im/policy", { subject: "principal:p_x", resource: "im:slack/*", action: "deliver", effect: "deny" })).status).toBe(201);
 
     // Nothing anywhere in the DB or any response carries a credential.
     const dump = JSON.stringify([
-      (await db.execute("SELECT * FROM im_accounts")).rows,
-      (await db.execute("SELECT * FROM logs")).rows,
+      (await db.execute("SELECT * FROM gateway_im_accounts")).rows,
     ]);
     for (const text of [dump, listText]) {
       expect(text).not.toContain(BOT);

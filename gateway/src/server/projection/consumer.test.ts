@@ -6,9 +6,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import { countAfterCommitObligations } from "../store/repos/afterCommitObligations";
-import { pruneProjectionEventsBatch } from "../store/repos/events";
-import { applyCanonicalProjection } from "./apply";
+import {
+  applyCanonicalProjection,
+  getInMemoryProjectionGaps,
+  getInMemoryProjectionQuarantine,
+} from "./apply";
 import {
   GatewayProjectionConsumer,
   type ProjectionFrame,
@@ -46,6 +50,7 @@ describe("Gateway projection consumer", () => {
     clients.push(db);
     paths.push(dbPath);
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     return db;
   }
   afterEach(async () => {
@@ -57,7 +62,7 @@ describe("Gateway projection consumer", () => {
     const db = await testDb();
     const order: string[] = [];
     const transport: ProjectionTransport = {
-      ack: vi.fn(async () => order.push("ack")),
+      ack: vi.fn(async () => { order.push("ack"); }),
     };
     const consumer = new GatewayProjectionConsumer(db, transport, {
       afterCommit: async () => {
@@ -65,11 +70,15 @@ describe("Gateway projection consumer", () => {
       },
     });
 
-    await consumer.handleFrame(event(1));
-    await consumer.handleFrame(event(1));
+    const first = await consumer.handleFrame(event(1));
+    const dup = await consumer.handleFrame(event(1));
+    expect(first.outcome).toBe("applied");
+    expect(dup.outcome).toBe("duplicate");
     expect(order).toEqual(["commit", "ack", "commit", "ack"]);
     expect(transport.ack).toHaveBeenCalledTimes(2);
-    expect((await db.execute("SELECT * FROM bus_messages")).rows).toHaveLength(1);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ daemon_epoch: "boot-1", last_seq: 1 }]);
   });
 
   it("does not move the durable cursor backward on stale duplicate replay", async () => {
@@ -81,8 +90,9 @@ describe("Gateway projection consumer", () => {
     await consumer.handleFrame(event(2));
     await consumer.handleFrame(event(1));
 
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 2 }]);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ daemon_epoch: "boot-1", last_seq: 2 }]);
   });
 
   it("records a sequence gap and pauses ACK until bounded replay arrives", async () => {
@@ -91,15 +101,11 @@ describe("Gateway projection consumer", () => {
     const consumer = new GatewayProjectionConsumer(db, { ack });
     await consumer.handleFrame(event(2));
     expect(ack).not.toHaveBeenCalled();
-    expect((await db.execute("SELECT reason FROM projection_gaps")).rows).toMatchObject([
+    expect(getInMemoryProjectionGaps(db)).toMatchObject([
       { reason: "sequence_gap" },
     ]);
   });
 
-  // T-1004: the daemon evicted events N+1..M from its bounded backlog (Gateway down or slow) and
-  // declares that loss with a projection.gap frame before replaying M+1. The daemon keeps
-  // resending the same gap until it is ACKed past M, so the Gateway must accept the declared
-  // loss boundary. Otherwise both sides loop forever and nothing after N is ever projected.
   function lossGap(afterSeq: number, throughSeq: number) {
     return {
       t: "projection.gap" as const,
@@ -119,14 +125,14 @@ describe("Gateway projection consumer", () => {
 
     expect(next.sequenceGap).toBeFalsy();
     expect(next.outcome).toBe("applied");
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 6 }]);
-    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY message_id")).rows)
-      .toMatchObject([{ message_id: "m1" }, { message_id: "m2" }, { message_id: "m6" }]);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ daemon_epoch: "boot-1", last_seq: 6 }]);
     expect(ack).toHaveBeenCalledWith({ daemonEpoch: "boot-1", throughSeq: 5 });
     expect(ack).toHaveBeenLastCalledWith({ daemonEpoch: "boot-1", throughSeq: 6 });
-    expect((await db.execute("SELECT reason, after_seq, through_seq FROM projection_gaps")).rows)
-      .toMatchObject([{ reason: "backlog_overflow", after_seq: 2, through_seq: 5 }]);
+    expect(getInMemoryProjectionGaps(db)).toMatchObject([
+      { reason: "backlog_overflow", afterSeq: 2, throughSeq: 5 },
+    ]);
   });
 
   it("accepts a loss boundary on a fresh cursor (Gateway first started after the loss)", async () => {
@@ -138,8 +144,9 @@ describe("Gateway projection consumer", () => {
     const next = await consumer.handleFrame(event(4));
 
     expect(next.outcome).toBe("applied");
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 4 }]);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ daemon_epoch: "boot-1", last_seq: 4 }]);
   });
 
   it("does not loop when the daemon resends an already accepted loss boundary", async () => {
@@ -150,15 +157,15 @@ describe("Gateway projection consumer", () => {
     await consumer.handleFrame(lossGap(1, 4));
     await consumer.handleFrame(event(5));
 
-    // Reconnect replay: same gap again, then the next fresh event.
     const again = await consumer.handleFrame(lossGap(1, 4));
     const next = await consumer.handleFrame(event(6));
 
     expect(again.sequenceGap).toBeFalsy();
     expect(next.outcome).toBe("applied");
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ through_seq: 6 }]);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(1);
+    expect(
+      (await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ last_seq: 6 }]);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(1);
   });
 
   it("never lets a loss boundary move the cursor backward or skip unreported events", async () => {
@@ -169,15 +176,15 @@ describe("Gateway projection consumer", () => {
     await consumer.handleFrame(event(2));
     await consumer.handleFrame(event(3));
 
-    // A stale gap that ends before the cursor changes nothing.
     await consumer.handleFrame(lossGap(0, 2));
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ through_seq: 3 }]);
+    expect(
+      (await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ last_seq: 3 }]);
 
-    // A gap that starts after the cursor would hide events 4..5 that were never declared lost.
     await consumer.handleFrame(lossGap(5, 8));
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ through_seq: 3 }]);
+    expect(
+      (await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ last_seq: 3 }]);
   });
 
   it("quarantines a malformed event without poisoning the next committed event", async () => {
@@ -185,15 +192,14 @@ describe("Gateway projection consumer", () => {
     const ack = vi.fn(async () => undefined);
     const consumer = new GatewayProjectionConsumer(db, { ack });
     await consumer.handleFrame(event(1, { payload: { messageId: "broken" } }));
-    await consumer.handleFrame(event(2));
-    expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows).toMatchObject([
-      { event_id: "message:m1" },
+    const ok2 = await consumer.handleFrame(event(2));
+    expect(ok2.outcome).toBe("applied");
+    expect(getInMemoryProjectionQuarantine(db)).toMatchObject([
+      { eventId: "message:m1" },
     ]);
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 2 }]);
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-      { message_id: "m2" },
-    ]);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ daemon_epoch: "boot-1", last_seq: 2 }]);
     expect(ack).toHaveBeenNthCalledWith(1, { daemonEpoch: "boot-1", throughSeq: 1 });
     expect(ack).toHaveBeenNthCalledWith(2, { daemonEpoch: "boot-1", throughSeq: 2 });
   });
@@ -201,65 +207,54 @@ describe("Gateway projection consumer", () => {
   it("never quarantines or advances cursor on SQLITE_FULL and succeeds after recovery", async () => {
     const db = await testDb();
     const ack = vi.fn(async () => undefined);
-    // Single-shot failure: if consumer mistakenly calls quarantineAndSettle on the catch path,
-    // that second write transaction would succeed and falsely quarantine the valid event!
     let remainingFailures = 1;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode) => {
       if (remainingFailures > 0 && mode === "write") {
         remainingFailures -= 1;
-        const err = Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
+        throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
         });
-        throw err;
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const consumer = new GatewayProjectionConsumer(db, { ack });
     await expect(consumer.handleFrame(event(1))).rejects.toThrow(/SQLITE_FULL/);
     expect(ack).not.toHaveBeenCalled();
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_cursors")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM gateway_projection_cursors")).rows).toHaveLength(0);
 
     await consumer.handleFrame(event(1));
     expect(ack).toHaveBeenCalledTimes(1);
     expect(ack).toHaveBeenCalledWith({ daemonEpoch: "boot-1", throughSeq: 1 });
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-      { message_id: "m1" },
-    ]);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
   });
 
   it("never quarantines or advances cursor on SQLITE_BUSY and succeeds after recovery", async () => {
     const db = await testDb();
     const ack = vi.fn(async () => undefined);
-    // Single-shot SQLITE_BUSY: proves catch path rethrows instead of falling into quarantineAndSettle.
     let remainingFailures = 1;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode) => {
       if (remainingFailures > 0 && mode === "write") {
         remainingFailures -= 1;
-        const err = Object.assign(new Error("SQLITE_BUSY: database is locked"), {
+        throw Object.assign(new Error("SQLITE_BUSY: database is locked"), {
           code: "SQLITE_BUSY",
         });
-        throw err;
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const consumer = new GatewayProjectionConsumer(db, { ack });
     await expect(consumer.handleFrame(event(1))).rejects.toThrow(/SQLITE_BUSY/);
     expect(ack).not.toHaveBeenCalled();
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
 
     await consumer.handleFrame(event(1));
     expect(ack).toHaveBeenCalledTimes(1);
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-      { message_id: "m1" },
-    ]);
   });
 
   it("does not quarantine an already-committed event if afterCommit throws a storage error", async () => {
@@ -278,15 +273,12 @@ describe("Gateway projection consumer", () => {
 
     await expect(consumer.handleFrame(event(1))).rejects.toThrow(/SQLITE_FULL/);
     expect(ack).not.toHaveBeenCalled();
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
 
     failAfterCommit = false;
     await consumer.handleFrame(event(1));
     expect(ack).toHaveBeenCalledTimes(1);
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-      { message_id: "m1" },
-    ]);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
   });
 
   it("logs, records, and skips non-transient afterCommit errors without quarantining committed rows or blocking ACK", async () => {
@@ -317,9 +309,7 @@ describe("Gateway projection consumer", () => {
       expect(ack).toHaveBeenCalledTimes(2);
       expect(ack).toHaveBeenNthCalledWith(1, { daemonEpoch: "boot-1", throughSeq: 1 });
       expect(ack).toHaveBeenNthCalledWith(2, { daemonEpoch: "boot-1", throughSeq: 2 });
-      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-        .toMatchObject([{ message_id: "m1" }, { message_id: "m2" }]);
+      expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
 
       expect(consumer.diagnostics().skippedAfterCommit).toBe(1);
       expect(consumer.diagnostics().lastSkipped).toMatchObject({
@@ -359,8 +349,6 @@ describe("Gateway projection consumer", () => {
       },
     });
 
-    // Transient afterCommit failures beyond maxPostCommitRetries=1 MUST keep rethrowing,
-    // keep pendingAfterCommit owed, emit ZERO ACKs, and NEVER record skippedAfterCommit.
     for (let attempt = 0; attempt < 5; attempt += 1) {
       await expect(consumer.handleFrame(event(1))).rejects.toThrow(/SQLITE_BUSY/);
     }
@@ -368,10 +356,8 @@ describe("Gateway projection consumer", () => {
     expect(ack).not.toHaveBeenCalled();
     expect(consumer.diagnostics().skippedAfterCommit).toBe(0);
     expect(consumer.diagnostics().pendingAfterCommit).toBe(1);
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
 
-    // Once transient contention clears, replay completes afterCommit with effectiveResult="applied",
-    // clears pendingAfterCommit, and ACKs once.
     blockSeq1 = false;
     await expect(consumer.handleFrame(event(1))).resolves.toMatchObject({
       outcome: "duplicate",
@@ -383,7 +369,6 @@ describe("Gateway projection consumer", () => {
     expect(consumer.diagnostics().skippedAfterCommit).toBe(0);
     expect(consumer.diagnostics().pendingAfterCommit).toBe(0);
 
-    // Subsequent duplicate replay passes result="duplicate" (does NOT re-run applied work).
     await expect(consumer.handleFrame(event(1))).resolves.toMatchObject({
       outcome: "duplicate",
       throughSeq: 1,
@@ -427,20 +412,17 @@ describe("Gateway projection consumer", () => {
         maxAckRetries: 2,
       });
 
-      // Seq 1: recovers on retry 1.
       await expect(consumer.handleFrame(event(1))).rejects.toThrow(/not ready/);
       await expect(consumer.handleFrame(event(1))).resolves.toMatchObject({ throughSeq: 1 });
       expect(seq1AckAttempts).toBe(2);
       expect(consumer.diagnostics().skippedAck).toBe(0);
 
-      // Seq 2: transient EPIPE exhausts maxAckRetries=2 (3 total attempts) then settles.
       await expect(consumer.handleFrame(event(2))).rejects.toThrow(/socket closed/);
       await expect(consumer.handleFrame(event(2))).rejects.toThrow(/socket closed/);
       await expect(consumer.handleFrame(event(2))).resolves.toMatchObject({ throughSeq: 2 });
       expect(seq2AckAttempts).toBe(3);
       expect(consumer.diagnostics().skippedAck).toBe(1);
 
-      // Seq 3: non-transient TypeError/ERR_INVALID_ARG_TYPE skips on first attempt without retrying.
       await expect(consumer.handleFrame(event(3))).resolves.toMatchObject({ throughSeq: 3 });
       expect(seq3AckAttempts).toBe(1);
       expect(consumer.diagnostics().skippedAck).toBe(2);
@@ -482,9 +464,8 @@ describe("Gateway projection consumer", () => {
     expect(ack1).toHaveBeenCalledTimes(1);
     expect(appliedCalls).toEqual([]);
 
-    // Durable failed obligation MUST exist in SQLite with sanitized error class (zero secrets).
     const rowsBefore = (await db.execute(
-      "SELECT event_id, state, attempts, last_error FROM projection_after_commit_obligations",
+      "SELECT event_id, state, attempts, last_error FROM gateway_after_commit_obligations",
     )).rows;
     expect(rowsBefore).toMatchObject([
       {
@@ -496,7 +477,6 @@ describe("Gateway projection consumer", () => {
     ]);
     expect(JSON.stringify(rowsBefore)).not.toContain("SECRET_TOKEN_123");
 
-    // Clean consumer replacement over identical file DB: unblock and replay exact duplicate.
     block = false;
     const ack2 = vi.fn(async () => undefined);
     const consumer2 = new GatewayProjectionConsumer(db, { ack: ack2 }, {
@@ -508,9 +488,8 @@ describe("Gateway projection consumer", () => {
 
     await consumer2.handleFrame(event(1));
     expect(appliedCalls).toEqual(["message:m1"]);
-    expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+    expect((await db.execute("SELECT * FROM gateway_after_commit_obligations")).rows).toHaveLength(0);
 
-    // Subsequent duplicate replay MUST suppress afterCommit (exact-once preserved).
     await consumer2.handleFrame(event(1));
     expect(appliedCalls).toEqual(["message:m1"]);
     expect(ack2).toHaveBeenCalledTimes(2);
@@ -523,14 +502,13 @@ describe("Gateway projection consumer", () => {
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
     try {
-      // Seed 502 durable obligations: 500 persistently failed, 1 recoverable failed (#501), 1 pending (#502).
       for (let seq = 1; seq <= 502; seq += 1) {
         await applyCanonicalProjection(db, event(seq).event, {
           recordAfterCommitObligation: true,
         });
       }
       await db.execute(
-        "UPDATE projection_after_commit_obligations SET state = 'failed', last_error = 'projection_error' WHERE seq <= 501",
+        "UPDATE gateway_after_commit_obligations SET state = 'failed', last_error = 'projection_error' WHERE seq <= 501",
       );
 
       const ack = vi.fn(async () => undefined);
@@ -546,7 +524,6 @@ describe("Gateway projection consumer", () => {
         },
       });
 
-      // Global summary MUST reflect true counts beyond the 500-row work page.
       const before = await consumer.syncDurableObligations();
       expect(before).toMatchObject({
         pendingCount: 1,
@@ -554,7 +531,6 @@ describe("Gateway projection consumer", () => {
         lastFailedErrorClass: "projection_error",
       });
 
-      // Background drain (includeFailed=false) settles ONLY pending #502 without touching failed rows.
       const afterPendingDrain = await consumer.drainDurableObligations({ includeFailed: false });
       expect(executed).toEqual(["message:m502"]);
       expect(afterPendingDrain).toMatchObject({
@@ -562,7 +538,6 @@ describe("Gateway projection consumer", () => {
         failedCount: 501,
       });
 
-      // Explicit drain (includeFailed=true) paginates past the 500 failing rows to recover #501 once.
       const afterFailedDrain = await consumer.drainDurableObligations({ includeFailed: true });
       expect(executed).toEqual(["message:m502", "message:m501"]);
       expect(afterFailedDrain).toMatchObject({
@@ -573,7 +548,6 @@ describe("Gateway projection consumer", () => {
       expect(await countAfterCommitObligations(db, { states: ["failed"] })).toBe(500);
       expect(await countAfterCommitObligations(db, { states: ["pending"] })).toBe(0);
 
-      // Repeating drain MUST NOT re-execute #501 or loop infinitely.
       const afterSecondDrain = await consumer.drainDurableObligations({ includeFailed: true });
       expect(executed).toEqual(["message:m502", "message:m501"]);
       expect(afterSecondDrain).toMatchObject({
@@ -584,163 +558,6 @@ describe("Gateway projection consumer", () => {
       stderrSpy.mockRestore();
     }
   }, 30_000);
-
-  it("same-epoch prune -> newer state -> replay preserves newer state, suppresses duplicate afterCommit, and ACKs truthfully", async () => {
-    const db = await testDb();
-    const ack = vi.fn(async () => undefined);
-    const seenAfterCommit: Array<{ eventId: string; result: "applied" | "duplicate" }> = [];
-    const consumer = new GatewayProjectionConsumer(db, { ack }, {
-      afterCommit: async (ev, result) => {
-        seenAfterCommit.push({ eventId: ev.eventId, result });
-      },
-    });
-
-    const v1Identity: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "id:v1",
-        daemonEpoch: "boot-1",
-        seq: 1,
-        occurredAt: 10,
-        kind: "identity.upserted",
-        version: 1,
-        payload: { agentId: "a_alpha", name: "alpha-v1" },
-      },
-    };
-    const v1Runtime: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "rt:v1",
-        daemonEpoch: "boot-1",
-        seq: 2,
-        occurredAt: 20,
-        kind: "runtime.upserted",
-        version: 1,
-        payload: { runtimeId: "r_alpha", agentId: "a_alpha", presence: "online", active: true },
-      },
-    };
-    const v1Members: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "tm:v1",
-        daemonEpoch: "boot-1",
-        seq: 3,
-        occurredAt: 30,
-        kind: "thread.membership.changed",
-        version: 1,
-        payload: { threadId: "t_1", members: [{ agentId: "a_alpha" }] },
-      },
-    };
-    const v1Msg = event(4, { occurredAt: 40 });
-    const v2Identity: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "id:v2",
-        daemonEpoch: "boot-1",
-        seq: 5,
-        occurredAt: 100,
-        kind: "identity.upserted",
-        version: 1,
-        payload: { agentId: "a_alpha", name: "alpha-v2" },
-      },
-    };
-    const v2Runtime: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "rt:v2",
-        daemonEpoch: "boot-1",
-        seq: 6,
-        occurredAt: 110,
-        kind: "runtime.stopped",
-        version: 1,
-        payload: { runtimeId: "r_alpha" },
-      },
-    };
-    const v2Members: ProjectionFrame = {
-      t: "projection",
-      event: {
-        eventId: "tm:v2",
-        daemonEpoch: "boot-1",
-        seq: 7,
-        occurredAt: 120,
-        kind: "thread.membership.changed",
-        version: 1,
-        payload: { threadId: "t_1", members: [{ agentId: "a_alpha" }, { agentId: "a_ben" }] },
-      },
-    };
-
-    for (const f of [v1Identity, v1Runtime, v1Members, v1Msg, v2Identity, v2Runtime, v2Members]) {
-      await consumer.handleFrame(f);
-    }
-    expect(seenAfterCommit.filter((s) => s.result === "applied")).toHaveLength(7);
-
-    // Prune all v1 rows (occurredAt < 50).
-    const pruned = await pruneProjectionEventsBatch(db, {
-      cutoffMs: 50,
-      maxRows: 100,
-      batchSize: 10,
-    });
-    expect(pruned.deleted).toBe(4);
-
-    // Replay pruned v1 frames (lost ACK / hotCache replay): MUST NOT roll back v2 state or run applied afterCommit!
-    seenAfterCommit.length = 0;
-    ack.mockClear();
-    for (const f of [v1Identity, v1Runtime, v1Members, v1Msg]) {
-      const outcome = await consumer.handleFrame(f);
-      expect(outcome).toMatchObject({
-        outcome: "duplicate",
-        daemonEpoch: "boot-1",
-        throughSeq: f.t === "projection" ? f.event.seq : 0,
-      });
-    }
-    expect(seenAfterCommit.every((s) => s.result === "duplicate")).toBe(true);
-    expect(ack).toHaveBeenCalledTimes(4);
-    expect(ack).toHaveBeenNthCalledWith(1, { daemonEpoch: "boot-1", throughSeq: 1 });
-    expect(ack).toHaveBeenNthCalledWith(4, { daemonEpoch: "boot-1", throughSeq: 4 });
-
-    expect((await db.execute("SELECT name FROM identities WHERE agent_id = 'a_alpha'")).rows[0]?.name).toBe("alpha-v2");
-    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_alpha'")).rows[0]?.status).toBe("stopped");
-    expect((await db.execute("SELECT agent_id FROM thread_members WHERE thread_id = 't_1' ORDER BY agent_id")).rows).toEqual([
-      { agent_id: "a_alpha" },
-      { agent_id: "a_ben" },
-    ]);
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows).toEqual([
-      { daemon_epoch: "boot-1", through_seq: 7 },
-    ]);
-  });
-
-  it("protects pending durable obligation across prune and executes afterCommit once on replay", async () => {
-    const db = await testDb();
-    const ack = vi.fn(async () => undefined);
-    let blockSeq1 = true;
-    const appliedReceipts: string[] = [];
-    const consumer = new GatewayProjectionConsumer(db, { ack }, {
-      afterCommit: async (ev, result) => {
-        if (result !== "applied") return;
-        if (blockSeq1 && ev.seq === 1) {
-          throw Object.assign(new Error("SQLITE_BUSY"), { code: "SQLITE_BUSY" });
-        }
-        appliedReceipts.push(ev.eventId);
-      },
-    });
-
-    await expect(consumer.handleFrame(event(1, { occurredAt: 10 }))).rejects.toThrow(/SQLITE_BUSY/);
-    // Advance cursor with seq=2 so seq=1 is eligible by age/cursor, EXCEPT its pending obligation pins it.
-    await consumer.handleFrame(event(2, { occurredAt: 200 }));
-
-    const pruned = await pruneProjectionEventsBatch(db, {
-      cutoffMs: 100,
-      maxRows: 100,
-      batchSize: 10,
-    });
-    expect(pruned.deleted).toBe(0);
-    expect((await db.execute("SELECT event_id FROM projection_events WHERE event_id = 'message:m1'")).rows).toHaveLength(1);
-
-    blockSeq1 = false;
-    await consumer.handleFrame(event(1, { occurredAt: 10 }));
-    expect(appliedReceipts).toEqual(["message:m2", "message:m1"]);
-    expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
-  });
 
   it("ignores retired prior-epoch frames (including seq > 1) without gaps, cursor regression, or stale ACK", async () => {
     const db = await testDb();
@@ -754,19 +571,19 @@ describe("Gateway projection consumer", () => {
 
     await consumer.handleFrame(event(1, { daemonEpoch: "boot-1", occurredAt: 10 }));
     await consumer.handleFrame(event(1, { eventId: "boot2:1", daemonEpoch: "boot-2", seq: 1, occurredAt: 100 }));
-    await pruneProjectionEventsBatch(db, { cutoffMs: 50, maxRows: 100, batchSize: 10 });
 
     ack.mockClear();
     afterCommitCalls.length = 0;
 
-    // Replay a retired boot-1 frame with seq > 1 -> must NOT record a gap, regress cursor, run afterCommit, or ACK!
     const outcome = await consumer.handleFrame(event(5, { eventId: "boot1:stale-5", daemonEpoch: "boot-1", seq: 5, occurredAt: 40 }));
     expect(outcome).toEqual({ outcome: "duplicate" });
     expect(ack).not.toHaveBeenCalled();
     expect(afterCommitCalls).toEqual([]);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows).toEqual([
-      { daemon_epoch: "boot-2", through_seq: 1 },
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+    expect(
+      (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toEqual([
+      { daemon_epoch: "boot-2", last_seq: 1 },
     ]);
   });
 
@@ -780,29 +597,21 @@ describe("Gateway projection consumer", () => {
       },
     });
 
-    // Normal retained stable-ID duplicate transitioning boot-1 -> boot-2.
     await consumer.handleFrame(event(1, { daemonEpoch: "boot-1", occurredAt: 10 }));
     seen.length = 0;
     await consumer.handleFrame(event(1, { daemonEpoch: "boot-2", occurredAt: 20 }));
     expect(seen).toEqual([{ eventId: "message:m1", result: "duplicate", epochChanged: true }]);
 
-    // Ambiguous commit on duplicate branch transitioning boot-2 -> boot-3: tx.commit() commits then throws SQLITE_IOERR.
-    let throwAfterCommitOnce = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
-      const tx = await origTransaction(mode);
-      if (mode === "write" && throwAfterCommitOnce) {
-        const origCommit = tx.commit.bind(tx);
-        tx.commit = (async () => {
-          await origCommit();
-          if (throwAfterCommitOnce) {
-            throwAfterCommitOnce = false;
-            throw Object.assign(new Error("SQLITE_IOERR"), { code: "SQLITE_IOERR" });
-          }
-        }) as typeof tx.commit;
+    let throwAfterBatchOnce = true;
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
+      const res = await origBatch(stmts, mode);
+      if (mode === "write" && throwAfterBatchOnce) {
+        throwAfterBatchOnce = false;
+        throw Object.assign(new Error("SQLITE_IOERR"), { code: "SQLITE_IOERR" });
       }
-      return tx;
-    }) as typeof db.transaction);
+      return res;
+    }) as typeof db.batch);
 
     seen.length = 0;
     await expect(
@@ -810,12 +619,11 @@ describe("Gateway projection consumer", () => {
     ).rejects.toThrow(/SQLITE_IOERR/);
     expect(seen).toEqual([]);
 
-    // Retry sees cursor already on boot-3, yet MUST retain epochChanged=true with result="duplicate"!
     await consumer.handleFrame(event(1, { daemonEpoch: "boot-3", occurredAt: 30 }));
     expect(seen).toEqual([{ eventId: "message:m1", result: "duplicate", epochChanged: true }]);
   });
 
-  it("delivers newer same-state delivery.settled retries as applied (same-epoch and cross-epoch after prune) while suppressing stale/exact replays", async () => {
+  it("delivers newer same-state delivery.settled retries as applied while suppressing stale or exact replays", async () => {
     const db = await testDb();
     const ack = vi.fn(async () => undefined);
     const seen: Array<{ eventId: string; result: "applied" | "duplicate"; epochChanged: boolean }> = [];
@@ -854,7 +662,6 @@ describe("Gateway projection consumer", () => {
       },
     });
 
-    // Same-epoch retries (increasing timestamp and same-millisecond retry) MUST apply and trigger afterCommit="applied".
     await expect(consumer.handleFrame(deliveryFrame("boot-1", 1, 1, 100, "E1", "first"))).resolves.toMatchObject({
       outcome: "applied",
       throughSeq: 1,
@@ -873,11 +680,6 @@ describe("Gateway projection consumer", () => {
       { eventId: "delivery:if1:3:failed", result: "applied", epochChanged: false },
     ]);
 
-    // Advance boot-1 and prune attempt 1..3.
-    await consumer.handleFrame(event(4, { daemonEpoch: "boot-1", occurredAt: 250 }));
-    await pruneProjectionEventsBatch(db, { cutoffMs: 220, maxRows: 100, batchSize: 10 });
-
-    // Cross-epoch newer same-state retry (attempt 4) after prune MUST apply with epochChanged=true.
     seen.length = 0;
     await expect(consumer.handleFrame(deliveryFrame("boot-2", 1, 4, 300, "E4", "fourth"))).resolves.toMatchObject({
       outcome: "applied",
@@ -888,11 +690,6 @@ describe("Gateway projection consumer", () => {
       { eventId: "delivery:if1:4:failed", result: "applied", epochChanged: true },
     ]);
 
-    // Advance boot-2 and prune attempt 4.
-    await consumer.handleFrame(event(2, { eventId: "message:m_boot2_tail", daemonEpoch: "boot-2", occurredAt: 350 }));
-    await pruneProjectionEventsBatch(db, { cutoffMs: 320, maxRows: 100, batchSize: 10 });
-
-    // Exact replay (attempt 4) and stale replay (attempt 3 at same or older timestamp) in boot-3 MUST be duplicates.
     seen.length = 0;
     await expect(consumer.handleFrame(deliveryFrame("boot-3", 1, 4, 300, "E4", "fourth"))).resolves.toMatchObject({
       outcome: "duplicate",
@@ -907,16 +704,6 @@ describe("Gateway projection consumer", () => {
     expect(seen).toEqual([
       { eventId: "delivery:if1:4:failed", result: "duplicate", epochChanged: true },
       { eventId: "delivery:if1:3:failed", result: "duplicate", epochChanged: false },
-    ]);
-    expect(
-      (await db.execute("SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_delivery'")).rows,
-    ).toEqual([
-      {
-        state: "failed",
-        settled_at: 300,
-        error_json: JSON.stringify({ code: "E4", reason: "fourth" }),
-        last_event_id: "delivery:if1:4:failed",
-      },
     ]);
   });
 });

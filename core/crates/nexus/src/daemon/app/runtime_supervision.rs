@@ -423,9 +423,35 @@ impl AppState {
         }
         let alive = self.supervised_process_alive(&row);
         if !alive {
-            // Observed native failure remains charged even if its checkpoint is refused.
-            self.startup_revive
-                .mark_failed_claim(epoch, rid, aid, expected);
+            let mark = self
+                .ds()
+                .get_termination_mark(rid, Some(aid))
+                .await
+                .ok()
+                .flatten();
+            let shutting_down = self.startup_revive.shutdown.is_cancelled();
+            match nexus_store::repos::daemon_state::classify_exit_outcome(
+                mark.as_ref(),
+                shutting_down,
+            ) {
+                nexus_store::repos::daemon_state::ExitClassification::StoppedOnPurpose => {
+                    let _ = self
+                        .record_operator_stop_under_lease(Some(&lease), rid, Some(aid))
+                        .await;
+                    let _ = self.ds().clear_termination_mark(rid, Some(aid), now()).await;
+                    return Ok(());
+                }
+                nexus_store::repos::daemon_state::ExitClassification::PlannedReplacement
+                | nexus_store::repos::daemon_state::ExitClassification::DaemonOrHostShutdown => {
+                    let _ = self.ds().clear_termination_mark(rid, Some(aid), now()).await;
+                    return Ok(());
+                }
+                nexus_store::repos::daemon_state::ExitClassification::Crash => {
+                    // Observed native failure remains charged even if its checkpoint is refused.
+                    self.startup_revive
+                        .mark_failed_claim(epoch, rid, aid, expected);
+                }
+            }
         }
         let ts = now();
         let result = self

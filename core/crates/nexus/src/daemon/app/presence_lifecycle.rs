@@ -11,6 +11,7 @@ impl AppState {
         // is retired and reaped even when the harness owns no delivery loop.
         self.spawn_presence_reconciler();
         self.spawn_setup_screen_monitor();
+        crate::daemon::jobs::spawn_job_scheduler(Arc::new(self.clone()));
         // Capture the recovery boundary before returning the wired state. The async recovery task
         // must never adopt messages accepted after startup as if they were pre-boot backlog.
         let boot_pending_cutoff = now();
@@ -213,6 +214,10 @@ impl AppState {
     /// The registry starts empty on daemon restart; rows with a durable transport label are only
     /// present again after a successful reattach/adoption registers a live handle. CLI/MCP peers
     /// have no daemon transport handle, so they stay governed by their heartbeat path.
+    pub async fn restore_online_on_activity(&self, session: &SessionId) -> Result<(), NexusError> {
+        self.presence.restore_online_on_activity(session).await
+    }
+
     pub async fn reconcile_transport_presence_from_registry_once(&self) -> Result<(), NexusError> {
         let rows = Sessions::new(&self.store).list_all().await?;
         let registry = self.presence.registry();
@@ -303,6 +308,7 @@ impl AppState {
         self.presence
             .reconcile_stale_presence(ts, self.heartbeat_ttl_ms)
             .await?;
+        crate::daemon::quota_exhausted::reconcile_persisted_quota(self).await;
         if !self.store.has_split_authority() {
             crate::daemon::agent_session_materializer::abort_open_turns_for_offline_sessions(
                 &self.store,
@@ -1072,25 +1078,29 @@ impl AppState {
                 .or_else(|| runtime_row.as_ref().and_then(|rt| rt.transport.as_deref()));
             let turn_state = self.agent.observe_turn(sid).state;
             let native_turn_open = turn_state == nexus_contracts::TurnState::NativeOpen;
-            let claude_pty_verified_idle = effective_transport != Some("acp")
-                && row.agent.as_deref() == Some("claude")
+            let quiet_past_direct_window = self
+                .activity_liveness
+                .last_activity_ms(&sid.0)
+                .is_none_or(|ts| now_ms.saturating_sub(ts) > 15_000);
+            let headed_verified_idle = effective_transport != Some("acp")
                 && turn_state == nexus_contracts::TurnState::VerifiedIdle
-                && self
-                    .activity_liveness
-                    .last_activity_ms(&sid.0)
-                    .is_none_or(|ts| now_ms.saturating_sub(ts) > 15_000)
-                && self.pty.as_ref().is_some_and(|pty| {
-                    pty.terminal_screen(sid)
-                        .filter(|screen| screen.input_screen_available())
-                        .is_some_and(|screen| {
-                            nexus_pty::TuiSubmitStrategy::Claude
-                                .claude_footer_shows_interrupt_hint(&screen.contents())
-                                == Some(false)
-                        })
-                });
+                && quiet_past_direct_window
+                && match row.agent.as_deref() {
+                    Some("claude") => self.pty.as_ref().is_some_and(|pty| {
+                        pty.terminal_screen(sid)
+                            .filter(|screen| screen.input_screen_available())
+                            .is_some_and(|screen| {
+                                nexus_pty::TuiSubmitStrategy::Claude
+                                    .claude_footer_shows_interrupt_hint(&screen.contents())
+                                    == Some(false)
+                            })
+                    }),
+                    Some("agy" | "codex" | "opencode") => true,
+                    _ => false,
+                };
             let verified_idle =
                 self.is_acp_session_verified_idle(sid, effective_transport)
-                    || claude_pty_verified_idle;
+                    || headed_verified_idle;
             let snapshot = self.activity_liveness.snapshot_for_session_with_turn_state(
                 &sid.0,
                 now_ms,
@@ -1641,6 +1651,7 @@ fn inspect_quota_screen(
     match kind {
         SetupScreenKind::Tui(strategy) => strategy.detect_quota_exhausted(&contents),
         SetupScreenKind::AppServerTerminal => nexus_pty::detect_codex_quota_screen(&contents),
+        SetupScreenKind::OpenCode => nexus_pty::detect_opencode_quota_screen(&contents),
         _ => None,
     }
 }

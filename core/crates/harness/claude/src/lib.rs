@@ -169,10 +169,10 @@ impl Harness for ClaudeHarness {
         &self,
         command: &SlashCommand,
     ) -> Result<SlashCommandAction, nexus_harness_core::HarnessError> {
-        if command.verb == "model" {
-            Ok(SlashCommandAction::QueueModelSwitch)
-        } else {
-            Ok(SlashCommandAction::InjectVerbatim)
+        match command.verb.as_str() {
+            "model" => Ok(SlashCommandAction::QueueModelSwitch),
+            "compact" => Ok(SlashCommandAction::NativeCompact),
+            _ => Ok(SlashCommandAction::InjectVerbatim),
         }
     }
 

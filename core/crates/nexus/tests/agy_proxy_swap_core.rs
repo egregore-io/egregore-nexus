@@ -93,6 +93,7 @@ for line in sys.stdin:
         "version": "0.3.0",
         "tier": "standard",
         "binary": "bin/fake-accounts.py",
+        "capabilities": ["proxy.routing"],
         "files": {
             "bin/fake-accounts.py": script_sha256
         },
@@ -162,6 +163,9 @@ for line in sys.stdin:
         "enable fake accounts plugin: {:?}",
         enable_resp.error
     );
+    state
+        .plugin_runtime
+        .set_proxy_routing_endpoint(Some("http://127.0.0.1:4101".into()));
 
     state
 }
@@ -374,7 +378,149 @@ async fn proxy_events_update_runtime_account_login_handle_live_without_restart()
         .unwrap()
         .unwrap();
     assert_eq!(row.account_login_handle, None);
+    assert_eq!(row.account_login_name, None);
     assert!(drain_runtime_upserted_handles(&mut rx).is_empty());
+}
+
+#[tokio::test]
+async fn account_login_name_propagates_separately_and_rejects_raw_ids_and_display_text_in_handle() {
+    let store = Arc::new(Store::open(":memory:").await.expect("open store"));
+    store.migrate().await.expect("migrate store");
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
+    let cfg = Config::default();
+    let state = AppState::wire_pty_with_gateway_stream(store.clone(), &cfg, Some(publisher));
+
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "agt_login_name".into(),
+            name: Some("login-name-worker".into()),
+            project: "default".into(),
+            default_harness: Some("agy".into()),
+            tier: Some("agent".into()),
+            role: None,
+            owner: None,
+        })
+        .await
+        .expect("create agent");
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: "s_login_name".into(),
+            agent_id: "agt_login_name".into(),
+            harness: "agy".into(),
+            cwd: None,
+            transport: Some("pty".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .expect("create runtime");
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO sessions (session_id, agent_id, name, agent, kind, tier, project, created_at)
+             VALUES ('s_login_name', 'agt_login_name', 'login-name-worker', 'agy', 'agent', 'agent', 'default', 1);",
+        )
+        .await
+        .expect("insert session");
+    let _ = drain_runtime_upserted_handles(&mut rx);
+
+    let caller = local_operator();
+
+    // Display-only host login must land in accountLoginName only, never accountLoginHandle.
+    ingest_proxy_event(
+        &state,
+        &caller,
+        ProxyDeliveryEvent {
+            kind: "usage_observed".into(),
+            agent_id: Some("agt_login_name".into()),
+            session_id: Some("s_login_name".into()),
+            account_login_handle: Some("This computer's login".into()),
+            account_login_name: Some("This computer's login".into()),
+            status: Some(200),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("ingest host-own login");
+    let row = AgentRuntimes::new(&store)
+        .find_by_runtime_id("s_login_name")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.account_login_handle, None);
+    assert_eq!(
+        row.account_login_name.as_deref(),
+        Some("This computer's login")
+    );
+    let mut saw_host_own_broadcast = false;
+    while let Ok(frame) = rx.try_recv() {
+        if let GatewayStreamFrame::Projection { event: ev } = frame {
+            if ev.kind == GatewayProjectionKind::RuntimeUpserted {
+                assert_eq!(ev.payload.get("accountLoginHandle"), Some(&serde_json::Value::Null));
+                assert_eq!(
+                    ev.payload.get("accountLoginName"),
+                    Some(&json!("This computer's login"))
+                );
+                saw_host_own_broadcast = true;
+            }
+        }
+    }
+    assert!(saw_host_own_broadcast, "expected RuntimeUpserted with accountLoginName");
+
+    // Raw IDs and unknown-login must be ignored without clobbering proven state.
+    ingest_proxy_event(
+        &state,
+        &caller,
+        ProxyDeliveryEvent {
+            kind: "usage_observed".into(),
+            agent_id: Some("agt_login_name".into()),
+            session_id: Some("s_login_name".into()),
+            account_login_handle: Some("unknown-login".into()),
+            account_login_name: Some("acc_01RAWID".into()),
+            status: Some(200),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("ingest raw id");
+    let row2 = AgentRuntimes::new(&store)
+        .find_by_runtime_id("s_login_name")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row2.account_login_handle, None);
+    assert_eq!(
+        row2.account_login_name.as_deref(),
+        Some("This computer's login")
+    );
+
+    // ProxyRequestDecision preserves loginHandle, loginName, and projectId.
+    let decision: nexus::daemon::plugin_runtime::ProxyRequestDecision =
+        serde_json::from_value(json!({
+            "allow": true,
+            "accountRef": "acc_work",
+            "loginHandle": "work@example.test",
+            "loginName": "work@example.test",
+            "projectId": "proj-1"
+        }))
+        .expect("deserialize ProxyRequestDecision");
+    assert_eq!(decision.login_handle.as_deref(), Some("work@example.test"));
+    assert_eq!(decision.login_name.as_deref(), Some("work@example.test"));
+    assert_eq!(decision.project_id.as_deref(), Some("proj-1"));
+
+    // Linux /proc/<pid>/environ parser extracts ONLY HOME and ignores all sibling secrets.
+    let raw = b"ANTHROPIC_API_KEY=sk-ant-secret\0HOME=/srv/accounts/homes/acc_work\0NEXUS_TOKEN=nx_secret\0";
+    assert_eq!(
+        daemon_ipc::parse_home_only_from_proc_environ(raw).as_deref(),
+        Some("/srv/accounts/homes/acc_work")
+    );
+    assert_eq!(
+        daemon_ipc::parse_home_only_from_proc_environ(
+            b"ANTHROPIC_API_KEY=sk-ant-secret\0PATH=/usr/bin\0"
+        ),
+        None
+    );
 }
 
 #[tokio::test]

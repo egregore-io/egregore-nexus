@@ -17,9 +17,11 @@ pub mod child_stream_events;
 pub mod command_intents;
 pub mod command_queue;
 pub mod consumer_bus;
+pub mod conversation_steps;
 pub mod daemon_state;
 pub mod delivery_obligations;
 pub mod developer_events;
+pub mod hook_notices;
 pub mod identity_sessions;
 pub mod inbox;
 pub mod inbox_subscriptions;
@@ -34,6 +36,7 @@ pub mod producer_identities;
 pub mod proxy_state;
 pub mod remote_devices;
 pub mod routing_threads;
+pub mod scheduled_jobs;
 pub mod session_bindings;
 pub mod session_mint_checkpoints;
 pub mod session_mints;
@@ -57,7 +60,9 @@ pub use account_bindings::{
 pub use agent_access_grants::{AgentAccessGrants, NewAgentAccessGrant, ROLE_CO_OWNER, ROLE_VIEWER};
 pub use agent_credentials::{AgentCredentials, NewAgentCredential};
 pub use agent_groups::AgentGroups;
-pub use agent_runtimes::{AgentRuntimes, NewAgentRuntime, TransportModeSwitchOutcome};
+pub use agent_runtimes::{
+    AcpIdentityCommitOutcome, AgentRuntimes, NewAgentRuntime, TransportModeSwitchOutcome,
+};
 pub use agent_session_messages::{
     AgentSessionMessageRow, AgentSessionMessages, AgentSessionTurnRow, NewAgentSessionMessage,
 };
@@ -74,11 +79,19 @@ pub use command_intents::{
     PromptCommandOutcome,
 };
 pub use command_queue::{CommandQueue, CommandQueueEventsPage, CommandQueueMutationOutcome};
+pub use conversation_steps::{
+    canonical_step_dedup_key, number_legacy_records, stamp_payload_with_step,
+    step_store_write_count, AllocatedStep, ConversationStepRow, ConversationSteps,
+    HelperStreamSummary, NewConversationStep, StepStamp, CONVERSATION_STEPS_SCHEMA_SQL,
+    LIVE_STEP_NUMBER_BASE,
+};
+pub use hook_notices::{HookNotice, HookNotices};
 pub use daemon_state::{
-    DaemonState, HarnessDesiredState, HarnessSupervision, OperatorStoppedEntry,
-    StartupReviveCandidate, StartupReviveCandidateState, StartupReviveNoticeStatus,
-    StartupReviveOperatorStopped, StartupReviveState, STARTUP_REVIVE_OPERATOR_STOPPED_KEY,
-    STARTUP_REVIVE_STATE_KEY,
+    quota_exhausted_state_key, DaemonState, HarnessDesiredState, HarnessSupervision,
+    OperatorStoppedEntry, PersistedQuotaExhausted, StartupReviveCandidate,
+    StartupReviveCandidateState, StartupReviveNoticeStatus, StartupReviveOperatorStopped,
+    StartupReviveState, QUOTA_EXHAUSTED_STATE_KEY, QUOTA_EXHAUSTED_STATE_PREFIX,
+    STARTUP_REVIVE_OPERATOR_STOPPED_KEY, STARTUP_REVIVE_STATE_KEY,
 };
 pub use delivery_obligations::{
     DeliveryObligationRow, DeliveryObligations, NewDeliveryObligation, OrphanPurgeCleanupReport,
@@ -104,15 +117,16 @@ pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
     agent_acl_audit_with_event, agent_metadata_is_system_identity, json_merge_patch,
-    message_metadata_is_auto_reply, message_metadata_relay,
+    message_metadata_is_auto_reply, message_metadata_relay, normalize_proxy_choice_token,
     parse_agent_auto_approve_permissions, parse_agent_auto_reply, parse_agent_default_mode,
-    resolve_agent_auto_approve_permissions, resolve_agent_auto_reply,
+    parse_agent_proxy_choice, parse_agent_proxy_enabled, resolve_agent_auto_approve_permissions,
+    resolve_agent_auto_reply, resolve_agent_proxy_choice, resolve_agent_proxy_enabled,
     try_resolve_agent_auto_reply, AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
-    AGENT_DEFAULT_MODE_METADATA_KEY,
-    AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS,
-    AGENT_ACL_AUDIT_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY,
-    AGENT_SYSTEM_IDENTITY_METADATA_KEY, AGENT_SYSTEM_ROLE,
-    MESSAGE_AUTO_REPLY_METADATA_KEY, MESSAGE_RELAY_METADATA_KEY,
+    AGENT_DEFAULT_MODE_METADATA_KEY, AGENT_PROXY_CHOICE_METADATA_KEY,
+    AGENT_PROXY_ENABLED_METADATA_KEY, AgentMetadataWriter, EntityMetadataRow, Metadata,
+    MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS, AGENT_ACL_AUDIT_METADATA_KEY,
+    AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY, AGENT_SYSTEM_IDENTITY_METADATA_KEY,
+    AGENT_SYSTEM_ROLE, MESSAGE_AUTO_REPLY_METADATA_KEY, MESSAGE_RELAY_METADATA_KEY,
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;
@@ -136,7 +150,7 @@ pub use session_mints::{
     AdvanceHeadOutcome, IdentityHeadRow, IdentityMintKeyRow, MintContinuityKind, MintLedgerSummary,
     MintReason, SessionMintRow, SessionMints, SESSION_MINT_SCHEMA_SQL,
 };
-pub use sessions::{NewSession, Sessions};
+pub use sessions::{agent_away_status, AgentAwayStatus, NewSession, Sessions};
 pub use sources::{SourceRow, Sources};
 pub use stream_events::{
     StreamEventRow, StreamEvents, StreamEventsBounds, StreamEventsStats,

@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::{AgentUpdateKind, SessionId, WsEvent};
-use nexus_store::repos::{AgentRuntimes, Sessions};
+use nexus_store::repos::{AgentRuntimes, DaemonState, PersistedQuotaExhausted, Sessions};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -63,6 +63,7 @@ impl QuotaExhaustedInfo {
             && self.account_ref == other.account_ref
             && self.model == other.model
             && self.reset_at == other.reset_at
+            && self.retry_after_ms == other.retry_after_ms
             && self.source == other.source
             && self.reason == other.reason
     }
@@ -71,6 +72,520 @@ impl QuotaExhaustedInfo {
 fn active_map() -> &'static Mutex<HashMap<String, QuotaExhaustedInfo>> {
     static ACTIVE: OnceLock<Mutex<HashMap<String, QuotaExhaustedInfo>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reset_timers() -> &'static Mutex<HashMap<String, tokio::task::JoinHandle<()>>> {
+    static TIMERS: OnceLock<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> = OnceLock::new();
+    TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpiredResetMatch {
+    /// Known reset hint whose reset time already fired (12-hour grace).
+    Hint(Option<String>),
+    /// Short retry-probe grace (30s) when trying an untimed/legacy quota_exhausted session again
+    /// on the next message so a stale TUI banner can be dismissed once without blinding fresh hits.
+    AnyBanner,
+}
+
+/// Sessions whose known quota reset time has already fired (or are in a brief untimed retry probe).
+/// Prevents a stale TUI quota banner that stays painted on screen after reset time from re-arming a
+/// 24-hour wall-clock timer or blocking delivery after the limit has lifted.
+fn expired_resets() -> &'static Mutex<HashMap<String, (ExpiredResetMatch, i64)>> {
+    static EXPIRED: OnceLock<Mutex<HashMap<String, (ExpiredResetMatch, i64)>>> = OnceLock::new();
+    EXPIRED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const EXPIRED_RESET_GRACE_MS: i64 = 12 * 60 * 60 * 1_000;
+const RETRY_PROBE_BANNER_GRACE_MS: i64 = 30_000;
+
+fn normalize_reset_key(reset_at: Option<&str>) -> Option<String> {
+    let mut s = reset_at?
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!'))
+        .to_ascii_lowercase();
+    for prefix in ["resets at ", "reset at ", "resets ", "reset ", "at "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start().to_string();
+            break;
+        }
+    }
+    (!s.is_empty()).then_some(s)
+}
+
+/// True when `session_id` already passed the reset time for this exact `reset_at` screen hint
+/// (within the last 12 hours), or is inside a brief retry probe for an untimed/legacy quota hold.
+pub fn is_expired_reset_screen(session_id: &SessionId, reset_at: Option<&str>) -> bool {
+    let key = normalize_reset_key(reset_at);
+    let now_ms = nexus_common::now();
+    let mut guard = expired_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.retain(|_, (kind, ts)| {
+        let grace = match kind {
+            ExpiredResetMatch::Hint(_) => EXPIRED_RESET_GRACE_MS,
+            ExpiredResetMatch::AnyBanner => RETRY_PROBE_BANNER_GRACE_MS,
+        };
+        now_ms.saturating_sub(*ts) < grace
+    });
+    guard.get(&session_id.0).is_some_and(|(kind, _)| match kind {
+        ExpiredResetMatch::Hint(expired_key) => {
+            expired_key == &key || (expired_key.is_some() && key.is_none())
+        }
+        ExpiredResetMatch::AnyBanner => true,
+    })
+}
+
+/// True when an event-driven one-shot reset timer is currently armed for `session_id`.
+pub fn has_reset_timer(session_id: &SessionId) -> bool {
+    reset_timers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains_key(&session_id.0)
+}
+
+fn cancel_reset_timer(session_id: &SessionId) {
+    if let Some(handle) = reset_timers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&session_id.0)
+    {
+        handle.abort();
+    }
+}
+
+const MAX_RESET_TIMER_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+
+/// Compute milliseconds until a known quota reset time from `retry_after_ms` or `reset_at`
+/// (`"in 45s"`, `"in 3h 45m"`, RFC3339, `"5:09 AM"`, `"at 11:00 PM"`, `"5pm (Asia/Manila)"`,
+/// `"05:09"`, `"midnight"`, `"noon"`). Returns `None` if no reset time can be parsed.
+pub fn parse_reset_delay_ms(
+    reset_at: Option<&str>,
+    retry_after_ms: Option<u64>,
+    now_ms: i64,
+) -> Option<u64> {
+    if let Some(ms) = retry_after_ms.filter(|&ms| ms > 0) {
+        return Some(ms.min(MAX_RESET_TIMER_MS));
+    }
+    let raw = reset_at?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    // 1. ISO-8601 / RFC3339 timestamp.
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        let diff = dt.timestamp_millis() - now_ms;
+        return Some(diff.max(0).min(MAX_RESET_TIMER_MS as i64) as u64);
+    }
+
+    let cleaned = raw
+        .trim_start_matches(|c: char| c.is_whitespace())
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | ')'));
+    let lower = cleaned.to_ascii_lowercase();
+
+    // 2. Relative duration: "in 45s", "in 45 seconds", "in 5 minutes", "in 3h 45m", "2h 15m 10s".
+    let rel_body = lower
+        .strip_prefix("resets ")
+        .or_else(|| lower.strip_prefix("reset "))
+        .unwrap_or(&lower)
+        .trim();
+    let rel_body = rel_body
+        .strip_prefix("in ")
+        .or_else(|| rel_body.strip_prefix("after "))
+        .unwrap_or(rel_body)
+        .trim();
+    if let Some(ms) = parse_relative_duration_ms(rel_body) {
+        return Some(ms.min(MAX_RESET_TIMER_MS));
+    }
+
+    // 3. Wall-clock time with optional month/day prefix and optional timezone suffix, e.g.
+    //    "5:09 AM", "resets 5:09 AM", "at 5:09 AM", "5pm (Asia/Manila)", "Dec 26, 5:09 AM",
+    //    "5:09 AM UTC", "5:09 AM +08:00", "17:30", "midnight", "noon".
+    let (time_part, mut tz_part) = if let Some(open) = raw.find('(') {
+        let close = raw[open + 1..].find(')').map(|i| open + 1 + i);
+        let tz = close
+            .map(|c| raw[open + 1..c].trim())
+            .filter(|s| !s.is_empty());
+        (raw[..open].trim(), tz)
+    } else {
+        (raw, None)
+    };
+    let mut time_clean = time_part
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!'));
+    for prefix in [
+        "resets at ",
+        "reset at ",
+        "resets ",
+        "reset ",
+        "try again at ",
+        "available at ",
+        "at ",
+    ] {
+        if time_clean.len() >= prefix.len()
+            && time_clean[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            time_clean = time_clean[prefix.len()..].trim_start();
+            break;
+        }
+    }
+
+    // Optional month+day prefix like "Dec 26, 5:09 AM" or "Dec 20 4am".
+    let explicit_md = parse_optional_month_day_prefix(&mut time_clean);
+
+    // Optional trailing non-parenthesized timezone/offset token: "UTC", "GMT", "+08:00", "-05:00", "Z".
+    let mut fixed_offset_secs: Option<i32> = None;
+    if tz_part.is_none() {
+        if let Some((head, tail)) = time_clean.rsplit_once(char::is_whitespace) {
+            let tail_trim = tail.trim();
+            if tail_trim.eq_ignore_ascii_case("utc")
+                || tail_trim.eq_ignore_ascii_case("gmt")
+                || tail_trim.eq_ignore_ascii_case("z")
+            {
+                fixed_offset_secs = Some(0);
+                time_clean = head.trim_end();
+            } else if let Some(off) = parse_numeric_tz_offset_secs(tail_trim) {
+                fixed_offset_secs = Some(off);
+                time_clean = head.trim_end();
+            } else if tail_trim.contains('/') && tail_trim.parse::<chrono_tz::Tz>().is_ok() {
+                tz_part = Some(tail_trim);
+                time_clean = head.trim_end();
+            }
+        }
+    }
+
+    let (hour, minute) = parse_wall_clock_hm(time_clean)?;
+    let now_utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)?;
+
+    if let Some(secs) = fixed_offset_secs {
+        if let Some(off) = chrono::FixedOffset::east_opt(secs) {
+            let now_off = now_utc.with_timezone(&off);
+            return wall_clock_delay_ms(now_off, explicit_md, hour, minute);
+        }
+    }
+    if let Some(tz_name) = tz_part {
+        if let Ok(tz) = tz_name.parse::<chrono_tz::Tz>() {
+            let now_tz = now_utc.with_timezone(&tz);
+            return wall_clock_delay_ms(now_tz, explicit_md, hour, minute);
+        }
+    }
+    let now_local = now_utc.with_timezone(&chrono::Local);
+    wall_clock_delay_ms(now_local, explicit_md, hour, minute)
+}
+
+fn parse_optional_month_day_prefix(s: &mut &str) -> Option<(u32, u32)> {
+    let trimmed = s.trim_start();
+    let mut parts = trimmed.splitn(3, |c: char| c.is_whitespace() || c == ',');
+    let mon_tok = parts.next()?.trim();
+    let month = match mon_tok.to_ascii_lowercase().as_str() {
+        "jan" | "january" => 1,
+        "feb" | "february" => 2,
+        "mar" | "march" => 3,
+        "apr" | "april" => 4,
+        "may" => 5,
+        "jun" | "june" => 6,
+        "jul" | "july" => 7,
+        "aug" | "august" => 8,
+        "sep" | "sept" | "september" => 9,
+        "oct" | "october" => 10,
+        "nov" | "november" => 11,
+        "dec" | "december" => 12,
+        _ => return None,
+    };
+    let rest_after_mon = trimmed[mon_tok.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+    let day_end = rest_after_mon
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest_after_mon.len());
+    if day_end == 0 {
+        return None;
+    }
+    let day: u32 = rest_after_mon[..day_end].parse().ok()?;
+    if day == 0 || day > 31 {
+        return None;
+    }
+    let after_day = rest_after_mon[day_end..]
+        .trim_start_matches(|c: char| matches!(c, ',' | ' ' | '\t'))
+        .trim_start();
+    let after_day = if after_day.len() >= 3 && after_day[..3].eq_ignore_ascii_case("at ") {
+        after_day[3..].trim_start()
+    } else {
+        after_day
+    };
+    if after_day.is_empty() {
+        return None;
+    }
+    *s = after_day;
+    Some((month, day))
+}
+
+fn parse_numeric_tz_offset_secs(tok: &str) -> Option<i32> {
+    let sign = match tok.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let body = &tok[1..];
+    let (h_str, m_str) = match body.split_once(':') {
+        Some((h, m)) => (h, m),
+        None if body.len() == 4 => (&body[..2], &body[2..]),
+        None if body.len() == 2 => (body, "00"),
+        _ => return None,
+    };
+    let h: i32 = h_str.parse().ok()?;
+    let m: i32 = m_str.parse().ok()?;
+    if !(0..=14).contains(&h) || !(0..60).contains(&m) {
+        return None;
+    }
+    Some(sign * (h * 3600 + m * 60))
+}
+
+fn unit_seconds(unit: &str) -> Option<u64> {
+    match unit {
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(1),
+        "m" | "min" | "mins" | "minute" | "minutes" => Some(60),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600),
+        "d" | "day" | "days" => Some(86_400),
+        _ => None,
+    }
+}
+
+fn parse_relative_duration_ms(s: &str) -> Option<u64> {
+    let mut total_secs: u64 = 0;
+    let mut matched_any = false;
+    let tokens: Vec<&str> = s
+        .split_whitespace()
+        .map(|t| t.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';')))
+        .filter(|t| !t.is_empty() && *t != "and")
+        .collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        let digit_end = token
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(token.len());
+        if digit_end == 0 {
+            return None;
+        }
+        let val: u64 = token[..digit_end].parse().ok()?;
+        let mult = if digit_end < token.len() {
+            unit_seconds(&token[digit_end..])?
+        } else {
+            let next = *tokens.get(i + 1)?;
+            i += 1;
+            unit_seconds(next)?
+        };
+        total_secs = total_secs.saturating_add(val.saturating_mul(mult));
+        matched_any = true;
+        i += 1;
+    }
+    (matched_any && total_secs > 0).then(|| total_secs.saturating_mul(1_000))
+}
+
+fn parse_wall_clock_hm(raw: &str) -> Option<(u32, u32)> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "midnight" {
+        return Some((0, 0));
+    }
+    if lower == "noon" {
+        return Some((12, 0));
+    }
+    let (meridiem, core) = if let Some(rest) = lower.strip_suffix("am") {
+        (Some(false), rest.trim())
+    } else if let Some(rest) = lower.strip_suffix("pm") {
+        (Some(true), rest.trim())
+    } else {
+        (None, lower.as_str())
+    };
+    let (h_str, m_str) = match core.split_once(':') {
+        Some((h, m)) => (h.trim(), m.trim()),
+        None => (core, "0"),
+    };
+    if h_str.is_empty() || !h_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    if m_str.is_empty() || !m_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let mut hour: u32 = h_str.parse().ok()?;
+    let minute: u32 = m_str.parse().ok()?;
+    if minute >= 60 {
+        return None;
+    }
+    match meridiem {
+        Some(false) => {
+            if hour == 0 || hour > 12 {
+                return None;
+            }
+            if hour == 12 {
+                hour = 0;
+            }
+        }
+        Some(true) => {
+            if hour == 0 || hour > 12 {
+                return None;
+            }
+            if hour != 12 {
+                hour += 12;
+            }
+        }
+        None => {
+            if hour >= 24 {
+                return None;
+            }
+        }
+    }
+    Some((hour, minute))
+}
+
+fn wall_clock_delay_ms<Tz: chrono::TimeZone>(
+    now_in_tz: chrono::DateTime<Tz>,
+    explicit_md: Option<(u32, u32)>,
+    hour: u32,
+    minute: u32,
+) -> Option<u64> {
+    use chrono::{Datelike, Duration as ChronoDuration, NaiveDate, NaiveTime};
+    let target_time = NaiveTime::from_hms_opt(hour, minute, 0)?;
+    let today = now_in_tz.date_naive();
+    let resolve = |naive: chrono::NaiveDateTime| {
+        now_in_tz
+            .timezone()
+            .from_local_datetime(&naive)
+            .earliest()
+            .or_else(|| now_in_tz.timezone().from_local_datetime(&naive).latest())
+    };
+    let target = if let Some((month, day)) = explicit_md {
+        let mut date = NaiveDate::from_ymd_opt(today.year(), month, day)?;
+        let mut cand = resolve(date.and_time(target_time))?;
+        if cand.clone().signed_duration_since(now_in_tz.clone()) <= ChronoDuration::seconds(-5) {
+            date = NaiveDate::from_ymd_opt(today.year() + 1, month, day)?;
+            cand = resolve(date.and_time(target_time))?;
+        }
+        cand
+    } else {
+        let mut cand = resolve(today.and_time(target_time))?;
+        if cand.clone().signed_duration_since(now_in_tz.clone()) <= ChronoDuration::seconds(-5) {
+            let tomorrow = today.succ_opt()?;
+            cand = resolve(tomorrow.and_time(target_time))?;
+        }
+        cand
+    };
+    let ms = target
+        .signed_duration_since(now_in_tz)
+        .num_milliseconds()
+        .max(0);
+    Some((ms as u64).min(MAX_RESET_TIMER_MS))
+}
+
+/// Format the concise operator-facing quota waiting message for Lens and terminal notices.
+pub fn format_quota_waiting_message(reset_at: Option<&str>) -> String {
+    match reset_at.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(reset) => format!("Limit reached, back at {reset}; messages wait"),
+        None => "Limit reached; messages wait".to_string(),
+    }
+}
+
+fn compute_reset_at_ms(
+    reset_at: Option<&str>,
+    retry_after_ms: Option<u64>,
+    reference_ms: i64,
+) -> Option<i64> {
+    let delay_ms = parse_reset_delay_ms(reset_at, retry_after_ms, reference_ms)?;
+    Some(reference_ms.saturating_add(delay_ms.min(i64::MAX as u64) as i64))
+}
+
+fn to_persisted_record(
+    info: &QuotaExhaustedInfo,
+    reset_at_ms: Option<i64>,
+) -> PersistedQuotaExhausted {
+    PersistedQuotaExhausted {
+        session_id: info.session_id.0.clone(),
+        agent_id: info.agent_id.clone(),
+        agent_name: info.agent_name.clone(),
+        harness: info.harness.clone(),
+        provider: info.provider.clone(),
+        account_ref: info.account_ref.clone(),
+        model: info.model.clone(),
+        reset_at: info.reset_at.clone(),
+        retry_after_ms: info.retry_after_ms,
+        reset_at_ms,
+        source: info.source.clone(),
+        reason: info.reason.clone(),
+        detected_at_ms: info.detected_at_ms,
+    }
+}
+
+fn from_persisted_record(rec: &PersistedQuotaExhausted) -> QuotaExhaustedInfo {
+    QuotaExhaustedInfo {
+        session_id: SessionId(rec.session_id.clone()),
+        agent_id: rec.agent_id.clone(),
+        agent_name: rec.agent_name.clone(),
+        harness: rec.harness.clone(),
+        provider: rec.provider.clone(),
+        account_ref: rec.account_ref.clone(),
+        model: rec.model.clone(),
+        reset_at: rec.reset_at.clone(),
+        retry_after_ms: rec.retry_after_ms,
+        source: rec.source.clone(),
+        reason: rec.reason.clone(),
+        detected_at_ms: rec.detected_at_ms,
+    }
+}
+
+fn wake_session_after_quota_lift(state: &AppState, sid: &SessionId) {
+    if let Some(wiring) = state.loop_wiring.as_ref() {
+        wiring.registry.clear_provider_limited_to_idle(sid);
+        wiring.ring(sid);
+    }
+    state.store.events().runtime_activated().signal();
+    state.store.notify_command_intent_inserted();
+}
+
+fn schedule_reset_timer_until(
+    state: &AppState,
+    info: &QuotaExhaustedInfo,
+    reset_at_ms: Option<i64>,
+) {
+    let Some(deadline_ms) = reset_at_ms else {
+        return;
+    };
+    let delay_ms = deadline_ms
+        .saturating_sub(nexus_common::now())
+        .max(0)
+        .min(MAX_RESET_TIMER_MS as i64) as u64;
+    let sid = info.session_id.clone();
+    let detected_at_ms = info.detected_at_ms;
+    let reset_key = normalize_reset_key(info.reset_at.as_deref());
+    let state_clone = state.clone();
+    cancel_reset_timer(&sid);
+    let handle = tokio::spawn(async move {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+        // Remove our own handle from `reset_timers()` BEFORE calling `clear_quota_exhausted_if_active`
+        // so `cancel_reset_timer` inside it never aborts this very task mid-clear.
+        reset_timers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&sid.0);
+        // Only clear if this exact quota report is still active (never clobber a newer hit).
+        if active_for_session(&sid).is_some_and(|cur| cur.detected_at_ms == detected_at_ms) {
+            // Record this reset hint as expired BEFORE clearing so a stale TUI banner still
+            // painted on screen after reset time never re-arms a 24-hour wall-clock loop.
+            expired_resets()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(
+                    sid.0.clone(),
+                    (ExpiredResetMatch::Hint(reset_key), nexus_common::now()),
+                );
+            clear_quota_exhausted_if_active(&state_clone, &sid, "quota_reset_time_reached").await;
+            wake_session_after_quota_lift(&state_clone, &sid);
+        }
+    });
+    reset_timers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(info.session_id.0.clone(), handle);
 }
 
 /// Return the active quota exhaustion record for `session_id`, if any.
@@ -84,6 +599,11 @@ pub fn active_for_session(session_id: &SessionId) -> Option<QuotaExhaustedInfo> 
 
 /// Drop in-memory tracking for a session without mutating presence (used when a session stops).
 pub fn clear_tracked_only(session_id: &SessionId) {
+    cancel_reset_timer(session_id);
+    expired_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&session_id.0);
     active_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -283,6 +803,19 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
     if info.detected_at_ms == 0 {
         info.detected_at_ms = nexus_common::now();
     }
+    // If a TUI screen poll re-reads a stale limit banner whose reset time already fired,
+    // ignore it instead of re-entering quota_exhausted and re-arming a 24h wall-clock timer.
+    if info.source == "tui_screen"
+        && is_expired_reset_screen(&info.session_id, info.reset_at.as_deref())
+    {
+        return false;
+    }
+    // A genuinely new proxy error or new reset window supersedes any prior expired marker.
+    expired_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&info.session_id.0);
+
     let changed = {
         let mut guard = active_map()
             .lock()
@@ -299,6 +832,9 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
                 }
                 if info.reset_at.is_none() {
                     info.reset_at = existing.reset_at.clone();
+                }
+                if info.retry_after_ms.is_none() {
+                    info.retry_after_ms = existing.retry_after_ms;
                 }
                 if info.provider.is_none() {
                     info.provider = existing.provider.clone();
@@ -338,6 +874,27 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
         return false;
     }
 
+    let reset_at_ms = compute_reset_at_ms(
+        info.reset_at.as_deref(),
+        info.retry_after_ms,
+        info.detected_at_ms,
+    );
+    let persisted = to_persisted_record(&info, reset_at_ms);
+    if let Err(err) = DaemonState::new(&state.store)
+        .upsert_quota_exhausted(&persisted, nexus_common::now())
+        .await
+    {
+        tracing::warn!(
+            target: "nexus::presence",
+            session_id = %info.session_id,
+            error = %err,
+            "failed to persist quota_exhausted reset state"
+        );
+    }
+
+    schedule_reset_timer_until(state, &info, reset_at_ms);
+    let waiting_message = format_quota_waiting_message(info.reset_at.as_deref());
+
     tracing::warn!(
         target: "nexus::presence",
         event = "agent.quota_exhausted",
@@ -354,6 +911,7 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
         retry_after_ms = ?info.retry_after_ms,
         source = %info.source,
         reason = %info.reason,
+        message = %waiting_message,
         "agent hit provider quota or rate limit; presence set to quota_exhausted"
     );
 
@@ -373,6 +931,7 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
                 "retryAfterMs": info.retry_after_ms,
                 "source": info.source,
                 "reason": info.reason,
+                "message": waiting_message,
                 "ts": info.detected_at_ms,
             }),
         })
@@ -414,10 +973,15 @@ pub async fn clear_quota_exhausted_if_active(
     session_id: &SessionId,
     resolution: &str,
 ) -> bool {
+    cancel_reset_timer(session_id);
     let removed = active_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .remove(&session_id.0);
+    let removed_persisted = DaemonState::new(&state.store)
+        .remove_quota_exhausted(&session_id.0, nexus_common::now())
+        .await
+        .unwrap_or(false);
 
     let cleared_presence = match state.presence.clear_quota_exhausted(session_id).await {
         Ok(changed) => changed,
@@ -432,7 +996,7 @@ pub async fn clear_quota_exhausted_if_active(
         }
     };
 
-    if removed.is_none() && !cleared_presence {
+    if removed.is_none() && !removed_persisted && !cleared_presence {
         return false;
     }
 
@@ -484,4 +1048,389 @@ pub async fn clear_quota_exhausted_if_active(
         .await;
 
     true
+}
+
+/// Reconcile durable `quota_exhausted` sessions against persisted reset times (called on daemon
+/// boot and periodic presence reconciliation):
+/// - Prunes persisted quota records for sessions that no longer exist or are no longer in
+///   `quota_exhausted` (never modifying `offline` or other presence states).
+/// - If a `quota_exhausted` session has a persisted `reset_at_ms` that has already passed, lifts
+///   it back to `online`, records the reset hint as expired so stale TUI banners never re-arm a
+///   24-hour loop, and wakes queued delivery.
+/// - If a `quota_exhausted` session has a persisted `reset_at_ms` still in the future, restores
+///   in-memory tracking and re-arms the one-shot reset timer for the remaining duration.
+/// - If a `quota_exhausted` session has no known reset time (untimed or written by an older
+///   version), restores any persisted attribution without arming a fake timer; the next message
+///   will retry the agent via [`clear_for_next_message_retry`].
+pub async fn reconcile_persisted_quota(state: &AppState) {
+    let daemon_state = DaemonState::new(&state.store);
+    let persisted = match daemon_state.list_quota_exhausted().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                target: "nexus::presence",
+                error = %err,
+                "failed to load persisted quota_exhausted state during reconciliation"
+            );
+            return;
+        }
+    };
+    let sessions = match Sessions::new(&state.store).list_all().await {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                target: "nexus::presence",
+                error = %err,
+                "failed to list sessions during quota_exhausted reconciliation"
+            );
+            return;
+        }
+    };
+
+    let now_ms = nexus_common::now();
+    let presence_by_sid: HashMap<String, Option<String>> = sessions
+        .into_iter()
+        .map(|row| (row.session_id.0, row.presence))
+        .collect();
+
+    for rec in persisted {
+        let sid = SessionId(rec.session_id.clone());
+        let is_quota_exhausted = presence_by_sid
+            .get(&rec.session_id)
+            .and_then(|p| p.as_deref())
+            == Some("quota_exhausted");
+        if !is_quota_exhausted {
+            let _ = daemon_state
+                .remove_quota_exhausted(&rec.session_id, now_ms)
+                .await;
+            continue;
+        }
+
+        let info = from_persisted_record(&rec);
+        match rec.reset_at_ms {
+            Some(reset_ms) if now_ms >= reset_ms => {
+                let reset_key = normalize_reset_key(rec.reset_at.as_deref());
+                expired_resets()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        sid.0.clone(),
+                        (ExpiredResetMatch::Hint(reset_key), now_ms),
+                    );
+                clear_quota_exhausted_if_active(state, &sid, "quota_reset_time_passed").await;
+                wake_session_after_quota_lift(state, &sid);
+            }
+            Some(reset_ms) => {
+                {
+                    let mut guard = active_map()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.entry(sid.0.clone()).or_insert_with(|| info.clone());
+                }
+                if !has_reset_timer(&sid) {
+                    schedule_reset_timer_until(state, &info, Some(reset_ms));
+                }
+            }
+            None => {
+                let mut guard = active_map()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.entry(sid.0.clone()).or_insert(info);
+            }
+        }
+    }
+}
+
+/// When a `quota_exhausted` session has NO known future reset timer (untimed error or legacy row
+/// written by an older version before reset times were persisted), clear the hold on the next
+/// incoming message so Nexus tries the agent again instead of holding it forever.
+///
+/// Never bypasses a session with an active future reset timer.
+pub async fn clear_for_next_message_retry(state: &AppState, session_id: &SessionId) -> bool {
+    if has_reset_timer(session_id) {
+        return false;
+    }
+    let active = active_for_session(session_id);
+    let durable_exhausted = Sessions::new(&state.store)
+        .find_by_session_id(session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|row| row.presence.as_deref() == Some("quota_exhausted"));
+    if active.is_none() && !durable_exhausted {
+        return false;
+    }
+    expired_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            session_id.0.clone(),
+            (ExpiredResetMatch::AnyBanner, nexus_common::now()),
+        );
+    let cleared =
+        clear_quota_exhausted_if_active(state, session_id, "quota_retry_on_next_message").await;
+    if cleared {
+        if let Some(wiring) = state.loop_wiring.as_ref() {
+            wiring.registry.clear_provider_limited_to_idle(session_id);
+        }
+    }
+    cleared
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn parse_reset_delay_handles_retry_after_relative_rfc3339_and_wall_clock() {
+        let now_ms = chrono::DateTime::parse_from_rfc3339("2026-12-26T04:32:00+08:00")
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(parse_reset_delay_ms(None, Some(45_000), now_ms), Some(45_000));
+        assert_eq!(
+            parse_reset_delay_ms(Some("in 3h 45m"), None, now_ms),
+            Some((3 * 3600 + 45 * 60) * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("in 45s"), None, now_ms),
+            Some(45_000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("2026-12-26T05:09:00+08:00"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        // "5:09 AM (Asia/Manila)" is 37 minutes after 04:32+08:00.
+        assert_eq!(
+            parse_reset_delay_ms(Some("5:09 AM (Asia/Manila)"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("at 5:09 AM (Asia/Manila)"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("resets 5:09 AM (Asia/Manila)"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("in 45 seconds"), None, now_ms),
+            Some(45_000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("in 5 minutes"), None, now_ms),
+            Some(5 * 60 * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("in 2 hours 15 minutes"), None, now_ms),
+            Some((2 * 3600 + 15 * 60) * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("Dec 26, 5:09 AM (Asia/Manila)"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        // 2026-12-26T04:32:00+08:00 == 2026-12-25T20:32:00Z -> 21:09 UTC is 37m later.
+        assert_eq!(
+            parse_reset_delay_ms(Some("9:09 PM UTC"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        assert_eq!(
+            parse_reset_delay_ms(Some("5:09 AM +08:00"), None, now_ms),
+            Some(37 * 60 * 1000)
+        );
+        assert_eq!(
+            format_quota_waiting_message(Some("5:09 AM")),
+            "Limit reached, back at 5:09 AM; messages wait"
+        );
+        assert_eq!(
+            format_quota_waiting_message(None),
+            "Limit reached; messages wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_reset_timer_lifts_quota_exhausted_at_reset_time_and_wakes_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("quota_reset_timer.db");
+        let store = Arc::new(
+            nexus_store::Store::open(db_path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let mut cfg = nexus_common::Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire_pty(store.clone(), &cfg);
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let sid = SessionId("s_quota_timer_1".into());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: sid.clone(),
+                name: Some("quota-timer-worker".into()),
+                agent: Some("agy".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_quota_timer".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&sid, nexus_contracts::Presence::Online)
+            .await
+            .unwrap();
+
+        let epoch_before = store.events().runtime_activated().epoch();
+        report_quota_exhausted(
+            &state,
+            QuotaExhaustedInfo {
+                session_id: sid.clone(),
+                agent_id: None,
+                agent_name: Some("quota-timer-worker".into()),
+                harness: "agy".into(),
+                provider: Some("google".into()),
+                account_ref: Some("acc_test".into()),
+                model: Some("gemini-4-neon-medium".into()),
+                reset_at: Some("5:09 AM".into()),
+                retry_after_ms: Some(150),
+                source: "proxy_error".into(),
+                reason: "quota_exhausted".into(),
+                detected_at_ms: nexus_common::now(),
+            },
+        )
+        .await;
+
+        assert!(active_for_session(&sid).is_some());
+        let row_exhausted = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row_exhausted.presence.as_deref(), Some("quota_exhausted"));
+
+        // Wait for the event-driven reset timer (150ms) to lift quota_exhausted automatically.
+        for _ in 0..40 {
+            if active_for_session(&sid).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert!(
+            active_for_session(&sid).is_none(),
+            "reset timer must automatically clear active quota_exhausted record"
+        );
+        let row_after = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            row_after.presence.as_deref(),
+            Some("online"),
+            "reset timer must restore presence to online"
+        );
+        assert!(
+            store.events().runtime_activated().epoch() > epoch_before,
+            "reset timer must signal runtime_activated so queued work wakes immediately"
+        );
+        assert!(
+            is_expired_reset_screen(&sid, Some("5:09 AM")),
+            "expired reset hint must be recorded so stale TUI banners never re-arm a 24h loop"
+        );
+        assert!(
+            is_expired_reset_screen(&sid, Some("resets 5:09 AM")),
+            "prefix variants like 'resets 5:09 AM' and 'at 5:09 AM' must normalize to the same expired key"
+        );
+        assert!(is_expired_reset_screen(&sid, Some("at 5:09 AM")));
+
+        // Stale TUI screen re-report with the same expired reset hint must be ignored.
+        let reentered = report_quota_exhausted(
+            &state,
+            QuotaExhaustedInfo {
+                session_id: sid.clone(),
+                agent_id: None,
+                agent_name: Some("quota-timer-worker".into()),
+                harness: "agy".into(),
+                provider: Some("google".into()),
+                account_ref: Some("acc_test".into()),
+                model: Some("gemini-4-neon-medium".into()),
+                reset_at: Some("5:09 AM".into()),
+                retry_after_ms: None,
+                source: "tui_screen".into(),
+                reason: "quota_exhausted".into(),
+                detected_at_ms: nexus_common::now(),
+            },
+        )
+        .await;
+        assert!(
+            !reentered,
+            "stale TUI screen with expired reset hint must NOT re-enter quota_exhausted"
+        );
+        assert!(active_for_session(&sid).is_none());
+
+        // Report #1 without retry_after_ms, followed by report #2 adding retry_after_ms,
+        // must treat retry_after_ms as a semantic change and arm the reset timer.
+        let sid2 = SessionId("s_quota_timer_update_2".into());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: sid2.clone(),
+                name: Some("quota-timer-worker-2".into()),
+                agent: Some("agy".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_quota_timer_2".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&sid2, nexus_contracts::Presence::Online)
+            .await
+            .unwrap();
+        let base_info = QuotaExhaustedInfo {
+            session_id: sid2.clone(),
+            agent_id: None,
+            agent_name: Some("quota-timer-worker-2".into()),
+            harness: "agy".into(),
+            provider: Some("google".into()),
+            account_ref: Some("acc_test".into()),
+            model: Some("gemini-4-neon-medium".into()),
+            reset_at: None,
+            retry_after_ms: None,
+            source: "proxy_error".into(),
+            reason: "quota_exhausted".into(),
+            detected_at_ms: nexus_common::now(),
+        };
+        assert!(report_quota_exhausted(&state, base_info.clone()).await);
+        assert!(!has_reset_timer(&sid2));
+
+        let mut updated_info = base_info;
+        updated_info.retry_after_ms = Some(120);
+        assert!(
+            report_quota_exhausted(&state, updated_info).await,
+            "adding retry_after_ms on report #2 must be detected as a change and arm timer"
+        );
+        for _ in 0..40 {
+            if active_for_session(&sid2).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            active_for_session(&sid2).is_none(),
+            "timer armed on report #2 retry_after_ms must lift quota_exhausted"
+        );
+    }
 }

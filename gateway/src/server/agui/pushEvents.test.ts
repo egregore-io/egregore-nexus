@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { issueBearerToken } from "../identity/bearer";
 import { Kind, Locality, Tier } from "@shared/types";
 import { COMMAND_KINDS, enqueueCommandIntent, submitCommandIntent } from "../command/ingress";
@@ -90,19 +91,26 @@ async function seedIdentityAndRuntime(
 ) {
   const runtimeId = opts.runtimeId ?? opts.sessionId;
   const metadata = opts.ownerAgentId ? JSON.stringify({ ownerAgentId: opts.ownerAgentId }) : "{}";
-  await db.batch([
-    {
-      sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-            VALUES (?, ?, ?, 'default', ?, ?, 100)`,
-      args: [opts.agentId, opts.name, opts.ownerAgentId ?? null, opts.tier ?? "agent", metadata],
-    },
-    {
-      sql: `INSERT INTO runtime_descriptors
-            (runtime_id, agent_id, session_id, harness, mode, backend, status, started_at, updated_at)
-            VALUES (?, ?, ?, 'claude', 'headed', 'pty', 'online', 1000, 1000)`,
-      args: [runtimeId, opts.agentId, opts.sessionId],
-    },
-  ], "write");
+  await seedTestIdentity(db, {
+    agentId: opts.agentId,
+    name: opts.name,
+    owner: opts.ownerAgentId ?? null,
+    role: "default",
+    tier: opts.tier ?? "agent",
+    metadataJson: metadata,
+    updatedAt: 100,
+  });
+  await seedTestRuntime(db, {
+    runtimeId,
+    agentId: opts.agentId,
+    sessionId: opts.sessionId,
+    harness: "claude",
+    mode: "headed",
+    backend: "pty",
+    status: "online",
+    startedAt: 1000,
+    updatedAt: 1000,
+  });
 }
 
 describe("Gateway push events", () => {
@@ -121,6 +129,7 @@ describe("Gateway push events", () => {
     const dbPath = join(dir, "gateway.db");
     const db = createClient({ url: `file:${dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     cleanups.push(async () => {
       db.close();
       await rm(dir, { recursive: true, force: true });
@@ -169,7 +178,7 @@ describe("Gateway push events", () => {
         }
         const whoami = await whoamiRes.json() as { agentId?: string; tier?: string };
         const identRow = await db.execute({
-          sql: "SELECT metadata_json FROM identities WHERE agent_id = ?",
+          sql: "SELECT metadata_json FROM identities_metadata_v1 WHERE agent_id = ?",
           args: [agentId],
         });
         const meta = identRow.rows[0]?.metadata_json ? JSON.parse(String(identRow.rows[0].metadata_json)) : {};
@@ -1039,6 +1048,27 @@ describe("Gateway push events", () => {
       await projectionService.start();
       cleanups.push(() => projectionService.close());
 
+      const modelReportPayload = {
+        reportRevision: 1,
+        backend: "claude.transcript",
+        observerActive: true,
+        configured: { status: "unknown", capability: "unsupported" },
+        turnSelected: { status: "unknown", capability: "unsupported" },
+        responseReported: {
+          status: "observed",
+          capability: "supported",
+          observation: {
+            modelId: "claude-opus-4-6",
+            source: "claude.transcript",
+            observedAt: 5000,
+            nativeSessionId: "native_root_1",
+          },
+        },
+      };
+      await db.execute({
+        sql: "UPDATE core_shared_runtime_status_v1 SET model_report_revision = 1, model_report_json = ? WHERE runtime_id = 'r_mod'",
+        args: [JSON.stringify(modelReportPayload)],
+      });
       projHandler({
         t: "projection",
         event: {
@@ -1272,11 +1302,11 @@ describe("Gateway push events", () => {
       ] as const) {
         await db.batch([
           {
-            sql: "UPDATE identities SET name = ?, updated_at = ? WHERE agent_id = 'a_2'",
+            sql: "UPDATE identities_directory_v1 SET name = ?, updated_at = ? WHERE agent_id = 'a_2'",
             args: [nextName, 2000 + seq],
           },
           {
-            sql: "UPDATE runtime_descriptors SET status = ?, updated_at = ? WHERE runtime_id = 'r_2'",
+            sql: "UPDATE core_shared_runtime_status_v1 SET status = ?, updated_at = ? WHERE runtime_id = 'r_2'",
             args: [nextStatus, 2000 + seq],
           },
         ], "write");

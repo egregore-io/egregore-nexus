@@ -448,6 +448,7 @@ async fn headless_acp_stop_confirms_verified_idle_turn_end_and_online() {
                         revision: 2,
                     }),
                     steer_capability: SteerCapability::None,
+                    ..Default::default()
                 };
             });
             Ok(())
@@ -461,6 +462,7 @@ async fn headless_acp_stop_confirms_verified_idle_turn_end_and_online() {
             revision: 1,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     }));
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());

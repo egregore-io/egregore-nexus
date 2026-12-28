@@ -18,6 +18,7 @@ import { handleWs } from "./agui/ws.mjs";
 import * as headlessGateway from "./gateway/headless";
 import { issueBearerToken } from "./identity/bearer";
 import { migrateGatewayStore } from "./store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "./store/tests/durableTestSchema";
 
 interface HookDecisionsClientLike {
   subscribe(
@@ -607,23 +608,24 @@ async function createHttpFixture(
   nexusHome: string,
   opts: {
     authMode?: "local" | "remote";
-    seedSql?: string[];
+    seed?: (db: Client) => Promise<void>;
   } = {},
 ) {
   const db: Client = createClient({ url: ":memory:" });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
-  await db.batch(
-    opts.seedSql ?? [
-      `INSERT INTO identities (agent_id,name,owner,role,tier,metadata_json,updated_at) VALUES
-        ('a_target','target',NULL,'default','agent','{"ownerAgentId":"a_owner","ownerProject":"default","accessGrants":[{"principalName":"viewer-a","principalAgentId":"a_viewer","principalProject":"proj_a","role":"viewer"},{"principalName":"coowner-a","principalAgentId":"a_coowner","principalProject":"proj_a","role":"co_owner"}]}',1),
-        ('a_unowned','unowned',NULL,'default','agent','{}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES
-        ('r_target','a_target','s_target','agy','headed','online',1),
-        ('r_unowned','a_unowned','s_unowned','agy','headed','online',1)`,
-    ],
-    "write",
-  );
+  await applyGatewayDurableTestSchema(db);
+  if (opts.seed) {
+    await opts.seed(db);
+  } else {
+    await seedTestIdentity(db, {
+      agentId: "a_target", name: "target", role: "default", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_owner","ownerProject":"default","accessGrants":[{"principalName":"viewer-a","principalAgentId":"a_viewer","principalProject":"proj_a","role":"viewer"},{"principalName":"coowner-a","principalAgentId":"a_coowner","principalProject":"proj_a","role":"co_owner"}]}',
+    });
+    await seedTestIdentity(db, { agentId: "a_unowned", name: "unowned", role: "default", tier: "agent" });
+    await seedTestRuntime(db, { runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "agy", mode: "headed", status: "online" });
+    await seedTestRuntime(db, { runtimeId: "r_unowned", agentId: "a_unowned", sessionId: "s_unowned", harness: "agy", mode: "headed", status: "online" });
+  }
   const hookDecisions = await createClientUnderTest({ nexusHome });
   cleanups.push(() => hookDecisions.close());
   const authMode = opts.authMode ?? "remote";
@@ -799,7 +801,7 @@ describe("Gateway hook-decisions relay", () => {
 
   // ── 2. Non-empty, strictly fresh streamIncarnation invariants ────────────
   describe("2. Non-empty, strictly fresh streamIncarnation invariants", () => {
-    it("emits non-empty streamIncarnation when daemon socket is absent and a strictly distinct streamIncarnation when daemon comes online", async () => {
+    it("reports unavailable, not an empty snapshot, while the daemon service is absent and a fresh snapshot when it comes online", async () => {
       const emptyHome = await mkdtemp(join(tmpdir(), "nexus-hd-later-"));
       cleanups.push(() => rm(emptyHome, { recursive: true, force: true }));
 
@@ -813,18 +815,22 @@ describe("Gateway hook-decisions relay", () => {
       const ws = bindSessionWs(client);
       const snapshots = () =>
         ws.frames().filter((f) => f.t === "acp.requests.snapshot");
+      const unavailable = () =>
+        ws.frames().filter((f) => f.t === "acp.requests.unavailable");
 
-      await expect.poll(() => snapshots().length).toBeGreaterThanOrEqual(1);
-      const offlineSnap = snapshots()[0]!;
-      expect(offlineSnap).toMatchObject({
-        t: "acp.requests.snapshot",
+      await expect.poll(() => unavailable().length).toBe(1);
+      expect(unavailable()[0]).toEqual({
+        t: "acp.requests.unavailable",
         agentId: "a_target",
         sessionId: "s_target",
-        seq: 0,
-        items: [],
+        runtimeId: expect.any(String),
+        status: 503,
+        error: {
+          code: "hook_decisions_unavailable",
+          message: expect.any(String),
+        },
       });
-      expect(typeof offlineSnap.streamIncarnation).toBe("string");
-      expect((offlineSnap.streamIncarnation as string).length).toBeGreaterThan(0);
+      expect(snapshots()).toEqual([]);
 
       // Now bring the daemon online holding an open request.
       const onlineItem = samplePendingItem({ requestId: "req_online_1" });
@@ -855,9 +861,28 @@ describe("Gateway hook-decisions relay", () => {
       });
       expect(typeof onlineSnap.streamIncarnation).toBe("string");
       expect((onlineSnap.streamIncarnation as string).length).toBeGreaterThan(0);
-      expect(onlineSnap.streamIncarnation).not.toBe(
-        offlineSnap.streamIncarnation,
-      );
+    });
+
+    it("sends session.bound and then unavailable to every socket that opens during an outage", async () => {
+      const emptyHome = await mkdtemp(join(tmpdir(), "nexus-hd-outage-"));
+      cleanups.push(() => rm(emptyHome, { recursive: true, force: true }));
+      const client = await createClientUnderTest({
+        nexusHome: emptyHome,
+        reconnectBaseMs: 60_000,
+        reconnectMaxMs: 60_000,
+      });
+      cleanups.push(() => client.close());
+
+      // The first socket finds the outage; the second opens while it is already known, with the
+      // next connection attempt far away.
+      for (let opened = 0; opened < 2; opened += 1) {
+        const ws = bindSessionWs(client);
+        await expect.poll(() => ws.frames().length).toBeGreaterThanOrEqual(2);
+        expect(ws.frames().slice(0, 2).map((f) => f.t)).toEqual([
+          "session.bound",
+          "acp.requests.unavailable",
+        ]);
+      }
     });
 
     it("reconnects after daemon restart (new endpoint.json & socket) with a strictly distinct streamIncarnation and preserves open items", async () => {
@@ -1120,12 +1145,11 @@ describe("Gateway hook-decisions relay", () => {
       const events = () => ws.frames().filter((f) => String(f.t).startsWith("acp."));
       await expect.poll(() => events()[0]?.items).toEqual([first, second]);
       await daemon.close();
-      await expect.poll(() => events()[1]?.items).toEqual([]);
+      await expect.poll(() => events()[1]?.t).toBe("acp.requests.unavailable");
       // Span several failed connection attempts. The existing viewer stays attached.
       await new Promise((resolve) => setTimeout(resolve, 100));
       const late = bindSessionWs(client);
-      await expect.poll(() => late.frames().some((f) => f.t === "acp.requests.snapshot")).toBe(true);
-      expect(late.frames().at(-1)?.items).toEqual([]);
+      await expect.poll(() => late.frames().at(-1)?.t).toBe("acp.requests.unavailable");
       expect(events()).toHaveLength(2);
       const recovered = samplePendingItem({ requestId: "recovered" });
       await startFakeHookDecisionsDaemon({
@@ -1137,10 +1161,12 @@ describe("Gateway hook-decisions relay", () => {
         ],
       });
       await expect.poll(() => events().at(-1)?.items).toEqual([recovered]);
-      expect(events().map((f) => [f.t, f.seq])).toEqual(
-        Array(3).fill(["acp.requests.snapshot", 0]),
-      );
-      expect(new Set(events().map((f) => f.streamIncarnation)).size).toBe(3);
+      expect(events().map((f) => [f.t, f.seq])).toEqual([
+        ["acp.requests.snapshot", 0],
+        ["acp.requests.unavailable", undefined],
+        ["acp.requests.snapshot", 0],
+      ]);
+      expect(events()[2]!.streamIncarnation).not.toBe(events()[0]!.streamIncarnation);
     });
 
     it("switches an attached viewer only after the canonical binding confirms a new runtime", async () => {
@@ -1270,31 +1296,27 @@ describe("Gateway hook-decisions relay", () => {
       daemon.pushOpen(samplePendingItem({ runtimeId: "r_A" }));
       await expect.poll(() => typeof finishRead).toBe("function");
       await daemon.close();
-      await expect.poll(() => snapshots().length).toBe(2);
+      await expect.poll(() => ws.frames().at(-1)?.t).toBe("acp.requests.unavailable");
       finishRead!();
       const current = samplePendingItem({ runtimeId: "r_B" });
       await startFakeHookDecisionsDaemon({ nexusHome: daemon.nexusHome, initialItems: [current] });
       await expect.poll(() => snapshots().at(-1)?.items).toEqual([current]);
-      expect(snapshots().map((f) => f.runtimeId)).toEqual(["r_B", "r_B", "r_B"]);
+      expect(snapshots().map((f) => f.runtimeId)).toEqual(["r_B", "r_B"]);
     });
 
     it("resolves canonical runtimeId from runtime_descriptors at GET and WS bind time (scoped by agent_id, preferring live over stopped)", async () => {
       const daemon = await startFakeHookDecisionsDaemon();
       const f = await createHttpFixture(daemon.nexusHome, {
         authMode: "local",
-        seedSql: [
-          `INSERT INTO identities (agent_id,name,owner,role,tier,metadata_json,updated_at) VALUES
-            ('a_target','target',NULL,'default','agent','{"ownerAgentId":"a_owner"}',1),
-            ('a_other','other',NULL,'default','agent','{"ownerAgentId":"a_other_owner"}',1),
-            ('a_stopped_only','stopped-only',NULL,'default','agent','{"ownerAgentId":"a_owner"}',1)`,
-          // a_target has a newer stopped runtime (updated_at 200) AND an older live runtime (updated_at 100).
-          // a_stopped_only has only a stopped runtime on s_shared, while a_other has a newer live runtime on s_shared.
-          `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES
-            ('r_target_stopped','a_target','s_target','agy','headed','stopped',200),
-            ('r_target_live','a_target','s_target','agy','headed','online',100),
-            ('r_only_stopped','a_stopped_only','s_shared','agy','headed','stopped',100),
-            ('r_other_live','a_other','s_shared','agy','headed','online',300)`,
-        ],
+        seed: async (db) => {
+          await seedTestIdentity(db, { agentId: "a_target", name: "target", role: "default", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+          await seedTestIdentity(db, { agentId: "a_other", name: "other", role: "default", tier: "agent", metadataJson: '{"ownerAgentId":"a_other_owner"}' });
+          await seedTestIdentity(db, { agentId: "a_stopped_only", name: "stopped-only", role: "default", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+          await seedTestRuntime(db, { runtimeId: "r_target_stopped", agentId: "a_target", sessionId: "s_target", harness: "agy", mode: "headed", status: "stopped", updatedAt: 200 });
+          await seedTestRuntime(db, { runtimeId: "r_target_live", agentId: "a_target", sessionId: "s_target", harness: "agy", mode: "headed", status: "online", updatedAt: 100 });
+          await seedTestRuntime(db, { runtimeId: "r_only_stopped", agentId: "a_stopped_only", sessionId: "s_shared", harness: "agy", mode: "headed", status: "stopped", updatedAt: 100 });
+          await seedTestRuntime(db, { runtimeId: "r_other_live", agentId: "a_other", sessionId: "s_shared", harness: "agy", mode: "headed", status: "online", updatedAt: 300 });
+        },
       });
 
       // 1. HTTP GET prefers live runtime r_target_live over newer stopped r_target_stopped.
@@ -1737,27 +1759,6 @@ describe("Gateway hook-decisions relay", () => {
         sessionId: "s_target",
         runtimeId: "r_target",
         items: [item],
-      });
-    });
-
-    it("degrades gracefully to 200 with items: [] when daemon socket is absent", async () => {
-      const emptyHome = await mkdtemp(join(tmpdir(), "nexus-hd-get-absent-"));
-      cleanups.push(() => rm(emptyHome, { recursive: true, force: true }));
-
-      const f = await createHttpFixture(emptyHome, { authMode: "remote" });
-      const ownerTok = await f.token(["agent:read"], "a_owner");
-
-      const resp = await f.dispatch(
-        new Request("http://localhost/api/v1/sessions/s_target/acp-requests", {
-          headers: { authorization: `Bearer ${ownerTok}` },
-        }),
-      );
-      expect(resp.status).toBe(200);
-      expect(await resp.json()).toEqual({
-        agentId: "a_target",
-        sessionId: "s_target",
-        runtimeId: "r_target",
-        items: [],
       });
     });
   });

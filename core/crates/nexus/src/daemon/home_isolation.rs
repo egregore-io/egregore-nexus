@@ -17,7 +17,7 @@ use nexus_store::Store;
 /// prefixes (e.g. `/var` -> `/private/var`) compare consistently even for not-yet-created paths.
 pub fn resolve_path_for_boundary(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+        return nexus_common::strip_windows_verbatim_path(&canonical);
     }
     let mut existing = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -30,7 +30,9 @@ pub fn resolve_path_for_boundary(path: &Path) -> PathBuf {
             break;
         }
     }
-    let mut base = std::fs::canonicalize(&existing).unwrap_or(existing);
+    let mut base = std::fs::canonicalize(&existing)
+        .map(|canonical| nexus_common::strip_windows_verbatim_path(&canonical))
+        .unwrap_or_else(|_| nexus_common::strip_windows_verbatim_path(&existing));
     for part in tail.into_iter().rev() {
         base.push(part);
     }

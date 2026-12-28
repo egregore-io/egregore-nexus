@@ -9,6 +9,8 @@ import { removeTempPath } from "../../test/removeTempPath";
 import { applyCanonicalProjection } from "../projection/apply";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+import { bindGatewayStreamDb, GatewayStreamDb } from "../store/streamDb";
 import { createGatewayDeveloperEventSource } from "./gatewayDeveloperEvents";
 
 class FakeSocket extends EventEmitter {
@@ -54,16 +56,24 @@ async function flushAsync() {
 describe("Gateway 0.2.6 stage developer event subscribe.err stall repro", () => {
   let db: Client;
   let dbPath: string;
+  let streamPath: string;
+  let streamDb: GatewayStreamDb;
 
   beforeEach(async () => {
     dbPath = join(tmpdir(), `nexus-t1082-suberr-${randomUUID()}.db`);
+    streamPath = join(tmpdir(), `nexus-suberr-stream-${randomUUID()}.db`);
     db = createClient({ url: `file:${dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
+    streamDb = new GatewayStreamDb({ dbPath: streamPath });
+    bindGatewayStreamDb(db, streamDb);
   });
 
   afterEach(async () => {
+    streamDb.close();
     db.close();
     await removeTempPath(dbPath);
+    await removeTempPath(streamPath);
   });
 
   it("transient SQLITE_BUSY read error does not permanently silence DM updates on an open WebSocket", async () => {

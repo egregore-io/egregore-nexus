@@ -48,17 +48,40 @@ const isRenderableUpdate = (ev: WsEvent): ev is AgentUpdateEvent =>
   isAgentUpdate(ev) && ev.kind !== "turn_end";
 
 /**
+ * Out-of-band lifecycle/metadata updates that emit CUSTOM frames without
+ * starting a turn. Opening a RUN_STARTED for these when no turn is active
+ * leaves an unclosed run (false "Working" state) after turn completion or
+ * daemon restart/revive. `commands` with `status === "unresolved_text_pairing"`
+ * is a materialized turn record and still opens a run.
+ */
+const isNonTurnOpeningUpdate = (ev: AgentUpdateEvent): boolean => {
+  if (ev.kind === "delivery_status" || ev.kind === "compaction") return true;
+  if (ev.kind === "commands") {
+    const data = ev.data as Record<string, unknown> | undefined;
+    return data?.status !== "unresolved_text_pairing";
+  }
+  return false;
+};
+
+/**
  * Derive the SAME turn id the daemon materializer will assign this turn
  * (`turn_<sessionId>_<firstStreamEventId>`), so the live run and its later
  * history replay share one runId and replay is idempotent for id-keyed
  * consumers. Prefers real materialized turn provenance when carried by the
  * materialized relay (e.g. when a leading `commands` update preceded the first
- * visible message block), falling back to the event's `streamEventId`.
+ * visible message block), falling back to an earlier leading non-turn
+ * `streamEventId` or the event's own `streamEventId`.
  */
-const deriveTurnRunId = (ev: AgentUpdateEvent): string | null => {
+const deriveTurnRunId = (
+  ev: AgentUpdateEvent,
+  leadingStreamId?: number,
+): string | null => {
   const provenance = materializedTurnProvenance(ev);
   if (provenance?.turnId) return provenance.turnId;
-  const id = provenance?.firstStreamEventId ?? extractStreamEventId(ev.data);
+  const id =
+    provenance?.firstStreamEventId ??
+    leadingStreamId ??
+    extractStreamEventId(ev.data);
   if (id === undefined || !ev.sessionId) return null;
   return `turn_${ev.sessionId}_${id}`;
 };
@@ -107,6 +130,7 @@ export function observeAgentSession(
   let bracket: AguiBracket = newBracket();
   let runOpen = false;
   let runId = "";
+  let pendingLeadingStreamId: number | undefined = undefined;
   const seenTerminalStreamIds = new Set<number>();
 
   return buildSseStream({
@@ -121,26 +145,46 @@ export function observeAgentSession(
 
       if (!matchEvent(ev)) return false;
 
-      // Open the run lazily on the first RENDERABLE update; the `turn_end` marker must NOT open a
-      // run (it only closes one), else an end with no prior content emits an empty RUN_STARTED.
+      // Open the run lazily only on real turn content that emits AG-UI frames;
+      // out-of-band status/commands/compaction updates and suppressed/empty
+      // updates emit (if non-empty) without opening an unclosed RUN_STARTED.
       if (isRenderableUpdate(ev)) {
+        const candidateBracket = runOpen ? bracket : newBracket();
+        const out = acpToAguiEvents(ev, candidateBracket);
         if (!runOpen) {
-          const provenance = materializedTurnProvenance(ev);
-          const startStreamId = provenance?.firstStreamEventId ?? extractStreamEventId(ev.data);
-          runOpen = true;
-          runId = deriveTurnRunId(ev) ?? nextRunId();
-          bracket = newBracket();
-          emit([
-            runStarted(
-              threadId,
-              runId,
-              startStreamId !== undefined ? { streamEventId: startStreamId } : undefined,
-            ),
-          ]);
+          const opensRun =
+            !isNonTurnOpeningUpdate(ev) && out.events.length > 0;
+          if (!opensRun) {
+            const leadingId =
+              materializedTurnProvenance(ev)?.firstStreamEventId ??
+              extractStreamEventId(ev.data);
+            if (pendingLeadingStreamId === undefined && leadingId !== undefined) {
+              pendingLeadingStreamId = leadingId;
+            }
+            if (out.events.length > 0) emit(out.events);
+          } else {
+            const provenance = materializedTurnProvenance(ev);
+            const startStreamId =
+              provenance?.firstStreamEventId ??
+              pendingLeadingStreamId ??
+              extractStreamEventId(ev.data);
+            runOpen = true;
+            runId = deriveTurnRunId(ev, pendingLeadingStreamId) ?? nextRunId();
+            pendingLeadingStreamId = undefined;
+            bracket = out.bracket;
+            emit([
+              runStarted(
+                threadId,
+                runId,
+                startStreamId !== undefined ? { streamEventId: startStreamId } : undefined,
+              ),
+              ...out.events,
+            ]);
+          }
+        } else {
+          bracket = out.bracket;
+          if (out.events.length > 0) emit(out.events);
         }
-        const out = acpToAguiEvents(ev, bracket);
-        bracket = out.bracket;
-        emit(out.events);
       }
       if (isTurnEnd(ev)) {
         const turnErr = isAgentUpdate(ev) ? extractTurnEndError(ev.data) : null;
@@ -153,9 +197,13 @@ export function observeAgentSession(
           if (endStreamId !== undefined) rememberBoundedKey(seenTerminalStreamIds, endStreamId);
           if (!runOpen) {
             const provenance = isAgentUpdate(ev) ? materializedTurnProvenance(ev) : undefined;
-            const startStreamId = provenance?.firstStreamEventId ?? endStreamId;
+            const startStreamId =
+              provenance?.firstStreamEventId ?? pendingLeadingStreamId ?? endStreamId;
             // Zero-output error turn: assign runId BEFORE emitting RUN_STARTED and RUN_ERROR.
-            runId = (isAgentUpdate(ev) ? deriveTurnRunId(ev) : null) ?? nextRunId();
+            runId =
+              (isAgentUpdate(ev) ? deriveTurnRunId(ev, pendingLeadingStreamId) : null) ??
+              nextRunId();
+            pendingLeadingStreamId = undefined;
             bracket = newBracket();
             emit([
               runStarted(
@@ -173,6 +221,7 @@ export function observeAgentSession(
               }),
             ]);
           } else {
+            pendingLeadingStreamId = undefined;
             emit([
               ...closeRun(bracket),
               runError(turnErr.message, {
@@ -186,17 +235,20 @@ export function observeAgentSession(
             ]);
             runOpen = false;
           }
-        } else if (runOpen) {
-          if (endStreamId !== undefined) rememberBoundedKey(seenTerminalStreamIds, endStreamId);
-          emit([
-            ...closeRun(bracket),
-            runFinished(
-              threadId,
-              runId,
-              endStreamId !== undefined ? { streamEventId: endStreamId } : undefined,
-            ),
-          ]);
-          runOpen = false; // the next turn opens a fresh run.
+        } else {
+          pendingLeadingStreamId = undefined;
+          if (runOpen) {
+            if (endStreamId !== undefined) rememberBoundedKey(seenTerminalStreamIds, endStreamId);
+            emit([
+              ...closeRun(bracket),
+              runFinished(
+                threadId,
+                runId,
+                endStreamId !== undefined ? { streamEventId: endStreamId } : undefined,
+              ),
+            ]);
+            runOpen = false; // the next turn opens a fresh run.
+          }
         }
       }
       return false; // observe follows the target forever; never END here.

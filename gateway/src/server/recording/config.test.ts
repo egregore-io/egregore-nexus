@@ -252,13 +252,13 @@ describe("explicit recording ownership", () => {
     const gateway = "http://127.0.0.1:4100";
     const binCfg = { python: "", binary: binPath, root: f.root, gatewayUrl: gateway };
     const dest = { identity: "nexus-agent-hook", generation: "gen_1" };
-    const health = () => ({ state: "ready" as const, pending: 0, lastError: null, failedCount: 0, lastAttemptAtMs: null, lastSuccessAtMs: null, lastFailureAtMs: null, lastRecordedAtMs: null, retryAfterMs: null });
+    const health = (binding: { gateway: string; agentId: string; sessionId: string }) => ({ binding, state: "active" as const, error: null });
 
     await expect(createDirectRecordingReader(binCfg, dest, health, { mode: "direct" })).rejects.toThrow("recording_configuration_invalid");
 
     const reader = await createDirectRecordingReader(binCfg, dest, health, { mode: "hook" });
     try {
-      const page = await reader.history({ gateway, agentId: "a_1", sessionId: "s_1" }, { cursor: null, direction: "before", limit: 10 });
+      const page = await reader.history({ gateway, agentId: "a_1", sessionId: "s_1" }, { cursor: null, direction: "before", limit: 10 }) as { records: unknown[] };
       expect(page.records).toEqual([]);
     } finally {
       await reader.close();

@@ -581,6 +581,42 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
             .unwrap();
     }
 
+    // Attached agent that is stopped and has NO waiting messages/commands MUST NOT raise a card.
+    let affected_idle_attached = nexus::daemon::auth_sign_in::report_sign_in_for_account(
+        &state,
+        "agy",
+        probe_account_id,
+        Some("Work Google"),
+        Some("OAuth session expired"),
+        None,
+        None,
+    )
+    .await;
+    assert!(affected_idle_attached.is_empty());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let lines_after_idle_attached = fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        lines_after_idle_attached, 8,
+        "stopped bound agent with no waiting work must not raise a Needs-you card"
+    );
+
+    // Enqueue a pending message for the stopped bound agent -> now a waiting message IS blocked
+    // by this signed-out account, so ONE system-attributed card naming the account is raised.
+    let waiting_msg_id = nexus_contracts::MessageId("m_waiting_sign_in_test".into());
+    store
+        .conn
+        .execute(
+            "INSERT INTO in_flight (in_flight_id, message_id, recipient_session, recipient_agent_id, state, delivery_timing)
+             VALUES ('if_waiting_1', ?1, NULL, 'agt_rover', 'pending', 'yield_turn')",
+            libsql::params![waiting_msg_id.0.as_str()],
+        )
+        .await
+        .unwrap();
+
     let affected_attached = nexus::daemon::auth_sign_in::report_sign_in_for_account(
         &state,
         "agy",
@@ -622,4 +658,71 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
     assert_eq!(probe_meta["accountId"], probe_account_id);
     assert_eq!(probe_meta["accountRef"], probe_account_id);
     assert_eq!(probe_meta["affectedAgents"], serde_json::json!(["rover"]));
+
+    // Clear the in_flight row and verify session-targeted pending command_intents
+    // (carrying $.expectedSessionId without $.agentId/$.name) ALSO trigger the card,
+    // even when an unrelated malformed request_json row exists in command_intents.
+    store
+        .conn
+        .execute("DELETE FROM in_flight WHERE in_flight_id = 'if_waiting_1'", ())
+        .await
+        .unwrap();
+    let now_ms = nexus_common::now();
+    store
+        .identity_conn()
+        .execute(
+            "INSERT INTO agent_runtimes (runtime_id, agent_id, harness, active, started_at)
+             VALUES ('s_rover_runtime_prev', 'agt_rover', 'agy', 0, ?1)",
+            libsql::params![now_ms],
+        )
+        .await
+        .unwrap();
+    store
+        .identity_conn()
+        .execute(
+            "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at)
+             VALUES ('cmd_malformed_1', 'harness.revive', 'pending', 'default', 'operator', '{not-json', ?1)",
+            libsql::params![now_ms],
+        )
+        .await
+        .unwrap();
+    store
+        .identity_conn()
+        .execute(
+            "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at)
+             VALUES ('cmd_session_prompt_1', 'harness.prompt', 'pending', 'default', 'operator', '{\"expectedSessionId\":\"s_rover_runtime_prev\",\"text\":\"hi\"}', ?1)",
+            libsql::params![now_ms],
+        )
+        .await
+        .unwrap();
+
+    let affected_session_intent = nexus::daemon::auth_sign_in::report_sign_in_for_account(
+        &state,
+        "agy",
+        probe_account_id,
+        Some("Work Google"),
+        Some("OAuth session expired"),
+        None,
+        None,
+    )
+    .await;
+    assert!(affected_session_intent.is_empty());
+    let all_with_session_intent = wait_for_log_lines(&log_file, 10).await;
+    let session_call = all_with_session_intent.last().unwrap();
+    let session_argv: Vec<&str> = session_call["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(session_argv
+        .windows(2)
+        .any(|w| w == ["--reason", "Work Google (agy) needs sign-in"]));
+    let session_meta_raw = session_argv
+        .windows(2)
+        .find(|w| w[0] == "--metadata")
+        .map(|w| w[1])
+        .unwrap();
+    let session_meta: serde_json::Value = serde_json::from_str(session_meta_raw).unwrap();
+    assert_eq!(session_meta["affectedAgents"], serde_json::json!(["rover"]));
 }

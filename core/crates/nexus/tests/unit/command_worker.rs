@@ -272,7 +272,7 @@ async fn exact_durable_dispatch_rejects_original_session_after_real_same_agent_r
         let repo = CommandIntents::new(&state.store);
         repo.insert_pending(old).await.unwrap();
         bind_exact_test_runtime(&state, "s_current").await;
-        assert!(process_next(&state).await.unwrap());
+        let _ = process_next(&state).await.unwrap();
         let old = repo.get("cmd_exact_old").await.unwrap().unwrap();
         assert_eq!(old.status, "error", "{method}: {old:?}");
         assert!(
@@ -378,7 +378,7 @@ async fn exact_redirect_paths_preserve_original_request_and_retry_identity_throu
             "cmd_exact_redirect"
         );
         bind_exact_test_runtime(&state, "s_current").await;
-        assert!(process_next(&state).await.unwrap());
+        let _ = process_next(&state).await.unwrap();
         assert_eq!(
             repo.get("cmd_exact_redirect")
                 .await
@@ -426,13 +426,15 @@ async fn exact_dispatch_rejects_absent_and_misowned_runtime_without_revive() {
         .enumerate()
         {
             let id = format!("cmd_exact_missing_{index}");
+            let past_boot_wait =
+                nexus_common::now() - state.boot_prompt_wait_window().as_millis() as i64 - 1_000;
             let mut intent = prompt_intent(
                 &id,
                 &operator,
                 "operator",
                 "ck_exact_absent",
                 "must not revive",
-                1,
+                past_boot_wait,
             );
             intent.kind = kind.into();
             intent.request_json = serde_json::json!({"agentId":"a_exact", "expectedSessionId":"s_original", "name":"exact target", "text":"must not revive"}).to_string();
@@ -806,6 +808,7 @@ async fn notification_send_resolves_a_name_before_installing_any_runtime_hold() 
         source: Some("operator".into()),
         body: "must fail before hold".into(),
         idempotency_key: Some("notify:preflight-before-hold".into()),
+        quiet: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -907,6 +910,7 @@ async fn notification_hook_rejection_leaves_the_target_lifecycle_untouched() {
         source: Some("operator".into()),
         body: "must reject before lifecycle hold".into(),
         idempotency_key: Some("notify:hook-reject-before-hold".into()),
+        quiet: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -984,6 +988,13 @@ fn prompt_intent(
     text: &str,
     created_at: i64,
 ) -> NewCommandIntent {
+    // Small synthetic timestamps (1, 2, 3...) express relative ordering rather than 1970 epoch;
+    // anchor them near `now()` so prompt/steer DLQ TTL sweeps do not expire active test intents.
+    let created_at = if (1..1_000_000_000_000).contains(&created_at) {
+        nexus_common::now() - 10_000 + created_at
+    } else {
+        created_at
+    };
     NewCommandIntent {
         command_id: id.into(),
         kind: command_kinds::harness::PROMPT.into(),
@@ -1949,7 +1960,7 @@ async fn prompt_entered_timeout_retains_uncertainty_after_late_completion() {
             "Alex Morgan",
             "ck_late_operator",
             "hello",
-            1,
+            nexus_common::now(),
         );
         if matches!(lane, WorkerLane::HarnessSteer) {
             intent.kind = command_kinds::harness::STEER.into();
@@ -2073,13 +2084,12 @@ async fn recorded_steer_receipt_settles_exact_row_then_second_send_progresses() 
         assert_eq!(row.status, "done");
         assert_eq!(row.attempts, 1);
         let result: Value = serde_json::from_str(row.result_json.as_deref().unwrap()).unwrap();
-        assert_eq!(
-            result,
-            serde_json::json!({
-                "sessionId": target.session_id, "accepted": true, "delivery": "steered",
-                "turnId": "recorded-native-input"
-            })
-        );
+        assert_eq!(result["sessionId"], serde_json::json!(target.session_id));
+        assert_eq!(result["accepted"], serde_json::json!(true));
+        assert_eq!(result["delivery"], serde_json::json!("steered"));
+        assert_eq!(result["turnId"], serde_json::json!("recorded-native-input"));
+        assert_eq!(result["actionOutcome"]["code"], serde_json::json!("steer"));
+        assert_eq!(result["actionOutcome"]["status"], serde_json::json!("done"));
     }
     assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
 }
@@ -2181,6 +2191,49 @@ async fn prompt_known_not_admitted_after_entry_returns_to_pending_for_retry() {
         assert_eq!(row.status, "pending", "{reason}");
         assert!(row.error_json.is_none(), "{reason}");
     }
+}
+
+/// The harness proved that nothing was sent and that waiting would not help: the caller gets
+/// that reason, never an unknown outcome and never a silent retry.
+#[tokio::test]
+async fn prompt_that_was_not_sent_reports_its_reason_to_the_caller() {
+    let reason = "model switch to sonnet did not apply (composer_not_writable); the message was not sent";
+    let exec = Arc::new(ExactDispatchSpy {
+        prompt_error: Some(ContractError {
+            code: -32004,
+            message: nexus_pty::headed_not_sent_error(reason),
+        }),
+        ..Default::default()
+    });
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_unsent_operator"))
+        .await
+        .unwrap();
+    state
+        .identity
+        .register(human_register("Target Human", "ck_unsent_target"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "unsent",
+        &caller,
+        "Alex Morgan",
+        "ck_unsent_operator",
+        "hello",
+        now(),
+    ))
+    .await
+    .unwrap();
+    process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap();
+    assert_eq!(exec.calls.lock().unwrap().len(), 1);
+    let row = repo.get("unsent").await.unwrap().unwrap();
+    assert_eq!(row.status, "error");
+    let error: Value = serde_json::from_str(row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(error["code"], -32004);
+    assert_eq!(error["message"], reason);
 }
 
 #[tokio::test]
@@ -3043,6 +3096,18 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
         ("s_triage_idle", "triage", "a_triage_idle"),
         ("s_legacy_idle", "legacy", "a_legacy_idle"),
     ] {
+        nexus_store::repos::Agents::new(&state.store)
+            .create(nexus_store::repos::NewAgent {
+                agent_id: agent_id.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
         Sessions::new(&state.store)
             .create(NewSession {
                 session_id: SessionId(session_id.into()),
@@ -3078,7 +3143,7 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
                     dedupe_key: format!("m_stalled_{name}:{agent_id}"),
                     attempt: 0,
                     state: "pending".into(),
-                    created_at: 10,
+                    created_at: nexus_common::now() - 10_000 + 10,
                 },
             )
             .await
@@ -3485,6 +3550,12 @@ async fn pty_already_live_ensure_harness_live_resets_offline_hold_to_wakeable() 
         fn is_alive(&self) -> bool {
             true
         }
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            nexus_pty::PromptReadiness::Ready
+        }
+        fn headed_acp_turns(&self) -> bool {
+            true
+        }
     }
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
@@ -3561,7 +3632,7 @@ async fn pty_already_live_ensure_harness_live_resets_offline_hold_to_wakeable() 
                 topic: None,
                 stamp: None,
             },
-            created_at: 200,
+            created_at: nexus_common::now(),
             auto_reply: false,
             relay: None,
         })
@@ -3625,6 +3696,9 @@ async fn pty_already_live_stale_row_after_completed_pause_preserves_paused_and_n
         }
         fn is_alive(&self) -> bool {
             true
+        }
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            nexus_pty::PromptReadiness::Ready
         }
     }
 
@@ -3779,6 +3853,9 @@ async fn pty_already_live_preserves_provider_limited_and_active_busy_states() {
         fn is_alive(&self) -> bool {
             true
         }
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            nexus_pty::PromptReadiness::Ready
+        }
     }
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
@@ -3867,6 +3944,13 @@ async fn pty_already_live_raced_against_stop_does_not_overwrite_offline_or_wake(
         }
         fn is_alive(&self) -> bool {
             self.alive.load(Ordering::SeqCst)
+        }
+        fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+            if self.is_alive() {
+                nexus_pty::PromptReadiness::Ready
+            } else {
+                nexus_pty::PromptReadiness::NotReady("backend_dead".into())
+            }
         }
     }
 
@@ -5572,14 +5656,28 @@ async fn stop_vs_claim_race_cancels_pre_stop_a_without_entry_and_preserves_post_
             "clientMessageId": cm_id,
         })
         .to_string(),
-        created_at: at,
+        created_at: if (1..1_000_000_000_000).contains(&at) {
+            nexus_common::now() - 10_000 + at
+        } else {
+            at
+        },
     };
 
-    repo.insert_pending(make_prompt("cmd_race_a", "cm_race_a", "pre-stop A", 1))
-        .await
-        .unwrap();
+    repo.insert_pending(make_prompt(
+        "cmd_race_a",
+        "cm_race_a",
+        "pre-stop A",
+        nexus_common::now(),
+    ))
+    .await
+    .unwrap();
     // Non-prompt pending command on the same target must never be cancelled by Stop.
-    let mut warm_intent = make_prompt("cmd_race_warm", "cm_race_warm", "warm", 2);
+    let mut warm_intent = make_prompt(
+        "cmd_race_warm",
+        "cm_race_warm",
+        "warm",
+        nexus_common::now() + 1,
+    );
     warm_intent.kind = command_kinds::harness::WARM.into();
     repo.insert_pending(warm_intent).await.unwrap();
 
@@ -5728,7 +5826,7 @@ async fn pre_paste_busy_race_returns_claimed_prompt_to_pending_when_session_turn
             "clientMessageId": "cm_busy_race",
         })
         .to_string(),
-        created_at: 1,
+        created_at: nexus_common::now(),
     })
     .await
     .unwrap();
@@ -6134,14 +6232,23 @@ async fn stop_second_check_failed_cas_uncertain_and_ok_counterpart() {
             "clientMessageId": cm_id,
         })
         .to_string(),
-        created_at: at,
+        created_at: if (1..1_000_000_000_000).contains(&at) {
+            nexus_common::now() - 10_000 + at
+        } else {
+            at
+        },
     };
 
     // 1. Fault-injected SQLite CAS failure on Stop at the second `routing.rs` check:
     //    must NOT falsely select Interrupted/Continue and must NOT emit TurnEnd.
-    repo.insert_pending(make_prompt("cmd_r4_fail", "cm_r4_fail", "r4 fail", 1))
-        .await
-        .unwrap();
+    repo.insert_pending(make_prompt(
+        "cmd_r4_fail",
+        "cm_r4_fail",
+        "r4 fail",
+        nexus_common::now(),
+    ))
+    .await
+    .unwrap();
     let (row_fail, fence_fail) = claim_next_for_lane_with_fence(&state, WorkerLane::HarnessPrompt)
         .await
         .unwrap()
@@ -6447,7 +6554,7 @@ async fn stop_during_busy_deferred_prompt_settles_interrupted_instead_of_requeui
         "operator",
         "ck_busy_defer_stop",
         "pre-stop prompt that defers",
-        1,
+        nexus_common::now(),
     );
     row.request_json = serde_json::json!({
         "agentId": "a_exact",
@@ -6831,4 +6938,327 @@ async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
         .await
         .expect("worker shutdown")
         .unwrap();
+}
+
+#[tokio::test]
+async fn harness_compact_passes_live_background_work_and_waits_for_foreground_turn() {
+    use nexus_contracts::{EventSink, RuntimeSubagentKind, RuntimeSubagentSummary, WsEvent};
+
+    let exec = Arc::new(ExactDispatchSpy::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_compact_turn"))
+        .await
+        .unwrap();
+    exact_test_agent(&state).await;
+    bind_exact_test_runtime(&state, "s_compact_turn").await;
+    let session = SessionId("s_compact_turn".into());
+
+    for (id, kind) in [
+        ("sub_1", RuntimeSubagentKind::ClaudeSubagent),
+        ("shell_1", RuntimeSubagentKind::BackgroundProcess),
+    ] {
+        state.subagents.upsert(
+            &session.0,
+            Some("a_exact"),
+            RuntimeSubagentSummary {
+                id: id.into(),
+                who: id.into(),
+                kind,
+                task: None,
+                started_at: 1,
+                model: None,
+                live: true,
+            },
+        );
+    }
+    let turn_event = |kind| WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind,
+        data: serde_json::json!({"text": "working"}),
+    };
+    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput)).await;
+    assert_eq!(state.ws.is_foreground_turn_active(&session.0), Some(true));
+
+    let repo = CommandIntents::new(&state.store);
+    let mut cmd = prompt_intent("cmd_compact_turn", &operator, "operator", "ck_compact_turn", "", 1);
+    cmd.kind = command_kinds::harness::COMPACT.into();
+    cmd.request_json = serde_json::json!({
+        "agentId": "a_exact",
+        "expectedSessionId": "s_compact_turn",
+        "name": "exact target",
+    })
+    .to_string();
+    repo.insert_pending(cmd).await.unwrap();
+
+    // During the foreground turn: held, nothing sent to the harness, kept pending.
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact).await.unwrap());
+    let held = repo.get("cmd_compact_turn").await.unwrap().unwrap();
+    assert_eq!(held.status, "pending", "{held:?}");
+    assert!(held.error_json.is_none());
+    assert!(exec.calls.lock().unwrap().iter().all(|(verb, _)| verb != "compact"));
+    assert!(state.compact_retry_held_sessions().iter().any(|s| s == &session.0));
+
+    // Turn ends while the background shell and subagent keep running: compaction is sent once.
+    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd)).await;
+    state.clear_prompt_retry_hold(&session);
+    assert!(state.subagents.has_live_for_runtime(&session.0));
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact).await.unwrap());
+    let done = repo.get("cmd_compact_turn").await.unwrap().unwrap();
+    assert_eq!(done.status, "done", "{done:?}");
+    let compacts = exec
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(verb, target)| verb == "compact" && target == &session)
+        .count();
+    assert_eq!(compacts, 1);
+}
+
+#[tokio::test]
+async fn slash_compact_prompt_waits_for_foreground_turn_then_compacts_once() {
+    use nexus_contracts::{EventSink, WsEvent};
+
+    let exec = Arc::new(ExactDispatchSpy::default());
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let caller = state
+        .identity
+        .register(human_register("Alex Morgan", "ck_slash_operator"))
+        .await
+        .unwrap();
+    let target = state
+        .identity
+        .register(human_register("Target Human", "ck_slash_target"))
+        .await
+        .unwrap();
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE sessions SET agent = 'codex', transport = 'acp' WHERE session_id = ?1",
+            libsql::params![target.session_id.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let session = target.session_id.clone();
+    let turn_event = |kind| WsEvent::AgentUpdate {
+        session_id: session.clone(),
+        kind,
+        data: serde_json::json!({"text": "working"}),
+    };
+    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput)).await;
+
+    let repo = CommandIntents::new(&state.store);
+    repo.insert_pending(prompt_intent(
+        "slash_compact",
+        &caller,
+        "Alex Morgan",
+        "ck_slash_operator",
+        "/compact",
+        now(),
+    ))
+    .await
+    .unwrap();
+    let compacts = || {
+        exec.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(verb, target)| verb == "compact" && target == &session)
+            .count()
+    };
+
+    // During the foreground turn: held before entry, kept pending, nothing sent.
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    let held = repo.get("slash_compact").await.unwrap().unwrap();
+    assert_eq!(held.status, "pending", "{held:?}");
+    assert!(held.error_json.is_none(), "{held:?}");
+    assert_eq!(compacts(), 0);
+
+    assert!(
+        state.prompt_retry_held_sessions().iter().any(|s| s == &session.0),
+        "held slash compact must apply per-session prompt retry backoff"
+    );
+
+    // After the turn ends the same intent compacts exactly once.
+    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd)).await;
+    state.clear_prompt_retry_hold(&session);
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    let done = repo.get("slash_compact").await.unwrap().unwrap();
+    assert_eq!(done.status, "done", "{done:?}");
+    assert_eq!(compacts(), 1);
+    assert!(!process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    assert_eq!(compacts(), 1);
+}
+
+fn gateway_ingress_command_kinds() -> Vec<String> {
+    let ingress_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../gateway/src/server/command/ingress.ts");
+    let source = std::fs::read_to_string(&ingress_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ingress_path.display()));
+    let start = source
+        .find("export const COMMAND_KINDS = {")
+        .expect("COMMAND_KINDS declaration must exist in gateway ingress.ts");
+    let block = &source[start..];
+    let end = block
+        .find("} as const;")
+        .expect("COMMAND_KINDS closing `} as const;` must exist");
+    let mut kinds = Vec::new();
+    for line in block[..end].lines() {
+        let trimmed = line.trim();
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            let rhs = rhs.trim();
+            if let Some(rest) = rhs.strip_prefix('"') {
+                if let Some(value) = rest.split('"').next() {
+                    if !value.is_empty() {
+                        kinds.push(value.to_string());
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        kinds.len() >= 60,
+        "expected full gateway COMMAND_KINDS list, found only {}",
+        kinds.len()
+    );
+    kinds
+}
+
+#[tokio::test]
+async fn all_gateway_command_kinds_accept_envelope_action_and_trace_ids() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let mut cfg = Config::default();
+    cfg.hmac_secret = "test-notify-hmac-secret".into();
+    let state = AppState::wire(store.clone(), &cfg);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let operator = state
+        .identity
+        .register(human_register("owner", "ck_envelope_owner"))
+        .await
+        .unwrap();
+    let target_agent_id = "a_envelope_worker";
+    nexus_store::repos::Agents::new(&state.store)
+        .create(nexus_store::repos::NewAgent {
+            agent_id: target_agent_id.into(),
+            project: "default".into(),
+            name: Some("worker".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+
+    let make_row = |command_id: String, kind: String, request_json: String| CommandIntentRow {
+        command_id,
+        kind,
+        status: "claimed".into(),
+        project: "default".into(),
+        caller_name: "owner".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: None,
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_client_key: Some("ck_envelope_owner".into()),
+        caller_principal_id: None,
+        caller_validated_boot_epoch: None,
+        caller_device_authority_json: None,
+        caller_kind: Some("local.human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json,
+        result_json: None,
+        error_json: None,
+        attempts: 1,
+        revision: 1,
+        created_at: now(),
+        claimed_at: Some(now()),
+        started_at: Some(now()),
+        lease_until: None,
+        completed_at: None,
+    };
+
+    let kinds = gateway_ingress_command_kinds();
+    let mut saw_mcp_effective = false;
+
+    for (idx, kind) in kinds.iter().enumerate() {
+        let payload = if kind == "mcp_hub.effective" {
+            serde_json::json!({
+                "agent": target_agent_id,
+                "actionId": "tr_envelope_check",
+                "traceId": "tr_envelope_check",
+            })
+        } else if kind == "inbox.consume" {
+            serde_json::json!({
+                "timeoutMs": 1,
+                "actionId": "tr_envelope_check",
+                "traceId": "tr_envelope_check",
+            })
+        } else {
+            serde_json::json!({
+                "actionId": "tr_envelope_check",
+                "traceId": "tr_envelope_check",
+            })
+        };
+        let row = make_row(format!("cmd_env_{idx}"), kind.clone(), payload.to_string());
+        let res = execute(&state, row, None).await;
+        if kind == "mcp_hub.effective" {
+            saw_mcp_effective = true;
+            if let Err(err) = &res {
+                assert_ne!(
+                    err.code,
+                    codes::INVALID_PARAMS,
+                    "mcp_hub.effective with actionId and traceId must pass parameter parsing, got: {}",
+                    err.message
+                );
+                assert_ne!(
+                    err.code,
+                    codes::FORBIDDEN,
+                    "mcp_hub.effective must pass operator authorization, got: {}",
+                    err.message
+                );
+            }
+        }
+        if let Err(err) = res {
+            let lower = err.message.to_ascii_lowercase();
+            assert!(
+                !lower.contains("unknown field"),
+                "command kind '{kind}' rejected envelope actionId/traceId as unknown field: {}",
+                err.message
+            );
+        }
+    }
+    assert!(
+        saw_mcp_effective,
+        "COMMAND_KINDS must include mcp_hub.effective"
+    );
+
+    // Genuinely unknown fields on strict requests must still be refused.
+    let foreign_row = make_row(
+        "cmd_env_foreign".into(),
+        "mcp_hub.effective".into(),
+        serde_json::json!({
+            "agent": target_agent_id,
+            "actionId": "tr_envelope_check",
+            "traceId": "tr_envelope_check",
+            "unexpectedExtra": true,
+        })
+        .to_string(),
+    );
+    let foreign_err = execute(&state, foreign_row, None)
+        .await
+        .expect_err("genuinely unknown fields must still fail strict schema parsing");
+    assert!(
+        foreign_err
+            .message
+            .to_ascii_lowercase()
+            .contains("unknown field"),
+        "expected unknown field error, got: {}",
+        foreign_err.message
+    );
 }

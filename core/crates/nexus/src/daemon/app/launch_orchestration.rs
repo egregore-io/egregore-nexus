@@ -7,6 +7,247 @@ fn is_passive_test_program(program: &str) -> bool {
     program == "cat" || cfg!(windows) && program.eq_ignore_ascii_case("cmd.exe")
 }
 
+fn model_refused_error(reason: impl Into<String>) -> nexus_contracts::ContractError {
+    nexus_contracts::ContractError {
+        code: nexus_contracts::codes::INVALID_PARAMS,
+        message: format!("model_refused: {}", reason.into()),
+    }
+}
+
+fn effort_unsupported_error(reason: impl Into<String>) -> nexus_contracts::ContractError {
+    nexus_contracts::ContractError {
+        code: nexus_contracts::codes::INVALID_PARAMS,
+        message: format!("effort_unsupported: {}", reason.into()),
+    }
+}
+
+/// Validate and normalize optional launch `model` and `effort` fields before allocating identity
+/// or spawning any process. Returns `(model, effort)` with trimmed values.
+pub(crate) fn validate_launch_model_and_effort(
+    kind: &str,
+    headless: bool,
+    raw_model: Option<&str>,
+    raw_effort: Option<&str>,
+) -> Result<(Option<String>, Option<String>), nexus_contracts::ContractError> {
+    let model = match raw_model {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 256
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(model_refused_error(
+                    "model must be a non-empty identifier without control characters",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let effort = match raw_effort {
+        Some(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if trimmed.is_empty()
+                || trimmed.len() > 64
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(effort_unsupported_error(
+                    "effort must be a non-empty identifier without whitespace or control characters",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if model.is_none() && effort.is_none() {
+        return Ok((None, None));
+    }
+    if !headless {
+        match kind {
+            "opencode" => {
+                if effort.is_some() {
+                    return Err(effort_unsupported_error(
+                        "headed opencode launch does not support selecting an effort level",
+                    ));
+                }
+            }
+            "agy" => {
+                if effort.is_some() && model.is_none() {
+                    return Err(effort_unsupported_error(
+                        "antigravity requires selecting a model when specifying an effort level at launch",
+                    ));
+                }
+            }
+            "claude" | "codex" => {}
+            other => {
+                if effort.is_some() {
+                    return Err(effort_unsupported_error(format!(
+                        "headed {other} launch does not support selecting an effort level"
+                    )));
+                }
+                if model.is_some() {
+                    return Err(model_refused_error(format!(
+                        "headed {other} launch does not support selecting a model at launch"
+                    )));
+                }
+            }
+        }
+    }
+    Ok((model, effort))
+}
+
+/// Resolve an Antigravity `(model, effort)` pair back to the CLI's native `<model>-<effort>` slug,
+/// checking cached catalog options when available.
+pub(crate) fn resolve_agy_launch_model_slug(
+    nexus_home: &std::path::Path,
+    model: &str,
+    effort: Option<&str>,
+) -> Result<String, nexus_contracts::ContractError> {
+    if let Some(cached) = super::harness_models::cached_models_for_harness(nexus_home, "agy") {
+        if let Some(entry) = cached.iter().find(|m| m.id == model) {
+            if let Some(eff) = effort {
+                if !entry.efforts.is_empty() && !entry.efforts.iter().any(|e| e == eff) {
+                    return Err(effort_unsupported_error(format!(
+                        "effort '{eff}' is not supported by model '{model}' (supported: {})",
+                        entry.efforts.join(", ")
+                    )));
+                }
+                return Ok(format!("{model}-{eff}"));
+            }
+            return Ok(model.to_string());
+        }
+        // Also accept an already-combined `<base>-<effort>` slug if present in the cached catalog.
+        if let Some((base, suffix)) = model.rsplit_once('-') {
+            if let Some(entry) = cached.iter().find(|m| m.id == base) {
+                if entry.efforts.iter().any(|e| e == suffix) {
+                    if let Some(eff) = effort {
+                        if eff != suffix {
+                            if !entry.efforts.iter().any(|e| e == eff) {
+                                return Err(effort_unsupported_error(format!(
+                                    "effort '{eff}' is not supported by model '{base}' (supported: {})",
+                                    entry.efforts.join(", ")
+                                )));
+                            }
+                            return Ok(format!("{base}-{eff}"));
+                        }
+                    }
+                    return Ok(model.to_string());
+                }
+            }
+        }
+    }
+    match effort {
+        Some(eff) => {
+            if model.ends_with(&format!("-{eff}")) {
+                Ok(model.to_string())
+            } else {
+                Ok(format!("{model}-{eff}"))
+            }
+        }
+        None => Ok(model.to_string()),
+    }
+}
+
+fn find_acp_config_option<'a>(
+    state: &'a serde_json::Value,
+    categories: &[&str],
+    ids: &[&str],
+) -> Option<&'a serde_json::Value> {
+    let opts = state
+        .get("session")
+        .and_then(|s| s.get("configOptions"))
+        .and_then(serde_json::Value::as_array)?;
+    opts.iter().find(|opt| {
+        let cat = opt
+            .get("category")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let id = opt
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        categories.iter().any(|c| *c == cat) || ids.iter().any(|i| *i == id)
+    })
+}
+
+fn acp_config_option_values(opt: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(options) = opt.get("options").and_then(serde_json::Value::as_array) else {
+        return out;
+    };
+    for entry in options {
+        if let Some(val) = entry
+            .get("value")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            out.push(val.to_string());
+        } else if let Some(group_opts) = entry.get("options").and_then(serde_json::Value::as_array)
+        {
+            for sub in group_opts {
+                if let Some(val) = sub
+                    .get("value")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    out.push(val.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the exact `agy` model config value against the ACP-advertised model slugs.
+///
+/// Returns `(target_value, effort_consumed_by_model)`. When `effort` is requested and
+/// `candidate_slug` is not advertised, but ACP advertises `<requested_model>-<effort>` variants,
+/// returns `effort_unsupported:` rather than misclassifying the error as `model_refused:`.
+pub(crate) fn resolve_agy_advertised_model_value(
+    requested_model: &str,
+    effort: Option<&str>,
+    candidate_slug: &str,
+    advertised: &[String],
+) -> Result<(String, bool), nexus_contracts::ContractError> {
+    if let Some(req_effort) = effort {
+        if advertised.is_empty() {
+            return Ok((candidate_slug.to_string(), true));
+        }
+        if let Some(exact) = advertised
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(candidate_slug))
+        {
+            return Ok((exact.clone(), true));
+        }
+        let prefix = format!("{requested_model}-");
+        let matching_efforts: Vec<String> = advertised
+            .iter()
+            .filter_map(|v| {
+                if v.len() > prefix.len()
+                    && v[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                {
+                    Some(v[prefix.len()..].to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !matching_efforts.is_empty() {
+            return Err(effort_unsupported_error(format!(
+                "effort '{req_effort}' is not supported for agy model '{requested_model}' (supported: {})",
+                matching_efforts.join(", ")
+            )));
+        }
+    }
+    Ok((requested_model.to_string(), false))
+}
+
 impl AppState {
     async fn apply_optional_launch_config_for_row(
         &self,
@@ -33,6 +274,215 @@ impl AppState {
         Ok(Some(guard))
     }
 
+    /// Apply optional launch-time `model` and `effort` overrides on a newly opened ACP session
+    /// before delivering any initial prompt. Refuses with `model_refused:` or
+    /// `effort_unsupported:` (`INVALID_PARAMS`) if the harness does not support or rejects either.
+    pub(super) async fn apply_acp_launch_model_and_effort(
+        &self,
+        session: &SessionId,
+        kind: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), nexus_contracts::ContractError> {
+        let mut effort_consumed_by_model = false;
+        let state = self
+            .agent
+            .acp_state(session)
+            .await
+            .unwrap_or_else(|_| serde_json::json!({}));
+
+        if let Some(requested_model) = model {
+            let model_opt = find_acp_config_option(&state, &["model"], &["model"]);
+            let target_value = if kind == "agy" {
+                let candidate_slug = resolve_agy_launch_model_slug(
+                    std::path::Path::new(&self.nexus_home),
+                    requested_model,
+                    effort,
+                )?;
+                let advertised = model_opt.map(acp_config_option_values).unwrap_or_default();
+                let (resolved, consumed_effort) = resolve_agy_advertised_model_value(
+                    requested_model,
+                    effort,
+                    &candidate_slug,
+                    &advertised,
+                )?;
+                effort_consumed_by_model = consumed_effort;
+                resolved
+            } else {
+                requested_model.to_string()
+            };
+
+            if let Some(opt) = model_opt {
+                let config_id = opt
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("model");
+                let advertised = acp_config_option_values(opt);
+                if !advertised.is_empty() && !advertised.iter().any(|v| v == &target_value) {
+                    return Err(model_refused_error(format!(
+                        "model '{requested_model}' is not available on {kind}"
+                    )));
+                }
+                self.agent
+                    .acp_call(
+                        session,
+                        "session/set_config_option",
+                        serde_json::json!({
+                            "sessionId": session.0,
+                            "configId": config_id,
+                            "value": target_value,
+                        }),
+                    )
+                    .await
+                    .map_err(|err| {
+                        model_refused_error(format!(
+                            "{kind} rejected model '{requested_model}': {}",
+                            err.message
+                        ))
+                    })?;
+            } else {
+                return Err(model_refused_error(format!(
+                    "{kind} ACP session does not support selecting a model at launch"
+                )));
+            }
+            if kind == "codex" {
+                let _ = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                    .set_explicit_model(session, Some(&target_value))
+                    .await;
+            }
+        }
+
+        if let Some(requested_effort) = effort {
+            if !effort_consumed_by_model {
+                let refreshed_state = self
+                    .agent
+                    .acp_state(session)
+                    .await
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                let Some(effort_opt) = find_acp_config_option(
+                    &refreshed_state,
+                    &["thought_level", "reasoning_effort", "effort"],
+                    &["reasoning_effort", "thought_level", "effort", "variant"],
+                ) else {
+                    return Err(effort_unsupported_error(format!(
+                        "{kind} does not support selecting an effort level for this model"
+                    )));
+                };
+                let config_id = effort_opt
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("reasoning_effort");
+                let advertised = acp_config_option_values(effort_opt);
+                if !advertised.is_empty()
+                    && !advertised
+                        .iter()
+                        .any(|v| v.eq_ignore_ascii_case(requested_effort))
+                {
+                    return Err(effort_unsupported_error(format!(
+                        "effort '{requested_effort}' is not supported for this model (supported: {})",
+                        advertised.join(", ")
+                    )));
+                }
+                let exact_value = advertised
+                    .iter()
+                    .find(|v| v.eq_ignore_ascii_case(requested_effort))
+                    .map(String::as_str)
+                    .unwrap_or(requested_effort);
+                self.agent
+                    .acp_call(
+                        session,
+                        "session/set_config_option",
+                        serde_json::json!({
+                            "sessionId": session.0,
+                            "configId": config_id,
+                            "value": exact_value,
+                        }),
+                    )
+                    .await
+                    .map_err(|err| {
+                        effort_unsupported_error(format!(
+                            "{kind} rejected effort '{requested_effort}': {}",
+                            err.message
+                        ))
+                    })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Purge a newly-minted launch reservation (`a_<session_id>`) when ACP launch-time model or
+    /// effort selection is refused, leaving no empty offline agent behind.
+    async fn purge_failed_fresh_launch_reservation(&self, registered: &RegisteredRuntime) {
+        if registered.agent_id != format!("a_{}", registered.session.0) {
+            return;
+        }
+        let _lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&registered.agent_id), &registered.session)
+            .await;
+        let transition = Arc::new(self.store.lock_presence_transition().await);
+        let Ok(Some(mut row)) = Sessions::new(&self.store)
+            .find_by_session_id(&registered.session)
+            .await
+        else {
+            return;
+        };
+        if row.agent_id.as_deref() != Some(registered.agent_id.as_str()) {
+            return;
+        }
+        let other_sessions: i64 = match self
+            .store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM sessions WHERE agent_id = ?1 AND session_id != ?2",
+                (registered.agent_id.as_str(), registered.session.0.as_str()),
+            )
+            .await
+        {
+            Ok(mut rows) => match rows.next().await {
+                Ok(Some(r)) => r.get::<i64>(0).unwrap_or(1),
+                _ => 1,
+            },
+            Err(_) => 1,
+        };
+        if other_sessions != 0 {
+            return;
+        }
+        let other_runtimes: i64 = match self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM agent_runtimes WHERE agent_id = ?1 AND runtime_id != ?2",
+                (registered.agent_id.as_str(), registered.session.0.as_str()),
+            )
+            .await
+        {
+            Ok(mut rows) => match rows.next().await {
+                Ok(Some(r)) => r.get::<i64>(0).unwrap_or(1),
+                _ => 1,
+            },
+            Err(_) => 1,
+        };
+        if other_runtimes != 0 {
+            return;
+        }
+        let _ = self
+            .release_native_session_bindings(&registered.session)
+            .await;
+        let _ = NativeThreadBindings::new(&self.store)
+            .delete_for_agent(&registered.agent_id)
+            .await;
+        row.harness_session_id = None;
+        let _ = self
+            .presence
+            .purge_selected(row, Some(registered.agent_id.clone()), transition)
+            .await;
+        let _ = nexus_common::remove_launch_config_snapshot(
+            std::path::Path::new(&self.nexus_home),
+            &registered.session,
+        );
+    }
+
     /// Prepare a `nexus-proxy` route and append the harness-specific proxy env overrides for a
     /// headless ACP session according to the unified routing policy (`D-114a` / `T-1602`).
     pub(super) async fn prepare_headless_proxy_env(
@@ -52,6 +502,67 @@ impl AppState {
     /// `model_provider` (e.g. `"openai"`), preserves that `MODEL_PROVIDER` so Codex does not
     /// refuse `thread/resume` with a provider-change error while still routing new and
     /// `nexus_proxy` threads through `MODEL_PROVIDER=nexus_proxy`.
+    /// Read whether proxy routing is enabled for `agent_id` on its OWN selected proxy slot
+    /// (`Legacy` by default or `Generic`), combining that slot's global lifecycle with the
+    /// durable per-agent `proxyEnabled` switch.
+    pub(crate) async fn agent_proxy_enabled(&self, agent_id: &str) -> bool {
+        crate::daemon::account_launch::resolve_agent_proxy_slot_enabled(
+            &self.store,
+            agent_id,
+            &self.proxy_lifecycle,
+            &self.generic_proxy_lifecycle,
+        )
+        .await
+        .1
+    }
+
+    /// If `agent_id`'s selected proxy slot is currently in its bounded recovery window
+    /// (`0, 0.5, 1, 2, 4, 8s`), wait event-driven until it settles to `On`, `Degraded`, or `Off`
+    /// so launches during transient recovery wait instead of immediately failing or falling back.
+    pub(crate) async fn wait_for_agent_proxy_settled(
+        &self,
+        agent_id: &str,
+    ) -> (
+        crate::daemon::proxy_control::lifecycle::ProxySlot,
+        crate::daemon::proxy_control::lifecycle::ProxyMode,
+    ) {
+        let slot =
+            crate::daemon::account_launch::agent_proxy_choice_in_store(&self.store, agent_id).await;
+        let lifecycle = self.proxy_lifecycle_for(slot);
+        let mode = if lifecycle.is_supervised()
+            && lifecycle.mode() == crate::daemon::proxy_control::lifecycle::ProxyMode::Recovering
+        {
+            lifecycle
+                .wait_until_settled(std::time::Duration::from_secs(16))
+                .await
+        } else {
+            lifecycle.mode()
+        };
+        (slot, mode)
+    }
+
+    /// Resolve whether proxy routing should be attempted for `(agent_id, harness)` on its own
+    /// slot, waiting while that slot recovers, and fail closed when proxy off/unavailable
+    /// conflicts with an attached account that requires the proxy.
+    pub(crate) async fn resolve_and_validate_agent_proxy_enabled(
+        &self,
+        agent_id: &str,
+        harness: &str,
+    ) -> Result<bool, nexus_contracts::ContractError> {
+        let _ = self.wait_for_agent_proxy_settled(agent_id).await;
+        let enabled = self.agent_proxy_enabled(agent_id).await;
+        if !enabled {
+            crate::daemon::account_launch::validate_agent_proxy_disable_allowed(
+                &self.store,
+                agent_id,
+                Some(harness),
+            )
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        }
+        Ok(enabled)
+    }
+
     pub(super) async fn prepare_headless_proxy_env_with_resume_key(
         &self,
         kind: &HarnessId,
@@ -60,15 +571,19 @@ impl AppState {
         env: &mut Vec<(String, String)>,
         resume_key: Option<&str>,
     ) -> Result<bool, nexus_contracts::ContractError> {
+        let agent_proxy_enabled = self
+            .resolve_and_validate_agent_proxy_enabled(agent_id, kind.as_str())
+            .await?;
         let Some(supervisor) = self.pty.as_ref() else {
             return Ok(false);
         };
         match kind.as_str() {
             "agy" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "agy",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
                             self, agent_id, &session.0, &session.0,
@@ -86,10 +601,11 @@ impl AppState {
                 Ok(true)
             }
             "claude" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "claude",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
                             self, agent_id, &session.0, &session.0,
@@ -107,10 +623,11 @@ impl AppState {
                 Ok(true)
             }
             "codex" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "codex",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
                             self, agent_id, &session.0, &session.0,
@@ -203,6 +720,7 @@ impl AppState {
                                     error = %err,
                                     "failed to migrate legacy Codex thread to nexus_proxy; refusing silent direct fallback"
                                 );
+                                self.clear_session_proxy_slot(session);
                                 self.delivery_confirmation
                                     .set_session_proxy_routed(&session.0, false);
                                 return Err(nexus_contracts::ContractError {
@@ -238,6 +756,7 @@ impl AppState {
                         }
                         Err(err) => {
                             let _ = route.retire().await;
+                            self.clear_session_proxy_slot(session);
                             self.delivery_confirmation
                                 .set_session_proxy_routed(&session.0, false);
                             return Err(nexus_contracts::ContractError {
@@ -255,7 +774,11 @@ impl AppState {
                     )
                 {
                     let _ = route.retire().await;
-                    if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
+                    self.clear_session_proxy_slot(session);
+                    if crate::daemon::proxy_control::policy::is_strict_proxy_route_for_agent(
+                        "codex",
+                        agent_proxy_enabled,
+                    ) {
                         return Err(nexus_contracts::ContractError {
                             code: -32004,
                             message: format!("proxy_unavailable: {err}"),
@@ -274,10 +797,11 @@ impl AppState {
                 Ok(true)
             }
             "opencode" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "opencode",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
                             self, agent_id, &session.0, &session.0,
@@ -295,10 +819,11 @@ impl AppState {
                 Ok(true)
             }
             "hermes" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "hermes",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
                             self, agent_id, &session.0, &session.0,
@@ -429,6 +954,14 @@ impl AppState {
                 message: "harness launch arguments require a headed launch".into(),
             });
         }
+        let (validated_model, validated_effort) = validate_launch_model_and_effort(
+            req.kind.as_str(),
+            req.headless,
+            req.model.as_deref(),
+            req.effort.as_deref(),
+        )?;
+        req.model = validated_model;
+        req.effort = validated_effort;
         let requested_native_key = harness_registry_by_id(&req.kind)
             .requested_native_resume_key(&req.harness_args)
             .map_err(|error| NexusError::Invalid(error.to_string()).to_contract_error())?;
@@ -760,6 +1293,32 @@ impl AppState {
                 return Err(error);
             }
         };
+        let launch_phase_start = std::time::Instant::now();
+        let open_started = std::time::Instant::now();
+        // Keep the freshly registered runtime's heartbeat alive while a slow ACP harness
+        // completes initialize + session/new, so the presence reconciler cannot retire the
+        // in-flight runtime row before `open_initial_session_for_with_mcp_hub` finishes.
+        struct LaunchHeartbeatGuard(tokio::task::JoinHandle<()>);
+        impl Drop for LaunchHeartbeatGuard {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let heartbeat_interval_ms = (self.heartbeat_ttl_ms.max(150) / 3).clamp(50, 15_000) as u64;
+        let heartbeat_store = self.store.clone();
+        let heartbeat_session = session.clone();
+        let _launch_heartbeat_guard = LaunchHeartbeatGuard(tokio::spawn(async move {
+            let mut ticker =
+                tokio::time::interval(std::time::Duration::from_millis(heartbeat_interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let _ = Sessions::new(&heartbeat_store)
+                    .touch_heartbeat(&heartbeat_session)
+                    .await;
+            }
+        }));
         let opened = match committed {
             Ok(()) => {
                 agent
@@ -780,6 +1339,8 @@ impl AppState {
             }
             Err(error) => Err(error),
         };
+        drop(_launch_heartbeat_guard);
+        let open_session_ms = open_started.elapsed().as_millis() as u64;
         let process_ledger = match opened {
             Ok(nexus_agent::service::InitialLaunchOpen::AwaitingAuthentication(pending)) => {
                 let lease = self
@@ -842,8 +1403,18 @@ impl AppState {
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
                         .await;
+                }
+                if req.initial_prompt.is_some()
+                    || Self::is_launch_reservation_rollback_error(&error)
+                {
                     self.fail_initial_prompt_runtime(&registered).await;
                 }
+                self.rollback_new_launch_reservation_if_refused(
+                    &registered,
+                    identity.created_new_agent,
+                    &error,
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -871,23 +1442,109 @@ impl AppState {
             }
         }
 
-        if let Some(prepared) = prepared_initial_prompt {
+        let model_apply_ms = if req.model.is_some() || req.effort.is_some() {
+            let model_started = std::time::Instant::now();
             if let Err(error) = self
-                .deliver_prepared_initial_prompt(&registered, prepared, &mut admission_fence)
+                .apply_acp_launch_model_and_effort(
+                    &session,
+                    req.kind.as_str(),
+                    req.model.as_deref(),
+                    req.effort.as_deref(),
+                )
+                .await
+            {
+                if headless_proxy_attached {
+                    self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                        .await;
+                }
+                hub_guard.revoke_now().await;
+                if req.initial_prompt.is_some() {
+                    self.mark_initial_prompt_failed(&registered, &error.message)
+                        .await;
+                }
+                self.fail_initial_prompt_runtime(&registered).await;
+                self.purge_failed_fresh_launch_reservation(&registered).await;
+                return Err(error);
+            }
+            model_started.elapsed().as_millis() as u64
+        } else {
+            0
+        };
+
+        let prompt_handoff_ms = if let Some(prepared) = prepared_initial_prompt {
+            let ring_cb: Option<Arc<dyn Fn() + Send + Sync>> = self.loop_wiring.as_ref().map(|w| {
+                let w = w.clone();
+                let sid = registered.session.clone();
+                Arc::new(move || w.ring(&sid)) as Arc<dyn Fn() + Send + Sync>
+            });
+            let bus_hold = agent.arm_initial_prompt_bus_hold(
+                &registered.session,
+                self.initial_prompt_bus_hold_timeout(),
+                ring_cb,
+            );
+            // Start the per-agent event loop BEFORE handing over the first prompt so live
+            // presence, streaming, and delivery wiring are already active when Turn 1 begins.
+            // The bounded RAII `bus_hold` prevents concurrent bus mail from overtaking Turn 1
+            // during the brief handover window, and always releases on acceptance, failure,
+            // cancellation, or timeout.
+            if let Err(error) = self
+                .wake_registered_runtime_if_admitted(&registered, admission_fence)
+                .await
+            {
+                hub_guard.revoke_now().await;
+                self.mark_initial_prompt_failed(&registered, &error.message)
+                    .await;
+                self.fail_initial_prompt_runtime(&registered).await;
+                bus_hold.release_without_ring();
+                return Err(error);
+            }
+            let prompt_started = std::time::Instant::now();
+            if let Err(error) = self
+                .deliver_prepared_initial_prompt_for_acceptance(
+                    &registered,
+                    prepared,
+                    &mut admission_fence,
+                )
                 .await
             {
                 hub_guard.revoke_now().await;
                 self.fail_initial_prompt_runtime(&registered).await;
+                bus_hold.release_without_ring();
+                self.rollback_new_launch_reservation_if_refused(
+                    &registered,
+                    identity.created_new_agent,
+                    &error,
+                )
+                .await;
                 return Err(error);
             }
-        }
-        if let Err(error) = self
-            .wake_registered_runtime_if_admitted(&registered, admission_fence)
-            .await
-        {
-            hub_guard.revoke_now().await;
-            return Err(error);
-        }
+            // Turn 1 now holds `active_turns` + `turn_lock`; release the pre-handover hold and
+            // wake the EventLoop so any queued bus mail waits behind Turn 1 cleanly.
+            bus_hold.release_and_ring();
+            prompt_started.elapsed().as_millis() as u64
+        } else {
+            if let Err(error) = self
+                .wake_registered_runtime_if_admitted(&registered, admission_fence)
+                .await
+            {
+                hub_guard.revoke_now().await;
+                return Err(error);
+            }
+            0
+        };
+
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.launch.phases",
+            outcome = "ok",
+            session_id = %session,
+            harness = %req.kind,
+            open_session_ms,
+            model_apply_ms,
+            prompt_handoff_ms,
+            total_ms = launch_phase_start.elapsed().as_millis() as u64,
+            "headless ACP launch phase timings"
+        );
 
         self.kick_setup_monitor();
         let result = self
@@ -1065,13 +1722,70 @@ impl AppState {
             .chain(launch_spec.extra_args.iter().cloned())
             .collect();
         // T-1234: the agent's default approval mode, unless the tail chose one explicitly.
-        let effective_harness_args = self
+        let mut effective_harness_args = self
             .launch_tail_with_default_mode(
                 Some(identity.agent_id.as_str()),
                 req.kind.as_str(),
                 &effective_harness_args,
             )
             .await;
+        let codex_launch_model = if req.kind.as_str() == "codex" {
+            req.model.clone()
+        } else {
+            None
+        };
+        if req.model.is_some() || req.effort.is_some() {
+            match req.kind.as_str() {
+                "opencode" => {
+                    if let Some(model) = req.model.as_deref() {
+                        if !effective_harness_args
+                            .iter()
+                            .any(|a| a == "--model" || a == "-m")
+                        {
+                            effective_harness_args.push("--model".into());
+                            effective_harness_args.push(model.to_string());
+                        }
+                    }
+                }
+                "claude" => {
+                    if let Some(model) = req.model.as_deref() {
+                        if !effective_harness_args.iter().any(|a| a == "--model") {
+                            effective_harness_args.push("--model".into());
+                            effective_harness_args.push(model.to_string());
+                        }
+                    }
+                    if let Some(effort) = req.effort.as_deref() {
+                        if !effective_harness_args.iter().any(|a| a == "--effort") {
+                            effective_harness_args.push("--effort".into());
+                            effective_harness_args.push(effort.to_string());
+                        }
+                    }
+                }
+                "codex" => {
+                    if let Some(effort) = req.effort.as_deref() {
+                        effective_harness_args.push("-c".into());
+                        effective_harness_args.push(format!(
+                            "model_reasoning_effort={}",
+                            serde_json::to_string(effort).unwrap_or_else(|_| format!("\"{effort}\""))
+                        ));
+                    }
+                }
+                "agy" => {
+                    if let Some(model) = req.model.as_deref() {
+                        let slug = resolve_agy_launch_model_slug(
+                            std::path::Path::new(&self.nexus_home),
+                            model,
+                            req.effort.as_deref(),
+                        )?;
+                        if !effective_harness_args.iter().any(|a| a == "--model") {
+                            effective_harness_args.push("--model".into());
+                            effective_harness_args.push(slug);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if req.initial_prompt.is_some()
             && (claude_resume_session_id(&req.harness_args).is_some()
@@ -1223,10 +1937,26 @@ impl AppState {
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut codex_proxy_attached = false;
-            match crate::daemon::proxy_control::policy::try_prepare_route(
+            let codex_proxy_enabled = match self
+                .resolve_and_validate_agent_proxy_enabled(&identity.agent_id, "codex")
+                .await
+            {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    if initial_prompt.is_some() {
+                        self.mark_initial_prompt_failed(&registered, &error.message)
+                            .await;
+                    }
+                    self.fail_initial_prompt_runtime(&registered).await;
+                    return Err(error);
+                }
+            };
+            match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                 "codex",
                 &identity.agent_id,
                 &session.0,
+                codex_proxy_enabled,
                 || {
                     crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
                         self,
@@ -1265,7 +1995,7 @@ impl AppState {
                     size,
                     events,
                     default_codex,
-                    None,
+                    codex_launch_model,
                     &state_dir,
                     req.resume.clone(),
                     Vec::new(),
@@ -1312,6 +2042,12 @@ impl AppState {
                 if session_cleanup {
                     self.fail_initial_prompt_runtime(&registered).await;
                 }
+                self.rollback_new_launch_reservation_if_refused(
+                    &registered,
+                    identity.created_new_agent,
+                    &error,
+                )
+                .await;
                 return Err(error);
             }
             self.kick_setup_monitor();
@@ -1419,10 +2155,26 @@ impl AppState {
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut opencode_proxy_attached = false;
-            match crate::daemon::proxy_control::policy::try_prepare_route(
+            let opencode_proxy_enabled = match self
+                .resolve_and_validate_agent_proxy_enabled(&identity.agent_id, "opencode")
+                .await
+            {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    if req.initial_prompt.is_some() {
+                        self.mark_initial_prompt_failed(&registered, &error.message)
+                            .await;
+                    }
+                    self.fail_initial_prompt_runtime(&registered).await;
+                    return Err(error);
+                }
+            };
+            match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                 "opencode",
                 &identity.agent_id,
                 &session.0,
+                opencode_proxy_enabled,
                 || {
                     crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
                         self,
@@ -1484,6 +2236,12 @@ impl AppState {
                         .await;
                 }
                 self.fail_initial_prompt_runtime(&registered).await;
+                self.rollback_new_launch_reservation_if_refused(
+                    &registered,
+                    identity.created_new_agent,
+                    &error,
+                )
+                .await;
                 return Err(error);
             }
             if let Some(prepared) = prepared {
@@ -1493,6 +2251,12 @@ impl AppState {
                 {
                     hub_guard.revoke_now().await;
                     self.fail_initial_prompt_runtime(&registered).await;
+                    self.rollback_new_launch_reservation_if_refused(
+                        &registered,
+                        identity.created_new_agent,
+                        &error,
+                    )
+                    .await;
                     return Err(error);
                 }
             }
@@ -1651,11 +2415,27 @@ impl AppState {
             let mut codex_proxy_attached = false;
             let mut hermes_proxy_attached = false;
             let mut pi_proxy_attached = false;
+            let headed_proxy_enabled = match self
+                .resolve_and_validate_agent_proxy_enabled(&identity.agent_id, req.kind.as_str())
+                .await
+            {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    if let Some((registered, _)) = &registered {
+                        self.mark_initial_prompt_failed(registered, &error.message)
+                            .await;
+                        self.fail_initial_prompt_runtime(registered).await;
+                    }
+                    return Err(error);
+                }
+            };
             if req.kind.as_str() == "claude" {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "claude",
                     &identity.agent_id,
                     &session.0,
+                    headed_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
                             self,
@@ -1684,10 +2464,11 @@ impl AppState {
                 }
             }
             if req.kind.as_str() == "agy" {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "agy",
                     &identity.agent_id,
                     &session.0,
+                    headed_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
                             self,
@@ -1716,10 +2497,11 @@ impl AppState {
                 }
             }
             if req.kind.as_str() == "codex" {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "codex",
                     &identity.agent_id,
                     &session.0,
+                    headed_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
                             self,
@@ -1748,10 +2530,11 @@ impl AppState {
                 }
             }
             if req.kind.as_str() == "hermes" {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "hermes",
                     &identity.agent_id,
                     &session.0,
+                    headed_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
                             self,
@@ -1780,10 +2563,11 @@ impl AppState {
                 }
             }
             if req.kind.as_str() == "pi" {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "pi",
                     &identity.agent_id,
                     &session.0,
+                    headed_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
                             self,
@@ -1920,6 +2704,12 @@ impl AppState {
                 {
                     hub_guard.revoke_now().await;
                     self.fail_initial_prompt_runtime(&registered).await;
+                    self.rollback_new_launch_reservation_if_refused(
+                        &registered,
+                        identity.created_new_agent,
+                        &error,
+                    )
+                    .await;
                     return Err(error);
                 }
             }

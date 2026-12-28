@@ -99,7 +99,7 @@ it("rereads bearer revocation and expiry on every invocation", async () => {
   f.setClock(f.bearer.expiresAt);
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
   f.setClock(10_000);
-  await f.db.execute({ sql: "UPDATE credentials SET revoked_at=1 WHERE credential_id=?", args: [f.bearer.tokenId] });
+  await f.db.execute({ sql: "UPDATE gateway_credentials SET revoked_at=1 WHERE credential_id=?", args: [f.bearer.tokenId] });
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
 });
 
@@ -107,7 +107,7 @@ it("rereads removed human sessions without interpreting them as local operator",
   const f = await fixture("local");
   const request = headers(`nexus_human=${f.human.cookieToken}`);
   expect(await resolveGatewayCaller(request, f.deps, strict)).toMatchObject({ caller: { credentialFacet: "human" } });
-  await f.db.execute("DELETE FROM human_session");
+  await f.db.execute("DELETE FROM gateway_human_session");
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
   // Even non-strict reads fail closed without an ambient local operator fallback.
   expect(await resolveGatewayCaller(request, f.deps, { rejectInvalidExplicit: false, requireIdentity: false })).toEqual({ caller: undefined });

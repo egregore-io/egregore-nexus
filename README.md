@@ -23,7 +23,9 @@ with per-lane policy, durable audit and fail-closed lifecycle handling.
 
 Owners can [open Egregore Lens on a phone](./docs/getting-started.md#lens-on-a-phone)
 at `/lens/` on their existing Nexus Remote Access URL. Connection keepalives
-do not extend the owner's sign-in.
+do not extend the owner's sign-in. Paired devices can [access the Lens store](docs/rest-api.md#lens-store-batches) within their granted scopes.
+
+Lens discussions can store [ordered attachment references](docs/rest-api.md#lens-entry-attachments) alongside their entries.
 
 Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
 for reconnect repainting and synchronized terminal updates.
@@ -314,6 +316,8 @@ controlled cutover. See [shared browser MCPs](docs/shared-browser-mcp.md).
 **Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and can expose
 [opt-in ACP channels for supported headed sessions](docs/rest-api.md#headed-terminal-structured-bridge-source-only-text--broker-approval-profile).
 It exposes MCP for agent tools and routes messages between agents rather than replacing their harness protocols.
+
+Lens clients can commit [multiple rows in one guarded batch](docs/rest-api.md#lens-store-batches).
 
 **Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. Clients can [read recent DM timestamps](docs/rest-api.md) without loading conversation text. See [Architecture](docs/architecture.md).
 

@@ -70,6 +70,7 @@ fn notify_target_prefixes_and_stdin_build_the_daemon_request() {
                 idempotency_key: None,
                 message: None,
                 stdin: true,
+                quiet: false,
             },
             Cursor::new("callback payload"),
         )

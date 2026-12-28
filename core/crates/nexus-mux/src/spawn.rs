@@ -203,6 +203,8 @@ pub async fn spawn_detached_mux_host(
         args: req.args.clone(),
         env: req.env.clone(),
         env_remove: req.env_remove.clone(),
+        ctrl_c_rule: crate::host::ViewerCtrlCRule::PassThrough,
+        clear_input_bytes: None,
     };
 
     let spec_path = dir.join(format!(".launch-{safe}-{}-{nonce}.json", std::process::id()));

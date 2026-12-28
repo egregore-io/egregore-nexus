@@ -1521,3 +1521,577 @@ async fn concurrent_daemon_store_write_batches_and_plugin_writes_have_zero_busy_
         .expect("count gateway rows");
     assert_eq!(gw_res.rows[0][0], json!(101));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sequential_reads_reuse_bounded_pool_and_close_on_shutdown() {
+    let dir = TempDir::new("read-pool-reuse");
+    let db_path = dir.path().join("nexus.db");
+    let _daemon = DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .expect("open daemon store");
+    let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+    let tok = engine
+        .issue_credential(PluginDbPolicy {
+            plugin_id: "gateway".into(),
+            prefix: "gateway_".into(),
+            tier: PluginStorageTier::Privileged,
+            derived_read_tables: HashSet::new(),
+            derived_read_view_prefixes: HashMap::new(),
+            in_migration_hook: false,
+            budget_override: None,
+            read_deadline_ms: None,
+        })
+        .expect("issue gateway credential");
+
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "CREATE TABLE gateway_pool_items (id INTEGER PRIMARY KEY, label TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .expect("create table");
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "INSERT INTO gateway_pool_items (id, label) VALUES (1, 'ready')",
+                vec![],
+            ),
+        )
+        .await
+        .expect("seed row");
+
+    for _ in 0..200 {
+        let res = engine
+            .plugin_query(
+                &tok,
+                SqlStatement::new("SELECT label FROM gateway_pool_items WHERE id = 1", vec![]),
+                None,
+            )
+            .await
+            .expect("pooled read");
+        assert_eq!(res.rows[0][0], json!("ready"));
+    }
+
+    let opened = engine.read_connections_opened();
+    assert!(
+        opened >= 1 && opened <= 16,
+        "200 sequential reads must open at most 16 connections (opened {opened})"
+    );
+    assert_eq!(opened, 1, "sequential reads should reuse one pooled connection");
+    assert!(engine.idle_read_connections() <= 16);
+    assert_eq!(engine.idle_read_connections(), 1);
+
+    engine.shutdown_read_pool();
+    assert_eq!(
+        engine.idle_read_connections(),
+        0,
+        "shutdown_read_pool must close all idle handles immediately"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_read_pool_isolates_per_plugin_rights_and_denial_attribution() {
+    let dir = TempDir::new("read-pool-isolation");
+    let db_path = dir.path().join("nexus.db");
+    let _daemon = DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .expect("open daemon store");
+    let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+
+    let tok_alpha = engine
+        .issue_credential(make_policy("alpha", "alpha_"))
+        .expect("issue alpha");
+    let tok_beta = engine
+        .issue_credential(make_policy("beta", "beta_"))
+        .expect("issue beta");
+
+    engine
+        .plugin_execute(
+            &tok_alpha,
+            SqlStatement::new(
+                "CREATE TABLE alpha_secrets (id INTEGER PRIMARY KEY, secret TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .expect("create alpha table");
+    engine
+        .plugin_execute(
+            &tok_alpha,
+            SqlStatement::new(
+                "INSERT INTO alpha_secrets (id, secret) VALUES (1, 'alpha-only')",
+                vec![],
+            ),
+        )
+        .await
+        .expect("insert alpha row");
+    engine
+        .plugin_execute(
+            &tok_beta,
+            SqlStatement::new(
+                "CREATE TABLE beta_notes (id INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .expect("create beta table");
+    engine
+        .plugin_execute(
+            &tok_beta,
+            SqlStatement::new(
+                "INSERT INTO beta_notes (id, note) VALUES (1, 'beta-only')",
+                vec![],
+            ),
+        )
+        .await
+        .expect("insert beta row");
+
+    // Alpha populates one pooled read connection.
+    let alpha_ok = engine
+        .plugin_query(
+            &tok_alpha,
+            SqlStatement::new("SELECT secret FROM alpha_secrets", vec![]),
+            None,
+        )
+        .await
+        .expect("alpha reads own table");
+    assert_eq!(alpha_ok.rows[0][0], json!("alpha-only"));
+    assert_eq!(engine.read_connections_opened(), 1);
+    assert_eq!(engine.idle_read_connections(), 1);
+
+    // Beta reuses that exact pooled connection and MUST still be denied access to alpha_secrets.
+    let beta_denied = engine
+        .plugin_query(
+            &tok_beta,
+            SqlStatement::new("SELECT secret FROM alpha_secrets", vec![]),
+            None,
+        )
+        .await
+        .expect_err("beta must not inherit alpha authorizer rights on pooled connection");
+    assert!(
+        matches!(beta_denied, PluginDbError::AuthorizerDenied { .. }),
+        "expected AuthorizerDenied, got {beta_denied:?}"
+    );
+    assert_eq!(
+        engine.read_connections_opened(),
+        1,
+        "beta should have checked out alpha's idle pooled connection"
+    );
+    assert_eq!(
+        engine.idle_read_connections(),
+        0,
+        "failed query must drop the pooled connection instead of retaining it"
+    );
+
+    let denials = engine.recent_denials();
+    assert!(!denials.is_empty());
+    assert!(
+        denials.iter().all(|d| d.plugin_id == "beta"),
+        "denials must be attributed strictly to beta, got {denials:?}"
+    );
+
+    // Beta reads its own table (opens a fresh connection), then alpha reuses it and is denied beta_notes.
+    let beta_ok = engine
+        .plugin_query(
+            &tok_beta,
+            SqlStatement::new("SELECT note FROM beta_notes", vec![]),
+            None,
+        )
+        .await
+        .expect("beta reads own table");
+    assert_eq!(beta_ok.rows[0][0], json!("beta-only"));
+    assert_eq!(engine.read_connections_opened(), 2);
+    assert_eq!(engine.idle_read_connections(), 1);
+
+    let alpha_denied = engine
+        .plugin_query(
+            &tok_alpha,
+            SqlStatement::new("SELECT note FROM beta_notes", vec![]),
+            None,
+        )
+        .await
+        .expect_err("alpha must not inherit beta authorizer rights on pooled connection");
+    assert!(matches!(alpha_denied, PluginDbError::AuthorizerDenied { .. }));
+    assert_eq!(engine.read_connections_opened(), 2);
+    assert_eq!(engine.idle_read_connections(), 0);
+    assert!(
+        engine.recent_denials().iter().any(|d| d.plugin_id == "alpha"),
+        "alpha denial must be recorded under alpha"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_read_connections_never_block_wal_checkpoint_and_drop_on_timeout_or_file_replace() {
+    let dir = TempDir::new("read-pool-lifecycle");
+    let db_path = dir.path().join("nexus.db");
+    let daemon = DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .expect("open daemon store");
+    let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+    let mut policy = make_policy("worker", "worker_");
+    policy.read_deadline_ms = Some(40);
+    let tok = engine.issue_credential(policy).expect("issue worker");
+
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "CREATE TABLE worker_log (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .expect("create worker_log");
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "INSERT INTO worker_log (id, body) VALUES (1, 'initial')",
+                vec![],
+            ),
+        )
+        .await
+        .expect("seed worker_log");
+
+    // 1. Pooled read leaves no open read transaction so WAL checkpointing completes with busy=0
+    //    and truncates WAL frames while the read connection remains idle in the pool.
+    let res = engine
+        .plugin_query(
+            &tok,
+            SqlStatement::new("SELECT body FROM worker_log WHERE id = 1", vec![]),
+            None,
+        )
+        .await
+        .expect("pooled read");
+    assert_eq!(res.rows[0][0], json!("initial"));
+    assert_eq!(engine.idle_read_connections(), 1);
+
+    let mut ckpt_rows = daemon
+        .identity()
+        .conn
+        .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+        .await
+        .expect("run wal_checkpoint");
+    let ckpt_row = ckpt_rows.next().await.unwrap().unwrap();
+    let busy: i64 = ckpt_row.get(0).unwrap();
+    let log_frames: i64 = ckpt_row.get(1).unwrap();
+    let checkpointed_frames: i64 = ckpt_row.get(2).unwrap();
+    drop(ckpt_rows);
+    assert_eq!(
+        busy, 0,
+        "idle pooled read connections must never hold an open read transaction blocking WAL cleanup (busy={busy}, log={log_frames}, checkpointed={checkpointed_frames})"
+    );
+    assert_eq!(
+        checkpointed_frames, log_frames,
+        "all WAL frames must checkpoint cleanly while pooled read connection is idle (log={log_frames}, checkpointed={checkpointed_frames})"
+    );
+    assert_eq!(
+        engine.idle_read_connections(),
+        1,
+        "pooled read connection remains idle after WAL checkpoint"
+    );
+
+    // 2. A deadline-hit query drops its connection instead of returning it to the pool.
+    let timeout_err = engine
+        .plugin_query(
+            &tok,
+            SqlStatement::new(
+                "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt",
+                vec![],
+            ),
+            None,
+        )
+        .await
+        .expect_err("recursive query must exceed 40ms deadline");
+    assert!(
+        matches!(timeout_err, PluginDbError::Timeout(_)),
+        "expected Timeout, got {timeout_err:?}"
+    );
+    assert_eq!(
+        engine.idle_read_connections(),
+        0,
+        "timed-out query must drop its read connection"
+    );
+
+    // 3. On Unix, replacing the database file at db_path invalidates pooled connections.
+    #[cfg(unix)]
+    {
+        let before = engine
+            .plugin_query(
+                &tok,
+                SqlStatement::new("SELECT body FROM worker_log WHERE id = 1", vec![]),
+                None,
+            )
+            .await
+            .expect("re-warm pool");
+        assert_eq!(before.rows[0][0], json!("initial"));
+        let opens_before_replace = engine.read_connections_opened();
+        assert_eq!(engine.idle_read_connections(), 1);
+
+        let replacement_path = dir.path().join("nexus.replacement.db");
+        {
+            let replacement_daemon = nexus_store::Store::open(replacement_path.to_str().unwrap())
+                .await
+                .expect("open replacement db");
+            replacement_daemon
+                .conn
+                .execute(
+                    "CREATE TABLE worker_log (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                    (),
+                )
+                .await
+                .expect("create replacement table");
+            replacement_daemon
+                .conn
+                .execute(
+                    "INSERT INTO worker_log (id, body) VALUES (1, 'replaced')",
+                    (),
+                )
+                .await
+                .expect("seed replacement row");
+            let _ = replacement_daemon
+                .conn
+                .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+                .await;
+        }
+        // Remove stale sidecars and atomically replace nexus.db with a fresh inode.
+        let _ = std::fs::remove_file(dir.path().join("nexus.db-wal"));
+        let _ = std::fs::remove_file(dir.path().join("nexus.db-shm"));
+        std::fs::rename(&replacement_path, &db_path).expect("replace nexus.db");
+
+        let after = engine
+            .plugin_query(
+                &tok,
+                SqlStatement::new("SELECT body FROM worker_log WHERE id = 1", vec![]),
+                None,
+            )
+            .await
+            .expect("read after file replacement");
+        assert_eq!(
+            after.rows[0][0],
+            json!("replaced"),
+            "replaced database file must drop stale pooled connections and reopen the new file"
+        );
+        assert!(
+            engine.read_connections_opened() > opens_before_replace,
+            "file replacement must trigger opening a new read connection"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readiness_probe_bypasses_saturated_plugin_read_queue() {
+    let dir = TempDir::new("read-pool-readiness");
+    let db_path = dir.path().join("nexus.db");
+    let _daemon = DaemonStore::open(db_path.to_str().unwrap())
+        .await
+        .expect("open daemon store");
+    let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+    let tok = engine
+        .issue_credential(PluginDbPolicy {
+            plugin_id: "gateway".into(),
+            prefix: "gateway_".into(),
+            tier: PluginStorageTier::Privileged,
+            derived_read_tables: HashSet::new(),
+            derived_read_view_prefixes: HashMap::new(),
+            in_migration_hook: false,
+            budget_override: None,
+            read_deadline_ms: Some(300),
+        })
+        .expect("issue gateway");
+
+    // Occupy all 16 privileged read permits with slow recursive queries.
+    let mut slow_tasks = Vec::new();
+    for _ in 0..16 {
+        let engine = engine.clone();
+        let tok = tok.clone();
+        slow_tasks.push(tokio::spawn(async move {
+            let _ = engine
+                .plugin_query(
+                    &tok,
+                    SqlStatement::new(
+                        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt",
+                        vec![],
+                    ),
+                    None,
+                )
+                .await;
+        }));
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let started = Instant::now();
+    let probe = engine
+        .plugin_query(&tok, SqlStatement::new("SELECT 1", vec![]), None)
+        .await
+        .expect("readiness probe must succeed even while all 16 normal read slots are saturated");
+    assert_eq!(probe.rows[0][0], json!(1));
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "readiness probe should not wait behind saturated read queue (took {:?})",
+        started.elapsed()
+    );
+
+    for task in slow_tasks {
+        let _ = task.await;
+    }
+}
+
+#[test]
+fn expired_or_shutdown_queued_reads_never_open_connections_or_release_permits_early() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("build single-blocking-thread runtime");
+
+    rt.block_on(async {
+        let dir = TempDir::new("read-pool-queued-timeout");
+        let db_path = dir.path().join("nexus.db");
+        let _daemon = DaemonStore::open(db_path.to_str().unwrap())
+            .await
+            .expect("open daemon store");
+        let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+
+        let mut priv_policy = make_policy("gateway", "gateway_");
+        priv_policy.tier = PluginStorageTier::Privileged;
+        priv_policy.read_deadline_ms = Some(5);
+        let priv_tok = engine
+            .issue_credential(priv_policy)
+            .expect("issue privileged credential");
+
+        let mut std_policy = make_policy("limited", "limited_");
+        std_policy.read_deadline_ms = Some(5);
+        let std_tok = engine
+            .issue_credential(std_policy)
+            .expect("issue standard credential");
+
+        // Block the sole blocking worker thread so queued plugin_query tasks cannot start yet.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().expect("blocker entered sole worker");
+
+        // Part A: Saturate all 4 standard-plugin permits with timed-out queued reads; verify a
+        // 5th read cannot acquire a permit while those 4 detached blocking closures are still queued.
+        for _ in 0..4 {
+            let err = engine
+                .plugin_query(&std_tok, SqlStatement::new("SELECT 2", vec![]), None)
+                .await
+                .expect_err("queued read must time out at 5ms");
+            assert!(
+                matches!(err, PluginDbError::Timeout(_)),
+                "expected Timeout, got {err:?}"
+            );
+        }
+        let fifth_while_blocked = tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            engine.plugin_query(&std_tok, SqlStatement::new("SELECT 2", vec![]), None),
+        )
+        .await;
+        assert!(
+            fifth_while_blocked.is_err(),
+            "5th standard read must stay blocked on held permits while detached workers are queued, got {fifth_while_blocked:?}"
+        );
+
+        // Part B: Time out six privileged SELECT 2 reads at 5ms, then shut down the read pool,
+        // unblock the sole worker, and drain queued work. Zero connections may ever be opened.
+        for _ in 0..6 {
+            let err = engine
+                .plugin_query(&priv_tok, SqlStatement::new("SELECT 2", vec![]), None)
+                .await
+                .expect_err("queued privileged read must time out at 5ms");
+            assert!(
+                matches!(err, PluginDbError::Timeout(_)),
+                "expected Timeout, got {err:?}"
+            );
+        }
+
+        engine.shutdown_read_pool();
+        let _ = release_tx.send(());
+        blocker.await.expect("join blocker");
+
+        // Submit one post-shutdown probe to confirm shutdown is rejected before opening, and run a
+        // blocking fence on the single worker thread so all previously queued closures have drained.
+        let after_shutdown = engine
+            .plugin_query(&priv_tok, SqlStatement::new("SELECT 2", vec![]), None)
+            .await
+            .expect_err("post-shutdown read must be rejected");
+        assert!(matches!(after_shutdown, PluginDbError::Store(_)));
+
+        tokio::task::spawn_blocking(|| {}).await.expect("drain sole blocking worker");
+
+        assert_eq!(
+            engine.read_connections_opened(),
+            0,
+            "expired or post-shutdown queued reads must open zero SQLite connections"
+        );
+        assert_eq!(engine.idle_read_connections(), 0);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wal_checkpoint_after_pooled_read_on_plain_store_fixture_diagnostics() {
+    // Compare plain Store::open (without migrate) vs post-close_idle_read_connections to prove
+    // whether any busy=1 on plain Store::open comes from pooled read handles or Store::open itself.
+    let dir = TempDir::new("wal-plain-store");
+    let db_path = dir.path().join("nexus.db");
+    let store = nexus_store::Store::open(db_path.to_str().unwrap())
+        .await
+        .expect("open plain store");
+    // Seed at least one table on the Store connection so SQLite initializes page 1 in WAL mode
+    // before PluginDbEngine writes, matching real nexus.db initialization.
+    store
+        .conn
+        .execute("CREATE TABLE IF NOT EXISTS core_wal_probe (id INTEGER PRIMARY KEY)", ())
+        .await
+        .expect("initialize WAL page 1");
+    let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+    let tok = engine
+        .issue_credential(make_policy("walcheck", "walcheck_"))
+        .expect("issue credential");
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new("CREATE TABLE walcheck_t (id INTEGER PRIMARY KEY, v TEXT)", vec![]),
+        )
+        .await
+        .expect("create table");
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new("INSERT INTO walcheck_t (id, v) VALUES (1, 'a')", vec![]),
+        )
+        .await
+        .expect("insert row");
+    let res = engine
+        .plugin_query(&tok, SqlStatement::new("SELECT v FROM walcheck_t", vec![]), None)
+        .await
+        .expect("pooled read");
+    assert_eq!(res.rows[0][0], json!("a"));
+    assert_eq!(engine.idle_read_connections(), 1);
+
+    let mut rows = store
+        .conn
+        .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+        .await
+        .expect("wal_checkpoint");
+    let row = rows.next().await.unwrap().unwrap();
+    let busy: i64 = row.get(0).unwrap();
+    let log_frames: i64 = row.get(1).unwrap();
+    let ckpt_frames: i64 = row.get(2).unwrap();
+    drop(rows);
+    assert_eq!(
+        busy, 0,
+        "initialized WAL Store::open must checkpoint cleanly with pooled read conn idle (busy={busy}, log={log_frames}, ckpt={ckpt_frames})"
+    );
+    assert_eq!(ckpt_frames, log_frames);
+}

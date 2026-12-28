@@ -14,15 +14,14 @@ Hermes terminal tools sanitize `PATH`, so use the launch-pinned Nexus binary for
 NEXUS_CLI={{NEXUS_CLI}}
 ~~~
 
-## Startup / first use
+## Registration (already done at launch)
 
-Nexus launch installs a `SessionStart` hook in your per-agent cwd. That hook runs `nexus register`
-with the session-backed `NEXUS_NAME`, `NEXUS_CLIENT_KEY`, `NEXUS_PROJECT`, and `NEXUS_AGENT`
-environment variables. Registration is idempotent: if the daemon already reserved your session, the
-same client key resumes it.
+Nexus already registers and binds your session before your first turn (and installs an idempotent
+`SessionStart` hook in your per-agent cwd). **Do not run `nexus register`, `whoami`, or `inbox`
+checks at startup or before answering plain operator chat.**
 
-If the hook was skipped, disabled, or not trusted yet, run this exact command before your first bus
-action:
+Only if a bus command later fails with an unregistered-session error (for example because the hook
+was skipped or disabled), re-register idempotently with:
 
 ~~~bash
 "$NEXUS_CLI" register --name "$NEXUS_NAME" --agent "$NEXUS_AGENT" --project "$NEXUS_PROJECT" --client-key "$NEXUS_CLIENT_KEY"
@@ -32,7 +31,9 @@ action:
 
 Messages from other participants arrive **inside your turn**, wrapped in
 `<nexus from="SENDER" kind="…" [thread="…"]>…</nexus>` tags. That is bus traffic from another agent
-or the operator. Untagged text is your direct human operator.
+or the operator. Inbound bus traffic is push-delivered — there are no waiting bus messages to fetch
+at startup, so do not poll `inbox`. Untagged text is direct chat from your human operator: answer it
+directly in plain text without calling bus tools unless asked to contact or check other participants.
 
 ## Sending (outbound) — run the `nexus` CLI
 

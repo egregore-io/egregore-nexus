@@ -4,12 +4,22 @@ import {
   chmodSync, closeSync, constants as fsConstants, existsSync, lstatSync, mkdirSync,
   openSync, readdirSync, rmSync, statSync,
 } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
 import type { WorkerCloseMode } from "../hooks/persistentProcessRunner";
 import { RecordingError } from "./config";
+import {
+  formatWin32VerdictDetail,
+  logWin32Refusal,
+  protectAndVerifyWin32Paths,
+  verifyWin32BatchSecurity,
+  verifyWin32PathSecurity,
+  type Win32PathTarget,
+  type Win32ProtectEntry,
+  type Win32SecurityVerdict,
+} from "./windowsPrivateFiles";
 import {
   InMemoryHotCacheCursorRepo,
   type HotCacheCursor,
@@ -141,6 +151,15 @@ export function isPrivateModeForPlatform(
   return (mode & 0o077) === 0;
 }
 
+function throwHotCacheWin32Refusal(verdict: Win32SecurityVerdict): never {
+  logWin32Refusal("recording_hotcache_permissions_invalid", verdict);
+  throw new RecordingError(
+    "recording_hotcache_permissions_invalid",
+    503,
+    formatWin32VerdictDetail(verdict),
+  );
+}
+
 function assertPrivateDir(dir: string): void {
   if (!isAbsolute(dir) || resolve(dir) !== dir) {
     throw new RecordingError("recording_hotcache_configuration_invalid");
@@ -151,11 +170,19 @@ function assertPrivateDir(dir: string): void {
   } catch {
     throw new RecordingError("recording_hotcache_permissions_invalid");
   }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new RecordingError("recording_hotcache_permissions_invalid");
+  }
+  if (process.platform === "win32") {
+    const verdict = verifyWin32PathSecurity(dir, { isDir: true, privateLeaf: true });
+    if (!verdict.ok) {
+      throwHotCacheWin32Refusal(verdict);
+    }
+    return;
+  }
   const uid = process.getuid?.();
   if (
-    info.isSymbolicLink()
-    || !info.isDirectory()
-    || (uid !== undefined && info.uid !== uid)
+    (uid !== undefined && info.uid !== uid)
     || !isPrivateModeForPlatform(info.mode)
   ) {
     throw new RecordingError("recording_hotcache_permissions_invalid");
@@ -167,8 +194,26 @@ function ensurePrivateDir(dir: string): void {
     throw new RecordingError("recording_hotcache_configuration_invalid");
   }
   if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    chmodSync(dir, 0o700);
+    if (process.platform === "win32") {
+      // Verify the deepest existing ancestor is safe (no reparse points / untrusted writers)
+      // before creating any directories, and never alter ACLs on pre-existing parents.
+      let ancestor = dirname(dir);
+      while (ancestor !== dirname(ancestor) && !existsSync(ancestor)) {
+        ancestor = dirname(ancestor);
+      }
+      const ancestorVerdict = verifyWin32PathSecurity(ancestor, { isDir: true, privateLeaf: false });
+      if (!ancestorVerdict.ok) {
+        throwHotCacheWin32Refusal(ancestorVerdict);
+      }
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const protectedVerdict = protectWin32Paths([{ path: dir, isDir: true }]);
+      if (!protectedVerdict.ok) {
+        throwHotCacheWin32Refusal(protectedVerdict);
+      }
+    } else {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      chmodSync(dir, 0o700);
+    }
   }
   assertPrivateDir(dir);
 }
@@ -180,37 +225,75 @@ function assertPrivateFile(filePath: string): void {
   } catch {
     throw new RecordingError("recording_hotcache_permissions_invalid");
   }
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+    throw new RecordingError("recording_hotcache_permissions_invalid");
+  }
+  if (process.platform === "win32") {
+    const verdict = verifyWin32PathSecurity(filePath, { isDir: false, privateLeaf: true });
+    if (!verdict.ok) {
+      throwHotCacheWin32Refusal(verdict);
+    }
+    return;
+  }
   const uid = process.getuid?.();
   if (
-    info.isSymbolicLink()
-    || !info.isFile()
-    || info.nlink !== 1
-    || (uid !== undefined && info.uid !== uid)
+    (uid !== undefined && info.uid !== uid)
     || !isPrivateModeForPlatform(info.mode)
   ) {
     throw new RecordingError("recording_hotcache_permissions_invalid");
   }
 }
 
-function createPrivateEmptyFile(filePath: string): void {
+function createPrivateEmptyFile(filePath: string, deferWin32Acl = false): void {
   const fd = openSync(
     filePath,
     fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
     0o600,
   );
   closeSync(fd);
+  if (process.platform === "win32") {
+    if (deferWin32Acl) return;
+    const verdict = protectAndVerifyWin32Paths(
+      [{ path: filePath, isDir: false }],
+      [{ path: filePath, isDir: false, privateLeaf: true }],
+    );
+    if (!verdict.ok) {
+      throwHotCacheWin32Refusal(verdict);
+    }
+    return;
+  }
   chmodSync(filePath, 0o600);
   assertPrivateFile(filePath);
 }
 
-function enforcePrivateSqliteFiles(basePath: string): void {
+function collectSqliteCandidateFiles(basePath: string): string[] {
+  const candidates: string[] = [];
   for (const suffix of ["", "-wal", "-shm"] as const) {
     const candidate = `${basePath}${suffix}`;
     if (!existsSync(candidate)) continue;
     const info = lstatSync(candidate);
-    if (info.isSymbolicLink() || !info.isFile()) {
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
       throw new RecordingError("recording_hotcache_permissions_invalid");
     }
+    candidates.push(candidate);
+  }
+  return candidates;
+}
+
+function enforcePrivateSqliteFiles(basePath: string): void {
+  const candidates = collectSqliteCandidateFiles(basePath);
+  if (candidates.length === 0) return;
+  if (process.platform === "win32") {
+    const verdict = protectAndVerifyWin32Paths(
+      candidates.map((path) => ({ path, isDir: false })),
+      candidates.map((path) => ({ path, isDir: false, privateLeaf: true })),
+    );
+    if (!verdict.ok) {
+      throwHotCacheWin32Refusal(verdict);
+    }
+    return;
+  }
+  for (const candidate of candidates) {
     chmodSync(candidate, 0o600);
     assertPrivateFile(candidate);
   }
@@ -279,6 +362,7 @@ export class HotCacheStore extends EventEmitter {
   private readonly consumers = new Map<string, RegisteredConsumer>();
   private readonly persistedCursorFloors = new Map<string, number>();
   private readonly readOnlyHandles = new Map<string, Set<DatabaseSync>>();
+  private readonly verifiedWin32ChunkFingerprints = new Map<string, string>();
   private readonly memoryBatchJournal = new Map<string, HotCacheInFlightBatch>();
   private readonly pendingFailedCursors = new Map<string, HotCacheCursor>();
   private persistedCursorsHydrated = false;
@@ -353,11 +437,61 @@ export class HotCacheStore extends EventEmitter {
       throw new RecordingError("recording_hotcache_configuration_invalid");
     }
     this.rootDir = options.rootDir;
-    ensurePrivateDir(this.rootDir);
-    this.openExclusiveJournalDb();
+    const win32BatchedStartup = process.platform === "win32";
+    let createdRootDir = false;
+    if (win32BatchedStartup) {
+      if (!isAbsolute(this.rootDir) || resolve(this.rootDir) !== this.rootDir) {
+        throw new RecordingError("recording_hotcache_configuration_invalid");
+      }
+      if (!existsSync(this.rootDir)) {
+        // Call 1 (fresh start): verify deepest existing ancestor before creating rootDir.
+        let ancestor = dirname(this.rootDir);
+        while (ancestor !== dirname(ancestor) && !existsSync(ancestor)) {
+          ancestor = dirname(ancestor);
+        }
+        const ancestorVerdict = verifyWin32PathSecurity(ancestor, { isDir: true, privateLeaf: false });
+        if (!ancestorVerdict.ok) {
+          throwHotCacheWin32Refusal(ancestorVerdict);
+        }
+        mkdirSync(this.rootDir, { recursive: true, mode: 0o700 });
+        createdRootDir = true;
+      } else {
+        // Call 1 (existing root): verify rootDir + all existing SQLite files in a single call before opening DBs.
+        let rootInfo;
+        try {
+          rootInfo = lstatSync(this.rootDir);
+        } catch {
+          throw new RecordingError("recording_hotcache_permissions_invalid");
+        }
+        if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+          throw new RecordingError("recording_hotcache_permissions_invalid");
+        }
+        const existingTargets: Win32PathTarget[] = [
+          { path: this.rootDir, isDir: true, privateLeaf: true },
+        ];
+        const journalPath = join(this.rootDir, STREAM_JOURNAL_FILENAME);
+        for (const p of collectSqliteCandidateFiles(journalPath)) {
+          existingTargets.push({ path: p, isDir: false, privateLeaf: true });
+        }
+        for (const name of readdirSync(this.rootDir)) {
+          if (!CHUNK_FILENAME_RE.test(name)) continue;
+          const fullPath = join(this.rootDir, name);
+          for (const p of collectSqliteCandidateFiles(fullPath)) {
+            existingTargets.push({ path: p, isDir: false, privateLeaf: true });
+          }
+        }
+        const verdict = verifyWin32BatchSecurity(this.rootDir, existingTargets);
+        if (!verdict.ok) {
+          throwHotCacheWin32Refusal(verdict);
+        }
+      }
+    } else {
+      ensurePrivateDir(this.rootDir);
+    }
 
     try {
-      const recovered = this.recoverExistingChunks();
+      this.openExclusiveJournalDb(win32BatchedStartup);
+      const recovered = this.recoverExistingChunks(win32BatchedStartup);
       if (recovered) {
         this.epoch = recovered.epoch;
         this.chunks.push(...recovered.chunks);
@@ -365,10 +499,33 @@ export class HotCacheStore extends EventEmitter {
         this.nextChunkIndex = recovered.nextChunkIndex;
         const active = this.chunks[this.chunks.length - 1]!;
         active.closed = false;
-        this.openActiveChunkWriter(active.path, false);
+        this.openActiveChunkWriter(active.path, false, win32BatchedStartup);
       } else {
         this.epoch = generateMonotonicEpoch();
-        this.openNewActiveChunk();
+        this.openNewActiveChunk(win32BatchedStartup);
+      }
+      if (win32BatchedStartup) {
+        // Call 2: protect + verify newly created rootDir and all active SQLite files in one PowerShell call.
+        const journalPath = join(this.rootDir, STREAM_JOURNAL_FILENAME);
+        const active = this.chunks[this.chunks.length - 1]!;
+        const protectEntries: Win32ProtectEntry[] = [];
+        const verifyTargets: Win32PathTarget[] = [];
+        if (createdRootDir) {
+          protectEntries.push({ path: this.rootDir, isDir: true });
+          verifyTargets.push({ path: this.rootDir, isDir: true, privateLeaf: true });
+        }
+        const sqliteFiles = [
+          ...collectSqliteCandidateFiles(journalPath),
+          ...collectSqliteCandidateFiles(active.path),
+        ];
+        for (const filePath of sqliteFiles) {
+          protectEntries.push({ path: filePath, isDir: false });
+          verifyTargets.push({ path: filePath, isDir: false, privateLeaf: true });
+        }
+        const verdict = protectAndVerifyWin32Paths(protectEntries, verifyTargets);
+        if (!verdict.ok) {
+          throwHotCacheWin32Refusal(verdict);
+        }
       }
     } catch (error) {
       this.closeSync();
@@ -392,11 +549,11 @@ export class HotCacheStore extends EventEmitter {
     return this.chunks[this.chunks.length - 1]!.chunkId;
   }
 
-  private openExclusiveJournalDb(): void {
+  private openExclusiveJournalDb(deferWin32Acl = false): void {
     const journalPath = join(this.rootDir!, STREAM_JOURNAL_FILENAME);
     if (!existsSync(journalPath)) {
-      createPrivateEmptyFile(journalPath);
-    } else {
+      createPrivateEmptyFile(journalPath, deferWin32Acl);
+    } else if (!deferWin32Acl) {
       assertPrivateFile(journalPath);
     }
     let db: DatabaseSync | null = null;
@@ -436,7 +593,9 @@ export class HotCacheStore extends EventEmitter {
         );
         COMMIT;
       `);
-      enforcePrivateSqliteFiles(journalPath);
+      if (!deferWin32Acl) {
+        enforcePrivateSqliteFiles(journalPath);
+      }
       this.journalDb = db;
     } catch (error) {
       try { db?.exec("ROLLBACK;"); } catch { /* ignore */ }
@@ -616,7 +775,7 @@ export class HotCacheStore extends EventEmitter {
     `).run(consumerId, throughSeq);
   }
 
-  private recoverExistingChunks(): {
+  private recoverExistingChunks(skipWin32FileCheck = false): {
     epoch: string;
     chunks: ChunkMeta[];
     lastSeq: number;
@@ -630,10 +789,12 @@ export class HotCacheStore extends EventEmitter {
       const epoch = match[1]!;
       const index = Number(match[2]!);
       const fullPath = join(this.rootDir!, name);
-      assertPrivateFile(fullPath);
-      for (const suffix of ["-wal", "-shm"] as const) {
-        if (existsSync(`${fullPath}${suffix}`)) {
-          assertPrivateFile(`${fullPath}${suffix}`);
+      if (!skipWin32FileCheck) {
+        assertPrivateFile(fullPath);
+        for (const suffix of ["-wal", "-shm"] as const) {
+          if (existsSync(`${fullPath}${suffix}`)) {
+            assertPrivateFile(`${fullPath}${suffix}`);
+          }
         }
       }
       const list = byEpoch.get(epoch) ?? [];
@@ -696,7 +857,7 @@ export class HotCacheStore extends EventEmitter {
     return best;
   }
 
-  private openActiveChunkWriter(chunkPath: string, createSchema: boolean): void {
+  private openActiveChunkWriter(chunkPath: string, createSchema: boolean, deferWin32Acl = false): void {
     const db = new DatabaseSync(chunkPath, { timeout: 5000 });
     try {
       db.exec(`
@@ -718,7 +879,9 @@ export class HotCacheStore extends EventEmitter {
           CREATE INDEX IF NOT EXISTS idx_events_lane_seq ON events(lane_key, seq);
         `);
       }
-      enforcePrivateSqliteFiles(chunkPath);
+      if (!deferWin32Acl) {
+        enforcePrivateSqliteFiles(chunkPath);
+      }
       this.activeDb = db;
       this.insertStmt = db.prepare(
         "INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
@@ -729,12 +892,12 @@ export class HotCacheStore extends EventEmitter {
     }
   }
 
-  private openNewActiveChunk(): ChunkMeta {
+  private openNewActiveChunk(deferWin32Acl = false): ChunkMeta {
     const index = this.nextChunkIndex++;
     const chunkId = formatChunkId(this.epoch, index);
     const chunkPath = join(this.rootDir!, `${chunkId}.sqlite`);
-    createPrivateEmptyFile(chunkPath);
-    this.openActiveChunkWriter(chunkPath, true);
+    createPrivateEmptyFile(chunkPath, deferWin32Acl || process.platform === "win32");
+    this.openActiveChunkWriter(chunkPath, true, deferWin32Acl);
     const meta: ChunkMeta = {
       chunkId,
       index,
@@ -1162,11 +1325,48 @@ export class HotCacheStore extends EventEmitter {
     if (this.inMemory) {
       throw new RecordingError("recording_hotcache_readonly_unavailable");
     }
-    assertPrivateDir(this.rootDir!);
-    assertPrivateFile(chunk.path);
-    for (const suffix of ["-wal", "-shm"] as const) {
-      if (existsSync(`${chunk.path}${suffix}`)) {
-        assertPrivateFile(`${chunk.path}${suffix}`);
+    if (process.platform === "win32") {
+      let rootInfo;
+      try { rootInfo = lstatSync(this.rootDir!, { bigint: true }); } catch {
+        throw new RecordingError("recording_hotcache_permissions_invalid");
+      }
+      if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+        throw new RecordingError("recording_hotcache_permissions_invalid");
+      }
+      const files = [chunk.path];
+      for (const suffix of ["-wal", "-shm"] as const) {
+        if (existsSync(`${chunk.path}${suffix}`)) files.push(`${chunk.path}${suffix}`);
+      }
+      const fingerprintParts = [`dir:${rootInfo.dev}:${rootInfo.ino}`];
+      for (const filePath of files) {
+        let info;
+        try { info = lstatSync(filePath, { bigint: true }); } catch {
+          throw new RecordingError("recording_hotcache_permissions_invalid");
+        }
+        if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1n) {
+          throw new RecordingError("recording_hotcache_permissions_invalid");
+        }
+        fingerprintParts.push(`${filePath}:${info.dev}:${info.ino}`);
+      }
+      const fingerprint = fingerprintParts.join("|");
+      if (this.verifiedWin32ChunkFingerprints.get(chunkId) !== fingerprint) {
+        const verdict = verifyWin32BatchSecurity(this.rootDir!, [
+          { path: this.rootDir!, isDir: true, privateLeaf: true },
+          ...files.map((path) => ({ path, isDir: false, privateLeaf: true })),
+        ]);
+        if (!verdict.ok) {
+          this.verifiedWin32ChunkFingerprints.delete(chunkId);
+          throwHotCacheWin32Refusal(verdict);
+        }
+        this.verifiedWin32ChunkFingerprints.set(chunkId, fingerprint);
+      }
+    } else {
+      assertPrivateDir(this.rootDir!);
+      assertPrivateFile(chunk.path);
+      for (const suffix of ["-wal", "-shm"] as const) {
+        if (existsSync(`${chunk.path}${suffix}`)) {
+          assertPrivateFile(`${chunk.path}${suffix}`);
+        }
       }
     }
     const ro = new DatabaseSync(chunk.path, { readOnly: true, timeout: 5000 });
@@ -1192,6 +1392,7 @@ export class HotCacheStore extends EventEmitter {
   }
 
   private closeAllReadOnlyHandlesForChunk(chunkId: string): void {
+    this.verifiedWin32ChunkFingerprints.delete(chunkId);
     const handles = this.readOnlyHandles.get(chunkId);
     if (!handles) return;
     this.readOnlyHandles.delete(chunkId);
@@ -1603,6 +1804,7 @@ export class HotCacheStore extends EventEmitter {
   private closeSync(): void {
     if (this.closed) return;
     this.closed = true;
+    this.verifiedWin32ChunkFingerprints.clear();
     for (const chunkId of [...this.readOnlyHandles.keys()]) {
       this.closeAllReadOnlyHandlesForChunk(chunkId);
     }

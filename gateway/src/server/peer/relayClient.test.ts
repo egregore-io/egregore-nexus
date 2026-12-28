@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, listTestLocalMessages, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync } from "node:fs";
@@ -266,6 +266,7 @@ async function createPeerNode(
       kind,
       payload,
     };
+    await mirrorTestProjectionEvent(db, event);
     const applied = await applyCanonicalProjection(db, event);
     if (applied === "applied" && kind === "message.accepted" && bridgeRef) {
       await bridgeRef.onLocalMessageAccepted(event);
@@ -301,7 +302,7 @@ async function createPeerNode(
         if (sendReq.to.verb === "dm") {
           const byId = sendReq.to.agentId
             ? await db.execute({
-                sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+                sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
                 args: [sendReq.to.agentId],
               })
             : { rows: [] };
@@ -453,21 +454,14 @@ async function seedLocalAgent(
   agent: { agentId: string; name: string; sessionId: string },
 ): Promise<void> {
   const now = Date.now();
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'owner', 'agent', ?, ?)`,
-    args: [
-      agent.agentId,
-      agent.name,
-      JSON.stringify({ kind: "agent", defaultHarness: "claude" }),
-      now,
-    ],
+  await seedTestIdentity(db, {
+    agentId: agent.agentId, name: agent.name, owner: "owner", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "agent", defaultHarness: "claude" }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, 'claude', 'headless', 'acp', '/tmp', 'online', ?)`,
-    args: [agent.sessionId, agent.agentId, agent.sessionId, now],
+  await seedTestRuntime(db, {
+    runtimeId: agent.sessionId, agentId: agent.agentId, sessionId: agent.sessionId,
+    harness: "claude", mode: "headless", backend: "acp", cwd: "/tmp", status: "online", updatedAt: now,
   });
   bus.publish("runtime-snapshots");
   bus.publish("fleet-roster");
@@ -846,8 +840,7 @@ describe("Peer relay client + E2E integration", () => {
     expect(dmRes.status).toBe(201);
 
     await waitFor(async () => {
-      const rows = await hostNode.db.execute("SELECT body FROM bus_messages WHERE kind = 'dm'");
-      return rows.rows.some((r) => String(r.body) === dmBodyText);
+      return listTestLocalMessages(hostNode.db).some((r) => r.kind === "dm" && r.body === dmBodyText);
     });
 
     const allRelayHeaders = relayHarness.captured.upgradeHeaders.join("\n");

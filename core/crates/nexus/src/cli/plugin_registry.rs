@@ -28,6 +28,10 @@ use crate::daemon::daemon_ipc::call_daemon_ipc;
 
 pub const PLUGIN_MANIFEST_FILENAME: &str = "nexus-plugin.json";
 pub const PLUGIN_REGISTRY_FILENAME: &str = "registry.json";
+pub const PLUGIN_ORIGIN_BUNDLED: &str = "bundled";
+pub const PLUGIN_ORIGIN_USER: &str = "user";
+pub const KNOWN_BUNDLED_DIGESTS_FILENAME: &str = "known-bundled-digests.json";
+pub const KNOWN_BUNDLED_DIGESTS_FORMAT: &str = "canonical-json-full-manifest-sha256";
 pub const ACCOUNTS_PROVIDER_CAPABILITY: &str = "accounts.provider";
 pub const IDENTITIES_CARRIER_CAPABILITY: &str = "identities.carrier";
 pub const MCP_HUB_CAPABILITY: &str = "mcp.hub";
@@ -191,6 +195,8 @@ pub enum ExtensionPointKind {
     SessionCredentials,
     #[serde(rename = "proxy.request")]
     ProxyRequest,
+    #[serde(rename = "proxy.response")]
+    ProxyResponse,
     #[serde(rename = "session.context")]
     SessionContext,
     #[serde(rename = "lifecycle.transition")]
@@ -199,6 +205,24 @@ pub enum ExtensionPointKind {
     McpTools,
     #[serde(rename = "mcp.hub.control")]
     McpHubControl,
+    /// The hook after a plugin has saved. Named under `hooks`, never under `provides`.
+    #[serde(skip)]
+    DataSaved,
+    /// The hook after a message has been accepted. Named under `hooks` as well.
+    #[serde(skip)]
+    MessageAccepted,
+    /// The hook before a message is accepted. Named under `hooks`.
+    #[serde(skip)]
+    MessageBeforeSend,
+    /// The hook before a daemon auto-reply is sent. Named under `hooks`.
+    #[serde(skip)]
+    MessageBeforeAutoReply,
+    /// The live event stream hook (chat pieces, agent status, queue state). Named under `hooks`.
+    #[serde(skip)]
+    LiveStream,
+    /// The hook after a message delivery has settled. Named under `hooks` as well.
+    #[serde(skip)]
+    MessageSettled,
 }
 
 impl ExtensionPointKind {
@@ -208,10 +232,17 @@ impl ExtensionPointKind {
             Self::AuthClaims => "auth.claims",
             Self::SessionCredentials => "session.credentials",
             Self::ProxyRequest => "proxy.request",
+            Self::ProxyResponse => "proxy.response",
             Self::SessionContext => "session.context",
             Self::LifecycleTransition => "lifecycle.transition",
             Self::McpTools => "mcp.tools",
             Self::McpHubControl => "mcp.hub.control",
+            Self::DataSaved => "data.saved",
+            Self::MessageAccepted => nexus_bus::broadcast_messages::MESSAGE_ACCEPTED_HOOK,
+            Self::MessageBeforeSend => "message.before_send",
+            Self::MessageBeforeAutoReply => "message.before_auto_reply",
+            Self::LiveStream => "live.stream",
+            Self::MessageSettled => nexus_bus::broadcast_messages::MESSAGE_SETTLED_HOOK,
         }
     }
 
@@ -221,11 +252,30 @@ impl ExtensionPointKind {
             Self::AuthClaims => 150,
             Self::SessionCredentials => 15_000,
             Self::ProxyRequest => 15_000,
+            Self::ProxyResponse => 5_000,
             Self::SessionContext => 500,
             Self::LifecycleTransition => 250,
             Self::McpTools => 5_000,
             Self::McpHubControl => 5_000,
+            Self::DataSaved | Self::MessageAccepted | Self::LiveStream | Self::MessageSettled => {
+                10_000
+            }
+            Self::MessageBeforeSend | Self::MessageBeforeAutoReply => 8_000,
         }
+    }
+
+    /// The hooks this Nexus calls.
+    pub fn for_hook(name: &str) -> Option<Self> {
+        [
+            Self::DataSaved,
+            Self::MessageAccepted,
+            Self::MessageBeforeSend,
+            Self::MessageBeforeAutoReply,
+            Self::LiveStream,
+            Self::MessageSettled,
+        ]
+        .into_iter()
+        .find(|hook| hook.as_str() == name)
     }
 }
 
@@ -263,6 +313,18 @@ pub struct PluginExtensionPointBinding {
     pub fail_mode: PluginFailMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_prefix: Option<String>,
+}
+
+/// One hook a plugin listens to. Hooks stand in a list of their own, outside `provides`, and the
+/// name stays text, so that a Nexus that does not know a hook can still read the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginHookBinding {
+    pub hook: String,
+    pub rpc: String,
+    #[serde(default)]
+    pub transport: PluginTransportMode,
+    pub timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +445,8 @@ pub struct PluginManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<PluginExtensionPointBinding>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<PluginHookBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_states: Vec<PluginLifecycleStateSpec>,
     #[serde(default)]
     pub lifecycle: PluginLifecycleHooks,
@@ -480,6 +544,14 @@ pub struct PluginRecord {
     pub updated_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<PluginFailureRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundled_manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_warning: Option<PluginFailureRecord>,
     pub manifest: PluginManifest,
 }
 
@@ -1063,6 +1135,30 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), ContractError>
                     "invalid mcp.tools toolPrefix '{tp}'"
                 )));
             }
+        }
+    }
+
+    let mut seen_hooks = std::collections::HashSet::new();
+    for binding in &manifest.hooks {
+        if ExtensionPointKind::for_hook(&binding.hook).is_none() {
+            return Err(err_invalid(format!(
+                "plugin '{}' needs the hook '{}', which Nexus {} does not have",
+                manifest.id,
+                binding.hook,
+                env!("CARGO_PKG_VERSION")
+            )));
+        }
+        if !seen_hooks.insert(binding.hook.as_str()) {
+            return Err(err_invalid(format!(
+                "plugin '{}' names the hook '{}' twice",
+                manifest.id, binding.hook
+            )));
+        }
+        if binding.rpc.trim().is_empty() || binding.rpc.len() > 128 || binding.timeout_ms == 0 {
+            return Err(err_invalid(format!(
+                "hook '{}' must declare an rpc method name and a timeoutMs above 0",
+                binding.hook
+            )));
         }
     }
 
@@ -2153,6 +2249,7 @@ const LIFECYCLE_HOOK_BASE_ENV_ALLOWLIST: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
     "NEXUS_ACCOUNTS_HOST_HOME",
+    "NEXUS_ACCOUNTS_CLAUDE_BIN",
     "NEXUS_LEGACY_GATEWAY_DB",
 ];
 
@@ -2187,6 +2284,13 @@ fn lifecycle_hook_env_entries(
             if let Some(val) = find_var(key) {
                 out.push(((*key).to_string(), val.to_string()));
             }
+        }
+    }
+    if !out.iter().any(|(k, _)| k == "NEXUS_ACCOUNTS_CLAUDE_BIN") {
+        if let Some(claude_bin) =
+            crate::daemon::account_login::resolved_claude_bin_for_env(source_env, windows)
+        {
+            out.push(("NEXUS_ACCOUNTS_CLAUDE_BIN".to_string(), claude_bin));
         }
     }
     out.push((
@@ -2535,6 +2639,10 @@ pub async fn add_plugin(
                 .unwrap_or(ts),
             updated_at: ts,
             last_failure: None,
+            origin: Some(PLUGIN_ORIGIN_USER.to_string()),
+            origin_note: None,
+            bundled_manifest_digest: None,
+            refresh_warning: None,
             manifest,
         };
         let plugin_id = record.id.clone();
@@ -2862,6 +2970,7 @@ fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<Plugin
             dependencies: Vec::new(),
             storage: None,
             provides: Vec::new(),
+            hooks: vec![],
             lifecycle_states: Vec::new(),
             lifecycle: PluginLifecycleHooks {
                 on_enable: vec!["onboard".to_string()],
@@ -2960,12 +3069,124 @@ pub fn ensure_bundled_plugins_registered(
     }
 
     let mut registry = load_registry(nexus_home)?;
+    let raw_registry_manifests = load_raw_registry_manifests(nexus_home);
+    let refresh_only = std::env::var("NEXUS_BUNDLED_PLUGINS_REFRESH_ONLY")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let known_bundled_digests = load_known_bundled_digests(&root);
 
     for entry_dir in subdirs {
         let Some(manifest) = load_or_synthesize_bundled_manifest(&entry_dir)? else {
             continue;
         };
-        if registry.plugins.contains_key(&manifest.id) {
+        let new_raw_manifest = load_raw_or_serialized_manifest(&entry_dir, &manifest)?;
+        let plugins_dir = plugins_root(nexus_home);
+        let install_dir = plugins_dir.join(&manifest.id);
+
+        if let Some(existing) = registry.plugins.get(&manifest.id).cloned() {
+            let raw_reg_manifest = raw_registry_manifests.get(&manifest.id);
+            let verified_digest = match check_bundled_refresh_eligibility(
+                &existing,
+                &install_dir,
+                raw_reg_manifest,
+                known_bundled_digests.as_ref(),
+            ) {
+                RefreshDecision::Eligible(digest) => digest,
+                RefreshDecision::Skip => continue,
+                RefreshDecision::MarkUserAndSkip(reason) => {
+                    tracing::warn!(
+                        target: "nexus::plugins",
+                        plugin = %existing.id,
+                        version = %existing.manifest.version,
+                        reason = %reason,
+                        "leaving unrecognized legacy plugin untouched and marking it user-managed"
+                    );
+                    let mut marked = existing;
+                    marked.origin = Some(PLUGIN_ORIGIN_USER.to_string());
+                    marked.origin_note = Some(reason);
+                    registry.plugins.insert(manifest.id.clone(), marked);
+                    let _ = save_registry(nexus_home, &registry);
+                    continue;
+                }
+            };
+            let disk_norm = read_raw_json_bounded(&install_dir.join(PLUGIN_MANIFEST_FILENAME))
+                .and_then(|raw| {
+                    let parsed: PluginManifest = serde_json::from_value(raw.clone()).ok()?;
+                    normalize_manifest_value(&raw, &parsed).ok()
+                });
+            if let Some(ref disk_val) = disk_norm {
+                if manifest_value_without_files(disk_val)
+                    != manifest_value_without_files(&new_raw_manifest)
+                {
+                    let reason = "delivered manifest changed outside file hashes; needs a real upgrade"
+                        .to_string();
+                    tracing::warn!(
+                        target: "nexus::plugins",
+                        plugin = %manifest.id,
+                        version = %manifest.version,
+                        reason = %reason,
+                        "skipping file-only bundled plugin refresh"
+                    );
+                    let mut warned = existing;
+                    warned.refresh_warning = Some(PluginFailureRecord {
+                        reason,
+                        phase: "bundled_refresh".to_string(),
+                        failed_at: now(),
+                        version: manifest.version,
+                    });
+                    registry.plugins.insert(manifest.id.clone(), warned);
+                    let _ = save_registry(nexus_home, &registry);
+                    continue;
+                }
+            }
+            if existing.manifest == manifest {
+                if existing.origin.is_none() || existing.bundled_manifest_digest.is_none() {
+                    let mut stamped = existing;
+                    stamped.origin = Some(PLUGIN_ORIGIN_BUNDLED.to_string());
+                    stamped.origin_note = None;
+                    stamped.bundled_manifest_digest = Some(verified_digest);
+                    registry.plugins.insert(manifest.id.clone(), stamped);
+                    let _ = save_registry(nexus_home, &registry);
+                }
+                continue;
+            }
+            match refresh_existing_bundled_plugin(
+                nexus_home,
+                &mut registry,
+                &existing,
+                &entry_dir,
+                &plugins_dir,
+                &install_dir,
+                manifest.clone(),
+                disk_norm.as_ref(),
+                &new_raw_manifest,
+            ) {
+                Ok(()) => registered.push(manifest.id.clone()),
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::plugins",
+                        plugin = %manifest.id,
+                        version = %manifest.version,
+                        error = %err.message,
+                        "bundled plugin refresh failed; keeping existing plugin active"
+                    );
+                    let mut warned = existing;
+                    // Keep last_failure untouched so the still-working existing plugin remains
+                    // eligible (e.g. accounts.provider); surface refresh errors separately.
+                    warned.refresh_warning = Some(PluginFailureRecord {
+                        reason: err.message,
+                        phase: "bundled_refresh".to_string(),
+                        failed_at: now(),
+                        version: manifest.version,
+                    });
+                    registry.plugins.insert(manifest.id, warned);
+                    let _ = save_registry(nexus_home, &registry);
+                }
+            }
+            continue;
+        }
+        if refresh_only {
             continue;
         }
         if check_enable_conflicts(&registry, &manifest).is_err() {
@@ -2978,9 +3199,7 @@ pub fn ensure_bundled_plugins_registered(
             .unwrap_or_else(|| manifest.id.clone());
         validate_state_dir_name(&state_dir)?;
 
-        let plugins_dir = plugins_root(nexus_home);
         ensure_dir_0700(&plugins_dir)?;
-        let install_dir = plugins_dir.join(&manifest.id);
         let temp_install =
             plugins_dir.join(format!(".install-{}-{}", manifest.id, uuid::Uuid::new_v4()));
         ensure_dir_0700(&temp_install)?;
@@ -3050,6 +3269,12 @@ pub fn ensure_bundled_plugins_registered(
             installed_at: ts,
             updated_at: ts,
             last_failure: None,
+            origin: Some(PLUGIN_ORIGIN_BUNDLED.to_string()),
+            origin_note: None,
+            bundled_manifest_digest: serde_json::to_value(&manifest)
+                .ok()
+                .map(|v| canonical_json_digest(&v)),
+            refresh_warning: None,
             manifest,
         };
         registry.plugins.insert(plugin_id.clone(), record);
@@ -3058,6 +3283,708 @@ pub fn ensure_bundled_plugins_registered(
     }
 
     Ok(registered)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KnownBundledDigestsFile {
+    schema_version: u32,
+    #[serde(default)]
+    hash_format: Option<String>,
+    digests: BTreeMap<String, Vec<String>>,
+}
+
+enum RefreshDecision {
+    Eligible(String),
+    Skip,
+    MarkUserAndSkip(String),
+}
+
+fn load_known_bundled_digests(root: &Path) -> Option<BTreeMap<String, Vec<String>>> {
+    let path = root.join(KNOWN_BUNDLED_DIGESTS_FILENAME);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_regular_file_bounded(&path, MAX_MANIFEST_BYTES).ok()?;
+    let parsed: KnownBundledDigestsFile = serde_json::from_slice(&bytes).ok()?;
+    if parsed.schema_version != 1
+        || parsed.hash_format.as_deref() != Some(KNOWN_BUNDLED_DIGESTS_FORMAT)
+    {
+        return None;
+    }
+    Some(parsed.digests)
+}
+
+fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut sorted: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+            for (k, v) in map {
+                sorted.insert(k.clone(), canonicalize_json_value(v));
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_digest(value: &serde_json::Value) -> String {
+    let canonical = canonicalize_json_value(value);
+    let bytes = serde_json::to_vec(&canonical).unwrap_or_default();
+    hex::encode(Sha256::digest(&bytes))
+}
+
+fn manifest_value_without_files(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = value.as_object()?;
+    let mut cloned = obj.clone();
+    cloned.remove("files");
+    Some(canonicalize_json_value(&serde_json::Value::Object(cloned)))
+}
+
+fn read_raw_json_bounded(path: &Path) -> Option<serde_json::Value> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    let bytes = read_regular_file_bounded(path, MAX_MANIFEST_BYTES).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn load_raw_registry_manifests(nexus_home: &Path) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    let Some(root) = read_raw_json_bounded(&registry_path(nexus_home)) else {
+        return out;
+    };
+    let Some(plugins) = root.get("plugins").and_then(serde_json::Value::as_object) else {
+        return out;
+    };
+    for (id, rec) in plugins {
+        if let Some(manifest) = rec.get("manifest") {
+            out.insert(id.clone(), manifest.clone());
+        }
+    }
+    out
+}
+
+fn is_known_serde_skipped_empty(key: &str, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => matches!(
+            key,
+            "displayName"
+                | "summary"
+                | "cliSubcommand"
+                | "stateDir"
+                | "storage"
+                | "providerProtocol"
+                | "permission"
+                | "tier"
+                | "minVersion"
+                | "minSchemaVersion"
+                | "minNexusVersion"
+                | "gatewayPermissions"
+                | "timestampColumn"
+                | "retention"
+        ),
+        serde_json::Value::Array(items) if items.is_empty() => matches!(
+            key,
+            "commands"
+                | "subcommands"
+                | "dependencies"
+                | "provides"
+                | "hooks"
+                | "lifecycleStates"
+                | "ownedFiles"
+                | "exports"
+                | "consumes"
+                | "onEnable"
+                | "onDisable"
+                | "onUpgrade"
+                | "onRemove"
+        ),
+        serde_json::Value::Object(map) if map.is_empty() => key == "tables",
+        _ => false,
+    }
+}
+
+fn merge_unknown_json_fields(raw: &serde_json::Value, normalized: &mut serde_json::Value) {
+    match (raw, normalized) {
+        (serde_json::Value::Object(raw_obj), serde_json::Value::Object(norm_obj)) => {
+            for (k, raw_v) in raw_obj {
+                if let Some(norm_v) = norm_obj.get_mut(k) {
+                    merge_unknown_json_fields(raw_v, norm_v);
+                } else if !is_known_serde_skipped_empty(k, raw_v) {
+                    norm_obj.insert(k.clone(), raw_v.clone());
+                }
+            }
+        }
+        (serde_json::Value::Array(raw_arr), serde_json::Value::Array(norm_arr))
+            if raw_arr.len() == norm_arr.len() =>
+        {
+            for (raw_item, norm_item) in raw_arr.iter().zip(norm_arr.iter_mut()) {
+                merge_unknown_json_fields(raw_item, norm_item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_manifest_value(
+    raw: &serde_json::Value,
+    manifest: &PluginManifest,
+) -> Result<serde_json::Value, ContractError> {
+    let mut normalized = serde_json::to_value(manifest)
+        .map_err(|e| err_internal(format!("serialize bundled manifest value: {e}")))?;
+    merge_unknown_json_fields(raw, &mut normalized);
+    Ok(canonicalize_json_value(&normalized))
+}
+
+fn load_raw_or_serialized_manifest(
+    entry_dir: &Path,
+    manifest: &PluginManifest,
+) -> Result<serde_json::Value, ContractError> {
+    let manifest_path = entry_dir.join(PLUGIN_MANIFEST_FILENAME);
+    if let Some(raw) = read_raw_json_bounded(&manifest_path) {
+        return normalize_manifest_value(&raw, manifest);
+    }
+    serde_json::to_value(manifest)
+        .map(|v| canonicalize_json_value(&v))
+        .map_err(|e| err_internal(format!("serialize bundled manifest value: {e}")))
+}
+
+fn collect_dir_files_no_symlinks(
+    root: &Path,
+    current: &Path,
+    out: &mut std::collections::BTreeSet<String>,
+) -> bool {
+    let Ok(entries) = fs::read_dir(current) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.file_type().is_dir() {
+            if !collect_dir_files_no_symlinks(root, &path, out) {
+                return false;
+            }
+        } else if meta.file_type().is_file() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                return false;
+            };
+            out.insert(rel.to_string_lossy().replace('\\', "/"));
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn installed_dir_matches_manifest_strict(existing: &PluginRecord) -> bool {
+    if existing.manifest.files.is_empty() {
+        return false;
+    }
+    let install_dir = Path::new(&existing.install_dir);
+    let Ok(dir_meta) = fs::symlink_metadata(install_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return false;
+    }
+    let mut allowed: std::collections::BTreeSet<String> = existing
+        .manifest
+        .files
+        .keys()
+        .map(|k| k.replace('\\', "/"))
+        .collect();
+    allowed.insert(PLUGIN_MANIFEST_FILENAME.to_string());
+
+    let mut actual_files = std::collections::BTreeSet::new();
+    if !collect_dir_files_no_symlinks(install_dir, install_dir, &mut actual_files) {
+        return false;
+    }
+    // Reject any extra user-added files or missing listed files so backup removal never loses them.
+    if actual_files.iter().any(|rel| !allowed.contains(rel)) {
+        return false;
+    }
+    for (rel_str, expected_digest) in &existing.manifest.files {
+        let Ok(rel) = validate_relative_path(rel_str) else {
+            return false;
+        };
+        let path = install_dir.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return false;
+        }
+        let Ok(actual) = sha256_file(&path) else {
+            return false;
+        };
+        if !actual.eq_ignore_ascii_case(expected_digest) {
+            return false;
+        }
+    }
+    // Verify on-disk nexus-plugin.json matches the stored manifest (detect manifest-only edits).
+    let manifest_disk_path = install_dir.join(PLUGIN_MANIFEST_FILENAME);
+    let Ok(manifest_meta) = fs::symlink_metadata(&manifest_disk_path) else {
+        return false;
+    };
+    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(manifest_bytes) = read_regular_file_bounded(&manifest_disk_path, MAX_MANIFEST_BYTES) else {
+        return false;
+    };
+    let Ok(disk_manifest) = serde_json::from_slice::<PluginManifest>(&manifest_bytes) else {
+        return false;
+    };
+    if disk_manifest != existing.manifest {
+        return false;
+    }
+    true
+}
+
+fn paths_refer_to_same_dir(existing: &str, expected: &Path) -> bool {
+    let existing_path = Path::new(existing);
+    let a = fs::canonicalize(existing_path).unwrap_or_else(|_| existing_path.to_path_buf());
+    let b = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn check_bundled_refresh_eligibility(
+    existing: &PluginRecord,
+    expected_install_dir: &Path,
+    raw_registry_manifest: Option<&serde_json::Value>,
+    known_digests: Option<&BTreeMap<String, Vec<String>>>,
+) -> RefreshDecision {
+    if existing.origin.as_deref() == Some(PLUGIN_ORIGIN_USER) {
+        return RefreshDecision::Skip;
+    }
+    let Some(raw_reg) = raw_registry_manifest else {
+        return RefreshDecision::MarkUserAndSkip(
+            "missing raw manifest in registry; kept as user-managed".to_string(),
+        );
+    };
+    let install_dir = Path::new(&existing.install_dir);
+    let Some(raw_disk) = read_raw_json_bounded(&install_dir.join(PLUGIN_MANIFEST_FILENAME)) else {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed manifest missing or unreadable; kept as user-managed".to_string(),
+        );
+    };
+    let Ok(disk_manifest) = serde_json::from_value::<PluginManifest>(raw_disk.clone()) else {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed manifest invalid; kept as user-managed".to_string(),
+        );
+    };
+    let (Ok(reg_norm), Ok(disk_norm)) = (
+        normalize_manifest_value(raw_reg, &existing.manifest),
+        normalize_manifest_value(&raw_disk, &disk_manifest),
+    ) else {
+        return RefreshDecision::MarkUserAndSkip(
+            "could not normalize installed manifest; kept as user-managed".to_string(),
+        );
+    };
+    let reg_digest = canonical_json_digest(&reg_norm);
+    let disk_digest = canonical_json_digest(&disk_norm);
+    let disk_raw_digest = canonical_json_digest(&raw_disk);
+    if reg_digest != disk_digest {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed manifest on disk differs from registry; kept as user-managed".to_string(),
+        );
+    }
+    if existing.origin.is_none() {
+        if !paths_refer_to_same_dir(&existing.install_dir, expected_install_dir) {
+            return RefreshDecision::MarkUserAndSkip(
+                "install directory differs from bundled location; kept as user-managed".to_string(),
+            );
+        }
+        let Some(table) = known_digests else {
+            tracing::warn!(
+                target: "nexus::plugins",
+                plugin = %existing.id,
+                "skipping refresh of unstamped plugin because known-bundled-digests.json is unavailable"
+            );
+            return RefreshDecision::Skip;
+        };
+        let matches_release = table.get(&existing.id).is_some_and(|list| {
+            list.iter().any(|known| {
+                known.eq_ignore_ascii_case(&disk_digest)
+                    || known.eq_ignore_ascii_case(&disk_raw_digest)
+            })
+        });
+        if !matches_release {
+            return RefreshDecision::MarkUserAndSkip(
+                "installed manifest does not match any published bundled release; kept as user-managed"
+                    .to_string(),
+            );
+        }
+    } else if existing
+        .bundled_manifest_digest
+        .as_deref()
+        .is_none_or(|recorded| !recorded.eq_ignore_ascii_case(&disk_digest))
+    {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed manifest differs from the recorded bundled digest; kept as user-managed"
+                .to_string(),
+        );
+    }
+    // Check both stamped and unstamped bundles for on-disk edits or extra user files before swap.
+    if !installed_dir_matches_manifest_strict(existing) {
+        return RefreshDecision::MarkUserAndSkip(
+            "installed files were modified or contain extra files; kept as user-managed"
+                .to_string(),
+        );
+    }
+    RefreshDecision::Eligible(disk_digest)
+}
+
+fn snapshot_shim(path: &Path) -> Result<Option<(Vec<u8>, u32)>, ContractError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(err_internal(format!(
+                    "command shim {} is not a regular file",
+                    path.display()
+                )));
+            }
+            let bytes = fs::read(path).map_err(|e| {
+                err_internal(format!("read existing shim {}: {e}", path.display()))
+            })?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = 0o700;
+            Ok(Some((bytes, mode)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err_internal(format!(
+            "inspect existing shim {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+fn restore_shim(path: &Path, snapshot: &Option<(Vec<u8>, u32)>) {
+    match snapshot {
+        Some((bytes, mode)) => {
+            let _ = atomic_write_0600(path, bytes);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn expected_binary_digest(manifest: &PluginManifest) -> Option<&str> {
+    let Ok(bin_rel) = validate_relative_path(&manifest.binary) else {
+        return None;
+    };
+    let normalized = bin_rel.to_string_lossy().replace('\\', "/");
+    manifest
+        .files
+        .get(&normalized)
+        .or_else(|| manifest.files.get(&manifest.binary))
+        .map(String::as_str)
+}
+
+fn refresh_existing_bundled_plugin(
+    nexus_home: &Path,
+    registry: &mut PluginRegistryFile,
+    existing: &PluginRecord,
+    entry_dir: &Path,
+    plugins_dir: &Path,
+    install_dir: &Path,
+    manifest: PluginManifest,
+    old_raw_manifest: Option<&serde_json::Value>,
+    new_raw_manifest: &serde_json::Value,
+) -> Result<(), ContractError> {
+    refresh_existing_bundled_plugin_inner(
+        nexus_home,
+        registry,
+        existing,
+        entry_dir,
+        plugins_dir,
+        install_dir,
+        manifest,
+        old_raw_manifest,
+        new_raw_manifest,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_existing_bundled_plugin_inner(
+    nexus_home: &Path,
+    registry: &mut PluginRegistryFile,
+    existing: &PluginRecord,
+    entry_dir: &Path,
+    plugins_dir: &Path,
+    install_dir: &Path,
+    manifest: PluginManifest,
+    old_raw_manifest: Option<&serde_json::Value>,
+    new_raw_manifest: &serde_json::Value,
+    fail_after_shim_idx: Option<usize>,
+) -> Result<(), ContractError> {
+    if let Some(old_raw) = old_raw_manifest {
+        if manifest_value_without_files(old_raw) != manifest_value_without_files(new_raw_manifest) {
+            return Err(err_conflict(format!(
+                "bundled plugin '{}' manifest changed outside file hashes; needs a real upgrade",
+                existing.id
+            )));
+        }
+    }
+    // Preflight command, provider, storage, and lifecycle conflicts before touching disk.
+    check_command_collisions(registry, &manifest)?;
+    if existing.state == PluginState::Enabled {
+        check_enable_conflicts(registry, &manifest)?;
+    }
+
+    ensure_dir_0700(plugins_dir)?;
+    let temp_install =
+        plugins_dir.join(format!(".install-{}-{}", manifest.id, uuid::Uuid::new_v4()));
+    let backup_install =
+        plugins_dir.join(format!(".prev-{}-{}", manifest.id, uuid::Uuid::new_v4()));
+    ensure_dir_0700(&temp_install)?;
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| err_internal(format!("serialize bundled manifest: {e}")))?;
+    let bin_rel = validate_relative_path(&manifest.binary)?;
+
+    let copy_res = (|| -> Result<(), ContractError> {
+        atomic_write_0600(&temp_install.join(PLUGIN_MANIFEST_FILENAME), &manifest_bytes)?;
+        for (rel_str, expected_digest) in &manifest.files {
+            let rel = validate_relative_path(rel_str)?;
+            let src_file = entry_dir.join(&rel);
+            let dst_file = temp_install.join(&rel);
+            if let Some(parent) = dst_file.parent() {
+                ensure_dir_0700(parent)?;
+            }
+            let is_exec = rel == bin_rel;
+            atomic_copy_verified_file(&src_file, &dst_file, expected_digest, is_exec)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_dir_all(&temp_install);
+        return Err(err);
+    }
+
+    let old_cmds = existing.manifest.declared_command_names();
+    let old_cmd_set: std::collections::BTreeSet<&str> =
+        old_cmds.iter().map(String::as_str).collect();
+    let new_cmds = manifest.declared_command_names();
+    let mut shim_snapshots: Vec<(PathBuf, Option<(Vec<u8>, u32)>)> = Vec::new();
+    if existing.state == PluginState::Enabled {
+        let old_bin_digest = expected_binary_digest(&existing.manifest);
+        let bin_dir = nexus_home.join("bin");
+        let mut all_cmds = std::collections::BTreeSet::new();
+        for cmd in old_cmds.iter().chain(new_cmds.iter()) {
+            all_cmds.insert(cmd.clone());
+        }
+        for cmd in &all_cmds {
+            let path = bin_dir.join(format!("nexus-{cmd}"));
+            let snap = match snapshot_shim(&path) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&temp_install);
+                    return Err(err);
+                }
+            };
+            if let Some((ref bytes, _)) = snap {
+                if !old_cmd_set.contains(cmd.as_str()) {
+                    let _ = fs::remove_dir_all(&temp_install);
+                    return Err(err_conflict(format!(
+                        "command shim {} already exists and is not owned by plugin '{}'",
+                        path.display(),
+                        existing.id
+                    )));
+                }
+                let actual = hex::encode(Sha256::digest(bytes));
+                let owned = old_bin_digest.is_some_and(|d| actual.eq_ignore_ascii_case(d));
+                if !owned {
+                    let _ = fs::remove_dir_all(&temp_install);
+                    return Err(err_conflict(format!(
+                        "existing command shim {} was modified outside plugin '{}'; refusing overwrite or removal",
+                        path.display(),
+                        existing.id
+                    )));
+                }
+            }
+            shim_snapshots.push((path, snap));
+        }
+    }
+
+    let had_existing = install_dir.exists();
+    if had_existing {
+        fs::rename(install_dir, &backup_install).map_err(|e| {
+            let _ = fs::remove_dir_all(&temp_install);
+            err_internal(format!(
+                "backup existing plugin dir {}: {e}",
+                install_dir.display()
+            ))
+        })?;
+    }
+    if let Err(err) = fs::rename(&temp_install, install_dir) {
+        let _ = fs::remove_dir_all(&temp_install);
+        if had_existing {
+            let _ = fs::rename(&backup_install, install_dir);
+        }
+        return Err(err_internal(format!(
+            "finalize refreshed bundled plugin dir {}: {err}",
+            install_dir.display()
+        )));
+    }
+
+    let rollback = |had_existing: bool, snaps: &[(PathBuf, Option<(Vec<u8>, u32)>)]| {
+        for (path, snap) in snaps {
+            restore_shim(path, snap);
+        }
+        let _ = fs::remove_dir_all(install_dir);
+        if had_existing {
+            let _ = fs::rename(&backup_install, install_dir);
+        }
+    };
+
+    let activated_binary = if existing.state == PluginState::Enabled {
+        let staged_binary = install_dir.join(&bin_rel);
+        let expected_digest = match manifest
+            .files
+            .get(&bin_rel.to_string_lossy().replace('\\', "/"))
+            .or_else(|| {
+                manifest
+                    .files
+                    .get(&bin_rel.to_string_lossy().into_owned())
+            }) {
+            Some(d) => d,
+            None => {
+                rollback(had_existing, &shim_snapshots);
+                return Err(err_invalid(
+                    "bundled plugin binary digest missing from manifest",
+                ));
+            }
+        };
+        if new_cmds.is_empty() {
+            let actual = match sha256_file(&staged_binary) {
+                Ok(a) => a,
+                Err(err) => {
+                    rollback(had_existing, &shim_snapshots);
+                    return Err(err);
+                }
+            };
+            if !actual.eq_ignore_ascii_case(expected_digest) {
+                rollback(had_existing, &shim_snapshots);
+                return Err(err_invalid(format!(
+                    "staged plugin binary SHA-256 mismatch for '{}'",
+                    manifest.id
+                )));
+            }
+            None
+        } else {
+            let bin_dir = nexus_home.join("bin");
+            if let Err(err) = ensure_dir_0700(&bin_dir) {
+                rollback(had_existing, &shim_snapshots);
+                return Err(err);
+            }
+            let mut first_path: Option<PathBuf> = None;
+            for (idx, cmd) in new_cmds.iter().enumerate() {
+                let dst = bin_dir.join(format!("nexus-{cmd}"));
+                if let Err(err) =
+                    atomic_copy_verified_file(&staged_binary, &dst, expected_digest, true)
+                {
+                    rollback(had_existing, &shim_snapshots);
+                    return Err(err);
+                }
+                if fail_after_shim_idx == Some(idx) {
+                    rollback(had_existing, &shim_snapshots);
+                    return Err(err_internal(format!(
+                        "simulated failure after updating shim '{}'",
+                        dst.display()
+                    )));
+                }
+                if first_path.is_none() {
+                    first_path = Some(dst);
+                }
+            }
+            first_path.map(|p| p.to_string_lossy().into_owned())
+        }
+    } else {
+        None
+    };
+
+    let updated = PluginRecord {
+        id: existing.id.clone(),
+        state: existing.state,
+        state_dir: existing.state_dir.clone(),
+        install_dir: install_dir.to_string_lossy().into_owned(),
+        activated_binary,
+        installed_at: existing.installed_at,
+        updated_at: now(),
+        last_failure: existing.last_failure.clone(),
+        origin: Some(PLUGIN_ORIGIN_BUNDLED.to_string()),
+        origin_note: None,
+        bundled_manifest_digest: serde_json::to_value(&manifest)
+            .ok()
+            .map(|v| canonical_json_digest(&v)),
+        refresh_warning: None,
+        manifest: manifest.clone(),
+    };
+    registry.plugins.insert(existing.id.clone(), updated);
+    if let Err(err) = save_registry(nexus_home, registry) {
+        registry
+            .plugins
+            .insert(existing.id.clone(), existing.clone());
+        rollback(had_existing, &shim_snapshots);
+        return Err(err);
+    }
+
+    if existing.state == PluginState::Enabled {
+        let new_set: std::collections::BTreeSet<&str> =
+            new_cmds.iter().map(String::as_str).collect();
+        let bin_dir = nexus_home.join("bin");
+        for old_cmd in &old_cmds {
+            if !new_set.contains(old_cmd.as_str()) {
+                let _ = fs::remove_file(bin_dir.join(format!("nexus-{old_cmd}")));
+            }
+        }
+    }
+
+    if had_existing {
+        let _ = fs::remove_dir_all(&backup_install);
+    }
+    Ok(())
 }
 
 fn is_valid_gateway_package_dir(dir: &Path) -> bool {
@@ -3336,6 +4263,10 @@ fn ensure_installed_gateway_plugin_registered(
         installed_at: ts,
         updated_at: ts,
         last_failure: None,
+        origin: None,
+        origin_note: None,
+        bundled_manifest_digest: None,
+        refresh_warning: None,
         manifest,
     };
     registry.plugins.insert(plugin_id.clone(), record);
@@ -3420,6 +4351,7 @@ mod tests {
             dependencies: Vec::new(),
             storage: None,
             provides: Vec::new(),
+            hooks: vec![],
             lifecycle_states: Vec::new(),
             lifecycle: PluginLifecycleHooks {
                 on_enable: on_enable.iter().map(|s| s.to_string()).collect(),
@@ -3591,6 +4523,10 @@ mod tests {
                 installed_at: 1,
                 updated_at: 1,
                 last_failure: None,
+                origin: None,
+                origin_note: None,
+                bundled_manifest_digest: None,
+                refresh_warning: None,
                 manifest: PluginManifest {
                     schema_version: 2,
                     id: "custom-carrier".to_string(),
@@ -3607,6 +4543,7 @@ mod tests {
                     dependencies: vec![],
                     storage: None,
                     provides: vec![],
+                    hooks: vec![],
                     lifecycle_states: vec![],
                     lifecycle: PluginLifecycleHooks::default(),
                     capabilities: vec![IDENTITIES_CARRIER_CAPABILITY.to_string()],
@@ -3797,5 +4734,93 @@ mod tests {
         assert!(!unix_map.contains_key("SystemRoot"));
         assert!(!unix_map.contains_key("USERPROFILE"));
         assert!(!unix_map.contains_key("OPENAI_API_KEY"));
+    }
+
+    #[test]
+    fn bundled_refresh_rolls_back_first_shim_on_failure_after_first_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nexus_home = tmp.path().join("home");
+        fs::create_dir_all(&nexus_home).unwrap();
+
+        let write_entry = |root: &Path, id: &str, bytes: &[u8]| -> PluginManifest {
+            let dir = root.join(id);
+            let bin_rel = format!("bin/nexus-{id}");
+            let bin_path = dir.join(&bin_rel);
+            fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+            fs::write(&bin_path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let digest = hex::encode(Sha256::digest(bytes));
+            let val = serde_json::json!({
+                "schemaVersion": 1,
+                "id": id,
+                "package": format!("nexus-{id}"),
+                "version": "0.1.0",
+                "commands": [
+                    { "name": "pair-first", "description": "First command", "args": [] },
+                    { "name": "pair-second", "description": "Second command", "args": [] }
+                ],
+                "binary": bin_rel,
+                "stateDir": id,
+                "files": { bin_rel: digest },
+            });
+            let manifest: PluginManifest = serde_json::from_value(val).unwrap();
+            fs::write(
+                dir.join(PLUGIN_MANIFEST_FILENAME),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            manifest
+        };
+
+        let initial_bundle = tmp.path().join("initial");
+        let _m_old = write_entry(&initial_bundle, "pair", b"#!/bin/sh\necho pair-old\n");
+        let installed = ensure_bundled_plugins_registered(&nexus_home, Some(&initial_bundle)).unwrap();
+        assert_eq!(installed, vec!["pair".to_string()]);
+
+        let next_bundle = tmp.path().join("next");
+        let m_new = write_entry(&next_bundle, "pair", b"#!/bin/sh\necho pair-new\n");
+        let mut reg = load_registry(&nexus_home).unwrap();
+        let existing = reg.plugins["pair"].clone();
+        let plugins_dir = plugins_root(&nexus_home);
+        let install_dir = plugins_dir.join("pair");
+
+        let old_raw = serde_json::to_value(&existing.manifest).unwrap();
+        let new_raw = serde_json::to_value(&m_new).unwrap();
+        let err = refresh_existing_bundled_plugin_inner(
+            &nexus_home,
+            &mut reg,
+            &existing,
+            &next_bundle.join("pair"),
+            &plugins_dir,
+            &install_dir,
+            m_new,
+            Some(&old_raw),
+            &new_raw,
+            Some(0), // fail immediately after writing shim 0 (pair-first)
+        )
+        .expect_err("simulated post-first-shim failure must return error");
+        assert!(err.message.contains("simulated failure after updating shim"));
+
+        // Both shims, installed binary, and registry must be restored to exact initial state.
+        assert_eq!(
+            fs::read(nexus_home.join("bin/nexus-pair-first")).unwrap(),
+            b"#!/bin/sh\necho pair-old\n"
+        );
+        assert_eq!(
+            fs::read(nexus_home.join("bin/nexus-pair-second")).unwrap(),
+            b"#!/bin/sh\necho pair-old\n"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("bin/nexus-pair")).unwrap(),
+            b"#!/bin/sh\necho pair-old\n"
+        );
+        assert_eq!(
+            load_registry(&nexus_home).unwrap().plugins["pair"].manifest,
+            existing.manifest
+        );
     }
 }

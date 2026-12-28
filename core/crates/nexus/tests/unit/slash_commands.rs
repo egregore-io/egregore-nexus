@@ -55,25 +55,45 @@ fn model_switch_uses_native_control_only_on_headed_codex_and_claude() {
 #[test]
 fn claude_pty_slash_injects_verbatim() {
     assert_eq!(
-        prompt_slash_action(&row(Some("claude"), Some("pty")), "/compact").unwrap(),
+        prompt_slash_action(&row(Some("claude"), Some("pty")), "/clear").unwrap(),
         Some(PromptSlashAction::PromptVerbatim)
+    );
+    assert_eq!(
+        prompt_slash_action(&row(Some("claude"), Some("pty")), "/compact").unwrap(),
+        Some(PromptSlashAction::NativeCompact(None))
+    );
+    assert_eq!(
+        prompt_slash_action(&row(Some("claude"), Some("pty")), "/compact keep auth decisions")
+            .unwrap(),
+        Some(PromptSlashAction::NativeCompact(Some(
+            "keep auth decisions".into()
+        )))
     );
 }
 
 #[test]
 fn claude_acp_slash_fails_fast() {
-    let err = prompt_slash_action(&row(Some("claude"), Some("acp")), "/compact").unwrap_err();
+    let err = prompt_slash_action(&row(Some("claude"), Some("acp")), "/clear").unwrap_err();
     assert!(err
         .message
-        .contains("unsupported slash command /compact for claude"));
+        .contains("unsupported slash command /clear for claude"));
     assert!(err.message.contains("headed PTY"));
+
+    let compact_err =
+        prompt_slash_action(&row(Some("claude"), Some("acp")), "/compact").unwrap_err();
+    assert!(compact_err
+        .message
+        .contains("unsupported slash command /compact for claude"));
+    assert!(compact_err
+        .message
+        .contains("native compact-capable transport"));
 }
 
 #[test]
 fn codex_appserver_compact_maps_to_native_action() {
     assert_eq!(
         prompt_slash_action(&row(Some("codex"), Some("codex-appserver")), "/compact").unwrap(),
-        Some(PromptSlashAction::NativeCompact)
+        Some(PromptSlashAction::NativeCompact(None))
     );
 }
 
@@ -81,7 +101,7 @@ fn codex_appserver_compact_maps_to_native_action() {
 fn codex_acp_compact_maps_to_native_action() {
     assert_eq!(
         prompt_slash_action(&row(Some("codex"), Some("acp")), "/compact").unwrap(),
-        Some(PromptSlashAction::NativeCompact)
+        Some(PromptSlashAction::NativeCompact(None))
     );
 }
 
@@ -98,11 +118,11 @@ fn opencode_slash_commands_are_unsupported() {
 fn hermes_compact_maps_to_native_action() {
     assert_eq!(
         prompt_slash_action(&row(Some("hermes"), Some("pty")), "/compact").unwrap(),
-        Some(PromptSlashAction::NativeCompact)
+        Some(PromptSlashAction::NativeCompact(None))
     );
     assert_eq!(
         prompt_slash_action(&row(Some("hermes"), Some("pty")), "/compress").unwrap(),
-        Some(PromptSlashAction::NativeCompact)
+        Some(PromptSlashAction::NativeCompact(None))
     );
 }
 

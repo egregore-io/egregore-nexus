@@ -468,14 +468,26 @@ pub(super) async fn handle_query(
                     }
                 }
             };
-            let bindings = match AccountBindings::new(&state.store)
-                .list(req.account_id.as_deref())
-                .await
+            let bindings = match list_enriched_account_bindings(
+                &state.store,
+                req.account_id.as_deref(),
+            )
+            .await
             {
                 Ok(bindings) => bindings,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
+            let active_runtimes = match list_active_runtimes(&state.store).await {
+                Ok(runtimes) => runtimes,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            DaemonIpcResponse::success(
+                request_id,
+                json!({
+                    "bindings": bindings,
+                    "activeRuntimes": active_runtimes,
+                }),
+            )
         }
         "account_binding.report_auth_probe" | "local.accountBinding.reportAuthProbe" => {
             if !is_strict_local_operator(caller.as_ref()) {
@@ -551,5 +563,198 @@ pub(super) async fn handle_query(
             codes::METHOD_NOT_FOUND,
             format!("unknown account binding method '{method}'"),
         ),
+    }
+}
+
+async fn list_enriched_account_bindings(
+    store: &nexus_store::Store,
+    account_id: Option<&str>,
+) -> Result<Vec<Value>, nexus_common::NexusError> {
+    let bindings = AccountBindings::new(store).list(account_id).await?;
+    let agents_repo = Agents::new(store);
+    let runtimes_repo = AgentRuntimes::new(store);
+    let mut enriched = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        let mut obj = match serde_json::to_value(&binding) {
+            Ok(Value::Object(map)) => map,
+            Ok(_) => {
+                return Err(nexus_common::NexusError::Store(
+                    "expected serialized account binding object".into(),
+                ));
+            }
+            Err(error) => {
+                return Err(nexus_common::NexusError::Store(format!(
+                    "serialize account binding: {error}"
+                )));
+            }
+        };
+        let name = agents_repo
+            .find_by_id(&binding.agent_id)
+            .await?
+            .and_then(|agent| agent.name)
+            .filter(|name| !name.trim().is_empty());
+        let running = !runtimes_repo
+            .list_for_agent(&binding.agent_id, false)
+            .await?
+            .is_empty();
+        if let Some(name) = name {
+            obj.insert("name".to_string(), Value::String(name));
+        }
+        obj.insert("running".to_string(), Value::Bool(running));
+        enriched.push(Value::Object(obj));
+    }
+    Ok(enriched)
+}
+
+async fn list_active_runtimes(
+    store: &nexus_store::Store,
+) -> Result<Vec<Value>, nexus_common::NexusError> {
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT runtime_id, agent_id, harness, os_pid \
+             FROM agent_runtimes \
+             WHERE active = 1 AND stopped_at IS NULL \
+             ORDER BY runtime_id ASC",
+            (),
+        )
+        .await
+        .map_err(|error| nexus_common::NexusError::Store(format!("list active runtimes: {error}")))?;
+    let agents_repo = Agents::new(store);
+    let mut out = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|error| nexus_common::NexusError::Store(format!("read active runtime: {error}")))?
+    {
+        let runtime_id: String = row
+            .get(0)
+            .map_err(|error| nexus_common::NexusError::Store(format!("runtime_id: {error}")))?;
+        let agent_id: String = row
+            .get(1)
+            .map_err(|error| nexus_common::NexusError::Store(format!("agent_id: {error}")))?;
+        let harness: Option<String> = row.get(2).ok();
+        let os_pid: Option<i64> = row.get(3).ok();
+        let name = agents_repo
+            .find_by_id(&agent_id)
+            .await?
+            .and_then(|agent| agent.name)
+            .filter(|name| !name.trim().is_empty());
+        let mut obj = serde_json::Map::new();
+        obj.insert("runtimeId".to_string(), Value::String(runtime_id));
+        obj.insert("agentId".to_string(), Value::String(agent_id));
+        if let Some(name) = name {
+            obj.insert("name".to_string(), Value::String(name));
+        }
+        if let Some(harness) = harness.filter(|h| !h.trim().is_empty()) {
+            obj.insert("harness".to_string(), Value::String(harness));
+        }
+        if let Some(pid) = os_pid.filter(|pid| *pid > 0) {
+            obj.insert("osPid".to_string(), json!(pid));
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libsql::params;
+    use nexus_store::Store;
+
+    async fn insert_binding(store: &Store, agent_id: &str, harness: &str, account_id: &str) {
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO account_bindings \
+                 (agent_id, harness, account_id, provider_id, profile_mode, env_overrides_json, \
+                  env_unset_json, expected_handle, proxy_url, status, attachments_version, \
+                  updated_at_iso, signed_by, signature, updated_at) \
+                 VALUES (?1, ?2, ?3, 'accounts', 'isolated', '{}', '[]', NULL, NULL, 'active', \
+                         1, '2026-01-01T00:00:00Z', 'fp', 'sig', 100)",
+                params![agent_id, harness, account_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn insert_agent(store: &Store, agent_id: &str, name: &str) {
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO agents (agent_id, project, name, default_harness, role, tier, \
+                 disabled_at, created_at) VALUES (?1, 'default', ?2, 'claude', NULL, 'agent', NULL, 100)",
+                params![agent_id, name],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn insert_runtime(
+        store: &Store,
+        runtime_id: &str,
+        agent_id: &str,
+        active: i64,
+        stopped_at: Option<i64>,
+    ) {
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO agent_runtimes (runtime_id, agent_id, harness, cwd, transport, \
+                 presence, active, started_at, stopped_at, last_heartbeat) \
+                 VALUES (?1, ?2, 'claude', NULL, 'pty', 'online', ?3, 100, ?4, NULL)",
+                params![runtime_id, agent_id, active, stopped_at],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_enriched_account_bindings_adds_name_and_running_state() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+
+        insert_agent(&store, "a_live", "alpha").await;
+        insert_runtime(&store, "rt_live", "a_live", 1, None).await;
+        insert_binding(&store, "a_live", "claude", "acc_one").await;
+
+        insert_agent(&store, "a_stopped", "beta").await;
+        insert_runtime(&store, "rt_stopped", "a_stopped", 0, Some(200)).await;
+        insert_binding(&store, "a_stopped", "claude", "acc_one").await;
+
+        insert_binding(&store, "a_unknown", "codex", "acc_one").await;
+        insert_binding(&store, "a_other", "claude", "acc_two").await;
+
+        let rows = list_enriched_account_bindings(&store, Some("acc_one"))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+
+        let by_id: std::collections::BTreeMap<String, &Value> = rows
+            .iter()
+            .map(|row| (row["agentId"].as_str().unwrap().to_string(), row))
+            .collect();
+
+        let live = by_id["a_live"];
+        assert_eq!(live["accountId"], "acc_one");
+        assert_eq!(live["harness"], "claude");
+        assert_eq!(live["name"], "alpha");
+        assert_eq!(live["running"], true);
+
+        let stopped = by_id["a_stopped"];
+        assert_eq!(stopped["name"], "beta");
+        assert_eq!(stopped["running"], false);
+
+        let unknown = by_id["a_unknown"];
+        assert!(unknown.get("name").is_none());
+        assert_eq!(unknown["running"], false);
+
+        let active_runtimes = list_active_runtimes(&store).await.unwrap();
+        assert_eq!(active_runtimes.len(), 1);
+        assert_eq!(active_runtimes[0]["runtimeId"], "rt_live");
+        assert_eq!(active_runtimes[0]["agentId"], "a_live");
+        assert_eq!(active_runtimes[0]["name"], "alpha");
+        assert_eq!(active_runtimes[0]["harness"], "claude");
     }
 }

@@ -717,6 +717,12 @@ arbitration:
   without closing the channel. Closing an ACP channel discards disclosure only
   and never dismisses open broker requests.
 
+`GET /api/v1/sessions/:sessionId/acp-requests` and `GET /api/v1/permissions` return open requests in
+`items`. An empty list means that none are open. If the Gateway cannot reach the daemon service, both
+answer `503` with `{"error":{"code":"hook_decisions_unavailable","message":"..."}}`. A session socket
+then sends one `acp.requests.unavailable` frame with `agentId`, `sessionId`, `runtimeId`, `status: 503`
+and the same `error` object. The next `acp.requests.snapshot` ends the outage.
+
 When the Gateway runs with `NEXUS_ACP_CONTEXT_ALIASES=1`, `structured-bridge`
 channels (which do not advertise a native `descriptorSeam`) remain openable
 without weakening `native-acp` fail-closed seam verification: client
@@ -878,6 +884,8 @@ endpoints enqueue daemon command intents unless explicitly marked as not impleme
 | GET | `/notifications` | List notification audit rows plus delivered source pushes for the Pub feed. Query: `limit` (default 100, maximum 500), `before` (epoch milliseconds). |
 | GET | `/routing-rules` | List standing routing rules. |
 | GET | `/projects` | List project scope labels derived from registered sessions. Project is not a durable primitive. |
+| GET | `/identities` | Every identity the caller may see: `{identities: [route], notChecked}`. Query: `kind`, `node`. See [Identities and routes](#identities-and-routes). |
+| GET | `/identities/resolve` | What a `name`, an exact `id`, or `subject=caller`/`operator` stands for. Query: also `kind`, `node`. |
 | GET | `/whoami` | Resolve a session by name. Query: `name`. `404` if no such session. The response carries the authenticated caller's exact grant strings as top-level `scopes` (`[]` when none; never inferred from tier). |
 | GET | `/messages/:id` | Read a single message by id. For authenticated human browser sessions, the returned message id is marked delivered for that exact session. |
 | GET | `/messages/:id/metadata` | Read a message's opaque metadata JSON bag. Missing metadata returns `{}`. |
@@ -894,6 +902,33 @@ endpoints enqueue daemon command intents unless explicitly marked as not impleme
 | GET | `/openapi` | OpenAPI 3.x discovery document generated from the same route registry as `/capabilities`. |
 | GET | `/sources` | List notification sources without tokens. |
 | GET | `/sources/:name` | Read one notification source without its token. |
+
+### Identities and routes
+
+A route is `{id, kind, name, node: {id, name, local}}`. `kind` is `person`, `agent`, `thread`,
+`group` or `topic`; group and topic names are their IDs. `node.id` identifies the computer and
+`node.name` is only its label. `/identities/resolve` answers `200` with one of:
+
+- `{status: "found", route, notChecked}`
+- `{status: "ambiguous", choices: [route], notChecked}`: no kind and no computer is preferred.
+- `{status: "not_found", notChecked}`: certain only when `notChecked` is empty.
+
+A name may be qualified as `name@computer`. An exact ID stands for itself; the `id` parameter never
+matches a name. Disabled, archived and dead identities are not matches; stopped ones are. The word
+`operator` also fits the owner of this computer, whatever the owner's name is.
+
+Linked computers contribute the agents and threads their link already shares. `notChecked` lists the
+ones that could not answer, each with a `reason`: `unreachable` (only what it last shared was
+searched) or `person_id_not_shared` (the name may be its owner, whose ID a link does not share).
+
+`subject=caller` is the identity bound to the verified credential and `subject=operator` is always
+the owner of this computer. A missing or second identity is an error with the code
+`caller_identity_missing`, `operator_identity_missing` or `operator_identity_ambiguous`. Paired
+devices, linked computers and guests get `403`.
+
+To send to a route, `POST /messages` takes `{"to": {"verb": "route", "kind", "id", "nodeId"}}`. No
+name is looked up, so a rename in between changes nothing, and a message to a person or an agent
+cannot land in a thread. A group takes only a body and an idempotency key.
 
 ### Writes / ops
 
@@ -1693,3 +1728,62 @@ Example `GET /api/v1/admin/settings/agent-memory/agents/a_quartz` response:
 
 - [cli.md](cli.md) - the same capabilities from the `nexus` CLI.
 - [architecture.md](architecture.md) - how the gateway and daemon relate.
+
+## Lens store batches
+
+This store is out of use. Nexus does not open it, and every call below answers `404 not_available`.
+The description stays until the code is removed.
+
+Paired devices with `read`, `message` or `operate` may use
+`POST /api/v1/lens/store/read` and `GET /api/v1/lens/store/changes`.
+Only `message` or `operate` permits a batch write. Missing grants return 403.
+Receipt lookup remains unavailable to paired devices.
+
+An authorized Lens client can submit a guarded batch through
+`POST /api/v1/lens/store/batch` or the equivalent `lens.store.batch` query.
+For each insert or upsert, supply either a single `row` or a nonempty ordered
+`rows` array. All rows in the operation share a table and conflict columns.
+The transaction accepts up to 64 operations and 2,000 inserted or upserted
+rows in total. Each operation has one aggregate `expectChanges` check and
+returns one count in `operationChanges`. An invalid row, failed guard or
+constraint failure rolls back the entire batch. Retry the original payload
+and mutation ID unchanged. Older daemons require a single row and reject
+a rows-only insert or upsert.
+
+### Lens entry attachments
+
+Insert `comment_entry_attachments` rows after the associated `comment_entries`
+row in the same guarded batch. Read by `entry_id` in ascending `number` order
+(positive integer). Each row holds an opaque `attachment_id` and a snapshot
+of `name`, `type` and `size` (nonnegative bytes). The attachment service
+owns the files, their lifecycle and the queue. The entry stores no paths or
+transfer state. Rows cannot be updated. Deleting an entry removes its
+references without deleting files.
+
+### Lens file identities
+
+For the first file discussion, insert a row into `file_identities` in
+the same guarded batch as the thread and its anchor. Supply an opaque
+`file_id` (`file_` followed by 32 lowercase hexadecimal digits), nullable
+`project_id`, display `path`, host-normalized `location` and `revision` 1.
+The file ID is the thread subject key and the reference in file anchors,
+baselines, changes and owners. A project can have only one active identity
+at a given location. Different projects may each hold their own identity
+there. A file with a null project must be the sole identity at its location.
+These constraints also apply to upserts and renames.
+
+An attached file without a project can be adopted once. Update its null
+project ID to the selected project without changing the path or location,
+guarding the file ID and previous revision and incrementing the revision
+by one. A concurrent creator that loses an insert race can read the
+winning identity.
+
+For a confirmed rename, filter the update by file ID and prior revision,
+require one changed row, update the display path and lookup location, and
+increment the revision once. A guard that changes no values retains the
+revision. A move to another project clears both location fields and
+increments the revision on the old identity. The ID and any assigned project
+are permanent. Reusing a vacated location requires a new identity.
+
+The embedded store refuses the unreleased path-based file schema on open.
+It does not convert old discussions or import local file history.

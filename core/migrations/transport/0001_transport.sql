@@ -126,3 +126,48 @@ BEGIN
   JOIN developer_event_topics AS topic
     ON topic.topic = json_extract(event.value, '$.topic');
 END;
+
+CREATE TABLE IF NOT EXISTS agent_session_turns (
+  id                    TEXT PRIMARY KEY,
+  session_id            TEXT NOT NULL,
+  status                TEXT NOT NULL,
+  first_stream_event_id INTEGER NOT NULL,
+  last_stream_event_id  INTEGER NOT NULL,
+  started_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL,
+  finalized_at          INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_session_turns_session_event
+  ON agent_session_turns(session_id, last_stream_event_id);
+CREATE INDEX IF NOT EXISTS idx_agent_session_turns_streaming
+  ON agent_session_turns(status, session_id)
+  WHERE status = 'streaming';
+
+CREATE TABLE IF NOT EXISTS agent_session_messages (
+  id                    TEXT PRIMARY KEY,
+  session_id            TEXT NOT NULL,
+  turn_id               TEXT NOT NULL,
+  ordinal               INTEGER NOT NULL,
+  role                  TEXT NOT NULL,
+  author                TEXT,
+  content_json          TEXT NOT NULL,
+  status                TEXT NOT NULL,
+  first_stream_event_id INTEGER NOT NULL,
+  last_stream_event_id  INTEGER NOT NULL,
+  created_at            INTEGER NOT NULL,
+  updated_at            INTEGER NOT NULL,
+  finalized_at          INTEGER,
+  UNIQUE(turn_id, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_session_messages_session_created
+  ON agent_session_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_agent_session_messages_turn
+  ON agent_session_messages(turn_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS agent_session_stream_cursors (
+  session_id                           TEXT PRIMARY KEY,
+  last_materialized_stream_event_id    INTEGER NOT NULL,
+  updated_at                           INTEGER NOT NULL
+);

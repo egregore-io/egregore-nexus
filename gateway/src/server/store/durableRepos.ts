@@ -74,6 +74,7 @@ export interface GatewayRemoteAccessPolicyRecord {
   relay_url: string | null;
   relay_consent_at: number | null;
   relay_consent_host: string | null;
+  chosen_at?: number | null;
   policy_revision: number;
   core_sync_pending: number;
   last_synced_policy_revision: number;
@@ -242,7 +243,7 @@ export class GatewayDeviceAccessRepo {
   async getRemoteAccessPolicy(opts?: DaemonIpcCallOptions) {
     const res = await this.client.queryObjects<GatewayRemoteAccessPolicyRecord>(
       "SELECT id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, " +
-        "policy_revision, core_sync_pending, last_synced_policy_revision, updated_at " +
+        "chosen_at, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at " +
         "FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1",
       [],
       { ...opts, maxRows: 1 },
@@ -257,13 +258,13 @@ export class GatewayDeviceAccessRepo {
     return this.client.execute(
       "INSERT INTO gateway_remote_access_policy " +
         "(id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, " +
-        "policy_revision, core_sync_pending, last_synced_policy_revision, updated_at) " +
-        "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
+        "chosen_at, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at) " +
+        "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(id) DO UPDATE SET " +
         "enabled = excluded.enabled, carrier_mode = excluded.carrier_mode, public_url = excluded.public_url, " +
         "relay_url = excluded.relay_url, relay_consent_at = excluded.relay_consent_at, " +
-        "relay_consent_host = excluded.relay_consent_host, policy_revision = excluded.policy_revision, " +
-        "core_sync_pending = excluded.core_sync_pending, " +
+        "relay_consent_host = excluded.relay_consent_host, chosen_at = excluded.chosen_at, " +
+        "policy_revision = excluded.policy_revision, core_sync_pending = excluded.core_sync_pending, " +
         "last_synced_policy_revision = excluded.last_synced_policy_revision, updated_at = excluded.updated_at",
       [
         policy.enabled,
@@ -272,6 +273,7 @@ export class GatewayDeviceAccessRepo {
         policy.relay_url,
         policy.relay_consent_at,
         policy.relay_consent_host,
+        policy.chosen_at ?? null,
         policy.policy_revision,
         policy.core_sync_pending,
         policy.last_synced_policy_revision,

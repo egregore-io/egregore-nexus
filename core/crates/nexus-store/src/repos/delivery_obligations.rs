@@ -415,6 +415,194 @@ impl<'a> DeliveryObligations<'a> {
         }
     }
 
+    /// Expire pending delivery obligations and inbox rows for an agent stopped on purpose.
+    /// Does NOT write dead-letter rows (`bus_dead`), and keeps messages intact in history.
+    pub async fn expire_pending_for_stopped_agent(
+        &self,
+        agent_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<u64, NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("delivery_obligation_stop_expire")
+            .await?;
+        let result: Result<(u64, Vec<String>), NexusError> = async {
+            // Only expire waiting rows (`pending`/`queued`). Rows already `injecting` are left
+            // in place to settle normally rather than being deleted mid-delivery.
+            let mut rows = tx
+                .query(
+                    "SELECT message_id FROM delivery_obligations
+                     WHERE recipient_agent_id = ?1
+                       AND state IN ('pending', 'queued')",
+                    params![agent_id],
+                )
+                .await?;
+            let mut expired_msg_ids = Vec::new();
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| NexusError::Store(e.to_string()))?
+            {
+                if let Ok(mid) = row.get::<String>(0) {
+                    expired_msg_ids.push(mid);
+                }
+            }
+            drop(rows);
+            let deleted = tx
+                .execute(
+                    "DELETE FROM delivery_obligations
+                     WHERE recipient_agent_id = ?1
+                       AND state IN ('pending', 'queued')",
+                    params![agent_id],
+                )
+                .await?;
+            Ok((deleted, expired_msg_ids))
+        }
+        .await;
+        let (deleted, expired_msg_ids) = match result {
+            Ok(pair) => {
+                tx.commit().await?;
+                pair
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => return Err(error),
+                Err(rollback_err) => return Err(rollback_err),
+            },
+        };
+        for mid in expired_msg_ids {
+            if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+                let _ = self
+                    .store
+                    .execute_parameterized_write(
+                        "inbox_stop_expire",
+                        "DELETE FROM in_flight
+                         WHERE message_id = ?1
+                           AND (recipient_session = ?2 OR recipient_agent_id = ?3)",
+                        params![mid, sid, agent_id],
+                    )
+                    .await;
+            } else {
+                let _ = self
+                    .store
+                    .execute_parameterized_write(
+                        "inbox_stop_expire_agent",
+                        "DELETE FROM in_flight
+                         WHERE message_id = ?1 AND recipient_agent_id = ?2",
+                        params![mid, agent_id],
+                    )
+                    .await;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Atomically replace older waiting (`pending`/`queued`) obligations matching `replace_key`
+    /// and insert the new batch inside a single identity transaction. Rows already `injecting`
+    /// or `delivered` are untouched and never collide on `dedupe_key`.
+    pub async fn insert_batch_with_replace_key(
+        &self,
+        obligations: &[NewDeliveryObligation],
+        replace_key: Option<&str>,
+    ) -> Result<(), NexusError> {
+        if obligations.is_empty() {
+            return Ok(());
+        }
+        let Some(rk) = replace_key.map(str::trim).filter(|k| !k.is_empty()) else {
+            return self.insert_batch(obligations).await;
+        };
+        let tx = self
+            .store
+            .begin_identity_write_txn("delivery_obligation_upsert_replace")
+            .await?;
+        let result: Result<Vec<(String, String)>, NexusError> = async {
+            let mut superseded = Vec::new();
+            for ob in obligations {
+                let suffix = format!(":{}:rk:{rk}", ob.recipient_agent_id);
+                let mut rows = tx
+                    .query(
+                        "SELECT message_id FROM delivery_obligations
+                         WHERE recipient_agent_id = ?1
+                           AND state IN ('pending', 'queued')
+                           AND length(dedupe_key) >= length(?2)
+                           AND substr(dedupe_key, length(dedupe_key) - length(?2) + 1) = ?2",
+                        params![ob.recipient_agent_id.clone(), suffix.clone()],
+                    )
+                    .await?;
+                while let Some(row) = rows
+                    .next()
+                    .await
+                    .map_err(|e| NexusError::Store(e.to_string()))?
+                {
+                    if let Ok(mid) = row.get::<String>(0) {
+                        if mid != ob.message_id {
+                            superseded.push((mid, ob.recipient_agent_id.clone()));
+                        }
+                    }
+                }
+                drop(rows);
+                tx.execute(
+                    "DELETE FROM delivery_obligations
+                     WHERE recipient_agent_id = ?1
+                       AND state IN ('pending', 'queued')
+                       AND message_id != ?2
+                       AND length(dedupe_key) >= length(?3)
+                       AND substr(dedupe_key, length(dedupe_key) - length(?3) + 1) = ?3",
+                    params![ob.recipient_agent_id.clone(), ob.message_id.clone(), suffix],
+                )
+                .await?;
+            }
+            for ob in obligations {
+                tx.execute(
+                    "INSERT INTO delivery_obligations
+                     (message_id, recipient_agent_id, recipient_runtime_id, payload_json,
+                      dedupe_key, attempt, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
+                     ON CONFLICT(message_id, recipient_agent_id) DO UPDATE SET
+                       recipient_runtime_id = excluded.recipient_runtime_id,
+                       payload_json = excluded.payload_json,
+                       dedupe_key = excluded.dedupe_key,
+                       attempt = excluded.attempt,
+                       state = excluded.state,
+                       updated_at = excluded.updated_at",
+                    params![
+                        ob.message_id.clone(),
+                        ob.recipient_agent_id.clone(),
+                        ob.recipient_runtime_id.clone(),
+                        ob.payload_json.clone(),
+                        ob.dedupe_key.clone(),
+                        ob.attempt,
+                        ob.state.clone(),
+                        ob.created_at,
+                    ],
+                )
+                .await?;
+            }
+            Ok(superseded)
+        }
+        .await;
+        let superseded = match result {
+            Ok(rows) => {
+                tx.commit().await?;
+                rows
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => return Err(error),
+                Err(rollback_err) => return Err(rollback_err),
+            },
+        };
+        for (mid, recipient_agent_id) in superseded {
+            let _ = self
+                .store
+                .execute_parameterized_write(
+                    "inbox_replace_key",
+                    "DELETE FROM in_flight WHERE message_id = ?1 AND recipient_agent_id = ?2",
+                    params![mid, recipient_agent_id],
+                )
+                .await;
+        }
+        Ok(())
+    }
+
     /// A transport commit failed: unlike an ACK this also cancels the admission receipt.
     pub async fn abort_admission(&self, message: &str, recipient: &str) -> Result<(), NexusError> {
         let tx = self.store.begin_identity_write_txn("abort_admission").await?;

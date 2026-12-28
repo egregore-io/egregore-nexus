@@ -143,7 +143,7 @@ impl Router {
                     .await
             }
             SendTarget::Publish { topic } => self.resolve_topic(caller, topic).await,
-            SendTarget::Reply => self.resolve_reply(caller).await,
+            SendTarget::Reply => Ok(self.resolve_reply(caller).await?.0),
         }
     }
 
@@ -346,10 +346,14 @@ impl Router {
     /// Reply: resolve into the scope of the caller's most recent inbound message, then route as
     /// that scope would (backend §3 reply-in-context). The reply targets the conversation the
     /// caller last received from — a DM reply goes back to that sender; a thread reply re-fans to
-    /// that thread.
-    async fn resolve_reply(&self, caller: &Caller) -> Result<Resolved, NexusError> {
-        let (scope, from_name, from_agent_id, thread_id) = self.last_inbound(caller).await?;
-        match scope {
+    /// that thread. Also names the message that led there, which is the one being answered.
+    pub(crate) async fn resolve_reply(
+        &self,
+        caller: &Caller,
+    ) -> Result<(Resolved, Option<MessageId>), NexusError> {
+        let (scope, from_name, from_agent_id, thread_id, message_id) =
+            self.last_inbound_with_message_id(caller).await?;
+        let resolved = match scope {
             Scope::Dm => match from_agent_id {
                 Some(agent_id) => self.resolve_dm_agent_id(caller, agent_id).await,
                 None => self.resolve_dm(caller, &from_name).await,
@@ -364,7 +368,8 @@ impl Router {
             Scope::Topic => Err(NexusError::Invalid(
                 "reply: cannot reply into a topic publish".into(),
             )),
-        }
+        };
+        Ok((resolved?, message_id))
     }
 
     /// Resolve the concrete target for an implicit [`SendTarget::Reply`] using the exact same
@@ -430,16 +435,7 @@ impl Router {
 
     /// Find the caller's most recent injected conversation from the bounded reply cursor. Legacy
     /// stores fall back to their newest rich `in_flight`/`messages` row. Returns
-    /// `(scope, from_name, from_agent_id, thread_id)`.
-    async fn last_inbound(
-        &self,
-        caller: &Caller,
-    ) -> Result<(Scope, String, Option<AgentId>, Option<ThreadId>), NexusError> {
-        let (scope, from_name, from_agent_id, thread_id, _) =
-            self.last_inbound_with_message_id(caller).await?;
-        Ok((scope, from_name, from_agent_id, thread_id))
-    }
-
+    /// `(scope, from_name, from_agent_id, thread_id, message_id)`.
     async fn last_inbound_with_message_id(
         &self,
         caller: &Caller,
@@ -867,7 +863,7 @@ impl Router {
     }
 }
 
-fn is_local_operator_name(name: &str) -> bool {
+pub(crate) fn is_local_operator_name(name: &str) -> bool {
     name == "operator"
 }
 

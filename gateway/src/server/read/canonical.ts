@@ -212,6 +212,25 @@ function isMissingTableOrViewError(err: unknown): boolean {
   return /no such table/i.test(message);
 }
 
+const runtimeAccountLoginNameColumnCache = new WeakMap<Client, boolean>();
+
+/**
+ * Detect whether `core_shared_runtime_status_v1` exposes `account_login_name` so a newer Gateway
+ * can safely read an older daemon DB during mixed rollback without failing with `no such column`.
+ */
+export async function hasRuntimeAccountLoginNameColumn(db: Client): Promise<boolean> {
+  const cached = runtimeAccountLoginNameColumnCache.get(db);
+  if (cached !== undefined) return cached;
+  try {
+    const info = await db.execute("PRAGMA table_info(core_shared_runtime_status_v1)");
+    const present = info.rows.some((row) => String(row.name ?? "") === "account_login_name");
+    runtimeAccountLoginNameColumnCache.set(db, present);
+    return present;
+  } catch {
+    return false;
+  }
+}
+
 async function listProjectedRemoteAgentsSafe(db: Client): Promise<ProjectedRemoteAgentRow[]> {
   try {
     return await listProjectedRemoteAgents(db);
@@ -454,23 +473,53 @@ function isHumanIdentityRecord(agentId: string, _metadata: Record<string, unknow
   return agentId.startsWith("h_");
 }
 
-/** Look up the node's durable human owner identity (`h_*`, `role = 'owner'`) from authoritative identity views. */
+/** Look up the node's durable human owner identity (`h_*`) from authoritative identity views.
+ *
+ * Strictly scoped to active human identities (`h_*`): agents and system programs (`a_*`) never
+ * qualify regardless of tier. Prefers an explicit `metadata.role === "owner"` row when present,
+ * and recognizes the active local-operator human row (`h_*`, `tier === "admin"`, no explicit
+ * non-owner `metadata.role`) seeded into `identities_directory_v1` on clean and upgraded homes
+ * where `identities_metadata_v1` has no custom role entry.
+ */
 export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdentity | undefined> {
-  const result = await db.execute(`
-    SELECT d.agent_id, d.name, d.tier, m.metadata_json
-    FROM identities_directory_v1 d
-    LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
-    WHERE d.agent_id LIKE 'h_%'
-    ORDER BY d.updated_at DESC, d.agent_id ASC
-  `);
+  let result: { rows: Row[] };
+  try {
+    result = await db.execute(`
+      SELECT d.agent_id, d.name, d.tier, d.status, m.metadata_json
+      FROM identities_directory_v1 d
+      LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+      WHERE d.agent_id LIKE 'h_%'
+      ORDER BY d.updated_at DESC, d.agent_id ASC
+    `);
+  } catch (err) {
+    if (isMissingTableOrViewError(err)) return undefined;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/no such column:\s*d\.status/i.test(msg)) throw err;
+    result = await db.execute(`
+      SELECT d.agent_id, d.name, d.tier, m.metadata_json
+      FROM identities_directory_v1 d
+      LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+      WHERE d.agent_id LIKE 'h_%'
+      ORDER BY d.updated_at DESC, d.agent_id ASC
+    `);
+  }
+  let fallbackAdminHuman: CanonicalIdentity | undefined;
   for (const row of result.rows) {
+    const agentId = optionalString(row.agent_id);
+    if (!agentId || !agentId.startsWith("h_")) continue;
+    const status = (optionalString(row.status) ?? "active").toLowerCase();
+    if (status === "disabled" || status === "revoked") continue;
     const metadata = parseObject(row.metadata_json);
-    const role = (optionalString(metadata.role) ?? optionalString(row.tier) ?? "").toLowerCase();
-    if (role === "owner") {
+    const explicitRole = optionalString(metadata.role)?.toLowerCase();
+    const tier = optionalString(row.tier)?.toLowerCase();
+    if (explicitRole === "owner") {
       return canonicalIdentityFromRow(row);
     }
+    if (explicitRole === undefined && tier === "admin" && !fallbackAdminHuman) {
+      fallbackAdminHuman = canonicalIdentityFromRow(row);
+    }
   }
-  return undefined;
+  return fallbackAdminHuman;
 }
 
 function isAgentMemberKind(kind: string): boolean {
@@ -745,13 +794,20 @@ export async function canonicalRuntimes(
   if (options.nowStore?.hydrated) {
     return options.nowStore.getRuntimes(options);
   }
-  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const [useIdentitiesPlugin, hasLoginNameColumn] = await Promise.all([
+    isIdentitiesPluginActive(db),
+    hasRuntimeAccountLoginNameColumn(db),
+  ]);
+  const accountLoginNameSql = hasLoginNameColumn
+    ? "r.account_login_name"
+    : "NULL AS account_login_name";
   const result = useIdentitiesPlugin
     ? await db.execute(`
       SELECT r.runtime_id,
              ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
              r.agent_id, r.harness, r.mode, r.backend, r.status,
              r.started_at, r.updated_at, r.account_ref, r.account_login_handle,
+             ${accountLoginNameSql},
              r.model_report_revision, r.model_report_json,
              r.supervision_revision, r.supervision_report_json,
              d.name, m.metadata_json, s.cwd
@@ -770,6 +826,7 @@ export async function canonicalRuntimes(
              ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
              r.agent_id, r.harness, r.mode, r.backend, r.status,
              r.started_at, r.updated_at, r.account_ref, r.account_login_handle,
+             ${accountLoginNameSql},
              r.model_report_revision, r.model_report_json,
              r.supervision_revision, r.supervision_report_json,
              COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
@@ -801,6 +858,9 @@ export async function canonicalRuntimes(
     const accountLoginHandle = active && normalizedStatus !== "stale"
       ? optionalString(row.account_login_handle)
       : undefined;
+    const accountLoginName = active && normalizedStatus !== "stale"
+      ? (optionalString(row.account_login_name) ?? accountLoginHandle)
+      : undefined;
     return [{
       runtimeId,
       agentId: String(row.agent_id),
@@ -809,6 +869,7 @@ export async function canonicalRuntimes(
       ...(subagents ? { subagents } : {}),
       ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
       ...(accountLoginHandle ? { accountLoginHandle } : {}),
+      ...(accountLoginName ? { accountLoginName } : {}),
       name: optionalString(row.name),
       harness: String(row.harness ?? ""),
       cwd: optionalString(row.cwd),
@@ -890,6 +951,8 @@ export async function canonicalAgentShow(
     const settings = await canonicalAgentSettings(db, identity);
     const explicitAutoReply = parseAutoReplyMode(settings.auto_reply ?? settings.autoReply);
     const defaultMode = parseApprovalMode(settings.default_mode ?? settings.defaultMode);
+    const rawProxyEnabled = settings.proxyEnabled ?? settings.proxy_enabled;
+    const proxyEnabled = typeof rawProxyEnabled === "boolean" ? rawProxyEnabled : undefined;
     const autoReply =
       explicitAutoReply ?? (effectiveTransport === "acp" ? AutoReplyMode.Humans : AutoReplyMode.Off);
     return {
@@ -901,6 +964,7 @@ export async function canonicalAgentShow(
         disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
         autoReply,
         ...(defaultMode ? { defaultMode } : {}),
+        ...(proxyEnabled !== undefined ? { proxyEnabled } : {}),
         activeRuntime,
       },
       runtimes,
@@ -1580,6 +1644,7 @@ export async function canonicalDmHistory(
         db,
         {
           dmAgentId: identity.agentId,
+          ...(identity.name ? { dmName: identity.name } : {}),
           callerName,
           ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
         },
@@ -2655,6 +2720,8 @@ async function canonicalAgentSettings(
       && bag.autoReply === undefined
       && bag.default_mode === undefined
       && bag.defaultMode === undefined
+      && bag.proxy_enabled === undefined
+      && bag.proxyEnabled === undefined
       && nested
       && typeof nested === "object"
       && !Array.isArray(nested)
@@ -2890,7 +2957,11 @@ async function pageLocalDmOrTopicMessages(
           }),
         );
       };
-      if (target.callerAgentId) pushReq(target.callerAgentId, dmAgentId ?? dmName);
+      if (target.callerAgentId) {
+        if (dmAgentId) pushReq(target.callerAgentId, dmAgentId);
+        if (dmName && dmName !== dmAgentId) pushReq(target.callerAgentId, dmName);
+        if (!dmAgentId && !dmName) pushReq(target.callerAgentId, undefined);
+      }
       if (target.callerName) {
         if (dmAgentId) pushReq(target.callerName, dmAgentId);
         if (dmName) pushReq(target.callerName, dmName);

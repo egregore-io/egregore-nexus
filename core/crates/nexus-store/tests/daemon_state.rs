@@ -1027,3 +1027,126 @@ async fn recovery_confirmed_absence_is_fenced_consumed_and_never_crosses_stop() 
         .unwrap()
         .contains("s", "a"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_quota_exhausted_upserts_and_removals_lose_no_resets_across_reopen() {
+    use nexus_store::repos::PersistedQuotaExhausted;
+    use std::collections::BTreeSet;
+
+    let path = unique_split_path("concurrent-quota-resets");
+    let make_record = |sid: &str, reset_ms: i64| PersistedQuotaExhausted {
+        session_id: sid.to_string(),
+        agent_id: Some(format!("ag_{sid}")),
+        agent_name: Some(format!("worker-{sid}")),
+        harness: "claude".to_string(),
+        provider: Some("anthropic".to_string()),
+        account_ref: Some("acc_shared".to_string()),
+        model: Some("claude-sonnet".to_string()),
+        reset_at: Some("5:09 AM".to_string()),
+        retry_after_ms: Some(60_000),
+        reset_at_ms: Some(reset_ms),
+        source: "proxy_error".to_string(),
+        reason: "quota_exhausted".to_string(),
+        detected_at_ms: reset_ms - 60_000,
+    };
+
+    {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split daemon store");
+        let store = Arc::new(daemon.compatibility_store());
+
+        // First: 12 concurrent quota reset upserts across distinct sessions must lose none.
+        let barrier = Arc::new(tokio::sync::Barrier::new(12));
+        let mut tasks = Vec::new();
+        for idx in 0..12 {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            let rec = make_record(&format!("s_q_{idx}"), 100_000 + idx as i64 * 1_000);
+            tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                DaemonState::new(&store)
+                    .upsert_quota_exhausted(&rec, 50_000 + idx as i64)
+                    .await
+                    .expect("concurrent quota upsert");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("upsert join");
+        }
+    }
+
+    // Reopen across simulated restart: all 12 sessions MUST be present.
+    {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split daemon store after concurrent upserts");
+        let store = Arc::new(daemon.compatibility_store());
+        let rows = DaemonState::new(&store)
+            .list_quota_exhausted()
+            .await
+            .expect("list quota exhausted after reopen");
+        let ids: BTreeSet<String> = rows.into_iter().map(|r| r.session_id).collect();
+        let expected: BTreeSet<String> = (0..12).map(|idx| format!("s_q_{idx}")).collect();
+        assert_eq!(
+            ids, expected,
+            "simultaneous quota upserts must preserve every session across restart"
+        );
+
+        // Next: simultaneously remove even sessions (0,2,4,6,8,10) while upserting 6 new
+        // sessions (12..18); no removal may be resurrected and no new upsert may be dropped.
+        let barrier = Arc::new(tokio::sync::Barrier::new(12));
+        let mut tasks = Vec::new();
+        for idx in 0..6 {
+            let store1 = store.clone();
+            let barrier1 = barrier.clone();
+            let remove_sid = format!("s_q_{}", idx * 2);
+            tasks.push(tokio::spawn(async move {
+                barrier1.wait().await;
+                let removed = DaemonState::new(&store1)
+                    .remove_quota_exhausted(&remove_sid, 60_000 + idx as i64)
+                    .await
+                    .expect("concurrent quota remove");
+                assert!(removed, "expected {remove_sid} to be removed");
+            }));
+
+            let store2 = store.clone();
+            let barrier2 = barrier.clone();
+            let new_rec = make_record(&format!("s_q_{}", 12 + idx), 200_000 + idx as i64 * 1_000);
+            tasks.push(tokio::spawn(async move {
+                barrier2.wait().await;
+                DaemonState::new(&store2)
+                    .upsert_quota_exhausted(&new_rec, 60_100 + idx as i64)
+                    .await
+                    .expect("concurrent quota upsert alongside remove");
+            }));
+        }
+        for task in tasks {
+            task.await.expect("mixed join");
+        }
+    }
+
+    // Reopen again: odd sessions (1,3,5,7,9,11) + new sessions (12..18) MUST match exactly.
+    let reopened = DaemonStore::open(path.to_string_lossy().as_ref())
+        .await
+        .expect("reopen split daemon store after mixed remove+upsert");
+    let reopened_store = reopened.compatibility_store();
+    let final_rows = DaemonState::new(&reopened_store)
+        .list_quota_exhausted()
+        .await
+        .expect("list final quota exhausted");
+    let final_ids: BTreeSet<String> = final_rows.into_iter().map(|r| r.session_id).collect();
+    let expected_final: BTreeSet<String> = [1, 3, 5, 7, 9, 11, 12, 13, 14, 15, 16, 17]
+        .into_iter()
+        .map(|idx| format!("s_q_{idx}"))
+        .collect();
+    assert_eq!(
+        final_ids, expected_final,
+        "simultaneous quota removals and upserts must neither drop nor resurrect any session across restart"
+    );
+
+    drop(reopened);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}

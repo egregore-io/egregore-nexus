@@ -294,6 +294,7 @@ async fn assert_prepared_notify_freezes_recipient(store: Arc<Store>) {
         source: Some("fixture".to_string()),
         body: "prepared notification".to_string(),
         idempotency_key: Some("prepared-notify".to_string()),
+        quiet: false,
     };
     let prepared = bus
         .prepare_notify(&sender(), request.clone())
@@ -367,6 +368,7 @@ async fn assert_retry_reuses_abandoned_preparation(store: Arc<Store>) {
         source: Some("fixture".to_string()),
         body: "frozen across command reclaim".to_string(),
         idempotency_key: Some("prepared-reclaim".to_string()),
+        quiet: false,
     };
 
     let abandoned = bus
@@ -424,6 +426,7 @@ async fn assert_hold_target_is_authenticated_by_the_bus(store: Arc<Store>) {
                 source: None,
                 body: "authenticate the lifecycle hold".to_string(),
                 idempotency_key: Some("prepared-hold-authority".to_string()),
+                quiet: false,
             },
         )
         .await
@@ -473,6 +476,7 @@ async fn assert_cancelled_commit_remains_reclaimable(store: Arc<Store>) {
         source: Some("fixture".to_string()),
         body: "accepted before cancellation".to_string(),
         idempotency_key: Some("prepared-cancelled-commit".to_string()),
+        quiet: false,
     };
     let prepared = bus.prepare_notify(&caller, request.clone()).await.unwrap();
     let token = prepared.preparation_id().to_string();
@@ -557,6 +561,7 @@ async fn assert_rejected_prepare_has_no_effects(store: Arc<Store>) {
                 source: None,
                 body: "must reject".to_string(),
                 idempotency_key: Some("prepared-reject".to_string()),
+                quiet: false,
             },
         )
         .await
@@ -595,6 +600,7 @@ async fn assert_prepared_token_is_caller_bound_and_consumed_once(store: Arc<Stor
                 source: None,
                 body: "caller-bound preparation".to_string(),
                 idempotency_key: Some("prepared-caller-bound".to_string()),
+                quiet: false,
             },
         )
         .await
@@ -653,6 +659,7 @@ async fn assert_discard_consumes_preparation_without_effects(store: Arc<Store>) 
                 source: None,
                 body: "discarded preparation".to_string(),
                 idempotency_key: Some("prepared-discard".to_string()),
+                quiet: false,
             },
         )
         .await
@@ -720,6 +727,7 @@ async fn abandoned_preparations_are_bounded_and_expire_without_effects() {
                     source: None,
                     body: "abandoned preparation".to_string(),
                     idempotency_key: Some(format!("abandoned:{index}")),
+                    quiet: false,
                 },
             )
             .await
@@ -736,6 +744,7 @@ async fn abandoned_preparations_are_bounded_and_expire_without_effects() {
                 source: None,
                 body: "capacity must fail closed".to_string(),
                 idempotency_key: Some("abandoned:capacity".to_string()),
+                quiet: false,
             },
         )
         .await
@@ -753,6 +762,7 @@ async fn abandoned_preparations_are_bounded_and_expire_without_effects() {
                 source: None,
                 body: "reaped preparation".to_string(),
                 idempotency_key: Some("abandoned:after-expiry".to_string()),
+                quiet: false,
             },
         )
         .await

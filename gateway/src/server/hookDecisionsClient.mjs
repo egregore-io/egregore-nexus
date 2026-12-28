@@ -4,7 +4,7 @@
 // daemonPushRelay.mjs): zero TypeScript syntax, zero path aliases, Node
 // built-ins only, and zero synchronous filesystem/SQLite I/O.
 //
-// Speaks single-line NDJSON over the daemon's Unix domain socket advertised in
+// Speaks single-line NDJSON over the daemon's Unix domain socket or Windows named pipe advertised in
 // `<nexus_home>/hook-decisions/endpoint.json`. Multiplexes all WebSocket
 // session subscribers onto a single unfiltered daemon `subscribe` connection.
 
@@ -19,6 +19,19 @@ const MAX_OUTBOUND_RESPOND_LINE_BYTES = 64 * 1024; // 64 KiB
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_RECONNECT_BASE_MS = 100;
 const DEFAULT_RECONNECT_MAX_MS = 5_000;
+
+// Same bounds as `connectLocalIpcSocket` in daemon/pipeConnect.ts, which this plain-Node module cannot import.
+const PIPE_RETRY_BUDGET_MS = 2_000;
+const PIPE_RETRY_INTERVAL_MS = 20;
+
+/** One error for every route that cannot read permission requests. Never an empty list. */
+export const HOOK_DECISIONS_UNAVAILABLE = Object.freeze({
+  status: 503,
+  error: Object.freeze({
+    code: "hook_decisions_unavailable",
+    message: "Permission requests cannot be read because the Nexus daemon service is not reachable.",
+  }),
+});
 
 const ACTION_DIGEST_RE = /^[0-9a-f]{64}$/;
 const ALLOWED_PROVENANCE = new Set(["native_hook", "native_acp"]);
@@ -167,6 +180,13 @@ function isPreConnectRetryableCode(code) {
   return code === "ENOENT" || code === "ECONNREFUSED";
 }
 
+function isBusyPipe(address, code) {
+  return (
+    address.startsWith("\\\\.\\pipe\\") &&
+    (code === "EBUSY" || code === "ENOENT" || code === "EPIPE")
+  );
+}
+
 // Request IDs are scoped to the runtime that opened them.
 function offerKey(item) {
   return JSON.stringify([item.agentId, item.runtimeId, item.requestId]);
@@ -309,6 +329,11 @@ class HookDecisionsClientImpl {
     return total;
   }
 
+  /** True while the live subscription holds the daemon's current open requests. */
+  isLive() {
+    return this.#daemonConnected;
+  }
+
   listAllOpen() {
     const out = [];
     for (const sessionMap of this.#openItemsBySession.values()) {
@@ -427,7 +452,7 @@ class HookDecisionsClientImpl {
       if (this.#lastConnectFailed) {
         queueMicrotask(() => {
           if (sub.closed || this.#closed || sub.snapshotSent) return;
-          this.#emitOfflineSnapshotForSubscriber(sub);
+          this.#emitUnavailableForSubscriber(sub);
         });
       }
       this.#ensureSubscribeConnection();
@@ -578,7 +603,7 @@ class HookDecisionsClientImpl {
     for (const bucket of this.#subscribers.values()) {
       for (const sub of [...bucket]) {
         if (!sub.closed && !sub.offline) {
-          this.#emitOfflineSnapshotForSubscriber(sub);
+          this.#emitUnavailableForSubscriber(sub);
         }
       }
     }
@@ -621,25 +646,21 @@ class HookDecisionsClientImpl {
     this.#reconnectTimer.unref?.();
   }
 
-  #emitOfflineSnapshotForSubscriber(sub) {
-    const streamIncarnation = this.#mintStreamIncarnation(null);
+  #emitUnavailableForSubscriber(sub) {
     const agentId = sub.currentAgentId || sub.defaultAgentId;
     const runtimeId = sub.currentRuntimeId || sub.sessionId;
-    sub.streamIncarnation = streamIncarnation;
     sub.currentAgentId = agentId;
     sub.bindingRead = null;
     sub.offline = true;
     sub.seq = 0;
     sub.snapshotSent = true;
     try {
-      sub.handlers.onSnapshot?.({
-        t: "acp.requests.snapshot",
+      sub.handlers.onUnavailable?.({
+        t: "acp.requests.unavailable",
         agentId,
         sessionId: sub.sessionId,
         runtimeId,
-        streamIncarnation,
-        seq: 0,
-        items: [],
+        ...HOOK_DECISIONS_UNAVAILABLE,
       });
     } catch {
       // Subscriber callback errors must not break fanout for other subscribers.
@@ -1007,6 +1028,7 @@ class HookDecisionsClientImpl {
             { code: error?.code, cause: error },
           );
           wrapped.retryableWithFreshManifest = retryable;
+          wrapped.busyPipe = !connected && isBusyPipe(manifest.socketPath, error?.code);
           finish(wrapped);
         });
 
@@ -1024,8 +1046,19 @@ class HookDecisionsClientImpl {
     };
 
     let attempt;
+    const pipeDeadline = Date.now() + Math.min(PIPE_RETRY_BUDGET_MS, this.#timeoutMs);
+    const executeWhenPipeIsFree = async (forceRefresh) => {
+      while (true) {
+        try {
+          return await executeAttempt(forceRefresh);
+        } catch (error) {
+          if (!error?.busyPipe || this.#closed || Date.now() >= pipeDeadline) throw error;
+          await new Promise((resolve) => setTimeout(resolve, PIPE_RETRY_INTERVAL_MS));
+        }
+      }
+    };
     try {
-      attempt = await executeAttempt(false);
+      attempt = await executeWhenPipeIsFree(false);
     } catch (error) {
       if (
         error instanceof HookDecisionsUnavailableError &&

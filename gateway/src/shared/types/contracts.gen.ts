@@ -574,8 +574,17 @@ export interface AgentRuntimeSummary {
 	turnActive?: boolean;
 	/** Number of live non-subagent background processes/tasks running on this runtime (T-1184). */
 	backgroundTasks?: number;
-	/** Observed live harness account login handle for this active runtime (T-1927). */
-	accountLoginHandle?: string | null;
+	/**
+	 * Observed live harness account login handle for this active runtime (T-1927).
+	 * Populated strictly from live login observation (never falls back to bound accountRef or
+	 * expectedHandle); absent/null when unknown, stale, or stopped.
+	 */
+	accountLoginHandle?: string;
+	/**
+	 * Human-readable proven sign-in name for this active runtime (email, account label, or
+	 * "This computer's login"); absent/null when uncertain, stale, or stopped.
+	 */
+	accountLoginName?: string;
 }
 
 /** One durable agent identity with its current runtime snapshot when available. */
@@ -592,6 +601,8 @@ export interface AgentSummary {
 	autoReply?: AutoReplyMode;
 	/** Stored default approval mode (`T-1234`); `None` means each harness's historical default. */
 	defaultMode?: ApprovalMode;
+	/** Stored per-agent model-proxy toggle; `None` means default enabled (`true`). */
+	proxyEnabled?: boolean;
 	activeRuntime?: AgentRuntimeSummary;
 }
 
@@ -748,7 +759,12 @@ export interface BatchCounts {
 	total: number;
 }
 
-/** Sender/recipient kind. `app` = the human/web client session (backend §4 `sessions.kind`). */
+/**
+ * Sender/recipient kind (T-940).
+ *
+ * Canonical closed vocabulary: `agent | human | system`. Legacy `notification` (maps to `system`)
+ * and `app` (maps to `human` with `via` naming the client) remain readable for one release.
+ */
 export enum Kind {
 	Agent = "agent",
 	Human = "human",
@@ -1252,6 +1268,8 @@ export interface CompactRequest {
 	name: string;
 	/** Client-generated id used to correlate the terminal command receipt. */
 	clientMessageId?: string;
+	/** Optional instructions / focus note passed to context compaction (e.g. `/compact <note>`). */
+	instructions?: string;
 }
 
 /** Response: whether compaction was started (completion streams via observe). */
@@ -1529,6 +1547,14 @@ export interface GatewayHookCapabilities {
 	 * `Some(active)` lets the daemon bypass round-trips for supported events with zero hooks.
 	 */
 	activeEvents?: string[];
+	/**
+	 * Subset of `events` with at least one enabled hook configured to fail closed (`on_failure = "reject"`).
+	 * When present and an event is listed, attempted evaluations fail closed on timeout,
+	 * disconnect, or backpressure even in `HookGatewayMode::Optional`.
+	 */
+	failClosedEvents?: string[];
+	/** Per-event evaluation budget in milliseconds derived from enabled hook `timeout_ms` values. */
+	eventTimeoutsMs?: Record<string, number>;
 }
 
 /** Event-specific payload carried by one correlated daemon-to-Gateway evaluation. */
@@ -1649,6 +1675,8 @@ export interface HookMessage {
 	summary?: string;
 	mention?: string[];
 	metadata?: Record<string, unknown>;
+	/** The messages this one answers, when it is a reply. */
+	answers?: MessageId[];
 }
 
 /** Compact, signed execution provenance attached by Gateway after validating hook output. */
@@ -1746,6 +1774,56 @@ export interface HookEvaluationFailure {
 	code: string;
 	message: string;
 	retryable?: boolean;
+}
+
+/** What a name can stand for. */
+export enum NameKind {
+	Person = "person",
+	Agent = "agent",
+	Thread = "thread",
+	Group = "group",
+	Topic = "topic",
+}
+
+/** The computer an identity lives on. `id` is the node UUID; `name` is only its label here. */
+export interface NameNode {
+	/** Absent only when the computer's own node ID could not be determined. */
+	id?: string;
+	name: string;
+	local: boolean;
+}
+
+/**
+ * The way to one identity: `node.id`, `kind` and `id` identify it, `name` is for display. Callers
+ * keep it whole and send to it without looking the name up again.
+ */
+export interface NameRoute {
+	id: string;
+	kind: NameKind;
+	name: string;
+	node: NameNode;
+}
+
+export enum NameNotCheckedReason {
+	/** The linked computer cannot be reached now; only what it last shared was searched. */
+	Unreachable = "unreachable",
+	/** The name may be that computer's owner, whose ID the link does not share. */
+	PersonIdNotShared = "person_id_not_shared",
+}
+
+/** A linked computer that could not answer fully. */
+export interface NameNotChecked {
+	id?: string;
+	name: string;
+	local: boolean;
+	reason: NameNotCheckedReason;
+}
+
+/** `GET /api/v1/identities` result. */
+export interface IdentityList {
+	identities: NameRoute[];
+	/** Computers of which only the last shared identities are listed. */
+	notChecked: NameNotChecked[];
 }
 
 /** Register a daemon-tracked durable inbox subscription for the caller. */
@@ -1893,6 +1971,30 @@ export interface LeaveThreadRequest {
 	name: string;
 }
 
+/** One identity on this computer. */
+export interface LocalNameMatch {
+	id: string;
+	kind: NameKind;
+	name: string;
+}
+
+/** `identities.list` result: everything `identities.resolve` can find on this computer. */
+export interface LocalIdentityList {
+	identities: LocalNameMatch[];
+}
+
+/** `identities.list` parameters. */
+export interface LocalIdentityListRequest {
+	kind?: NameKind;
+}
+
+/** `identities.resolve` result: every match on this computer, never a chosen one. */
+export interface LocalNameMatches {
+	matches: LocalNameMatch[];
+	/** The input was the ID of the one match, not a name. */
+	exactId: boolean;
+}
+
 /** Closed v1 plugin capabilities. */
 export enum ProxyCapability {
 	ModelProxy = "model.proxy",
@@ -1924,6 +2026,14 @@ export interface ManagerBindingRef {
 export enum McpGrantEffect {
 	Allow = "allow",
 	Deny = "deny",
+}
+
+/** One external role/launchConfig grant supplied during `mcp_hub.migrate_authority`. */
+export interface McpExternalGrantImport {
+	agent: string;
+	target: string;
+	effect: McpGrantEffect;
+	source?: string;
 }
 
 /** One audit record for a Nexus-owned MCP grant mutation. */
@@ -1961,6 +2071,9 @@ export interface McpGrantEffectiveTool {
 	matchedTarget?: string;
 	isOverride: boolean;
 	wouldDeny?: boolean;
+	globalEnabled: boolean;
+	blockedBy?: string;
+	canGrantForAgent: boolean;
 }
 
 /** Effective decision summary for one provider or plugin tool source. */
@@ -1974,6 +2087,9 @@ export interface McpGrantEffectiveProvider {
 	matchedTarget?: string;
 	isOverride: boolean;
 	wouldDeny?: boolean;
+	globalEnabled: boolean;
+	blockedBy?: string;
+	canGrantForAgent: boolean;
 	source?: string;
 	pluginId?: string;
 	pluginDisplayName?: string;
@@ -2011,6 +2127,40 @@ export interface McpGrantEffectiveResponse {
 	providers: McpGrantEffectiveProvider[];
 }
 
+/** Global enabled state for one tool under a provider. */
+export interface McpGrantGlobalTool {
+	toolId: string;
+	wireName: string;
+	enabled: boolean;
+}
+
+/** Global enabled state for one provider or plugin tool source. */
+export interface McpGrantGlobalProvider {
+	providerId: string;
+	displayName: string;
+	online: boolean;
+	enabled: boolean;
+	source?: string;
+	pluginId?: string;
+	pluginDisplayName?: string;
+	tools: McpGrantGlobalTool[];
+}
+
+/** `mcp_hub.global` — read Hub-wide global provider/tool enablement state. */
+export interface McpGrantGlobalRequest {
+}
+
+/** Response for `mcp_hub.global`. */
+export interface McpGrantGlobalResponse {
+	revision: number;
+	defaultPolicy: string;
+	migrationVersion?: number;
+	enforceDenyAll?: boolean;
+	disabledProviders?: string[];
+	disabledTools?: string[];
+	providers: McpGrantGlobalProvider[];
+}
+
 /** `nexus mcp-hub list [<agent>] [--provider <provider>]`. */
 export interface McpGrantListRequest {
 	agent?: string;
@@ -2026,6 +2176,44 @@ export interface McpGrantListResponse {
 	enforceDenyAllProviders?: string[];
 	updatedAt?: number;
 	grants: McpGrantEntry[];
+}
+
+/**
+ * Request for `mcp_hub.migrate_authority` (snapshots persisted launchConfig + optional external
+ * role grants, imports non-denied grants into Hub, verifies before/after parity, and lists any
+ * explicit Hub denies previously overridden plus all non-Hub MCP servers).
+ */
+export interface McpGrantMigrateAuthorityRequest {
+	externalGrants?: McpExternalGrantImport[];
+}
+
+/** One explicit Hub deny that a legacy role/launchConfig or narrower allow previously overrode. */
+export interface McpOverriddenDenyRecord {
+	agentId: string;
+	agentName?: string;
+	target: string;
+	deniedBy: string;
+	overriddenBySource: string;
+	overriddenTarget: string;
+}
+
+/** One non-Hub MCP server found in persisted per-session `launch-configs/*.json` snapshots. */
+export interface McpNonHubServerInventoryEntry {
+	sessionId: string;
+	agentId?: string;
+	serverName: string;
+	transport: string;
+}
+
+/** Response for `mcp_hub.migrate_authority`. */
+export interface McpGrantMigrateAuthorityResponse {
+	revision: number;
+	parityOk: boolean;
+	importedCount: number;
+	migratedGrants: McpGrantEntry[];
+	overriddenDenies: McpOverriddenDenyRecord[];
+	unexpectedDiffs: string[];
+	nonHubMcpServers: McpNonHubServerInventoryEntry[];
 }
 
 /** Response for `mcp_hub.grant` / `mcp_hub.revoke`. */
@@ -2050,6 +2238,23 @@ export interface McpGrantResetResponse {
 	agentId: string;
 	agentName?: string;
 	removedCount: number;
+}
+
+/** `mcp_hub.set_global` — enable or disable a provider or single tool globally at the Hub. */
+export interface McpGrantSetGlobalRequest {
+	target: string;
+	enabled: boolean;
+	note?: string;
+	expectedRevision?: number;
+}
+
+/** Response for `mcp_hub.set_global`. */
+export interface McpGrantSetGlobalResponse {
+	revision: number;
+	target: string;
+	enabled: boolean;
+	changed: boolean;
+	notifiedSessions: number;
 }
 
 /** `nexus mcp-hub grant|revoke <agent> <target>` — set an explicit per-agent MCP grant or deny. */
@@ -2135,15 +2340,19 @@ export interface ProvenanceStamp {
 export interface Provenance {
 	/** Sender name (the `from` attr of `<nexus …>`). */
 	from: string;
-	/** `agent` | `human` | `notification` (the `kind` attr). */
+	/** `agent` | `human` | `system` (legacy: `notification` | `app`) — verified by daemon. */
 	kind: Kind;
 	/** Entity origin, independent of its closed nature. Legacy messages default to local. */
 	locality?: Locality;
 	/** Provider or policy-defined access label. */
 	access?: string;
-	/** Verified surface/transport the message arrived through (T-940). */
+	/**
+	 * Verified surface/transport the message arrived through (T-940: `cli`, `cli-script`,
+	 * `systemd`, `mcp-hub`, `gateway`, `lens`, `webconsole`, `device`, `peer`, `notify`, …).
+	 * Stamped by the daemon from verified caller proof; never client-supplied.
+	 */
 	via?: string;
-	/** Originating node identifier (`local` or remote peer node id) (T-940). */
+	/** Originating node identifier (`local` or remote peer node id), parallel to `locality` (T-940). */
 	node?: string;
 	/** Thread NAME (omitted for DMs) — the `thread` attr. */
 	thread?: string;
@@ -2239,6 +2448,23 @@ export interface ModelObservation {
 export interface MonitorRequest {
 	follow: boolean;
 	scope?: string;
+}
+
+export enum NameResolutionStatus {
+	/** `route` leads to the one identity. */
+	Found = "found",
+	/** `choices` holds every known identity the name fits. */
+	Ambiguous = "ambiguous",
+	/** Nothing known fits. It is certain only when `notChecked` is empty. */
+	NotFound = "not_found",
+}
+
+/** `GET /api/v1/identities/resolve` result. */
+export interface NameResolution {
+	status: NameResolutionStatus;
+	route?: NameRoute;
+	choices?: NameRoute[];
+	notChecked: NameNotChecked[];
 }
 
 /**
@@ -2832,6 +3058,24 @@ export interface Request {
 	params?: any;
 }
 
+/** The two identities that are asked for by role instead of by name. */
+export enum ResolveSubject {
+	/** The authenticated caller itself. */
+	Caller = "caller",
+	/** The owner of this computer. */
+	Operator = "operator",
+}
+
+/** `identities.resolve` parameters: exactly one of `name`, `id` and `subject`. */
+export interface ResolveRequest {
+	name?: string;
+	/** Looked up among IDs only, never among names. Groups and topics need `kind` as well. */
+	id?: string;
+	/** Narrow a name or an ID to one kind. */
+	kind?: NameKind;
+	subject?: ResolveSubject;
+}
+
 /**
  * A command-envelope response. **Exactly one** of `result` / `error` is set; the unused one is
  * omitted from the wire via `skip_serializing_if`. `result` is the registry's result type for the
@@ -3109,6 +3353,10 @@ export interface SpawnRequest {
 	 * plugin or CLI (settings, non-Hub MCP servers, Hub grants, and launch-local skills).
 	 */
 	launchConfig?: LaunchConfig;
+	/** Optional model identifier to select on initial launch (`None` = harness default). */
+	model?: string;
+	/** Optional reasoning effort level to select on initial launch (`None` = harness default). */
+	effort?: string;
 }
 
 /** Spawn result. */

@@ -1,5 +1,5 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import type { Client, Row } from "@libsql/client";
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
+import type { Client, InStatement, Row } from "@libsql/client";
 import {
   insertCanonicalMessage,
   updateCanonicalMessageOriginMeta,
@@ -432,21 +432,37 @@ function isRemoteNodeIdUniqueConstraintError(error: unknown): boolean {
   return false;
 }
 
-const PEER_LINK_SELECT_SQL = `SELECT l.node_name, l.link_id, l.wire_node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
+const PEER_LINK_SELECT_PREFIX = `SELECT l.node_name, l.link_id, l.wire_node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
        l.generation, l.protocol_version, l.visibility_json, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
        l.remote_nexus_version,
        l.last_connected_at, l.last_disconnected_at, l.last_error,
        l.created_at, l.updated_at,
-       (SELECT COUNT(*) FROM gateway_peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count,
+       (SELECT COUNT(*) FROM gateway_peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count,`;
+
+const PEER_LINK_SELECT_SQL = `${PEER_LINK_SELECT_PREFIX}
        (SELECT COUNT(*) FROM gateway_peer_dm_outbox q WHERE q.peer_node = l.node_name AND q.status = 'queued') AS queued_dm_count
 FROM gateway_peer_links l`;
+
+const PEER_LINK_SELECT_SQL_NO_OUTBOX = `${PEER_LINK_SELECT_PREFIX}
+       0 AS queued_dm_count
+FROM gateway_peer_links l`;
+
+async function peerLinkSelectSql(
+  executor: Pick<Client, "execute">,
+  hasDmOutbox?: boolean,
+): Promise<string> {
+  const exists = hasDmOutbox ?? (await peerDmOutboxTableExists(executor));
+  return exists ? PEER_LINK_SELECT_SQL : PEER_LINK_SELECT_SQL_NO_OUTBOX;
+}
 
 async function readPeerLinkRow(
   executor: Pick<Client, "execute">,
   node: string,
+  hasDmOutbox?: boolean,
 ): Promise<PeerLinkRow | undefined> {
+  const selectSql = await peerLinkSelectSql(executor, hasDmOutbox);
   const result = await executor.execute({
-    sql: `${PEER_LINK_SELECT_SQL}
+    sql: `${selectSql}
           WHERE l.node_name = ?
           LIMIT 1`,
     args: [node],
@@ -458,9 +474,11 @@ async function readPeerLinkRow(
 async function readPeerLinkRowByLinkId(
   executor: Pick<Client, "execute">,
   linkId: string,
+  hasDmOutbox?: boolean,
 ): Promise<PeerLinkRow | undefined> {
+  const selectSql = await peerLinkSelectSql(executor, hasDmOutbox);
   const result = await executor.execute({
-    sql: `${PEER_LINK_SELECT_SQL}
+    sql: `${selectSql}
           WHERE l.link_id = ?
           LIMIT 1`,
     args: [linkId],
@@ -472,9 +490,11 @@ async function readPeerLinkRowByLinkId(
 async function readPeerLinkRowByRemoteNodeId(
   executor: Pick<Client, "execute">,
   remoteNodeId: string,
+  hasDmOutbox?: boolean,
 ): Promise<PeerLinkRow | undefined> {
+  const selectSql = await peerLinkSelectSql(executor, hasDmOutbox);
   const result = await executor.execute({
-    sql: `${PEER_LINK_SELECT_SQL}
+    sql: `${selectSql}
           WHERE l.remote_node_id = ?
           LIMIT 1`,
     args: [remoteNodeId],
@@ -703,76 +723,64 @@ export async function rotateInboundPeerLink(
   const tokenHash = hashPeerToken(input.token);
   const fingerprint = input.fingerprint?.trim() || computePeerFingerprint(`${input.node}:${tokenHash}`);
 
-  const tx = await db.transaction("write");
-  try {
-    const existingRes = await tx.execute({
-      sql: "SELECT direction, mode, approval_state, generation, protocol_version FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
-      args: [input.node],
-    });
-    const existing = existingRes.rows[0];
-    if (!existing) {
-      await tx.rollback();
-      return { ok: false, reason: "not_found" };
-    }
-    if (Number(existing.protocol_version ?? 1) < MIN_LINK_PROTOCOL_VERSION) {
-      await tx.rollback();
-      return { ok: false, reason: "needs_renewal" };
-    }
-    if (String(existing.direction) !== "inbound") {
-      await tx.rollback();
-      return { ok: false, reason: "not_inbound" };
-    }
-    const existingMode = parsePeerLinkMode(existing.mode);
-    if (input.mode && existingMode !== input.mode) {
-      await tx.rollback();
-      return { ok: false, reason: "mode_mismatch" };
-    }
-    const currentGeneration = Number(existing.generation ?? 1);
-    if (currentGeneration !== input.expectedGeneration) {
-      await tx.rollback();
-      return { ok: false, reason: "generation_mismatch", currentGeneration };
-    }
-    const approvalState = input.approvalState ?? parsePeerLinkApprovalState(existing.approval_state);
-    const updateRes = await tx.execute({
-      sql: `UPDATE gateway_peer_links
-            SET url = NULL,
-                approval_state = ?,
-                owner_name = COALESCE(?, owner_name),
-                fingerprint = ?,
-                generation = generation + 1,
-                token_hash = ?,
-                token_secret = NULL,
-                status = 'disconnected',
-                roster_synced = 0,
-                roster_revision = 0,
-                last_error = NULL,
-                updated_at = ?
-            WHERE node_name = ? AND direction = 'inbound' AND mode = ? AND generation = ?`,
-      args: [
-        approvalState,
-        input.ownerName?.trim() || null,
-        fingerprint,
-        tokenHash,
-        ts,
-        input.node,
-        existingMode,
-        input.expectedGeneration,
-      ],
-    });
-    if (Number(updateRes.rowsAffected ?? 0) === 0) {
-      await tx.rollback();
-      return { ok: false, reason: "generation_mismatch" };
-    }
-    const row = await readPeerLinkRow(tx, input.node);
-    if (!row) {
-      throw new Error(`failed to load peer link after rotate: ${input.node}`);
-    }
-    await tx.commit();
-    return { ok: true, link: row };
-  } catch (error) {
-    await tx.rollback().catch(() => undefined);
-    throw error;
+  const existingRes = await db.execute({
+    sql: "SELECT direction, mode, approval_state, generation, protocol_version FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
+    args: [input.node],
+  });
+  const existing = existingRes.rows[0];
+  if (!existing) {
+    return { ok: false, reason: "not_found" };
   }
+  if (Number(existing.protocol_version ?? 1) < MIN_LINK_PROTOCOL_VERSION) {
+    return { ok: false, reason: "needs_renewal" };
+  }
+  if (String(existing.direction) !== "inbound") {
+    return { ok: false, reason: "not_inbound" };
+  }
+  const existingMode = parsePeerLinkMode(existing.mode);
+  if (input.mode && existingMode !== input.mode) {
+    return { ok: false, reason: "mode_mismatch" };
+  }
+  const currentGeneration = Number(existing.generation ?? 1);
+  if (currentGeneration !== input.expectedGeneration) {
+    return { ok: false, reason: "generation_mismatch", currentGeneration };
+  }
+  const approvalState = input.approvalState ?? parsePeerLinkApprovalState(existing.approval_state);
+  const updateRes = await db.execute({
+    sql: `UPDATE gateway_peer_links
+          SET url = NULL,
+              approval_state = ?,
+              owner_name = COALESCE(?, owner_name),
+              fingerprint = ?,
+              generation = generation + 1,
+              token_hash = ?,
+              token_secret = NULL,
+              status = 'disconnected',
+              roster_synced = 0,
+              roster_revision = 0,
+              last_error = NULL,
+              updated_at = ?
+          WHERE node_name = ? AND direction = 'inbound' AND mode = ? AND generation = ?
+            AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}`,
+    args: [
+      approvalState,
+      input.ownerName?.trim() || null,
+      fingerprint,
+      tokenHash,
+      ts,
+      input.node,
+      existingMode,
+      input.expectedGeneration,
+    ],
+  });
+  if (Number(updateRes.rowsAffected ?? 0) === 0) {
+    return { ok: false, reason: "generation_mismatch" };
+  }
+  const row = await readPeerLinkRow(db, input.node);
+  if (!row) {
+    throw new Error(`failed to load peer link after rotate: ${input.node}`);
+  }
+  return { ok: true, link: row };
 }
 
 /** Retain obsolete links for renewal UX while permanently excluding their credentials. */
@@ -819,25 +827,21 @@ export async function setPeerVisibility(
 ): Promise<PeerLinkRow | null> {
   const canonical = normalizePeerVisibility(visibility);
   if (!(await peerTablesExist(db))) return null;
-  const tx = await db.transaction("write");
-  try {
-    const result = await tx.execute({
-      sql: "UPDATE gateway_peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
-      args: [JSON.stringify(canonical), now, node],
-    });
-    const link = Number(result.rowsAffected ?? 0) > 0 ? await readPeerLinkRow(tx, node) : undefined;
-    await tx.commit();
-    return link ?? null;
-  } catch (error) {
-    await tx.rollback().catch(() => undefined);
-    throw error;
-  }
+  const result = await db.execute({
+    sql: "UPDATE gateway_peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
+    args: [JSON.stringify(canonical), now, node],
+  });
+  if (Number(result.rowsAffected ?? 0) === 0) return null;
+  return (await readPeerLinkRow(db, node)) ?? null;
 }
 
 /**
- * Read-modify-write visibility inside one write transaction so concurrent changes never lose
- * updates. `change` must be pure; if it throws, nothing is written.
+ * Optimistic compare-and-swap visibility update so concurrent read-modify-write updates
+ * (including over buffered `PluginDbClientAdapter` transactions) never lose an update.
+ * `change` must be pure; if it throws, nothing is written.
  */
+const MAX_VISIBILITY_CAS_ATTEMPTS = 32;
+
 export async function updatePeerVisibility<T extends { next: PeerVisibility }>(
   db: Client,
   node: string,
@@ -845,33 +849,41 @@ export async function updatePeerVisibility<T extends { next: PeerVisibility }>(
   now = Date.now(),
 ): Promise<{ link: PeerLinkRow; result: T } | null> {
   if (!(await peerTablesExist(db))) return null;
-  const tx = await db.transaction("write");
-  try {
-    const current = await tx.execute({
+  for (let attempt = 0; attempt < MAX_VISIBILITY_CAS_ATTEMPTS; attempt += 1) {
+    const current = await db.execute({
       sql: "SELECT visibility_json FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
       args: [node],
     });
-    if (!current.rows[0]) { await tx.rollback(); return null; }
-    const before = readPeerVisibility(current.rows[0].visibility_json);
+    const row = current.rows[0];
+    if (!row) return null;
+    const rawBefore = typeof row.visibility_json === "string" ? row.visibility_json : null;
+    const before = readPeerVisibility(rawBefore);
     const result = change(before);
-    if (result.next !== before) {
-      await tx.execute({
-        sql: "UPDATE gateway_peer_links SET visibility_json = ?, updated_at = ? WHERE node_name = ?",
-        args: [JSON.stringify(normalizePeerVisibility(result.next)), now, node],
-      });
+    if (result.next === before) {
+      const link = await readPeerLinkRow(db, node);
+      return link ? { link, result } : null;
     }
-    const link = await readPeerLinkRow(tx, node);
-    await tx.commit();
-    return link ? { link, result } : null;
-  } catch (error) {
-    await tx.rollback().catch(() => undefined);
-    throw error;
+    const nextJson = JSON.stringify(normalizePeerVisibility(result.next));
+    const upd = await db.execute({
+      sql: `UPDATE gateway_peer_links
+            SET visibility_json = ?, updated_at = ?
+            WHERE node_name = ?
+              AND ((? IS NULL AND visibility_json IS NULL) OR visibility_json = ?)`,
+      args: [nextJson, now, node, rawBefore, rawBefore],
+    });
+    if (Number(upd.rowsAffected ?? 0) === 1) {
+      const link = await readPeerLinkRow(db, node);
+      return link ? { link, result } : null;
+    }
+    // Concurrent modification (or link removed) between SELECT and UPDATE — retry against fresh state.
   }
+  throw new Error(`concurrent visibility update conflict on peer link "${node}"`);
 }
 
 export async function listPeerLinks(db: Client): Promise<PeerLinkRow[]> {
   if (!(await peerTablesExist(db))) return [];
-  const result = await db.execute(`${PEER_LINK_SELECT_SQL}
+  const selectSql = await peerLinkSelectSql(db);
+  const result = await db.execute(`${selectSql}
     ORDER BY l.node_name ASC
   `);
   return result.rows.map(toPeerLinkRow);
@@ -932,29 +944,24 @@ export async function pinPeerRemoteNodeId(
     throw new Error(`invalid peer remoteNodeId: ${input.remoteNodeId}`);
   }
   const ts = input.now ?? Date.now();
-  const tx = await db.transaction("write");
   try {
-    const existingRes = await tx.execute({
+    const existingRes = await db.execute({
       sql: "SELECT generation, remote_node_id FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
       args: [input.node],
     });
     const existing = existingRes.rows[0];
     if (!existing) {
-      await tx.rollback();
       return false;
     }
     const currentGen = Number(existing.generation ?? 1);
     if (input.expectedGeneration !== undefined && currentGen !== input.expectedGeneration) {
-      await tx.rollback();
       return false;
     }
     const currentNodeId = optionalString(existing.remote_node_id)?.toLowerCase();
     if (currentNodeId !== undefined) {
       if (currentNodeId !== cleanNodeId) {
-        await tx.rollback();
         throw new PeerNodeIdMismatchError(input.node, currentNodeId, cleanNodeId);
       }
-      await tx.commit();
       return true;
     }
     const genClause = input.expectedGeneration !== undefined ? " AND generation = ?" : "";
@@ -962,19 +969,18 @@ export async function pinPeerRemoteNodeId(
     if (input.expectedGeneration !== undefined) {
       args.push(input.expectedGeneration);
     }
-    const updateRes = await tx.execute({
+    const updateRes = await db.execute({
       sql: `UPDATE gateway_peer_links
             SET remote_node_id = ?, updated_at = ?
             WHERE node_name = ? AND remote_node_id IS NULL${genClause}`,
       args,
     });
     if (Number(updateRes.rowsAffected ?? 0) === 0) {
-      const recheckRes = await tx.execute({
+      const recheckRes = await db.execute({
         sql: "SELECT generation, remote_node_id FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
         args: [input.node],
       });
       const recheck = recheckRes.rows[0];
-      await tx.rollback();
       if (!recheck) return false;
       if (
         input.expectedGeneration !== undefined &&
@@ -988,13 +994,11 @@ export async function pinPeerRemoteNodeId(
       }
       return racedId === cleanNodeId;
     }
-    await tx.commit();
     return true;
   } catch (error) {
     if (error instanceof PeerNodeIdMismatchError) {
       throw error;
     }
-    await tx.rollback().catch(() => undefined);
     if (isPeerLinkUniqueConstraintError(error)) {
       const owner = await readPeerLinkRowByRemoteNodeId(db, cleanNodeId).catch(() => undefined);
       throw new PeerNodeIdConflictError(cleanNodeId, "existing_link", owner?.node);
@@ -1033,6 +1037,8 @@ export async function renamePeerLink(
   if (!(await peerTablesExist(db))) {
     return { ok: false, reason: "not_found" };
   }
+  const hasRetiredLabels = await peerRetiredLabelsTableExists(db);
+  const hasDmOutbox = await peerDmOutboxTableExists(db);
   const cleanLocal = input.localNodeName?.trim().toLowerCase();
   const ts = input.now ?? Date.now();
 
@@ -1053,7 +1059,7 @@ export async function renamePeerLink(
       throw new PeerNodeNameConflictError(toLabel, "local_node", suggestedAlias);
     }
     if (toLabel === fromLabel) {
-      const row = await readPeerLinkRow(tx, fromLabel);
+      const row = await readPeerLinkRow(tx, fromLabel, hasDmOutbox);
       await tx.commit();
       return row ? { ok: true, link: row } : { ok: false, reason: "not_found" };
     }
@@ -1063,16 +1069,18 @@ export async function renamePeerLink(
       sql: "SELECT 1 FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
       args: [toLabel],
     });
-    const retiredTarget = await checkRetiredLabelClaim(tx, toLabel, {
-      forLinkId: existingLinkId,
-      forRemoteNodeId: existingRemoteNodeId,
-    });
+    const retiredTarget = hasRetiredLabels
+      ? await checkRetiredLabelClaim(tx, toLabel, {
+          forLinkId: existingLinkId,
+          forRemoteNodeId: existingRemoteNodeId,
+        })
+      : { conflict: false, reclaim: false };
     if (conflictRes.rows.length > 0 || retiredTarget.conflict) {
       const suggestedAlias = await suggestAvailableNodeAlias(tx, toLabel, cleanLocal);
       await tx.rollback();
       throw new PeerNodeNameConflictError(toLabel, "existing_link", suggestedAlias);
     }
-    if (retiredTarget.reclaim) {
+    if (retiredTarget.reclaim && hasRetiredLabels) {
       await tx.execute({
         sql: "DELETE FROM gateway_peer_retired_labels WHERE label = ?",
         args: [toLabel],
@@ -1080,7 +1088,7 @@ export async function renamePeerLink(
     }
 
     const preservedWireName = optionalString(existing.wire_node_name) ?? fromLabel;
-    if (await peerRetiredLabelsTableExists(tx)) {
+    if (hasRetiredLabels) {
       await tx.execute({
         sql: `INSERT INTO gateway_peer_retired_labels (label, link_id, remote_node_id, retired_at)
               VALUES (?, ?, ?, ?)
@@ -1120,19 +1128,14 @@ export async function renamePeerLink(
       sql: "UPDATE gateway_peer_dm_deliveries SET peer_node = ? WHERE peer_node = ?",
       args: [toLabel, fromLabel],
     });
-    if (await peerDmOutboxTableExists(tx)) {
+    if (hasDmOutbox) {
       await tx.execute({
         sql: "UPDATE gateway_peer_dm_outbox SET peer_node = ? WHERE peer_node = ?",
         args: [toLabel, fromLabel],
       });
     }
 
-    const updated = await readPeerLinkRow(tx, toLabel);
-    if (!updated) {
-      throw new Error(`failed to load peer link after rename: ${toLabel}`);
-    }
     await tx.commit();
-    return { ok: true, link: updated };
   } catch (error) {
     if (error instanceof PeerNodeNameConflictError) {
       throw error;
@@ -1144,6 +1147,12 @@ export async function renamePeerLink(
     }
     throw error;
   }
+
+  const updated = await readPeerLinkRow(db, toLabel, hasDmOutbox);
+  if (!updated) {
+    throw new Error(`failed to load peer link after rename: ${toLabel}`);
+  }
+  return { ok: true, link: updated };
 }
 
 export async function listPeerLinkSecrets(db: Client): Promise<PeerLinkSecretRecord[]> {
@@ -1397,6 +1406,8 @@ export async function markAllPeerLinksDisconnected(db: Client, now = Date.now())
 
 export async function deletePeerLink(db: Client, node: string): Promise<boolean> {
   if (!(await peerTablesExist(db))) return false;
+  const hasRetiredLabels = await peerRetiredLabelsTableExists(db);
+  const hasDmOutbox = await peerDmOutboxTableExists(db);
   const now = Date.now();
   const tx = await db.transaction("write");
   try {
@@ -1405,7 +1416,11 @@ export async function deletePeerLink(db: Client, node: string): Promise<boolean>
       args: [node],
     });
     const existing = existingRes.rows[0];
-    if (existing && (await peerRetiredLabelsTableExists(tx))) {
+    if (!existing) {
+      await tx.rollback();
+      return false;
+    }
+    if (hasRetiredLabels) {
       const existingLinkId = optionalString(existing.link_id) ?? node;
       const existingRemoteNodeId = optionalString(existing.remote_node_id)?.toLowerCase() ?? null;
       await tx.execute({
@@ -1434,7 +1449,7 @@ export async function deletePeerLink(db: Client, node: string): Promise<boolean>
       sql: "DELETE FROM gateway_peer_dm_deliveries WHERE peer_node = ?",
       args: [node],
     });
-    if (await peerDmOutboxTableExists(tx)) {
+    if (hasDmOutbox) {
       await tx.execute({
         sql: "DELETE FROM gateway_peer_dm_outbox WHERE peer_node = ?",
         args: [node],
@@ -1461,6 +1476,8 @@ export async function deletePeerLink(db: Client, node: string): Promise<boolean>
  * both the current link generation AND strictly monotonic snapshot revision ordering.
  * Returns `false` if the link was rotated/deleted or the snapshot revision is stale.
  */
+const MAX_ROSTER_CAS_ATTEMPTS = 16;
+
 export async function replacePeerRemoteAgents(
   db: Client,
   node: string,
@@ -1472,45 +1489,72 @@ export async function replacePeerRemoteAgents(
   } = {},
 ): Promise<boolean> {
   const now = options.now ?? Date.now();
-  const tx = await db.transaction("write");
-  try {
-    const linkRes = await tx.execute({
-      sql: `SELECT generation, status, roster_synced, roster_revision FROM gateway_peer_links WHERE node_name = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} LIMIT 1`,
+  const maxAttempts = options.revision !== undefined ? 1 : MAX_ROSTER_CAS_ATTEMPTS;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const linkRes = await db.execute({
+      sql: `SELECT generation, status, roster_synced, roster_revision
+            FROM gateway_peer_links
+            WHERE node_name = ?
+              AND typeof(protocol_version) = 'integer'
+              AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
+            LIMIT 1`,
       args: [node],
     });
     const linkRow = linkRes.rows[0];
-    if (!linkRow) {
-      await tx.rollback();
-      return false;
-    }
+    if (!linkRow) return false;
     const currentGen = Number(linkRow.generation ?? 1);
     if (options.expectedGeneration !== undefined && currentGen !== options.expectedGeneration) {
-      await tx.rollback();
       return false;
     }
     const alreadySynced = Number(linkRow.roster_synced ?? 0) !== 0;
     const currentRev = Number(linkRow.roster_revision ?? 0);
     const nextRev = options.revision ?? currentRev + 1;
     if (alreadySynced && nextRev <= currentRev) {
-      await tx.rollback();
       return false;
     }
 
-    const keepIds = new Set<string>();
+    // Fence every statement inside one atomic write batch using a negative sentinel nonce on
+    // `roster_revision`. If a concurrent newer/equal revision or generation change won first,
+    // Statement 0 matches 0 rows, so every upsert, delete, and finalization becomes a strict
+    // SQL no-op (never retaining stale agents or regressing `roster_revision`).
+    const fenceNonce = -randomInt(1, 0x7fffffff);
+    const stmts: InStatement[] = [
+      {
+        sql: `UPDATE gateway_peer_links
+              SET roster_synced = 1,
+                  roster_revision = ?,
+                  updated_at = ?
+              WHERE node_name = ?
+                AND typeof(protocol_version) = 'integer'
+                AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
+                AND generation = ?
+                AND (roster_synced = 0 OR (roster_revision >= 0 AND roster_revision < ?))`,
+        args: [fenceNonce, now, node, currentGen, nextRev],
+      },
+    ];
+
+    const keepIds: string[] = [];
     for (const agent of agents) {
-      keepIds.add(agent.agentId);
+      keepIds.push(agent.agentId);
       const modelReportJson = agent.modelReport === undefined ? null : JSON.stringify(agent.modelReport);
       const modelReportRevision =
         agent.modelReport === undefined
           ? null
           : (agent.modelReportRevision ?? 1);
-      await tx.execute({
+      stmts.push({
         sql: `INSERT INTO gateway_peer_remote_agents
               (node_name, agent_id, remote_name, session_id, runtime_id, harness, mode,
                transport, cwd, tier, presence, active, current_work,
                model_report_revision, model_report_json,
                started_at, stopped_at, last_heartbeat, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM gateway_peer_links
+                WHERE node_name = ?
+                  AND generation = ?
+                  AND roster_revision = ?
+              )
               ON CONFLICT(node_name, agent_id) DO UPDATE SET
                 remote_name = excluded.remote_name,
                 session_id = excluded.session_id,
@@ -1556,36 +1600,58 @@ export async function replacePeerRemoteAgents(
           agent.stoppedAt ?? null,
           agent.lastHeartbeat ?? null,
           agent.updatedAt || now,
+          node,
+          currentGen,
+          fenceNonce,
         ],
       });
     }
-    const existing = await tx.execute({
-      sql: "SELECT agent_id FROM gateway_peer_remote_agents WHERE node_name = ?",
-      args: [node],
-    });
-    for (const row of existing.rows) {
-      const id = String(row.agent_id);
-      if (!keepIds.has(id)) {
-        await tx.execute({
-          sql: "DELETE FROM gateway_peer_remote_agents WHERE node_name = ? AND agent_id = ?",
-          args: [node, id],
-        });
-      }
+
+    if (keepIds.length === 0) {
+      stmts.push({
+        sql: `DELETE FROM gateway_peer_remote_agents
+              WHERE node_name = ?
+                AND EXISTS (
+                  SELECT 1 FROM gateway_peer_links
+                  WHERE node_name = ?
+                    AND generation = ?
+                    AND roster_revision = ?
+                )`,
+        args: [node, node, currentGen, fenceNonce],
+      });
+    } else {
+      const placeholders = keepIds.map(() => "?").join(", ");
+      stmts.push({
+        sql: `DELETE FROM gateway_peer_remote_agents
+              WHERE node_name = ?
+                AND agent_id NOT IN (${placeholders})
+                AND EXISTS (
+                  SELECT 1 FROM gateway_peer_links
+                  WHERE node_name = ?
+                    AND generation = ?
+                    AND roster_revision = ?
+                )`,
+        args: [node, ...keepIds, node, currentGen, fenceNonce],
+      });
     }
-    await tx.execute({
+
+    stmts.push({
       sql: `UPDATE gateway_peer_links
-            SET roster_synced = 1,
-                roster_revision = ?,
-                updated_at = ?
-            WHERE node_name = ? AND generation = ?`,
-      args: [nextRev, now, node, currentGen],
+            SET roster_revision = ?
+            WHERE node_name = ?
+              AND generation = ?
+              AND roster_revision = ?`,
+      args: [nextRev, node, currentGen, fenceNonce],
     });
-    await tx.commit();
-    return true;
-  } catch (error) {
-    await tx.rollback().catch(() => undefined);
-    throw error;
+
+    const results = await db.batch(stmts, "write");
+    if (Number(results[0]?.rowsAffected ?? 0) > 0) {
+      return true;
+    }
+    // Fence rejected (stale revision or generation conflict). Explicit revision callers reject
+    // immediately; implicit revision callers retry against the updated revision.
   }
+  return false;
 }
 
 export async function listProjectedRemoteAgents(
@@ -2997,6 +3063,7 @@ export async function consumeInboundPeerInvite(
     const retiredCheck = collidesLocal
       ? { conflict: false, reclaim: false }
       : await checkRetiredLabelClaim(tx, wireNode, { forRemoteNodeId: rawClaimedNodeId });
+    let shouldReclaimRetiredLabel = false;
     if (collidesLocal || (existingLink && existingLink.rows.length > 0) || retiredCheck.conflict) {
       if (!isWildcard) {
         await tx.rollback();
@@ -3009,39 +3076,71 @@ export async function consumeInboundPeerInvite(
       }
       node = await suggestAvailableNodeAlias(tx, wireNode, cleanLocalNode);
     } else if (retiredCheck.reclaim) {
-      await tx.execute({
-        sql: "DELETE FROM gateway_peer_retired_labels WHERE label = ?",
-        args: [wireNode],
-      });
+      shouldReclaimRetiredLabel = true;
     }
 
     const linkId = `lnk_${randomUUID()}`;
     const fingerprint = computePeerFingerprint(`${node}:${tokenHash}`);
-    const consumeRes = await tx.execute({
+    // Enforce single-use invite consumption atomically inside SQLite itself (independent of
+    // adapter rowsAffected placeholders): Statement 1 claims the unconsumed invite, Statement 2
+    // inserts the peer link ONLY when changes() = 1 from Statement 1, and Statement 3 reclaims
+    // any retired label ONLY when this call's unique link_id was inserted.
+    await tx.execute({
       sql: `UPDATE gateway_peer_invites
             SET consumed_at = ?, node_name = ?
             WHERE invite_id = ? AND typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
       args: [now, node, inviteId, now],
     });
-    if (Number(consumeRes.rowsAffected ?? 0) === 0) {
-      await tx.rollback();
-      return null;
-    }
     await tx.execute({
       sql: `INSERT INTO gateway_peer_links
             (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
              token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at, protocol_version, visibility_json)
-            VALUES (?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
-      args: [node, linkId, wireNode, mode, approvalState, fingerprint, tokenHash, rawClaimedNodeId, now, now, JSON.stringify(readPeerVisibility(matched.visibility_json))],
+            SELECT ?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?
+            WHERE changes() = 1
+              AND EXISTS (
+                SELECT 1 FROM gateway_peer_invites
+                WHERE invite_id = ?
+                  AND typeof(protocol_version) = 'integer'
+                  AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
+                  AND consumed_at = ?
+                  AND node_name = ?
+                  AND revoked_at IS NULL
+                  AND expires_at > ?
+              )`,
+      args: [
+        node,
+        linkId,
+        wireNode,
+        mode,
+        approvalState,
+        fingerprint,
+        tokenHash,
+        rawClaimedNodeId,
+        now,
+        now,
+        JSON.stringify(readPeerVisibility(matched.visibility_json)),
+        inviteId,
+        now,
+        node,
+        now,
+      ],
     });
-    const created = await tx.execute({
+    if (shouldReclaimRetiredLabel) {
+      await tx.execute({
+        sql: `DELETE FROM gateway_peer_retired_labels
+              WHERE label = ?
+                AND EXISTS (SELECT 1 FROM gateway_peer_links WHERE link_id = ?)`,
+        args: [wireNode, linkId],
+      });
+    }
+    await tx.commit();
+    const created = await db.execute({
       sql: `SELECT node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint,
                    generation, protocol_version, visibility_json, token_hash, token_secret, status, roster_synced, roster_revision,
                    remote_node_id
-            FROM gateway_peer_links WHERE node_name = ? LIMIT 1`,
-      args: [node],
+            FROM gateway_peer_links WHERE link_id = ? LIMIT 1`,
+      args: [linkId],
     });
-    await tx.commit();
     const row = created.rows[0];
     if (!row) return null;
     return {

@@ -104,6 +104,7 @@ fn build_accounts_plugin_pkg(
             fail_mode: PluginFailMode::Closed,
             tool_prefix: None,
         }],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks {
             on_enable,

@@ -861,9 +861,21 @@ async fn forwarder_correlates_claude_2_1_headed_completion_across_id_namespaces(
     assert_eq!(finalized.turn_end_events, 1);
     {
         let events = sink.events.lock().unwrap();
-        assert_eq!(events.len(), 1, "only the native Stop boundary remains");
+        assert_eq!(
+            events.len(),
+            2,
+            "the transcript copy names its own id, and the native Stop boundary remains"
+        );
         assert!(matches!(
             &events[0],
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                data,
+                ..
+            } if data["text"] == "" && data["aliases"].as_array().is_some_and(|ids| ids.len() == 1)
+        ));
+        assert!(matches!(
+            &events[1],
             WsEvent::AgentUpdate {
                 kind: AgentUpdateKind::TurnEnd,
                 ..
@@ -1033,7 +1045,16 @@ async fn forwarder_preserves_two_identical_displayed_completions_as_two_occurren
         .unwrap();
     }
 
-    let events = sink.events.lock().unwrap();
+    let events: Vec<WsEvent> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            !matches!(event, WsEvent::AgentUpdate { data, .. } if data.get("aliases").is_some())
+        })
+        .cloned()
+        .collect();
     assert_eq!(events.len(), 4);
     assert_agent_update(&events[0], AgentUpdateKind::Text, "same reply");
     assert!(matches!(
@@ -3077,4 +3098,60 @@ async fn clear_session_start_starts_at_zero_even_after_prior_session() {
     );
     let events = sink.events.lock().unwrap();
     assert_agent_update(&events[0], AgentUpdateKind::Text, "reply right after clear");
+}
+
+#[tokio::test]
+async fn stop_reason_tool_use_does_not_end_turn_or_drop_tool_result() {
+    let (store, session, paths, sink) = setup("tool-use-stop-reason").await;
+    std::fs::write(
+        paths.bridge_dir.join("transcript.jsonl"),
+        [
+            r#"{"type":"assistant","isSidechain":false,"sessionId":"claude-real","message":{"id":"msg_tool","role":"assistant","content":[{"type":"text","text":"reading file "},{"type":"tool_use","id":"toolu_read_1","name":"Read","input":{"file_path":"notes.txt"}}],"stop_reason":"tool_use"}}"#,
+            r#"{"type":"user","isSidechain":false,"sessionId":"claude-real","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read_1","content":"file contents","is_error":false}]}}"#,
+            r#"{"type":"assistant","isSidechain":false,"sessionId":"claude-real","message":{"id":"msg_final","role":"assistant","content":[{"type":"text","text":"all done"}],"stop_reason":"end_turn"}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    let stats = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+
+    assert_eq!(stats.text_events, 2);
+    assert_eq!(stats.tool_call_events, 2);
+    assert_eq!(
+        stats.turn_end_events, 1,
+        "only end_turn may emit TurnEnd; stop_reason tool_use must not end the turn"
+    );
+    let events = sink.events.lock().unwrap();
+    assert_eq!(events.len(), 5);
+    assert_agent_update(&events[0], AgentUpdateKind::Text, "reading file ");
+    assert_tool_call_update(
+        &events[1],
+        json!({
+            "id": "toolu_read_1",
+            "tool": "Read",
+            "title": "Read",
+            "status": "in_progress",
+            "input": { "file_path": "notes.txt" },
+        }),
+    );
+    assert_tool_call_update(
+        &events[2],
+        json!({
+            "id": "toolu_read_1",
+            "status": "completed",
+            "content": "file contents",
+        }),
+    );
+    assert_agent_update(&events[3], AgentUpdateKind::Text, "all done");
+    assert!(matches!(
+        &events[4],
+        WsEvent::AgentUpdate {
+            kind: AgentUpdateKind::TurnEnd,
+            ..
+        }
+    ));
 }

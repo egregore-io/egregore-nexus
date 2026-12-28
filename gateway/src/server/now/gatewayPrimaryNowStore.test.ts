@@ -24,6 +24,13 @@ import { canonicalRuntimes } from "../read/canonical";
 import { startGatewayHotCache, stopGatewayHotCache } from "../recording/hotCacheRuntime";
 import { migrateGatewayStore } from "../store/migrations";
 import {
+  applyGatewayDurableTestSchema,
+  seedTestIdentity,
+  seedTestRuntime,
+  seedTestThread,
+  seedTestThreadMember,
+} from "../store/tests/durableTestSchema";
+import {
   getDurableEventsStats,
   getDurableQueueMeta,
   insertDurableEvent,
@@ -127,6 +134,7 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     clients.push(db);
     dbPaths.push(dbPath);
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     return db;
   }
 
@@ -304,22 +312,30 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     // Verify canonicalRuntimes SQLite fallback returns true started_at (and 0 if missing, NEVER updated_at)
     // AND switches seamlessly to RAM NowStore when hydrated.
     const db = await testDb();
-    await db.execute({
-      sql: `INSERT INTO identities (agent_id, name, owner, metadata_json, updated_at)
-            VALUES ('a_alpha', 'alpha', 'alice', '{"project":"core"}', 5000)`,
-      args: [],
+    await seedTestIdentity(db, {
+      agentId: "a_alpha",
+      name: "alpha",
+      owner: "alice",
+      metadataJson: '{"project":"core"}',
+      updatedAt: 5000,
     });
-    await db.execute({
-      sql: `INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, status, started_at, updated_at)
-            VALUES ('rt_db_only', 'a_alpha', 'ses_db', 'codex', 'headless', 'running', NULL, 999999)`,
-      args: [],
+    await seedTestRuntime(db, {
+      runtimeId: "rt_db_only",
+      agentId: "a_alpha",
+      sessionId: "ses_db",
+      harness: "codex",
+      mode: "headless",
+      status: "running",
+      startedAt: null,
+      updatedAt: 999999,
     });
+    await db.execute("UPDATE core_shared_runtime_status_v1 SET started_at = NULL WHERE runtime_id = 'rt_db_only'");
     const unhydratedStore = createGatewayNowStore({ gatewayBootId: "gw-unhydrated" });
     const sqliteRuntimes = await canonicalRuntimes(db, { nowStore: unhydratedStore });
     expect(sqliteRuntimes).toHaveLength(1);
     expect(sqliteRuntimes[0]?.startedAt).toBe(0); // never updated_at (999999)!
     await db.execute({
-      sql: "UPDATE runtime_descriptors SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
+      sql: "UPDATE core_shared_runtime_status_v1 SET started_at = 1700000123000 WHERE runtime_id = 'rt_db_only'",
       args: [],
     });
     const sqliteWithStartedAt = await canonicalRuntimes(db, { nowStore: unhydratedStore });
@@ -450,12 +466,6 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       occurredAt: 2_000,
       payload: { agentId: "a_1", granteeActorId: "u_carol", action: "granted" },
     });
-    await tx.execute({
-      sql: `INSERT INTO projection_after_commit_obligations
-            (event_id, daemon_epoch, seq, kind, event_json, state, created_at, updated_at)
-            VALUES ('grant:1', 'd-1', 1, 'grant.audit', '{}', 'pending', 1000, 1000)`,
-      args: [],
-    });
     await tx.commit();
     expect(first.seq).toBe(1);
     expect(second.seq).toBe(2);
@@ -473,7 +483,6 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     });
     expect(noopPrune.deleted).toBe(0);
 
-    await db.execute("DELETE FROM projection_after_commit_obligations WHERE event_id = 'grant:1'");
     const tx2 = await db.transaction("write");
     await insertDurableEvent(tx2, {
       eventId: "grant:3",
@@ -526,7 +535,7 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     const hotCacheAppendSpy = vi.spyOn(hotCacheStore, "append");
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-svc-1" });
     const afterReceipt = vi.fn(async () => "completed" as const);
-    const durableNotified: Array<{ topic: string; seq: number }> = [];
+    const durableNotified: Array<{ topic: string }> = [];
     let emitRawLive!: (frame: Record<string, unknown>) => void;
     let emitFrame!: (frame: Record<string, unknown>) => void;
     const acked: number[] = [];
@@ -554,7 +563,7 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
         afterReceipt,
         hotCache: hotCacheStore,
         onDurableEventCommitted(ev) {
-          durableNotified.push({ topic: ev.topic, seq: ev.seq });
+          durableNotified.push({ topic: ev.topic });
         },
       },
     );
@@ -572,7 +581,6 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     expect(
       hotCacheAppendSpy.mock.calls.filter(([entry]) => entry.laneKey === "projection"),
     ).toEqual([]);
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
 
     // 2) Numbered Class A & Class B frames on subscribeProjections flow strictly FIFO through hotCache:
     emitFrame({
@@ -642,20 +650,12 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
         .filter(([entry]) => entry.laneKey === "projection")
         .map(([entry]) => entry.eventKind),
     ).toEqual(["identity.upserted", "runtime.upserted", "message.accepted", "presence.changed"]);
-    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
     expect(acked).toEqual([1, 2, 3, 4]);
     expect(afterReceipt).toHaveBeenCalledTimes(1);
-    expect((await db.execute("SELECT seq, kind FROM projection_events ORDER BY seq")).rows).toEqual([
-      { seq: 3, kind: "message.accepted" },
-    ]);
 
-    const durableRow = await db.execute("SELECT seq FROM durable_events WHERE event_id = 'msg:m_1'");
-    const busRow = await db.execute("SELECT rowid FROM bus_messages WHERE message_id = 'm_1'");
+    const durableRow = await db.execute("SELECT seq FROM gateway_durable_events WHERE event_id = 'msg:m_1'");
     const durableSeq = Number(durableRow.rows[0]?.seq);
-    const busRowId = Number(busRow.rows[0]?.rowid);
     expect(durableSeq).toBe(5);
-    expect(busRowId).toBe(1);
-    expect(durableSeq).not.toBe(busRowId);
   });
 
   it("consumes exact 6b6b982b wire frames (hello/ready/bootstrap.snapshot/raw.live/projection+ack) while staying compatible with pre-daemons", async () => {
@@ -824,7 +824,6 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       t: "projection.ack",
       ack: { daemonEpoch: "daemon-phase1-boot", throughSeq: 1 },
     });
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
 
     // Verify Phase 1 bootstrap metadata + ACL grants + subagents + paused survived even with `agentMetadata: {}`.
     expect(nowStore.getMembers({ project: "proj-p1" })).toHaveLength(1);
@@ -1278,11 +1277,11 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       execute: async (stmt: Parameters<Client["execute"]>[0]) => {
         const res = await db.execute(stmt);
         const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
-        if (!injectedMidRead && sql.includes("FROM durable_events") && sql.includes("ORDER BY seq ASC")) {
+        if (!injectedMidRead && sql.includes("FROM gateway_durable_events") && sql.includes("ORDER BY seq ASC")) {
           injectedMidRead = true;
           // Commit & notify event seq 2 AFTER the SELECT snapshot was taken, BEFORE catch-up finishes!
           const tx2 = await db.transaction("write");
-          const ins2 = await insertDurableEvent(tx2, {
+          await insertDurableEvent(tx2, {
             eventId: "race:2",
             daemonEpoch: "d-race",
             seq: 2,
@@ -1297,23 +1296,7 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
             },
           });
           await tx2.commit();
-          notifyDurableEventCommitted({
-            seq: ins2.seq,
-            durableEpoch: meta.durableEpoch,
-            eventId: "race:2",
-            daemonEpoch: "d-race",
-            daemonSeq: 2,
-            topic: "evt.message.accepted",
-            kind: "message.accepted",
-            occurredAt: 2000,
-            payload: {
-              messageId: "m_race_2",
-              scope: "thread",
-              threadId: "t_race",
-              fromAgentId: "u_alice",
-              body: "during-read-race",
-            },
-          });
+          notifyDurableEventCommitted({ topic: "evt.message.accepted" });
         }
         return res;
       },
@@ -1354,13 +1337,11 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     );
 
     // Emit seq 3 after catch-up completes.
-    notifyDurableEventCommitted({
-      seq: 3,
-      durableEpoch: meta.durableEpoch,
+    const tx3 = await db.transaction("write");
+    await insertDurableEvent(tx3, {
       eventId: "race:3",
       daemonEpoch: "d-race",
-      daemonSeq: 3,
-      topic: "evt.message.accepted",
+      seq: 3,
       kind: "message.accepted",
       occurredAt: 3000,
       payload: {
@@ -1371,6 +1352,8 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
         body: "after-catchup",
       },
     });
+    await tx3.commit();
+    notifyDurableEventCommitted({ topic: "evt.message.accepted" });
 
     await waitFor(() =>
       socket.sent.some((m) => m.t === "topic.event" && Number(m.seq) === 3),
@@ -1820,17 +1803,17 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       occurredAt: 6000,
       payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "busy" },
     });
-    notifyDurableEventCommitted({
-      seq: currentHeadSeq + 1,
-      durableEpoch: meta.durableEpoch,
+    const txNarrow1 = await db.transaction("write");
+    await insertDurableEvent(txNarrow1, {
       eventId: "narrow:101",
       daemonEpoch: "d-dp",
-      daemonSeq: currentHeadSeq + 1,
-      topic: "evt.delivery.settled",
+      seq: currentHeadSeq + 1,
       kind: "delivery.settled",
       occurredAt: 6001,
       payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
     });
+    await txNarrow1.commit();
+    notifyDurableEventCommitted({ topic: "evt.delivery.settled" });
     await waitFor(
       () =>
         narrowSocket.sent.some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-narrowed")
@@ -1852,28 +1835,25 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       occurredAt: 6101,
       payload: { agentId: "agent-allowed", runtimeId: "rt-allowed", presence: "busy" },
     });
-    notifyDurableEventCommitted({
-      seq: currentHeadSeq + 2,
-      durableEpoch: meta.durableEpoch,
+    const txNarrow2 = await db.transaction("write");
+    await insertDurableEvent(txNarrow2, {
       eventId: "narrow:102",
       daemonEpoch: "d-dp",
-      daemonSeq: currentHeadSeq + 2,
-      topic: "evt.delivery.settled",
+      seq: currentHeadSeq + 2,
       kind: "delivery.settled",
       occurredAt: 6102,
       payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
     });
-    notifyDurableEventCommitted({
-      seq: currentHeadSeq + 3,
-      durableEpoch: meta.durableEpoch,
+    await insertDurableEvent(txNarrow2, {
       eventId: "narrow:103",
       daemonEpoch: "d-dp",
-      daemonSeq: currentHeadSeq + 3,
-      topic: "evt.delivery.settled",
+      seq: currentHeadSeq + 3,
       kind: "delivery.settled",
       occurredAt: 6103,
       payload: { recipientAgentId: "agent-allowed", recipientSessionId: "ses-allowed", status: "delivered" },
     });
+    await txNarrow2.commit();
+    notifyDurableEventCommitted({ topic: "evt.delivery.settled" });
 
     await waitFor(
       () =>
@@ -1989,17 +1969,17 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       occurredAt: 7000,
       payload: { agentId: "agent-narrowed", runtimeId: "rt-narrowed", presence: "busy" },
     });
-    notifyDurableEventCommitted({
-      seq: 1,
-      durableEpoch: meta.durableEpoch,
+    const txEnf1 = await db.transaction("write");
+    await insertDurableEvent(txEnf1, {
       eventId: "enforce:1",
       daemonEpoch: "d-enf",
-      daemonSeq: 1,
-      topic: "evt.delivery.settled",
+      seq: 1,
       kind: "delivery.settled",
       occurredAt: 7001,
       payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
     });
+    await txEnf1.commit();
+    notifyDurableEventCommitted({ topic: "evt.delivery.settled" });
     await waitFor(
       () =>
         sock.sent.some((m) => m.t === "topic.event" && m.topic === "now.agent.status" && (m.data as { agentId?: string })?.agentId === "agent-narrowed")
@@ -2023,28 +2003,25 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
       occurredAt: 7101,
       payload: { agentId: "agent-allowed", runtimeId: "rt-allowed", presence: "busy" },
     });
-    notifyDurableEventCommitted({
-      seq: 2,
-      durableEpoch: meta.durableEpoch,
+    const txEnf2 = await db.transaction("write");
+    await insertDurableEvent(txEnf2, {
       eventId: "enforce:2",
       daemonEpoch: "d-enf",
-      daemonSeq: 2,
-      topic: "evt.delivery.settled",
+      seq: 2,
       kind: "delivery.settled",
       occurredAt: 7102,
       payload: { recipientAgentId: "agent-narrowed", recipientSessionId: "ses-narrowed", status: "delivered" },
     });
-    notifyDurableEventCommitted({
-      seq: 3,
-      durableEpoch: meta.durableEpoch,
+    await insertDurableEvent(txEnf2, {
       eventId: "enforce:3",
       daemonEpoch: "d-enf",
-      daemonSeq: 3,
-      topic: "evt.delivery.settled",
+      seq: 3,
       kind: "delivery.settled",
       occurredAt: 7103,
       payload: { recipientAgentId: "agent-allowed", recipientSessionId: "ses-allowed", status: "delivered" },
     });
+    await txEnf2.commit();
+    notifyDurableEventCommitted({ topic: "evt.delivery.settled" });
 
     await waitFor(
       () =>
@@ -2061,14 +2038,8 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
 
   it("strips legacy-name: prefix when hydrating thread_members into NowStore on restart", async () => {
     const db = await testDb();
-    await db.execute({
-      sql: "INSERT INTO threads (thread_id, name, created_at, updated_at) VALUES ('t_legacy', 'legacy-room', 1000, 1000)",
-      args: [],
-    });
-    await db.execute({
-      sql: "INSERT INTO thread_members (thread_id, agent_id, joined_at, left_at) VALUES ('t_legacy', 'legacy-name:alice', 1000, NULL)",
-      args: [],
-    });
+    await seedTestThread(db, { threadId: "t_legacy", name: "legacy-room", createdAt: 1000, updatedAt: 1000 });
+    await seedTestThreadMember(db, { threadId: "t_legacy", agentId: "legacy-name:alice", joinedAt: 1000, leftAt: null });
 
     const nowStore = createGatewayNowStore({ gatewayBootId: "gw-legacy-tm-1" });
     const service = new GatewayProjectionService(

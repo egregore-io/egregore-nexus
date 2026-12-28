@@ -191,7 +191,7 @@ pub fn make_non_blocking_writer<W: Write + Send + 'static>(
 /// Default `RUST_LOG` filter when unset: all Nexus `info`+ events enabled by default (T-1414),
 /// while noisy third-party transport/SQL crates stay at `warn`.
 pub const DEFAULT_NEXUS_RUST_LOG: &str =
-    "info,hyper=warn,h2=warn,reqwest=warn,tower=warn,sqlx=warn,libsql=warn,tungstenite=warn,tokio_tungstenite=warn";
+    "info,hyper=warn,h2=warn,reqwest=warn,tower=warn,sqlx=warn,libsql=warn,tungstenite=warn,tokio_tungstenite=warn,nexus::revive=info,nexus_agent::acp=info";
 
 /// Build the `EnvFilter` directive string used by [`init_tracing`].
 pub fn default_tracing_filter_spec(rust_log: Option<&str>) -> String {
@@ -498,6 +498,9 @@ pub fn init_tracing() {
 mod tests {
     use super::*;
 
+    /// Serialize tests that mutate the process-global structured log sink.
+    static SINK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn default_filter_admits_info_and_delivery_targets() {
         let spec = default_tracing_filter_spec(None);
@@ -510,6 +513,7 @@ mod tests {
 
     #[test]
     fn structured_layer_extracts_session_delivery_agent_and_permission_audit_session() {
+        let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let captured: Arc<std::sync::Mutex<Vec<StructuredLogRecord>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_buf = Arc::clone(&captured);
@@ -580,6 +584,7 @@ mod tests {
 
     #[test]
     fn structured_layer_parses_delivery_receipt_outcomes_and_timing_fields() {
+        let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let captured: Arc<std::sync::Mutex<Vec<StructuredLogRecord>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink_buf = Arc::clone(&captured);
@@ -634,5 +639,32 @@ mod tests {
         assert_eq!(uncertain.agent.as_deref(), Some("vector"));
         assert_eq!(uncertain.duration_ms, Some(25));
         clear_structured_log_sink();
+    }
+
+    #[test]
+    fn default_tracing_filter_spec_keeps_required_targets_and_caller_debug_precedence() {
+        let default_spec = default_tracing_filter_spec(None);
+        assert!(default_spec.contains("nexus::revive=info"));
+        assert!(default_spec.contains("nexus_agent::acp=info"));
+
+        let error_only = default_tracing_filter_spec(Some("error"));
+        assert!(!error_only.contains("nexus::revive=info"));
+        assert!(!error_only.contains("nexus_agent::acp=info"));
+        assert!(error_only.contains(&format!("{STRUCTURED_EVENT_TARGET}=info")));
+        assert!(error_only.ends_with(",error"));
+        assert!(tracing_subscriber::EnvFilter::try_new(&error_only).is_ok());
+
+        let with_debug = default_tracing_filter_spec(Some("error,nexus::delivery=debug"));
+        let required_pos = with_debug
+            .find("nexus::delivery=info")
+            .expect("required delivery directive");
+        let caller_pos = with_debug
+            .find("nexus::delivery=debug")
+            .expect("caller debug directive");
+        assert!(
+            required_pos < caller_pos,
+            "caller directive must follow required defaults so debug is not downgraded to info: {with_debug}"
+        );
+        assert!(tracing_subscriber::EnvFilter::try_new(&with_debug).is_ok());
     }
 }

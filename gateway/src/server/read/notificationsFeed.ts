@@ -1,6 +1,7 @@
 import type { Client } from "@libsql/client";
 import type { DevicePrincipal } from "@server/api/http";
 import { listProjectedRemoteAgents, type ProjectedRemoteAgentRow } from "@server/peer/store";
+import { queryLocalMessagesPage, type LocalMessageIpcRow } from "@server/read/canonical";
 
 export type NotificationSqlClient = Pick<Client, "execute"> & Partial<Pick<Client, "batch">>;
 
@@ -615,9 +616,38 @@ async function collectAuthorizedFeedItems(
     args: [MAX_SOURCE_SCAN_ROWS],
   });
 
+  const localByMessageId = new Map<string, LocalMessageIpcRow>();
+  const missingMessageIds = [...new Set(
+    failureRows.rows
+      .filter((row) => !nonEmptyString(row.msg_kind))
+      .map((row) => nonEmptyString(row.message_id))
+      .filter((id): id is string => id !== null && !notifMessageIds.has(id)),
+  )];
+  if (missingMessageIds.length > 0) {
+    // Non-thread messages (DMs, topics) are outside `core_shared_thread_messages_v1`.
+    // `local.messages.page` only accepts a single `messageId`, so bound in-flight IPC calls
+    // and swallow unavailability so the feed still returns the delivery failure row.
+    const concurrency = Math.min(8, missingMessageIds.length);
+    let nextIndex = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIndex < missingMessageIds.length) {
+          const mid = missingMessageIds[nextIndex++]!;
+          try {
+            const rows = await queryLocalMessagesPage(db as Client, { messageId: mid, limit: 1 });
+            if (rows[0]) localByMessageId.set(mid, rows[0]);
+          } catch {
+            // Leave missing metadata empty when daemon IPC is unavailable.
+          }
+        }
+      }),
+    );
+  }
+
   for (const row of failureRows.rows) {
     const messageId = nonEmptyString(row.message_id);
     if (!messageId || notifMessageIds.has(messageId)) continue;
+    const localMsg = localByMessageId.get(messageId);
     const rawRecipientAgent = nonEmptyString(row.recipient_agent_id);
     const recipientSessionId = nonEmptyString(row.recipient_session_id);
     const id = deliveryFailureItemId(messageId, rawRecipientAgent, recipientSessionId);
@@ -625,10 +655,11 @@ async function collectAuthorizedFeedItems(
     const agentId = (rawRecipientAgent && !rawRecipientAgent.startsWith("session:")
       ? rawRecipientAgent
       : null)
-      ?? nonEmptyString(row.to_agent_id);
-    const threadId = nonEmptyString(row.thread_id);
+      ?? nonEmptyString(row.to_agent_id)
+      ?? nonEmptyString(localMsg?.toAgentId);
+    const threadId = nonEmptyString(row.thread_id) ?? nonEmptyString(localMsg?.threadId);
     const identity = agentId ? lookups.identityById.get(agentId) : undefined;
-    const agentName = identity?.name ?? nonEmptyString(row.to_name);
+    const agentName = identity?.name ?? nonEmptyString(row.to_name) ?? nonEmptyString(localMsg?.toName);
     const node = identity?.node ?? null;
     const sessionId = (agentId ? lookups.sessionByAgentId.get(agentId) ?? null : null)
       ?? recipientSessionId;
@@ -649,7 +680,7 @@ async function collectAuthorizedFeedItems(
       continue;
     }
 
-    const msgKind = nonEmptyString(row.msg_kind);
+    const msgKind = nonEmptyString(row.msg_kind) ?? nonEmptyString(localMsg?.kind);
     const targetKind: NotificationTargetKind = threadId || msgKind === "thread"
       ? "thread"
       : msgKind === "dm"
@@ -659,18 +690,19 @@ async function collectAuthorizedFeedItems(
           : "agent";
     const state = normalizeDeliveryState(row.state);
     const deliveryError = extractShortDeliveryError(row.error_json);
-    const when = Number(row.settled_at ?? row.attempted_at ?? row.created_at ?? 0);
+    const when = Number(row.settled_at ?? row.attempted_at ?? row.created_at ?? localMsg?.createdAt ?? 0);
     const summary = nonEmptyString(row.summary)
+      ?? nonEmptyString(localMsg?.summary)
       ?? (agentName ? `Delivery failed to ${agentName}` : "Delivery failed");
     const readAt = readMap.get(id) ?? null;
 
     items.push({
       id,
       kind: "delivery_failure",
-      source: nonEmptyString(row.from_name) ?? "nexus",
-      topic: nonEmptyString(row.topic),
+      source: nonEmptyString(row.from_name) ?? nonEmptyString(localMsg?.fromName) ?? "nexus",
+      topic: nonEmptyString(row.topic) ?? nonEmptyString(localMsg?.topic),
       summary,
-      body: boundText(String(row.body ?? ""), MAX_NOTIFICATION_BODY_CHARS),
+      body: boundText(String(row.body ?? localMsg?.body ?? ""), MAX_NOTIFICATION_BODY_CHARS),
       when,
       targetKind,
       agentId,

@@ -127,7 +127,7 @@ export async function acquireKernelFence(root: string, python: string, signal?: 
   delete env.PYTHONPATH; delete env.PYTHONHOME;
   const cmd = binary ? binary : python;
   const args = binary ? ["root-fence", "--root", root, "--lock-file", ".gateway-owner.fence"] : ["-I", "-u", "-c", helper, root];
-  const child = spawn(cmd, args, { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], shell: false });
+  const child = spawn(cmd, args, { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], shell: false, windowsHide: true });
   let alive = true; let releasing = false;
   let stderrRing: Buffer = Buffer.alloc(0);
   let lose!: () => void;

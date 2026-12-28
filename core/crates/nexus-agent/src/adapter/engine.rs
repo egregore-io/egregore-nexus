@@ -71,20 +71,76 @@ use nexus_contracts::{HarnessId, TurnObservation, TurnObservationStamp, TurnStat
 use super::model_metadata::{
     MetadataConnectionGuard, ModelMetadataCollector, OpenRequest, PendingMetadataRequest,
 };
-use super::provider_limit::classify_acp_prompt_error;
+use super::provider_limit::{
+    classify_acp_prompt_error_with_context, classify_clear_auth_reason,
+};
 use super::session_config::{NativeOpenKind, PendingNativeOpen};
 pub use super::session_protocol::AcpBridgeLimits;
 use super::{AdapterInjectError, AdapterOperatorAction};
 
-/// Timeout for the ACP `initialize` handshake. A real harness completes this in well under a
-/// second; the generous bound only guards against a wedged child.
-const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Hard ceiling for the ACP `initialize` handshake when the child shows signs of life.
+const INIT_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Upper bound for ACP `session/new` and `session/load` after initialization. These lifecycle
-/// requests normally finish in seconds, but a bridge can initialize successfully and then leave
-/// one unanswered forever. Keep this below the CLI's 120-second harness-launch deadline so the
-/// daemon can record a terminal launch result instead of abandoning a claimed command.
-pub(super) const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
+/// Idle hang bound for ACP `initialize`: if the child produces no response and shows no CPU
+/// activity for this window, fail fast instead of waiting out the full 90 s hard ceiling.
+/// Kept strictly above 25 s so slow cold-start handshakes still complete.
+const INIT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard ceiling for ACP `session/new`, `session/load`, and `session/resume` when the child
+/// shows signs of life. Kept below the 120-second outer launch deadline.
+pub(super) const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Idle hang bound for ACP `session/new`, `session/load`, and `session/resume`: if the child
+/// produces no response and shows no CPU activity for this window, fail fast instead of waiting
+/// out the full 90 s hard ceiling. Kept strictly above 45 s so slow cold boots still complete.
+const SESSION_OPEN_IDLE_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Read cumulative OS CPU time ticks for `pid` to distinguish a live child doing heavy work
+/// (e.g. loading a large conversation) from a wedged/deadlocked child.
+fn process_cpu_ticks(pid: u32) -> Option<u64> {
+    nexus_common::process_ids::process_cpu_ticks(pid)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessTimeoutKind {
+    HungIdle(Duration),
+    HardCeiling(Duration),
+}
+
+/// Wait until either `hard_timeout` elapses OR the child shows zero CPU progress for
+/// `idle_timeout`. Active children doing real work extend up to `hard_timeout`; wedged children
+/// fail at `idle_timeout`.
+async fn wait_for_hang_or_hard_timeout(
+    pid: Option<u32>,
+    hard_timeout: Duration,
+    idle_timeout: Duration,
+) -> LivenessTimeoutKind {
+    let idle_window = idle_timeout.min(hard_timeout);
+    let now = tokio::time::Instant::now();
+    let hard_deadline = now + hard_timeout;
+    let mut idle_deadline = now + idle_window;
+    let mut last_cpu = pid.and_then(process_cpu_ticks);
+    let poll = Duration::from_secs(2).min(idle_window.max(Duration::from_millis(50)));
+
+    loop {
+        let next_limit = hard_deadline.min(idle_deadline);
+        let now = tokio::time::Instant::now();
+        if now >= hard_deadline {
+            return LivenessTimeoutKind::HardCeiling(hard_timeout);
+        }
+        if now >= idle_deadline {
+            return LivenessTimeoutKind::HungIdle(idle_window);
+        }
+        let sleep_for = (next_limit - now).min(poll);
+        tokio::time::sleep(sleep_for).await;
+        if let Some(cur_cpu) = pid.and_then(process_cpu_ticks) {
+            if last_cpu.is_some_and(|prev| cur_cpu > prev) {
+                idle_deadline = (tokio::time::Instant::now() + idle_window).min(hard_deadline);
+            }
+            last_cpu = Some(cur_cpu);
+        }
+    }
+}
 
 /// Upper bound on a single `session/prompt` turn — i.e. how long [`AcpEngine::inject`] waits for
 /// the harness to deliver the turn-end [`PromptResponse`]/`StopReason` after the prompt is sent.
@@ -874,6 +930,124 @@ pub struct NativeAcpLaunch {
     integrated: bool,
 }
 
+/// Single-sentence guidance returned when an installed OpenCode CLI predates ACP support.
+pub const OPENCODE_ACP_UPGRADE_MESSAGE: &str = "Installed OpenCode is too old to support ACP; update OpenCode (for example, `opencode upgrade` or `npm install -g @opencode/cli`) and try again.";
+
+fn opencode_missing_acp_in_output(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("acp") {
+        return false;
+    }
+    [
+        "unknown command",
+        "unknown subcommand",
+        "unknown argument",
+        "unknown option",
+        "unrecognized command",
+        "unrecognized subcommand",
+        "unrecognized argument",
+        "invalid command",
+        "invalid subcommand",
+        "unexpected argument",
+        "no such command",
+        "not a valid command",
+        "command not found",
+        "does not support",
+        "not supported",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn opencode_help_lacks_acp(text: &str) -> bool {
+    if opencode_missing_acp_in_output(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    let looks_like_usage = lower.contains("usage:")
+        || lower.contains("\nusage\n")
+        || lower.contains("commands:")
+        || lower.contains("available commands")
+        || lower.contains("subcommands:")
+        || lower.contains("flags:");
+    looks_like_usage && !lower.contains("opencode acp") && !lower.contains("agent client protocol")
+}
+
+#[cfg(unix)]
+struct ProbeProcessGroupGuard(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for ProbeProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // SAFETY: child leads its own process group (`process_group(0)`).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn probe_opencode_lacks_acp(engine: &AcpEngine, cmd: &HarnessCommand) -> bool {
+    use tokio::io::AsyncReadExt;
+
+    let mut probe = engine.cli_probe(&cmd.program, cmd);
+    probe
+        .args(["acp", "--help"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    probe.process_group(0);
+    #[cfg(windows)]
+    probe.creation_flags(0x0800_0000);
+
+    let Ok(mut child) = probe.spawn() else {
+        return false;
+    };
+    #[cfg(unix)]
+    let mut group_guard = ProbeProcessGroupGuard(child.id());
+
+    let Some(stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill().await;
+        return false;
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill().await;
+        return false;
+    };
+    let mut stdout = stdout_pipe.take(8192);
+    let mut stderr = stderr_pipe.take(8192);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+            child.wait()
+        )
+    })
+    .await;
+    let Ok(Ok(_)) = res else {
+        let _ = child.kill().await;
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        group_guard.0 = None;
+    }
+
+    let mut combined = String::from_utf8_lossy(&out).into_owned();
+    if !err.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&err));
+    }
+    opencode_help_lacks_acp(&combined)
+}
+
 impl NativeAcpLaunch {
     pub fn explicit(command: HarnessCommand) -> Self {
         Self {
@@ -920,9 +1094,18 @@ impl NativeAcpLaunch {
                 NexusError::Adapter("integrated ACP requires a harness identity".into())
             })?;
             let probe = engine.cli_probe(&self.command.program, &self.command);
-            nexus_common::acp_bundle::check_native(harness.as_str(), probe)
-                .await
-                .map_err(NexusError::Adapter)?;
+            if let Err(err) = nexus_common::acp_bundle::check_native(harness.as_str(), probe).await {
+                if harness.as_str() == "opencode"
+                    && self.command.args.first().map(String::as_str) == Some("acp")
+                    && probe_opencode_lacks_acp(engine, &self.command).await
+                {
+                    return Err(NexusError::PreconditionFailed {
+                        message: OPENCODE_ACP_UPGRADE_MESSAGE.to_string(),
+                        current_revision: None,
+                    });
+                }
+                return Err(NexusError::Adapter(err));
+            }
         }
         engine.spawn_and_initialize(&self.command).await
     }
@@ -1173,6 +1356,26 @@ fn unix_timestamp_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Item forwarded by [`AcpEngine`] when an ACP agent emits unsolicited `session/update`
+/// notifications outside any active `session/prompt` turn (e.g. self-started background task
+/// completions or reminders).
+#[derive(Debug, Clone)]
+pub enum UnsolicitedRelayItem {
+    /// A translated, block-ID-stamped stream event arriving while no prompted turn owns the lane.
+    Event(StreamEvent),
+    /// Program-level completion signal (e.g. `SessionUpdate::UsageUpdate`) indicating an open
+    /// unsolicited turn finished cleanly.
+    ProgramEnd,
+    /// Sent atomically when a new prompted turn takes ownership of the live relay, instructing
+    /// the unsolicited relay to flush and seal any open self-started turn (marked incomplete)
+    /// before releasing the session's FIFO projection slot.
+    SealBeforePrompt,
+}
+
+/// Grace window after a cancelled prompt during which trailing `session/update` notifications
+/// are attributed as late-after-end rather than starting a brand-new self-started turn.
+const POST_CANCEL_LATE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LiveRelayToken(u64);
 
@@ -1181,7 +1384,9 @@ struct LiveRelay {
     next_id: u64,
     owner: Option<LiveRelayToken>,
     sender: Option<tokio::sync::mpsc::UnboundedSender<StreamEvent>>,
+    unsolicited_sender: Option<tokio::sync::mpsc::UnboundedSender<UnsolicitedRelayItem>>,
     strict_suppressed: bool,
+    last_cancelled_at: Option<std::time::Instant>,
 }
 
 impl LiveRelay {
@@ -1191,12 +1396,37 @@ impl LiveRelay {
         LiveRelayToken,
         tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     ) {
+        if let Some(utx) = self.unsolicited_sender.as_ref() {
+            let _ = utx.send(UnsolicitedRelayItem::SealBeforePrompt);
+        }
+        self.last_cancelled_at = None;
         self.next_id = self.next_id.wrapping_add(1);
         let token = LiveRelayToken(self.next_id);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.owner = Some(token);
         self.sender = Some(tx);
         (token, rx)
+    }
+
+    fn install_unsolicited(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UnsolicitedRelayItem> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.unsolicited_sender = Some(tx);
+        rx
+    }
+
+    fn clear_unsolicited(&mut self) {
+        self.unsolicited_sender = None;
+    }
+
+    fn mark_cancelled(&mut self) {
+        self.last_cancelled_at = Some(std::time::Instant::now());
+    }
+
+    fn within_post_cancel_grace(&self) -> bool {
+        self.last_cancelled_at
+            .is_some_and(|at| at.elapsed() < POST_CANCEL_LATE_GRACE)
     }
 
     fn clear_owned(&mut self, token: LiveRelayToken) -> bool {
@@ -1429,6 +1659,20 @@ impl TurnActivity {
         }
     }
 
+    fn install_unsolicited_relay(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UnsolicitedRelayItem> {
+        self.live.lock().unwrap().install_unsolicited()
+    }
+
+    fn clear_unsolicited_relay(&self) {
+        self.live.lock().unwrap().clear_unsolicited();
+    }
+
+    fn mark_live_cancelled(&self) {
+        self.live.lock().unwrap().mark_cancelled();
+    }
+
     /// Ingest one incoming `session/update`: translate it (the full-stream pass-through), buffer
     /// every renderable [`StreamEvent`], and mark stream activity for **every** notification —
     /// renderable or not — so a trailing book-keeping update (e.g. `usage_update`) still resets the
@@ -1497,6 +1741,24 @@ impl TurnActivity {
                         for event in &events {
                             let _ = tx.send(event.clone());
                         }
+                    } else if let Some(utx) = live.unsolicited_sender.as_ref() {
+                        let post_cancel = live.within_post_cancel_grace();
+                        for event in &events {
+                            let mut ev = event.clone();
+                            if post_cancel {
+                                if let Some(obj) = ev.data.as_object_mut() {
+                                    obj.insert(
+                                        "lateAfterEnd".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                    obj.insert(
+                                        "scopedAfterEnd".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                }
+                            }
+                            let _ = utx.send(UnsolicitedRelayItem::Event(ev));
+                        }
                     }
                 }
             }
@@ -1519,6 +1781,14 @@ impl TurnActivity {
                 );
             }
         } else {
+            if matches!(update, SessionUpdate::UsageUpdate(_)) {
+                let live = self.live.lock().unwrap();
+                if !live.strict_suppressed && live.sender.is_none() {
+                    if let Some(utx) = live.unsolicited_sender.as_ref() {
+                        let _ = utx.send(UnsolicitedRelayItem::ProgramEnd);
+                    }
+                }
+            }
             self.touch();
             debug!(
                 target: "nexus_agent::acp",
@@ -2124,6 +2394,19 @@ impl Drop for AcpInitialLaunchAdoption {
     }
 }
 
+/// Post-start connectivity status of the agent's Nexus MCP tools.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpToolsStatus {
+    /// `true` when the MCP Hub answered `initialize` and `tools/list` with at least one tool.
+    pub connected: bool,
+    /// Number of tools reported by `tools/list` on the final verification check.
+    pub tool_count: usize,
+    /// `true` when one automatic session retry was performed after the initial check failed.
+    pub retried: bool,
+    /// Plain-words warning when the agent is running without its Nexus tools connected.
+    pub warning: Option<String>,
+}
+
 /// The real ACP engine. One per launched harness; cheaply shareable (`Arc<dyn Adapter>` wraps it).
 pub struct AcpEngine {
     native_state: Arc<Mutex<super::session_config::NativeSessionState>>,
@@ -2220,8 +2503,16 @@ pub struct AcpEngine {
     permission_deadline: Option<Duration>,
     /// Bounded per-record append timeout for headless ACP lifecycle listener records (`T-341`).
     lifecycle_record_timeout: Duration,
+    /// Bounded recent scrubbed error lines captured from child stderr for the current turn so
+    /// generic ACP auth failures (for example OpenCode `-32000` with empty `data: {}`) can
+    /// preserve clear provider reasons (`expired`, `no_credit`, `invalid_key`).
+    recent_error_stderr: Arc<RecentErrorStderrRing>,
     /// Optional systemd `MemoryHigh` / `MemoryMax` scope limits applied when spawning the ACP child.
     memory_limits: nexus_common::ScopeMemoryLimits,
+    /// Optional override for MCP Hub preflight warming timeouts/attempts (used in tests).
+    mcp_preflight_options: Option<nexus_common::McpHubPreflightOptions>,
+    /// Most recent MCP tool connectivity check result for the active session.
+    mcp_tools_status: Arc<Mutex<Option<McpToolsStatus>>>,
 }
 
 impl Default for AcpEngine {
@@ -2510,8 +2801,114 @@ impl AcpEngine {
             hook_record_port: None,
             permission_deadline: None,
             lifecycle_record_timeout: DEFAULT_LIFECYCLE_RECORD_TIMEOUT,
+            recent_error_stderr: Arc::new(RecentErrorStderrRing::new()),
             memory_limits: nexus_common::ScopeMemoryLimits::default(),
+            mcp_preflight_options: None,
+            mcp_tools_status: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Override the bounded timeout and retry settings used for MCP Hub preflight warming.
+    pub fn with_mcp_preflight_options(
+        mut self,
+        opts: nexus_common::McpHubPreflightOptions,
+    ) -> Self {
+        self.mcp_preflight_options = Some(opts);
+        self
+    }
+
+    /// Return the most recent MCP tool connectivity status for this engine's session, if checked.
+    pub fn mcp_tools_status(&self) -> Option<McpToolsStatus> {
+        self.mcp_tools_status.lock().unwrap().clone()
+    }
+
+    fn effective_mcp_preflight_options(&self) -> nexus_common::McpHubPreflightOptions {
+        self.mcp_preflight_options.unwrap_or_default()
+    }
+
+    /// Run a non-blocking background MCP tool availability check after a session has already
+    /// opened. Never counts toward the revive attempt timeout and never reloads or terminates a
+    /// loaded session.
+    async fn spawn_verify_mcp_tools_after_open(&self, open_kind: &'static str, ctx: &LaunchCtx) {
+        if ctx.suppress_acp_mcp {
+            return;
+        }
+        let Some(hub) = ctx.mcp_hub.clone() else {
+            return;
+        };
+        let opts = self.effective_mcp_preflight_options();
+        let check_opts = nexus_common::McpHubPreflightOptions::single_check(opts.attempt_timeout);
+        let status_slot = self.mcp_tools_status.clone();
+        let harness = self
+            .harness
+            .as_ref()
+            .map(HarnessId::as_str)
+            .unwrap_or("acp")
+            .to_string();
+        let (recorder, sid) = {
+            let guard = self.conn.lock().await;
+            guard
+                .as_ref()
+                .map(|live| (live.lifecycle_recorder.clone(), live.session_id.clone()))
+                .unwrap_or((None, None))
+        };
+
+        tokio::spawn(async move {
+            match nexus_common::preflight_warm_mcp_hub(&hub, check_opts).await {
+                Ok(report) if report.tool_count > 0 => {
+                    tracing::info!(
+                        target: "nexus_agent::acp",
+                        event = "acp.mcp.verify",
+                        outcome = "ok",
+                        open_kind,
+                        harness = %harness,
+                        tool_count = report.tool_count,
+                        elapsed_ms = report.elapsed_ms,
+                        "MCP tools verified in background after session open"
+                    );
+                    *status_slot.lock().unwrap() = Some(McpToolsStatus {
+                        connected: true,
+                        tool_count: report.tool_count,
+                        retried: false,
+                        warning: None,
+                    });
+                }
+                other => {
+                    let reason = match other {
+                        Ok(_) => "tool hub returned zero tools".to_string(),
+                        Err(err) => err.message,
+                    };
+                    let warning = "This agent started without its Nexus tools connected. Check the MCP tool hub and restart the agent if tools are needed.".to_string();
+                    tracing::warn!(
+                        target: "nexus_agent::acp",
+                        event = "acp.mcp.verify",
+                        outcome = "missing_tools",
+                        open_kind,
+                        harness = %harness,
+                        reason = %reason,
+                        "{warning}"
+                    );
+                    if let (Some(recorder), Some(sid)) = (recorder.as_ref(), sid.as_ref()) {
+                        recorder.record(
+                            sid.0.as_ref(),
+                            "mcp/tools_unavailable",
+                            serde_json::json!({
+                                "openKind": open_kind,
+                                "retried": false,
+                                "reason": reason,
+                                "message": warning,
+                            }),
+                        );
+                    }
+                    *status_slot.lock().unwrap() = Some(McpToolsStatus {
+                        connected: false,
+                        tool_count: 0,
+                        retried: false,
+                        warning: Some(warning),
+                    });
+                }
+            }
+        });
     }
 
     /// Capture daemon-verified identity and hook ports before native initialization.
@@ -3378,6 +3775,19 @@ impl AcpEngine {
         self.updates.clear_live();
     }
 
+    /// Install a persistent unsolicited-update relay for `session/update` notifications that
+    /// arrive while no `session/prompt` turn is active.
+    pub fn install_unsolicited_relay(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<UnsolicitedRelayItem> {
+        self.updates.install_unsolicited_relay()
+    }
+
+    /// Detach the persistent unsolicited-update relay (drops the sender so the relay task exits).
+    pub fn clear_unsolicited_relay(&self) {
+        self.updates.clear_unsolicited_relay();
+    }
+
     /// The OS PID of the spawned harness child, or `None` if no child has been spawned.
     /// Useful for tests that need to verify process liveness after a kill without
     /// holding a reference to the `Child` handle.
@@ -3598,9 +4008,12 @@ impl AcpEngine {
             .and_then(|cwd| std::path::Path::new(cwd).canonicalize().ok())
             .and_then(|cwd| cwd.to_str().map(str::to_owned));
 
+        let spawn_started = std::time::Instant::now();
         let mut child = command.spawn().map_err(|e| {
             NexusError::Adapter(format!("failed to spawn harness `{preview}`: {e}"))
         })?;
+        let process_start_ms = spawn_started.elapsed().as_millis() as u64;
+        let init_started = std::time::Instant::now();
 
         // Record the PID immediately so kill() diagnostics and tests can verify process liveness.
         if let Some(pid) = child.id() {
@@ -3627,7 +4040,10 @@ impl AcpEngine {
             .ok_or_else(|| NexusError::Adapter("harness stdout unavailable".into()))?;
 
         // Drain stderr to the tracing log so a harness that dies during init leaves a trail
-        // attributed to its agent, session, and harness (T-1710).
+        // attributed to its agent, session, and harness, and capture a bounded startup snippet
+        // for early-exit diagnostics.
+        let startup_stderr = Arc::new(StartupStderrCapture::new());
+        self.recent_error_stderr.clear();
         if let Some(stderr) = child.stderr.take() {
             let stderr_agent_id = cmd
                 .env
@@ -3648,7 +4064,11 @@ impl AcpEngine {
                 harness_label.to_string(),
                 stderr_agent_id,
                 stderr_session_id,
+                Arc::clone(&startup_stderr),
+                Arc::clone(&self.recent_error_stderr),
             ));
+        } else {
+            startup_stderr.mark_closed();
         }
 
         let (init_tx, init_rx) = oneshot::channel::<Result<(), NexusError>>();
@@ -3785,6 +4205,9 @@ impl AcpEngine {
         // Resolve as soon as any of: initialize completes, the connection closes, or the
         // handshake times out. Racing `closed_rx` is what makes a crash-on-startup harness
         // (the pipe EOFs before a response) fail fast rather than hang for `self.init_timeout`.
+        let child_pid = self.runtime_process_ids().map(|p| p.os_pid);
+        let init_idle = self.init_timeout.min(INIT_IDLE_TIMEOUT);
+        let mut init_timed_out = false;
         let init_result: Result<(), NexusError> = tokio::select! {
             biased;
             init = init_rx => match init {
@@ -3797,16 +4220,48 @@ impl AcpEngine {
             _ = closed_rx => Err(NexusError::Adapter(format!(
                 "harness `{preview}` exited before ACP initialize completed",
             ))),
-            _ = tokio::time::sleep(self.init_timeout) => Err(NexusError::Adapter(format!(
-                "ACP initialize timed out after {}s for `{preview}`",
-                self.init_timeout.as_secs()
-            ))),
+            kind = wait_for_hang_or_hard_timeout(child_pid, self.init_timeout, init_idle) => {
+                init_timed_out = true;
+                match kind {
+                    LivenessTimeoutKind::HungIdle(d) => Err(NexusError::Adapter(format!(
+                        "ACP initialize hung with no signs of life for {}s for `{preview}`",
+                        d.as_secs()
+                    ))),
+                    LivenessTimeoutKind::HardCeiling(d) => Err(NexusError::Adapter(format!(
+                        "ACP initialize timed out after {}s for `{preview}`",
+                        d.as_secs()
+                    ))),
+                }
+            }
         };
         if let Err(error) = init_result {
             cancel_guard.armed = false;
             self.kill().await;
+            let captured_stderr = startup_stderr.finish_and_take().await;
+            if !init_timed_out
+                && harness_label == "opencode"
+                && cmd.args.first().map(String::as_str) == Some("acp")
+                && (opencode_missing_acp_in_output(&captured_stderr)
+                    || probe_opencode_lacks_acp(self, cmd).await)
+            {
+                return Err(NexusError::PreconditionFailed {
+                    message: OPENCODE_ACP_UPGRADE_MESSAGE.to_string(),
+                    current_revision: None,
+                });
+            }
             return Err(error);
         }
+        let acp_initialize_ms = init_started.elapsed().as_millis() as u64;
+        startup_stderr.stop_capturing();
+        tracing::info!(
+            target: "nexus_agent::acp",
+            event = "acp.launch.initialized",
+            outcome = "ok",
+            harness = %harness_label,
+            process_start_ms,
+            acp_initialize_ms,
+            "ACP harness process started and initialized"
+        );
 
         let connection = match ready_rx.await {
             Ok(conn) => conn,
@@ -3858,6 +4313,7 @@ impl AcpEngine {
     pub async fn new_session(&self, cwd: Option<&str>, ctx: &LaunchCtx) -> Result<(), NexusError> {
         self.new_session_unmoded(cwd, ctx).await?;
         self.apply_initial_session_mode(ctx).await;
+        self.spawn_verify_mcp_tools_after_open("new", ctx).await;
         Ok(())
     }
 
@@ -3870,6 +4326,7 @@ impl AcpEngine {
     ) -> Result<(), NexusError> {
         self.load_session_unmoded(resume_key, cwd, ctx).await?;
         self.apply_initial_session_mode(ctx).await;
+        self.spawn_verify_mcp_tools_after_open("load", ctx).await;
         Ok(())
     }
 
@@ -3882,6 +4339,7 @@ impl AcpEngine {
     ) -> Result<(), NexusError> {
         self.resume_session_unmoded(resume_key, cwd, ctx).await?;
         self.apply_initial_session_mode(ctx).await;
+        self.spawn_verify_mcp_tools_after_open("resume", ctx).await;
         Ok(())
     }
 
@@ -3961,6 +4419,7 @@ impl AcpEngine {
         let _config = self.config_lock.lock().await;
         validate_launch_config_for_ctx(ctx).map_err(NexusError::Invalid)?;
         let req = build_new_session_request_for_capabilities(cwd, ctx, self.supports_mcp_http());
+        let open_started = std::time::Instant::now();
         {
             let mut guard = self.conn.lock().await;
             let live = guard
@@ -3995,7 +4454,14 @@ impl AcpEngine {
                 );
                 (sent, pending, native_pending, bootstrap)
             };
-            match tokio::time::timeout(self.session_open_timeout, sent.block_task()).await {
+            let child_pid = self.runtime_process_ids().map(|p| p.os_pid);
+            let open_idle = self.session_open_timeout.min(SESSION_OPEN_IDLE_TIMEOUT);
+            let open_res = tokio::select! {
+                biased;
+                res = sent.block_task() => Ok(res),
+                kind = wait_for_hang_or_hard_timeout(child_pid, self.session_open_timeout, open_idle) => Err(kind),
+            };
+            match open_res {
                 Ok(Ok(resp)) => {
                     live.protocol.bind_root(&resp.session_id.to_string());
                     let opened_sid = resp.session_id.0.clone();
@@ -4011,6 +4477,16 @@ impl AcpEngine {
                             }),
                         );
                     }
+                    let session_open_ms = open_started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        target: "nexus_agent::acp",
+                        event = "acp.launch.session_opened",
+                        outcome = "ok",
+                        harness = %self.harness.as_ref().map(HarnessId::as_str).unwrap_or("acp"),
+                        native_session_id = %opened_sid,
+                        session_open_ms,
+                        "ACP session/new opened"
+                    );
                     return Ok(());
                 }
                 Ok(Err(error)) => {
@@ -4083,7 +4559,14 @@ impl AcpEngine {
                 );
                 (sent, pending, native_pending)
             };
-            match tokio::time::timeout(self.session_open_timeout, sent.block_task()).await {
+            let child_pid = self.runtime_process_ids().map(|p| p.os_pid);
+            let open_idle = self.session_open_timeout.min(SESSION_OPEN_IDLE_TIMEOUT);
+            let open_res = tokio::select! {
+                biased;
+                res = sent.block_task() => Ok(res),
+                kind = wait_for_hang_or_hard_timeout(child_pid, self.session_open_timeout, open_idle) => Err(kind),
+            };
+            match open_res {
                 Ok(Ok(_)) => {
                     live.protocol.bind_root(&session_id.to_string());
                     let mut evidence = self.evidence.lock().unwrap();
@@ -4198,7 +4681,14 @@ impl AcpEngine {
                 );
                 (sent, pending, native_pending)
             };
-            match tokio::time::timeout(self.session_open_timeout, sent.block_task()).await {
+            let child_pid = self.runtime_process_ids().map(|p| p.os_pid);
+            let open_idle = self.session_open_timeout.min(SESSION_OPEN_IDLE_TIMEOUT);
+            let open_res = tokio::select! {
+                biased;
+                res = sent.block_task() => Ok(res),
+                kind = wait_for_hang_or_hard_timeout(child_pid, self.session_open_timeout, open_idle) => Err(kind),
+            };
+            match open_res {
                 Ok(Ok(_)) => {
                     if !self
                         .native_state
@@ -4410,6 +4900,7 @@ impl AcpEngine {
         // Fresh buffer for this turn. Snapshot the (monotonic) activity counter so we measure only
         // THIS turn's stream traffic, never a stale notification from a prior turn.
         self.updates.reset_buffer();
+        self.recent_error_stderr.clear();
         let activity = Arc::clone(&self.updates);
         let model_events_before = activity.model_events();
 
@@ -4728,6 +5219,7 @@ impl AcpEngine {
                         }),
                     )
                 } else if strict && response.stop_reason == StopReason::Cancelled {
+                    self.updates.mark_live_cancelled();
                     (
                         Err(NexusError::Adapter("strict ACP prompt was cancelled".into()).into()),
                         "turn/error",
@@ -4787,6 +5279,7 @@ impl AcpEngine {
                         );
                         (
                             Ok(if response.stop_reason == StopReason::Cancelled {
+                                self.updates.mark_live_cancelled();
                                 nexus_contracts::BusTurnOutcome::Cancelled
                             } else {
                                 nexus_contracts::BusTurnOutcome::Completed
@@ -4806,9 +5299,23 @@ impl AcpEngine {
                 if let Some(guard) = manual_compaction_guard.as_mut() {
                     guard.set_detail(e.to_string());
                 }
+                let err_code: i32 = e.code.into();
+                if matches!(err_code, -32000 | 401 | 402 | 403)
+                    && classify_clear_auth_reason(&e.message).is_none()
+                {
+                    self.recent_error_stderr
+                        .wait_briefly_if_empty(Duration::from_millis(25))
+                        .await;
+                }
+                let recent_stderr = self.recent_error_stderr.snapshot();
                 let classified = self.harness.clone().and_then(|harness| {
                     let source = format!("{harness}.acp.prompt_error");
-                    classify_acp_prompt_error(harness, &e, &source)
+                    classify_acp_prompt_error_with_context(
+                        harness,
+                        &e,
+                        &source,
+                        recent_stderr.as_deref(),
+                    )
                 });
                 if let Some(classified) = classified {
                     (
@@ -4861,6 +5368,7 @@ impl AcpEngine {
                     quiescence_ms = quiescence.as_millis() as u64,
                     "ACP replacement handoff completed after causal model output"
                 );
+                self.updates.mark_live_cancelled();
                 (
                     Ok(nexus_contracts::BusTurnOutcome::Cancelled),
                     "turn/completed",
@@ -4882,6 +5390,7 @@ impl AcpEngine {
                         }),
                     )
                 } else {
+                    self.updates.mark_live_cancelled();
                     info!(
                         target: "nexus_agent::acp",
                         acp_session = %acp_session,
@@ -5144,6 +5653,8 @@ impl AcpEngine {
             let cancel_gen_ref = Arc::clone(&self.cancel_generation);
             let cancel_notify = Arc::clone(&self.cancel_notify);
             let harness = self.harness.clone();
+            let recent_error_stderr = Arc::clone(&self.recent_error_stderr);
+            recent_error_stderr.clear();
             let timeout = self.turn_timeout_override.unwrap_or_else(turn_timeout);
             let cancel_settle_grace = self.cancel_settle_grace;
             let quiescence = quiescence_window();
@@ -5362,6 +5873,7 @@ impl AcpEngine {
                         if response.stop_reason
                             == agent_client_protocol::schema::v1::StopReason::Cancelled
                         {
+                            updates.mark_live_cancelled();
                             super::TurnTerminalOutcome::Error {
                                 reason: super::TurnErrorReason::Cancelled,
                                 code: codes::INTERNAL_ERROR,
@@ -5392,10 +5904,42 @@ impl AcpEngine {
                         } else {
                             super::TurnErrorReason::NativeError
                         };
+                        let err_code: i32 = e.code.into();
+                        if matches!(err_code, -32000 | 401 | 402 | 403)
+                            && classify_clear_auth_reason(&e.message).is_none()
+                        {
+                            recent_error_stderr
+                                .wait_briefly_if_empty(Duration::from_millis(25))
+                                .await;
+                        }
+                        let recent_stderr = recent_error_stderr.snapshot();
+                        let message = harness
+                            .as_ref()
+                            .and_then(|h| {
+                                let source = format!("{h}.acp.prompt_error");
+                                classify_acp_prompt_error_with_context(
+                                    h.clone(),
+                                    &e,
+                                    &source,
+                                    recent_stderr.as_deref(),
+                                )
+                            })
+                            .and_then(|classified| match classified {
+                                AdapterInjectError::OperatorAction(action)
+                                    if action.reason.contains("auth_reason=") =>
+                                {
+                                    Some(format!(
+                                        "{:?} operator action required ({})",
+                                        action.harness, action.reason
+                                    ))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or(e.message);
                         super::TurnTerminalOutcome::Error {
                             reason,
-                            code: e.code.into(),
-                            message: e.message,
+                            code: err_code,
+                            message,
                         }
                     }
                     Ok(TurnEnd::Quiescent) | Ok(TurnEnd::InterruptedPromptHandoff) => {
@@ -5795,25 +6339,406 @@ pub fn set_harness_stderr_observer(observer: Option<HarnessStderrObserver>) {
     }
 }
 
+struct StartupStderrCapture {
+    active: std::sync::atomic::AtomicBool,
+    closed_flag: std::sync::atomic::AtomicBool,
+    bytes: std::sync::atomic::AtomicUsize,
+    lines: Mutex<Vec<String>>,
+    closed: tokio::sync::Notify,
+}
+
+impl StartupStderrCapture {
+    const MAX_LINES: usize = 16;
+    const MAX_BYTES: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            active: std::sync::atomic::AtomicBool::new(true),
+            closed_flag: std::sync::atomic::AtomicBool::new(false),
+            bytes: std::sync::atomic::AtomicUsize::new(0),
+            lines: Mutex::new(Vec::new()),
+            closed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn record_line(&self, line: &str) {
+        if !self.active.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() >= Self::MAX_LINES {
+            return;
+        }
+        let current_bytes = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        if current_bytes.saturating_add(line.len()) > Self::MAX_BYTES {
+            return;
+        }
+        self.bytes
+            .store(current_bytes + line.len(), std::sync::atomic::Ordering::Relaxed);
+        lines.push(line.to_string());
+    }
+
+    fn mark_closed(&self) {
+        self.closed_flag
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.closed.notify_waiters();
+    }
+
+    fn stop_capturing(&self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.lines.lock().unwrap().clear();
+    }
+
+    async fn finish_and_take(&self) -> String {
+        if !self.closed_flag.load(std::sync::atomic::Ordering::Acquire) {
+            let notified = self.closed.notified();
+            if !self.closed_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+            }
+        }
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+        let taken = std::mem::take(&mut *self.lines.lock().unwrap());
+        taken.join("\n")
+    }
+}
+
+struct RecentErrorStderrRing {
+    lines: Mutex<std::collections::VecDeque<String>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RecentErrorStderrRing {
+    const MAX_LINES: usize = 8;
+    const MAX_LINE_BYTES: usize = 512;
+
+    fn new() -> Self {
+        Self {
+            lines: Mutex::new(std::collections::VecDeque::new()),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn clear(&self) {
+        self.lines.lock().unwrap().clear();
+    }
+
+    fn is_relevant_error_line(line: &str) -> bool {
+        if classify_clear_auth_reason(line).is_some() {
+            return true;
+        }
+        let lower = line.to_ascii_lowercase();
+        lower.contains("level=error")
+            || lower.contains("ai.error")
+            || lower.contains("expired")
+            || lower.contains("credit")
+            || lower.contains("billing")
+            || lower.contains("payment")
+            || lower.contains("invalid api key")
+            || lower.contains("invalid_api_key")
+            || lower.contains("authentication")
+            || lower.contains(" 401 ")
+            || lower.contains("(401 ")
+            || lower.contains(" 402 ")
+            || lower.contains("(402 ")
+            || lower.contains(" 403 ")
+            || lower.contains("(403 ")
+    }
+
+    fn record_line(&self, scrubbed: &str) {
+        if !Self::is_relevant_error_line(scrubbed) {
+            return;
+        }
+        let mut bounded = String::new();
+        for ch in scrubbed.chars() {
+            if bounded.len() + ch.len_utf8() > Self::MAX_LINE_BYTES {
+                break;
+            }
+            bounded.push(ch);
+        }
+        let mut lines = self.lines.lock().unwrap();
+        if lines.len() >= Self::MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(bounded);
+        drop(lines);
+        self.notify.notify_waiters();
+    }
+
+    fn snapshot(&self) -> Option<String> {
+        let lines = self.lines.lock().unwrap();
+        if lines.is_empty() {
+            return None;
+        }
+        Some(lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+    }
+
+    async fn wait_briefly_if_empty(&self, max_wait: Duration) {
+        let notified = self.notify.notified();
+        if !self.lines.lock().unwrap().is_empty() {
+            return;
+        }
+        let _ = tokio::time::timeout(max_wait, notified).await;
+    }
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_id_boundary_before(bytes: &[u8], idx: usize) -> bool {
+    idx == 0 || !is_token_char(bytes[idx - 1])
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle))
+}
+
+/// Scrub API keys, bearer/basic credentials, JWTs, secret assignments, and vendor workspace,
+/// credential, account, session, and event IDs from harness stderr before logging or buffering.
+pub fn scrub_harness_stderr_line(line: &str) -> String {
+    const SECRET_KV_KEYS: &[&str] = &[
+        "x-api-key",
+        "api-key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "secret",
+        "password",
+    ];
+    const REDACTED_ID_PREFIXES: &[&str] = &[
+        "cred_",
+        "wrk_",
+        "org_",
+        "acct_",
+        "acc_",
+        "usr_",
+        "user_",
+        "key_",
+        "tok_",
+        "ses_",
+        "evt_",
+        "prj_",
+        "proj_",
+    ];
+    const REDACTED_KEY_PREFIXES: &[&str] = &[
+        "sk-",
+        "AIza",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+    ];
+
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &line[i..];
+
+        // 1. Bearer / Basic auth headers.
+        if is_id_boundary_before(bytes, i)
+            && (starts_with_ignore_ascii_case(rest, "Bearer ")
+                || starts_with_ignore_ascii_case(rest, "Basic "))
+        {
+            let scheme_len = if starts_with_ignore_ascii_case(rest, "Bearer ") {
+                7
+            } else {
+                6
+            };
+            let mut end = i + scheme_len;
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end > i + scheme_len {
+                out.push_str(&line[i..i + scheme_len]);
+                out.push_str("<redacted>");
+                i = end;
+                continue;
+            }
+        }
+
+        // 2. Key-value secret fields (api_key=..., x-api-key: ..., etc.).
+        if is_id_boundary_before(bytes, i) {
+            let mut matched_kv = false;
+            for key in SECRET_KV_KEYS {
+                if starts_with_ignore_ascii_case(rest, key) {
+                    let after_key = i + key.len();
+                    let mut j = after_key;
+                    while j < bytes.len()
+                        && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\')
+                    {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
+                        j += 1;
+                        while j < bytes.len()
+                            && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\')
+                        {
+                            j += 1;
+                        }
+                        let val_start = j;
+                        if key.eq_ignore_ascii_case("authorization")
+                            && (starts_with_ignore_ascii_case(&line[j..], "Bearer ")
+                                || starts_with_ignore_ascii_case(&line[j..], "Basic "))
+                        {
+                            j += if starts_with_ignore_ascii_case(&line[j..], "Bearer ") {
+                                7
+                            } else {
+                                6
+                            };
+                        }
+                        while j < bytes.len()
+                            && !bytes[j].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[j],
+                                b'"' | b'\'' | b'\\' | b',' | b'}' | b']' | b')' | b'&' | b';'
+                            )
+                        {
+                            j += 1;
+                        }
+                        if j > val_start {
+                            out.push_str(&line[i..val_start]);
+                            out.push_str("<redacted>");
+                            i = j;
+                            matched_kv = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if matched_kv {
+                continue;
+            }
+        }
+
+        // 3. JWTs (`eyJ... . ... . ...`).
+        if is_id_boundary_before(bytes, i) && rest.starts_with("eyJ") {
+            let mut end = i;
+            let mut dots = 0usize;
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                if bytes[end] == b'.' {
+                    dots += 1;
+                }
+                end += 1;
+            }
+            if dots >= 2 && end - i >= 24 {
+                out.push_str("<redacted>");
+                i = end;
+                continue;
+            }
+        }
+
+        // 4. Known API key prefixes (`sk-...`, `AIza...`, etc.).
+        if is_id_boundary_before(bytes, i) {
+            let mut matched_key = false;
+            for prefix in REDACTED_KEY_PREFIXES {
+                if rest.starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len() && is_token_char(bytes[end]) {
+                        end += 1;
+                    }
+                    if end >= i + prefix.len() + 8 {
+                        out.push_str("<redacted>");
+                        i = end;
+                        matched_key = true;
+                        break;
+                    }
+                }
+            }
+            if matched_key {
+                continue;
+            }
+        }
+
+        // 5. Prefixed vendor workspace / credential / account / session / event IDs.
+        if is_id_boundary_before(bytes, i) {
+            let mut matched_id = false;
+            for prefix in REDACTED_ID_PREFIXES {
+                if rest.starts_with(prefix) {
+                    let mut end = i + prefix.len();
+                    while end < bytes.len()
+                        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+                    {
+                        end += 1;
+                    }
+                    if end >= i + prefix.len() + 4 {
+                        out.push_str(prefix);
+                        out.push_str("<redacted>");
+                        i = end;
+                        matched_id = true;
+                        break;
+                    }
+                }
+            }
+            if matched_id {
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_opencode_structured_info_log(harness: &str, line: &str) -> bool {
+    harness == "opencode"
+        && (line.contains(" level=INFO ")
+            || line.contains(" level=DEBUG ")
+            || line.contains(" level=TRACE "))
+}
+
 /// Forward harness stderr lines to the tracing log with agent/session/harness attribution (best-effort),
-/// and notify any registered daemon stderr observer (T-1738).
+/// and notify any registered daemon stderr observer.
 async fn drain_stderr(
     stderr: tokio::process::ChildStderr,
     harness: String,
     agent_id: Option<String>,
     session_id: Option<String>,
+    startup_stderr: Arc<StartupStderrCapture>,
+    recent_error_stderr: Arc<RecentErrorStderrRing>,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
+            let scrubbed = scrub_harness_stderr_line(trimmed);
+            startup_stderr.record_line(&scrubbed);
+            recent_error_stderr.record_line(&scrubbed);
+            if is_opencode_structured_info_log(&harness, &scrubbed) {
+                debug!(
+                    target: "nexus_agent::harness",
+                    harness = %harness,
+                    agent_id = agent_id.as_deref().unwrap_or(""),
+                    session_id = session_id.as_deref().unwrap_or(""),
+                    stderr = %scrubbed,
+                    "harness stderr"
+                );
+                continue;
+            }
             warn!(
                 target: "nexus_agent::harness",
                 harness = %harness,
                 agent_id = agent_id.as_deref().unwrap_or(""),
                 session_id = session_id.as_deref().unwrap_or(""),
-                stderr = trimmed,
+                stderr = %scrubbed,
                 "harness stderr"
             );
             let observer = HARNESS_STDERR_OBSERVER
@@ -5821,10 +6746,11 @@ async fn drain_stderr(
                 .ok()
                 .and_then(|slot| slot.clone());
             if let Some(cb) = observer {
-                cb(&harness, agent_id.as_deref(), session_id.as_deref(), trimmed);
+                cb(&harness, agent_id.as_deref(), session_id.as_deref(), &scrubbed);
             }
         }
     }
+    startup_stderr.mark_closed();
 }
 
 /// The SDK background task: register the `session/update` + permission handlers, run the

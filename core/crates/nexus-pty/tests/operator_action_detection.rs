@@ -375,4 +375,154 @@ fn rendered_prompt_with_quota_scrollback_never_false_positives() {
         None,
         "normal Codex prompt with quota scrollback must never false-positive"
     );
+
+    let opencode_quota = concat!(
+        "Provider error: Daily limit reached for this account.\n",
+        "Quota resets at 5:09 AM.\n",
+    );
+    let oc_hit = nexus_pty::detect_opencode_quota_screen(opencode_quota)
+        .expect("OpenCode quota limit screen must be detected");
+    assert_eq!(oc_hit.reason, "quota_exhausted");
+    assert_eq!(oc_hit.reset_at.as_deref(), Some("at 5:09 AM"));
+
+    let opencode_ready = concat!(
+        "Assistant: Earlier we saw Daily limit reached and Quota resets at 5:09 AM.\n",
+        "User: Great, continue.\n",
+        "──────────────────────────────────────────\n",
+        "Ask anything...\n",
+        "tab agents · ctrl+p commands\n",
+    );
+    assert_eq!(
+        nexus_pty::detect_opencode_quota_screen(opencode_ready),
+        None,
+        "live OpenCode prompt with quota scrollback must never false-positive"
+    );
+
+    // Real Antigravity usage-limit screen with non-standard footer (where prompt_rendered
+    // returns false with agy_unknown_footer) and wall-clock reset time "resets 5:09 AM".
+    let agy_real_limit = concat!(
+        "You have reached your quota limit for gemini-4-neon-medium.\n",
+        "Quota resets 5:09 AM.\n",
+        "──────────────────────────────────────────\n",
+        "Switch model or wait for quota reset\n",
+    );
+    assert!(!TuiSubmitStrategy::Antigravity.prompt_rendered(agy_real_limit));
+    let agy_real_hit = TuiSubmitStrategy::Antigravity
+        .detect_quota_exhausted(agy_real_limit)
+        .expect("Antigravity limit screen with wall-clock reset time must be detected");
+    assert_eq!(agy_real_hit.reason, "quota_exhausted");
+    assert_eq!(agy_real_hit.reset_at.as_deref(), Some("5:09 AM"));
+}
+
+#[test]
+fn detects_claude_added_directory_trust_bypass_warning_and_startup_confirmations() {
+    let add_dir_prompt = "\
+────────────────────────────────────────────────────────────
+Adding a new directory:
+
+/home/operator/.nexus/runtime/shared/claude-bus
+
+This session hasn't worked here before. Is this a directory you created or one you trust?
+Claude Code'll be able to read, edit, and execute files here.
+
+❯ No, start without it
+  Yes, add it
+
+enter to confirm · esc to exit
+";
+    assert!(
+        !TuiSubmitStrategy::Claude.prompt_rendered(add_dir_prompt),
+        "Claude added-directory prompt must NOT false-positive as prompt_rendered"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_operator_action(add_dir_prompt),
+        Some(WAITING_FOR_SETUP),
+        "Claude added-directory prompt must detect WAITING_FOR_SETUP"
+    );
+    assert!(
+        TuiSubmitStrategy::Claude
+            .blocking_dialog(add_dir_prompt)
+            .is_some(),
+        "Claude added-directory prompt must also register as blocking_dialog"
+    );
+
+    let bypass_warning = "\
+────────────────────────────────────────────────────────────
+WARNING: Claude Code running in Bypass Permissions mode
+
+In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous commands.
+
+By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+https://code.claude.com/docs/en/security
+
+❯ No, exit
+  Yes, I accept
+
+enter to confirm · esc to cancel
+";
+    assert!(
+        !TuiSubmitStrategy::Claude.prompt_rendered(bypass_warning),
+        "Claude bypass permissions warning must NOT false-positive as prompt_rendered"
+    );
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_operator_action(bypass_warning),
+        Some(WAITING_FOR_SETUP),
+        "Claude bypass permissions warning must detect WAITING_FOR_SETUP"
+    );
+    assert!(
+        TuiSubmitStrategy::Claude
+            .blocking_dialog(bypass_warning)
+            .is_some(),
+        "Claude bypass permissions warning must also register as blocking_dialog"
+    );
+
+    let custom_api_key = "\
+────────────────────────────────────────────────────────────
+Detected a custom API key in your environment
+
+ANTHROPIC_API_KEY: sk-ant-...example
+
+Do you want to use this API key?
+
+  Yes
+❯ No (recommended)
+
+enter to confirm · esc to cancel
+";
+    assert!(!TuiSubmitStrategy::Claude.prompt_rendered(custom_api_key));
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_operator_action(custom_api_key),
+        Some(WAITING_FOR_SETUP)
+    );
+
+    let generic_exit_dialog = "\
+────────────────────────────────────────────────────────────
+Review updated startup settings before starting this session.
+
+❯ No, decline
+  Yes, continue
+
+enter to confirm · esc to exit
+";
+    assert!(!TuiSubmitStrategy::Claude.prompt_rendered(generic_exit_dialog));
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_operator_action(generic_exit_dialog),
+        Some(WAITING_FOR_SETUP)
+    );
+
+    // Ready composer with scrollback quoting those dialogs must NEVER false-positive.
+    let ready_with_scrollback = "\
+Assistant: Earlier we fixed Adding a new directory: and WARNING: Claude Code running in Bypass Permissions mode.
+────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────
+⏵⏵ bypass permissions on (shift+tab to cycle)
+";
+    assert!(TuiSubmitStrategy::Claude.prompt_rendered(ready_with_scrollback));
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_operator_action(ready_with_scrollback),
+        None,
+        "ready Claude composer must NEVER false-positive on scrollback quoting startup dialogs"
+    );
 }

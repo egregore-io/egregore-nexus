@@ -44,7 +44,7 @@ use nexus_transcript::ToolCallObservation;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::adopted_idle::{AdoptedIdleProof, Boundary};
+use super::adopted_idle::{AdoptedIdleProof, AdoptedTurnTail, Boundary};
 
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
 use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
@@ -154,6 +154,8 @@ pub struct AntigravityTurnCompletion {
     setup_kick: Mutex<Option<Arc<tokio::sync::Notify>>>,
     subagents: Mutex<Option<AntigravitySubagentTracker>>,
     pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
+    /// The one delivery confirmation, asked before anything is typed or submitted again.
+    pub(super) typed_inputs: crate::daemon::delivery_confirmation::TypedInputs,
 }
 
 #[derive(Clone)]
@@ -204,6 +206,7 @@ struct AntigravityActivity {
     /// names a different input is agy draining its native queue into the running turn.
     last_invocation_prompt: Option<(Option<String>, Option<String>)>,
     adopted_idle: Option<AdoptedIdleProof>,
+    adopted_foreground_idle: Option<AdoptedIdleProof>,
     degraded_compaction_reason: Option<String>,
     model_reporting_attached: bool,
     model_reporting: Option<AntigravityModelReporter>,
@@ -538,7 +541,10 @@ fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
             Some(prompt) => Boundary::Stop(Some(prompt)),
             None => Boundary::Uncertain,
         },
-        Some("Stop") if record.fully_idle == Some(false) => Boundary::Activity,
+        Some("Stop") if record.fully_idle == Some(false) => match prompt_identity() {
+            Some(prompt) => Boundary::ForegroundStop(Some(prompt)),
+            None => Boundary::Activity,
+        },
         Some("PreInvocation") if record.invocation_num.is_some_and(|n| n > 0) => Boundary::Activity,
         Some("PreToolUse" | "PostToolUse" | "PostInvocation") => Boundary::Activity,
         Some("SessionStart") => Boundary::Resume,
@@ -575,6 +581,7 @@ impl AntigravityTurnCompletion {
                 open: None,
                 last_invocation_prompt: None,
                 adopted_idle: None,
+                adopted_foreground_idle: None,
                 degraded_compaction_reason: None,
                 model_reporting_attached: false,
                 model_reporting: None,
@@ -603,6 +610,7 @@ impl AntigravityTurnCompletion {
             setup_kick: Mutex::new(None),
             subagents: Mutex::new(None),
             unsubmitted_paste: Mutex::new(UnsubmittedPasteTracker::default()),
+            typed_inputs: Default::default(),
         }
     }
 
@@ -1361,10 +1369,15 @@ impl AntigravityTurnCompletion {
     pub fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         use nexus_contracts::{TurnObservation, TurnObservationStamp, TurnState};
         let state = self.activity.lock().unwrap();
+        let adopted_proof_stale = state
+            .adopted_idle
+            .as_ref()
+            .or(state.adopted_foreground_idle.as_ref())
+            .is_some_and(|proof| !proof.is_current());
         TurnObservation {
             state: if !state.valid_owner {
                 TurnState::Unavailable
-            } else if state.unknown {
+            } else if state.unknown || adopted_proof_stale {
                 TurnState::Unknown
             } else if state.open.is_some() {
                 TurnState::NativeOpen
@@ -1451,31 +1464,98 @@ impl AntigravityTurnCompletion {
                 observed_len.unwrap_or(state.offset),
             )
         };
-        let Some(proof) =
-            AdoptedIdleProof::capture(path, len, |event| classify_adopted_hook(event, &root))
+        let Some(tail) =
+            AdoptedTurnTail::capture(path, len, |event| classify_adopted_hook(event, &root))
         else {
             return;
         };
-        let mut state = self.activity.lock().unwrap();
-        if state.valid_owner
-            && state.revision == revision
-            && self.hook_log.lock().unwrap().as_deref() == Some(path)
-            && proof.is_current()
-        {
-            state.adopted_idle = Some(proof);
+        match tail {
+            AdoptedTurnTail::Idle(proof) => {
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner
+                    && state.revision == revision
+                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                    && proof.is_current()
+                {
+                    state.adopted_idle = Some(proof);
+                    state.adopted_foreground_idle = None;
+                    state.open = None;
+                    state.last_stop_fully_idle = Some(true);
+                    state.unknown = false;
+                    state.ambiguous = false;
+                }
+            }
+            AdoptedTurnTail::ForegroundIdle(proof) => {
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner
+                    && state.revision == revision
+                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                    && proof.is_current()
+                {
+                    state.adopted_idle = None;
+                    state.adopted_foreground_idle = Some(proof);
+                    state.open = None;
+                    state.last_stop_fully_idle = Some(false);
+                    state.unknown = false;
+                    state.ambiguous = false;
+                }
+            }
+            AdoptedTurnTail::Open {
+                record,
+                end_offset,
+                proof,
+            } => {
+                let parsed = nexus_harness_antigravity::native::transcript::parse_hook_record(
+                    &record, end_offset,
+                );
+                if !parsed.valid
+                    || !parsed.is_turn_start()
+                    || parsed.conversation_id.as_deref() != Some(root.as_str())
+                {
+                    return;
+                }
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner
+                    && state.revision == revision
+                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                    && proof.is_current()
+                {
+                    state.adopted_idle = None;
+                    state.adopted_foreground_idle = None;
+                    if parsed.has_prompt_identity() {
+                        state.last_invocation_prompt = Some((
+                            parsed.last_user_input.clone(),
+                            parsed.last_user_input_sha256.clone(),
+                        ));
+                    }
+                    state.open = Some(parsed);
+                    state.last_stop_fully_idle = None;
+                    state.unknown = false;
+                    state.ambiguous = false;
+                }
+            }
         }
     }
 
     pub(super) fn bus_idle(&self) -> bool {
         let state = self.activity.lock().unwrap();
+        let adopted_idle_current = state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(AdoptedIdleProof::is_current);
+        let adopted_proof_stale = state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(|proof| !proof.is_current());
+        // Foreground-only Stop (`fullyIdle: false`) clears foreground turn state while keeping
+        // bus admission deferred until background tasks finish.
+        let foreground_only_adopted = state.adopted_foreground_idle.is_some();
         state.valid_owner
             && state.open.is_none()
             && !state.ambiguous
-            && (!state.unknown
-                || state
-                    .adopted_idle
-                    .as_ref()
-                    .is_some_and(AdoptedIdleProof::is_current))
+            && !foreground_only_adopted
+            && !adopted_proof_stale
+            && (!state.unknown || adopted_idle_current)
     }
 
     pub(crate) fn attach_hook_source(&self, path: PathBuf) {
@@ -1486,6 +1566,7 @@ impl AntigravityTurnCompletion {
         let mut source = self.hook_log.lock().unwrap();
         if source.as_ref() != Some(&path) {
             state.adopted_idle = None;
+            state.adopted_foreground_idle = None;
             state.revision += 1;
             state.offset =
                 std::fs::metadata(&path).map_or(state.offset, |m| m.len().max(state.offset));
@@ -2538,6 +2619,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 return;
             }
         }
+        let mut saw_stop = false;
         let mut subagent_actions: Vec<AgySubagentHookAction> = Vec::new();
         let mut hook_activity_events: Vec<&'static str> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
@@ -2547,6 +2629,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             }
             state.revision += 1;
             state.adopted_idle = None;
+            state.adopted_foreground_idle = None;
             state.offset = record.end_offset;
             if !record.valid {
                 state.unknown = true;
@@ -2861,6 +2944,8 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                             // still use is_terminal_stop() and are not cleared by this proof.
                             state.unknown = false;
                             state.ambiguous = false;
+                            hook_activity_events.push("Stop");
+                            saw_stop = true;
                             tracing::info!(target: "nexus::stop_timing",
                                 phase="stop.agy_native_terminal", at_ms=nexus_common::now(),
                                 native_at_ms=record.hook_at_ms,
@@ -2890,6 +2975,8 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                             } else {
                                 state.open = None;
                                 state.ambiguous = false;
+                                hook_activity_events.push("Stop");
+                                saw_stop = true;
                             }
                         }
                     } else if record.fully_idle.is_none() {
@@ -2918,6 +3005,12 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 if !subagent_actions.is_empty() {
                     apply_agy_subagent_actions(&tracker, subagent_actions);
                 }
+            }
+        }
+        if saw_stop && complete {
+            let source = self.hook_log.lock().unwrap().clone();
+            if let (Some(path), Some(len)) = (source, file_len) {
+                self.capture_adopted_idle(&path, Some(len));
             }
         }
         self.notify.notify_waiters();

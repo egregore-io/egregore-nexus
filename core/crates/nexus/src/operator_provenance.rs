@@ -353,17 +353,118 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
     })
 }
 
+/// Read one live process without listing every process on the computer. Each IPC call walks the
+/// caller's ancestors several times, so the lookup has to stay cheap. Returns `None` only when
+/// Windows denies this user access to the process; every other failure is a refusal.
+#[cfg(windows)]
+fn query_windows_process(pid: u32) -> Option<Result<ProcessSnapshot, String>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    // SAFETY: requests query and wait rights only; the handle is checked and closed exactly once.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle.is_null() {
+        // SAFETY: reads this thread's last error, set by the failed OpenProcess above.
+        let error = unsafe { GetLastError() };
+        return (error != ERROR_ACCESS_DENIED)
+            .then(|| Err(format!("open process {pid}: Windows error {error}")));
+    }
+    let snapshot = read_open_windows_process(handle, pid);
+    // SAFETY: `handle` was returned by OpenProcess and is closed exactly once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    Some(snapshot)
+}
+
+/// Read parent and program of an opened process, then prove on the same handle that it still runs.
+/// An exit code cannot prove that: a process may end with the value Windows uses for "running".
+#[cfg(windows)]
+fn read_open_windows_process(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    pid: u32,
+) -> Result<ProcessSnapshot, String> {
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::{
+        QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_BASIC_INFORMATION,
+        PROCESS_NAME_WIN32,
+    };
+
+    // SAFETY: an all-zero PROCESS_BASIC_INFORMATION is a valid value for this plain C struct.
+    let mut basic: PROCESS_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `basic` is writable for exactly the length passed with it.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status < 0 {
+        return Err(format!("query process {pid}: status {status:#x}"));
+    }
+    let mut image = [0u16; 1024];
+    let mut image_len = image.len() as u32;
+    // SAFETY: `image` is writable for `image_len` characters.
+    let named = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            image.as_mut_ptr(),
+            &mut image_len,
+        )
+    };
+    if named == 0 {
+        return Err(format!(
+            "query program of process {pid}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let image = String::from_utf16_lossy(&image[..image_len as usize]);
+    let exe_name = image.rsplit('\\').next().unwrap_or_default().to_owned();
+    if exe_name.is_empty() {
+        return Err(format!("process {pid} has no program name"));
+    }
+    // SAFETY: a zero-time wait only reads the state of the held handle.
+    if unsafe { WaitForSingleObject(handle, 0) } != WAIT_TIMEOUT {
+        return Err(format!("process {pid} is not provably running"));
+    }
+    Ok(ProcessSnapshot {
+        pid,
+        ppid: Some(basic.InheritedFromUniqueProcessId as u32),
+        comm: Some(exe_name.clone()),
+        cmdline: vec![exe_name],
+        cgroup_text: None,
+    })
+}
+
 #[cfg(windows)]
 fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
+    if pid == 0 {
+        return Err("pid 0 is invalid".to_string());
+    }
+    query_windows_process(pid).unwrap_or_else(|| list_windows_process(pid))
+}
+
+#[cfg(windows)]
+fn list_windows_process(pid: u32) -> Result<ProcessSnapshot, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
 
-    if pid == 0 {
-        return Err("pid 0 is invalid".to_string());
-    }
     // SAFETY: CreateToolhelp32Snapshot takes a valid flag and returns a handle we close before returning.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
@@ -830,7 +931,16 @@ fn extract_shell_script_arg(cmdline: &[String]) -> Option<&str> {
     None
 }
 
-fn extract_interpreter_script_arg(cmdline: &[String]) -> Option<&str> {
+fn is_python_interpreter(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    lower == "python"
+        || lower.starts_with("python3")
+        || lower.starts_with("python2")
+        || lower == "pypy"
+        || lower.starts_with("pypy3")
+}
+
+fn extract_interpreter_script_arg(cmdline: &[String], is_python: bool) -> Option<&str> {
     let mut skip_next = false;
     let mut after_double_dash = false;
     for arg in cmdline.iter().skip(1) {
@@ -845,10 +955,17 @@ fn extract_interpreter_script_arg(cmdline: &[String]) -> Option<&str> {
             after_double_dash = true;
             continue;
         }
-        if matches!(arg.as_str(), "-c" | "-e" | "-m" | "--eval" | "--command") {
+        if matches!(arg.as_str(), "-c" | "-e" | "-m" | "--eval" | "--command")
+            || (is_python && arg.starts_with("-m") && arg.len() > 2)
+        {
             return None;
         }
-        if matches!(arg.as_str(), "-W" | "-X" | "-r" | "--require" | "-I" | "-f") {
+        if is_python {
+            if matches!(arg.as_str(), "-W" | "-X" | "--check-hash-based-pycs") {
+                skip_next = true;
+                continue;
+            }
+        } else if matches!(arg.as_str(), "-W" | "-X" | "-r" | "--require" | "-I" | "-f") {
             skip_next = true;
             continue;
         }
@@ -856,6 +973,49 @@ fn extract_interpreter_script_arg(cmdline: &[String]) -> Option<&str> {
             continue;
         }
         return (!arg.is_empty() && arg != "-").then_some(arg.as_str());
+    }
+    None
+}
+
+/// Extract the module name when a Python process is launched via `python -m <module>`,
+/// returning `None` for non-Python or non-`-m` invocations.
+pub fn extract_python_module_from_process(snapshot: &ProcessSnapshot) -> Option<String> {
+    let argv0_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
+    let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
+    let is_py = argv0_base.as_deref().is_some_and(is_python_interpreter)
+        || comm_base.as_deref().is_some_and(is_python_interpreter);
+    if !is_py {
+        return None;
+    }
+    let mut skip_next = false;
+    let mut iter = snapshot.cmdline.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--" {
+            return None;
+        }
+        if arg == "-m" {
+            let module = iter.next()?.trim();
+            return (!module.is_empty()).then(|| module.to_string());
+        }
+        if let Some(inline_mod) = arg.strip_prefix("-m") {
+            let module = inline_mod.trim();
+            return (!module.is_empty()).then(|| module.to_string());
+        }
+        if matches!(arg.as_str(), "-c") {
+            return None;
+        }
+        if matches!(arg.as_str(), "-W" | "-X" | "--check-hash-based-pycs") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            continue;
+        }
+        return None;
     }
     None
 }
@@ -892,7 +1052,9 @@ pub fn extract_script_path_from_process(
     if first_argv_base.as_deref().is_some_and(is_script_interpreter)
         || comm_base.as_deref().is_some_and(is_script_interpreter)
     {
-        let arg = extract_interpreter_script_arg(&snapshot.cmdline)?;
+        let is_py = first_argv_base.as_deref().is_some_and(is_python_interpreter)
+            || comm_base.as_deref().is_some_and(is_python_interpreter);
+        let arg = extract_interpreter_script_arg(&snapshot.cmdline, is_py)?;
         return resolve_script_candidate(arg, cwd);
     }
     if is_infrastructure_parent(snapshot.comm.as_deref(), &snapshot.cmdline)
@@ -1357,6 +1519,57 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| format!("missing mock pid {pid}"))
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_process_query_agrees_with_the_process_list() {
+        // This test and every ancestor it can read.
+        let mut pid = std::process::id();
+        let mut compared = 0;
+        while let Ok(listed) = list_windows_process(pid) {
+            match query_windows_process(pid) {
+                Some(queried) => {
+                    assert_eq!(queried, Ok(listed.clone()));
+                    compared += 1;
+                }
+                None => assert!(compared > 0, "own process must be readable"),
+            }
+            match listed.ppid {
+                Some(parent) if parent != 0 && parent != pid => pid = parent,
+                _ => break,
+            }
+        }
+        assert!(compared >= 2, "own process and its parent must be readable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ended_windows_process_is_refused_whatever_its_exit_code() {
+        // 259 is the value Windows reports as the exit code of a running process.
+        for code in ["0", "259"] {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/c", "exit", code])
+                .spawn()
+                .unwrap();
+            assert_eq!(child.wait().unwrap().code(), code.parse().ok());
+            // `child` keeps a handle open, so the ended process can still be opened and queried.
+            assert!(matches!(query_windows_process(child.id()), Some(Err(_))));
+            assert!(inspect_os_process(child.id()).is_err());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_query_of_an_opened_windows_process_is_refused() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        let pid = std::process::id();
+        // This handle opens but may not be queried.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null());
+        assert!(read_open_windows_process(handle, pid).is_err());
+        unsafe { CloseHandle(handle) };
     }
 
     #[test]

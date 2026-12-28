@@ -12,7 +12,15 @@ fn daemon_ipc_paths_are_pinned_for_unix_and_windows() {
     );
     assert_eq!(
         endpoint_path_for_platform(Path::new(r"C:\Users\Example\.nexus"), true),
-        PathBuf::from(r"\\.\pipe\nexus-daemon-ipc-301b7079ca4e6087")
+        PathBuf::from(r"\\.\pipe\nexus-daemon-ipc-8fcd70d133e61d67")
+    );
+    assert_eq!(
+        endpoint_path_for_platform(Path::new(r"\\?\C:\Users\Example\.nexus"), true),
+        PathBuf::from(r"\\.\pipe\nexus-daemon-ipc-8fcd70d133e61d67")
+    );
+    assert_eq!(
+        endpoint_path_for_platform(Path::new("c:/users/example/.nexus/"), true),
+        PathBuf::from(r"\\.\pipe\nexus-daemon-ipc-8fcd70d133e61d67")
     );
 }
 
@@ -177,10 +185,14 @@ fn peer_ingress_requires_a_bound_non_admin_caller_and_supported_command() {
 
 #[tokio::test]
 async fn daemon_ipc_initializes_node_id_and_exposes_it_in_endpoint_and_store_status() {
-    let dir = std::env::temp_dir().join(format!(
-        "nexus-daemon-ipc-node-id-{}-{}",
+    #[cfg(unix)]
+    let base = std::path::PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let dir = base.join(format!(
+        "nx-nid-{}-{}",
         std::process::id(),
-        uuid::Uuid::new_v4().simple()
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());

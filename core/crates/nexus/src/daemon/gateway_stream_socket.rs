@@ -167,6 +167,28 @@ pub enum GatewayStreamFrame {
     /// or disabled) so Gateway updates its cached plugin-presence mode without per-request checks.
     #[serde(rename = "plugin.changed", rename_all = "camelCase")]
     PluginStateChanged { plugin: String, active: bool },
+    /// Strictly ephemeral read-only live text preview delta for headed Claude root threads.
+    /// Never persisted, never replayed, and never advances any stream cursor.
+    #[serde(rename = "text.preview", rename_all = "camelCase")]
+    TextPreview {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        preview_id: String,
+        seq: u64,
+        offset: u64,
+        delta: String,
+        done: bool,
+    },
+    /// Strictly ephemeral live text preview clear signal. Never persisted or replayed.
+    #[serde(rename = "text.preview.clear", rename_all = "camelCase")]
+    TextPreviewClear {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        preview_id: String,
+        reason: String,
+    },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
         session_id: String,
@@ -284,6 +306,9 @@ pub struct GatewayStreamPublisher {
     /// Refcounted active-observer pins protecting live headed-ACP publication floors from
     /// capacity eviction during high session churn.
     pinned_agent_update_sessions: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// Active ephemeral live text preview per session (`(agent_id, preview_id)`) so runtime
+    /// teardown can emit a `runtime_stopped` clear without storing any text.
+    active_text_previews: Arc<std::sync::Mutex<HashMap<String, (Option<String>, String)>>>,
     tool_call_events: ToolCallEventService,
     projection_backlog: GatewayProjectionBacklog,
     hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge,
@@ -354,6 +379,7 @@ impl GatewayStreamPublisher {
             tx,
             latest_agent_update_ids: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pinned_agent_update_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_text_previews: Arc::new(std::sync::Mutex::new(HashMap::new())),
             tool_call_events: ToolCallEventService::new(
                 tool_call_ring_cap,
                 tool_call_start_cache_cap,
@@ -371,6 +397,17 @@ impl GatewayStreamPublisher {
 
     pub fn hook_bridge(&self) -> crate::daemon::gateway_hook_bridge::GatewayHookBridge {
         self.hook_bridge.clone()
+    }
+
+    pub(crate) fn has_agent_hook_owner(&self) -> bool {
+        self.agent_hook.has_owner()
+    }
+
+    pub(crate) fn attach_core_events(
+        &self,
+        hub: Arc<crate::daemon::core_events::CoreEventHub>,
+    ) {
+        self.agent_hook.attach_core_events(hub);
     }
 
     pub(crate) async fn observe_agent_output(
@@ -434,6 +471,19 @@ impl GatewayStreamPublisher {
             .lock()
             .unwrap()
             .remove(&session_id.0);
+        if let Some((agent_id, preview_id)) = self
+            .active_text_previews
+            .lock()
+            .unwrap()
+            .remove(&session_id.0)
+        {
+            let _ = self.tx.send(GatewayStreamFrame::TextPreviewClear {
+                session_id: session_id.0.clone(),
+                agent_id,
+                preview_id,
+                reason: "runtime_stopped".to_string(),
+            });
+        }
         self.tool_call_events.remove_session(session_id);
     }
 
@@ -572,6 +622,78 @@ impl GatewayStreamPublisher {
         let _ = self.tx.send(GatewayStreamFrame::PluginStateChanged {
             plugin: plugin.to_string(),
             active,
+        });
+    }
+
+    /// Best-effort ephemeral live text preview delta for headed Claude root threads.
+    /// Never stored in `stream_events` and never advances `latest_agent_update_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_text_preview(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        preview_id: &str,
+        seq: u64,
+        offset: u64,
+        delta: String,
+        done: bool,
+    ) {
+        {
+            let mut active = self.active_text_previews.lock().unwrap();
+            if done {
+                if active
+                    .get(session_id)
+                    .is_some_and(|(_, existing)| existing == preview_id)
+                {
+                    active.remove(session_id);
+                }
+            } else {
+                if active.len() >= MAX_LATEST_AGENT_UPDATE_SESSIONS
+                    && !active.contains_key(session_id)
+                {
+                    if let Some(evict) = active.keys().next().cloned() {
+                        active.remove(&evict);
+                    }
+                }
+                active.insert(
+                    session_id.to_string(),
+                    (agent_id.map(str::to_string), preview_id.to_string()),
+                );
+            }
+        }
+        let _ = self.tx.send(GatewayStreamFrame::TextPreview {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            preview_id: preview_id.to_string(),
+            seq,
+            offset,
+            delta,
+            done,
+        });
+    }
+
+    /// Best-effort ephemeral live text preview clear signal.
+    pub fn publish_text_preview_clear(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        preview_id: &str,
+        reason: &str,
+    ) {
+        {
+            let mut active = self.active_text_previews.lock().unwrap();
+            if active
+                .get(session_id)
+                .is_some_and(|(_, existing)| existing == preview_id)
+            {
+                active.remove(session_id);
+            }
+        }
+        let _ = self.tx.send(GatewayStreamFrame::TextPreviewClear {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            preview_id: preview_id.to_string(),
+            reason: reason.to_string(),
         });
     }
 
@@ -1161,13 +1283,8 @@ fn spawn_socket_listener(
     store: Arc<Store>,
     publisher: GatewayStreamPublisher,
 ) -> std::io::Result<JoinHandle<()>> {
-    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
-
     let name = endpoint.path.to_string_lossy().into_owned();
-    let first = ServerOptions::new()
-        .pipe_mode(PipeMode::Byte)
-        .first_pipe_instance(true)
-        .create(&name)?;
+    let first = crate::daemon::win_pipe_security::create_owner_only_pipe(&name, true)?;
     Ok(tokio::spawn(async move {
         let mut server = first;
         loop {
@@ -1175,7 +1292,7 @@ fn spawn_socket_listener(
                 return;
             }
             let connected = server;
-            let next = match ServerOptions::new().pipe_mode(PipeMode::Byte).create(&name) {
+            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false) {
                 Ok(next) => next,
                 Err(_) => return,
             };
@@ -1509,6 +1626,10 @@ impl SubscriptionSet {
                 stream_event_id,
                 ..
             } => self.advance_if_subscribed(GatewayStreamLane::Agent, session_id, *stream_event_id),
+            GatewayStreamFrame::TextPreview { session_id, .. }
+            | GatewayStreamFrame::TextPreviewClear { session_id, .. } => self
+                .by_key
+                .contains_key(&(GatewayStreamLane::Agent, session_id.clone())),
             GatewayStreamFrame::Raw {
                 session_id,
                 stream_raw_id,

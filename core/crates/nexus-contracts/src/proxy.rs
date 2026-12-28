@@ -115,6 +115,8 @@ pub enum ProxyControlOperation {
     WitnessAck,
     #[serde(rename = "turn.boundary")]
     TurnBoundary,
+    #[serde(rename = "exchange.stop")]
+    ExchangeStop,
 }
 impl ProxyControlOperation {
     pub const fn as_str(self) -> &'static str {
@@ -127,6 +129,7 @@ impl ProxyControlOperation {
             Self::WitnessNext => "witness.next",
             Self::WitnessAck => "witness.ack",
             Self::TurnBoundary => "turn.boundary",
+            Self::ExchangeStop => "exchange.stop",
         }
     }
     pub const fn http_path(self) -> &'static str {
@@ -139,6 +142,7 @@ impl ProxyControlOperation {
             Self::WitnessNext => "/nexus/v1/witness.next",
             Self::WitnessAck => "/nexus/v1/witness.ack",
             Self::TurnBoundary => "/nexus/v1/turn.boundary",
+            Self::ExchangeStop => "/nexus/v1/exchange.stop",
         }
     }
 }
@@ -159,6 +163,7 @@ impl FromStr for ProxyControlOperation {
             "witness.next" => Ok(Self::WitnessNext),
             "witness.ack" => Ok(Self::WitnessAck),
             "turn.boundary" => Ok(Self::TurnBoundary),
+            "exchange.stop" => Ok(Self::ExchangeStop),
             _ => Err("unsupported control operation".into()),
         }
     }

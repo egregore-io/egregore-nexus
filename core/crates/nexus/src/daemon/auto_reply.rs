@@ -18,7 +18,7 @@ use nexus_contracts::{
     is_remote_qualified_name, AutoReplyHookPort, AutoReplyMode, BeforeAutoReplyAction, BusPort,
     BusTurnCompletionObserver, BusTurnOutcome, BusTurnToken, Caller, CommittedExplicitSend,
     CompletedBusTurn, ContractError, ExplicitSendObserver, ExplicitSendTarget, HookAutoReplyOrigin,
-    HookBeforeAutoReplyRequest, Kind, Locality, Scope, SendRequest, SendTarget, Tier,
+    HookBeforeAutoReplyRequest, Kind, Locality, Scope, SendContext, SendRequest, SendTarget, Tier,
 };
 use nexus_store::repos::{
     message_metadata_is_auto_reply, try_resolve_agent_auto_reply, AgentRuntimes, Agents, Sessions,
@@ -31,7 +31,7 @@ use crate::cli::gateway_read_client::{GatewayLocalAuth, GatewayReadClient};
 const DEFAULT_RATE_LIMIT_MAX_REPLIES: usize = 10;
 const DEFAULT_RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 const MAX_EXPLICIT_SENDS_PER_TURN: usize = 256;
-const MAX_INBOUND_SNAPSHOTS_PER_TURN: usize = 1024;
+const MAX_INBOUND_SNAPSHOTS_PER_TURN: usize = nexus_contracts::MAX_ANSWERED_MESSAGES;
 const MAX_ACTIVE_TURNS_PER_SESSION: usize = 16;
 
 /// Rate-limit configuration for per-agent auto-replies.
@@ -1056,6 +1056,7 @@ impl AutoReplyEngine {
                     .send_message_with_expected_thread_id(
                         req,
                         Some(expected_thread_id),
+                        &group.triggering_message_ids,
                         req.idempotency_key.as_deref(),
                         &GatewayLocalAuth::Agent {
                             client_key: key.to_string(),
@@ -1064,17 +1065,24 @@ impl AutoReplyEngine {
                     .await?;
                 return Ok(());
             }
+            let context = SendContext {
+                expected_thread_id: Some(expected_thread_id.to_string()),
+                answers: group.triggering_message_ids.clone(),
+                ..Default::default()
+            };
             self.bus
-                .send_with_expected_thread_id(
-                    caller,
-                    req.clone(),
-                    Some(expected_thread_id.to_string()),
-                )
+                .send_in_context(caller, req.clone(), context)
                 .await?;
             return Ok(());
         }
 
-        self.bus.send(caller, req.clone()).await?;
+        let context = SendContext {
+            answers: group.triggering_message_ids.clone(),
+            ..Default::default()
+        };
+        self.bus
+            .send_in_context(caller, req.clone(), context)
+            .await?;
         Ok(())
     }
 }

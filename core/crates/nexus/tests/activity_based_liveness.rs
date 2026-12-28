@@ -348,6 +348,7 @@ async fn agy_acp_verified_idle_ignores_stray_proxy_input_seen_and_clears_stale_b
                 state: turn_state,
                 stamp: None,
                 steer_capability: SteerCapability::None,
+                ..Default::default()
             }
         }
 

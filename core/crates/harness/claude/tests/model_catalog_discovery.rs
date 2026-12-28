@@ -351,7 +351,7 @@ fn switch_control_supports_effort_only_combined_and_warm_cache_effort_dialog() {
     c.manual();
     c.staged();
     c.sent_once(3);
-    c.record_submission_generation(Some(7));
+    c.record_submission_key_seq(Some(7));
     assert_eq!(
         c.confirmation_command("root"),
         Some(("/effort xhigh".into(), 7))

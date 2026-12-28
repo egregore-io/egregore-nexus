@@ -179,6 +179,8 @@ pub struct AgentRuntimeRow {
     pub model_report: Option<nexus_contracts::model_report::RuntimeModelReport>,
     /// Observed live harness account login handle for this runtime (T-1927); cleared when stopped.
     pub account_login_handle: Option<String>,
+    /// Human-readable proven sign-in name for this runtime; cleared when stopped.
+    pub account_login_name: Option<String>,
 }
 
 impl AgentRuntimeRow {

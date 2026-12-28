@@ -1,16 +1,16 @@
 import type { Client } from "@libsql/client";
 import { randomBytes } from "node:crypto";
 import type { WorkerCloseMode } from "../hooks/persistentProcessRunner";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import { sharedDaemonPushConnector, type DaemonPushConnection } from "../agui/daemonPushRelay.mjs";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
-import { resolveNexusHome } from "../daemon/ipc";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER, resolveNexusHome } from "../daemon/ipc";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
-import { acquireRecordingRoot, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
+import { acquireRecordingRoot, deriveVerifiedRecordingConfig, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
 import { currentTraceId, emitGatewayLog, mintTraceId } from "../logging/nexusLogsDb";
 import { createDirectRecordingReader, type DirectRecordingHealth } from "./directReader";
 import { ALLOWED_EVENT_KINDS } from "./eventKinds";
@@ -74,6 +74,22 @@ export type RecordingFailureReason =
 
 export type RecordingFailureDisposition = "rejected_before_commit" | "commit_unknown";
 
+export interface RecordedTurnNotification {
+  agentId: string;
+  sessionId: string;
+  helperId?: string;
+  step?: number;
+  stepId?: string;
+  turnId?: string;
+  clientMessageId?: string;
+  complete: boolean;
+  expectedPieces?: number | null;
+  recordedPieces?: number | null;
+  missingPieces: number[];
+  dropped: boolean;
+  reason: string;
+}
+
 export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   /** Consecutive writer failures before entering per-lane backoff (or shared outage when certified). Default: 3. */
   outageThreshold?: number;
@@ -105,6 +121,8 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   maxInvalidEventAttempts?: number;
   /** Optional post-commit transcript notification hook. Defaults to gatewayPushEvents.publishTranscriptUpdated. */
   onCommitted?: (event: { agentId: string; sessionId: string; seq: number }) => void;
+  /** Optional post-commit `turn_end` callback (e.g. notifying Core `live.turn_recorded`). */
+  onTurnEndCommitted?: (turn: RecordedTurnNotification) => void | Promise<void>;
 }
 
 interface DiagnosticMeta {
@@ -301,6 +319,15 @@ export class HookRecordingHealth {
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
   private readonly onCommitted: (event: { agentId: string; sessionId: string; seq: number }) => void;
+  private readonly onTurnEndCommitted?: (turn: RecordedTurnNotification) => void | Promise<void>;
+  private readonly committedTurns = new Map<string, {
+    recordedBySeq: Map<number, string>;
+    conflictingSeq: boolean;
+    markedIncomplete: boolean;
+    step?: number;
+    stepId?: string;
+    clientMessageId?: string;
+  }>();
   private readonly cache: HotCacheLaneDispatcher<RecordingAdmission>;
 
   constructor(
@@ -319,6 +346,7 @@ export class HookRecordingHealth {
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
     this.onCommitted = options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed));
+    this.onTurnEndCommitted = options.onTurnEndCommitted;
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
       || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000
@@ -709,6 +737,198 @@ export class HookRecordingHealth {
     return true;
   }
 
+  private notifyCommittedTurnEnds(raws: unknown[], fallbackBinding: { agentId: string; sessionId: string }): void {
+    const callback = this.onTurnEndCommitted;
+    if (!callback) return;
+    const strField = (obj: Record<string, unknown>, ...keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const v = obj[k];
+        if (typeof v === "string" && v.trim().length > 0) return v.trim();
+      }
+      return undefined;
+    };
+    const numField = (obj: Record<string, unknown>, ...keys: string[]): number | undefined => {
+      for (const k of keys) {
+        const v = obj[k];
+        if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) return v;
+      }
+      return undefined;
+    };
+    for (const raw of raws) {
+      if (!raw || typeof raw !== "object") continue;
+      const rec = raw as Record<string, unknown>;
+      const doc = rec.document && typeof rec.document === "object"
+        ? (rec.document as Record<string, unknown>)
+        : rec;
+      const kind = typeof doc.kind === "string" ? doc.kind : "";
+      if (!kind) continue;
+      const data = doc.data && typeof doc.data === "object"
+        ? (doc.data as Record<string, unknown>)
+        : {};
+      const rawBinding = rec.binding && typeof rec.binding === "object"
+        ? (rec.binding as Record<string, unknown>)
+        : undefined;
+      const agentId = (rawBinding && strField(rawBinding, "agentId")) ?? fallbackBinding.agentId;
+      const sessionId = (rawBinding && strField(rawBinding, "sessionId")) ?? fallbackBinding.sessionId;
+      const helperId = strField(data, "helperId", "helper_id");
+      const turnId = strField(data, "turnId", "turn_id");
+      const step = numField(data, "stepNumber", "step_number", "step");
+      const stepId = strField(data, "stepId", "step_id");
+      const clientMessageId = strField(data, "clientMessageId", "client_message_id");
+      const pieceSeq = numField(data, "pieceSeq", "piece_seq");
+      const pieceCount = numField(data, "pieceCount", "piece_count");
+      const isAfterEndNotice = data.lateAfterEnd === true || data.scopedAfterEnd === true;
+      const markedIncomplete =
+        data.incomplete === true ||
+        data.incompleteContinuation === true ||
+        data.dropped === true;
+
+      if (!turnId) {
+        if (kind === "turn_end") {
+          const note: RecordedTurnNotification = {
+            agentId,
+            sessionId,
+            ...(helperId !== undefined ? { helperId } : {}),
+            ...(step !== undefined ? { step } : {}),
+            ...(stepId !== undefined ? { stepId } : {}),
+            ...(clientMessageId !== undefined ? { clientMessageId } : {}),
+            complete: false,
+            expectedPieces: null,
+            recordedPieces: null,
+            missingPieces: [],
+            dropped: false,
+            reason: "legacy_no_turn_id",
+          };
+          this.dispatchTurnRecordedCallback(callback, note, agentId, sessionId);
+        }
+        continue;
+      }
+
+      if (isAfterEndNotice) {
+        continue;
+      }
+
+      let tracked = this.committedTurns.get(turnId);
+      if (!tracked) {
+        if (this.committedTurns.size >= 512) {
+          this.committedTurns.delete(this.committedTurns.keys().next().value!);
+        }
+        tracked = {
+          recordedBySeq: new Map<number, string>(),
+          conflictingSeq: false,
+          markedIncomplete: false,
+        };
+        this.committedTurns.set(turnId, tracked);
+      }
+      if (markedIncomplete) tracked.markedIncomplete = true;
+      if (step !== undefined) {
+        tracked.step = tracked.step !== undefined ? Math.max(tracked.step, step) : step;
+      }
+      if (stepId !== undefined) tracked.stepId = stepId;
+      if (clientMessageId !== undefined) tracked.clientMessageId = clientMessageId;
+
+      if (pieceSeq !== undefined && pieceSeq >= 1) {
+        const sortedData: Record<string, unknown> = {};
+        for (const k of Object.keys(data).sort()) {
+          sortedData[k] = data[k];
+        }
+        const fp = JSON.stringify({ k: kind, d: sortedData });
+        const existingFp = tracked.recordedBySeq.get(pieceSeq);
+        if (existingFp !== undefined && existingFp !== fp) {
+          tracked.conflictingSeq = true;
+        } else if (existingFp === undefined) {
+          tracked.recordedBySeq.set(pieceSeq, fp);
+        }
+      }
+
+      if (kind === "turn_end") {
+        this.committedTurns.delete(turnId);
+        const expected =
+          pieceCount !== undefined && pieceCount >= 1 && pieceSeq === pieceCount
+            ? pieceCount
+            : null;
+        const missingPieces: number[] = [];
+        let missingTotal = 0;
+        let hasOutOfRange = false;
+        if (expected !== null) {
+          for (let k = 1; k <= expected; k += 1) {
+            if (!tracked.recordedBySeq.has(k)) {
+              missingTotal += 1;
+              if (missingPieces.length < 128) missingPieces.push(k);
+            }
+          }
+          for (const seq of tracked.recordedBySeq.keys()) {
+            if (seq < 1 || seq > expected) {
+              hasOutOfRange = true;
+              break;
+            }
+          }
+        }
+        const complete =
+          expected !== null &&
+          !tracked.markedIncomplete &&
+          !tracked.conflictingSeq &&
+          !hasOutOfRange &&
+          missingTotal === 0;
+        const reason = complete
+          ? "complete"
+          : tracked.conflictingSeq
+            ? "conflicting_piece_seq"
+            : expected === null || tracked.markedIncomplete || hasOutOfRange
+              ? "incomplete_turn"
+              : "missing_pieces";
+        const note: RecordedTurnNotification = {
+          agentId,
+          sessionId,
+          ...(helperId !== undefined ? { helperId } : {}),
+          ...(tracked.step !== undefined ? { step: tracked.step } : {}),
+          ...(tracked.stepId !== undefined ? { stepId: tracked.stepId } : {}),
+          turnId,
+          ...(tracked.clientMessageId !== undefined ? { clientMessageId: tracked.clientMessageId } : {}),
+          complete,
+          expectedPieces: expected,
+          recordedPieces: tracked.recordedBySeq.size,
+          missingPieces,
+          dropped: false,
+          reason,
+        };
+        this.dispatchTurnRecordedCallback(callback, note, agentId, sessionId);
+      }
+    }
+  }
+
+  private dispatchTurnRecordedCallback(
+    callback: (turn: RecordedTurnNotification) => void | Promise<void>,
+    note: RecordedTurnNotification,
+    agentId: string,
+    sessionId: string,
+  ): void {
+    try {
+      const maybePromise = callback(note);
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
+        void (maybePromise as Promise<void>).catch((err: unknown) => {
+          emitGatewayLog({
+            level: "warn",
+            event: "recording.turn_recorded.notify_failed",
+            summary: `live.turn_recorded notification failed: ${err instanceof Error ? err.message : String(err)}`,
+            outcome: "fail",
+            agent: agentId,
+            session_id: sessionId,
+          });
+        });
+      }
+    } catch (err) {
+      emitGatewayLog({
+        level: "warn",
+        event: "recording.turn_recorded.notify_failed",
+        summary: `live.turn_recorded notification threw: ${err instanceof Error ? err.message : String(err)}`,
+        outcome: "fail",
+        agent: agentId,
+        session_id: sessionId,
+      });
+    }
+  }
+
   private async commitBatch(raws: unknown[], admissions: RecordingAdmission[], checkpoint?: string): Promise<void> {
     const last = admissions[admissions.length - 1]!;
     let batchSeq = last.seq;
@@ -732,6 +952,7 @@ export class HookRecordingHealth {
       for (const admission of admissions) {
         this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
       }
+      this.notifyCommittedTurnEnds(raws, committedAdmission.binding);
     } catch (error) {
       if (!this.isInvalidRequestError(error)) throw error;
       if (raws.length > 1) {
@@ -758,6 +979,7 @@ export class HookRecordingHealth {
     try {
       await this.commitWith(() => this.record(raw), admission);
       this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
+      this.notifyCommittedTurnEnds([raw], admission.binding);
     } catch (error) {
       if (this.isInvalidRequestError(error) && this.maybeQuarantinePoisonEvent(admission)) {
         return;
@@ -894,7 +1116,7 @@ export async function createHookRecordingService(
   } = {},
 ): Promise<RecordingReader & { hotCache: HotCacheStore; stop(): Promise<void> }> {
   if (!connection.registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
-  const owner = await acquireRecordingRoot(config.root, gateway, config.python, undefined, config.binary);
+  const owner = await acquireRecordingRoot(config.root, gateway, config.python, undefined, config.binary, config);
   const ownsHotCache = !options.hotCacheStore;
   let hotCache: HotCacheStore | undefined = options.hotCacheStore;
   let process: AgentEventHook | undefined;
@@ -986,9 +1208,16 @@ export async function createHookRecordingService(
             ? process!.handle(events[0], checkpoint !== undefined ? { checkpoint } : undefined)
             : process!.handleBatch(events, checkpoint !== undefined ? { checkpoint } : undefined);
         },
+        onTurnEndCommitted: (turn) =>
+          callDaemonQuery(
+            "live.turn_recorded",
+            turn as unknown as Record<string, unknown>,
+            GATEWAY_SERVICE_IPC_CALLER,
+            { nexusHome: dirname(daemonIpcEndpoint), timeoutMs: 2_000 },
+          ).then(() => undefined),
       },
     );
-    reader = await createDirectRecordingReader({ ...config, gatewayUrl: gateway },
+    reader = await createDirectRecordingReader(deriveVerifiedRecordingConfig(config, { gatewayUrl: gateway }),
       { identity: "nexus-agent-hook", generation }, binding => health!.status(binding), { mode: "hook", maxReaders: 4 });
     health.resumePending();
     detach = connection.registerAgentHook(event => health!.enqueue(event), error => health!.report(error), () => health!.ready());
@@ -1073,7 +1302,9 @@ export function attachGatewayHookRecording(server: Server,
   const listening = () => { pending = (async () => {
     try {
       const env = options.env ?? process.env;
-      const config = await recordingConfig(env);
+      const config = await recordingConfig(env, {
+        ensureSubdirs: env.NEXUS_AGENT_OUTPUT_HOOK === undefined ? ["hooks"] : [],
+      });
       if (stopped) return;
       if (!config) {
         const reason = recordingDisabledReason(env);
@@ -1097,10 +1328,10 @@ export function attachGatewayHookRecording(server: Server,
       if (registry.owner) throw new RecordingError("recording_process_already_owned");
       Object.assign(registry, { owner, gateway, error: undefined });
       // Explicit new format/directory: never reopen or clear legacy source-gap targets.
-      const hookConfig = await recordingConfig({ NEXUS_RECORDING_PYTHON: config.python,
-        NEXUS_RECORDING_BINARY: config.binary,
-        NEXUS_RECORDING_ROOT: join(config.root, "hooks"), NEXUS_RECORDING_GATEWAY_URL: gateway });
-      if (!hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
+      const hookConfig = deriveVerifiedRecordingConfig(config, {
+        root: join(config.root, "hooks"),
+        gatewayUrl: gateway,
+      });
       await attemptConnect(hookConfig, gateway, env);
     } catch (error) {
       const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";

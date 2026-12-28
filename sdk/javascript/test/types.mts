@@ -1,4 +1,4 @@
-import { Client, Messaging, TransportError, JsonNumber, nexusExtensions, nexusSessionEvent, type AcpWireMessage, type LosslessJson, type Json } from '@egregore/nexus-sdk';
+import { Client, Messaging, TransportError, JsonNumber, nexusExtensions, nexusSessionEvent, type AcpWireMessage, type LosslessJson, type Json, type Route } from '@egregore/nexus-sdk';
 const client = new Client('http://localhost', 'caller-supplied');
 await client.sessions.bind('agent', 'exact-session').acp.setConfigOption('toggle', false);
 // @ts-expect-error Numeric 0/1 are never boolean options.
@@ -51,3 +51,8 @@ const failed: boolean = new TransportError('x') instanceof Error;
 new Messaging(() => null);
 void [messageId, page, older, roster, everyone, me, failed];
 await channel.close(); await client.close();
+const found = await client.identities.resolve('review', { kind: 'agent' });
+const target: Route | undefined = found.status === 'found' ? found.route : undefined;
+if (target) await client.send(target, 'hello', { metadata: {}, idempotencyKey: 'k1' });
+// @ts-expect-error A plain name is not a route.
+await client.send('review', 'hello');

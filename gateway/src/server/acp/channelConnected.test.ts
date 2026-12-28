@@ -8,7 +8,7 @@ import { WebSocket } from "ws";
 import { createHeadlessGatewayServer } from "../gateway/headless";
 import { makeAcpAuthorizer } from "./authority";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { Kind, Locality, Tier } from "@shared/types";
 import { parseAcpWire } from "./wire";
@@ -58,7 +58,7 @@ async function fixture() {
     if (process.platform !== "win32") expect((await stat(join(home, "proof-ready.json"))).mode & 0o777).toBe(0o600);
     const { binding, caller } = ready!;
     await migrateGatewayStore(db);
-    await applyDomain2DurableTestSchema(db);
+    await applyGatewayDurableTestSchema(db);
     await db.batch([
       { sql: "INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES(?,?,'default','agent','{}',1)", args: [binding.agentId, caller.name] },
       { sql: "INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES(?,?,?,'fixture','headless','online',1)", args: [binding.runtimeId, binding.agentId, binding.sessionId] },

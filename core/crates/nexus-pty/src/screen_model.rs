@@ -180,6 +180,10 @@ pub struct ScreenModelBackend {
     /// No daemon key is written before this instant: the gap after an interrupt key, so the
     /// harness never reads it together with our next key (Escape + Enter is Meta+Enter).
     daemon_keys_quiet_until: Mutex<Option<Instant>>,
+    /// When the program last painted, and when the daemon last wrote to it. Text written after
+    /// the last paint is not on the screen yet, so the screen says nothing about it.
+    last_paint: Mutex<Option<Instant>>,
+    last_daemon_write: Mutex<Option<Instant>>,
     // Live winsize changes, fanned out to every attached socket client so all viewers
     // adopt a resize immediately.
     size_events: broadcast::Sender<(u16, u16)>,
@@ -435,6 +439,8 @@ impl ScreenModelBackend {
             key_write_fence: Arc::default(),
             pre_enter_paste: Arc::default(),
             daemon_keys_quiet_until: Mutex::default(),
+            last_paint: Mutex::default(),
+            last_daemon_write: Mutex::default(),
             size_events,
         });
         if initial_parser_faulted {
@@ -540,10 +546,15 @@ impl ScreenModelBackend {
     /// Apply a remote resize broadcast from `inner` (e.g. an active `mux-host` driver).
     fn apply_remote_resize(&self, cols: u16, rows: u16) {
         let mut size = self.size.lock().unwrap();
-        if *size == (cols, rows) {
+        let mut parsers = self.parsers.lock().unwrap();
+        // A repaint nudge restores `size` itself, while the grid still follows the backend's echo
+        // of the narrower width: then this echo has to widen the grid again.
+        let grid_differs = parsers
+            .as_ref()
+            .is_some_and(|model| model.screen.size() != (cols, rows));
+        if *size == (cols, rows) && !grid_differs {
             return;
         }
-        let mut parsers = self.parsers.lock().unwrap();
         self.nudged_width.store(false, Ordering::Release);
         if self.output_coherent.load(Ordering::Acquire) && self.consumer_epoch_coherent() {
             self.with_locked_parsers(&mut parsers, |model| {
@@ -1073,6 +1084,22 @@ impl ScreenModelBackend {
         }
     }
 
+    /// The program painted at or after `at`: it is running, and what it was sent before that
+    /// moment and has taken shows on the screen.
+    pub fn painted_since(&self, at: Instant) -> bool {
+        self.last_paint.lock().unwrap().is_some_and(|last| last >= at)
+    }
+
+    /// The daemon's last write, while the program has painted nothing since.
+    pub fn unpainted_daemon_write(&self) -> Option<Instant> {
+        let written = (*self.last_daemon_write.lock().unwrap())?;
+        (!self.painted_since(written)).then_some(written)
+    }
+
+    fn note_paint(&self) {
+        *self.last_paint.lock().unwrap() = Some(Instant::now());
+    }
+
     /// Take the key fence: no attached keystroke is recorded or written while it is held.
     pub fn lock_key_fence(&self) -> std::sync::MutexGuard<'_, ()> {
         self.key_write_fence.lock().unwrap()
@@ -1562,6 +1589,7 @@ async fn read_screen(
                 model.with_parsers(|parsers| {
                     tracker.feed(&bytes);
                     let committed = parsers.process(&bytes);
+                    model.note_paint();
                     model.send_viewer_output(committed);
                 });
                 if let Some(error) = trailing_error {
@@ -1603,6 +1631,7 @@ async fn read_screen(
                     .with_parsers(|parsers| {
                         tracker.feed(&bytes);
                         let committed = parsers.process(&bytes);
+                        model.note_paint();
                         model.send_viewer_output(committed);
                     })
                     .is_some();
@@ -2249,6 +2278,7 @@ impl TerminalBackend for ScreenModelBackend {
                 "screen model is not coherent".into(),
             )));
         }
+        *self.last_daemon_write.lock().unwrap() = Some(Instant::now());
         self.inner
             .begin_automated_fenced_write(bytes, expected_mux_viewer_seq)
     }
@@ -2263,6 +2293,7 @@ impl TerminalBackend for ScreenModelBackend {
                 "screen model is not coherent".into(),
             )));
         }
+        *self.last_daemon_write.lock().unwrap() = Some(Instant::now());
         self.inner
             .begin_automated_delivery_write(bytes, expected_mux_viewer_seq)
     }

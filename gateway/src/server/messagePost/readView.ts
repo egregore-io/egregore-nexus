@@ -13,6 +13,7 @@ import { getGatewayStore } from "@server/store/client";
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
 import { Kind, Scope, type Message, type SendTarget } from "@shared/types";
 import { parseEntityKind } from "@server/identity/entityKind";
+import { queryLocalMessagesPage, type LocalMessageIpcRow } from "@server/read/canonical";
 
 export interface MessagePostTailOptions {
   after: number;
@@ -28,6 +29,12 @@ export interface MessagePostCursor {
   createdAt: number;
   rowid: number;
   messageId?: string;
+}
+
+export interface CanonicalMessageTailResult {
+  messages: MessagePostMessage[];
+  /** Raw scan cursor reached when a bounded DM scan stopped before exhausting matching rows. */
+  nextCursor?: MessagePostCursor;
 }
 
 export type MessagePostMessage = Message & {
@@ -263,23 +270,207 @@ export async function messagesForTargetAfter(
   return rows.map(rowToMessage);
 }
 
-/** Gateway-owned equivalent over authoritative `core_shared_thread_messages_v1`. */
+/**
+ * Gateway-owned equivalent for live tailing.
+ * Threads live in `core_shared_thread_messages_v1`; DMs and topics are Core-only
+ * and must be read through `local.messages.page`.
+ */
 export async function canonicalMessagesForTargetAfter(
   db: Client,
   target: SendTarget,
   opts: MessagePostTailOptions,
 ): Promise<MessagePostMessage[]> {
-  const clause = canonicalSqlTarget(target, opts.selfName, opts.selfAgentId);
+  return (await canonicalMessagesForTargetAfterWithCursor(db, target, opts)).messages;
+}
+
+/**
+ * Same tail query as `canonicalMessagesForTargetAfter`, also returning `nextCursor`
+ * when a bounded DM scan hits the per-round page cap before exhausting matching rows.
+ */
+export async function canonicalMessagesForTargetAfterWithCursor(
+  db: Client,
+  target: SendTarget,
+  opts: MessagePostTailOptions,
+): Promise<CanonicalMessageTailResult> {
   const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 100)));
-  const afterMessageId = opts.afterMessageId ?? "";
+  const afterMessageId = opts.afterMessageId ? opts.afterMessageId : undefined;
+  if (target.verb === "publish") {
+    const rows = await queryLocalMessagesPage(db, {
+      kind: "topic",
+      topic: target.topic,
+      afterCreatedAt: opts.after,
+      ...(afterMessageId ? { afterMessageId } : {}),
+      ascending: true,
+      limit,
+    });
+    return { messages: rows.map(localRowToMessage) };
+  }
+  if (target.verb === "dm") {
+    const peers = [...new Set([target.agentId, target.name].filter((v): v is string => Boolean(v && v.trim())))];
+    if (peers.length === 0) throw new Error("dm target requires name or agentId");
+    const participants = [...new Set([opts.selfAgentId, opts.selfName].filter((v): v is string => Boolean(v && v.trim())))];
+    const pairs: Array<{ participant?: string; peer: string }> =
+      participants.length === 0
+        ? peers.map((peer) => ({ peer }))
+        : participants.flatMap((participant) => peers.map((peer) => ({ participant, peer })));
+    const scans = await Promise.all(
+      pairs.map((pair) =>
+        scanCanonicalDmPagesAscending(db, target, pair, {
+          after: opts.after,
+          afterMessageId,
+          selfName: opts.selfName,
+          selfAgentId: opts.selfAgentId,
+          targetMatches: limit,
+        }),
+      ),
+    );
+    let nextCursor: MessagePostCursor | undefined;
+    for (const scan of scans) {
+      if (scan.nextCursor && (!nextCursor || cursorBefore(scan.nextCursor, nextCursor))) {
+        nextCursor = scan.nextCursor;
+      }
+    }
+    const dedup = new Map<string, LocalMessageIpcRow>();
+    for (const scan of scans) {
+      for (const row of scan.rows) {
+        if (nextCursor) {
+          const rowCursor: MessagePostCursor = {
+            createdAt: row.createdAt,
+            rowid: 0,
+            messageId: row.messageId,
+          };
+          // Do not advance past an incomplete pair's scan frontier.
+          if (cursorBefore(nextCursor, rowCursor)) continue;
+        }
+        dedup.set(row.messageId, row);
+      }
+    }
+    const messages = [...dedup.values()]
+      .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+      .slice(0, limit)
+      .map(localRowToMessage);
+    return {
+      messages,
+      ...(nextCursor ? { nextCursor } : {}),
+    };
+  }
+  const clause = canonicalSqlTarget(target, opts.selfName, opts.selfAgentId);
   const result = await db.execute({
     sql: `SELECT * FROM core_shared_thread_messages_v1
           WHERE ${clause.sql}
             AND (created_at > ? OR (created_at = ? AND message_id > ?))
           ORDER BY created_at ASC, message_id ASC LIMIT ?`,
-    args: [...clause.args, opts.after, opts.after, afterMessageId, limit],
+    args: [...clause.args, opts.after, opts.after, afterMessageId ?? "", limit],
   });
-  return result.rows.map(canonicalRowToMessage);
+  return { messages: result.rows.map(canonicalRowToMessage) };
+}
+
+const DM_TAIL_MAX_PAGES = 200;
+
+async function scanCanonicalDmPagesAscending(
+  db: Client,
+  target: Extract<SendTarget, { verb: "dm" }>,
+  pair: { participant?: string; peer: string },
+  opts: {
+    after: number;
+    afterMessageId?: string;
+    selfName?: string;
+    selfAgentId?: string;
+    targetMatches: number;
+  },
+): Promise<{ rows: LocalMessageIpcRow[]; nextCursor?: MessagePostCursor }> {
+  // Core expands aliases before LIMIT, so a full page of rejected rows (e.g. a reused name
+  // owned by a different durable agentId) must advance past the last raw row rather than stop.
+  // When the per-round page cap is hit before exhaustion, return `nextCursor` so callers resume.
+  const pageSize = Math.max(1, Math.min(500, opts.targetMatches));
+  const matched: LocalMessageIpcRow[] = [];
+  let afterCreatedAt = opts.after;
+  let afterMessageId = opts.afterMessageId;
+  let hitCap = false;
+  for (let pageIndex = 0; pageIndex < DM_TAIL_MAX_PAGES; pageIndex += 1) {
+    const page = await queryLocalMessagesPage(db, {
+      kind: "dm",
+      ...(pair.participant ? { participant: pair.participant } : {}),
+      peer: pair.peer,
+      afterCreatedAt,
+      ...(afterMessageId ? { afterMessageId } : {}),
+      ascending: true,
+      limit: pageSize,
+    });
+    if (page.length === 0) break;
+    for (const row of page) {
+      if (row.kind !== "dm") continue;
+      if (!matchesCanonicalDmTarget(row, target, opts.selfName, opts.selfAgentId)) continue;
+      matched.push(row);
+    }
+    if (matched.length >= opts.targetMatches) break;
+    if (page.length < pageSize) break;
+    const last = page[page.length - 1]!;
+    if (last.createdAt === afterCreatedAt && last.messageId === afterMessageId) break;
+    afterCreatedAt = last.createdAt;
+    afterMessageId = last.messageId;
+    if (pageIndex === DM_TAIL_MAX_PAGES - 1) {
+      hitCap = true;
+    }
+  }
+  if (!hitCap) return { rows: matched };
+  return {
+    rows: matched,
+    nextCursor: {
+      createdAt: afterCreatedAt,
+      rowid: 0,
+      ...(afterMessageId ? { messageId: afterMessageId } : {}),
+    },
+  };
+}
+
+function matchesCanonicalDmTarget(
+  row: LocalMessageIpcRow,
+  target: Extract<SendTarget, { verb: "dm" }>,
+  selfName?: string,
+  selfAgentId?: string,
+): boolean {
+  const fromId = row.fromAgentId ?? null;
+  const toId = row.toAgentId ?? null;
+  const fromName = row.fromName ?? null;
+  const toName = row.toName ?? null;
+  const isParticipant = (id: string | null, name: string | null): boolean =>
+    Boolean(
+      (target.agentId && id === target.agentId)
+      || (target.name && !id && name === target.name)
+      || (target.name && !target.agentId && name === target.name),
+    );
+  const isSelf = (id: string | null, name: string | null): boolean =>
+    Boolean(
+      (selfAgentId && id === selfAgentId)
+      || (selfName && !id && name === selfName)
+      || (selfName && !selfAgentId && name === selfName),
+    );
+  if (!selfAgentId && !selfName) {
+    return isParticipant(fromId, fromName) || isParticipant(toId, toName);
+  }
+  return (
+    (isSelf(fromId, fromName) && isParticipant(toId, toName))
+    || (isParticipant(fromId, fromName) && isSelf(toId, toName))
+  );
+}
+
+function localRowToMessage(row: LocalMessageIpcRow): MessagePostMessage {
+  return canonicalRowToMessage({
+    message_id: row.messageId,
+    kind: row.kind,
+    from_name: row.fromName ?? null,
+    from_agent_id: row.fromAgentId ?? null,
+    to_name: row.toName ?? null,
+    to_agent_id: row.toAgentId ?? null,
+    thread_id: row.threadId ?? null,
+    topic: row.topic ?? null,
+    summary: row.summary ?? null,
+    body: row.body,
+    provenance_json: row.provenanceJson,
+    metadata_json: row.metadataJson ?? "{}",
+    created_at: row.createdAt,
+  } as unknown as Row);
 }
 
 function canonicalSqlTarget(
@@ -405,7 +596,7 @@ const DEFAULT_HEARTBEAT_MS = 20_000;
 type FetchMessages = (
   target: SendTarget,
   opts: MessagePostTailOptions,
-) => Promise<MessagePostMessage[]>;
+) => Promise<MessagePostMessage[] | CanonicalMessageTailResult>;
 
 export interface ReadViewMessagePostRegistryDeps {
   fetchMessages?: FetchMessages;
@@ -481,7 +672,7 @@ export function createReadViewMessagePostRegistry(
   const now = deps.now ?? Date.now;
   const changeBus = deps.changeBus ?? gatewayChangeBus;
   const fetchMessages: FetchMessages = deps.fetchMessages ?? (async (target, opts) =>
-    canonicalMessagesForTargetAfter(await getGatewayStore(), target, opts));
+    canonicalMessagesForTargetAfterWithCursor(await getGatewayStore(), target, opts));
   const pollers = new Map<string, ReturnType<typeof makePoller>>();
   let subscriberSeq = 0;
 
@@ -553,7 +744,7 @@ export function createReadViewMessagePostRegistry(
               : oldest,
             readable[0]!.cursor,
           );
-          const rows = await fetchMessages(target, {
+          const fetched = await fetchMessages(target, {
             after: cursor.createdAt,
             afterRowid: cursor.rowid,
             ...(cursor.messageId !== undefined ? { afterMessageId: cursor.messageId } : {}),
@@ -561,6 +752,8 @@ export function createReadViewMessagePostRegistry(
             ...(selfAgentId ? { selfAgentId } : {}),
             project: undefined,
           });
+          const rows = Array.isArray(fetched) ? fetched : fetched.messages;
+          const scanCursor = Array.isArray(fetched) ? undefined : fetched.nextCursor;
           for (const message of rows) {
             const next = messageCursor(message, cursor);
             for (const subscriber of included) {
@@ -577,6 +770,13 @@ export function createReadViewMessagePostRegistry(
               } catch (error) {
                 subscriber.paused = true;
                 subscriber.onError?.(error);
+              }
+            }
+          }
+          if (scanCursor && rows.length === 0) {
+            for (const subscriber of readable) {
+              if (cursorBefore(subscriber.cursor, scanCursor)) {
+                subscriber.cursor = scanCursor;
               }
             }
           }

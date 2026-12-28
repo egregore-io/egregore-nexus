@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -177,22 +177,14 @@ async function startFakeTerminalSocket(nexusHome: string, sessionId: string) {
 
 async function seedRemoteAgent(db: Client, agentId: string, name: string, sessionId: string) {
   const now = Date.now();
-  await db.batch(
-    [
-      {
-        sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-              VALUES (?, ?, 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-        args: [agentId, name, now],
-      },
-      {
-        sql: `INSERT INTO runtime_descriptors
-              (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-              VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work/repo', NULL, 'online', ?)`,
-        args: [sessionId, agentId, sessionId, now],
-      },
-    ],
-    "write",
-  );
+  await seedTestIdentity(db, {
+    agentId, name, owner: "owner", role: "agent", tier: "agent",
+    metadataJson: '{"kind":"local.agent","project":"default"}',
+    updatedAt: now,
+  });
+  await seedTestRuntime(db, {
+    runtimeId: sessionId, agentId, sessionId, harness: "claude", mode: "headed", backend: "pty", cwd: "/work/repo", status: "online", updatedAt: now,
+  });
 }
 
 describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interactive terminal WS", () => {
@@ -594,7 +586,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
     const { spkiB64: normalizedSpki } = normalizeAndValidateDevicePublicKey("webauthn_es256", spkiB64);
     const now = Date.now();
     await desk.db.execute({
-      sql: `INSERT INTO owner_devices (
+      sql: `INSERT INTO gateway_owner_devices (
         device_id, label, device_kind, auth_kind, public_key_spki_b64,
         credential_id, key_epoch, grant_revision,
         status, resources_json, operate_expires_at,
@@ -604,7 +596,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
     });
     for (const scope of ["read", "message", "operate"]) {
       await desk.db.execute({
-        sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_owner_iphone', ?, ?, ?)`,
+        sql: `INSERT INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_owner_iphone', ?, ?, ?)`,
         args: [scope, now, now],
       });
     }
@@ -626,7 +618,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
 
     // Seed an active device session on box, then revoke on desk and replicate.
     await box.db.execute({
-      sql: `INSERT INTO device_sessions (
+      sql: `INSERT INTO gateway_device_sessions (
         session_id, token_hash, device_id, key_epoch, policy_revision,
         expires_at, revoked_at, created_at, last_seen_at, last_activity_at
       ) VALUES ('dvs_box_1', 'hash_1', 'dev_owner_iphone', 1, 1, ?, NULL, ?, ?, ?)`,
@@ -634,7 +626,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
     });
 
     await desk.db.execute({
-      sql: `UPDATE owner_devices SET status = 'revoked', grant_revision = 2, revoked_at = ?, revoked_reason = 'lost_phone' WHERE device_id = 'dev_owner_iphone'`,
+      sql: `UPDATE gateway_owner_devices SET status = 'revoked', grant_revision = 2, revoked_at = ?, revoked_reason = 'lost_phone' WHERE device_id = 'dev_owner_iphone'`,
       args: [now + 10],
     });
     const revokeSync = await syncOwnerCredentialsWithPeer(desk.manager, "box", deskCaller, desk.db);
@@ -642,7 +634,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
 
     const boxAfterRevoke = await listOwnerDevices(box.db);
     expect(boxAfterRevoke[0]?.status).toBe("revoked");
-    const sessAfter = await box.db.execute(`SELECT revoked_at FROM device_sessions WHERE session_id = 'dvs_box_1'`);
+    const sessAfter = await box.db.execute(`SELECT revoked_at FROM gateway_device_sessions WHERE session_id = 'dvs_box_1'`);
     expect(sessAfter.rows[0]?.revoked_at).not.toBeNull();
 
     // Talk peer MUST be denied owner credential sync (403).
@@ -754,7 +746,7 @@ describe("Owner-peer parity: switch-mode, steer/compact, lifecycle, and interact
     const { spkiB64: normalizedSpki } = normalizeAndValidateDevicePublicKey("webauthn_es256", spkiB64);
     const now = Date.now();
     await box.db.execute({
-      sql: `INSERT INTO owner_devices (
+      sql: `INSERT INTO gateway_owner_devices (
         device_id, label, device_kind, auth_kind, public_key_spki_b64,
         credential_id, key_epoch, grant_revision,
         status, resources_json, operate_expires_at,

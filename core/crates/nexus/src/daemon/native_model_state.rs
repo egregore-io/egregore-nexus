@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -185,6 +186,7 @@ pub(super) struct TurnAncestryView<'a> {
     pub(super) resume_seed_unconfirmed: bool,
     pub(super) native_session: Option<&'a str>,
     pub(super) open: &'a mut Option<ClaudeHookRecord>,
+    pub(super) open_turn_origin: Option<nexus_contracts::TurnOrigin>,
     pub(super) unknown: &'a mut bool,
     pub(super) ambiguous: &'a mut bool,
     pub(super) revision: &'a mut u64,
@@ -231,6 +233,38 @@ pub(super) fn observe_native_turn_records(
             view.pending_transcript_turn.observe_pre_hook_record(record);
             continue;
         };
+        // A self-started turn opened by a main-agent tool hook with no UserPromptSubmit has no
+        // prompt-root ancestry. When interrupted during tool use, Claude writes a structured user
+        // interruption row (`[Request interrupted by user for tool use]`) with no `Stop` hook.
+        // Self-started `<task-notification>` turns that did fire `UserPromptSubmit` carry a real
+        // `prompt_id` and recorded `Input` root row, so they use strict ancestry verification below.
+        if view.open_turn_origin == Some(nexus_contracts::TurnOrigin::ByItself)
+            && open.kind.as_deref() != Some("UserPromptSubmit")
+        {
+            if matches!(record.kind, ClaudeNativeTurnRecordKind::Interrupted { .. })
+                && terminal_tail_complete
+                && open.hook_at_ms.is_some_and(|at| record.at_ms >= at)
+            {
+                ended.push(open.clone());
+                *view.open = None;
+                *view.unknown = false;
+                *view.ambiguous = false;
+                *view.transcript_turn = ClaudeTurnAncestry::default();
+                *view.revision = view.revision.saturating_add(1);
+                tracing::info!(
+                    target: "nexus::stop_timing",
+                    phase = "stop.claude_native_interruption_self_started",
+                    at_ms = nexus_common::now(),
+                    native_at_ms = record.at_ms,
+                    observation_owner = %observation_owner,
+                    observation_revision = *view.revision,
+                    "matched structured native interruption ended self-started foreground turn"
+                );
+            } else {
+                view.pending_transcript_turn.observe_pre_hook_record(record);
+            }
+            continue;
+        }
         let Some(prompt_id) = open.prompt_id.as_deref() else {
             view.pending_transcript_turn.observe_pre_hook_record(record);
             continue;
@@ -318,7 +352,7 @@ pub(super) fn observe_native_turn_records(
                         };
                         if terminal_tail_complete
                             && record.at_ms >= parent.at_ms
-                            && interrupted_prompt == prompt_id
+                            && interrupted_prompt.as_deref() == Some(prompt_id)
                             && message_matches
                             && open.hook_at_ms.is_some_and(|at| record.at_ms >= at)
                         {
@@ -395,6 +429,10 @@ impl ClaudeTurnCompletion {
         *self.probe_context.lock().unwrap() = ctx;
     }
 
+    pub(crate) fn probe_context_snapshot(&self) -> ClaudeProbeContext {
+        self.probe_context.lock().unwrap().clone()
+    }
+
     pub(crate) fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
         *self.model_state_publisher.lock().unwrap() = Some(publisher);
         *self.last_published_model_state.lock().unwrap() = None;
@@ -441,6 +479,16 @@ impl ClaudeTurnCompletion {
             }
             Some(reported)
         });
+        let harness_version = self.launch_claude_version.lock().unwrap().clone();
+        let harness_version_checked = harness_version
+            .as_deref()
+            .map(nexus_harness_claude::native::catalog_cache::is_checked_claude_version);
+        let harness_version_warning = match (harness_version.as_deref(), harness_version_checked) {
+            (Some(ver), Some(false)) => Some(format!(
+                "Claude version {ver} has not been checked against this adapter"
+            )),
+            _ => None,
+        };
         serde_json::json!({
             "backend": "headed",
             "revision": revision,
@@ -452,7 +500,31 @@ impl ClaudeTurnCompletion {
             "modelSwitch": switch,
             "nativeSessionId": native_session,
             "reportedActive": reported_active,
+            "harnessVersion": harness_version,
+            "harnessVersionChecked": harness_version_checked,
+            "harnessVersionWarning": harness_version_warning,
         })
+    }
+
+    /// Record the Claude binary version observed at session launch (idempotent) and notify
+    /// state subscribers. No behavior hangs on whether the version is in the checked list.
+    pub(crate) fn record_launch_claude_version(&self, version: String) {
+        let trimmed = version.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let updated = {
+            let mut slot = self.launch_claude_version.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(trimmed.to_owned());
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.notify_model_state();
+        }
     }
 
     pub(crate) fn notify_model_state(&self) {
@@ -525,6 +597,74 @@ impl ClaudeTurnCompletion {
             cache.retry_not_before = None;
         }
         *self.cached_catalog_snapshot.lock().unwrap() = None;
+    }
+
+    /// Return the currently known model catalog without spawning or waiting on any CLI probe.
+    /// Reads the per-binding snapshot first, then checks the daemon-wide shared cache in memory.
+    pub(crate) fn cached_model_catalog(&self) -> Option<ModelCatalog> {
+        if let Some(catalog) = self.cached_catalog_snapshot.lock().unwrap().clone() {
+            return Some(catalog);
+        }
+        let shared = self.shared_catalog_cache.lock().unwrap().clone()?;
+        let account_key = self.catalog_account_key.lock().unwrap().clone();
+        let launch_ver = self.launch_claude_version.lock().unwrap().clone();
+        let catalog = shared.get_for_launch_version(launch_ver.as_deref(), None, &account_key)?;
+        *self.cached_catalog_snapshot.lock().unwrap() = Some(catalog.clone());
+        if let Ok(mut cache) = self.model_catalog.try_lock() {
+            if cache.cached.is_none() {
+                cache.cached = Some(catalog.clone());
+                cache.consecutive_failures = 0;
+                cache.retry_not_before = None;
+            }
+        }
+        Some(catalog)
+    }
+
+    /// Start background model catalog discovery if no catalog is cached yet and no probe is
+    /// already running or cooling down in retry backoff. Never blocks the caller.
+    pub(crate) fn trigger_background_model_catalog_discovery(self: &Arc<Self>) {
+        if self.cached_catalog_snapshot.lock().unwrap().is_some() {
+            return;
+        }
+        {
+            let Ok(cache) = self.model_catalog.try_lock() else {
+                return;
+            };
+            if cache.cached.is_some() {
+                return;
+            }
+            if cache
+                .retry_not_before
+                .is_some_and(|not_before| Instant::now() < not_before)
+            {
+                return;
+            }
+        }
+        if self
+            .catalog_discovery_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.catalog_discovery_in_flight
+                .store(false, Ordering::Release);
+            return;
+        };
+        let completion = Arc::clone(self);
+        handle.spawn(async move {
+            struct CatalogDiscoveryGuard(Arc<ClaudeTurnCompletion>);
+            impl Drop for CatalogDiscoveryGuard {
+                fn drop(&mut self) {
+                    self.0
+                        .catalog_discovery_in_flight
+                        .store(false, Ordering::Release);
+                }
+            }
+            let _guard = CatalogDiscoveryGuard(Arc::clone(&completion));
+            let _ = completion.discover_model_catalog().await;
+        });
     }
 
     pub(crate) async fn discover_model_catalog(&self) -> Option<ModelCatalog> {

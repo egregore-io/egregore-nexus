@@ -78,6 +78,22 @@ pub enum SelectedRuntimeResidueCleanup {
     Removed,
 }
 
+/// Detailed outcome of [`AgentRuntimes::commit_owned_acp_identity_detailed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpIdentityCommitOutcome {
+    Committed,
+    Refused {
+        reason: &'static str,
+        detail: String,
+    },
+}
+
+impl AcpIdentityCommitOutcome {
+    pub fn is_committed(&self) -> bool {
+        matches!(self, Self::Committed)
+    }
+}
+
 /// What this activation call can confirm about its identity transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeActivationCommitState {
@@ -622,24 +638,29 @@ impl<'a> AgentRuntimes<'a> {
         Ok(ids)
     }
 
+    async fn session_exists(&self, runtime_id: &str) -> Result<bool, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT 1 FROM sessions WHERE session_id = ?1 LIMIT 1",
+                params![runtime_id],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(rows.next().await.map_err(store_err)?.is_some())
+    }
+
     /// Legacy standalone retention, without daemon-local observer exclusion. Managed callers
     /// must use selected retention through their coordinator instead. No lifecycle or signal.
     pub async fn reap_retention_unmanaged(&self, cutoff: i64) -> Result<u64, NexusError> {
-        self.store
-            .identity_conn()
-            .execute(
-                "DELETE FROM agent_runtimes
-             WHERE active = 0
-               AND model_report_revision = 0
-               AND stopped_at IS NOT NULL
-               AND stopped_at <= ?1",
-                params![cutoff],
-            )
-            .await
-            .map_err(store_err)
+        let candidates = self.retention_candidate_pairs(cutoff).await?;
+        let reaped = self.reap_retention_selected(cutoff, &candidates).await?;
+        Ok(reaped.len() as u64)
     }
 
     /// Snapshot the existing retention predicate, without certifying local observer absence.
+    /// Entries whose compatibility session row still exists are never eligible for deletion.
     pub async fn retention_candidate_pairs(
         &self,
         cutoff: i64,
@@ -648,9 +669,16 @@ impl<'a> AgentRuntimes<'a> {
             &format!("SELECT runtime_id,agent_id FROM agent_runtimes WHERE {RETENTION_ELIGIBLE} ORDER BY runtime_id,agent_id"),
             params![cutoff],
         ).await.map_err(store_err)?;
-        let mut pairs = Vec::new();
+        let mut raw_pairs = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
-            pairs.push((get_text(&row, 0)?, get_text(&row, 1)?));
+            raw_pairs.push((get_text(&row, 0)?, get_text(&row, 1)?));
+        }
+        drop(rows);
+        let mut pairs = Vec::with_capacity(raw_pairs.len());
+        for (runtime_id, agent_id) in raw_pairs {
+            if !self.session_exists(&runtime_id).await? {
+                pairs.push((runtime_id, agent_id));
+            }
         }
         Ok(pairs)
     }
@@ -658,10 +686,10 @@ impl<'a> AgentRuntimes<'a> {
     /// Delete only captured pairs that still satisfy ordinary retention inside the identity TX.
     ///
     /// The caller must exclude local observers and hold admission against new reservations.
-    /// Exact duplicates are processed once; missing, rebound or ineligible rows are skipped.
-    /// Returned sorted pairs crossed checked deletion, final absence checks and confirmed commit.
-    /// Errors do not certify rollback. Like legacy retention, this emits no lifecycle or signal.
-    /// Pair equality is not same-value delete/reinsert incarnation protection.
+    /// Exact duplicates are processed once; missing, rebound, session-backed, or ineligible rows
+    /// are skipped. Returned sorted pairs crossed checked deletion, final absence checks and
+    /// confirmed commit. Errors do not certify rollback. Like legacy retention, this emits no
+    /// lifecycle or signal. Pair equality is not same-value delete/reinsert incarnation protection.
     pub async fn reap_retention_selected(
         &self,
         cutoff: i64,
@@ -671,13 +699,37 @@ impl<'a> AgentRuntimes<'a> {
         if selected.is_empty() {
             return Ok(Vec::new());
         }
+        // Never reap a runtime whose session row still exists in transport/compatibility storage.
+        let mut eligible_selected = Vec::with_capacity(selected.len());
+        for (runtime, agent) in selected {
+            if !self.session_exists(&runtime).await? {
+                eligible_selected.push((runtime, agent));
+            }
+        }
+        if eligible_selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let split = self.store.has_split_authority();
         let tx = self
             .store
             .begin_identity_write_txn("agent_runtime_selected_retention")
             .await?;
         let mut changed = Vec::new();
         let result = async {
-            for (runtime, agent) in selected {
+            for (runtime, agent) in eligible_selected {
+                if !split {
+                    let mut srows = tx
+                        .query(
+                            "SELECT 1 FROM sessions WHERE session_id=?1 LIMIT 1",
+                            params![runtime.as_str()],
+                        )
+                        .await?;
+                    let has_session = srows.next().await.map_err(store_err)?.is_some();
+                    drop(srows);
+                    if has_session {
+                        continue;
+                    }
+                }
                 let mut rows = tx.query(
                     &format!("SELECT 1 FROM agent_runtimes WHERE {RETENTION_ELIGIBLE} AND runtime_id=?2 AND agent_id=?3"),
                     params![cutoff,runtime.as_str(),agent.as_str()],
@@ -1103,7 +1155,7 @@ impl<'a> AgentRuntimes<'a> {
                 invalidate_model_owner(&tx, runtime_id, ts).await?;
                 tx.execute(
                     "UPDATE agent_runtimes SET active = 0, stopped_at = COALESCE(stopped_at, ?2), \
-                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
+                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL, account_login_name = NULL \
                  WHERE runtime_id = ?1",
                     params![runtime_id, ts],
                 )
@@ -1167,7 +1219,7 @@ impl<'a> AgentRuntimes<'a> {
             tx.execute(
                 "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
                  stopped_at = COALESCE(stopped_at, ?2), \
-                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
+                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL, account_login_name = NULL \
                  WHERE runtime_id = ?1",
                 params![runtime_id, ts],
             )
@@ -1331,7 +1383,7 @@ impl<'a> AgentRuntimes<'a> {
                 .execute(
                     "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
                      stopped_at = COALESCE(stopped_at, ?2), \
-                     os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
+                     os_pid = NULL, os_pgid = NULL, account_login_handle = NULL, account_login_name = NULL \
                      WHERE runtime_id = ?1 AND agent_id = ?3",
                     params![runtime_id, ts, agent_id],
                 )
@@ -1433,7 +1485,7 @@ impl<'a> AgentRuntimes<'a> {
                     .execute(
                         "UPDATE agent_runtimes \
                      SET active = 0, presence = 'offline', stopped_at = ?1, \
-                         os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
+                         os_pid = NULL, os_pgid = NULL, account_login_handle = NULL, account_login_name = NULL \
                      WHERE runtime_id = ?2 AND agent_id = ?3 AND active = 1 AND stopped_at IS NULL",
                         params![now_ms, runtime_id.as_str(), agent_id.clone()],
                     )
@@ -1469,34 +1521,85 @@ impl<'a> AgentRuntimes<'a> {
         native_root: &str,
         used_fresh_fallback: bool,
     ) -> Result<bool, NexusError> {
+        Ok(self
+            .commit_owned_acp_identity_detailed(
+                expected,
+                prior,
+                legacy,
+                native_root,
+                used_fresh_fallback,
+            )
+            .await?
+            .is_committed())
+    }
+
+    /// Detailed variant of [`Self::commit_owned_acp_identity`] returning a structured refusal
+    /// reason and user-facing explanation whenever publication cannot be confirmed.
+    pub async fn commit_owned_acp_identity_detailed(
+        &self,
+        expected: &AgentRuntimeRow,
+        prior: Option<&crate::repos::IdentitySessionRow>,
+        legacy: &crate::types::SessionRow,
+        native_root: &str,
+        used_fresh_fallback: bool,
+    ) -> Result<AcpIdentityCommitOutcome, NexusError> {
+        let refused = |reason: &'static str, detail: &str| AcpIdentityCommitOutcome::Refused {
+            reason,
+            detail: detail.to_string(),
+        };
         let split = self.store.has_split_authority();
         let valid_root = |root: &str| {
             !root.is_empty()
                 && root.len() <= 1024
                 && !root.chars().any(|c| c.is_whitespace() || c.is_control())
         };
-        if !valid_root(native_root)
-            || expected
+        if !valid_root(native_root) {
+            return Ok(refused(
+                "invalid_native_root",
+                "Agent returned an invalid conversation ID while resuming.",
+            ));
+        }
+        if expected
+            .transport
+            .as_deref()
+            .is_some_and(|value| value != "acp")
+            || legacy
                 .transport
                 .as_deref()
                 .is_some_and(|value| value != "acp")
-            || legacy.session_id.0 != expected.runtime_id
+        {
+            return Ok(refused(
+                "non_acp_transport",
+                "Agent is no longer configured for headless ACP transport.",
+            ));
+        }
+        if legacy.session_id.0 != expected.runtime_id
             || legacy.agent_id.as_deref() != Some(expected.agent_id.as_str())
             || legacy.agent.as_deref() != Some(expected.harness.as_str())
             || legacy.cwd != expected.cwd
-            || legacy
-                .transport
-                .as_deref()
-                .is_some_and(|value| value != "acp")
-            || legacy
-                .harness_session_id
-                .as_deref()
-                .filter(|value| !value.is_empty())
-                .is_some_and(|value| {
-                    !valid_root(value) || (!used_fresh_fallback && value != native_root)
-                })
         {
-            return Ok(false);
+            return Ok(refused(
+                "runtime_session_mismatch",
+                "Agent session metadata no longer matches its runtime record.",
+            ));
+        }
+        if let Some(value) = legacy
+            .harness_session_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            if !valid_root(value) {
+                return Ok(refused(
+                    "invalid_legacy_native_root",
+                    "Stored conversation ID is invalid; start a new conversation or re-create the agent.",
+                ));
+            }
+            if !used_fresh_fallback && value != native_root {
+                return Ok(refused(
+                    "native_root_mismatch",
+                    "Agent opened a different conversation ID than the one stored for this agent (for example, the signed-in account changed).",
+                ));
+            }
         }
         if let Some(prior) = prior {
             if prior.runtime_id != expected.runtime_id
@@ -1504,31 +1607,68 @@ impl<'a> AgentRuntimes<'a> {
                 || prior.harness != expected.harness
                 || prior.cwd != expected.cwd
                 || prior.project != legacy.project
-                || prior
-                    .native_resume_key
-                    .as_deref()
-                    .filter(|value| !value.is_empty())
-                    .is_some_and(|value| {
-                        !valid_root(value) || (!used_fresh_fallback && value != native_root)
-                    })
-                || matches!((prior.native_resume_key.as_deref().filter(|value| !value.is_empty()),
-                    legacy.harness_session_id.as_deref().filter(|value| !value.is_empty())),
-                    (Some(capsule), Some(row)) if capsule != row)
             {
-                return Ok(false);
+                return Ok(refused(
+                    "capsule_metadata_mismatch",
+                    "Stored identity capsule no longer matches the agent runtime.",
+                ));
+            }
+            if let Some(value) = prior
+                .native_resume_key
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            {
+                if !valid_root(value) || (!used_fresh_fallback && value != native_root) {
+                    return Ok(refused(
+                        "capsule_native_root_mismatch",
+                        "Agent opened a different conversation ID than its saved identity capsule.",
+                    ));
+                }
+            }
+            if matches!(
+                (
+                    prior.native_resume_key.as_deref().filter(|value| !value.is_empty()),
+                    legacy.harness_session_id.as_deref().filter(|value| !value.is_empty())
+                ),
+                (Some(capsule), Some(row)) if capsule != row
+            ) {
+                return Ok(refused(
+                    "capsule_legacy_root_conflict",
+                    "Saved identity capsule and session record disagree on the conversation ID.",
+                ));
             }
         } else if split {
-            // Self-registration has no resurrection capsule. Only the first
-            // managed ACP publication can create one for this rootless row.
-            if expected.transport.is_some()
-                || legacy.transport.is_some()
-                || legacy
+            // Self-registration has no resurrection capsule: allow either
+            // (a) the first managed ACP publication for a rootless row, or
+            // (b) a legacy pre-capsule headless ACP agent whose stored
+            //     `harness_session_id` matches the resumed `native_root`
+            //     (backfilling its missing `identity_sessions` capsule).
+            let is_rootless_first_open = expected.transport.is_none()
+                && legacy.transport.is_none()
+                && legacy
                     .harness_session_id
                     .as_deref()
-                    .is_some_and(|root| !root.is_empty())
-                || used_fresh_fallback
-            {
-                return Ok(false);
+                    .is_none_or(str::is_empty)
+                && !used_fresh_fallback;
+            let is_matching_legacy_pre_capsule = expected.transport.as_deref() == Some("acp")
+                && legacy.transport.as_deref() == Some("acp")
+                && legacy
+                    .harness_session_id
+                    .as_deref()
+                    .filter(|root| !root.is_empty())
+                    .is_some_and(|root| root == native_root)
+                && !used_fresh_fallback;
+            if !is_rootless_first_open && !is_matching_legacy_pre_capsule {
+                if used_fresh_fallback {
+                    return Ok(refused(
+                        "missing_capsule_fresh_fallback",
+                        "Agent has no saved identity capsule and fell back to a fresh conversation; start a new conversation or re-create the agent.",
+                    ));
+                }
+                return Ok(refused(
+                    "missing_identity_capsule",
+                    "Agent is missing its saved identity capsule and its stored conversation ID does not match the resumed session.",
+                ));
             }
         } else if legacy
             .harness_session_id
@@ -1538,13 +1678,16 @@ impl<'a> AgentRuntimes<'a> {
         {
             // The planner already proved no history for a rootless open.
             // Keep both transport snapshots aligned until that first commit.
-            return Ok(false);
+            return Ok(refused(
+                "rootless_transport_mismatch",
+                "Agent transport state changed before initial ACP conversation publication.",
+            ));
         }
         let tx = self
             .store
             .begin_identity_write_txn("owned_acp_identity_publication")
             .await?;
-        let result = async {
+        let result: Result<AcpIdentityCommitOutcome, NexusError> = async {
             // Audit the prior root, never a value written by this publication.
             if let Some(prior) = prior {
                 if tx.query("SELECT 1 FROM identity_sessions WHERE runtime_id=?1 AND agent_id=?2
@@ -1553,7 +1696,12 @@ impl<'a> AgentRuntimes<'a> {
                         prior.runtime_id.as_str(), prior.agent_id.as_str(), prior.harness.as_str(),
                         prior.project.as_str(), prior.cwd.as_deref(), prior.mode.as_str(),
                         prior.native_resume_key.as_deref(), prior.updated_at
-                    ]).await?.next().await.map_err(store_err)?.is_none() { return Ok(false); }
+                    ]).await?.next().await.map_err(store_err)?.is_none() {
+                    return Ok(refused(
+                        "capsule_changed_concurrently",
+                        "Saved identity capsule changed while resuming; try again.",
+                    ));
+                }
             }
             if !split && tx.query(
                 "SELECT 1 FROM sessions WHERE session_id=?1 AND agent_id=?2 AND agent=?3
@@ -1561,7 +1709,12 @@ impl<'a> AgentRuntimes<'a> {
                 params![legacy.session_id.0.as_str(), expected.agent_id.as_str(), expected.harness.as_str(),
                     legacy.project.as_str(), legacy.cwd.as_deref(), legacy.transport.as_deref(),
                     legacy.harness_session_id.as_deref()]
-            ).await?.next().await.map_err(store_err)?.is_none() { return Ok(false); }
+            ).await?.next().await.map_err(store_err)?.is_none() {
+                return Ok(refused(
+                    "session_changed_concurrently",
+                    "Session record changed while resuming; try again.",
+                ));
+            }
             if tx.execute("UPDATE agent_runtimes SET transport='acp'
                  WHERE runtime_id=?1 AND agent_id=?2 AND harness=?3 AND cwd IS ?4
                    AND transport IS ?5 AND (transport IS NULL OR transport='acp')
@@ -1571,12 +1724,22 @@ impl<'a> AgentRuntimes<'a> {
                     expected.cwd.as_deref(), expected.transport.as_deref(), i64::from(expected.active),
                     expected.stopped_at, expected.model_observer_token.as_deref(),
                     expected.model_observer_sequence, expected.model_report_revision
-                ]).await? != 1 { return Ok(false); }
+                ]).await? != 1 {
+                return Ok(refused(
+                    "runtime_changed_concurrently",
+                    "Agent runtime state changed while resuming; try again.",
+                ));
+            }
             if let Some(prior) = prior {
                 if tx.execute(
                     "UPDATE identity_sessions SET native_resume_key=?2,updated_at=?3 WHERE runtime_id=?1",
                     params![prior.runtime_id.as_str(), native_root, now()]
-                ).await? != 1 { return Ok(false); }
+                ).await? != 1 {
+                    return Ok(refused(
+                        "capsule_update_conflict",
+                        "Saved identity capsule could not be updated; try again.",
+                    ));
+                }
             } else if split && tx.execute(
                 "INSERT INTO identity_sessions
                  (runtime_id,agent_id,project,harness,mode,backend,cwd,native_resume_key,client_key,updated_at)
@@ -1585,32 +1748,57 @@ impl<'a> AgentRuntimes<'a> {
                 params![expected.runtime_id.as_str(), expected.agent_id.as_str(), legacy.project.as_str(),
                     expected.harness.as_str(), expected.cwd.as_deref(), native_root,
                     legacy.client_key.as_deref().map(crate::client_key::to_stored), now()]
-            ).await? != 1 { return Ok(false); }
+            ).await? != 1 {
+                return Ok(refused(
+                    "capsule_insert_conflict",
+                    "An identity capsule already existed for this agent; try resuming again.",
+                ));
+            }
             // In an unsplit legacy store this projection shares the transaction.
             if !split && tx.execute(
                 "UPDATE sessions SET harness_session_id=?2 WHERE session_id=?1",
                 params![legacy.session_id.0.as_str(), native_root]
-            ).await? != 1 { return Ok(false); }
-            Ok(true)
-        }.await;
-        if matches!(result, Ok(false)) {
-            tx.rollback(&NexusError::Invalid(
-                "ACP publication provenance changed".into(),
-            ))
-            .await?;
-            Ok(false)
-        } else if finish_model_tx(tx, result).await? {
-            if split {
-                // Separate authorities: the canonical commit is not rolled back by
-                // projection failure. The caller must refuse binding/event admission.
-                let mode = prior.map_or("headless", |capsule| capsule.mode.as_str());
-                self.project_committed_acp_root(expected, legacy, mode, native_root)
-                    .await
-            } else {
-                Ok(true)
+            ).await? != 1 {
+                return Ok(refused(
+                    "session_update_conflict",
+                    "Session record could not be updated; try again.",
+                ));
             }
-        } else {
-            Ok(false)
+            Ok(AcpIdentityCommitOutcome::Committed)
+        }.await;
+        match result {
+            Ok(outcome @ AcpIdentityCommitOutcome::Refused { .. }) => {
+                tx.rollback(&NexusError::Invalid(
+                    "ACP publication provenance changed".into(),
+                ))
+                .await?;
+                Ok(outcome)
+            }
+            Ok(AcpIdentityCommitOutcome::Committed) => {
+                tx.commit().await?;
+                if split {
+                    // Separate authorities: the canonical commit is not rolled back by
+                    // projection failure. The caller must refuse binding/event admission.
+                    let mode = prior.map_or("headless", |capsule| capsule.mode.as_str());
+                    if self
+                        .project_committed_acp_root(expected, legacy, mode, native_root)
+                        .await?
+                    {
+                        Ok(AcpIdentityCommitOutcome::Committed)
+                    } else {
+                        Ok(refused(
+                            "session_projection_conflict",
+                            "Identity committed, but the compatibility session projection changed concurrently; try resuming again.",
+                        ))
+                    }
+                } else {
+                    Ok(AcpIdentityCommitOutcome::Committed)
+                }
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
         }
     }
 
@@ -1976,6 +2164,60 @@ impl<'a> AgentRuntimes<'a> {
         finish_runtime_tx(tx, result).await
     }
 
+    /// Record or clear the observed live harness account login handle and human-readable sign-in
+    /// name for an active runtime.
+    ///
+    /// `handle` is strictly a real sign-in handle/email (never `"This computer's login"`,
+    /// `"unknown-login"`, or raw `acc_...` IDs). `name` is the human-readable sign-in name
+    /// (email, readable label, or `"This computer's login"`). Refuses to write onto
+    /// stopped/inactive runtimes so stale/stopped runtimes stay null.
+    pub async fn set_account_login(
+        &self,
+        runtime_id: &str,
+        handle: Option<&str>,
+        name: Option<&str>,
+    ) -> Result<(), NexusError> {
+        let normalized_handle = handle
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 254
+                    && !s.chars().any(char::is_control)
+                    && !s.eq_ignore_ascii_case("unknown-login")
+                    && !s.eq_ignore_ascii_case("This computer's login")
+                    && !s.starts_with("acc_")
+            })
+            .map(str::to_string);
+        let normalized_name = name
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 254
+                    && !s.chars().any(char::is_control)
+                    && !s.eq_ignore_ascii_case("unknown-login")
+                    && !s.starts_with("acc_")
+            })
+            .map(str::to_string)
+            .or_else(|| normalized_handle.clone());
+        let tx = self
+            .store
+            .begin_identity_write_txn("agent_runtime_set_account_login")
+            .await?;
+        let result = tx
+            .execute(
+                "UPDATE agent_runtimes \
+                 SET account_login_handle = ?2, account_login_name = ?3 \
+                 WHERE runtime_id = ?1 AND active = 1 AND stopped_at IS NULL",
+                params![runtime_id, normalized_handle, normalized_name],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| NexusError::Store(e.to_string()));
+        finish_runtime_tx(tx, result).await?;
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(())
+    }
+
     /// Record or clear the observed live harness account login handle for an active runtime (T-1927).
     ///
     /// Strictly records observed live login handles (never bound accountRef/expectedHandle).
@@ -1985,27 +2227,7 @@ impl<'a> AgentRuntimes<'a> {
         runtime_id: &str,
         handle: Option<&str>,
     ) -> Result<(), NexusError> {
-        let normalized = handle
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 254 && !s.chars().any(char::is_control))
-            .map(str::to_string);
-        let tx = self
-            .store
-            .begin_identity_write_txn("agent_runtime_set_account_login_handle")
-            .await?;
-        let result = tx
-            .execute(
-                "UPDATE agent_runtimes \
-                 SET account_login_handle = ?2 \
-                 WHERE runtime_id = ?1 AND active = 1 AND stopped_at IS NULL",
-                params![runtime_id, normalized],
-            )
-            .await
-            .map(|_| ())
-            .map_err(|e| NexusError::Store(e.to_string()));
-        finish_runtime_tx(tx, result).await?;
-        self.store.events().session_lifecycle_changed().signal();
-        Ok(())
+        self.set_account_login(runtime_id, handle, handle).await
     }
 
     /// Clear the runtime's OS process ids after the process group has been verified dead.
@@ -2386,7 +2608,8 @@ fn runtime_is_stale(
 
 const SELECT: &str = "SELECT runtime_id, agent_id, harness, cwd, transport, presence, active, \
      started_at, stopped_at, last_heartbeat, os_pid, os_pgid, model_observer_token, \
-     model_observer_sequence, model_report_revision, model_report_json, account_login_handle FROM agent_runtimes";
+     model_observer_sequence, model_report_revision, model_report_json, account_login_handle, \
+     account_login_name FROM agent_runtimes";
 
 pub(crate) fn row_to_runtime(row: &libsql::Row) -> Result<AgentRuntimeRow, NexusError> {
     let (token, sequence, revision) = decode_authority(row, 12)?;
@@ -2409,6 +2632,7 @@ pub(crate) fn row_to_runtime(row: &libsql::Row) -> Result<AgentRuntimeRow, Nexus
         model_report_revision: revision,
         model_report: report,
         account_login_handle: get_opt_text(row, 16)?,
+        account_login_name: get_opt_text(row, 17)?,
     })
 }
 

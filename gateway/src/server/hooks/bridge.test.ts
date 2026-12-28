@@ -129,12 +129,16 @@ describe("Gateway hook bridge", () => {
       engine,
       generation: () => "generation",
       activeEvents: () => [],
+      failClosedEvents: () => ["before_send"],
+      eventTimeoutsMs: () => ({ before_send: 6000 }),
     });
     expect(capabilities).toEqual({
       protocolVersion: 1,
       generation: "generation",
       events: ["before_send", "before_auto_reply"],
       activeEvents: [],
+      failClosedEvents: ["before_send"],
+      eventTimeoutsMs: { before_send: 6000 },
     });
   });
 });

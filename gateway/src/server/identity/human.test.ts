@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import {
   registerHuman,
   currentHuman,
@@ -19,7 +19,7 @@ import type { CommandIntentSender } from "@server/api/http";
 async function makeDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await initSchema(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   return db;
 }
 

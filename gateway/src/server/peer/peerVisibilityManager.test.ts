@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, listTestLocalMessages, seedTestIdentity } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -108,8 +108,10 @@ async function node(name: string): Promise<Node> {
 }
 
 async function seed(h: Node, id: string, name: string) {
-  await h.db.execute({ sql: `INSERT INTO identities(agent_id,name,tier,metadata_json,updated_at) VALUES(?,?,'agent',?,1)`,
-    args: [id, name, JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: "other" })] });
+  await seedTestIdentity(h.db, {
+    agentId: id, name, tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: "other" }),
+  });
   h.bus.publish("fleet-roster");
 }
 async function waitFor(predicate: () => boolean | Promise<boolean>) {
@@ -201,7 +203,7 @@ describe("Manager visibility and real peer admission", () => {
       await expect(dm(guest, host, `hidden-${index}`, target)).rejects.toMatchObject({ code: "dm_target_not_found", status: 404, message: "recipient not found" });
     }
     expect(host.queued).toEqual([]);
-    expect((await host.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]?.n).toBe(0);
+    expect(listTestLocalMessages(host.db)).toHaveLength(0);
     await host.manager.setVisibility("guest", "visible");
     await expect(dm(guest, host, "visible-id", { toAgentId: "agent-visible" })).resolves.toMatchObject({ ok: true, messageId: "local-message-1" });
     await expect(dm(guest, host, "visible-name", { to: "visible" })).resolves.toMatchObject({ ok: true });
@@ -384,7 +386,7 @@ describe("fail-closed publication ownership and recipient indistinguishability",
         expect({ ...frame, id: "<rpc-id>" }).toEqual(canonical);
       }
       expect(host.queued).toEqual([]);
-      expect((await host.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]?.n).toBe(0);
+      expect(listTestLocalMessages(host.db)).toHaveLength(0);
       expect((await host.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_dm_deliveries")).rows[0]?.n).toBe(0);
       await host.manager.setVisibility("guest", "hidden");
       // The refused delivery ID remains unspent; visible admission still executes exactly once.

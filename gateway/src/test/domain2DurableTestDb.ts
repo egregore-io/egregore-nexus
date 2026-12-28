@@ -7,7 +7,7 @@
  */
 import type { Client } from "@libsql/client";
 
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema as applyBaseGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 
 async function tableOrViewExists(db: Client, name: string): Promise<boolean> {
   const res = await db.execute({
@@ -17,8 +17,8 @@ async function tableOrViewExists(db: Client, name: string): Promise<boolean> {
   return res.rows.length > 0;
 }
 
-export async function applyDomain2DurableTestSchema(db: Client): Promise<void> {
-  await applyGatewayDurableTestSchema(db);
+export async function applyGatewayDurableTestSchema(db: Client): Promise<void> {
+  await applyBaseGatewayDurableTestSchema(db);
 
   // If legacy `agent_metadata` and `identities` exist in the fixture DB, back `identities_metadata_v1`
   // with `agent_metadata` preferring explicit metadata rows while falling back to `identities.metadata_json`.

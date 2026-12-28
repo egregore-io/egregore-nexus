@@ -31,7 +31,7 @@ export type CanonicalMessageTarget =
   | { threadId: string }
   | { threadName: string }
   | { toAgentId: string }
-  | { dmAgentId: string; callerName: string; callerAgentId?: string }
+  | { dmAgentId: string; dmName?: string; callerName: string; callerAgentId?: string }
   | {
       dmName: string;
       callerName: string;
@@ -104,17 +104,24 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
     return { sql: "to_agent_id = ?", args: [target.toAgentId], key: `dm:${target.toAgentId}` };
   }
   if ("dmAgentId" in target) {
+    const dmToClause = target.dmName
+      ? "(to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))"
+      : "to_agent_id = ?";
+    const dmFromClause = target.dmName
+      ? "(from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?))"
+      : "from_agent_id = ?";
+    const dmArgs = target.dmName ? [target.dmAgentId, target.dmName] : [target.dmAgentId];
     if (target.callerAgentId) {
       return {
         sql: `kind = 'dm' AND (
-              (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
-              OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+              (${dmToClause} AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+              OR (${dmFromClause} AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
             )`,
         args: [
-          target.dmAgentId,
+          ...dmArgs,
           target.callerAgentId,
           target.callerName,
-          target.dmAgentId,
+          ...dmArgs,
           target.callerAgentId,
           target.callerName,
         ],
@@ -122,12 +129,12 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
       };
     }
     return {
-      sql: `kind = 'dm' AND ((from_name = ? AND to_agent_id = ?)
-            OR (from_agent_id = ? AND to_name = ?))`,
+      sql: `kind = 'dm' AND ((from_name = ? AND ${dmToClause})
+            OR (${dmFromClause} AND to_name = ?))`,
       args: [
         target.callerName,
-        target.dmAgentId,
-        target.dmAgentId,
+        ...dmArgs,
+        ...dmArgs,
         target.callerName,
       ],
       key: `dm:${target.dmAgentId}:with:${target.callerName}`,

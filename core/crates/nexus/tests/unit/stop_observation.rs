@@ -34,6 +34,7 @@ fn observation(state: TurnState, owner: &str, revision: u64) -> TurnObservation 
             revision,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     }
 }
 

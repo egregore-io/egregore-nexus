@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -186,15 +186,12 @@ async function seedLocalAgent(
   harness = "claude",
 ): Promise<void> {
   const sessionId = `s_${agentId}`;
-  await node.db.execute({
-    sql: `INSERT INTO identities (agent_id, name, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'agent', ?, 1)`,
-    args: [agentId, name, JSON.stringify({ kind: "agent", defaultHarness: harness })],
+  await seedTestIdentity(node.db, {
+    agentId, name, tier: "agent",
+    metadataJson: JSON.stringify({ kind: "agent", defaultHarness: harness }),
   });
-  await node.db.execute({
-    sql: `INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, ?, 'headless', 'acp', '/tmp', 'online', 1)`,
-    args: [sessionId, agentId, sessionId, harness],
+  await seedTestRuntime(node.db, {
+    runtimeId: sessionId, agentId, sessionId, harness, mode: "headless", backend: "acp", cwd: "/tmp", status: "online",
   });
   node.localCallers.set(clientKey, {
     agentId,
@@ -359,10 +356,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       },
     });
 
-    // 5. Offline fail-closed: stop box2, DM fails 503 with ZERO new local canonical rows.
-    const beforeCount = Number(
-      (await desk.db.execute("SELECT COUNT(*) AS c FROM bus_messages")).rows[0]?.c ?? 0,
-    );
+    // 5. Offline peer DM: stop box2, DM queues store-and-forward (201 waiting_for_peer) with origin row.
     await box2.manager.stop();
     await waitFor(async () => !desk.manager.isPeerConnected("box2"));
 
@@ -377,15 +371,15 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
         },
         body: JSON.stringify({
           to: { verb: "dm", name: "claude@box2" },
-          body: "must fail offline",
+          body: "queued while peer offline",
         }),
       }),
     );
-    expect(offlineRes.status).toBe(503);
-    const afterCount = Number(
-      (await desk.db.execute("SELECT COUNT(*) AS c FROM bus_messages")).rows[0]?.c ?? 0,
-    );
-    expect(afterCount).toBe(beforeCount);
+    expect(offlineRes.status).toBe(201);
+    await expect(offlineRes.json()).resolves.toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+    });
   });
 
   it("enforces Talk-only visibility and preserves agent kind for standalone MCP agents", async () => {
@@ -590,11 +584,19 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
 
     // Replace claude@box2 with a brand-new agent_id on both box2 and desk's projected roster.
     await box2.db.execute({
-      sql: "DELETE FROM runtime_descriptors WHERE agent_id = ?",
+      sql: "DELETE FROM core_shared_runtime_status_v1 WHERE agent_id = ?",
       args: ["a_box2_claude"],
     });
     await box2.db.execute({
-      sql: "DELETE FROM identities WHERE agent_id = ?",
+      sql: "DELETE FROM core_shared_sessions_v1 WHERE agent_id = ?",
+      args: ["a_box2_claude"],
+    });
+    await box2.db.execute({
+      sql: "DELETE FROM identities_directory_v1 WHERE agent_id = ?",
+      args: ["a_box2_claude"],
+    });
+    await box2.db.execute({
+      sql: "DELETE FROM identities_metadata_v1 WHERE agent_id = ?",
       args: ["a_box2_claude"],
     });
     await seedLocalAgent(box2, "a_box2_claude_v2", "claude", "ck_box2_claude_v2");
@@ -685,7 +687,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
 
       // Origin canonical bus_messages row MUST already be committed alongside receipt.
       const originRows = await desk.db.execute({
-        sql: "SELECT message_id, to_agent_id FROM bus_messages WHERE message_id = ?",
+        sql: "SELECT message_id, to_agent_id FROM gateway_peer_messages WHERE message_id = ?",
         args: [ack.messageId],
       });
       expect(originRows.rows).toHaveLength(1);
@@ -693,7 +695,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
 
       // Simulate missing origin row (e.g. partial crash recovery) -> retry repairs bus_messages BEFORE returning 201!
       await desk.db.execute({
-        sql: "DELETE FROM bus_messages WHERE message_id = ?",
+        sql: "DELETE FROM gateway_peer_messages WHERE message_id = ?",
         args: [ack.messageId],
       });
       const repairedRetry = await desk.dispatch(
@@ -714,7 +716,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       expect(repairedRetry.status).toBe(201);
       expect(((await repairedRetry.json()) as { messageId: string }).messageId).toBe(ack.messageId);
       const afterRepair = await desk.db.execute({
-        sql: "SELECT 1 FROM bus_messages WHERE message_id = ?",
+        sql: "SELECT 1 FROM gateway_peer_messages WHERE message_id = ?",
         args: [ack.messageId],
       });
       expect(afterRepair.rows).toHaveLength(1);
@@ -737,8 +739,10 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       });
 
       // Replace a_box2_claude with a_box2_claude_v2 on both nodes.
-      await box2.db.execute("DELETE FROM runtime_descriptors WHERE agent_id = 'a_box2_claude'");
-      await box2.db.execute("DELETE FROM identities WHERE agent_id = 'a_box2_claude'");
+      await box2.db.execute("DELETE FROM core_shared_runtime_status_v1 WHERE agent_id = 'a_box2_claude'");
+      await box2.db.execute("DELETE FROM core_shared_sessions_v1 WHERE agent_id = 'a_box2_claude'");
+      await box2.db.execute("DELETE FROM identities_directory_v1 WHERE agent_id = 'a_box2_claude'");
+      await box2.db.execute("DELETE FROM identities_metadata_v1 WHERE agent_id = 'a_box2_claude'");
       await seedLocalAgent(box2, "a_box2_claude_v2", "claude", "ck_box2_claude_v2");
       await desk.db.execute({
         sql: `UPDATE gateway_peer_remote_agents

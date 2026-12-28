@@ -42,13 +42,34 @@ export type SessionStreamView = "nexus" | "agui" | "terminal";
 export type SessionFanoutFrame =
   | { lane: "agent"; epoch: string; id: number; cursor: string; event: WsEvent }
   | { lane: "terminal"; epoch: string; id: number; cursor: string; chunkBase64: string; encoding: "base64" }
-  | { lane: "gap"; epoch: string; id: number; cursor: string; reason: string };
+  | { lane: "gap"; epoch: string; id: number; cursor: string; reason: string }
+  | {
+      lane: "preview";
+      kind: "text_preview";
+      sessionId: string;
+      agentId?: string;
+      previewId: string;
+      seq: number;
+      offset: number;
+      delta: string;
+      done: boolean;
+    }
+  | {
+      lane: "preview";
+      kind: "text_preview_clear";
+      sessionId: string;
+      agentId?: string;
+      previewId: string;
+      reason: string;
+    };
 
 export interface FanoutSubscriber {
   view: SessionStreamView;
   after?: string;
   /** Pre-opaque compatibility cursor, translated only within the current daemon boot. */
   legacyAfterId?: string;
+  /** Explicit opt-in for ephemeral headed-Claude live text previews (`?preview=1`). */
+  liveTextPreview?: boolean;
   onFrame(frame: SessionFanoutFrame): boolean | void;
   onError?(error: unknown): void;
 }
@@ -326,6 +347,15 @@ export class SessionFanoutHub {
   private commitFrame(sessionId: string, frame: SessionFanoutFrame): void {
     const state = this.sessions.get(sessionId);
     if (!state) return;
+    if (frame.lane === "preview") {
+      // Strictly ephemeral: never touch boot epoch, replay ring, snapshot persistence, or subscriber cursors.
+      for (const tracked of [...state.subscribers]) {
+        if (!tracked.initialized || tracked.closed) continue;
+        if (tracked.subscriber.view !== "agui" || tracked.subscriber.liveTextPreview !== true) continue;
+        deliverToSubscriber(state, tracked, frame);
+      }
+      return;
+    }
     if (state.daemonBootId && state.daemonBootId !== frame.epoch) {
       state.droppedThrough.clear();
     }
@@ -361,6 +391,10 @@ export class SessionFanoutHub {
     this.sessions.set(sessionId, state);
     const connect = () => this.upstream(sessionId, {
       onFrame: (frame) => {
+        if (frame.lane === "preview") {
+          this.commitFrame(sessionId, frame);
+          return;
+        }
         const activeGate = this.outboundGate;
         if (this.outboundPolicyConfigured && frame.lane === "agent") {
           if (!activeGate || activeGate.phase !== "ready" || activeGate.store.isClosed || !state.binding) {
@@ -500,14 +534,16 @@ function replay(state: SessionState, tracked: SubscriberState): void {
 }
 
 function visibleTo(view: SessionStreamView, frame: SessionFanoutFrame): boolean {
+  if (frame.lane === "preview") return false;
   if (frame.lane === "gap") return true;
   return view === "terminal" ? frame.lane === "terminal" : frame.lane === "agent";
 }
 
 function currentBootId(state: SessionState): string {
+  const lastDurable = state.ring.at(-1);
   return state.upstream.daemonBootId?.()
     ?? state.daemonBootId
-    ?? state.ring.at(-1)?.epoch
+    ?? (lastDurable && lastDurable.lane !== "preview" ? lastDurable.epoch : undefined)
     ?? "unavailable";
 }
 
@@ -531,9 +567,10 @@ function currentVisibleFrames(
   state: SessionState,
   view: SessionStreamView,
   daemonBootId: string,
-): SessionFanoutFrame[] {
+): Exclude<SessionFanoutFrame, { lane: "preview" }>[] {
   return state.ring.filter(
-    (frame) => frame.epoch === daemonBootId && visibleTo(view, frame),
+    (frame): frame is Exclude<SessionFanoutFrame, { lane: "preview" }> =>
+      frame.lane !== "preview" && frame.epoch === daemonBootId && visibleTo(view, frame),
   );
 }
 
@@ -542,7 +579,7 @@ function floorKey(view: SessionStreamView, daemonBootId: string): string {
 }
 
 function recordDropped(state: SessionState, frame: SessionFanoutFrame): void {
-  if (frame.lane === "gap") return;
+  if (frame.lane === "gap" || frame.lane === "preview") return;
   const view: SessionStreamView = frame.lane === "terminal" ? "terminal" : "nexus";
   const key = floorKey(view, frame.epoch);
   state.droppedThrough.set(key, Math.max(state.droppedThrough.get(key) ?? 0, frame.id));
@@ -580,7 +617,7 @@ function emitGap(
 function deliverLive(
   state: SessionState,
   tracked: SubscriberState,
-  frame: SessionFanoutFrame,
+  frame: Exclude<SessionFanoutFrame, { lane: "preview" }>,
 ): void {
   if (!visibleTo(tracked.subscriber.view, frame)) return;
   if (tracked.cursor && tracked.cursor.daemonBootId !== frame.epoch) {
@@ -593,7 +630,7 @@ function deliverLive(
 function deliverFrame(
   state: SessionState,
   tracked: SubscriberState,
-  frame: SessionFanoutFrame,
+  frame: Exclude<SessionFanoutFrame, { lane: "preview" }>,
 ): void {
   if (!visibleTo(tracked.subscriber.view, frame)) return;
   if (frame.lane !== "gap" && tracked.cursor) {
@@ -664,6 +701,35 @@ function daemonSessionUpstream(
           id,
           cursor: encodeCursor(boot, id),
           reason: "daemon_gap",
+        });
+        return;
+      }
+      if (frame.t === "text.preview") {
+        const previewId = typeof frame.previewId === "string" ? frame.previewId : "";
+        if (!previewId) return;
+        handlers.onFrame({
+          lane: "preview",
+          kind: "text_preview",
+          sessionId,
+          ...(typeof frame.agentId === "string" && frame.agentId ? { agentId: frame.agentId } : {}),
+          previewId,
+          seq: typeof frame.seq === "number" ? frame.seq : 0,
+          offset: typeof frame.offset === "number" ? frame.offset : 0,
+          delta: typeof frame.delta === "string" ? frame.delta : "",
+          done: frame.done === true,
+        });
+        return;
+      }
+      if (frame.t === "text.preview.clear") {
+        const previewId = typeof frame.previewId === "string" ? frame.previewId : "";
+        if (!previewId) return;
+        handlers.onFrame({
+          lane: "preview",
+          kind: "text_preview_clear",
+          sessionId,
+          ...(typeof frame.agentId === "string" && frame.agentId ? { agentId: frame.agentId } : {}),
+          previewId,
+          reason: typeof frame.reason === "string" && frame.reason ? frame.reason : "stream_abort",
         });
         return;
       }

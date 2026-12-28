@@ -339,6 +339,7 @@ async fn one_shot_notify_command_uses_canonical_bus_and_keeps_fanout_internal() 
         source: Some("release-watchdog".into()),
         body: "notify over daemon command ingress".into(),
         idempotency_key: Some("notify:test:1".into()),
+        quiet: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -429,6 +430,7 @@ async fn one_shot_notify_to_dead_agent_records_one_terminal_delivery_without_res
         source: Some("release-watchdog".into()),
         body: "dead target notification must settle once".into(),
         idempotency_key: Some("notify:dead-target:1".into()),
+        quiet: false,
     };
     CommandIntents::new(&state.store)
         .insert_pending(NewCommandIntent {
@@ -1009,6 +1011,7 @@ async fn command_worker_dispatches_non_message_intents_through_daemon_registry()
             request_json: serde_json::to_string(&MetadataSetRequest {
                 entity: MetadataEntityKind::Thread,
                 id: "store-control".into(),
+                id_kind: None,
                 metadata: serde_json::json!({ "launch": true }),
                 expected_revision: None,
                 replace: None,
@@ -1382,6 +1385,8 @@ async fn verified_notification_command_reclaim_reuses_the_routed_message_and_del
                 backend: None,
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "nexus",
             None,

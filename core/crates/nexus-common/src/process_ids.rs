@@ -278,6 +278,54 @@ impl RuntimeOwner {
     }
 }
 
+/// Read cumulative OS CPU time ticks for `pid` (`utime + stime` on Linux, `kernel + user`
+/// 100 ns ticks on Windows) so launchers can distinguish an active slow child from a hung one.
+pub fn process_cpu_ticks(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields = linux_proc_stat_fields(&stat)?;
+        // Field 14 (`utime`) is fields[11], field 15 (`stime`) is fields[12].
+        let utime = fields.get(11)?.parse::<u64>().ok()?;
+        let stime = fields.get(12)?.parse::<u64>().ok()?;
+        Some(utime.saturating_add(stime))
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: OpenProcess with query-only access; handle is checked and closed exactly once.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let zero = || FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero(), zero(), zero(), zero());
+        let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+        unsafe {
+            CloseHandle(handle);
+        }
+        if !ok {
+            return None;
+        }
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        Some(to_u64(kernel).saturating_add(to_u64(user)))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 #[cfg(test)]
 mod pid_liveness_tests {
     use super::*;

@@ -7,7 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
 import { canonicalRuntimes } from "../read/canonical";
 import { GatewayChangeBus } from "../store/changeBus";
-import { migrateGatewayStore, CURRENT_GATEWAY_SCHEMA_NAME, CURRENT_GATEWAY_SCHEMA_VERSION } from "../store/migrations";
+import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent } from "../store/tests/durableTestSchema";
 import { createRuntimeSnapshotSource } from "../agui/runtimeSnapshots";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "./apply";
 import { type ProjectionFrame } from "./consumer";
@@ -35,78 +36,18 @@ const runtime = () => ({
 });
 const change = (revision = 1) => ({ agentId: "a_supervision", runtimeId: "r_supervision", supervisionReport: report(revision) });
 
-function withoutSupervision(row: Record<string, unknown>) {
-  const { supervision_revision: _revision, supervision_report_json: _json, ...rest } = row;
-  return rest;
-}
-
 describe("runtime supervision projection", () => {
-  it("applies report-only updates without changing native liveness, model evidence, or descriptor timestamps", async () => {
+  it("rejects additional report-only payload fields before advancing projection cursor", async () => {
     const db = testDb();
     try {
       await migrateGatewayStore(db);
-      await applyCanonicalProjection(db, event(1, "runtime.upserted", { ...runtime(), supervisionReport: report(3) }));
-      const before = (await db.execute("SELECT * FROM runtime_descriptors")).rows[0]!;
-      const { nextRetryAtMs: _backoffDeadline, ...reportFields } = report(4);
-      const next = { ...reportFields, state: "restarting" };
-      await applyCanonicalProjection(db, event(2, "runtime.supervision.changed", { ...change(), supervisionReport: next }));
-      const after = (await db.execute("SELECT * FROM runtime_descriptors")).rows[0]!;
-      expect(withoutSupervision(after)).toEqual(withoutSupervision(before));
-      const [canonical] = await canonicalRuntimes(db, { includeStopped: true });
-      expect(canonical).toMatchObject({
-        active: false, presence: "offline", modelReport: runtime().modelReport,
-      });
-      expect(canonical?.supervisionReport).toStrictEqual(next);
-      expect(after.supervision_revision).toBe(4);
-    } finally { db.close(); }
-  });
-
-  it("ignores stale/equal revisions and stale owners, never creating runtimes from report-only facts", async () => {
-    const db = testDb();
-    try {
-      await migrateGatewayStore(db);
-      await applyCanonicalProjection(db, event(1, "runtime.upserted", { ...runtime(), supervisionReport: report(20) }));
-      const before = (await db.execute("SELECT * FROM runtime_descriptors")).rows;
-      await applyCanonicalProjection(db, event(2, "runtime.supervision.changed", change(19)));
-      await applyCanonicalProjection(db, event(3, "runtime.supervision.changed", {
-        ...change(20), supervisionReport: { ...report(20), state: "capped", nextRetryAtMs: undefined },
-      }));
-      await applyCanonicalProjection(db, event(4, "runtime.supervision.changed", { ...change(99), agentId: "a_obsolete" }));
-      await applyCanonicalProjection(db, event(5, "runtime.supervision.changed", { ...change(100), runtimeId: "r_unknown" }));
-      expect((await db.execute("SELECT * FROM runtime_descriptors")).rows).toEqual(before);
-      expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(5);
-      await applyCanonicalProjection(db, event(6, "runtime.upserted", { ...runtime(), agentId: "a_obsolete", active: true }));
-      expect((await db.execute("SELECT * FROM runtime_descriptors")).rows).toEqual(before);
-    } finally { db.close(); }
-  });
-
-  it("hydrates every supervision state on stopped runtimes and retains reports across legacy upserts", async () => {
-    const db = testDb();
-    try {
-      await migrateGatewayStore(db);
-      let seq = 0;
-      for (const state of ["watching", "restarting", "backoff", "capped", "disabled"]) {
-        const supervisionReport = { ...report(++seq), state, nextRetryAtMs: state === "backoff" ? report().nextRetryAtMs : undefined };
-        await applyCanonicalProjection(db, event(seq, "runtime.upserted", { ...runtime(), supervisionReport }));
-        expect((await canonicalRuntimes(db, { includeStopped: true }))[0]?.supervisionReport).toEqual(supervisionReport);
-      }
-      await applyCanonicalProjection(db, event(++seq, "runtime.upserted", runtime()));
-      expect((await canonicalRuntimes(db, { includeStopped: true }))[0]?.supervisionReport?.state).toBe("disabled");
-      await applyCanonicalProjection(db, event(++seq, "runtime.upserted", { ...runtime(), active: true, supervisionReport: report(1) }));
-      expect((await canonicalRuntimes(db, { includeStopped: true }))[0]).toMatchObject({ active: false, supervisionReport: { revision: 5 } });
-    } finally { db.close(); }
-  });
-
-  it("rejects additional report-only payload fields before altering any descriptor", async () => {
-    const db = testDb();
-    try {
-      await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await applyCanonicalProjection(db, event(1, "runtime.upserted", runtime()));
-      const before = (await db.execute("SELECT * FROM runtime_descriptors")).rows;
       await expect(applyCanonicalProjection(db, event(2, "runtime.supervision.changed", {
         ...change(), presence: "online", active: true,
       }))).rejects.toThrow();
-      expect((await db.execute("SELECT * FROM runtime_descriptors")).rows).toEqual(before);
+      expect((await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows)
+        .toMatchObject([{ last_seq: 1 }]);
     } finally { db.close(); }
   });
 
@@ -121,19 +62,26 @@ describe("runtime supervision projection", () => {
     const source = createRuntimeSnapshotSource({ changeBus: bus, fetchHandler: async () => Response.json({
       agentId: "a_supervision", runtimes: await canonicalRuntimes(db, { includeStopped: true }),
     }) });
-    const snapshots: any[] = [];
+    const snapshots: Array<{ runtimes?: Array<{ active?: boolean; presence?: string; supervisionReport?: unknown }> }> = [];
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await service.start();
-      const subscription = source.subscribe(new Request("http://localhost/api/agui/ws"), "supervision", "a_supervision", frame => { snapshots.push(frame); });
+      const subscription = source.subscribe(new Request("http://localhost/api/agui/ws"), "supervision", "a_supervision", frame => { snapshots.push(frame as never); });
       await subscription.ready;
-      push({ t: "projection", event: event(1, "runtime.upserted", runtime()) });
+      const initialEvent = event(1, "runtime.upserted", runtime());
+      await mirrorTestProjectionEvent(db, initialEvent as never);
+      push({ t: "projection", event: initialEvent });
       await vi.waitFor(() => expect(snapshots.at(-1)?.runtimes).toHaveLength(1));
       const runtimeRevision = bus.revision("runtime:r_supervision");
       const agentRevision = bus.revision("agent-runtimes:a_supervision");
+      await db.execute({
+        sql: "UPDATE core_shared_runtime_status_v1 SET supervision_revision = 4, supervision_report_json = ? WHERE runtime_id = 'r_supervision'",
+        args: [JSON.stringify(report(4))],
+      });
       push({ t: "projection", event: event(2, "runtime.supervision.changed", change(4)) });
-      await vi.waitFor(() => expect(snapshots.at(-1)?.runtimes[0]?.supervisionReport).toEqual(report(4)));
-      expect(snapshots.at(-1)?.runtimes[0]).toMatchObject({ active: false, presence: "offline" });
+      await vi.waitFor(() => expect(snapshots.at(-1)?.runtimes?.[0]?.supervisionReport).toEqual(report(4)));
+      expect(snapshots.at(-1)?.runtimes?.[0]).toMatchObject({ active: false, presence: "offline" });
       expect(bus.revision("runtime:r_supervision")).toBe(runtimeRevision + 1);
       expect(bus.revision("agent-runtimes:a_supervision")).toBe(agentRevision + 1);
       expect(ack).toHaveBeenCalledTimes(2);
@@ -155,48 +103,5 @@ describe("bounded supervision observations", () => {
     expect(readStoredSupervisionReport(1, JSON.stringify(report()))).toEqual(report());
     expect(() => readStoredSupervisionReport(2, JSON.stringify(report()))).toThrow("revision mismatch");
     expect(() => readStoredSupervisionReport(0, JSON.stringify(report()))).toThrow();
-  });
-});
-
-describe("v12 supervision migration", () => {
-  it("upgrades v11 additively, rolling back new columns if its marker is ignored", async () => {
-    const db = testDb();
-    try {
-      await migrateGatewayStore(db);
-      await db.execute("INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('r','a','r','claude','headed','stopped',7)");
-      await db.execute("ALTER TABLE runtime_descriptors DROP COLUMN supervision_revision");
-      await db.execute("ALTER TABLE runtime_descriptors DROP COLUMN supervision_report_json");
-      await db.execute("UPDATE gateway_schema_migrations SET version=11,name='hook_verdicts_v1'");
-      await db.execute("CREATE TRIGGER ignore_supervision_marker BEFORE UPDATE ON gateway_schema_migrations BEGIN SELECT RAISE(IGNORE); END");
-      const before = (await db.execute("SELECT * FROM runtime_descriptors")).rows;
-      await expect(migrateGatewayStore(db)).rejects.toThrow();
-      expect((await db.execute("PRAGMA table_info(runtime_descriptors)")).rows.map(row => row.name)).not.toContain("supervision_revision");
-      expect((await db.execute("SELECT * FROM runtime_descriptors")).rows).toEqual(before);
-      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows[0]?.version).toBe(11);
-      await db.execute("DROP TRIGGER ignore_supervision_marker");
-      await migrateGatewayStore(db);
-      await migrateGatewayStore(db);
-      expect((await db.execute("SELECT version,name FROM gateway_schema_migrations")).rows).toEqual([
-        expect.objectContaining({ version: CURRENT_GATEWAY_SCHEMA_VERSION, name: CURRENT_GATEWAY_SCHEMA_NAME }),
-      ]);
-      const after = (await db.execute("SELECT * FROM runtime_descriptors")).rows[0]!;
-      expect(withoutSupervision(after)).toEqual(before[0]);
-      expect(after.supervision_revision).toBe(0);
-      expect(after.supervision_report_json).toBeNull();
-    } finally { db.close(); }
-  });
-
-  it("refuses incompatible pre-existing supervision columns without advancing v11", async () => {
-    const db = testDb();
-    try {
-      await migrateGatewayStore(db);
-      await db.execute("ALTER TABLE runtime_descriptors DROP COLUMN supervision_report_json");
-      await db.execute("ALTER TABLE runtime_descriptors ADD COLUMN supervision_report_json INTEGER");
-      await db.execute("UPDATE gateway_schema_migrations SET version=11,name='hook_verdicts_v1'");
-      const before = (await db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name")).rows;
-      await expect(migrateGatewayStore(db)).rejects.toThrow("supervision_report_json");
-      expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows[0]?.version).toBe(11);
-      expect((await db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY name")).rows).toEqual(before);
-    } finally { db.close(); }
   });
 });

@@ -26,13 +26,20 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod account_bindings;
+mod events;
+mod lens_store;
+mod live_command;
+pub use live_command::all_live_command_methods;
+mod live_stream;
 mod local_bridge;
 mod peer_visibility_group;
 mod plugin_control;
+pub use plugin_control::parse_home_only_from_proc_environ;
 mod plugin_db;
 mod plugin_mcp;
 mod session_bindings;
 
+use crate::daemon::plugin_calls;
 use crate::daemon::AppState;
 use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
@@ -117,6 +124,60 @@ fn apply_script_message_overrides(
             }
         }
     }
+}
+
+/// Verify that a daemon IPC caller is a genuine local human operator (or the supervised local
+/// `live.stream` bridge plugin acting on the operator's behalf). Refuses all other plugins,
+/// agents, managed agent process trees, delegated system/service principals, and remote callers.
+pub(crate) async fn check_strict_local_operator_provenance(
+    state: &AppState,
+    caller: Option<&DaemonIpcCaller>,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    method: &str,
+) -> Result<(), (i32, String)> {
+    if let Some(plugin) = calling_plugin(state, provenance, probe) {
+        let is_live_bridge = state
+            .plugin_manager
+            .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
+            .iter()
+            .any(|b| b.plugin_id == plugin);
+        if !is_live_bridge {
+            return Err((
+                codes::FORBIDDEN,
+                format!("plugin_forbidden: plugin '{plugin}' cannot invoke {method}"),
+            ));
+        }
+    }
+    let valid_caller = caller.is_some_and(|c| {
+        is_local_operator(c)
+            && c.locality == Locality::Local
+            && c.agent_id.is_none()
+            && c.access.is_none()
+            && c.principal_id.is_none()
+    });
+    if !valid_caller {
+        return Err((
+            codes::FORBIDDEN,
+            format!(
+                "operator_only: {method} requires local human operator authority (agents, plugins, and remote callers are denied)"
+            ),
+        ));
+    }
+    let peer_creds = extract_peer_credentials(provenance, probe);
+    let Some(peer_pid) = peer_creds.pid else {
+        return Err((
+            codes::UNAUTHORIZED,
+            format!("peer_pid_required: OS peer PID is required for {method}"),
+        ));
+    };
+    if live_command::is_managed_agent_process_tree(state, peer_pid, probe).await {
+        return Err((
+            codes::FORBIDDEN,
+            format!("agent_process_forbidden: managed agent processes cannot invoke {method}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Wire frame carrying [`DaemonIpcRequest`] plus optional T-1241 Ed25519 session key proof.
@@ -246,6 +307,8 @@ pub struct DaemonStoreStatusSnapshot {
     pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_history_import_warning: Option<serde_json::Value>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -350,6 +413,9 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
     nexus_home: &Path,
     probe: Arc<dyn ProcessProvenanceProbe>,
 ) -> std::io::Result<DaemonIpcHandle> {
+    #[cfg(windows)]
+    crate::daemon::win_pipe_security::ensure_private_dir_win32(nexus_home)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(nexus_home)?;
     let node_id = match nexus_common::derive_node_id() {
         Ok(id) => Some(id),
@@ -398,6 +464,9 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
         daemon_boot_id: endpoint.daemon_boot_id.clone(),
         operator_secret: operator_secret.clone(),
     });
+    state
+        .operator_proofs
+        .bind_daemon_boot_id(&endpoint.daemon_boot_id);
     cleanup_socket_path(&endpoint.path);
     let task = match spawn_socket_listener(endpoint.clone(), state.clone(), probe, boot_secrets) {
         Ok(task) => task,
@@ -589,8 +658,15 @@ fn write_daemon_ipc_endpoint(
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
-    let _ = std::fs::remove_file(manifest_path);
-    std::fs::rename(tmp, manifest_path)
+    #[cfg(windows)]
+    {
+        return nexus_common::mcp_hub::replace_file_atomically(&tmp, manifest_path);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(manifest_path);
+        std::fs::rename(tmp, manifest_path)
+    }
 }
 
 fn daemon_ipc_socket_path(nexus_home: &Path) -> PathBuf {
@@ -601,10 +677,22 @@ fn daemon_ipc_socket_path(nexus_home: &Path) -> PathBuf {
 /// filesystem socket shape; Windows uses a stable named pipe derived from the Nexus home.
 fn endpoint_path_for_platform(nexus_home: &Path, windows: bool) -> PathBuf {
     if windows {
-        let key = fnv_hash_64(nexus_home.to_string_lossy().as_bytes());
+        let normalized = normalize_windows_pipe_path(nexus_home);
+        let key = fnv_hash_64(normalized.as_bytes());
         return PathBuf::from(format!(r"\\.\pipe\nexus-daemon-ipc-{key:016x}"));
     }
     nexus_home.join("daemon-ipc.sock")
+}
+
+fn normalize_windows_pipe_path(nexus_home: &Path) -> String {
+    let mut normalized = nexus_home.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = normalized.strip_prefix(r"\\?\") {
+        normalized = stripped.to_string();
+    }
+    while normalized.len() > 1 && normalized.ends_with('\\') && !normalized.ends_with(":\\") {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
 }
 
 #[allow(dead_code)]
@@ -675,12 +763,8 @@ fn spawn_socket_listener(
     probe: Arc<dyn ProcessProvenanceProbe>,
     boot_secrets: Arc<DaemonIpcBootSecrets>,
 ) -> std::io::Result<JoinHandle<()>> {
-    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
     let name = endpoint.path.to_string_lossy().into_owned();
-    let first = ServerOptions::new()
-        .pipe_mode(PipeMode::Byte)
-        .first_pipe_instance(true)
-        .create(&name)?;
+    let first = crate::daemon::win_pipe_security::create_owner_only_pipe(&name, true)?;
     Ok(tokio::spawn(async move {
         let mut connections = tokio::task::JoinSet::new();
         let mut server = first;
@@ -712,7 +796,7 @@ fn spawn_socket_listener(
                     PeerProvenance::Missing
                 }
             };
-            let next = match ServerOptions::new().pipe_mode(PipeMode::Byte).create(&name) {
+            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false) {
                 Ok(next) => next,
                 Err(_) => break,
             };
@@ -815,8 +899,16 @@ where
     };
     let mut request = wire.request;
     let key_proof = wire.key_proof;
-    if matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
+    // These keep the connection open after the answer.
+    let subscribes_events = matches!(&request.call, DaemonIpcCall::Query { method, .. }
+        if method == events::SUBSCRIBE);
+    let subscribes_live = matches!(&request.call, DaemonIpcCall::Query { method, .. }
+        if method == live_stream::SUBSCRIBE);
+    if subscribes_events
+        || subscribes_live
+        || matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
     {
+        let plugin = calling_plugin(&state, &provenance, probe.as_ref());
         if request.version != DAEMON_IPC_PROTOCOL_VERSION || request.token != expected_token {
             let response = handle_request_inner(
                 &state,
@@ -851,6 +943,16 @@ where
         let DaemonIpcCall::Query { params, .. } = request.call else {
             unreachable!()
         };
+        if subscribes_events {
+            let request_id = request.request_id;
+            let caller = request.caller;
+            return events::serve(stream, &state, request_id, caller, plugin, params).await;
+        }
+        if subscribes_live {
+            let request_id = request.request_id;
+            let caller = request.caller;
+            return live_stream::serve(stream, &state, request_id, caller, plugin, params).await;
+        }
         // Open cancels each pre-ownership/read wait internally. Do not select/drop the whole
         // future: it may own an attachment whose explicit close must be joined before return.
         return match super::services::acp_channel::open(&state, request.caller, params).await {
@@ -885,20 +987,34 @@ where
         DaemonIpcCall::Command { kind, .. } => ("command", kind.clone()),
         DaemonIpcCall::Enqueue { kind, .. } => ("enqueue", kind.clone()),
     };
+    let plugin = requesting_plugin(&state, &request, &provenance, probe.as_ref());
     let trace_id = extract_ipc_trace_id(&request).unwrap_or_else(nexus_common::new_trace_id);
     let client_message_id = extract_ipc_param_str(&request, &["clientMessageId", "client_message_id"]);
     let ipc_agent = extract_ipc_param_str(&request, &["agent", "agentId", "agent_id", "to", "name"])
         .or_else(|| request.caller.as_ref().and_then(|c| c.name.clone()));
     let ipc_session = extract_ipc_param_str(&request, &["sessionId", "session_id", "session"])
         .or_else(|| request.caller.as_ref().and_then(|c| c.session_id.clone()));
+    // What a plugin writes into the place of an ID goes into the log only if it is one.
+    let shown = |id: Option<&str>| -> String {
+        let id = id.unwrap_or("");
+        if plugin.is_some() {
+            plugin_calls::checked_id(id).unwrap_or("").into()
+        } else {
+            id.into()
+        }
+    };
+    let trace_id = match &plugin {
+        Some(_) if plugin_calls::checked_id(&trace_id).is_none() => nexus_common::new_trace_id(),
+        _ => trace_id,
+    };
     let ipc_span = tracing::info_span!(
         target: "nexus::ipc",
         "daemon_ipc",
         trace_id = %trace_id,
-        request_id = %request.request_id,
-        client_message_id = client_message_id.as_deref().unwrap_or(""),
-        agent = ipc_agent.as_deref().unwrap_or(""),
-        session_id = ipc_session.as_deref().unwrap_or("")
+        request_id = %shown(Some(&request.request_id)),
+        client_message_id = shown(client_message_id.as_deref()),
+        agent = shown(ipc_agent.as_deref()),
+        session_id = shown(ipc_session.as_deref())
     );
     let response = {
         use tracing::Instrument as _;
@@ -911,7 +1027,20 @@ where
     let mut routine_query_to_record: Option<(&str, u64)> = None;
     {
         let _enter = ipc_span.enter();
-        if let Some(err) = response.error.as_ref() {
+        if let Some(plugin) = &plugin {
+            plugin_calls::PluginRequest {
+                plugin_id: plugin,
+                mode: ipc_mode,
+                operation: &ipc_op,
+                trace_id: &trace_id,
+                duration: ipc_started.elapsed(),
+                answer: match &response.error {
+                    Some(error) => Err(error.code),
+                    None => Ok(response.result.as_ref().unwrap_or(&Value::Null)),
+                },
+            }
+            .write();
+        } else if let Some(err) = response.error.as_ref() {
             tracing::warn!(
                 target: "nexus::ipc",
                 event = "daemon.ipc.call",
@@ -1179,6 +1308,16 @@ async fn verify_request_process_identity(
     allow_mcp_hub: bool,
 ) -> Result<VerifiedIpcIdentityContext, (i32, String)> {
     strip_reserved_daemon_params(&mut request.call);
+    // Strip any client-supplied `system:*` access marker so delegated authority is strictly server-stamped.
+    if let Some(caller) = request.caller.as_mut() {
+        if caller
+            .access
+            .as_deref()
+            .is_some_and(|a| a.starts_with("system:"))
+        {
+            caller.access = None;
+        }
+    }
 
     // `plugin.db.*` storage RPCs authenticate exclusively via their daemon-minted boot-scoped
     // `nx_plg_*` bearer credential inside `daemon_ipc::plugin_db` (after same-UID OS peer
@@ -1187,6 +1326,23 @@ async fn verify_request_process_identity(
     if matches!(
         &request.call,
         DaemonIpcCall::Query { method, .. } if plugin_db::is_plugin_db_method(method)
+    ) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        return Ok(VerifiedIpcIdentityContext::default());
+    }
+
+    // `local.system.mint` is OS peer-verified first-contact program minting (no TTY or operator token).
+    // `local.operator.session.status` is a read-only pass-through status check for local programs.
+    // `local.operator.proof.*` and `live.command*` authenticate via OS peer provenance + per-boot
+    // Ed25519 operator proofs inside `daemon_ipc::live_command`.
+    if matches!(
+        &request.call,
+        DaemonIpcCall::Query { method, .. }
+            if method == "local.system.mint"
+                || method == "local.operator.session.status"
+                || live_command::is_operator_proof_or_live_command_method(method)
     ) {
         if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
             return Err((codes::UNAUTHORIZED, denial.message()));
@@ -1279,6 +1435,7 @@ async fn verify_request_process_identity(
                         &derived_name,
                         &script_path,
                         peer_creds.script_sha256.as_deref(),
+                        peer_creds.systemd_unit.as_deref(),
                         !policy.enforce_script_identity,
                     )
                     .await
@@ -1354,6 +1511,7 @@ async fn verify_request_process_identity(
                                 kind: Some(Kind::System),
                                 via: verified_via.clone(),
                                 node: Some("local".to_string()),
+                                plugin: None,
                             });
                             let env = policy
                                 .enforce_script_envelope
@@ -1399,6 +1557,7 @@ async fn verify_request_process_identity(
                                     kind: Some(Kind::System),
                                     via: verified_via.clone(),
                                     node: Some("local".to_string()),
+                                    plugin: None,
                                 });
                                 let env = needs_envelope.then_some((
                                     script_path.as_str(),
@@ -1453,9 +1612,39 @@ async fn verify_request_process_identity(
                 kind: verified_kind.to_contract_kind(),
                 via: verified_via,
                 node: Some("local".to_string()),
+                plugin: None,
             });
         }
         return Ok(ctx);
+    }
+
+    // When a trusted forwarder (Gateway) forwards a verified local `Tier::System` program caller
+    // without carrying the plaintext client key over HTTP, hydrate `client_key` from the daemon's
+    // in-memory system-session cache if the system identity session is still active.
+    if is_trusted_forwarder {
+        let needs_hydration = request.caller.as_ref().and_then(|c| {
+            if c.kind == Kind::System
+                && c.tier == Tier::System
+                && c.client_key.as_deref().is_none_or(str::is_empty)
+            {
+                Some((c.agent_id.clone()?, c.session_id.clone()?))
+            } else {
+                None
+            }
+        });
+        if let Some((aid, sid)) = needs_hydration {
+            if super::system_identities::system_identity_session_is_active(&state.store, &aid, &sid)
+                .await
+            {
+                if let Some(ck) =
+                    super::system_identities::plaintext_client_key_for_system_session(&sid)
+                {
+                    if let Some(caller) = request.caller.as_mut() {
+                        caller.client_key = Some(ck);
+                    }
+                }
+            }
+        }
     }
 
     if let Some(key) = request
@@ -1582,15 +1771,33 @@ async fn verify_request_process_identity(
                         PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
                     )
                 {
-                    if let Some((expected_path, expected_sha256)) =
-                        registered_system_fingerprint.as_ref()
-                    {
-                        match super::process_identity::verify_peer_system_fingerprint(
-                            expected_path,
-                            expected_sha256,
-                            &peer_creds,
-                            probe,
-                        ) {
+                    let verification = match sess.agent_id.as_deref() {
+                        Some(agent_id) => {
+                            match super::system_identities::verify_peer_for_registered_system_agent(
+                                &state.store,
+                                agent_id,
+                                &peer_creds,
+                                probe,
+                            )
+                            .await
+                            {
+                                Some(v) => Some(v),
+                                None => registered_system_fingerprint.as_ref().map(
+                                    |(expected_path, expected_sha256)| {
+                                        super::process_identity::verify_peer_system_fingerprint(
+                                            expected_path,
+                                            expected_sha256,
+                                            &peer_creds,
+                                            probe,
+                                        )
+                                    },
+                                ),
+                            }
+                        }
+                        None => None,
+                    };
+                    if let Some(result) = verification {
+                        match result {
                             super::process_identity::SystemFingerprintVerification::Matched => {
                                 system_fingerprint_verified = true;
                             }
@@ -1617,6 +1824,46 @@ async fn verify_request_process_identity(
                                         ),
                                     ));
                                 }
+                            }
+                        }
+                    }
+                }
+                if session_is_system {
+                    if let Some(agent_id) = sess.agent_id.as_deref() {
+                        if !super::system_identities::system_identity_session_is_active(
+                            &state.store,
+                            agent_id,
+                            &sess.session_id.0,
+                        )
+                        .await
+                        {
+                            return Err((
+                                codes::UNAUTHORIZED,
+                                "system identity session has been revoked or retired".into(),
+                            ));
+                        }
+                        // Stamp `system:full_operator` ONLY when either forwarded by trusted Gateway
+                        // or OS peer fingerprint matched (prevents stolen clientKey escalation).
+                        let direct_os_socket = matches!(
+                            provenance,
+                            PeerProvenance::UnixSocket { .. }
+                                | PeerProvenance::WindowsNamedPipe { .. }
+                        );
+                        if (!direct_os_socket || is_trusted_forwarder || system_fingerprint_verified)
+                            && super::system_identities::active_delegation_scope_for_agent(
+                                state,
+                                agent_id,
+                                Some(&sess.session_id.0),
+                            )
+                            .await
+                            .as_deref()
+                                == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
+                        {
+                            if let Some(caller) = request.caller.as_mut() {
+                                caller.access = Some(
+                                    super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS
+                                        .to_string(),
+                                );
                             }
                         }
                     }
@@ -1846,6 +2093,7 @@ async fn verify_request_process_identity(
                     kind: verified_kind.to_contract_kind(),
                     via: verified_via,
                     node: Some("local".to_string()),
+                    plugin: None,
                 });
             }
         } else if is_mcp_hub_forwarder && policy.enforce_provenance_kind {
@@ -1853,6 +2101,7 @@ async fn verify_request_process_identity(
                 kind: None,
                 via: hub_identity.as_ref().map(|h| h.plugin_id.clone()),
                 node: Some("local".to_string()),
+                plugin: None,
             });
         }
         return Ok(ctx);
@@ -1898,12 +2147,94 @@ async fn verify_request_process_identity(
                     kind: verified_kind.to_contract_kind(),
                     via: verified_via,
                     node: Some("local".to_string()),
+                    plugin: None,
                 });
             }
         }
     }
 
     Ok(ctx)
+}
+
+/// The plugin whose program, or a child of one, is calling.
+fn calling_plugin(
+    state: &AppState,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Option<String> {
+    let programs = state.plugin_manager.worker_pool();
+    if !programs.runs_programs() {
+        return None;
+    }
+    let peer = match provenance {
+        PeerProvenance::UnixSocket { pid, .. } | PeerProvenance::WindowsNamedPipe { pid } => *pid,
+        _ => None,
+    };
+    let parent = |pid: &u32| {
+        probe.inspect_process(*pid).ok()?.ppid.filter(|pid| {
+            #[cfg(windows)]
+            {
+                *pid != 0 && *pid != 4
+            }
+            #[cfg(not(windows))]
+            {
+                *pid > 1
+            }
+        })
+    };
+    programs.plugin_of(std::iter::successors(peer, parent).take(32))
+}
+
+/// The plugin a message comes from, directly or through the Gateway. An error when the message shows
+/// a proof that Nexus has not given out since it started: then it is from a plugin, but nobody knows
+/// from which.
+fn sending_plugin(
+    state: &AppState,
+    call: &DaemonIpcCall,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<Option<String>, &'static str> {
+    let (DaemonIpcCall::Command { kind, params, .. } | DaemonIpcCall::Enqueue { kind, params, .. }) =
+        call
+    else {
+        return Ok(None);
+    };
+    if kind != nexus_store::command_kinds::message_post::SEND {
+        return Ok(None);
+    }
+    let shown = params.get("originProof").filter(|proof| !proof.is_null());
+    let plugin = shown
+        .and_then(Value::as_str)
+        .and_then(|proof| state.plugin_manager.worker_pool().plugin_with_proof(proof))
+        .or_else(|| calling_plugin(state, provenance, probe));
+    if shown.is_some() && plugin.is_none() {
+        return Err(
+            "not sent: Nexus has started again since it said which plugin the message comes from",
+        );
+    }
+    Ok(plugin)
+}
+
+/// The plugin behind a request, for the log.
+fn requesting_plugin(
+    state: &AppState,
+    request: &DaemonIpcRequest,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Option<String> {
+    sending_plugin(state, &request.call, provenance, probe)
+        .unwrap_or_default()
+        .or_else(|| calling_plugin(state, provenance, probe))
+        .or_else(|| {
+            // A program that no longer runs under the plugin still shows the plugin's own key.
+            let shown = ipc_call_params(request).get("pluginToken");
+            let caller = request.caller.as_ref();
+            let key = shown
+                .and_then(Value::as_str)
+                .or_else(|| caller?.client_key.as_deref())?;
+            let policy = state.plugin_db.as_ref()?.authenticate(key).ok()?;
+            Some(policy.plugin_id)
+        })
 }
 
 async fn handle_request_inner(
@@ -1936,7 +2267,7 @@ async fn handle_request_inner(
     let daemon_boot_id = boot_secrets
         .map(|s| s.daemon_boot_id.as_str())
         .unwrap_or("");
-    let verified_ctx = match Box::pin(verify_request_process_identity(
+    let mut verified_ctx = match Box::pin(verify_request_process_identity(
         state,
         &mut request,
         daemon_boot_id,
@@ -1950,6 +2281,16 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    match sending_plugin(state, &request.call, provenance, probe) {
+        Ok(None) => {}
+        Ok(plugin) => {
+            verified_ctx
+                .provenance
+                .get_or_insert_with(Default::default)
+                .plugin = plugin;
+        }
+        Err(reason) => return failure(request_id, codes::CONFLICT, reason),
+    }
 
     match request.call {
         DaemonIpcCall::Command {
@@ -2113,6 +2454,7 @@ async fn handle_enqueue(
             kind,
             params,
             idempotency_key,
+            Some(&request_id),
         )
         .await
         {
@@ -2161,6 +2503,63 @@ async fn handle_enqueue(
     )
 }
 
+/// Enqueue a verified local-operator `harness.prompt` command intent onto the durable
+/// `command_worker` queue so headless ACP prompts enter `submit_prompt_for_acceptance`
+/// (live streaming) and headed prompts get full queue/delivery tracking.
+pub(super) async fn enqueue_local_operator_harness_prompt(
+    state: &AppState,
+    op_caller: &Caller,
+    call_id: &str,
+    mut params: Value,
+) -> Result<Value, ContractError> {
+    let kind = nexus_store::command_kinds::harness::PROMPT.to_string();
+    preserve_action_trace_id(&kind, &mut params, Some(call_id));
+    nexus_contracts::prompt::validate_expected_session(&params)?;
+    nexus_contracts::PromptRequest::validate_supported_options(&params)?;
+    super::slash_commands::reject_queued_model_switch(&state.store, &kind, &params).await?;
+
+    let evidence = DaemonIpcCaller {
+        name: Some(op_caller.name.clone()),
+        project: op_caller.project.clone(),
+        session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+        agent_id: None,
+        runtime_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    };
+    let row = command_row(
+        Some(evidence),
+        call_id.to_string(),
+        kind,
+        params,
+        Some(call_id.to_string()),
+    );
+    let durable_command_id =
+        insert_before_shutdown_fence_with_retry(state, row, None, None, false).await?;
+    state.store.notify_command_intent_inserted();
+    let receipt = CommandIntents::new(&state.store)
+        .receipt(&durable_command_id)
+        .await
+        .map_err(|error| error.to_contract_error())?
+        .ok_or_else(|| ContractError {
+            code: codes::INTERNAL_ERROR,
+            message: format!("command intent disappeared: {durable_command_id}"),
+        })?;
+    Ok(json!({
+        "commandId": receipt.command_id,
+        "status": receipt.status,
+        "createdAt": receipt.created_at,
+        "revision": receipt.revision,
+        "sessionId": receipt.session_id,
+        "seq": receipt.seq,
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_query(
     state: &AppState,
@@ -2173,6 +2572,11 @@ async fn handle_query(
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
 ) -> DaemonIpcResponse {
+    if method == "local.send.originProof" {
+        let proof = calling_plugin(state, provenance, probe)
+            .map(|plugin| state.plugin_manager.worker_pool().origin_proof(&plugin));
+        return DaemonIpcResponse::success(request_id, json!({ "originProof": proof }));
+    }
     if method == "local.operator.token" {
         if !caller
             .as_ref()
@@ -2207,20 +2611,212 @@ async fn handle_query(
             }),
         );
     }
-    if method.starts_with(super::system_identities::METHOD_PREFIX) {
-        // T-898 / T-1225: system identities are created and registered only with local operator proof.
-        // T-1296: a privileged agent may list, show, revoke and restore them (operator authority);
-        // `ensure` and `register` create/modify system identities and stay with the operator.
-        let operator_only = matches!(
-            method.as_str(),
-            "local.system.ensure" | "local.system.register"
+    if method == "local.operator.session.status" {
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "unlocked": false,
+                "operatorLoginEpoch": Value::Null,
+                "enforceOperatorLoginProof": false,
+                "mode": "pass_through",
+            }),
         );
-        let authorized = if operator_only {
-            caller.as_ref().is_some_and(is_local_operator)
-        } else {
-            has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await
+    }
+    if method == "local.system.mint" {
+        let Some(secrets) = boot_secrets else {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                "daemon boot id unavailable outside daemon IPC listener",
+            );
         };
-        if !authorized {
+        let peer_creds = extract_peer_credentials(provenance, probe);
+        return match super::system_identities::handle_mint(
+            state,
+            params,
+            &peer_creds,
+            probe,
+            &secrets.daemon_boot_id,
+        )
+        .await
+        {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    if method == "local.system.gatewayToken" {
+        let Some(secrets) = boot_secrets else {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                "daemon boot secrets unavailable outside daemon IPC listener",
+            );
+        };
+        let Some(ref evidence) = caller else {
+            return failure(
+                request_id,
+                codes::UNAUTHORIZED,
+                "local.system.gatewayToken requires an authenticated system caller",
+            );
+        };
+        let (resolved, row) = match resolve_registered_query_caller_with_session(state, evidence)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return store_failure(request_id, err),
+        };
+        if resolved.tier != Tier::System {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.system.gatewayToken requires a verified system identity caller",
+            );
+        }
+        let Some(agent_id) = resolved.agent_id.as_ref().map(|a| a.0.as_str()) else {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "system identity caller missing durable agentId",
+            );
+        };
+        return match super::system_identities::handle_gateway_token(
+            state,
+            agent_id,
+            &row.session_id.0,
+            params,
+            &secrets.daemon_boot_id,
+            &secrets.operator_secret,
+        )
+        .await
+        {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    if method == "local.system.sessionStatus" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.system.sessionStatus requires gateway service or local operator authority",
+            );
+        }
+        return match super::system_identities::handle_session_status(state, params).await {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    if method == "local.system.verifyGatewayToken" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.system.verifyGatewayToken requires gateway service or local operator authority",
+            );
+        }
+        let Some(secrets) = boot_secrets else {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                "daemon boot secrets unavailable outside daemon IPC listener",
+            );
+        };
+        return match super::system_identities::handle_verify_gateway_token(
+            state,
+            params,
+            &secrets.daemon_boot_id,
+            &secrets.operator_secret,
+        )
+        .await
+        {
+            Ok(result) => DaemonIpcResponse::success(request_id, result),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
+    if method.starts_with(super::system_identities::METHOD_PREFIX) {
+        let is_op = caller.as_ref().is_some_and(is_local_operator);
+        let is_priv_agent = match caller.as_ref() {
+            Some(c) => is_admin_agent_ipc_caller(state, c).await,
+            None => false,
+        };
+        if method == "local.system.ensure" {
+            if !is_op {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires local operator authority"),
+                );
+            }
+        } else if method == "local.system.restore" {
+            if !(is_op || is_priv_agent) {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires local operator or admin agent authority"),
+                );
+            }
+        } else if matches!(
+            method.as_str(),
+            "local.system.register" | "local.system.refresh" | "local.system.revoke"
+        ) {
+            let direct_ok = is_op || (method == "local.system.revoke" && is_priv_agent);
+            if !direct_ok {
+                let Some(ref evidence) = caller else {
+                    return failure(
+                        request_id,
+                        codes::FORBIDDEN,
+                        format!("{method} requires local operator authority"),
+                    );
+                };
+                if !is_delegated_system_ipc_caller(evidence) {
+                    return failure(
+                        request_id,
+                        codes::FORBIDDEN,
+                        format!("{method} requires local operator authority"),
+                    );
+                }
+                let (resolved, row) =
+                    match resolve_registered_query_caller_with_session(state, evidence).await {
+                        Ok(pair) => pair,
+                        Err(err) => return store_failure(request_id, err),
+                    };
+                let Some(parent_agent_id) = resolved.agent_id.as_ref().map(|a| a.0.as_str()) else {
+                    return failure(
+                        request_id,
+                        codes::FORBIDDEN,
+                        format!("{method} requires local operator authority"),
+                    );
+                };
+                let project = if evidence.project.trim().is_empty() {
+                    state.project.clone()
+                } else {
+                    evidence.project.clone()
+                };
+                let boot_id = boot_secrets
+                    .map(|s| s.daemon_boot_id.as_str())
+                    .unwrap_or_default();
+                return match super::system_identities::handle_as_delegated_parent(
+                    state,
+                    parent_agent_id,
+                    &row.session_id.0,
+                    &method,
+                    params,
+                    &project,
+                    boot_id,
+                )
+                .await
+                {
+                    Ok(result) => DaemonIpcResponse::success(request_id, result),
+                    Err(error) => store_failure(request_id, error),
+                };
+            }
+        } else if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
             return failure(
                 request_id,
                 codes::FORBIDDEN,
@@ -2248,8 +2844,28 @@ async fn handle_query(
     if account_bindings::is_account_binding_method(&method) {
         return account_bindings::handle_query(state, request_id, caller, &method, params).await;
     }
+    if crate::daemon::accounts_bridge::is_accounts_query_method(&method) {
+        if let Err((code, msg)) = Box::pin(check_strict_local_operator_provenance(
+            state,
+            caller.as_ref(),
+            provenance,
+            probe,
+            &method,
+        ))
+        .await
+        {
+            return failure(request_id, code, msg);
+        }
+        return Box::pin(crate::daemon::accounts_bridge::handle_query(
+            state, request_id, caller, &method, params,
+        ))
+        .await;
+    }
     if plugin_db::is_plugin_db_method(&method) {
         return plugin_db::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if lens_store::is_lens_store_method(&method) {
+        return lens_store::handle_query(state, request_id, caller, &method, params).await;
     }
     if plugin_control::is_plugin_control_method(&method) {
         return plugin_control::handle_query(state, request_id, caller, &method, params).await;
@@ -2486,6 +3102,56 @@ async fn handle_query(
     if method == "local.sessionQueue.mutate" {
         return handle_local_session_queue_mutation(state, request_id, caller, params).await;
     }
+    if method == "live.turn_recorded" {
+        return handle_live_turn_recorded(state, request_id, caller, params).await;
+    }
+    if method == "session.turn_saved" {
+        return handle_session_turn_saved(state, request_id, caller, provenance, probe, params)
+            .await;
+    }
+    if method == "local.operator.proof.register" {
+        return live_command::handle_register_operator_key(
+            state,
+            request_id,
+            caller,
+            provenance,
+            probe,
+            params,
+            boot_secrets,
+        )
+        .await;
+    }
+    if method == "local.operator.proof.verify" {
+        return live_command::handle_verify_operator_proof(state, request_id, params, boot_secrets)
+            .await;
+    }
+    if method == "live.command" {
+        return Box::pin(live_command::handle_live_command(
+            state,
+            request_id,
+            caller,
+            provenance,
+            probe,
+            params,
+            boot_secrets,
+        ))
+        .await;
+    }
+    if method == "live.command.status" {
+        return live_command::handle_live_command_status(
+            state,
+            request_id,
+            caller,
+            provenance,
+            probe,
+            params,
+            boot_secrets,
+        )
+        .await;
+    }
+    if method == "questions.pending" {
+        return live_command::handle_pending_questions(state, request_id, caller, params).await;
+    }
     if method == "local.humanRead.markDelivered" {
         return handle_local_human_read_settlement(state, request_id, caller, params).await;
     }
@@ -2583,19 +3249,22 @@ async fn handle_query(
                     Some(local_operator_display_name()),
                 )
             };
-        return DaemonIpcResponse::success(
-            request_id,
-            serde_json::to_value(Whoami {
-                agent_id: None,
-                name,
-                session_id,
-                role: None,
-                tier: Tier::Admin,
-                project: caller.project,
-                presence: Presence::Online,
-            })
-            .unwrap_or(Value::Null),
-        );
+        let mut val = serde_json::to_value(Whoami {
+            agent_id: None,
+            name,
+            session_id,
+            role: None,
+            tier: Tier::Admin,
+            project: caller.project,
+            presence: Presence::Online,
+        })
+        .unwrap_or(Value::Null);
+        if let Some(obj) = val.as_object_mut() {
+            if let Ok(node_id) = nexus_common::derive_node_id() {
+                obj.insert("nodeId".to_string(), Value::String(node_id));
+            }
+        }
+        return DaemonIpcResponse::success(request_id, val);
     }
     let peer_kind = caller
         .as_ref()
@@ -2723,7 +3392,9 @@ async fn handle_query(
         None,
         peer_kind,
     );
-    let response = REGISTERED_QUERY_CREDENTIAL.scope(registered, route).await;
+    let response = REGISTERED_QUERY_CREDENTIAL
+        .scope(registered, Box::pin(route))
+        .await;
     match (response.result, response.error) {
         (Some(result), None) => DaemonIpcResponse::success(request_id, result),
         (_, Some(error)) => DaemonIpcResponse::failure(request_id, error),
@@ -2762,6 +3433,7 @@ async fn handle_local_gateway_delivery_mode_query(
             "daemon Gateway projection publisher is unavailable",
         );
     };
+    let mut transition_resync_required = false;
     if method == "local.gateway.deliveryMode.set" {
         let request: LocalGatewayDeliveryModeSetRequest = match serde_json::from_value(params) {
             Ok(request) => request,
@@ -2777,7 +3449,8 @@ async fn handle_local_gateway_delivery_mode_query(
             Ok(mode) => mode,
             Err(error) => return failure(request_id, codes::INVALID_PARAMS, error),
         };
-        publisher.set_projection_delivery_mode(mode);
+        let transition = publisher.set_projection_delivery_mode(mode);
+        transition_resync_required = transition.resync_required;
     }
     let stats = publisher.projection_stats();
     DaemonIpcResponse::success(
@@ -2793,7 +3466,7 @@ async fn handle_local_gateway_delivery_mode_query(
             "coalesced": stats.coalesced,
             "ackedThrough": stats.acked_through,
             "nextSeq": stats.next_seq,
-            "resyncRequired": stats.resync_required,
+            "resyncRequired": stats.resync_required || transition_resync_required,
         }),
     )
 }
@@ -2829,18 +3502,18 @@ struct LocalAgentMemorySetAgentRequest {
     env: std::collections::BTreeMap<String, String>,
 }
 
-async fn handle_local_agent_memory_query(
+pub(super) async fn handle_local_agent_memory_query(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     method: &str,
     params: Value,
 ) -> DaemonIpcResponse {
-    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator).await {
+    if !caller.as_ref().is_some_and(is_local_operator) {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
-            "agent memory settings require local operator authority",
+            "agent memory settings require local human operator authority",
         );
     }
     if method == "local.settings.agentMemory.get" {
@@ -3586,12 +4259,290 @@ async fn handle_local_session_queue_mutation(
         )
         .await
     {
-        Ok(outcome) => DaemonIpcResponse::success(
-            request_id,
-            json!({ "status": outcome.status, "body": outcome.body }),
-        ),
+        Ok(outcome) => {
+            if let Some(session_id) = capability
+                .as_ref()
+                .map(|c| c.session_id.0.as_str())
+                .or_else(|| request.request.expected_session_id.as_ref().map(|s| s.0.as_str()))
+            {
+                let agent_id = request
+                    .request
+                    .agent_id
+                    .as_ref()
+                    .map(|a| a.0.clone())
+                    .or(Sessions::new(&state.store)
+                        .find_by_session_id(&SessionId(session_id.to_string()))
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|row| row.agent_id));
+                state.core_events.publish_queue_state(
+                    agent_id,
+                    session_id,
+                    outcome.body.clone(),
+                    request.now,
+                );
+            }
+            DaemonIpcResponse::success(
+                request_id,
+                json!({ "status": outcome.status, "body": outcome.body }),
+            )
+        }
         Err(error) => session_queue_failure(request_id, error),
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LiveTurnRecordedRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    helper_id: Option<String>,
+    #[serde(default)]
+    step: Option<u64>,
+    #[serde(default)]
+    step_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    client_message_id: Option<String>,
+    /// Fail closed: only an explicit `complete: true` receipt with exact `turnId` may clear WAL.
+    #[serde(default)]
+    complete: bool,
+    #[serde(default)]
+    expected_pieces: Option<u64>,
+    #[serde(default)]
+    recorded_pieces: Option<u64>,
+    #[serde(default)]
+    missing_pieces: Vec<u64>,
+    #[serde(default)]
+    dropped: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn handle_live_turn_recorded(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
+        return failure(
+            request_id,
+            codes::FORBIDDEN,
+            "live.turn_recorded requires local operator or gateway service authority",
+        );
+    }
+    let req: LiveTurnRecordedRequest = match serde_json::from_value(params) {
+        Ok(req) => req,
+        Err(error) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid live.turn_recorded params: {error}"),
+            );
+        }
+    };
+    let agent_id = match req.agent_id {
+        Some(aid) => Some(aid),
+        None => Sessions::new(&state.store)
+            .find_by_session_id(&SessionId(req.session_id.clone()))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.agent_id),
+    };
+    let complete_from_wire = req.complete
+        && req.expected_pieces.is_some_and(|n| n >= 1)
+        && !req.dropped
+        && req.missing_pieces.is_empty();
+    state.core_events.publish_turn_recorded_receipt(
+        crate::daemon::core_events::TurnRecordedReceipt {
+            agent_id,
+            session_id: req.session_id,
+            helper_id: req.helper_id,
+            step: req.step,
+            step_id: req.step_id,
+            turn_id: req.turn_id,
+            client_message_id: req.client_message_id,
+            complete: complete_from_wire,
+            expected_pieces: req.expected_pieces,
+            recorded_pieces: req.recorded_pieces,
+            missing_pieces: req.missing_pieces,
+            dropped: req.dropped,
+            reason: req.reason.unwrap_or_default(),
+            occurred_at: now(),
+        },
+    );
+    DaemonIpcResponse::success(request_id, json!({ "recorded": true }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionTurnSavedRequest {
+    session_id: String,
+    #[serde(default)]
+    agent_id: Option<String>,
+    #[serde(default)]
+    helper_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    step: Option<u64>,
+    #[serde(default)]
+    step_id: Option<String>,
+    #[serde(default)]
+    client_message_id: Option<String>,
+}
+
+async fn handle_session_turn_saved(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    params: Value,
+) -> DaemonIpcResponse {
+    if let Some(plugin) = calling_plugin(state, provenance, probe) {
+        let is_live_bridge = state
+            .plugin_manager
+            .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
+            .iter()
+            .any(|b| b.plugin_id == plugin);
+        if !is_live_bridge {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                format!("plugin_forbidden: plugin '{plugin}' cannot invoke session.turn_saved"),
+            );
+        }
+    }
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
+    {
+        return failure(
+            request_id,
+            codes::FORBIDDEN,
+            "session.turn_saved requires local operator, gateway service, or live.stream bridge authority",
+        );
+    }
+    let peer_creds = extract_peer_credentials(provenance, probe);
+    if let Some(peer_pid) = peer_creds.pid {
+        if live_command::is_managed_agent_process_tree(state, peer_pid, probe).await {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "agent_process_forbidden: managed agent processes cannot invoke session.turn_saved",
+            );
+        }
+    }
+    let req: SessionTurnSavedRequest = match serde_json::from_value(params) {
+        Ok(req) => req,
+        Err(error) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid session.turn_saved params: {error}"),
+            );
+        }
+    };
+    let session_id = req.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return failure(
+            request_id,
+            codes::INVALID_PARAMS,
+            "session.turn_saved requires non-empty sessionId",
+        );
+    }
+    let agent_id = match req
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(aid) => Some(aid.to_string()),
+        None => Sessions::new(&state.store)
+            .find_by_session_id(&SessionId(session_id.clone()))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.agent_id),
+    };
+    let helper_id = req
+        .helper_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let query = crate::daemon::pact_history::TurnSavedQuery {
+        helper_id: helper_id.clone(),
+        turn_id: req.turn_id,
+        step: req.step,
+        step_id: req.step_id,
+        client_message_id: req.client_message_id,
+    };
+    let Some(resolved_agent_id) = agent_id else {
+        let missing_turn_id = query
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none();
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "status": if missing_turn_id { "unknown" } else { "not_found" },
+                "saved": false,
+                "source": "none",
+                "reason": if missing_turn_id { "missing_turn_id" } else { "no_recording" },
+                "sessionId": session_id,
+                "agentId": Value::Null,
+                "helperId": helper_id,
+                "turnId": query.turn_id,
+                "expectedPieces": Value::Null,
+                "recordedPieces": Value::Null,
+                "missingPieces": [],
+                "step": query.step,
+                "contiguousFinishedStep": Value::Null,
+                "finalizedAt": Value::Null,
+            }),
+        );
+    };
+
+    let result = crate::daemon::pact_history::check_pact_turn_saved(
+        std::path::Path::new(state.nexus_home()),
+        &resolved_agent_id,
+        &session_id,
+        &query,
+    )
+    .await;
+
+    DaemonIpcResponse::success(
+        request_id,
+        json!({
+            "status": result.status,
+            "saved": result.saved,
+            "source": result.source,
+            "reason": result.reason,
+            "sessionId": session_id,
+            "agentId": resolved_agent_id,
+            "helperId": helper_id,
+            "turnId": result.turn_id,
+            "expectedPieces": result.expected_pieces,
+            "recordedPieces": result.recorded_pieces,
+            "missingPieces": result.missing_pieces,
+            "step": result.step,
+            "contiguousFinishedStep": result.contiguous_finished_step,
+            "finalizedAt": result.finalized_at,
+        }),
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -3784,13 +4735,14 @@ async fn handle_local_daemon_status_query(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
 ) -> DaemonIpcResponse {
-    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
-        .await
+    if !caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_service)
     {
         return failure(
             request_id,
             codes::UNAUTHORIZED,
-            "daemon status query requires local operator authority",
+            "daemon status query requires local human operator authority",
         );
     }
     let command_intents = CommandIntents::new(&state.store);
@@ -3855,6 +4807,8 @@ async fn handle_local_daemon_status_query(
             Vec::new()
         }
     };
+    let legacy_history_import_warning =
+        nexus_store::repos::thread_import::read_legacy_history_import_warning(&state.store).await;
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
         node_id,
@@ -3866,6 +4820,7 @@ async fn handle_local_daemon_status_query(
         startup_revive,
         memory,
         unlinked_agents,
+        legacy_history_import_warning,
     };
     match serde_json::to_value(snapshot) {
         Ok(value) => DaemonIpcResponse::success(request_id, value),
@@ -4031,7 +4986,38 @@ async fn resolve_registered_query_caller_with_session(
     state: &AppState,
     evidence: &DaemonIpcCaller,
 ) -> Result<(Caller, SessionRow), ContractError> {
-    resolve_registered_query(&state.store, state.identity.as_ref(), evidence).await
+    let (mut caller, session) =
+        resolve_registered_query(&state.store, state.identity.as_ref(), evidence).await?;
+    if caller.tier == Tier::System {
+        if let Some(agent_id) = caller.agent_id.as_ref().map(|a| a.0.as_str()) {
+            if !super::system_identities::system_identity_session_is_active(
+                &state.store,
+                agent_id,
+                &session.session_id.0,
+            )
+            .await
+            {
+                return Err(unauthorized(
+                    "system identity session has been revoked or retired",
+                ));
+            }
+            if super::system_identities::active_delegation_scope_for_agent(
+                state,
+                agent_id,
+                Some(&session.session_id.0),
+            )
+            .await
+            .as_deref()
+                == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
+            {
+                caller.access =
+                    Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS.to_string());
+            } else {
+                caller.access = None;
+            }
+        }
+    }
+    Ok((caller, session))
 }
 
 async fn handle_local_reply_target_query(
@@ -4489,7 +5475,7 @@ fn json_contract_error(error: serde_json::Error) -> ContractError {
     }
 }
 
-fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
+pub(crate) fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
     caller.device_authority.is_none()
         && caller.session_id.as_deref() == Some(LOCAL_OPERATOR_SESSION_ID)
         && matches!(
@@ -4499,6 +5485,17 @@ fn is_local_operator(caller: &DaemonIpcCaller) -> bool {
         && caller.client_key.is_none()
         && caller.kind == Kind::Human
         && caller.tier == Tier::Admin
+}
+
+/// True when `caller` carries server-stamped `system:full_operator` delegation (verified in
+/// `verify_request_process_identity` after stripping any wire-supplied `system:*` access value).
+pub(super) fn is_delegated_system_ipc_caller(caller: &DaemonIpcCaller) -> bool {
+    caller.device_authority.is_none()
+        && caller.locality == Locality::Local
+        && caller.tier == Tier::System
+        && caller.agent_id.is_some()
+        && caller.access.as_deref()
+            == Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS)
 }
 
 /// T-1234: session id of the Gateway's own service principal on daemon IPC.
@@ -4569,7 +5566,11 @@ async fn has_ipc_operator_authority(
 ) -> bool {
     match caller {
         None => false,
-        Some(caller) => operator_check(caller) || is_admin_agent_ipc_caller(state, caller).await,
+        Some(caller) => {
+            operator_check(caller)
+                || is_delegated_system_ipc_caller(caller)
+                || is_admin_agent_ipc_caller(state, caller).await
+        }
     }
 }
 
@@ -4818,6 +5819,7 @@ async fn handle_command(
             kind.clone(),
             params,
             idempotency_key,
+            Some(&request_id),
         )
         .await
         {
@@ -4959,7 +5961,9 @@ async fn command_row_for_acceptance(
     kind: String,
     mut params: Value,
     idempotency_key: Option<String>,
+    request_id: Option<&str>,
 ) -> Result<(NewCommandIntent, Option<String>, Option<String>), ContractError> {
+    preserve_action_trace_id(&kind, &mut params, request_id);
     if let Some(ref verified_prov) = verified_ctx.provenance {
         if matches!(
             kind.as_str(),
@@ -4979,6 +5983,9 @@ async fn command_row_for_acceptance(
             | nexus_store::command_kinds::harness::STEER
             | nexus_store::command_kinds::harness::INTERRUPT
             | nexus_store::command_kinds::harness::COMPACT
+            | nexus_store::command_kinds::harness::MODEL
+            | nexus_store::command_kinds::harness::CLEAR
+            | nexus_store::command_kinds::harness::SLASH_COMMAND
     ) {
         nexus_contracts::prompt::validate_expected_session(&params)?;
     }
@@ -5198,6 +6205,38 @@ fn is_gateway_delegated_peer_principal(_kind: &str, caller: &DaemonIpcCaller) ->
         && caller.locality == Locality::Trusted
         && caller.tier == Tier::Agent
         && caller.project == "default"
+}
+
+fn preserve_action_trace_id(kind: &str, params: &mut Value, request_id: Option<&str>) {
+    let is_action = nexus_contracts::NonMessageActionCode::from_command_kind(kind).is_some();
+    let from_params = nexus_contracts::extract_action_id_from_params(params);
+    let from_request_id = request_id
+        .map(str::trim)
+        .filter(|id| id.starts_with("tr_"))
+        .and_then(|id| id.split(':').next())
+        .and_then(|base| nexus_contracts::normalize_action_id(Some(base)));
+    let single_id = match from_params.or(from_request_id) {
+        Some(id) => id,
+        None if is_action => nexus_common::new_trace_id(),
+        None => return,
+    };
+    if let Some(obj) = params.as_object_mut() {
+        if is_action
+            && obj
+                .get("actionId")
+                .and_then(Value::as_str)
+                .is_none_or(|s| nexus_contracts::normalize_action_id(Some(s)).is_none())
+        {
+            obj.insert("actionId".to_string(), Value::String(single_id.clone()));
+        }
+        if obj
+            .get("traceId")
+            .and_then(Value::as_str)
+            .is_none_or(|s| nexus_contracts::normalize_action_id(Some(s)).is_none())
+        {
+            obj.insert("traceId".to_string(), Value::String(single_id));
+        }
+    }
 }
 
 fn command_row(
@@ -5752,7 +6791,7 @@ fn store_failure(request_id: String, error: ContractError) -> DaemonIpcResponse 
     )
 }
 
-fn failure(request_id: String, code: i32, message: impl Into<String>) -> DaemonIpcResponse {
+pub(crate) fn failure(request_id: String, code: i32, message: impl Into<String>) -> DaemonIpcResponse {
     DaemonIpcResponse::failure(
         request_id,
         RpcError {
@@ -5781,6 +6820,7 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
     matches!(
         operation,
         "local.operator.token"
+            | "local.send.originProof"
             | "local.caller.resolve"
             | "local.sessionQueue.read"
             | "local.system.list"
@@ -5790,11 +6830,34 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "plugin.db.query"
             | "plugin.db.execute"
             | "plugin.db.tables"
+            | "lens.store.read"
+            | "lens.store.receipt"
+            | "lens.store.changes"
             | "plugin.list"
             | "plugin.lifecycle_states"
             | "plugin.mcp.list_tools"
             | "status"
             | "agents"
+            | "agents.roster"
+            | "questions.pending"
+            | "session.history"
+            | "session.history.block"
+            | "session.turn_saved"
+            | "channels.list"
+            | "thread.history"
+            | "dm.history"
+            | "dm.recency"
+            | "messages.read"
+            | "messages.search"
+            | "thread.metadata.get"
+            | "topics"
+            | "thread.members"
+            | "jobs.list"
+            | "jobs.get"
+            | "jobs.runs"
+            | "daemon.memory"
+            | "local.daemon.storeStatus"
+            | "local.settings.agentMemory.getAgent"
             | "history"
             | "read"
             | "threads"
@@ -6099,5 +7162,36 @@ mod ipc_log_summary_tests {
             std::time::Duration::from_millis(0),
             budget,
         ));
+    }
+
+    #[test]
+    fn preserve_action_trace_id_reuses_caller_or_ipc_trace_id() {
+        let mut explicit = json!({ "name": "agent", "actionId": "tr_explicit_1" });
+        preserve_action_trace_id(
+            nexus_store::command_kinds::harness::INTERRUPT,
+            &mut explicit,
+            Some("tr_different:abcd1234"),
+        );
+        assert_eq!(explicit["actionId"], "tr_explicit_1");
+        assert_eq!(explicit["traceId"], "tr_explicit_1");
+
+        let mut from_ipc = json!({ "name": "agent" });
+        preserve_action_trace_id(
+            nexus_store::command_kinds::harness::STEER,
+            &mut from_ipc,
+            Some("tr_from_ipc_2:12345678"),
+        );
+        assert_eq!(from_ipc["actionId"], "tr_from_ipc_2");
+        assert_eq!(from_ipc["traceId"], "tr_from_ipc_2");
+
+        let mut generated = json!({ "name": "agent", "commandName": "status" });
+        preserve_action_trace_id(
+            nexus_store::command_kinds::harness::SLASH_COMMAND,
+            &mut generated,
+            Some("req_plain"),
+        );
+        let action_id = generated["actionId"].as_str().unwrap();
+        assert!(action_id.starts_with("tr_"));
+        assert_eq!(generated["traceId"], action_id);
     }
 }

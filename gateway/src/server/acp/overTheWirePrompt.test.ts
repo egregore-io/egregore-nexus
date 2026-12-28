@@ -66,6 +66,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
         {
           id: "owner-remote",
           name: "owner",
+          project: "default",
           kind: Kind.Human,
           tier: Tier.Admin,
           locality: Locality.External,
@@ -79,6 +80,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
         {
           id: "owner-local-passkey",
           name: "owner",
+          project: "default",
           kind: Kind.Human,
           tier: Tier.Admin,
           locality: Locality.Local,
@@ -92,6 +94,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
         {
           id: "local-op",
           name: "owner",
+          project: "default",
           kind: Kind.Human,
           tier: Tier.Admin,
           locality: Locality.Local,
@@ -117,6 +120,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
       caller: {
         id: "phone",
         name: "owner",
+        project: "default",
         kind: Kind.Human,
         tier: Tier.Admin,
         locality: Locality.External,
@@ -138,7 +142,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
       admission: "submitted",
     });
     expect(fake.sent.map((m) => m.method)).toEqual(["initialize", "session/prompt"]);
-    expect((fake.sent[1].params as Record<string, unknown>)._meta).toEqual({
+    expect((fake.sent[1]!.params as Record<string, unknown>)._meta).toEqual({
       nexus: { clientMessageId: "cm_phone_1" },
     });
     expect(fake.closed.value).toBe(true);
@@ -163,6 +167,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
       caller: {
         id: "phone",
         name: "owner",
+        project: "default",
         kind: Kind.Human,
         tier: Tier.Admin,
         locality: Locality.External,
@@ -180,6 +185,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
     const caller = {
       id: "phone",
       name: "owner",
+      project: "default",
       kind: Kind.Human,
       tier: Tier.Admin,
       locality: Locality.External,
@@ -275,11 +281,13 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
           operation: "session.prompt",
           peerNode: "phone-node",
           linkGeneration: 1,
+          linkMode: "owner",
           target: { agentId: "a_triage", sessionId: "s_triage", runtimeId: "s_triage" },
           caller: {
             id: "peer:phone-node",
             sessionId: "peer:phone-node",
             name: "owner@phone-node",
+            project: "default",
             kind: Kind.Human,
             tier: Tier.Agent,
             locality: Locality.Trusted,
@@ -316,11 +324,13 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
             operation: "session.prompt",
             peerNode: "phone-node",
             linkGeneration: 1,
+            linkMode: "owner",
             target: { agentId: "a_triage", sessionId: "s_triage", runtimeId: "s_triage" },
             caller: {
               id: "peer:phone-node",
               sessionId: "peer:phone-node",
               name: "owner@phone-node",
+              project: "default",
               kind: Kind.Human,
               tier: Tier.Agent,
               locality: Locality.Trusted,
@@ -384,6 +394,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
               operation: "session.prompt",
               peerNode: "phone-node",
               linkGeneration: 1,
+              linkMode: "owner",
               target: {
                 agentId: target.agentId,
                 sessionId: target.sessionId,
@@ -393,6 +404,7 @@ describe("over-the-wire Gateway prompts via acp_channel::open", () => {
                 id: "peer:phone-node",
                 sessionId: "peer:phone-node",
                 name: "owner@phone-node",
+                project: "default",
                 kind: Kind.Human,
                 tier: Tier.Agent,
                 locality: Locality.Trusted,

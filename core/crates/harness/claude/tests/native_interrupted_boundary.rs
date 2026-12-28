@@ -68,3 +68,58 @@ fn interruption_text_or_partial_structure_alone_is_not_a_boundary() {
         .and_then(|r| r.boundary)
         .is_none());
 }
+
+#[test]
+fn recorded_task_notification_user_row_parses_as_input_while_harness_row_stays_link() {
+    use nexus_harness_claude::native::turn_observation::{
+        parse_native_turn_record, ClaudeNativeTurnRecordKind,
+    };
+
+    let task_notification_root = json!({
+        "parentUuid": "2bddfcdd-8a29-4451-abf5-d2fd67d7d835",
+        "isSidechain": false,
+        "promptId": "d40f6144-6696-45ae-964e-07870f238598",
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": "<task-notification>\n<task-id>bzohw8iic</task-id>\n<status>completed</status>\n</task-notification>"
+        },
+        "uuid": "1879e164-6af2-4e9c-9a00-b9520790a1db",
+        "timestamp": "2026-12-25T19:25:59.118Z",
+        "origin": {"kind": "task-notification", "producer": "session-task"},
+        "promptSource": "system",
+        "rowSource": "recorded",
+        "turnOrigin": "task_notification",
+        "turnPromptId": "d40f6144-6696-45ae-964e-07870f238598",
+        "sessionId": "f84ed695-df63-4fc1-b22a-49203cfbd12d"
+    });
+    let parsed = parse_native_turn_record(&task_notification_root).expect("recorded root parses");
+    assert_eq!(
+        parsed.kind,
+        ClaudeNativeTurnRecordKind::Input {
+            prompt_id: "d40f6144-6696-45ae-964e-07870f238598".into()
+        }
+    );
+
+    // Non-interruption harness/other rowSource values must remain Link, never Input.
+    let mut harness_user = task_notification_root.clone();
+    harness_user["rowSource"] = json!("harness");
+    assert_eq!(
+        parse_native_turn_record(&harness_user).expect("harness user parses").kind,
+        ClaudeNativeTurnRecordKind::Link
+    );
+
+    let mut forged_source = task_notification_root.clone();
+    forged_source["rowSource"] = json!("user");
+    assert_eq!(
+        parse_native_turn_record(&forged_source).expect("forged user parses").kind,
+        ClaudeNativeTurnRecordKind::Link
+    );
+
+    let mut meta_recorded = task_notification_root;
+    meta_recorded["isMeta"] = json!(true);
+    assert_eq!(
+        parse_native_turn_record(&meta_recorded).expect("meta recorded parses").kind,
+        ClaudeNativeTurnRecordKind::Link
+    );
+}

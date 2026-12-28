@@ -7,8 +7,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 use nexus_common::now;
 use nexus_contracts::{codes, ContractError};
@@ -18,6 +19,7 @@ use nexus_store::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::daemon::plugin_calls::{Ended, PluginCall};
 use crate::daemon::plugin_runtime::PluginWorkerPool;
 use crate::cli::plugin_registry::{
     activate_declared_command_shims, atomic_copy_verified_file, atomic_write_0600,
@@ -189,12 +191,27 @@ pub struct PluginManager {
     /// Monotonically incremented whenever `publish_snapshot` updates the live active plugin set
     /// so managed subprocess supervisors can observe capability DB token rotations immediately.
     lifecycle_generation: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Signals as soon as the `proxy.routing` plugin completes its own boot migration so the
+    /// proxy supervisor can spawn immediately without waiting for unrelated plugins.
+    proxy_routing_token_ready: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Token issued to the `proxy.routing` plugin during `boot_reconcile()` before the final
+    /// snapshot is published; cleared when `publish_snapshot()` installs the full active set.
+    early_proxy_routing_token: RwLock<Option<String>>,
     /// Atomic retirement hook for the legacy standalone memory service invoked in the same step
     /// as enabling & migrating a plugin that provides `memory__` `mcp.tools` (T-1923 Slice 2).
     legacy_memory_retirer: RwLock<Arc<dyn Fn(&Path) -> Result<bool, String> + Send + Sync>>,
     /// Optional Gateway stream publisher for pushing `mcp_hub.changed` (`scope: "tools"`) when
     /// enabled `mcp.tools` plugins change so Gateway/Lens never poll (T-1923).
     gateway_stream: RwLock<Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>>,
+    follower: RwLock<Option<Weak<dyn PluginsFollower>>>,
+}
+
+/// Has to keep up with which plugins are switched on.
+#[async_trait::async_trait]
+pub(crate) trait PluginsFollower: Send + Sync {
+    /// Called before the change is reported as done, also after one that failed. Gives back the
+    /// plugins that cannot be told of messages, and why.
+    async fn plugins_changed(&self) -> Vec<(String, String)>;
 }
 
 impl PluginManager {
@@ -219,6 +236,7 @@ impl PluginManager {
     ) -> Arc<Self> {
         let (boot_migrations_tx, _rx) = tokio::sync::watch::channel(true);
         let (lifecycle_gen_tx, _gen_rx) = tokio::sync::watch::channel(0u64);
+        let (proxy_token_tx, _proxy_rx) = tokio::sync::watch::channel(false);
         Arc::new(Self {
             nexus_home: nexus_home.into(),
             plugin_db,
@@ -229,10 +247,13 @@ impl PluginManager {
             boot_migrations_ready: Arc::new(boot_migrations_tx),
             boot_migration_wait_timeout: RwLock::new(std::time::Duration::from_secs(30)),
             lifecycle_generation: Arc::new(lifecycle_gen_tx),
+            proxy_routing_token_ready: Arc::new(proxy_token_tx),
+            early_proxy_routing_token: RwLock::new(None),
             legacy_memory_retirer: RwLock::new(Arc::new(|home: &Path| {
                 crate::pact_memory_service::retire_for_home(home)
             })),
             gateway_stream: RwLock::new(None),
+            follower: RwLock::new(None),
         })
     }
 
@@ -278,7 +299,32 @@ impl PluginManager {
     /// dispatches wait until post-IPC `boot_reconcile()` finishes migrating unmigrated storage
     /// plugins (independent of `NEXUS_PROXY_ENABLED`).
     pub fn arm_boot_migration_barrier(&self) {
+        *self
+            .early_proxy_routing_token
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.proxy_routing_token_ready.send_replace(false);
         self.boot_migrations_ready.send_replace(false);
+    }
+
+    /// Subscribe to boot migration barrier settlement (`true` once `boot_reconcile()` finishes).
+    pub fn subscribe_boot_migrations_ready(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.boot_migrations_ready.subscribe()
+    }
+
+    /// Subscribe to early `proxy.routing` token readiness during boot reconciliation.
+    pub fn subscribe_proxy_routing_token_ready(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.proxy_routing_token_ready.subscribe()
+    }
+
+    /// Publish the `proxy.routing` plugin DB token as soon as its own migration finishes so the
+    /// proxy supervisor does not wait for unrelated plugins or spawn without a token.
+    pub fn publish_early_proxy_routing_token(&self, token: String) {
+        *self
+            .early_proxy_routing_token
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = Some(token);
+        self.proxy_routing_token_ready.send_replace(true);
     }
 
     /// Signal that post-IPC plugin storage migrations have settled so waiting launches, revives,
@@ -420,6 +466,68 @@ impl PluginManager {
         &self.nexus_home
     }
 
+    /// From now on every change of the plugins is finished only when `follower` knows of it.
+    pub(crate) fn set_follower(&self, follower: Weak<dyn PluginsFollower>) {
+        *self.follower.write().unwrap_or_else(|p| p.into_inner()) = Some(follower);
+    }
+
+    /// Makes one change of the plugins at a time. Gives back as well what the follower says.
+    async fn change_and_follow<T>(
+        &self,
+        change: impl Future<Output = T>,
+    ) -> (T, Vec<(String, String)>) {
+        let _guard = self.lifecycle_lock.lock().await;
+        let result = Box::pin(change).await;
+        let follower = self
+            .follower
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let deaf = match follower {
+            Some(follower) => follower.plugins_changed().await,
+            None => Vec::new(),
+        };
+        (result, deaf)
+    }
+
+    async fn change<T>(&self, change: impl Future<Output = T>) -> T {
+        self.change_and_follow(change).await.0
+    }
+
+    /// A change after which this plugin is switched on. If it cannot be told of messages, it is
+    /// switched off again, so that a restart does not turn that into half a plugin.
+    async fn switch_on(
+        &self,
+        plugin_id: &str,
+        nexus_bin: &Path,
+        change: impl Future<Output = Result<PluginRecord, ContractError>>,
+    ) -> Result<PluginRecord, ContractError> {
+        let (result, deaf) = self.change_and_follow(change).await;
+        let record = result?;
+        let Some((_, reason)) = deaf.into_iter().find(|(plugin, _)| plugin == plugin_id) else {
+            return Ok(record);
+        };
+        let off = self
+            .change(self.disable_plugin_locked(plugin_id, nexus_bin))
+            .await;
+        Err(err_internal(match off {
+            Ok(_) => format!(
+                "plugin '{plugin_id}' stays switched off: {reason}. Try again with `nexus plugins \
+                 enable {plugin_id}`"
+            ),
+            Err(error) => format!(
+                "plugin '{plugin_id}' is not told of messages: {reason}. It could not be switched \
+                 off again either: {}",
+                error.message
+            ),
+        }))
+    }
+
+    pub(crate) fn plugin_db(&self) -> Option<&Arc<PluginDbEngine>> {
+        self.plugin_db.as_ref()
+    }
+
     /// O(1) read of live extension point bindings sorted by `(order, plugin_id)`.
     /// Returns an empty slice-like `Vec` immediately when zero plugins bind `point`.
     pub fn bindings_for(&self, point: ExtensionPointKind) -> Vec<ResolvedExtensionBinding> {
@@ -479,8 +587,23 @@ impl PluginManager {
     /// if any (deterministic by ascending plugin id). Neutral capability lookup so core never
     /// hardcodes plugin IDs.
     pub fn db_token_for_capability(&self, capability: &str) -> Option<String> {
-        self.active_plugin_for_capability(capability)
-            .and_then(|(_, tok)| tok)
+        let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(tok) = snap
+            .active
+            .values()
+            .find(|entry| entry.manifest.capabilities.iter().any(|c| c == capability))
+            .and_then(|entry| entry.db_token.clone())
+        {
+            return Some(tok);
+        }
+        if capability == "proxy.routing" {
+            return self
+                .early_proxy_routing_token
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+        }
+        None
     }
 
     /// Return `(plugin_id, db_token)` for the active enabled plugin declaring `capability`,
@@ -528,6 +651,69 @@ impl PluginManager {
     pub fn derived_grants(&self) -> Vec<DerivedStorageGrant> {
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
         snap.derived_grants.clone()
+    }
+
+    /// What each plugin that is switched on publishes of its data.
+    pub(crate) fn exports(&self) -> Vec<(String, std::collections::BTreeSet<String>)> {
+        let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        snap.active
+            .values()
+            .map(|plugin| {
+                let storage = plugin.manifest.storage.iter();
+                let names = storage.flat_map(|storage| &storage.exports);
+                (
+                    plugin.id.clone(),
+                    names.map(|export| export.name.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The plugins this one names as its dependencies.
+    pub(crate) fn dependencies_of(&self, plugin_id: &str) -> Vec<String> {
+        let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        let plugin = snap.active.get(plugin_id).into_iter();
+        plugin
+            .flat_map(|plugin| &plugin.manifest.dependencies)
+            .map(|dependency| dependency.plugin.clone())
+            .collect()
+    }
+
+    /// True when the enabled plugin lists `"proxy"` or `"egregore.proxy"` in its manifest
+    /// `dependencies`, or declares capability `"proxy.routing"` itself.
+    pub(crate) fn plugin_depends_on_proxy(&self, plugin_id: &str) -> bool {
+        let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = snap.active.get(plugin_id) else {
+            return false;
+        };
+        entry
+            .manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "proxy.routing")
+            || entry
+                .manifest
+                .dependencies
+                .iter()
+                .any(|d| d.plugin == "proxy" || d.plugin == "egregore.proxy")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_active_plugins(
+        &self,
+        active: BTreeMap<String, ActivePluginRuntime>,
+    ) {
+        self.publish_snapshot_inner(
+            active,
+            GrantDerivationResult {
+                grants: Vec::new(),
+                denials: Vec::new(),
+                per_consumer: HashMap::new(),
+            },
+            None,
+            None,
+            false,
+        );
     }
 
     pub fn denied_grants(&self) -> Vec<DeniedStorageGrant> {
@@ -631,7 +817,7 @@ impl PluginManager {
     /// Must be invoked AFTER `daemon-ipc` is bound so migration hooks can execute `plugin.db.*`
     /// and `plugin.legacy.export_*` over the live Unix socket.
     pub async fn boot_reconcile(&self) -> Result<BootReconcileReport, ContractError> {
-        self.boot_reconcile_with_options(true).await
+        self.change(self.boot_reconcile_with_options(true)).await
     }
 
     /// Pre-IPC boot reconciliation used during early `AppState` boot before `daemon-ipc` binds:
@@ -640,14 +826,14 @@ impl PluginManager {
     pub async fn boot_reconcile_without_migrations(
         &self,
     ) -> Result<BootReconcileReport, ContractError> {
-        self.boot_reconcile_with_options(false).await
+        self.change(self.boot_reconcile_with_options(false))
+            .await
     }
 
     async fn boot_reconcile_with_options(
         &self,
         run_migrations: bool,
     ) -> Result<BootReconcileReport, ContractError> {
-        let _guard = self.lifecycle_lock.lock().await;
         let registry = load_registry(&self.nexus_home)?;
         let enabled_records: Vec<PluginRecord> = registry
             .plugins
@@ -928,7 +1114,7 @@ impl PluginManager {
                                     ("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()),
                                     ("NEXUS_PLUGIN_PREFIX", prefix_owned.as_str()),
                                 ];
-                                run_lifecycle_hook_with_env(
+                                call_lifecycle_hook(
                                     &hook_bin,
                                     &hook_args,
                                     &home,
@@ -1059,6 +1245,13 @@ impl PluginManager {
             }
 
             register_retention_tables(&self.retention_registry, &rec.manifest);
+            if run_migrations
+                && rec.manifest.capabilities.iter().any(|c| c == "proxy.routing")
+            {
+                if let Some(ref tok) = active_entry.db_token {
+                    self.publish_early_proxy_routing_token(tok.clone());
+                }
+            }
             next_active.insert(rec.id.clone(), active_entry);
             report.loaded_plugins.push(rec.id.clone());
         }
@@ -1146,7 +1339,16 @@ impl PluginManager {
         yes: bool,
         nexus_bin: &Path,
     ) -> Result<PluginRecord, ContractError> {
-        let _guard = self.lifecycle_lock.lock().await;
+        let change = self.enable_plugin_locked(plugin_id, yes, nexus_bin);
+        self.switch_on(plugin_id, nexus_bin, change).await
+    }
+
+    async fn enable_plugin_locked(
+        &self,
+        plugin_id: &str,
+        yes: bool,
+        nexus_bin: &Path,
+    ) -> Result<PluginRecord, ContractError> {
         let mut registry = load_registry(&self.nexus_home)?;
         let record = registry
             .plugins
@@ -1191,7 +1393,7 @@ impl PluginManager {
                                     ("NEXUS_PLUGIN_DB_TOKEN", tok.as_str()),
                                     ("NEXUS_PLUGIN_PREFIX", prefix_owned.as_str()),
                                 ];
-                                run_lifecycle_hook_with_env(
+                                call_lifecycle_hook(
                                     &hook_bin,
                                     &hook_args,
                                     &home,
@@ -1350,7 +1552,7 @@ impl PluginManager {
                 if !tok_owned.is_empty() {
                     env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                 }
-                run_lifecycle_hook_with_env(
+                call_lifecycle_hook(
                     &hook_bin,
                     &hook_args,
                     &home,
@@ -1519,8 +1721,8 @@ impl PluginManager {
         plugin_id: &str,
         nexus_bin: &Path,
     ) -> Result<PluginRecord, ContractError> {
-        let _guard = self.lifecycle_lock.lock().await;
-        self.disable_plugin_locked(plugin_id, nexus_bin).await
+        self.change(self.disable_plugin_locked(plugin_id, nexus_bin))
+            .await
     }
 
     async fn disable_plugin_locked(
@@ -1607,7 +1809,7 @@ impl PluginManager {
                     if !tok_owned.is_empty() {
                         env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                     }
-                    run_lifecycle_hook_with_env(&bin_path, &hook_args, &home, &nbin, &[], &env_pairs)
+                    call_lifecycle_hook(&bin_path, &hook_args, &home, &nbin, &[], &env_pairs)
                 })
                 .await;
             }
@@ -1648,7 +1850,19 @@ impl PluginManager {
         yes: bool,
         nexus_bin: &Path,
     ) -> Result<PluginRecord, ContractError> {
-        let _guard = self.lifecycle_lock.lock().await;
+        let change =
+            self.upgrade_plugin_locked(plugin_id, source, expected_sha256, yes, nexus_bin);
+        self.switch_on(plugin_id, nexus_bin, change).await
+    }
+
+    async fn upgrade_plugin_locked(
+        &self,
+        plugin_id: &str,
+        source: &str,
+        expected_sha256: Option<&str>,
+        yes: bool,
+        nexus_bin: &Path,
+    ) -> Result<PluginRecord, ContractError> {
         let mut registry = load_registry(&self.nexus_home)?;
         let old_record = registry
             .plugins
@@ -1839,7 +2053,7 @@ impl PluginManager {
                         if !tok_owned.is_empty() {
                             env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                         }
-                        run_lifecycle_hook_with_env(
+                        call_lifecycle_hook(
                             &hook_bin,
                             &hook_args,
                             &home,
@@ -1939,6 +2153,10 @@ impl PluginManager {
                     installed_at: old_record.installed_at,
                     updated_at: now(),
                     last_failure: None,
+                    origin: Some(crate::cli::plugin_registry::PLUGIN_ORIGIN_USER.to_string()),
+                    origin_note: None,
+                    bundled_manifest_digest: None,
+                    refresh_warning: None,
                     manifest: new_manifest.clone(),
                 };
                 registry
@@ -2050,7 +2268,16 @@ impl PluginManager {
         purge_data: bool,
         nexus_bin: &Path,
     ) -> Result<PluginRecord, ContractError> {
-        let _guard = self.lifecycle_lock.lock().await;
+        self.change(self.remove_plugin_locked(plugin_id, purge_data, nexus_bin))
+            .await
+    }
+
+    async fn remove_plugin_locked(
+        &self,
+        plugin_id: &str,
+        purge_data: bool,
+        nexus_bin: &Path,
+    ) -> Result<PluginRecord, ContractError> {
         let mut registry = load_registry(&self.nexus_home)?;
         let record = registry
             .plugins
@@ -2071,7 +2298,7 @@ impl PluginManager {
                 let nbin = nexus_bin.to_path_buf();
                 let pid_owned = plugin_id.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    run_lifecycle_hook_with_env(
+                    call_lifecycle_hook(
                         &staged_bin,
                         &hook_args,
                         &home,
@@ -2291,6 +2518,31 @@ impl PluginManager {
                         effective_timeout_ms: b.timeout_ms.min(ceiling),
                     });
             }
+            for hook in &entry.manifest.hooks {
+                let Some(point) = ExtensionPointKind::for_hook(&hook.hook) else {
+                    continue;
+                };
+                dispatch
+                    .entry(point)
+                    .or_default()
+                    .push(ResolvedExtensionBinding {
+                        plugin_id: pid.clone(),
+                        plugin_display_name: display_name.clone(),
+                        binary_path: entry.binary_path.clone(),
+                        binding: PluginExtensionPointBinding {
+                            point,
+                            rpc: hook.rpc.clone(),
+                            transport: hook.transport,
+                            order: 0,
+                            timeout_ms: hook.timeout_ms,
+                            fail_mode: PluginFailMode::Open,
+                            tool_prefix: None,
+                        },
+                        effective_timeout_ms: hook
+                            .timeout_ms
+                            .min(point.default_timeout_ceiling_ms()),
+                    });
+            }
             for st in &entry.manifest.lifecycle_states {
                 lifecycle_states.insert(
                     st.name.clone(),
@@ -2371,6 +2623,12 @@ impl PluginManager {
             denied_grants: grants.denials,
             failed_boot_plugins,
         };
+        // Clear the temporary early token only AFTER the final snapshot is installed
+        // (while still holding `snap`) so concurrent readers never see a transient None gap.
+        *self
+            .early_proxy_routing_token
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = None;
         drop(snap);
         self.lifecycle_generation
             .send_modify(|g| *g = g.wrapping_add(1));
@@ -2569,6 +2827,34 @@ fn check_dependencies_satisfied(
     Ok(())
 }
 
+/// Runs a program of the plugin at a point of its own life, with a line in the log.
+fn call_lifecycle_hook(
+    binary: &Path,
+    hook_args: &[String],
+    nexus_home: &Path,
+    nexus_bin: &Path,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<(), ContractError> {
+    if hook_args.is_empty() {
+        return Ok(());
+    }
+    let env = |name: &str| {
+        let found = extra_env.iter().find(|(key, _)| *key == name);
+        found.map_or("", |(_, value)| *value)
+    };
+    let rpc = hook_args.join(" ");
+    let call = PluginCall::new(env("NEXUS_PLUGIN_ID"), env("NEXUS_PLUGIN_PHASE"), &rpc);
+    let result = run_lifecycle_hook_with_env(
+        binary, hook_args, nexus_home, nexus_bin, extra_args, extra_env,
+    );
+    match &result {
+        Ok(()) => call.ended(Ended::Done, "ok"),
+        Err(_) => call.ended(Ended::Failed, "error"),
+    }
+    result
+}
+
 /// Detect dependency cycles across the candidate active plugin graph using 3-color DFS.
 fn check_dependency_graph_acyclic(
     active: &BTreeMap<String, ActivePluginRuntime>,
@@ -2608,6 +2894,22 @@ fn check_dependency_graph_acyclic(
         dfs(id.as_str(), active, &mut visiting, &mut visited)?;
     }
     Ok(())
+}
+
+/// The plugins that are switched on and name this hook.
+pub(crate) fn listeners_in_registry(
+    nexus_home: &Path,
+    hook: &str,
+) -> Result<Vec<String>, ContractError> {
+    let plugins = load_registry(nexus_home)?.plugins;
+    Ok(plugins
+        .into_values()
+        .filter(|record| {
+            record.state == PluginState::Enabled
+                && record.manifest.hooks.iter().any(|named| named.hook == hook)
+        })
+        .map(|record| record.id)
+        .collect())
 }
 
 /// Lens-style automatic storage interop grant derivation (`exports` ∩ `consumes`).

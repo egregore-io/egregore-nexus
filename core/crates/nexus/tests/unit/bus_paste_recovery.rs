@@ -451,7 +451,11 @@ async fn failed_notice_stays_owed_and_retry_deduplicates_without_terminal_input(
     let fixture =
         ShutdownModelFixture::new(Arc::new(crate::daemon::app::WsSink::new(16, None))).await;
     let store = fixture.state.store.clone();
-    let reporter = PasteRecoveryReporter::new(store.clone(), fixture.state.bus.clone());
+    let reporter = PasteRecoveryReporter::new(
+        store.clone(),
+        fixture.state.bus.clone(),
+        Some("triage".into()),
+    );
     let attempt = BusPasteAttempt {
         recipient: SessionId("s_shutdown".into()),
         message_ids: vec![nexus_contracts::MessageId("m_notice_owned".into())],
@@ -519,7 +523,11 @@ async fn failed_notice_stays_owed_and_retry_deduplicates_without_terminal_input(
     };
     let before = count().await;
     assert_eq!(before, 1);
-    let resumed = PasteRecoveryReporter::new(store.clone(), fixture.state.bus.clone());
+    let resumed = PasteRecoveryReporter::new(
+        store.clone(),
+        fixture.state.bus.clone(),
+        Some("triage".into()),
+    );
     resumed.flush_notices().await;
     assert!(repo.notices(nexus_common::now()).await.unwrap().is_empty());
     assert_eq!(count().await, before);
@@ -527,6 +535,64 @@ async fn failed_notice_stays_owed_and_retry_deduplicates_without_terminal_input(
         repo.claim(claim).await.is_err(),
         "notice retry never renews Enter authority"
     );
+}
+
+#[tokio::test]
+async fn unset_notice_target_falls_back_to_agent_owner_or_local_operator() {
+    use crate::daemon::bus_paste_recovery::PasteRecoveryReporter;
+    use nexus_store::repos::bus_paste_recovery::BusPasteRecoveries;
+    let fixture =
+        ShutdownModelFixture::new(Arc::new(crate::daemon::app::WsSink::new(16, None))).await;
+    let store = fixture.state.store.clone();
+    // Register local operator session so default fallback (`None` target) delivers cleanly.
+    fixture
+        .state
+        .identity
+        .register(
+            serde_json::from_value(serde_json::json!({
+                "name":"operator","harness":"other","harnessSessionId":"native_fallback_operator",
+                "project":"default","clientKey":"fixture_only_op","tier":"admin","kind":"human"
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let reporter = PasteRecoveryReporter::new(store.clone(), fixture.state.bus.clone(), None);
+    let attempt = BusPasteAttempt {
+        recipient: SessionId("s_shutdown".into()),
+        message_ids: vec![nexus_contracts::MessageId("m_notice_fallback".into())],
+        owner: "pty_notice_fallback".into(),
+        human_sequence: 7,
+        cols: 120,
+        rows: 38,
+        at_ms: nexus_common::now(),
+    };
+    reporter.claim(&attempt).await.unwrap();
+    reporter
+        .outcome(&attempt, BusPasteOutcome::Uncertain)
+        .await
+        .unwrap();
+    reporter.flush_notices().await;
+
+    let repo = BusPasteRecoveries::new(&store);
+    assert!(
+        repo.notices(nexus_common::now()).await.unwrap().is_empty(),
+        "unset paste_recovery_notice_target must fall back to agent owner / operator instead of silently dropping notices"
+    );
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT to_name FROM messages WHERE from_name='daemon-paste-recovery'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows
+        .next()
+        .await
+        .unwrap()
+        .expect("fallback paste recovery notice must be persisted");
+    assert_eq!(row.get::<String>(0).unwrap(), "operator");
 }
 
 pub(super) async fn no_early_enter(strategy: TuiSubmitStrategy) {

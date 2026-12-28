@@ -316,6 +316,7 @@ async fn real_hub_to_daemon_plugin_mcp_list_and_call_gate() {
             fail_mode: PluginFailMode::Open,
             tool_prefix: Some("demo__".into()),
         }],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec![],

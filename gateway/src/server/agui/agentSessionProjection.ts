@@ -492,10 +492,11 @@ function parseSnapshotEvents(
         Boolean(item && typeof item === "object" && typeof (item as MaterializedRow).turnId === "string"),
     );
     events = mapRows(sessionName, rows);
+    if (historyTurns !== undefined && historyTurns > 0 && events.length > historyTurns) {
+      return events.slice(events.length - historyTurns);
+    }
   }
-  if (historyTurns !== undefined && historyTurns > 0 && events.length > historyTurns) {
-    return events.slice(events.length - historyTurns);
-  }
+  // `events` holds one turn, however many answers it has.
   return events;
 }
 
@@ -533,8 +534,20 @@ function parseSnapshotWsEvents(sessionId: string, snapshot: StreamLiveSnapshot):
 const MAX_ACCUMULATED_TURN_TEXT_CHARS = 16_384;
 const MAX_TRACKED_LIVE_SESSIONS = 1_024;
 
+/** One answer of the turn, under the id it was given out with first. */
+interface LiveAnswer {
+  itemId: string;
+  text: string;
+  aliases: string[];
+  createdAt: number | null;
+  firstSeq: number;
+}
+
 interface LiveTurnBuffer {
   text: string;
+  answers: LiveAnswer[];
+  /** Answers of the last written snapshot: a later copy may still add its own ids to them. */
+  written: LiveAnswer[];
   firstTextCreatedAt: number | null;
   daemonEpoch: string;
   lastTextSeq: number;
@@ -587,7 +600,7 @@ export function recordAgentSessionLiveEventSnapshot(
       const oldest = liveTurnBuffers.keys().next().value;
       if (oldest !== undefined) liveTurnBuffers.delete(oldest);
     }
-    buf = { text: "", firstTextCreatedAt: null, daemonEpoch: epoch, lastTextSeq: 0, lastSnapshotSeq: 0 };
+    buf = { text: "", answers: [], written: [], firstTextCreatedAt: null, daemonEpoch: epoch, lastTextSeq: 0, lastSnapshotSeq: 0 };
     liveTurnBuffers.set(sessionId, buf);
   }
 
@@ -607,6 +620,11 @@ export function recordAgentSessionLiveEventSnapshot(
         buf.firstTextCreatedAt = Math.floor(parsedCreatedAt);
       }
     }
+    const rawItemId = data.itemId ?? data.item_id;
+    const itemId = typeof rawItemId === "string" ? rawItemId.trim() : "";
+    const aliases = Array.isArray(data.aliases)
+      ? data.aliases.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
     const chunk = typeof data.text === "string"
       ? data.text
       : typeof data.content === "string"
@@ -614,7 +632,31 @@ export function recordAgentSessionLiveEventSnapshot(
         : "";
     if (chunk.length > 0 && buf.text.length < MAX_ACCUMULATED_TURN_TEXT_CHARS) {
       const remaining = MAX_ACCUMULATED_TURN_TEXT_CHARS - buf.text.length;
-      buf.text += chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+      const kept = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+      buf.text += kept;
+      let answer = buf.answers.find((known) => known.itemId === itemId);
+      if (!answer) {
+        const rawAt = Number(data.createdAt ?? data.created_at ?? data.timestamp ?? data.when);
+        answer = {
+          itemId,
+          text: "",
+          aliases: [],
+          createdAt: Number.isFinite(rawAt) && rawAt > 0 ? Math.floor(rawAt) : null,
+          firstSeq: seq,
+        };
+        buf.answers.push(answer);
+      }
+      answer.text += kept;
+    }
+    if (itemId && aliases.length > 0) {
+      const open = buf.answers.find((known) => known.itemId === itemId);
+      const answer = open ?? buf.written.find((known) => known.itemId === itemId);
+      if (answer) answer.aliases = [...new Set([...answer.aliases, ...aliases])];
+      // The turn is already written and nothing newer is open: write it again with the ids.
+      if (answer && !open && buf.answers.length === 0 && seq > buf.lastSnapshotSeq) {
+        buf.lastSnapshotSeq = seq;
+        return writeAnswersSnapshot(sessionId, buf.daemonEpoch, buf.written, seq, deps);
+      }
     }
     return false;
   }
@@ -640,10 +682,17 @@ export function recordAgentSessionLiveEventSnapshot(
     // Never overwrite a non-empty finalized turn snapshot with an empty turn_end.
     return false;
   }
+  const answers = buf.answers;
   buf.text = "";
+  buf.answers = [];
+  buf.written = [];
   buf.firstTextCreatedAt = null;
   if (finalSeq > 0) {
     buf.lastSnapshotSeq = finalSeq;
+  }
+  if (answers.some((answer) => answer.itemId)) {
+    buf.written = answers;
+    return writeAnswersSnapshot(sessionId, buf.daemonEpoch, answers, finalSeq, deps);
   }
 
   const now = Math.max(0, Math.floor((deps.now ?? Date.now)()));
@@ -674,12 +723,66 @@ export function recordAgentSessionLiveEventSnapshot(
     data: finalSeq > 0 ? { streamEventId: finalSeq } : {},
   } as WsEvent);
 
-  const snapshotJson = JSON.stringify({
+  return storeLiveSnapshot(sessionId, buf.daemonEpoch, finalSeq, now, {
     ...(finalText.length > 0 ? { text: finalText } : {}),
     events: aguiEvents,
     wsEvents,
-  });
+  }, deps);
+}
 
+interface LiveSnapshotDeps {
+  streamDb?: GatewayStreamDb;
+  storePath?: string;
+  agentId?: string | null;
+  now?: () => number;
+}
+
+/** Each answer of a turn on its own, with the same id and aliases as in the live events. */
+function writeAnswersSnapshot(
+  sessionId: string,
+  daemonEpoch: string,
+  answers: LiveAnswer[],
+  lastSeq: number,
+  deps: LiveSnapshotDeps,
+): boolean {
+  const wsEvents = answers.map((answer, index): AgentUpdateEvent => {
+    // Rising row ids, the last one with the turn's: readers skip what is not newer.
+    const seq = index === answers.length - 1 ? lastSeq : answer.firstSeq;
+    return update(sessionId, "text", {
+      text: answer.text,
+      ...(answer.itemId ? { itemId: answer.itemId } : {}),
+      ...(answer.aliases.length > 0 ? { aliases: answer.aliases } : {}),
+      ...(seq > 0 ? { streamEventId: seq } : {}),
+      ...(answer.createdAt !== null ? { createdAt: answer.createdAt } : {}),
+    });
+  });
+  let bracket = newBracket();
+  const events: BaseEvent[] = [];
+  for (const [index, event] of wsEvents.entries()) {
+    const mapped = acpToAguiEvents(withMaterializedBlock(event, `snap-${lastSeq}`, index), bracket);
+    bracket = mapped.bracket;
+    events.push(...mapped.events);
+  }
+  events.push(...closeRun(bracket));
+  const now = Math.max(0, Math.floor((deps.now ?? Date.now)()));
+  return storeLiveSnapshot(sessionId, daemonEpoch, lastSeq, now, {
+    text: answers.map((answer) => answer.text).join(""),
+    events,
+    wsEvents: [
+      ...wsEvents,
+      update(sessionId, "turn_end", lastSeq > 0 ? { streamEventId: lastSeq } : {}),
+    ],
+  }, deps);
+}
+
+function storeLiveSnapshot(
+  sessionId: string,
+  daemonEpoch: string,
+  lastSeq: number,
+  updatedAt: number,
+  content: { text?: string; events: BaseEvent[]; wsEvents: WsEvent[] },
+  deps: LiveSnapshotDeps,
+): boolean {
   let opened: GatewayStreamDb | undefined;
   try {
     const targetDb = deps.streamDb
@@ -687,10 +790,10 @@ export function recordAgentSessionLiveEventSnapshot(
     targetDb.enqueueSnapshot({
       sessionId,
       agentId: deps.agentId ?? null,
-      daemonEpoch: buf.daemonEpoch,
-      lastSeq: finalSeq,
-      snapshotJson,
-      updatedAt: now,
+      daemonEpoch,
+      lastSeq,
+      snapshotJson: JSON.stringify(content),
+      updatedAt,
     });
     if (opened) {
       opened.flushNow();

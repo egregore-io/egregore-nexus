@@ -77,6 +77,7 @@ fn build_cli_plugin_pkg(
         dependencies: vec![],
         storage: None,
         provides: vec![],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec![format!("{id}.cli")],

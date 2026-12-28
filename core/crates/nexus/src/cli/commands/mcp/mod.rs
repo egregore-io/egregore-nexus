@@ -77,6 +77,9 @@ pub struct McpArgs {
 /// Instructions delivered in MCP `initialize` for desktop/external sessions.
 pub(crate) const DESKTOP_MCP_INSTRUCTIONS: &str = "You are connected to the Nexus bus via the nexus-bus MCP server. Use `dm`, `reply`, `post`, `members`, `threads`, and `read` to communicate. If your desktop app does not push incoming Nexus messages automatically, check `inbox` or run `nexus desktop bridge --mode watch` as a watcher fallback.";
 
+/// Instructions delivered in MCP `initialize` for daemon-managed agent sessions.
+pub(crate) const MANAGED_MCP_INSTRUCTIONS: &str = "You are connected to the Nexus bus as a daemon-managed agent via the nexus-bus MCP server. Your identity is already bound and inbound bus messages arrive automatically inside <nexus ...> tags (no bus messages wait to be polled at startup; do not call `whoami`, `register`, or `inbox`). Answer plain untagged operator chat directly in plain text; use `reply`, `dm`, `post`, `read`, `members`, and `threads` when answering <nexus ...> traffic or contacting other participants.";
+
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LegacyMcpIdentityRequest {
@@ -253,6 +256,32 @@ pub fn validate_mcp_client_key_env(
 /// label). Those identities are owned by the daemon and must NEVER be re-registered as external
 /// sessions. Standalone desktop-app MCP servers (Claude Desktop, Codex Desktop, OpenCode Desktop,
 /// hand-started CLIs) lack daemon-launch env and auto-register cleanly on connect.
+pub fn is_managed_agent_mcp(
+    args: &McpArgs,
+    env_session_id: Option<&str>,
+    env_runtime_credential: Option<&str>,
+    env_client_key: Option<&str>,
+) -> bool {
+    let non_empty = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
+    if non_empty(env_session_id) || non_empty(env_runtime_credential) {
+        return true;
+    }
+    if let (Some(env_key), Some(arg_key)) = (
+        env_client_key.map(str::trim).filter(|s| !s.is_empty()),
+        args.client_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if env_key == arg_key {
+            return true;
+        }
+    }
+    if let Some(agent) = args.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !agent.eq_ignore_ascii_case("other") {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn should_auto_register_mcp(
     args: &McpArgs,
     env_session_id: Option<&str>,
@@ -262,24 +291,7 @@ pub fn should_auto_register_mcp(
     if args.no_auto_register {
         return false;
     }
-    let non_empty = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
-    if non_empty(env_session_id) || non_empty(env_runtime_credential) {
-        return false;
-    }
-    if let (Some(env_key), Some(arg_key)) = (
-        env_client_key.map(str::trim).filter(|s| !s.is_empty()),
-        args.client_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) {
-        if env_key == arg_key {
-            return false;
-        }
-    }
-    if let Some(agent) = args.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !agent.eq_ignore_ascii_case("other") {
-            return false;
-        }
-    }
-    true
+    !is_managed_agent_mcp(args, env_session_id, env_runtime_credential, env_client_key)
 }
 
 /// Auto-register (or idempotently refresh) a standalone external MCP session with the Nexus
@@ -317,13 +329,13 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
         return ExitCode::from(64);
     }
     let identity = resolve_mcp_identity(&args).await;
-    let auto_register_identity = should_auto_register_mcp(
+    let managed_agent = is_managed_agent_mcp(
         &args,
         env_session_id.as_deref(),
         env_runtime_credential.as_deref(),
         env_client_key.as_deref(),
-    )
-    .then(|| identity.clone());
+    );
+    let auto_register_identity = (!args.no_auto_register && !managed_agent).then(|| identity.clone());
     let store_client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(client) => Some(client),
         Err(err) => {
@@ -342,13 +354,14 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let reader = BufReader::new(stdin);
-    run_mcp_io_with_channel(
+    run_mcp_io_with_options(
         reader,
         stdout,
         read_client,
         store_client,
         auto_register_identity,
         args.channel,
+        managed_agent,
         ChannelLoopConfig::default(),
     )
     .await
@@ -385,12 +398,40 @@ where
 /// `notifications/claude/channel` pushes in-memory.
 #[doc(hidden)]
 pub async fn run_mcp_io_with_channel<R, W>(
+    reader: R,
+    writer: W,
+    read_client: Option<ReadClient>,
+    store_client: Option<StoreClient>,
+    auto_register_identity: Option<RegisterRequest>,
+    channel_enabled: bool,
+    channel_config: ChannelLoopConfig,
+) -> ExitCode
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_mcp_io_with_options(
+        reader,
+        writer,
+        read_client,
+        store_client,
+        auto_register_identity,
+        channel_enabled,
+        false,
+        channel_config,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_mcp_io_with_options<R, W>(
     mut reader: R,
     writer: W,
     read_client: Option<ReadClient>,
     store_client: Option<StoreClient>,
     auto_register_identity: Option<RegisterRequest>,
     channel_enabled: bool,
+    managed_agent: bool,
     channel_config: ChannelLoopConfig,
 ) -> ExitCode
 where
@@ -488,7 +529,7 @@ where
         let response = match method {
             "initialize" => {
                 negotiated_framing = framing;
-                handle_initialize(&id, channel_enabled)
+                handle_initialize_for_mode(&id, channel_enabled, managed_agent)
             }
             "tools/list" => handle_tools_list(&id, channel_enabled),
             "tools/call" => {
@@ -531,10 +572,14 @@ where
     exit_code
 }
 
-/// Handle `initialize` — return protocol version, server info, tool capabilities, and either
-/// Claude Code's experimental `claude/channel` capability (only when explicitly opted in via
-/// `--channel`) or desktop/external bus instructions.
+/// Handle `initialize` — return protocol version, server info, tool capabilities, and
+/// instructions tailored to channel, daemon-managed agent, or external desktop sessions.
+#[cfg(test)]
 fn handle_initialize(id: &Value, channel_enabled: bool) -> Value {
+    handle_initialize_for_mode(id, channel_enabled, false)
+}
+
+fn handle_initialize_for_mode(id: &Value, channel_enabled: bool, managed_agent: bool) -> Value {
     let mut capabilities = json!({
         "tools": {}
     });
@@ -550,6 +595,8 @@ fn handle_initialize(id: &Value, channel_enabled: bool) -> Value {
             CHANNEL_CAPABILITY_KEY: {}
         });
         result["instructions"] = Value::String(CHANNEL_INSTRUCTIONS.to_string());
+    } else if managed_agent {
+        result["instructions"] = Value::String(MANAGED_MCP_INSTRUCTIONS.to_string());
     } else {
         result["instructions"] = Value::String(DESKTOP_MCP_INSTRUCTIONS.to_string());
     }
@@ -925,6 +972,17 @@ mod tests {
             json!(DESKTOP_MCP_INSTRUCTIONS)
         );
         assert_eq!(resp["result"]["capabilities"]["tools"], json!({}));
+    }
+
+    #[test]
+    fn initialize_uses_managed_instructions_without_inbox_polling_for_managed_agents() {
+        let resp = handle_initialize_for_mode(&json!(1), false, true);
+        assert!(resp["result"]["capabilities"].get("experimental").is_none());
+        let instructions = resp["result"]["instructions"].as_str().unwrap();
+        assert_eq!(instructions, MANAGED_MCP_INSTRUCTIONS);
+        assert!(instructions.contains("already bound"));
+        assert!(instructions.contains("do not call `whoami`, `register`, or `inbox`"));
+        assert!(!instructions.contains("nexus desktop bridge"));
     }
 
     #[test]

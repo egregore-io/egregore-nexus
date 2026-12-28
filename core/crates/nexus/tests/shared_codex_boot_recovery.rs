@@ -500,6 +500,8 @@ async fn run_capped_surviving_codex_adoption_case(root: &Path, seed_backoff: boo
                 backend: Some("pty".into()),
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             PROJECT,
             None,

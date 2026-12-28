@@ -21,11 +21,30 @@ use serde_json::json;
 use tokio::task::JoinHandle;
 
 use super::client::{system_clock_ms, ControlClient, ControlClientError};
-use super::discovery::resolve_ready_control;
+use super::discovery::{resolve_ready_control_for, SharedReadyProxyControl};
+use super::lifecycle::ProxySlot;
 use crate::daemon::AppState;
 
 const ROUTE_LEASE_MS: u64 = 60_000;
 const ROUTE_RENEW_INTERVAL_SECS: u64 = 15;
+
+/// All OpenCode providers routed through `@egregore/nexus-proxy` when an account is attached.
+pub const OPENCODE_PROXY_PROVIDERS_ALL: &str = "openai,opencode,opencode-go,zai-coding-plan,zai";
+
+/// OpenCode providers routed through `@egregore/nexus-proxy` when NO Nexus account is attached.
+/// Provider `"opencode"` is excluded so free OpenCode models run directly from the genuine
+/// OpenCode binary without proxy TLS termination, while every other provider keeps the proxy.
+pub const OPENCODE_PROXY_PROVIDERS_UNATTACHED: &str = "openai,opencode-go,zai-coding-plan,zai";
+
+/// Return the `NEXUS_PROXY_OPENCODE_PROVIDERS` list for a headed OpenCode session based on
+/// whether a Nexus account is attached.
+pub fn providers_env_for_account(has_attached_account: bool) -> &'static str {
+    if has_attached_account {
+        OPENCODE_PROXY_PROVIDERS_ALL
+    } else {
+        OPENCODE_PROXY_PROVIDERS_UNATTACHED
+    }
+}
 
 /// Explicit opt-in flag for routing headed OpenCode launches through `@egregore/nexus-proxy`.
 pub fn proxy_opencode_enabled() -> bool {
@@ -47,6 +66,8 @@ struct PersistedOpenCodeProxyRoute {
     launch_generation: u64,
     #[serde(default)]
     account_ref: Option<String>,
+    #[serde(default)]
+    proxy_slot: ProxySlot,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -202,6 +223,7 @@ fn remove_route_record(path: &Path) {
 /// Active headed OpenCode proxy route handle owned by `PtySupervisor`.
 pub struct OpenCodeProxyRoute {
     pub base_url: String,
+    pub has_attached_account: bool,
     client: Arc<ControlClient>,
     instance_id: String,
     binding_id: String,
@@ -437,7 +459,9 @@ pub async fn prepare_opencode_proxy_route(
     runtime_id: &str,
 ) -> Result<OpenCodeProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
-    let ready = resolve_ready_control(state)
+    let proxy_slot =
+        crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, agent_id).await;
+    let ready = resolve_ready_control_for(state, proxy_slot)
         .await
         .map_err(|err| refusal(err.code.as_str(), &err.message))?;
     if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
@@ -456,6 +480,17 @@ pub async fn prepare_opencode_proxy_route(
     let account_ref =
         crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "opencode")
             .await;
+    let has_attached_account = account_ref.is_some();
+    if !has_attached_account {
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.route.opencode_direct_unattached",
+            harness = "opencode",
+            agent_id = %agent_id,
+            session_id = %session_id,
+            "OpenCode provider 'opencode' routes directly, without the proxy while no Nexus account is attached (no per-request usage, no stop at the proxy)"
+        );
+    }
 
     let mut launch_payload = json!({
         "binding": {
@@ -484,6 +519,7 @@ pub async fn prepare_opencode_proxy_route(
         .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy launch failed: {err}")))?;
+    super::raw_stream::register_route_binding_from_payload(state, &launch_payload);
 
     client
         .renew(
@@ -511,6 +547,7 @@ pub async fn prepare_opencode_proxy_route(
         incarnation: 1,
         launch_generation: 1,
         account_ref,
+        proxy_slot,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -519,11 +556,13 @@ pub async fn prepare_opencode_proxy_route(
         base_url: base_url.clone(),
     };
     save_route_record(&record_path, &record)?;
+    state.record_session_proxy_slot(&nexus_contracts::SessionId(session_id.to_owned()), proxy_slot);
 
     let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
 
     Ok(OpenCodeProxyRoute {
         base_url,
+        has_attached_account,
         client,
         instance_id,
         binding_id,
@@ -538,24 +577,49 @@ pub async fn rebind_opencode_proxy_route_on_restart(
     state: &AppState,
     session_id: &str,
 ) -> Result<OpenCodeProxyRoute, ContractError> {
+    rebind_opencode_route_inner(state, session_id, None).await
+}
+
+/// Rebind an active OpenCode proxy route using an already-verified [`SharedReadyProxyControl`].
+pub async fn rebind_opencode_proxy_route_with_ready(
+    state: &AppState,
+    session_id: &str,
+    ready: &SharedReadyProxyControl,
+) -> Result<OpenCodeProxyRoute, ContractError> {
+    rebind_opencode_route_inner(state, session_id, Some(ready)).await
+}
+
+async fn rebind_opencode_route_inner(
+    state: &AppState,
+    session_id: &str,
+    preverified_ready: Option<&SharedReadyProxyControl>,
+) -> Result<OpenCodeProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
-    let ready = resolve_ready_control(state)
-        .await
-        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    let mut record = load_route_record(&record_path)?;
+    let ready: SharedReadyProxyControl = match preverified_ready {
+        Some(existing) => existing.clone(),
+        None => resolve_ready_control_for(state, record.proxy_slot)
+            .await
+            .map_err(|err| refusal(err.code.as_str(), &err.message))?
+            .into(),
+    };
     if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
         return Err(refusal(
             "proxy_unavailable",
             "Nexus Proxy grant does not authorize openai.chat for OpenCode.",
         ));
     }
-    let mut record = load_route_record(&record_path)?;
+    state.record_session_proxy_slot(
+        &nexus_contracts::SessionId(session_id.to_owned()),
+        record.proxy_slot,
+    );
     if record.session_id != session_id {
         return Err(refusal(
             "proxy_unavailable",
             "Persisted OpenCode proxy route ownership does not match session.",
         ));
     }
-    let client = Arc::new(ready.client);
+    let client = ready.client;
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
     let mut rebind_payload = json!({
@@ -595,12 +659,14 @@ pub async fn rebind_opencode_proxy_route_on_restart(
         record.first_request_witness_id = Some(witness_id.to_owned());
     }
     save_route_record(&record_path, &record)?;
+    let has_attached_account = record.account_ref.is_some();
     let base_url = record.base_url.clone();
     let instance_id = record.instance_id.clone();
     let binding_id = record.binding_id.clone();
     let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
     Ok(OpenCodeProxyRoute {
         base_url,
+        has_attached_account,
         client,
         instance_id,
         binding_id,

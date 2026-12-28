@@ -51,6 +51,9 @@ toml = { workspace = true }
 async-trait = { workspace = true }
 agent-client-protocol = { workspace = true }
 tokio-util = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+regex = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 figment = { workspace = true }
@@ -66,18 +69,22 @@ ed25519-dalek = { workspace = true }
 base64 = "0.22"
 hex = "0.4"
 libc = "0.2"
+url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["event", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
+  "Wdk_System_Threading",
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_Kernel",
   "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
@@ -93,7 +100,7 @@ path = "../../crates/harness/codex/src/bin/fake_codex_app_server.rs"
 test-support = ["nexus-harness-codex/test-support"]
 
 [dev-dependencies]
-egregore-nexus = { version = "=0.3.0", path = ".", features = ["test-support"] }
+egregore-nexus = { version = "=0.3.7", path = ".", features = ["test-support"] }
 nexus-harness-codex = { workspace = true, features = ["test-stream"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

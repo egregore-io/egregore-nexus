@@ -43,7 +43,7 @@ use super::protocol::method;
 
 /// Map one codex app-server notification to a nexus [`StreamEvent`].
 ///
-/// Returns `None` for non-renderable notifications (thread/*, turn/started, item/started,
+/// Returns `None` for non-renderable notifications (thread/*, turn/started, non-tool item/started,
 /// tokenUsage, approvals).
 ///
 /// # Mapping
@@ -53,6 +53,7 @@ use super::protocol::method;
 /// | item/agentMessage/delta               | Text             | {"text": params["delta"], "itemId": params["itemId"]}   |
 /// | item/reasoning/textDelta              | Thinking         | {"text": params["delta"]}                                |
 /// | item/plan/delta                       | Plan             | {"text": params["delta"]}                                |
+/// | item/started (commandExecution etc)   | ToolCall         | {"id", "tool", "title", "status":"in_progress", "kind", ...} |
 /// | item/commandExecution/outputDelta     | ToolCall         | {"id", "tool":"shell", "title", "status":"in_progress", "kind":"commandExecution", "output": delta} |
 /// | item/completed (commandExecution etc) | ToolCall         | {"id", "title", "status":"completed", "kind", ...}       |
 /// | item/completed (agentMessage)         | Text             | {"text": item["text"], "itemId": item["id"]}            |
@@ -150,6 +151,11 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
             compaction_event(m == method::ITEM_STARTED, params)
         }
 
+        // Render tool items as soon as Codex starts them so silent long-running commands (e.g.
+        // buffered stdout) appear in progress immediately and share the exact `id`/`tool`/`title`
+        // with `item/completed` for single-row deduplication in Lens and PACT.
+        m if m == method::ITEM_STARTED => translate_tool_item(&params["item"], true),
+
         m if m == method::ITEM_COMPLETED => {
             let item = &params["item"];
             let item_type = item["type"].as_str().unwrap_or("");
@@ -181,117 +187,7 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
                     })
                 }
 
-                "commandExecution" => {
-                    let id = item["id"].as_str().unwrap_or("");
-                    // title derived from the `command` string (schema: required)
-                    let title =
-                        sanitize_str(item["command"].as_str().unwrap_or("commandExecution"));
-                    // output from `aggregatedOutput` (string|null, schema line 3441)
-                    let raw_output = item.get("aggregatedOutput").cloned().unwrap_or(Value::Null);
-                    let mut data = json!({
-                        "id": id,
-                        "tool": "shell",
-                        "title": title,
-                        "status": "completed",
-                        "kind": "commandExecution",
-                    });
-                    // The command (+cwd) ARE the tool call's arguments. Without `input` the
-                    // materializer stores no argsJson and history replay after downtime comes
-                    // back argument-less — the title alone is display-only.
-                    let mut raw_input = serde_json::Map::new();
-                    if let Some(command) = item["command"].as_str() {
-                        raw_input
-                            .insert("command".to_string(), Value::String(sanitize_str(command)));
-                    }
-                    if let Some(cwd) = item["cwd"].as_str() {
-                        raw_input.insert("cwd".to_string(), Value::String(sanitize_str(cwd)));
-                    }
-                    if !raw_input.is_empty() {
-                        data["input"] = Value::Object(raw_input);
-                    }
-                    if !raw_output.is_null() {
-                        data["output"] = sanitized(raw_output);
-                    }
-                    Some(StreamEvent {
-                        kind: AgentUpdateKind::ToolCall,
-                        data,
-                    })
-                }
-
-                "fileChange" => {
-                    let id = item["id"].as_str().unwrap_or("");
-                    // fileChange has no native input field; expose `changes` as the input
-                    let changes = item.get("changes").cloned().unwrap_or(Value::Null);
-                    let mut data = json!({
-                        "id": id,
-                        "tool": "edit",
-                        "title": "fileChange",
-                        "status": "completed",
-                        "kind": "fileChange",
-                    });
-                    if !changes.is_null() {
-                        data["input"] = sanitized(changes);
-                    }
-                    Some(StreamEvent {
-                        kind: AgentUpdateKind::ToolCall,
-                        data,
-                    })
-                }
-
-                "webSearch" => {
-                    let id = item["id"].as_str().unwrap_or("");
-                    // title from `query` (schema: required field)
-                    let title = sanitize_str(item["query"].as_str().unwrap_or("webSearch"));
-                    let mut data = json!({
-                        "id": id,
-                        "tool": "search",
-                        "title": title,
-                        "status": "completed",
-                        "kind": "webSearch",
-                    });
-                    // Same argument rule as commandExecution: the query is the argument.
-                    if let Some(query) = item["query"].as_str() {
-                        data["input"] = json!({ "query": sanitize_str(query) });
-                    }
-                    Some(StreamEvent {
-                        kind: AgentUpdateKind::ToolCall,
-                        data,
-                    })
-                }
-
-                "mcpToolCall" => {
-                    let id = sanitize_tool_str(item["id"].as_str().unwrap_or(""));
-                    // title = "{server}/{tool}" (both required fields in schema)
-                    let server = item["server"].as_str().unwrap_or("");
-                    let tool = item["tool"].as_str().unwrap_or("");
-                    let title = sanitize_tool_str(&format!("{server}/{tool}"));
-                    // input = arguments (schema: any type, required)
-                    let raw_input = item.get("arguments").cloned().unwrap_or(Value::Null);
-                    // output = result (McpToolCallResult|null, schema line 3584)
-                    let raw_output = item.get("result").cloned().unwrap_or(Value::Null);
-                    let mut data = json!({
-                        "id": id,
-                        "tool": title.clone(),
-                        "title": title,
-                        "status": "completed",
-                        "kind": "mcpToolCall",
-                    });
-                    if !raw_input.is_null() {
-                        data["input"] = sanitized(raw_input);
-                    }
-                    if !raw_output.is_null() {
-                        data["output"] = sanitized(raw_output);
-                    }
-                    Some(StreamEvent {
-                        kind: AgentUpdateKind::ToolCall,
-                        data,
-                    })
-                }
-
-                // All other item types (hookPrompt, plan, reasoning,
-                // dynamicToolCall, collabAgentToolCall, imageView, imageGeneration,
-                // enteredReviewMode, exitedReviewMode, contextCompaction) → not rendered.
-                _ => None,
+                _ => translate_tool_item(item, false),
             }
         }
 
@@ -307,7 +203,133 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
             data: json!({}),
         }),
 
-        // Non-renderable: thread/*, turn/started, item/started, tokenUsage, approvals
+        // Non-renderable: thread/*, turn/started, non-tool item/started, tokenUsage, approvals
+        _ => None,
+    }
+}
+
+fn translate_tool_item(item: &Value, is_started: bool) -> Option<StreamEvent> {
+    let item_type = item["type"].as_str().unwrap_or("");
+    let status = if is_started {
+        "in_progress"
+    } else {
+        "completed"
+    };
+
+    match item_type {
+        "commandExecution" => {
+            let id = item["id"].as_str().unwrap_or("");
+            if is_started && id.trim().is_empty() {
+                return None;
+            }
+            let title = sanitize_str(item["command"].as_str().unwrap_or("commandExecution"));
+            let mut data = json!({
+                "id": id,
+                "tool": "shell",
+                "title": title,
+                "status": status,
+                "kind": "commandExecution",
+            });
+            let mut raw_input = serde_json::Map::new();
+            if let Some(command) = item["command"].as_str() {
+                raw_input.insert("command".to_string(), Value::String(sanitize_str(command)));
+            }
+            if let Some(cwd) = item["cwd"].as_str() {
+                raw_input.insert("cwd".to_string(), Value::String(sanitize_str(cwd)));
+            }
+            if !raw_input.is_empty() {
+                data["input"] = Value::Object(raw_input);
+            }
+            if !is_started {
+                let raw_output = item.get("aggregatedOutput").cloned().unwrap_or(Value::Null);
+                if !raw_output.is_null() {
+                    data["output"] = sanitized(raw_output);
+                }
+            }
+            Some(StreamEvent {
+                kind: AgentUpdateKind::ToolCall,
+                data,
+            })
+        }
+
+        "fileChange" => {
+            let id = item["id"].as_str().unwrap_or("");
+            if is_started && id.trim().is_empty() {
+                return None;
+            }
+            let changes = item.get("changes").cloned().unwrap_or(Value::Null);
+            let mut data = json!({
+                "id": id,
+                "tool": "edit",
+                "title": "fileChange",
+                "status": status,
+                "kind": "fileChange",
+            });
+            if !changes.is_null() {
+                data["input"] = sanitized(changes);
+            }
+            Some(StreamEvent {
+                kind: AgentUpdateKind::ToolCall,
+                data,
+            })
+        }
+
+        "webSearch" => {
+            let id = item["id"].as_str().unwrap_or("");
+            if is_started && id.trim().is_empty() {
+                return None;
+            }
+            let title = sanitize_str(item["query"].as_str().unwrap_or("webSearch"));
+            let mut data = json!({
+                "id": id,
+                "tool": "search",
+                "title": title,
+                "status": status,
+                "kind": "webSearch",
+            });
+            if let Some(query) = item["query"].as_str() {
+                data["input"] = json!({ "query": sanitize_str(query) });
+            }
+            Some(StreamEvent {
+                kind: AgentUpdateKind::ToolCall,
+                data,
+            })
+        }
+
+        "mcpToolCall" => {
+            let id = sanitize_tool_str(item["id"].as_str().unwrap_or(""));
+            if is_started && id.trim().is_empty() {
+                return None;
+            }
+            let server = item["server"].as_str().unwrap_or("");
+            let tool = item["tool"].as_str().unwrap_or("");
+            let title = sanitize_tool_str(&format!("{server}/{tool}"));
+            let raw_input = item.get("arguments").cloned().unwrap_or(Value::Null);
+            let mut data = json!({
+                "id": id,
+                "tool": title.clone(),
+                "title": title,
+                "status": status,
+                "kind": "mcpToolCall",
+            });
+            if !raw_input.is_null() {
+                data["input"] = sanitized(raw_input);
+            }
+            if !is_started {
+                let raw_output = item.get("result").cloned().unwrap_or(Value::Null);
+                if !raw_output.is_null() {
+                    data["output"] = sanitized(raw_output);
+                }
+            }
+            Some(StreamEvent {
+                kind: AgentUpdateKind::ToolCall,
+                data,
+            })
+        }
+
+        // All other item types (hookPrompt, plan, reasoning,
+        // dynamicToolCall, collabAgentToolCall, imageView, imageGeneration,
+        // enteredReviewMode, exitedReviewMode, contextCompaction) → not rendered here.
         _ => None,
     }
 }

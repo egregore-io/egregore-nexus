@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { makeDispatch } from "./$";
+import { makeDispatch, MAX_AGENT_LIFECYCLE_BODY_BYTES, MAX_LAUNCH_BODY_BYTES } from "./$";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
@@ -452,5 +452,171 @@ describe("exact session takeover", () => {
     const res = await f.dispatch(takeover());
     expect(res.status).toBe(403);
     expect(f.daemonQuery).not.toHaveBeenCalled();
+  });
+});
+
+describe("lifecycle and launch payload size bounds", () => {
+  function maxPermittedLaunchConfig() {
+    const maxInstructions = "a".repeat(64 * 1024);
+    // Exact 64 KiB serialized settings object: `{"pad":"..."}` has 10 bytes of JSON framing.
+    const maxSettings = { pad: "s".repeat(64 * 1024 - 10) };
+    const maxSkillContent = "k".repeat(64 * 1024);
+    const skills = Array.from({ length: 32 }, (_, idx) => ({
+      name: `skill-${idx}`,
+      content: maxSkillContent,
+    }));
+    const mcpServers: Record<string, { type: "http"; url: string }> = {};
+    for (let idx = 0; idx < 32; idx += 1) {
+      mcpServers[`srv_${idx}`] = { type: "http", url: `https://example.invalid/mcp/${idx}` };
+    }
+    const hubGrants = Array.from({ length: 64 }, (_, idx) => ({
+      target: `provider_${idx}/tool_${idx}`,
+      effect: "allow" as const,
+    }));
+    return {
+      version: 1 as const,
+      settings: maxSettings,
+      mcpServers,
+      hubGrants,
+      skills,
+      instructions: {
+        text: maxInstructions,
+        roleId: "role_operator",
+        projectId: "proj_default",
+        versionTag: "standing-rules",
+      },
+    };
+  }
+
+  function rawPayloadOfExactByteLength(prefix: string, suffix: string, totalBytes: number): string {
+    const fillBytes = totalBytes - Buffer.byteLength(prefix, "utf8") - Buffer.byteLength(suffix, "utf8");
+    expect(fillBytes).toBeGreaterThan(0);
+    return `${prefix}${"x".repeat(fillBytes)}${suffix}`;
+  }
+
+  it.each([
+    ["resume", "harness.revive"],
+    ["restart", "harness.restart"],
+  ] as const)("accepts %s with the largest permitted launchConfig", async (action, kind) => {
+    const f = await fixture();
+    const launchConfig = maxPermittedLaunchConfig();
+    const bodyText = JSON.stringify({ sessionId: "s_ben", action, launchConfig });
+    expect(Buffer.byteLength(bodyText, "utf8")).toBeGreaterThan(2 * 1024 * 1024);
+    expect(Buffer.byteLength(bodyText, "utf8")).toBeLessThanOrEqual(MAX_AGENT_LIFECYCLE_BODY_BYTES);
+    expect(MAX_AGENT_LIFECYCLE_BODY_BYTES).toBe(MAX_LAUNCH_BODY_BYTES);
+
+    const res = await f.dispatch(post("a_ben", bodyText));
+    expect(res.status).toBe(202);
+    expect(f.enqueue).toHaveBeenCalledWith(
+      kind,
+      { sessionId: "s_ben", launchConfig },
+      operator,
+      {},
+    );
+  });
+
+  it.each(["resume", "restart"] as const)(
+    "refuses %s when the body is one byte over the 4 MiB limit in plain words",
+    async (action) => {
+      const f = await fixture();
+      const overByOne = rawPayloadOfExactByteLength(
+        `{"sessionId":"s_ben","action":"${action}","launchConfig":{"version":1,"instructions":{"text":"`,
+        `"}}}`,
+        MAX_AGENT_LIFECYCLE_BODY_BYTES + 1,
+      );
+      expect(Buffer.byteLength(overByOne, "utf8")).toBe(MAX_AGENT_LIFECYCLE_BODY_BYTES + 1);
+
+      const withHeader = await f.dispatch(
+        post("a_ben", overByOne, { "content-length": String(Buffer.byteLength(overByOne, "utf8")) }),
+      );
+      expect(withHeader.status).toBe(413);
+      expect(await withHeader.json()).toEqual({
+        error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 MiB" },
+      });
+
+      const streamed = await f.dispatch(post("a_ben", overByOne));
+      expect(streamed.status).toBe(413);
+      expect(await streamed.json()).toEqual({
+        error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 MiB" },
+      });
+      expect(f.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["resume", "restart"] as const)(
+    "refuses %s when launchConfig instructions or settings exceed their 64 KiB field cap by one byte",
+    async (action) => {
+      const f = await fixture();
+      const overInstructions = await f.dispatch(
+        post("a_ben", {
+          sessionId: "s_ben",
+          action,
+          launchConfig: {
+            version: 1,
+            instructions: { text: "a".repeat(64 * 1024 + 1) },
+          },
+        }),
+      );
+      expect(overInstructions.status).toBe(400);
+      expect(JSON.stringify(await overInstructions.json())).toContain(
+        "launchConfig.instructions.text exceeds 64 KiB limit",
+      );
+
+      const overSettings = await f.dispatch(
+        post("a_ben", {
+          sessionId: "s_ben",
+          action,
+          launchConfig: {
+            version: 1,
+            settings: { pad: "s".repeat(64 * 1024 - 9) },
+          },
+        }),
+      );
+      expect(overSettings.status).toBe(400);
+      expect(JSON.stringify(await overSettings.json())).toContain(
+        "launchConfig.settings exceeds 64 KiB limit",
+      );
+
+      const overSkill = await f.dispatch(
+        post("a_ben", {
+          sessionId: "s_ben",
+          action,
+          launchConfig: {
+            version: 1,
+            skills: [{ name: "skill-over", content: "k".repeat(64 * 1024 + 1) }],
+          },
+        }),
+      );
+      expect(overSkill.status).toBe(400);
+      expect(JSON.stringify(await overSkill.json())).toContain(
+        "skill content exceeds 64 KiB limit",
+      );
+      expect(f.enqueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("enforces the same 4 MiB body ceiling on POST /api/v1/agents", async () => {
+    const f = await fixture();
+    vi.mocked(resolveGatewayCaller).mockResolvedValueOnce({
+      caller: { ...operator, scopes: ["agent:launch", "agent:lifecycle"] },
+    });
+    const overByOne = rawPayloadOfExactByteLength(
+      `{"kind":"claude","initialPrompt":"`,
+      `"}`,
+      MAX_LAUNCH_BODY_BYTES + 1,
+    );
+    expect(Buffer.byteLength(overByOne, "utf8")).toBe(MAX_LAUNCH_BODY_BYTES + 1);
+    const res = await f.dispatch(
+      new Request("http://localhost/api/v1/agents", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: overByOne,
+      }),
+    );
+    expect(res.status).toBe(413);
+    expect(await res.json()).toEqual({
+      error: { code: "payload_too_large", message: "launch payload exceeds 4 MiB" },
+    });
+    expect(f.submit).not.toHaveBeenCalled();
   });
 });

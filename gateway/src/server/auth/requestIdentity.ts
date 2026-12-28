@@ -7,7 +7,9 @@ import {
   DaemonIpcError,
   resolveLocalCallerByClientKey,
   verifyDaemonOperatorToken,
+  verifyDaemonProgramToken,
   type ResolvedLocalCaller,
+  type VerifiedDaemonProgramToken,
 } from "../daemon/ipc";
 import { GatewayPluginDbError } from "../store/pluginDbClient";
 import { verifyGatewayLocalBusToken } from "../gateway/discovery";
@@ -43,12 +45,13 @@ export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
 export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
 export const HUB_GRANT_PROOF_HEADER = "x-nexus-hub-grant-proof";
 export const LOCAL_OPERATOR_TOKEN_HEADER = "x-nexus-operator-token";
+export const PROGRAM_TOKEN_HEADER = "x-nexus-program-token";
 export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
 
 export function hubBusReadToolForPath(method: string, rawPath: string): HubBusReadTool | null {
   if (method.toUpperCase() !== "GET") return null;
   const path = rawPath.replace(/\/+$/, "") || "/";
-  if (path === "/api/v1/history") return "history";
+  if (path === "/api/v1/history" || /^\/api\/v1\/dms\/[^/]+\/history$/.test(path)) return "history";
   if (path === "/api/v1/search") return "search";
   if (/^\/api\/v1\/messages\/[^/]+$/.test(path)) return "read";
   return null;
@@ -98,6 +101,32 @@ export function currentSocketLocality(): SocketLocalityContext | undefined {
   return getSocketLocalityStorage().getStore();
 }
 
+// A WebSocket's frames arrive long after its upgrade call, and shared readers answer them from other
+// requests' async context. So the locality of the real socket stays with the connection's Request
+// and with every sub-request derived from it. Keyed by object identity: nothing arriving over the
+// network can carry it, and a request without it is never local.
+const REQUEST_SOCKET_LOCALITY = new WeakMap<Request, SocketLocalityContext>();
+
+/** For a request whose socket is unknown. It names no address and counts as forwarded. */
+export const NON_LOCAL_SOCKET: Readonly<SocketLocalityContext> = Object.freeze({ remoteAddress: null, forwarded: true });
+
+export function bindSocketLocality(request: Request, context: SocketLocalityContext): Request {
+  REQUEST_SOCKET_LOCALITY.set(request, context);
+  return request;
+}
+
+/** Build a sub-request that belongs to the same socket as `parent`. */
+export function deriveSocketRequest(parent: Request, url: string | URL, init?: RequestInit): Request {
+  const request = new Request(url, init);
+  const context = REQUEST_SOCKET_LOCALITY.get(parent);
+  return context ? bindSocketLocality(request, context) : request;
+}
+
+/** Authorize under the locality of the socket `request` came from, never under the caller's own. */
+export function runWithRequestLocality<T>(request: Request, fn: () => T): T {
+  return runWithSocketLocality(REQUEST_SOCKET_LOCALITY.get(request) ?? NON_LOCAL_SOCKET, fn);
+}
+
 export function isLoopbackSocketAddress(address: string | null | undefined): boolean {
   if (typeof address !== "string") return false;
   const cleaned = address.trim().split("%", 1)[0]?.toLowerCase() ?? "";
@@ -141,6 +170,7 @@ export interface GatewayIdentityDeps {
   now?: () => number;
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
+  verifyProgramToken?: (token: string, origin?: string) => Promise<VerifiedDaemonProgramToken | null>;
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
   verifyHubForwardGrant?: (
     proof: string,
@@ -202,22 +232,37 @@ export async function resolveGatewayCaller(
   const opHeader = request.headers.get(LOCAL_OPERATOR_TOKEN_HEADER);
   const hasOpHeader = request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER);
   const hasOpBearer = Boolean(bearer && bearer.startsWith("nx_op_"));
+  const programHeader = request.headers.get(PROGRAM_TOKEN_HEADER);
+  const hasProgramHeader = request.headers.has(PROGRAM_TOKEN_HEADER);
+  const hasProgramBearer = Boolean(bearer && bearer.startsWith("nx_sys_"));
 
   if (hasLocalIpcToken || hasClientKey || hasHubGrantProof) {
     if (!policy.allowLocalIpc) {
       return unauthorized("local IPC auth is not permitted on this route");
     }
-    if (cookie || bearer || deviceCred.hasExplicitDeviceCredential || hasOpHeader) {
-      return unauthorized("cannot combine local IPC headers with cookie, bearer, operator, or device auth");
+    if (cookie || bearer || deviceCred.hasExplicitDeviceCredential || hasOpHeader || hasProgramHeader) {
+      return unauthorized("cannot combine local IPC headers with cookie, bearer, operator, program, or device auth");
     }
     return resolveLocalIpcCaller(request, deps);
   }
 
   if (hasOpHeader || hasOpBearer) {
-    if (cookie || deviceCred.hasExplicitDeviceCredential || (bearer && !hasOpBearer)) {
-      return unauthorized("cannot combine local operator token with cookie, bearer, or device auth");
+    if (cookie || deviceCred.hasExplicitDeviceCredential || (bearer && !hasOpBearer) || hasProgramHeader) {
+      return unauthorized("cannot combine local operator token with cookie, bearer, program, or device auth");
     }
     return resolveLocalOperatorTokenCaller(request, deps, opHeader, hasOpBearer ? bearer : undefined);
+  }
+
+  if (hasProgramHeader || hasProgramBearer) {
+    if (cookie || deviceCred.hasExplicitDeviceCredential || (bearer && !hasProgramBearer)) {
+      return unauthorized("cannot combine program token with human cookie, bearer, or device auth");
+    }
+    return resolveProgramTokenCaller(
+      request,
+      deps,
+      programHeader,
+      hasProgramBearer ? bearer : undefined,
+    );
   }
 
   if (deviceCred.hasExplicitDeviceCredential) {
@@ -736,7 +781,8 @@ export function hasExplicitCredential(request: Request): boolean {
     request.headers.has(LOCAL_IPC_TOKEN_HEADER) ||
     request.headers.has(LOCAL_CLIENT_KEY_HEADER) ||
     request.headers.has(HUB_GRANT_PROOF_HEADER) ||
-    request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER)
+    request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER) ||
+    request.headers.has(PROGRAM_TOKEN_HEADER)
   ) {
     return true;
   }
@@ -744,6 +790,72 @@ export function hasExplicitCredential(request: Request): boolean {
   // Include empty/name-only cookies, which the ordinary cookie parser drops.
   return (request.headers.get("cookie") ?? "").split(";").some(part =>
     (part.split("=", 1)[0] ?? "").trim() === "nexus_human");
+}
+
+function requestOriginOrUndefined(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.origin && parsed.origin !== "null" ? parsed.origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function resolveProgramTokenCaller(
+  request: Request,
+  deps: GatewayIdentityDeps,
+  headerValue: string | null,
+  bearerValue: string | undefined,
+): Promise<GatewayIdentityResult> {
+  if (!isDirectLoopbackRequest(request, deps)) {
+    return unauthorized("program token auth requires a direct loopback request");
+  }
+  const h = headerValue?.trim() ?? "";
+  const b = bearerValue?.trim() ?? "";
+  if (h && b && h !== b) {
+    return unauthorized("conflicting program token credentials");
+  }
+  const token = h || b;
+  if (!token || !token.startsWith("nx_sys_")) {
+    return unauthorized("program token is required");
+  }
+  const verify = deps.verifyProgramToken ?? verifyDaemonProgramToken;
+  let verified: VerifiedDaemonProgramToken | null = null;
+  try {
+    verified = await verify(token, requestOriginOrUndefined(request.url));
+  } catch {
+    verified = null;
+  }
+  if (!verified) {
+    return unauthorized("invalid or revoked program token");
+  }
+  const hasDelegation =
+    verified.delegationScope === "full_operator" &&
+    !verified.contentChanged &&
+    (verified.operatorSessionUnlocked || !verified.enforceOperatorLoginProof);
+  return {
+    caller: {
+      id: `system:${verified.agentId}`,
+      name: verified.name,
+      project: "default",
+      kind: Kind.System,
+      locality: Locality.Local,
+      tier: Tier.System,
+      credentialFacet: "local",
+      principalId: `system:${verified.agentId}`,
+      agentId: verified.agentId,
+      sessionId: verified.sessionId,
+      runtimeId: verified.sessionId,
+      access: hasDelegation ? "system:full_operator" : undefined,
+      scopes: hasDelegation ? [...HUMAN_ADMIN_SCOPES] : [...SYSTEM_IDENTITY_SCOPES],
+      delegationScope: verified.delegationScope,
+      operatorSessionUnlocked: verified.operatorSessionUnlocked,
+      contentChanged: verified.contentChanged,
+      registrationMode: verified.registrationMode,
+      registeredChildNames: verified.childNames,
+      expiresAt: verified.expiresAt,
+    },
+  };
 }
 
 export function bearerFromAuthorization(header: string | null): string | undefined {

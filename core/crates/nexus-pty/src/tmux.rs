@@ -1348,7 +1348,10 @@ fn claude_prompt_rendered(pane: &str) -> bool {
         .map(|(_, tail)| tail.trim())
         .unwrap_or("");
     if !after_glyph.is_empty()
-        && nexus_harness_claude::native::input_recovery::has_onboarding_chrome(pane)
+        && (nexus_harness_claude::native::input_recovery::has_onboarding_chrome(pane)
+            || lines[prompt_idx + 1..]
+                .iter()
+                .any(|line| nexus_harness_claude::native::input_recovery::has_dialog_hint(line)))
     {
         return false;
     }
@@ -2093,6 +2096,51 @@ pub fn detect_codex_quota_screen(screen: &str) -> Option<QuotaScreenHit> {
     })
 }
 
+/// Detect an OpenCode usage/quota/rate-limit screen and extract its reset time when shown.
+/// Guards against false positives from normal chat scrollback when a live OpenCode composer
+/// prompt is rendered without an active limit overlay.
+pub fn detect_opencode_quota_screen(screen: &str) -> Option<QuotaScreenHit> {
+    let non_empty: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    // Live-composer guard: inspect the composer/footer region (lines after the last horizontal
+    // rule, or at most the last 3 non-empty lines). If it shows an active OpenCode input bar
+    // without a quota/rate-limit banner inside the composer region itself, ignore earlier chat
+    // scrollback above it.
+    let composer_start = non_empty
+        .iter()
+        .rposition(|line| is_horizontal_rule_line(line))
+        .map(|idx| idx + 1)
+        .unwrap_or_else(|| non_empty.len().saturating_sub(3));
+    let composer_region = non_empty[composer_start..]
+        .join("\n")
+        .to_ascii_lowercase();
+    let has_live_composer = composer_region.contains("ask anything")
+        || composer_region.contains("ctrl+p commands")
+        || composer_region.contains("tab agents")
+        || composer_region.contains("ctrl+x")
+        || composer_region.contains("? for help");
+    if has_live_composer
+        && matches_quota_screen_lower(TuiSubmitStrategy::Antigravity, &composer_region).is_none()
+    {
+        return None;
+    }
+
+    let tail_start = non_empty.len().saturating_sub(24);
+    let tail = non_empty[tail_start..].join("\n");
+    let lower = tail.to_ascii_lowercase();
+    let reason = matches_quota_screen_lower(TuiSubmitStrategy::Antigravity, &lower)?;
+    Some(QuotaScreenHit {
+        reason,
+        reset_at: extract_quota_reset_hint(&tail),
+    })
+}
+
 fn matches_quota_screen_lower(strategy: TuiSubmitStrategy, lower: &str) -> Option<&'static str> {
     let shared_quota = [
         "you have reached your quota",
@@ -2116,6 +2164,12 @@ fn matches_quota_screen_lower(strategy: TuiSubmitStrategy, lower: &str) -> Optio
         "you've hit your 5-hour limit",
         "you've hit your weekly limit",
         "overage limit reached",
+        "daily limit reached",
+        "session limit reached",
+        "model limit reached",
+        "credits exhausted",
+        "you have reached your limit",
+        "you've reached your limit",
     ];
     if shared_quota.iter().any(|needle| lower.contains(needle)) {
         return Some("quota_exhausted");

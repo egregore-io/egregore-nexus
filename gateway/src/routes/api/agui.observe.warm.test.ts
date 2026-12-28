@@ -83,8 +83,9 @@ describe("/api/agui/observe?session warm ingress", () => {
     const canonicalDb = {
       execute: vi.fn(async (query: string | { sql: string; args?: unknown[] }) => {
         const sql = typeof query === "string" ? query : query.sql;
-        if (sql.includes("FROM identities WHERE agent_id")) return { rows: [] };
-        if (sql.includes("FROM identities WHERE name")) {
+        if (sql.includes("sqlite_master")) return { rows: [{ "1": 1 }] };
+        if (sql.includes("FROM identities_directory_v1") && sql.includes("d.agent_id = ?")) return { rows: [] };
+        if (sql.includes("FROM identities_directory_v1") && sql.includes("d.name = ?")) {
           return {
             rows: [{
               agent_id: "a_ben",
@@ -96,7 +97,7 @@ describe("/api/agui/observe?session warm ingress", () => {
             }],
           };
         }
-        if (sql.includes("FROM runtime_descriptors")) {
+        if (sql.includes("FROM core_shared_runtime_status_v1")) {
           return { rows: [{ session_id: "s_gateway_ben", runtime_id: "r_gateway_ben" }] };
         }
         return { rows: [] };
@@ -112,16 +113,16 @@ describe("/api/agui/observe?session warm ingress", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(canonicalDb.execute).toHaveBeenNthCalledWith(1, expect.objectContaining({
-      sql: expect.stringContaining("WHERE agent_id = ?"),
+    expect(canonicalDb.execute).toHaveBeenCalledWith(expect.objectContaining({
+      sql: expect.stringContaining("WHERE d.agent_id = ?"),
       args: ["ben"],
     }));
-    expect(canonicalDb.execute).toHaveBeenNthCalledWith(2, expect.objectContaining({
-      sql: expect.stringContaining("WHERE name = ?"),
+    expect(canonicalDb.execute).toHaveBeenCalledWith(expect.objectContaining({
+      sql: expect.stringContaining("WHERE d.name = ?"),
       args: ["ben"],
     }));
-    expect(canonicalDb.execute).toHaveBeenNthCalledWith(3, expect.objectContaining({
-      sql: expect.stringContaining("FROM runtime_descriptors"),
+    expect(canonicalDb.execute).toHaveBeenCalledWith(expect.objectContaining({
+      sql: expect.stringContaining("FROM core_shared_runtime_status_v1"),
       args: ["a_ben"],
     }));
     expect(getReadDb).not.toHaveBeenCalled();
@@ -165,8 +166,8 @@ describe("/api/agui/observe?session warm ingress", () => {
     const canonicalDb = {
       execute: vi.fn(async (query: string | { sql: string; args?: unknown[] }) => {
         const sql = typeof query === "string" ? query : query.sql;
-        if (sql.includes("FROM identities WHERE agent_id")) return { rows: [] };
-        if (sql.includes("FROM identities WHERE name")) {
+        if (sql.includes("FROM identities_directory_v1") && sql.includes("d.agent_id = ?")) return { rows: [] };
+        if (sql.includes("FROM identities_directory_v1") && sql.includes("d.name = ?")) {
           return { rows: [{ agent_id: "a_alias", name: "valid-alias", metadata_json: "{}" }] };
         }
         return { rows: [] };
@@ -219,8 +220,10 @@ describe("/api/agui/observe?session warm ingress", () => {
     const canonicalDb = {
       execute: vi.fn(async (query: string | { sql: string; args?: unknown[] }) => {
         const sql = typeof query === "string" ? query : query.sql;
-        if (sql.includes("FROM identities WHERE agent_id")) return { rows: [identityRow] };
-        if (sql.includes("FROM runtime_descriptors")) {
+        if (sql.includes("sqlite_master")) return { rows: [{ "1": 1 }] };
+        if (sql.includes("identities_directory_v1") && sql.includes("d.agent_id = ?")) return { rows: [identityRow] };
+        if (sql.includes("identities_metadata_v1")) return { rows: [{ metadata_json: identityRow.metadata_json }] };
+        if (sql.includes("FROM core_shared_runtime_status_v1")) {
           return { rows: [{ session_id: "s_managed", runtime_id: "r_managed" }] };
         }
         return { rows: [] };
@@ -280,11 +283,13 @@ describe("/api/agui/observe?session warm ingress", () => {
       execute: vi.fn(async (query: string | { sql: string; args?: unknown[] }) => {
         const sql = typeof query === "string" ? query : query.sql;
         const args = typeof query === "string" ? [] : query.args ?? [];
-        if (sql.includes("FROM identities WHERE agent_id")) {
+        if (sql.includes("sqlite_master")) return { rows: [{ "1": 1 }] };
+        if (sql.includes("identities_directory_v1") && sql.includes("d.agent_id = ?")) {
           return { rows: args[0] === "a_managed" ? [identityRow] : [] };
         }
-        if (sql.includes("FROM identities WHERE name")) return { rows: [identityRow] };
-        if (sql.includes("FROM runtime_descriptors")) {
+        if (sql.includes("identities_directory_v1") && sql.includes("d.name = ?")) return { rows: [identityRow] };
+        if (sql.includes("identities_metadata_v1")) return { rows: [{ metadata_json: identityRow.metadata_json }] };
+        if (sql.includes("FROM core_shared_runtime_status_v1")) {
           return { rows: [{ session_id: "s_managed", runtime_id: "r_managed" }] };
         }
         return { rows: [] };
@@ -309,8 +314,9 @@ describe("/api/agui/observe?session warm ingress", () => {
     const canonicalDb = {
       execute: vi.fn(async (query: string | { sql: string; args?: unknown[] }) => {
         const sql = typeof query === "string" ? query : query.sql;
-        if (sql.includes("WHERE agent_id = ?")) return { rows: [] };
-        if (sql.includes("WHERE name = ?")) {
+        if (sql.includes("sqlite_master")) return { rows: [{ "1": 1 }] };
+        if (sql.includes("WHERE d.agent_id = ?") || sql.includes("WHERE agent_id = ?")) return { rows: [] };
+        if (sql.includes("WHERE d.name = ?") || sql.includes("WHERE name = ?")) {
           return {
             rows: [
               { agent_id: "a_one", name: "duplicate", metadata_json: "{}" },

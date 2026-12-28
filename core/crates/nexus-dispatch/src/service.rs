@@ -79,7 +79,7 @@ impl DispatchPort for DispatchService {
         let limit = req.max.unwrap_or(self.deps.drain_limit);
         let inbox = Inbox::new(&self.deps.store);
 
-        let first = InboxDrainer::drain_once(
+        let mut first = InboxDrainer::drain_once(
             &inbox,
             &caller.session,
             &caller.project,
@@ -88,7 +88,9 @@ impl DispatchPort for DispatchService {
         )
         .await
         .map_err(into_contract)?;
-        if first.counts.total > 0 {
+        let attached_summary =
+            InboxDrainer::attach_away_summary(&self.deps.store, &caller.session, &mut first).await;
+        if first.counts.total > 0 || attached_summary {
             return Ok(first);
         }
 
@@ -104,7 +106,7 @@ impl DispatchPort for DispatchService {
         )
         .await;
 
-        InboxDrainer::drain_once(
+        let mut second = InboxDrainer::drain_once(
             &inbox,
             &caller.session,
             &caller.project,
@@ -112,7 +114,10 @@ impl DispatchPort for DispatchService {
             self.deps.preview_chars,
         )
         .await
-        .map_err(into_contract)
+        .map_err(into_contract)?;
+        let _ = InboxDrainer::attach_away_summary(&self.deps.store, &caller.session, &mut second)
+            .await;
+        Ok(second)
     }
 
     /// Per-message ack (DM split-ack): move one in-flight row to `acked`.

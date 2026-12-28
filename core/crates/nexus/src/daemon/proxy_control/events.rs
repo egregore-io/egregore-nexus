@@ -52,6 +52,9 @@ pub struct ProxyDeliveryEvent {
     /// Observed account login handle for the credential actually sent by the proxy (T-1915 Slice 3 / T-1927).
     #[serde(default)]
     pub account_login_handle: Option<String>,
+    /// Human-readable proven sign-in name for the credential actually sent by the proxy.
+    #[serde(default)]
+    pub account_login_name: Option<String>,
     /// Bounded model identifier (e.g. `"claude-opus-4-6"`, `"gpt-5.4"`) for `usage_observed`.
     #[serde(default)]
     pub model: Option<String>,
@@ -64,6 +67,18 @@ pub struct ProxyDeliveryEvent {
     /// Structured error class: `rate_limit` | `local_contention` | `auth` | `overload` | `server_error` | `timeout` | `network`.
     #[serde(default)]
     pub error_kind: Option<String>,
+    /// Underlying low-level error code observed by the proxy (e.g. `ECONNRESET`, `ERR_STREAM_PREMATURE_CLOSE`, `ETIMEDOUT`).
+    #[serde(default)]
+    pub error_code: Option<String>,
+    /// Structured stream termination reason observed by the proxy (e.g. `upstream_error`, `upstream_aborted`, `upstream_premature_close`, `request_timeout`).
+    #[serde(default)]
+    pub stream_close_reason: Option<String>,
+    /// Bytes received from upstream before the stream failed, when reported on a mid-stream `proxy_error`.
+    #[serde(default)]
+    pub bytes_in: Option<u64>,
+    /// True when the failed upstream attempt used a pooled keep-alive socket.
+    #[serde(default)]
+    pub reused_socket: Option<bool>,
     /// True when the wait or backoff came from local per-account concurrency-slot contention rather
     /// than an upstream provider error.
     #[serde(default)]
@@ -122,6 +137,21 @@ pub struct ProxyDeliveryEvent {
     /// Classified refresh failure kind when reactive 401 refresh fails (zero secrets).
     #[serde(default)]
     pub refresh_failure_kind: Option<String>,
+    /// Ephemeral preview identifier for headed-Claude live text previews (`text_preview`, `text_preview_clear`).
+    #[serde(default)]
+    pub preview_id: Option<String>,
+    /// Monotonic per-preview delta sequence number (`text_preview`).
+    #[serde(default)]
+    pub seq: Option<u64>,
+    /// Unicode code-point offset preceding `delta` within `preview_id` (`text_preview`).
+    #[serde(default)]
+    pub offset: Option<u64>,
+    /// Ephemeral assistant text preview delta (`text_preview`). Never logged or persisted.
+    #[serde(default)]
+    pub delta: Option<String>,
+    /// True on the final preview frame of a completed response (`text_preview`).
+    #[serde(default)]
+    pub done: Option<bool>,
     /// Event timestamp (epoch ms); defaults to daemon `now()`.
     #[serde(default)]
     pub ts: Option<i64>,
@@ -138,6 +168,109 @@ pub struct ProxyDeliveryEventAck {
 }
 
 const MAX_MODEL_ID_LEN: usize = 128;
+const MAX_ERROR_TOKEN_LEN: usize = 64;
+const MAX_PREVIEW_ID_LEN: usize = 128;
+
+fn sanitize_error_token(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_ERROR_TOKEN_LEN
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+const MAX_PREVIEW_DELTA_BYTES: usize = 65_536;
+const PREVIEW_ELIGIBILITY_CACHE_TTL_MS: i64 = 5_000;
+const MAX_PREVIEW_ELIGIBILITY_CACHE_ENTRIES: usize = 512;
+
+#[derive(Clone)]
+struct CachedPreviewEligibility {
+    is_headed_claude: bool,
+    agent_id: Option<String>,
+    expires_at_ms: i64,
+}
+
+static PREVIEW_ELIGIBILITY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, CachedPreviewEligibility>>,
+> = std::sync::OnceLock::new();
+
+fn sanitize_preview_id(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_PREVIEW_ID_LEN
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+async fn resolve_headed_claude_preview_target(
+    state: &AppState,
+    session_id: &str,
+    fallback_agent_id: Option<&str>,
+) -> (bool, Option<String>) {
+    let now_ms = nexus_common::now();
+    let cache = PREVIEW_ELIGIBILITY_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .filter(|entry| entry.expires_at_ms > now_ms)
+        .cloned()
+    {
+        return (
+            hit.is_headed_claude,
+            hit.agent_id
+                .or_else(|| fallback_agent_id.map(str::to_string)),
+        );
+    }
+
+    let row = Sessions::new(&state.store)
+        .find_by_session_id(&SessionId(session_id.to_string()))
+        .await
+        .ok()
+        .flatten();
+    let is_headed_claude = row.as_ref().is_some_and(|r| {
+        let is_claude = r.agent.as_deref().is_some_and(|h| {
+            let norm = h.trim().to_ascii_lowercase();
+            norm == "claude" || norm == "claude-code"
+        });
+        let is_headed_pty = r
+            .transport
+            .as_deref()
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("pty"));
+        is_claude && is_headed_pty
+    });
+    let resolved_agent_id = row
+        .and_then(|r| r.agent_id)
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| fallback_agent_id.map(str::to_string));
+
+    let mut guard = cache.lock().unwrap();
+    if guard.len() >= MAX_PREVIEW_ELIGIBILITY_CACHE_ENTRIES && !guard.contains_key(session_id) {
+        guard.retain(|_, v| v.expires_at_ms > now_ms);
+        if guard.len() >= MAX_PREVIEW_ELIGIBILITY_CACHE_ENTRIES {
+            if let Some(evict) = guard.keys().next().cloned() {
+                guard.remove(&evict);
+            }
+        }
+    }
+    guard.insert(
+        session_id.to_string(),
+        CachedPreviewEligibility {
+            is_headed_claude,
+            agent_id: resolved_agent_id.clone(),
+            expires_at_ms: now_ms.saturating_add(PREVIEW_ELIGIBILITY_CACHE_TTL_MS),
+        },
+    );
+    (is_headed_claude, resolved_agent_id)
+}
 
 /// Validate a bounded model identifier (`1..=128` ASCII chars, no whitespace or control bytes)
 /// so prompt/body text can never enter structured usage analytics logs.
@@ -375,25 +508,43 @@ pub fn proxy_prompt_occupancy_tokens(
     }
 }
 
-/// Update an active runtime's observed `account_login_handle` from the credential the proxy
-/// actually sent upstream (T-1915 Slice 3 / T-1927 Path A).
+/// Update an active runtime's observed `account_login_handle` and readable `account_login_name`
+/// from the credential the proxy actually sent or confirmed upstream.
 ///
-/// Under proxy-swap, the harness process may share a host login while the proxy swaps in a
-/// different account's token per request (and can switch accounts mid-session without restart).
+/// `account_login_handle` is strictly a real sign-in handle/email (never `"This computer's login"`,
+/// `"unknown-login"`, or raw `acc_...` IDs). `account_login_name` carries the human-facing name.
 /// Only active, non-stopped runtimes are updated, and steady-state repeats are a no-op so we
 /// avoid redundant SQLite writes and `RuntimeUpserted` broadcasts.
-async fn update_runtime_account_login_from_proxy(
+pub(crate) async fn update_runtime_account_login_from_proxy(
     state: &AppState,
     session_id: &str,
     agent_id: Option<&str>,
     account_login_handle: Option<&str>,
+    account_login_name: Option<&str>,
 ) {
-    let Some(handle) = account_login_handle
+    let handle = account_login_handle
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.bytes().any(|b| b.is_ascii_control()))
-    else {
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 254
+                && !s.bytes().any(|b| b.is_ascii_control())
+                && !s.eq_ignore_ascii_case("unknown-login")
+                && !s.eq_ignore_ascii_case("This computer's login")
+                && !s.starts_with("acc_")
+        });
+    let name = account_login_name
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 254
+                && !s.bytes().any(|b| b.is_ascii_control())
+                && !s.eq_ignore_ascii_case("unknown-login")
+                && !s.starts_with("acc_")
+        })
+        .or(handle);
+    if handle.is_none() && name.is_none() {
         return;
-    };
+    }
     let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
     let Ok(Some(row)) = runtimes.find_by_runtime_id(session_id).await else {
         return;
@@ -401,18 +552,19 @@ async fn update_runtime_account_login_from_proxy(
     if !row.active || row.stopped_at.is_some() {
         return;
     }
-    if row.account_login_handle.as_deref() == Some(handle) {
+    let effective_existing_name = row
+        .account_login_name
+        .as_deref()
+        .or(row.account_login_handle.as_deref());
+    if row.account_login_handle.as_deref() == handle && effective_existing_name == name {
         return;
     }
-    if let Err(err) = runtimes
-        .set_account_login_handle(session_id, Some(handle))
-        .await
-    {
+    if let Err(err) = runtimes.set_account_login(session_id, handle, name).await {
         tracing::warn!(
             target: "nexus::proxy",
             session_id = %session_id,
             error = %err,
-            "failed to update runtime account_login_handle from proxy event"
+            "failed to update runtime account login from proxy event"
         );
         return;
     }
@@ -451,10 +603,12 @@ pub async fn ingest_proxy_event(
         && kind != "quota_observed"
         && kind != "credential_retry_after_401"
         && kind != "provider_healthy"
+        && kind != "text_preview"
+        && kind != "text_preview_clear"
     {
         return Err(ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
-            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'rate_limit_wait', 'pact_recorded', 'usage_observed', 'quota_observed', 'credential_retry_after_401', or 'provider_healthy'".into(),
+            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'rate_limit_wait', 'pact_recorded', 'usage_observed', 'quota_observed', 'credential_retry_after_401', 'provider_healthy', 'text_preview', or 'text_preview_clear'".into(),
         });
     }
 
@@ -501,6 +655,122 @@ pub async fn ingest_proxy_event(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_tier)
         .to_string();
+
+    if kind == "text_preview" || kind == "text_preview_clear" {
+        let Some(preview_id) = sanitize_preview_id(event.preview_id.as_deref()) else {
+            return Err(ContractError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: "text preview event requires a bounded previewId".into(),
+            });
+        };
+        let (is_headed_claude, resolved_agent_id) = resolve_headed_claude_preview_target(
+            state,
+            &resolved_session_id,
+            agent_id.as_deref(),
+        )
+        .await;
+        if !is_headed_claude {
+            return Ok(ProxyDeliveryEventAck {
+                accepted: true,
+                session_id: resolved_session_id,
+                state: "ignored".to_string(),
+                confirmed_by: tier,
+            });
+        }
+        // `resolve_headed_claude_preview_target` already proved this session is headed Claude;
+        // avoid a per-chunk SQLite lookup on every streaming preview delta.
+        let preview_program = Some("claude".to_string());
+        if kind == "text_preview" {
+            let delta = event.delta.unwrap_or_default();
+            if delta.len() > MAX_PREVIEW_DELTA_BYTES {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: "text_preview delta exceeds 64 KiB limit".into(),
+                });
+            }
+            let seq = event.seq.unwrap_or(0);
+            let offset = event.offset.unwrap_or(0);
+            let done = event.done.unwrap_or(false);
+            state.core_events.publish_live_piece(
+                resolved_agent_id.clone(),
+                &resolved_session_id,
+                None,
+                None,
+                preview_program,
+                "text_preview",
+                None,
+                None,
+                None,
+                None,
+                nexus_common::now(),
+                serde_json::json!({
+                    "previewId": preview_id,
+                    "seq": seq,
+                    "offset": offset,
+                    "delta": delta,
+                    "done": done,
+                }),
+            );
+            if let Some(gw) = state.ws.gateway_stream_publisher() {
+                gw.publish_text_preview(
+                    &resolved_session_id,
+                    resolved_agent_id.as_deref(),
+                    preview_id,
+                    seq,
+                    offset,
+                    delta,
+                    done,
+                );
+            }
+        } else {
+            let reason = event
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| {
+                    matches!(
+                        *r,
+                        "canonical_text"
+                            | "tool_call"
+                            | "turn_end"
+                            | "stream_abort"
+                            | "runtime_stopped"
+                    )
+                })
+                .unwrap_or("stream_abort");
+            state.core_events.publish_live_piece(
+                resolved_agent_id.clone(),
+                &resolved_session_id,
+                None,
+                None,
+                preview_program,
+                "text_preview_clear",
+                None,
+                None,
+                None,
+                None,
+                nexus_common::now(),
+                serde_json::json!({
+                    "previewId": preview_id,
+                    "reason": reason,
+                }),
+            );
+            if let Some(gw) = state.ws.gateway_stream_publisher() {
+                gw.publish_text_preview_clear(
+                    &resolved_session_id,
+                    resolved_agent_id.as_deref(),
+                    preview_id,
+                    reason,
+                );
+            }
+        }
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: kind.to_string(),
+            confirmed_by: tier,
+        });
+    }
 
     if kind == "credential_retry_after_401" {
         let trace_id = event
@@ -630,6 +900,7 @@ pub async fn ingest_proxy_event(
             &resolved_session_id,
             agent_id.as_deref(),
             event.account_login_handle.as_deref(),
+            event.account_login_name.as_deref(),
         )
         .await;
         if event.status.is_none_or(|code| (200..300).contains(&code)) {
@@ -703,6 +974,7 @@ pub async fn ingest_proxy_event(
             &resolved_session_id,
             agent_id.as_deref(),
             event.account_login_handle.as_deref(),
+            event.account_login_name.as_deref(),
         )
         .await;
         // Passive quota headers (`quota_observed`) are emitted even on HTTP 429 responses
@@ -984,6 +1256,8 @@ pub async fn ingest_proxy_event(
         proxy_error_model = attr_model.clone();
         proxy_error_quota_exhausted = quota_class.is_some();
         proxy_error_reset_at = reset_at.clone();
+        let error_code = sanitize_error_token(event.error_code.as_deref());
+        let stream_close_reason = sanitize_error_token(event.stream_close_reason.as_deref());
         tracing::warn!(
             target: "nexus::delivery",
             event = "delivery.proxy.error",
@@ -1002,6 +1276,11 @@ pub async fn ingest_proxy_event(
             model = attr_model.as_deref().unwrap_or(""),
             status = ?event.status,
             error_kind = event.error_kind.as_deref().unwrap_or(""),
+            error_code = error_code.unwrap_or(""),
+            stream_close_reason = stream_close_reason.unwrap_or(""),
+            mid_stream = event.mid_stream.unwrap_or(false),
+            bytes_in = ?event.bytes_in,
+            reused_socket = ?event.reused_socket,
             quota_exhausted = quota_class.is_some(),
             reset_at = reset_at.as_deref().unwrap_or(""),
             error = reason.as_deref().unwrap_or("upstream proxy error"),
@@ -1394,6 +1673,20 @@ pub async fn ingest_proxy_event(
         }
         if let Some(error_kind) = event.error_kind.as_deref().filter(|s| !s.is_empty()) {
             map.insert("errorKind".into(), json!(error_kind));
+        }
+        if let Some(error_code) = sanitize_error_token(event.error_code.as_deref()) {
+            map.insert("errorCode".into(), json!(error_code));
+        }
+        if let Some(stream_close_reason) =
+            sanitize_error_token(event.stream_close_reason.as_deref())
+        {
+            map.insert("streamCloseReason".into(), json!(stream_close_reason));
+        }
+        if let Some(bytes_in) = event.bytes_in {
+            map.insert("bytesIn".into(), json!(bytes_in));
+        }
+        if let Some(reused_socket) = event.reused_socket {
+            map.insert("reusedSocket".into(), json!(reused_socket));
         }
         if let Some(retry_after_ms) = event.retry_after_ms {
             map.insert("retryAfterMs".into(), json!(retry_after_ms));
@@ -2703,5 +2996,88 @@ mod tests {
         assert_eq!(ack_agy.state, "failed");
         assert!(crate::daemon::quota_exhausted::active_for_session(&sid_agy).is_some());
         crate::daemon::quota_exhausted::clear_tracked_only(&sid_agy);
+    }
+
+    #[tokio::test]
+    async fn proxy_error_propagates_sanitized_error_code_and_stream_close_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let operator = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        let sid = SessionId("s_codex_midstream_errcode".into());
+        seed_test_session(&store, "a_codex_mid", &sid.0, "codex-mid", "codex", "acp").await;
+        let mut rx = state.ws.subscribe();
+
+        let ack = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "proxy_error".into(),
+                agent_id: Some("a_codex_mid".into()),
+                session_id: Some(sid.0.clone()),
+                provider: Some("openai".into()),
+                harness: Some("codex".into()),
+                error_kind: Some("network".into()),
+                error_code: Some("ECONNRESET".into()),
+                stream_close_reason: Some("upstream_premature_close".into()),
+                mid_stream: Some(true),
+                bytes_in: Some(1_024),
+                reused_socket: Some(false),
+                ts: Some(5_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack.state, "failed");
+        let emitted = rx.recv().await.expect("expected WS delivery_status update");
+        let data = &emitted.params.unwrap()["data"];
+        assert_eq!(data["errorKind"], "network");
+        assert_eq!(data["errorCode"], "ECONNRESET");
+        assert_eq!(data["streamCloseReason"], "upstream_premature_close");
+        assert_eq!(data["midStream"], true);
+        assert_eq!(data["bytesIn"], 1_024);
+        assert_eq!(data["reusedSocket"], false);
+
+        // Unsafe characters in errorCode / streamCloseReason are dropped.
+        let ack_bad = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "proxy_error".into(),
+                agent_id: Some("a_codex_mid".into()),
+                session_id: Some(sid.0.clone()),
+                provider: Some("openai".into()),
+                harness: Some("codex".into()),
+                error_kind: Some("network".into()),
+                error_code: Some("ECONNRESET sk-secret\n".into()),
+                stream_close_reason: Some("bad reason with spaces".into()),
+                mid_stream: Some(true),
+                ts: Some(5_100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack_bad.state, "failed");
+        let emitted_bad = rx.recv().await.expect("expected WS update");
+        let bad_data = &emitted_bad.params.unwrap()["data"];
+        assert!(bad_data.get("errorCode").is_none());
+        assert!(bad_data.get("streamCloseReason").is_none());
     }
 }

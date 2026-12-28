@@ -1220,6 +1220,9 @@ function projectionMessage(payload: unknown): HookMessage {
       ? value.mention.filter((entry): entry is string => typeof entry === "string")
       : [],
     metadata: parseObject(value.metadata),
+    ...(Array.isArray(value.answers) && value.answers.length > 0
+      ? { answers: value.answers.filter((entry): entry is string => typeof entry === "string") }
+      : {}),
   };
 }
 

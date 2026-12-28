@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { migrateGatewayStore } from "@server/store/migrations";
-import { insertCanonicalMessage } from "@server/store/repos/messages";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestMessage } from "@server/store/tests/durableTestSchema";
 import { Kind, Tier } from "@shared/types";
 import type { ReadDb } from "@drizzle/client";
 
@@ -54,12 +54,9 @@ interface SubmittedCommand {
 async function makeHarness() {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, role, tier, metadata_json, updated_at)
-          VALUES ('h_owner', 'Operator User', 'human', 'admin', '{"kind":"human"}', 100),
-                 ('a_kernel', 'kernel', 'agent', 'agent', '{"kind":"agent"}', 100)`,
-    args: [],
-  });
+  await applyGatewayDurableTestSchema(db);
+  await seedTestIdentity(db, { agentId: "h_owner", name: "Operator User", role: "human", tier: "admin", metadataJson: '{"kind":"human"}', updatedAt: 100 });
+  await seedTestIdentity(db, { agentId: "a_kernel", name: "kernel", role: "agent", tier: "agent", metadataJson: '{"kind":"agent"}', updatedAt: 100 });
 
   const submitted: SubmittedCommand[] = [];
   let seq = 0;
@@ -75,22 +72,23 @@ async function makeHarness() {
       };
       const messageId = `m_t1734_${++seq}`;
       const isDm = body.to.verb === "dm";
-      await insertCanonicalMessage(db, {
+      await seedTestMessage(db, {
         messageId,
         kind: isDm ? "dm" : "thread",
         fromName: OPERATOR_CALLER.name,
         fromAgentId: OPERATOR_CALLER.agentId,
         toName: isDm ? (body.to.name ?? "kernel") : (body.to.thread ?? "design"),
-        toAgentId: isDm ? (body.to.agentId ?? "a_kernel") : undefined,
-        summary: body.summary,
+        toAgentId: isDm ? (body.to.agentId ?? "a_kernel") : null,
+        threadId: isDm ? null : (body.to.thread ?? "design"),
+        summary: body.summary ?? null,
         body: body.body,
-        provenance: {
+        provenanceJson: JSON.stringify({
           from: OPERATOR_CALLER.name,
           kind: Kind.Human,
           locality: "local",
-        },
+        }),
         createdAt: 1_700_000_000_000 + seq,
-        metadata: body.metadata,
+        metadataJson: JSON.stringify(body.metadata ?? {}),
       });
       return { messageId, fanout: 1 } as T;
     },
@@ -295,7 +293,7 @@ describe("message metadata.relay and voice round-trip", () => {
 
   it("omits metadata on ordinary messages and never leaks internal metadata keys", async () => {
     const { db, deps, request } = await makeHarness();
-    await insertCanonicalMessage(db, {
+    await seedTestMessage(db, {
       messageId: "m_internal_only",
       kind: "dm",
       fromName: OPERATOR_CALLER.name,
@@ -303,9 +301,9 @@ describe("message metadata.relay and voice round-trip", () => {
       toName: "kernel",
       toAgentId: "a_kernel",
       body: "plain DM",
-      provenance: { from: OPERATOR_CALLER.name, kind: Kind.Human, locality: "local" },
+      provenanceJson: JSON.stringify({ from: OPERATOR_CALLER.name, kind: Kind.Human, locality: "local" }),
       createdAt: 1_700_000_000_999,
-      metadata: { peerTargets: { originThreadId: "", peers: {} }, busEnvelope: { v: 1 } },
+      metadataJson: JSON.stringify({ peerTargets: { originThreadId: "", peers: {} }, busEnvelope: { v: 1 } }),
     });
 
     const dmHistoryRes = await handle(

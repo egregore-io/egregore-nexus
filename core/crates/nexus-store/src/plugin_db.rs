@@ -14,11 +14,12 @@
 //!   priority queue, short atomic single-batch transactions (no interactive cross-IPC txns),
 //!   per-plugin write budgets, and `sqlite3_progress_handler` wall-clock interrupts.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -58,6 +59,14 @@ pub const MAX_CONCURRENT_PLUGIN_READS: usize = 32;
 pub const MAX_CONCURRENT_READS_PER_PLUGIN: usize = 4;
 /// Maximum concurrent plugin read queries per privileged plugin (e.g. Gateway).
 pub const MAX_CONCURRENT_READS_PRIVILEGED: usize = 16;
+/// Maximum idle read-only SQLite connections retained in `PluginDbEngine`'s read pool.
+const MAX_IDLE_READ_CONNS: usize = MAX_CONCURRENT_READS_PRIVILEGED;
+/// Maximum concurrent readiness probes (`SELECT 1`) served off the main read-concurrency queue.
+const MAX_CONCURRENT_READINESS_PROBES: usize = 2;
+/// Bounded wait before failing a readiness probe when both readiness slots are busy.
+const READINESS_PROBE_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+/// Default wall-clock deadline for readiness probes (`SELECT 1`).
+const READINESS_PROBE_DEADLINE_MS: u64 = 250;
 /// Bounded wait before failing a read query when a plugin's read semaphore is momentarily full.
 const READ_PERMIT_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Core writes serviced before yielding one turn to a waiting plugin (anti-starvation).
@@ -647,6 +656,54 @@ enum QueuedOp {
     Plugin(PluginWriteOp),
 }
 
+/// Which published tables and views are watched, by the plugin that owns them, and who is told.
+pub struct PublishedDataWatch {
+    pub names: HashMap<String, BTreeSet<String>>,
+    /// Called by the writer thread after the commit, with the owner and what has changed. Must
+    /// not wait for anything.
+    pub changed: Box<dyn Fn(&str, BTreeSet<String>) + Send + Sync>,
+}
+
+struct PublishedData {
+    watch: Arc<RwLock<Option<PublishedDataWatch>>>,
+    /// The tables behind each view, until a table or view changes its shape.
+    read_by_view: HashMap<String, HashSet<String>>,
+}
+
+impl PublishedData {
+    fn report(
+        &mut self,
+        raw: *mut ffi::sqlite3,
+        policy: &PluginDbPolicy,
+        batch: &AuthorizerContext,
+    ) {
+        if batch.changed_schema {
+            self.read_by_view.clear();
+        }
+        if batch.changed_objects.is_empty() {
+            return;
+        }
+        let watch = self.watch.read().unwrap_or_else(|p| p.into_inner());
+        let Some(watch) = watch.as_ref() else { return };
+        let Some(names) = watch.names.get(&policy.plugin_id) else {
+            return;
+        };
+        let mut changed = BTreeSet::new();
+        for name in names {
+            let behind = self
+                .read_by_view
+                .entry(name.clone())
+                .or_insert_with(|| tables_behind(raw, name));
+            if batch.changed_objects.contains(name) || !behind.is_disjoint(&batch.changed_objects) {
+                changed.insert(name.clone());
+            }
+        }
+        if !changed.is_empty() {
+            (watch.changed)(&policy.plugin_id, changed);
+        }
+    }
+}
+
 /// Daemon-owned storage engine for `nexus.db` enforcing per-plugin credentials, SQLite authorizer
 /// policies, progress-handler interrupts, per-plugin and global write budgets, bounded read
 /// concurrency, and a core-first writer queue.
@@ -656,10 +713,14 @@ pub struct PluginDbEngine {
     budgets: Mutex<HashMap<String, PluginRateWindow>>,
     global_write_budget: Arc<Mutex<GlobalWriteWindow>>,
     read_semaphore: Arc<tokio::sync::Semaphore>,
+    readiness_semaphore: Arc<tokio::sync::Semaphore>,
+    read_pool: Arc<Mutex<ReadPoolState>>,
+    read_connections_opened: Arc<AtomicU64>,
     per_plugin_reads: Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     queue: Arc<(Mutex<WriterQueueState>, Condvar)>,
     denial_log: Arc<Mutex<VecDeque<AuthorizerDenial>>>,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
+    watch: Arc<RwLock<Option<PublishedDataWatch>>>,
 }
 
 impl PluginDbEngine {
@@ -687,6 +748,8 @@ impl PluginDbEngine {
         let thread_queue = queue.clone();
         let thread_denials = denial_log.clone();
         let thread_global_budget = global_write_budget.clone();
+        let watch = Arc::new(RwLock::new(None));
+        let thread_watch = Arc::clone(&watch);
 
         let handle = thread::Builder::new()
             .name("nexus-plugin-db-writer".into())
@@ -707,6 +770,10 @@ impl PluginDbEngine {
                     thread_denials,
                     thread_global_budget,
                     core_writers_active,
+                    PublishedData {
+                        watch: thread_watch,
+                        read_by_view: HashMap::new(),
+                    },
                 );
                 unsafe {
                     ffi::sqlite3_close_v2(raw);
@@ -724,10 +791,16 @@ impl PluginDbEngine {
             budgets: Mutex::new(HashMap::new()),
             global_write_budget,
             read_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PLUGIN_READS)),
+            readiness_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_READINESS_PROBES,
+            )),
+            read_pool: Arc::new(Mutex::new(ReadPoolState::default())),
+            read_connections_opened: Arc::new(AtomicU64::new(0)),
             per_plugin_reads: Mutex::new(HashMap::new()),
             queue,
             denial_log,
             writer_thread: Mutex::new(Some(handle)),
+            watch,
         }))
     }
 
@@ -742,6 +815,45 @@ impl PluginDbEngine {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Total number of read-only SQLite connections opened by `plugin_query` on this engine.
+    pub fn read_connections_opened(&self) -> u64 {
+        self.read_connections_opened.load(Ordering::Relaxed)
+    }
+
+    /// Number of idle read-only SQLite connections currently held in the read pool.
+    pub fn idle_read_connections(&self) -> usize {
+        self.read_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .idle
+            .len()
+    }
+
+    /// Close all currently idle pooled read connections immediately (without shutting down the pool).
+    pub fn close_idle_read_connections(&self) {
+        let drained = {
+            let mut guard = self.read_pool.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut guard.idle)
+        };
+        drop(drained);
+    }
+
+    /// Mark the read connection pool shut down and close every idle read connection immediately so
+    /// no open file handles remain on shutdown (required on Windows for updates and restores).
+    pub fn shutdown_read_pool(&self) {
+        let drained = {
+            let mut guard = self.read_pool.lock().unwrap_or_else(|p| p.into_inner());
+            guard.shutdown = true;
+            std::mem::take(&mut guard.idle)
+        };
+        drop(drained);
+    }
+
+    /// Say from now on when one of these published tables or views has changed.
+    pub fn watch_published_data(&self, watch: PublishedDataWatch) {
+        *self.watch.write().unwrap_or_else(|p| p.into_inner()) = Some(watch);
     }
 
     /// Issue a fresh boot-scoped CSPRNG credential for `policy` (revoking any prior token for the
@@ -862,68 +974,191 @@ impl PluginDbEngine {
         max_rows: Option<usize>,
     ) -> Result<PluginQueryResult, PluginDbError> {
         let policy = self.authenticate(token)?;
-        let per_plugin_limit = match policy.tier {
-            PluginStorageTier::Privileged => MAX_CONCURRENT_READS_PRIVILEGED,
-            PluginStorageTier::Standard => MAX_CONCURRENT_READS_PER_PLUGIN,
+        if is_read_pool_shutdown(&self.read_pool) {
+            return Err(PluginDbError::Store("plugin read pool is shut down".into()));
+        }
+        let readiness_probe = is_readiness_probe(&stmt);
+        let default_deadline = match policy.tier {
+            PluginStorageTier::Privileged => DEFAULT_READ_DEADLINE_MS_PRIVILEGED,
+            PluginStorageTier::Standard => DEFAULT_READ_DEADLINE_MS,
         };
-        let plugin_sem = {
-            let mut map = self
-                .per_plugin_reads
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            map.entry(policy.plugin_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(per_plugin_limit)))
-                .clone()
+        let deadline_ms = if readiness_probe {
+            policy
+                .read_deadline_ms
+                .unwrap_or(READINESS_PROBE_DEADLINE_MS)
+                .min(default_deadline)
+        } else {
+            policy.read_deadline_ms.unwrap_or(default_deadline)
         };
-        let _plugin_permit = tokio::time::timeout(
-            READ_PERMIT_WAIT_TIMEOUT,
-            plugin_sem.acquire_owned(),
-        )
-        .await
-        .map_err(|_| {
-            log_budget_hit(&policy.plugin_id, "read_concurrency_per_plugin");
-            PluginDbError::RateLimited(format!(
-                "plugin '{}' concurrent read limit exceeded (max {})",
-                policy.plugin_id, per_plugin_limit
-            ))
-        })?
-        .map_err(|_| PluginDbError::Store("plugin read semaphore closed".into()))?;
-        let _global_permit = tokio::time::timeout(
-            READ_PERMIT_WAIT_TIMEOUT,
-            self.read_semaphore.clone().acquire_owned(),
-        )
-        .await
-        .map_err(|_| {
-            log_budget_hit(&policy.plugin_id, "read_concurrency_global");
-            PluginDbError::RateLimited(format!(
-                "global plugin read concurrency limit exceeded (max {})",
-                MAX_CONCURRENT_PLUGIN_READS
-            ))
-        })?
-        .map_err(|_| PluginDbError::Store("global read semaphore closed".into()))?;
+
+        let permits = if readiness_probe {
+            let permit = tokio::time::timeout(
+                READINESS_PROBE_WAIT_TIMEOUT,
+                self.readiness_semaphore.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| {
+                log_budget_hit(&policy.plugin_id, "readiness_probe_concurrency");
+                PluginDbError::RateLimited(format!(
+                    "plugin '{}' readiness probe limit exceeded (max {})",
+                    policy.plugin_id, MAX_CONCURRENT_READINESS_PROBES
+                ))
+            })?
+            .map_err(|_| PluginDbError::Store("readiness semaphore closed".into()))?;
+            (None, None, Some(permit))
+        } else {
+            let per_plugin_limit = match policy.tier {
+                PluginStorageTier::Privileged => MAX_CONCURRENT_READS_PRIVILEGED,
+                PluginStorageTier::Standard => MAX_CONCURRENT_READS_PER_PLUGIN,
+            };
+            let plugin_sem = {
+                let mut map = self
+                    .per_plugin_reads
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                map.entry(policy.plugin_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(per_plugin_limit)))
+                    .clone()
+            };
+            let plugin_permit = tokio::time::timeout(
+                READ_PERMIT_WAIT_TIMEOUT,
+                plugin_sem.acquire_owned(),
+            )
+            .await
+            .map_err(|_| {
+                log_budget_hit(&policy.plugin_id, "read_concurrency_per_plugin");
+                PluginDbError::RateLimited(format!(
+                    "plugin '{}' concurrent read limit exceeded (max {})",
+                    policy.plugin_id, per_plugin_limit
+                ))
+            })?
+            .map_err(|_| PluginDbError::Store("plugin read semaphore closed".into()))?;
+            let global_permit = tokio::time::timeout(
+                READ_PERMIT_WAIT_TIMEOUT,
+                self.read_semaphore.clone().acquire_owned(),
+            )
+            .await
+            .map_err(|_| {
+                log_budget_hit(&policy.plugin_id, "read_concurrency_global");
+                PluginDbError::RateLimited(format!(
+                    "global plugin read concurrency limit exceeded (max {})",
+                    MAX_CONCURRENT_PLUGIN_READS
+                ))
+            })?
+            .map_err(|_| PluginDbError::Store("global read semaphore closed".into()))?;
+            (Some(plugin_permit), Some(global_permit), None)
+        };
 
         let row_limit = max_rows
             .unwrap_or(DEFAULT_MAX_QUERY_ROWS)
             .clamp(1, HARD_MAX_QUERY_ROWS);
         let db_path = self.db_path.clone();
         let denial_log = self.denial_log.clone();
-        let default_deadline = match policy.tier {
-            PluginStorageTier::Privileged => DEFAULT_READ_DEADLINE_MS_PRIVILEGED,
-            PluginStorageTier::Standard => DEFAULT_READ_DEADLINE_MS,
-        };
-        let deadline_ms = policy.read_deadline_ms.unwrap_or(default_deadline);
+        let read_pool = self.read_pool.clone();
+        let opened_counter = self.read_connections_opened.clone();
+        let timeout_plugin_id = policy.plugin_id.clone();
+        // Start the read deadline BEFORE opening or checking out a connection so slow filesystem
+        // opens count against the query budget instead of extending it unboundedly.
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
 
-        let res = tokio::task::spawn_blocking(move || {
-            let raw = open_raw_sqlite(&db_path, true)?;
-            let res =
-                execute_readonly_query(raw, &policy, &stmt, row_limit, deadline_ms, &denial_log);
-            unsafe {
-                ffi::sqlite3_close_v2(raw);
-            }
-            res
-        })
+        let res = match tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline + Duration::from_millis(50)),
+            tokio::task::spawn_blocking(move || {
+                // Hold permits inside the blocking worker through completion so caller timeout or
+                // cancellation never releases concurrency slots while detached work is still active.
+                let _permits = permits;
+                if Instant::now() >= deadline {
+                    log_deadline_hit(&policy.plugin_id, "query", deadline_ms);
+                    return Err(PluginDbError::Timeout(format!(
+                        "plugin '{}' read query exceeded {} ms deadline before open",
+                        policy.plugin_id, deadline_ms
+                    )));
+                }
+                let current_file_id = db_file_identity(&db_path);
+                let conn = match take_idle_read_conn(&read_pool, current_file_id) {
+                    TakeIdleOutcome::Hit(conn) => conn,
+                    TakeIdleOutcome::Shutdown => {
+                        return Err(PluginDbError::Store("plugin read pool is shut down".into()));
+                    }
+                    TakeIdleOutcome::Miss => {
+                        if Instant::now() >= deadline {
+                            log_deadline_hit(&policy.plugin_id, "query", deadline_ms);
+                            return Err(PluginDbError::Timeout(format!(
+                                "plugin '{}' read query exceeded {} ms deadline before open",
+                                policy.plugin_id, deadline_ms
+                            )));
+                        }
+                        if is_read_pool_shutdown(&read_pool) {
+                            return Err(PluginDbError::Store(
+                                "plugin read pool is shut down".into(),
+                            ));
+                        }
+                        let open_busy_ms = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(deadline_ms as u128)
+                            .clamp(1, i32::MAX as u128) as u64;
+                        opened_counter.fetch_add(1, Ordering::Relaxed);
+                        let raw = open_raw_sqlite_with_busy_timeout(&db_path, true, open_busy_ms)?;
+                        // Re-read file identity after open so a concurrent replacement before open
+                        // binds the handle to the exact inode/file it opened.
+                        let opened_file_id = db_file_identity(&db_path);
+                        PooledReadConn {
+                            raw,
+                            file_id: opened_file_id,
+                        }
+                    }
+                };
+                if Instant::now() >= deadline {
+                    log_deadline_hit(&policy.plugin_id, "query", deadline_ms);
+                    drop(conn);
+                    return Err(PluginDbError::Timeout(format!(
+                        "plugin '{}' read query exceeded {} ms deadline before execution",
+                        policy.plugin_id, deadline_ms
+                    )));
+                }
+                if is_read_pool_shutdown(&read_pool) {
+                    drop(conn);
+                    return Err(PluginDbError::Store("plugin read pool is shut down".into()));
+                }
+                // Bound SQLite's internal busy wait strictly to the remaining query deadline.
+                let remaining_busy_ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(deadline_ms as u128)
+                    .clamp(1, i32::MAX as u128) as c_int;
+                unsafe {
+                    ffi::sqlite3_busy_timeout(conn.raw, remaining_busy_ms);
+                }
+                let res = execute_readonly_query(
+                    conn.raw,
+                    &policy,
+                    &stmt,
+                    row_limit,
+                    deadline,
+                    deadline_ms,
+                    &denial_log,
+                );
+                if res.is_ok() && Instant::now() < deadline {
+                    return_idle_read_conn(&read_pool, conn, &db_path);
+                } else {
+                    drop(conn);
+                }
+                res
+            }),
+        )
         .await
-        .map_err(|e| PluginDbError::Store(format!("query worker panicked: {e}")))?;
+        {
+            Ok(joined) => joined
+                .map_err(|e| PluginDbError::Store(format!("query worker panicked: {e}")))?,
+            Err(_) => {
+                log_deadline_hit(&timeout_plugin_id, "query", deadline_ms);
+                Err(PluginDbError::Timeout(format!(
+                    "plugin '{}' read query exceeded {} ms deadline",
+                    timeout_plugin_id, deadline_ms
+                )))
+            }
+        };
         res
     }
 
@@ -1218,6 +1453,7 @@ impl PluginDbEngine {
 
 impl Drop for PluginDbEngine {
     fn drop(&mut self) {
+        self.shutdown_read_pool();
         {
             let (lock, cv) = &*self.queue;
             let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -1233,6 +1469,157 @@ impl Drop for PluginDbEngine {
             let _ = handle.join();
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DbFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    creation_time: u64,
+}
+
+fn db_file_identity(path: &Path) -> Option<DbFileIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(DbFileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(DbFileIdentity {
+            creation_time: meta.creation_time(),
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+struct PooledReadConn {
+    raw: *mut ffi::sqlite3,
+    file_id: Option<DbFileIdentity>,
+}
+
+// SAFETY: Every pooled handle is opened with `SQLITE_OPEN_FULLMUTEX` and exclusively owned by at
+// most one blocking worker thread at a time.
+unsafe impl Send for PooledReadConn {}
+
+impl Drop for PooledReadConn {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::sqlite3_close_v2(self.raw);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReadPoolState {
+    shutdown: bool,
+    idle: Vec<PooledReadConn>,
+}
+
+fn is_readiness_probe(stmt: &SqlStatement) -> bool {
+    stmt.params.is_empty()
+        && stmt
+            .sql
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .eq_ignore_ascii_case("SELECT 1")
+}
+
+enum TakeIdleOutcome {
+    Hit(PooledReadConn),
+    Miss,
+    Shutdown,
+}
+
+fn is_read_pool_shutdown(pool: &Arc<Mutex<ReadPoolState>>) -> bool {
+    pool.lock().unwrap_or_else(|p| p.into_inner()).shutdown
+}
+
+fn take_idle_read_conn(
+    pool: &Arc<Mutex<ReadPoolState>>,
+    current_file_id: Option<DbFileIdentity>,
+) -> TakeIdleOutcome {
+    let mut stale = Vec::new();
+    let outcome = {
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.shutdown {
+            TakeIdleOutcome::Shutdown
+        } else if let Some(expected_id) = current_file_id {
+            let mut found = None;
+            while let Some(conn) = guard.idle.pop() {
+                if conn.file_id == Some(expected_id) {
+                    found = Some(conn);
+                    break;
+                }
+                stale.push(conn);
+            }
+            if !stale.is_empty() {
+                // Also evict any remaining entries from an older replaced file.
+                let mut keep = Vec::with_capacity(guard.idle.len());
+                for conn in guard.idle.drain(..) {
+                    if conn.file_id == Some(expected_id) {
+                        keep.push(conn);
+                    } else {
+                        stale.push(conn);
+                    }
+                }
+                guard.idle = keep;
+            }
+            match found {
+                Some(conn) => TakeIdleOutcome::Hit(conn),
+                None => TakeIdleOutcome::Miss,
+            }
+        } else {
+            stale = std::mem::take(&mut guard.idle);
+            TakeIdleOutcome::Miss
+        }
+    };
+    drop(stale);
+    outcome
+}
+
+fn return_idle_read_conn(
+    pool: &Arc<Mutex<ReadPoolState>>,
+    conn: PooledReadConn,
+    db_path: &Path,
+) {
+    let Some(conn_id) = conn.file_id else {
+        drop(conn);
+        return;
+    };
+    // Never retain a connection with an open transaction or unfinalized statement (which would
+    // pin WAL frames and block checkpointing), or whose backing file has been replaced.
+    let autocommit_on = unsafe { ffi::sqlite3_get_autocommit(conn.raw) } != 0;
+    let no_open_stmts = unsafe { ffi::sqlite3_next_stmt(conn.raw, ptr::null_mut()) }.is_null();
+    if !autocommit_on || !no_open_stmts || db_file_identity(db_path) != Some(conn_id) {
+        drop(conn);
+        return;
+    }
+    let discarded = {
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.shutdown || guard.idle.len() >= MAX_IDLE_READ_CONNS {
+            Some(conn)
+        } else {
+            guard.idle.push(conn);
+            None
+        }
+    };
+    drop(discarded);
 }
 
 // ================================================================================================
@@ -1740,6 +2127,7 @@ fn writer_loop(
     denial_log: Arc<Mutex<VecDeque<AuthorizerDenial>>>,
     global_write_budget: Arc<Mutex<GlobalWriteWindow>>,
     core_writers_active: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    mut published: PublishedData,
 ) {
     let (lock, cv) = &*queue;
     loop {
@@ -1824,7 +2212,14 @@ fn writer_loop(
                     }
                 }
                 let (res, hold_ms) =
-                    execute_plugin_write_batch(raw, &policy, &statements, max_txn_ms, &denial_log);
+                    execute_plugin_write_batch(
+                        raw,
+                        &policy,
+                        &statements,
+                        max_txn_ms,
+                        &denial_log,
+                        &mut published,
+                    );
                 if !is_migration {
                     global_write_budget
                         .lock()
@@ -1851,6 +2246,14 @@ fn ensure_libsql_sqlite_initialized() {
 }
 
 fn open_raw_sqlite(path: &Path, read_only: bool) -> Result<*mut ffi::sqlite3, PluginDbError> {
+    open_raw_sqlite_with_busy_timeout(path, read_only, if read_only { 250 } else { 10_000 })
+}
+
+fn open_raw_sqlite_with_busy_timeout(
+    path: &Path,
+    read_only: bool,
+    busy_timeout_ms: u64,
+) -> Result<*mut ffi::sqlite3, PluginDbError> {
     ensure_libsql_sqlite_initialized();
     let path_str = path
         .to_str()
@@ -1878,17 +2281,20 @@ fn open_raw_sqlite(path: &Path, read_only: bool) -> Result<*mut ffi::sqlite3, Pl
         )));
     }
 
+    let clamped_busy = busy_timeout_ms.clamp(1, i32::MAX as u64) as c_int;
+    unsafe {
+        ffi::sqlite3_busy_timeout(raw, clamped_busy);
+    }
+
     let init_pragmas: &[&str] = if read_only {
         &[
-            "PRAGMA busy_timeout = 10000;",
             "PRAGMA query_only = ON;",
             "PRAGMA temp_store = MEMORY;",
             "PRAGMA trusted_schema = OFF;",
         ]
     } else {
-        // Set busy_timeout FIRST so journal_mode = WAL waits cleanly under boot contention.
+        // busy_timeout is already set above so journal_mode = WAL waits cleanly under boot contention.
         &[
-            "PRAGMA busy_timeout = 10000;",
             "PRAGMA journal_mode = WAL;",
             "PRAGMA synchronous = NORMAL;",
             "PRAGMA temp_store = MEMORY;",
@@ -1973,6 +2379,7 @@ fn last_sqlite_error(raw: *mut ffi::sqlite3) -> String {
     }
 }
 
+#[derive(Default)]
 struct AuthorizerContext {
     plugin_id: String,
     own_prefix: String,
@@ -1984,6 +2391,11 @@ struct AuthorizerContext {
     created_view_name: Option<String>,
     reindex_targets: Vec<String>,
     denials: Vec<AuthorizerDenial>,
+    /// Tables the current statement writes to.
+    statement_tables: HashSet<String>,
+    /// Tables and views the whole batch has changed.
+    changed_objects: HashSet<String>,
+    changed_schema: bool,
 }
 
 struct AuthorizerGuard {
@@ -2139,6 +2551,26 @@ unsafe extern "C" fn plugin_authorizer_cb(
     if allowed {
         if action_code == ffi::SQLITE_ALTER_TABLE {
             ctx.saw_alter_table = true;
+        }
+        match (action_code, a1.as_deref(), a2.as_deref()) {
+            (ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE | ffi::SQLITE_DELETE, Some(table), _)
+                if table.starts_with(&ctx.own_prefix) =>
+            {
+                ctx.statement_tables.insert(table.to_string());
+            }
+            (
+                ffi::SQLITE_CREATE_TABLE
+                | ffi::SQLITE_DROP_TABLE
+                | ffi::SQLITE_CREATE_VIEW
+                | ffi::SQLITE_DROP_VIEW,
+                Some(object),
+                _,
+            )
+            | (ffi::SQLITE_ALTER_TABLE, _, Some(object)) => {
+                ctx.changed_schema = true;
+                ctx.changed_objects.insert(object.to_string());
+            }
+            _ => {}
         }
         if action_code == ffi::SQLITE_CREATE_VIEW {
             ctx.created_view_name = a1;
@@ -2349,6 +2781,42 @@ fn record_and_log_denials(
     }
 }
 
+unsafe extern "C" fn collect_read_tables(
+    tables: *mut c_void,
+    action_code: c_int,
+    table: *const c_char,
+    _column: *const c_char,
+    _db_name: *const c_char,
+    _trigger_or_view: *const c_char,
+) -> c_int {
+    if action_code == ffi::SQLITE_READ {
+        if let Some(table) = cstr_opt(table) {
+            (*(tables as *mut HashSet<String>)).insert(table);
+        }
+    }
+    ffi::SQLITE_OK
+}
+
+/// The tables SQLite reads for a table or view. Nothing if it does not exist.
+fn tables_behind(raw: *mut ffi::sqlite3, name: &str) -> HashSet<String> {
+    let mut tables: HashSet<String> = HashSet::new();
+    if !is_safe_sql_ident(name) {
+        return tables;
+    }
+    unsafe {
+        ffi::sqlite3_set_authorizer(
+            raw,
+            Some(collect_read_tables),
+            (&mut tables as *mut HashSet<String>) as *mut c_void,
+        );
+    }
+    let _ = prepare_single_statement(raw, &format!("SELECT * FROM \"{name}\" LIMIT 0"));
+    unsafe {
+        ffi::sqlite3_set_authorizer(raw, None, ptr::null_mut());
+    }
+    tables
+}
+
 struct StmtGuard(*mut ffi::sqlite3_stmt);
 impl Drop for StmtGuard {
     fn drop(&mut self) {
@@ -2451,6 +2919,7 @@ fn execute_readonly_query(
     policy: &PluginDbPolicy,
     stmt_spec: &SqlStatement,
     max_rows: usize,
+    deadline: Instant,
     deadline_ms: u64,
     denial_log: &Arc<Mutex<VecDeque<AuthorizerDenial>>>,
 ) -> Result<PluginQueryResult, PluginDbError> {
@@ -2465,9 +2934,10 @@ fn execute_readonly_query(
         created_view_name: None,
         reindex_targets: Vec::new(),
         denials: Vec::new(),
+        ..Default::default()
     };
     let mut deadline_ctx = DeadlineContext {
-        deadline: Instant::now() + Duration::from_millis(deadline_ms),
+        deadline,
         triggered: false,
     };
 
@@ -2483,6 +2953,14 @@ fn execute_readonly_query(
                         message: msg,
                         denials: std::mem::take(&mut auth_ctx.denials),
                     });
+                }
+                if rc == ffi::SQLITE_INTERRUPT
+                    || (rc == ffi::SQLITE_BUSY && Instant::now() >= deadline)
+                {
+                    return Err(PluginDbError::Timeout(format!(
+                        "plugin '{}' read query exceeded {} ms deadline",
+                        policy.plugin_id, deadline_ms
+                    )));
                 }
                 return Err(PluginDbError::Invalid(msg));
             }
@@ -2571,6 +3049,12 @@ fn execute_readonly_query(
                         policy.plugin_id, deadline_ms
                     )));
                 }
+                ffi::SQLITE_BUSY if Instant::now() >= deadline => {
+                    return Err(PluginDbError::Timeout(format!(
+                        "plugin '{}' read query timed out waiting for database lock after {} ms deadline",
+                        policy.plugin_id, deadline_ms
+                    )));
+                }
                 ffi::SQLITE_AUTH => {
                     return Err(PluginDbError::AuthorizerDenied {
                         message: last_sqlite_error(raw),
@@ -2614,6 +3098,7 @@ fn execute_plugin_write_batch(
     statements: &[SqlStatement],
     max_txn_ms: u64,
     denial_log: &Arc<Mutex<VecDeque<AuthorizerDenial>>>,
+    published: &mut PublishedData,
 ) -> (Result<PluginBatchResult, PluginDbError>, u64) {
     let lock_wait_start = Instant::now();
     if let Err(err) =
@@ -2636,6 +3121,7 @@ fn execute_plugin_write_batch(
         created_view_name: None,
         reindex_targets: Vec::new(),
         denials: Vec::new(),
+        ..Default::default()
     };
     let mut deadline_ctx = DeadlineContext {
         deadline: txn_started + Duration::from_millis(max_txn_ms),
@@ -2661,6 +3147,7 @@ fn execute_plugin_write_batch(
                 return (Err(err), txn_started.elapsed().as_millis() as u64);
             }
             let hold_ms = txn_started.elapsed().as_millis() as u64;
+            published.report(raw, policy, &auth_ctx);
             let total_changes = statement_changes.iter().sum();
             (
                 Ok(PluginBatchResult {
@@ -2709,6 +3196,7 @@ fn step_statements(
         auth_ctx.saw_own_ddl = false;
         auth_ctx.created_view_name = None;
         auth_ctx.reindex_targets.clear();
+        auth_ctx.statement_tables.clear();
         let stmt = match prepare_single_statement(raw, &spec.sql) {
             Ok(s) => s,
             Err((rc, msg)) => {
@@ -2798,6 +3286,10 @@ fn step_statements(
             }
         }
         let changes = unsafe { ffi::sqlite3_changes(raw) }.max(0) as u64;
+        if changes > 0 {
+            let written = std::mem::take(&mut auth_ctx.statement_tables);
+            auth_ctx.changed_objects.extend(written);
+        }
         // Validate any newly created view immediately under the active authorizer so a plugin
         // cannot even create a view whose body references core or unauthorized tables!
         if let Some(view_name) = auth_ctx.created_view_name.take() {
@@ -2874,6 +3366,7 @@ fn execute_core_write_batch(
         created_view_name: None,
         reindex_targets: Vec::new(),
         denials: Vec::new(),
+        ..Default::default()
     };
     match step_statements(raw, statements, &mut dummy_ctx, "core", 5000) {
         Ok(statement_changes) => {
@@ -2997,6 +3490,7 @@ fn execute_clear_volatile_prefix(
         created_view_name: None,
         reindex_targets: Vec::new(),
         denials: Vec::new(),
+        ..Default::default()
     };
     let res = (|| -> Result<u64, PluginDbError> {
         let mut tables = Vec::new();

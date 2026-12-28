@@ -140,7 +140,7 @@ export class RelayBusHub {
         socket.destroy();
         return;
       }
-      memberId = member.id;
+      memberId = member.memberId;
     }
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {

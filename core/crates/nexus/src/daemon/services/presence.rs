@@ -16,7 +16,9 @@ use nexus_common::{now, NexusError};
 use nexus_contracts::{EventSink, Presence, SessionId, WsEvent};
 use nexus_identity::{RuntimeActivation, RuntimeActivationError, RuntimeActivationRequest};
 use nexus_store::repos::{
-    agent_runtimes::{ExactRuntimeStop, ExpectedRuntimeBinding, SelectedRuntimeActivation},
+    agent_runtimes::{
+        ExactRuntimeStop, ExpectedRuntimeBinding, NewAgentRuntime, SelectedRuntimeActivation,
+    },
     AgentRuntimes, Inbox, Sessions,
 };
 use nexus_store::types::{AgentRuntimeRow, SessionRow};
@@ -642,7 +644,9 @@ impl PresenceWriter {
             }
         };
 
-        if let Some(runtime) = runtime {
+        let activation_request =
+            Self::build_runtime_activation_request(session, runtime, before.as_ref(), presence);
+        if let Some(request) = activation_request {
             if let Err(lost) = check_witness() {
                 if wrote_online {
                     if let Err(comp_err) = self
@@ -672,10 +676,7 @@ impl PresenceWriter {
 
             let activate_res = match injected_runtime_err {
                 Some(err) => Err(err),
-                None => {
-                    self.activate_existing_runtime(session, runtime.agent_id.into(), transition)
-                        .await
-                }
+                None => self.apply_runtime_activation(request, transition).await,
             };
             if let Err(err) = activate_res {
                 if wrote_online {
@@ -864,9 +865,14 @@ impl PresenceWriter {
             }
         }
         let runtimes = AgentRuntimes::new(&self.store);
-        if let Some(runtime) = runtimes.find_by_runtime_id(&session.0).await? {
-            self.activate_existing_runtime(session, runtime.agent_id.into(), transition)
-                .await?;
+        let existing_runtime = runtimes.find_by_runtime_id(&session.0).await?;
+        if let Some(request) = Self::build_runtime_activation_request(
+            session,
+            existing_runtime,
+            before.as_ref(),
+            presence,
+        ) {
+            self.apply_runtime_activation(request, transition).await?;
             runtimes.set_presence(&session.0, presence).await?;
         }
         if before
@@ -1018,9 +1024,14 @@ impl PresenceWriter {
         let changed = sessions.restore_online_on_activity(session).await?;
         let runtimes = AgentRuntimes::new(&self.store);
         if !paused {
-            if let Some(runtime) = runtimes.find_by_runtime_id(&session.0).await? {
-                self.activate_existing_runtime(session, runtime.agent_id.into(), &transition)
-                    .await?;
+            let existing_runtime = runtimes.find_by_runtime_id(&session.0).await?;
+            if let Some(request) = Self::build_runtime_activation_request(
+                session,
+                existing_runtime,
+                before.as_ref(),
+                Presence::Online,
+            ) {
+                self.apply_runtime_activation(request, &transition).await?;
                 runtimes.mark_live(&session.0).await?;
             }
         }
@@ -1030,28 +1041,58 @@ impl PresenceWriter {
         Ok(())
     }
 
-    // Called only with this writer's lease and the exact agent captured by its runtime read.
+    fn build_runtime_activation_request(
+        session: &SessionId,
+        existing_runtime: Option<AgentRuntimeRow>,
+        before: Option<&SessionRow>,
+        presence: Presence,
+    ) -> Option<RuntimeActivationRequest> {
+        if let Some(runtime) = existing_runtime {
+            return Some(RuntimeActivationRequest::ActivateExisting {
+                runtime_id: session.clone(),
+                agent_id: runtime.agent_id.into(),
+            });
+        }
+        let row = before.filter(|row| row.is_agent())?;
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        Some(RuntimeActivationRequest::CreateActive(NewAgentRuntime {
+            runtime_id: session.0.clone(),
+            agent_id: agent_id.to_owned(),
+            harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
+            cwd: row.cwd.clone(),
+            transport: row.transport.clone(),
+            presence: Some(presence_token(presence).into()),
+            active: true,
+        }))
+    }
+
+    // Called only with this writer's lease and the exact selection captured by its runtime read.
     // Delegation retains the lease through cancellation, not the preceding Session writes or
     // this caller's post-activation tail. No veto is permission to repair/roll back those writes.
-    async fn activate_existing_runtime(
+    async fn apply_runtime_activation(
         &self,
-        session: &SessionId,
-        agent_id: nexus_contracts::AgentId,
+        request: RuntimeActivationRequest,
         transition: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<(), NexusError> {
         let Some(reporting) = &self.model_reporting else {
-            return AgentRuntimes::new(&self.store)
-                .set_active(&session.0, true)
-                .await;
+            return match request {
+                RuntimeActivationRequest::ActivateExisting { runtime_id, .. } => {
+                    AgentRuntimes::new(&self.store)
+                        .set_active(&runtime_id.0, true)
+                        .await
+                }
+                RuntimeActivationRequest::CreateActive(runtime) => AgentRuntimes::new(&self.store)
+                    .create(runtime)
+                    .await
+                    .map(|_| ()),
+            };
         };
         let result = reporting
-            .activate_runtime(
-                RuntimeActivationRequest::ActivateExisting {
-                    runtime_id: session.clone(),
-                    agent_id,
-                },
-                transition.clone(),
-            )
+            .activate_runtime(request, transition.clone())
             .await;
         let context = match result {
             Ok(SelectedRuntimeActivation::Applied(_)) => return Ok(()),

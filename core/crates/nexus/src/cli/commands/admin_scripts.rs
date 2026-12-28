@@ -36,8 +36,10 @@ pub enum ScriptsCmd {
     List,
     /// Show one system identity with its recent activity.
     Show(ScriptNameArgs),
-    /// Register one or more existing scripts (path + content hash) as system identities (T-1225).
+    /// Register one or more existing scripts (path + content hash) as system identities.
     Register(ScriptRegisterArgs),
+    /// Refresh an installed program's registered hash (or stage a pending next-release hash).
+    Refresh(ScriptRefreshArgs),
     /// Revoke a system identity's credentials (its script stops being able to act).
     Revoke(ScriptNameArgs),
     /// Restore a revoked system identity (its script re-registers on next run).
@@ -49,9 +51,30 @@ pub struct ScriptRegisterArgs {
     /// Optional friendly system identity name (valid when registering a single script).
     #[arg(long)]
     pub name: Option<String>,
+    /// Optional systemd user unit name bound to this program.
+    #[arg(long)]
+    pub unit: Option<String>,
+    /// Optional parent program name when registering a hosted child identity on the same unit.
+    #[arg(long)]
+    pub parent: Option<String>,
     /// One or more script paths to register.
     #[arg(required = true, num_args = 1..)]
     pub paths: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRefreshArgs {
+    /// Registered system identity name to refresh.
+    pub name: String,
+    /// Path to the active or next-release program entrypoint.
+    #[arg(long)]
+    pub path: PathBuf,
+    /// Stage as a pending next-release hash instead of immediately replacing the active hash.
+    #[arg(long = "pending-sha256")]
+    pub pending_sha256: Option<String>,
+    /// Optional switch-window TTL in milliseconds for `--pending-sha256` (default 300000).
+    #[arg(long = "ttl-ms")]
+    pub ttl_ms: Option<i64>,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -66,12 +89,18 @@ pub fn method_and_params(cmd: &ScriptsCmd) -> (&'static str, Value) {
         ScriptsCmd::List => ("local.system.list", Value::Null),
         ScriptsCmd::Show(a) => ("local.system.show", json!({"name": a.name})),
         ScriptsCmd::Register(_) => ("local.system.register", Value::Null),
+        ScriptsCmd::Refresh(_) => ("local.system.refresh", Value::Null),
         ScriptsCmd::Revoke(a) => ("local.system.revoke", json!({"name": a.name})),
         ScriptsCmd::Restore(a) => ("local.system.restore", json!({"name": a.name})),
     }
 }
 
-fn build_register_params(path: &Path, name: Option<&str>) -> Result<Value, ContractError> {
+fn build_register_params(
+    path: &Path,
+    name: Option<&str>,
+    unit: Option<&str>,
+    parent: Option<&str>,
+) -> Result<Value, ContractError> {
     let canonical = std::fs::canonicalize(path).map_err(|error| ContractError {
         code: codes::INVALID_PARAMS,
         message: format!("cannot resolve script path {}: {error}", path.display()),
@@ -93,6 +122,49 @@ fn build_register_params(path: &Path, name: Option<&str>) -> Result<Value, Contr
     });
     if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
         params["name"] = Value::String(n.to_string());
+    }
+    if let Some(u) = unit.map(str::trim).filter(|s| !s.is_empty()) {
+        params["systemdUnit"] = Value::String(u.to_string());
+    }
+    if let Some(p) = parent.map(str::trim).filter(|s| !s.is_empty()) {
+        params["parentName"] = Value::String(p.to_string());
+    }
+    Ok(params)
+}
+
+fn build_refresh_params(args: &ScriptRefreshArgs) -> Result<Value, ContractError> {
+    let canonical = std::fs::canonicalize(&args.path).map_err(|error| ContractError {
+        code: codes::INVALID_PARAMS,
+        message: format!("cannot resolve script path {}: {error}", args.path.display()),
+    })?;
+    let mut params = json!({ "name": args.name });
+    if let Some(pending_sha) = args
+        .pending_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params["pendingFingerprint"] = json!({
+            "path": canonical.to_string_lossy(),
+            "sha256": pending_sha.to_ascii_lowercase(),
+        });
+        if let Some(ttl_ms) = args.ttl_ms {
+            params["ttlMs"] = json!(ttl_ms);
+        }
+    } else {
+        let sha256 = crate::operator_provenance::compute_file_sha256(&canonical).ok_or_else(|| {
+            ContractError {
+                code: codes::INVALID_PARAMS,
+                message: format!(
+                    "script path {} is not a readable regular file (max 16 MiB)",
+                    canonical.display()
+                ),
+            }
+        })?;
+        params["fingerprint"] = json!({
+            "path": canonical.to_string_lossy(),
+            "sha256": sha256,
+        });
     }
     Ok(params)
 }
@@ -173,7 +245,12 @@ pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value,
         }
         let mut results = Vec::with_capacity(args.paths.len());
         for path in &args.paths {
-            let params = build_register_params(path, args.name.as_deref())?;
+            let params = build_register_params(
+                path,
+                args.name.as_deref(),
+                args.unit.as_deref(),
+                args.parent.as_deref(),
+            )?;
             results.push(call_system_method(home, "local.system.register", params).await?);
         }
         return Ok(if results.len() == 1 {
@@ -181,6 +258,10 @@ pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value,
         } else {
             Value::Array(results)
         });
+    }
+    if let ScriptsCmd::Refresh(args) = cmd {
+        let params = build_refresh_params(args)?;
+        return call_system_method(home, "local.system.refresh", params).await;
     }
     let (method, params) = method_and_params(cmd);
     call_system_method(home, method, params).await
@@ -314,6 +395,25 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+        ScriptsCmd::Refresh(_) => {
+            let fp = value.get("fingerprint").cloned().unwrap_or(Value::Null);
+            let pending = value.get("pendingFingerprint").cloned().unwrap_or(Value::Null);
+            if pending.is_object() {
+                format!(
+                    "staged pending hash for {} ({} sha256={})",
+                    text(value, "name"),
+                    text(&pending, "path"),
+                    text(&pending, "sha256"),
+                )
+            } else {
+                format!(
+                    "refreshed {} ({} sha256={})",
+                    text(value, "name"),
+                    text(&fp, "path"),
+                    text(&fp, "sha256"),
+                )
+            }
+        }
         ScriptsCmd::Revoke(_) => {
             let count = value
                 .get("revokedCredentials")
@@ -344,12 +444,14 @@ pub fn resolve_admin_scripts_cmd(args: AdminScriptsArgs) -> Result<ScriptsCmd, C
         }
         return Ok(ScriptsCmd::Register(ScriptRegisterArgs {
             name: args.name,
+            unit: None,
+            parent: None,
             paths: args.register,
         }));
     }
     args.cmd.ok_or_else(|| ContractError {
         code: codes::INVALID_PARAMS,
-        message: "specify a scripts subcommand (list|show|register|revoke|restore) or --register <path>...".into(),
+        message: "specify a scripts subcommand (list|show|register|refresh|revoke|restore) or --register <path>...".into(),
     })
 }
 

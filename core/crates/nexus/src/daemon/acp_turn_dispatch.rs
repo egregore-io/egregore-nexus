@@ -18,11 +18,13 @@ use nexus_contracts::{
 };
 use serde_json::{json, Value};
 
-use crate::daemon::headed_acp::RECEPTION;
+use crate::daemon::headed_acp::{COMPACT, RECEPTION, STOP};
 use crate::daemon::pty_transport::{inject_harness_error, operator_prompt_error};
 
 const INIT_ID: &str = "nexus-init";
 const PROMPT_ID: &str = "nexus-prompt";
+const STOP_ID: &str = "nexus-stop";
+const COMPACT_ID: &str = "nexus-compact";
 const PRIMARY_SESSION_ID: &str = "primary";
 
 /// Structured error returned when dispatching a prompt through [`AcpSessionPort`].
@@ -535,4 +537,98 @@ pub(crate) async fn inject_turn_observed(
     )
     .await
     .map_err(|err| err.into_inject_error(recipient))
+}
+
+/// Dispatch an active-turn stop over `AcpSessionPort` (`_nexus/session/stop`).
+pub(crate) async fn stop_active_turn(
+    port: &dyn AcpSessionPort,
+    recipient: &SessionId,
+    agent_id: Option<AgentId>,
+    mode: nexus_contracts::ports::StopMode,
+) -> Result<(), AcpDispatchError> {
+    let mut attachment = attach_and_initialize(port, recipient, agent_id).await?;
+    if !attachment.profile().send_methods.contains(STOP) {
+        let _ = attachment.close().await;
+        return Err(AcpDispatchError::Port(AcpPortError::UnsupportedMethod));
+    }
+    let req = build_request(json!({
+        "jsonrpc": "2.0",
+        "id": STOP_ID,
+        "method": STOP,
+        "params": {
+            "sessionId": PRIMARY_SESSION_ID,
+            "deliverQueued": matches!(mode, nexus_contracts::ports::StopMode::DeliverQueued)
+        }
+    }))?;
+    if let Err(err) = attachment.sender().send(req).await {
+        let _ = attachment.close().await;
+        return Err(AcpDispatchError::Port(err));
+    }
+    let result = loop {
+        match attachment.recv().await {
+            Ok(Some(inbound)) => {
+                let val = inbound.message().value();
+                if is_response_for(val, STOP_ID) {
+                    if let Some(error_obj) = val.get("error") {
+                        break Err(AcpDispatchError::PromptFailed {
+                            reason: extract_rpc_error_reason(error_obj),
+                        });
+                    }
+                    break Ok(());
+                }
+            }
+            Ok(None) => break Err(AcpDispatchError::Port(AcpPortError::Closed)),
+            Err(err) => break Err(AcpDispatchError::Port(err)),
+        }
+    };
+    let _ = attachment.close().await;
+    result
+}
+
+/// Dispatch native context compaction (with optional instructions) over `AcpSessionPort`
+/// (`_nexus/session/compact`).
+pub(crate) async fn compact(
+    port: &dyn AcpSessionPort,
+    recipient: &SessionId,
+    agent_id: Option<AgentId>,
+    instructions: Option<&str>,
+) -> Result<Value, AcpDispatchError> {
+    let mut attachment = attach_and_initialize(port, recipient, agent_id).await?;
+    if !attachment.profile().send_methods.contains(COMPACT) {
+        let _ = attachment.close().await;
+        return Err(AcpDispatchError::Port(AcpPortError::UnsupportedMethod));
+    }
+    let mut params = json!({ "sessionId": PRIMARY_SESSION_ID });
+    if let Some(note) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        params["instructions"] = json!(note);
+    }
+    let req = build_request(json!({
+        "jsonrpc": "2.0",
+        "id": COMPACT_ID,
+        "method": COMPACT,
+        "params": params
+    }))?;
+    if let Err(err) = attachment.sender().send(req).await {
+        let _ = attachment.close().await;
+        return Err(AcpDispatchError::Port(err));
+    }
+    let result = loop {
+        match attachment.recv().await {
+            Ok(Some(inbound)) => {
+                let val = inbound.message().value();
+                if is_response_for(val, COMPACT_ID) {
+                    if let Some(error_obj) = val.get("error") {
+                        break Err(AcpDispatchError::PromptFailed {
+                            reason: extract_rpc_error_reason(error_obj),
+                        });
+                    }
+                    break Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+                }
+            }
+            Ok(None) => break Err(AcpDispatchError::Port(AcpPortError::Closed)),
+            Err(err) => break Err(AcpDispatchError::Port(err)),
+        }
+    };
+    let _ = attachment.close().await;
+    result
 }

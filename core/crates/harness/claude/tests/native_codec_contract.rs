@@ -87,6 +87,7 @@ fn turn_boundaries() -> Vec<TurnBoundary> {
         boundaries.push(TurnBoundary::Stop {
             reason,
             last_assistant_message: Some("visible reply".into()),
+            producer_turn_id: None,
         });
     }
     for (error, error_details) in [
@@ -100,10 +101,12 @@ fn turn_boundaries() -> Vec<TurnBoundary> {
             error,
             error_details,
             last_assistant_message: None,
+            producer_turn_id: None,
         });
     }
     boundaries.push(TurnBoundary::Interrupted {
         prompt_id: "p_interrupted".into(),
+        producer_turn_id: None,
     });
     boundaries
 }

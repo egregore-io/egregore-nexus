@@ -63,7 +63,7 @@ export function parseRelayRoleFromToml(toml: string): ParsedTomlRelayRole {
       else if (rawVal === "false") out.requireToken = false;
     } else if (key === "public_url") {
       const m = rawVal.match(/^"(.*)"$/) ?? rawVal.match(/^'(.*)'$/);
-      const val = (m ? m[1] : rawVal).trim();
+      const val = (m?.[1] ?? rawVal).trim();
       if (val) out.publicUrl = val;
     } else if (key === "sni_port") {
       out.sniPort = parsePort(rawVal, "roles.relay.sni_port");

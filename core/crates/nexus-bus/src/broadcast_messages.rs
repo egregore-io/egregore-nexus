@@ -22,11 +22,77 @@ use nexus_contracts::ports::{
     Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
 };
 use nexus_contracts::DeliveryTiming;
-use nexus_store::repos::{DeliveryObligations, Messages, NewDeliveryObligation};
+use nexus_store::repos::{
+    canonical_step_dedup_key, stamp_payload_with_step, ConversationSteps, DeliveryObligations,
+    HookNotices, Messages, NewConversationStep, NewDeliveryObligation, StepStamp,
+};
+use nexus_store::state::WriteTxn;
 use nexus_store::Store;
 
 use crate::router::Recipient;
+use crate::service::{CommittedBusMessage, CommittedMessageObserver, SendNotes};
 use crate::sql_batch::BROADCAST_INGRESS_SQL;
+
+/// The hook a plugin names to be told of accepted messages.
+pub const MESSAGE_ACCEPTED_HOOK: &str = "message.accepted";
+
+/// The hook a plugin names to be told when a message delivery settles.
+pub const MESSAGE_SETTLED_HOOK: &str = "message.settled";
+
+/// Metadata key carrying an optional sender replacement key so a newer undelivered message
+/// replaces older pending ones with the same key for the same recipient.
+pub const MESSAGE_REPLACE_KEY_METADATA_KEY: &str = "replaceKey";
+
+/// Metadata key carrying an optional delivery mode (`"wake"` or `"quiet"`).
+/// `"quiet"` messages do not wake an away agent and are counted in its away summary.
+pub const MESSAGE_DELIVERY_METADATA_KEY: &str = "delivery";
+
+/// Returns `true` when a message should be treated as directly addressed to `recipient_name`.
+///
+/// DMs are always directly addressed. Thread and topic messages are directly addressed when the
+/// recipient appears in `mention` or is mentioned with `@<name>` on word boundaries in `body`.
+pub fn is_directly_addressed(
+    scope: Scope,
+    recipient_name: Option<&str>,
+    body: &str,
+    mention: &[String],
+) -> bool {
+    if scope == Scope::Dm {
+        return true;
+    }
+    let Some(name) = recipient_name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    if mention.iter().any(|m| {
+        m.trim()
+            .trim_start_matches('@')
+            .eq_ignore_ascii_case(name)
+    }) {
+        return true;
+    }
+    let body_lower = body.to_ascii_lowercase();
+    let needle = format!("@{}", name.to_ascii_lowercase());
+    let mut search_from = 0;
+    while let Some(pos) = body_lower[search_from..].find(&needle) {
+        let abs = search_from + pos;
+        let before_ok = abs == 0
+            || !body_lower[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let after = abs + needle.len();
+        let after_ok = after == body_lower.len()
+            || !body_lower[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = abs + 1;
+    }
+    false
+}
 
 /// The durable scope-specific fields of a single send, resolved from the `to` contract.
 pub(crate) struct WriteSpec<'a> {
@@ -90,8 +156,13 @@ pub(crate) async fn broadcast_messages(
     sender_node: Option<String>,
     from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
+    mut committed_message_push: Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)>,
+    notes: &SendNotes,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
+    if let Some((_, ref mut committed)) = committed_message_push {
+        committed.message_id = message_id.clone();
+    }
     let provenance = Provenance {
         from: caller.name.clone(),
         kind: sender_kind,
@@ -113,6 +184,20 @@ pub(crate) async fn broadcast_messages(
     }
     crate::agent::normalize_admission(effective_metadata.as_mut())
         .map_err(|error| NexusError::Invalid(error.message))?;
+    let replace_key = effective_metadata
+        .as_ref()
+        .and_then(|map| map.get(MESSAGE_REPLACE_KEY_METADATA_KEY))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && k.len() <= 200)
+        .map(str::to_string);
+    let delivery_mode = effective_metadata
+        .as_ref()
+        .and_then(|map| map.get(MESSAGE_DELIVERY_METADATA_KEY))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let bus_envelope = crate::agent::envelope(effective_metadata.as_ref()).cloned();
     let metadata_json = effective_metadata
         .map(|value| serde_json::to_string(&value))
@@ -218,25 +303,102 @@ pub(crate) async fn broadcast_messages(
         std::collections::HashSet::new();
     let mut offline_recipients: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut operator_stopped_recipients: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut away_skipped_recipients: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
     let mut bound_sessions: std::collections::HashMap<String, nexus_contracts::SessionId> =
         std::collections::HashMap::new();
+    let daemon_state = nexus_store::repos::DaemonState::new(store);
+    let stopped_tombstones = daemon_state
+        .startup_revive_operator_stopped()
+        .await
+        .unwrap_or_default();
     let bindings = nexus_store::repos::SessionBindings::new(store);
     for recipient in &delivered {
-        if let Some(agent_id) = recipient.agent_id.as_ref() {
-            if let Some(b) = bindings.get(&agent_id.0).await? {
-                match b.status {
-                    nexus_store::repos::SessionBindingStatus::Archived => {
-                        archived_recipients.insert(agent_id.0.clone());
-                    }
-                    nexus_store::repos::SessionBindingStatus::Offline => {
-                        offline_recipients.insert(agent_id.0.clone());
-                    }
-                    nexus_store::repos::SessionBindingStatus::Active => {
+        let recipient_key = recipient
+            .agent_id
+            .as_ref()
+            .map(|id| id.0.as_str())
+            .unwrap_or(recipient.session.0.as_str());
+        let status = nexus_store::repos::agent_away_status(
+            store,
+            recipient.agent_id.as_ref().map(|id| id.0.as_str()),
+            &recipient.session,
+        )
+        .await?;
+        let mut is_live = false;
+        match status {
+            nexus_store::repos::AgentAwayStatus::Archived => {
+                archived_recipients.insert(recipient_key.to_string());
+            }
+            nexus_store::repos::AgentAwayStatus::Away => {
+                offline_recipients.insert(recipient_key.to_string());
+            }
+            nexus_store::repos::AgentAwayStatus::Live => {
+                is_live = true;
+                if let Some(agent_id) = recipient.agent_id.as_ref() {
+                    if let Ok(Some(b)) = bindings.get(&agent_id.0).await {
                         if let Some(sid) = b.active_session_id {
-                            bound_sessions.insert(agent_id.0.clone(), nexus_contracts::SessionId(sid));
+                            bound_sessions
+                                .insert(agent_id.0.clone(), nexus_contracts::SessionId(sid));
                         }
                     }
                 }
+            }
+        }
+        // Live session wins over any stale stop tombstone so a restarted agent never drops mail.
+        let stop_aid = recipient
+            .agent_id
+            .as_ref()
+            .map(|id| id.0.as_str())
+            .unwrap_or("");
+        if !is_live && stopped_tombstones.contains(&recipient.session.0, stop_aid) {
+            operator_stopped_recipients.insert(recipient_key.to_string());
+            continue;
+        }
+        if offline_recipients.contains(recipient_key)
+            && !archived_recipients.contains(recipient_key)
+        {
+            let channel_label = msg
+                .provenance
+                .thread
+                .as_deref()
+                .or(msg.provenance.topic.as_deref());
+            let is_notice = matches!(
+                msg.provenance.kind,
+                Kind::Notification | Kind::System
+            );
+            let is_quiet = delivery_mode
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("quiet"));
+            let is_explicit_wake = delivery_mode
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("wake"));
+            let is_replaceable_notice = is_notice && replace_key.is_some() && !is_explicit_wake;
+            let direct = !is_quiet
+                && !is_replaceable_notice
+                && is_directly_addressed(
+                    msg.scope,
+                    recipient.name.as_deref(),
+                    &msg.body,
+                    &mention,
+                );
+            if direct {
+                let _ = daemon_state
+                    .record_away_direct_item(
+                        recipient_key,
+                        &msg.from,
+                        &msg.body,
+                        channel_label,
+                        created_at,
+                    )
+                    .await;
+            } else {
+                let _ = daemon_state
+                    .record_away_other_item(recipient_key, channel_label, is_notice, created_at)
+                    .await;
+                away_skipped_recipients.insert(recipient_key.to_string());
             }
         }
     }
@@ -249,16 +411,29 @@ pub(crate) async fn broadcast_messages(
                 .as_ref()
                 .map(|id| id.0.clone())
                 .unwrap_or_else(|| recipient.session.0.clone());
-            // T-1333 Seam 2: durable agents bind at delivery time (mark_injecting), never at send time.
+            // Agents stopped on purpose receive zero delivery obligations; messages remain in history.
+            if operator_stopped_recipients.contains(&recipient_agent_id) {
+                continue;
+            }
+            // Away agents only receive direct obligations; unaddressed traffic counts toward summary.
+            if away_skipped_recipients.contains(&recipient_agent_id) {
+                continue;
+            }
+            // Durable agents bind at delivery time (mark_injecting), never at send time.
             // Legacy session-only rows without an agent_id retain their direct session id.
             let recipient_runtime_id = if recipient.agent_id.is_some() {
                 None
             } else {
                 Some(recipient.session.0.clone())
             };
+            let dedupe_key = if let Some(ref key) = replace_key {
+                format!("delivery:{}:{recipient_agent_id}:rk:{key}", msg.id.0)
+            } else {
+                format!("delivery:{}:{recipient_agent_id}", msg.id.0)
+            };
             let obligation = NewDeliveryObligation {
                 message_id: msg.id.0.clone(),
-                dedupe_key: format!("delivery:{}:{recipient_agent_id}", msg.id.0),
+                dedupe_key,
                 recipient_agent_id: recipient_agent_id.clone(),
                 recipient_runtime_id,
                 payload_json: continuity_payload.clone(),
@@ -303,7 +478,9 @@ pub(crate) async fn broadcast_messages(
                 created_at,
             }));
         }
-        obligations.insert_batch(&batch).await?;
+        obligations
+            .insert_batch_with_replace_key(&batch, replace_key.as_deref())
+            .await?;
         inserted_obligations.extend(batch.into_iter().map(|o| o.recipient_agent_id));
     }
 
@@ -315,10 +492,14 @@ pub(crate) async fn broadcast_messages(
         &delivered
             .iter()
             .filter(|recipient| {
-                recipient
+                let recipient_key = recipient
                     .agent_id
                     .as_ref()
-                    .is_none_or(|id| !archived_recipients.contains(&id.0))
+                    .map(|id| id.0.as_str())
+                    .unwrap_or(recipient.session.0.as_str());
+                !archived_recipients.contains(recipient_key)
+                    && !operator_stopped_recipients.contains(recipient_key)
+                    && !away_skipped_recipients.contains(recipient_key)
             })
             .map(|recipient| {
                 let target_session = recipient
@@ -345,29 +526,155 @@ pub(crate) async fn broadcast_messages(
         &delivered,
     ))
     .map_err(|error| NexusError::Store(error.to_string()))?;
-    let write_result: Result<(), NexusError> = if let Some(expected_thread_id) =
-        spec.expected_thread_id.as_deref()
+    let sender_id = from_agent_id.as_ref().or(caller.agent_id.as_ref());
+
+    // Allocate durable conversation step numbers in nexus.db for EVERY bus message, regardless
+    // of whether any plugins are listening, for each recipient's own chat (and thread/topic chat).
+    let mut step_sessions: Vec<String> = Vec::new();
+    for recipient in &delivered {
+        let target_session = recipient
+            .agent_id
+            .as_ref()
+            .and_then(|id| bound_sessions.get(&id.0))
+            .map(|s| s.0.clone())
+            .unwrap_or_else(|| recipient.session.0.clone());
+        if !target_session.is_empty() && !step_sessions.contains(&target_session) {
+            step_sessions.push(target_session);
+        }
+    }
+    if let Some(thread) = msg.thread.as_ref() {
+        let key = format!("thread:{}", thread.0);
+        if !step_sessions.contains(&key) {
+            step_sessions.push(key);
+        }
+    } else if let Some(topic) = msg.topic.as_ref() {
+        let key = format!("topic:{}", topic.0);
+        if !step_sessions.contains(&key) {
+            step_sessions.push(key);
+        }
+    }
+    if step_sessions.is_empty() {
+        let fallback = to_agent_id
+            .as_deref()
+            .map(|id| format!("dm:{id}"))
+            .or_else(|| sender_id.map(|id| format!("dm:{}", id.0)))
+            .unwrap_or_else(|| caller.session.0.clone());
+        step_sessions.push(fallback);
+    }
+
+    let steps_repo = ConversationSteps::new(store);
+    let mut primary_step: Option<StepStamp> = None;
+    let mut recipient_steps = serde_json::Map::new();
+    let mut step_allocation_error: Option<String> = None;
+    let msg_dedup_key = canonical_step_dedup_key("message", Some(&msg.id.0), None, None);
+    let step_reqs: Vec<NewConversationStep> = step_sessions
+        .iter()
+        .map(|sid| NewConversationStep {
+            session_id: sid.clone(),
+            helper_id: None,
+            turn_id: Some(msg.id.0.clone()),
+            parent_turn_id: None,
+            step_id: None,
+            dedup_key: msg_dedup_key.clone(),
+            kind: "message".to_string(),
+            source: "bus".to_string(),
+            occurred_at_ms: Some(msg.created_at),
+            payload: None,
+        })
+        .collect();
+
+    // Allocate all recipient chats in ONE single identity transaction with a short bounded wait
+    // so a full or slow nexus.db never holds up or aborts bus message delivery.
+    match tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        steps_repo.allocate_steps_batch(step_reqs),
+    )
+    .await
     {
-        let expected_name = msg.provenance.thread.clone().unwrap_or_default();
+        Ok(Ok(allocated_list)) => {
+            for (sid, allocated) in step_sessions.iter().zip(allocated_list.into_iter()) {
+                let stamp = allocated.step.stamp();
+                if primary_step.is_none() {
+                    primary_step = Some(stamp.clone());
+                }
+                recipient_steps.insert(
+                    sid.clone(),
+                    serde_json::to_value(&stamp).unwrap_or(serde_json::Value::Null),
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::error!(
+                target: "nexus::conversation_steps",
+                message_id = %msg.id.0,
+                sessions = step_sessions.len(),
+                error = %error,
+                "step allocation failed for bus message; delivering message without step number"
+            );
+            step_allocation_error = Some(error.to_string());
+        }
+        Err(_elapsed) => {
+            tracing::error!(
+                target: "nexus::conversation_steps",
+                message_id = %msg.id.0,
+                sessions = step_sessions.len(),
+                "step allocation timed out after 50ms for bus message; delivering message without step number"
+            );
+            step_allocation_error = Some("step allocation timed out".to_string());
+        }
+    }
+
+    let metadata_json = {
+        let mut meta_val = metadata_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(ref stamp) = primary_step {
+            stamp_payload_with_step(&mut meta_val, stamp);
+        }
+        if let Some(obj) = meta_val.as_object_mut() {
+            if !recipient_steps.is_empty() {
+                obj.insert(
+                    "recipientSteps".to_string(),
+                    serde_json::Value::Object(recipient_steps),
+                );
+            }
+            if let Some(err_msg) = step_allocation_error {
+                obj.insert(
+                    "stepAllocationError".to_string(),
+                    serde_json::Value::String(err_msg),
+                );
+            }
+        }
+        Some(meta_val.to_string())
+    };
+
+    let keeps_notes = store.has_split_authority()
+        && (!notes.answers.is_empty() || notes.audience.is_open());
+    let write_result: Result<(), NexusError> = if spec.expected_thread_id.is_some() || keeps_notes {
         let tx = store.begin_write_txn("broadcast_checked").await?;
-        let outcome: Result<(), NexusError> = async {
-            let mut rows = tx
-                .query(
-                    "SELECT thread_id FROM threads \
-                     WHERE thread_id = ?1 AND name = ?2 AND archived_at IS NULL",
-                    params![expected_thread_id.to_string(), expected_name.clone()],
-                )
-                .await?;
-            let matched = rows
-                .next()
-                .await
-                .map_err(|error| NexusError::Store(error.to_string()))?
-                .is_some();
-            drop(rows);
-            if !matched {
-                return Err(NexusError::Conflict(format!(
-                    "thread:{expected_name} expectedThreadId mismatch"
-                )));
+        let outcome: Result<bool, NexusError> = async {
+            if let Some(expected_thread_id) = spec.expected_thread_id.as_deref() {
+                let expected_name = msg.provenance.thread.clone().unwrap_or_default();
+                let mut rows = tx
+                    .query(
+                        "SELECT thread_id FROM threads \
+                         WHERE thread_id = ?1 AND name = ?2 AND archived_at IS NULL",
+                        params![expected_thread_id.to_string(), expected_name.clone()],
+                    )
+                    .await?;
+                let matched = rows
+                    .next()
+                    .await
+                    .map_err(|error| NexusError::Store(error.to_string()))?
+                    .is_some();
+                drop(rows);
+                if !matched {
+                    return Err(NexusError::Conflict(format!(
+                        "thread:{expected_name} expectedThreadId mismatch"
+                    )));
+                }
             }
             tx.execute(
                 BROADCAST_INGRESS_SQL,
@@ -383,11 +690,8 @@ pub(crate) async fn broadcast_messages(
                     provenance_json,
                     msg.project.0.clone(),
                     msg.created_at,
-                    from_agent_id
-                        .as_ref()
-                        .or(caller.agent_id.as_ref())
-                        .map(|id| id.0.clone()),
-                    to_agent_id,
+                    sender_id.map(|id| id.0.clone()),
+                    to_agent_id.clone(),
                     caller.session.0.clone(),
                     idempotency_key.map(str::to_string),
                     metadata_json,
@@ -398,11 +702,20 @@ pub(crate) async fn broadcast_messages(
                 ],
             )
             .await?;
-            Ok(())
+            if keeps_notes {
+                let hears = Hears {
+                    sender_id,
+                    to_agent_id: to_agent_id.as_deref(),
+                    delivered: &delivered,
+                };
+                return write_notes(&tx, &msg, notes, &hears, primary_step.as_ref()).await;
+            }
+            Ok(false)
         }
         .await;
         match outcome {
-            Ok(()) => {
+            Ok(noted) => {
+                let audience = notes.audience.clone();
                 let store_clone = Arc::clone(store);
                 let msg_id_for_cleanup = msg.id.0.clone();
                 let cleanup_obligations = inserted_obligations.clone();
@@ -412,9 +725,34 @@ pub(crate) async fn broadcast_messages(
                 tokio::spawn(async move {
                     let res = tx.commit().await;
                     if res.is_ok() {
+                        if noted {
+                            audience.wake();
+                        }
                         store_clone.events().developer_event_appended().signal();
                         if let Some((observer, committed)) = explicit_send_commit {
                             observer.on_explicit_send(&committed);
+                        }
+                        if let Some((observer, committed)) = committed_message_push {
+                            let should_push = match Messages::new(&store_clone)
+                                .claim_committed_message_push(
+                                    &committed.message_id,
+                                    committed.created_at,
+                                )
+                                .await
+                            {
+                                Ok(claimed) => claimed,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        message_id = %committed.message_id.0,
+                                        error = %err,
+                                        "failed to record committed message push claim; delivering live event"
+                                    );
+                                    true
+                                }
+                            };
+                            if should_push {
+                                observer.on_committed_message(*committed);
+                            }
                         }
                     } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                         let obligations = DeliveryObligations::new(&store_clone);
@@ -454,10 +792,7 @@ pub(crate) async fn broadcast_messages(
         let body_param = msg.body.clone();
         let project_param = msg.project.0.clone();
         let created_at_param = msg.created_at;
-        let from_agent_param = from_agent_id
-            .as_ref()
-            .or(caller.agent_id.as_ref())
-            .map(|id| id.0.clone());
+        let from_agent_param = sender_id.map(|id| id.0.clone());
         let sender_session_param = caller.session.0.clone();
         let idempotency_param = idempotency_key.map(str::to_string);
         let delivery_timing_param = delivery_timing.as_str();
@@ -495,6 +830,25 @@ pub(crate) async fn broadcast_messages(
                 store_clone.events().developer_event_appended().signal();
                 if let Some((observer, committed)) = explicit_send_commit {
                     observer.on_explicit_send(&committed);
+                }
+                if let Some((observer, committed)) = committed_message_push {
+                    let should_push = match Messages::new(&store_clone)
+                        .claim_committed_message_push(&committed.message_id, committed.created_at)
+                        .await
+                    {
+                        Ok(claimed) => claimed,
+                        Err(err) => {
+                            tracing::warn!(
+                                message_id = %committed.message_id.0,
+                                error = %err,
+                                "failed to record committed message push claim; delivering live event"
+                            );
+                            true
+                        }
+                    };
+                    if should_push {
+                        observer.on_committed_message(*committed);
+                    }
                 }
             } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                 let obligations = DeliveryObligations::new(&store_clone);
@@ -536,9 +890,15 @@ pub(crate) async fn broadcast_messages(
         delivered
             .iter()
             .filter(|recipient| {
-                recipient.agent_id.as_ref().is_none_or(|id| {
-                    !archived_recipients.contains(&id.0) && !offline_recipients.contains(&id.0)
-                })
+                let recipient_key = recipient
+                    .agent_id
+                    .as_ref()
+                    .map(|id| id.0.as_str())
+                    .unwrap_or(recipient.session.0.as_str());
+                !archived_recipients.contains(recipient_key)
+                    && !offline_recipients.contains(recipient_key)
+                    && !operator_stopped_recipients.contains(recipient_key)
+                    && !away_skipped_recipients.contains(recipient_key)
             })
             .map(|recipient| {
                 let realtime = realtime.clone();
@@ -569,6 +929,64 @@ pub(crate) async fn broadcast_messages(
     }
 
     Ok((message_id, (delivered.len() + pull_consumers.len()) as u32))
+}
+
+/// Who wrote a message and who gets it, by the IDs Nexus found itself.
+struct Hears<'a> {
+    sender_id: Option<&'a AgentId>,
+    to_agent_id: Option<&'a str>,
+    delivered: &'a [&'a Recipient],
+}
+
+/// Keep what a message answers, and note the message for the plugins that hear of it. `true` when
+/// there is one.
+async fn write_notes(
+    tx: &WriteTxn,
+    msg: &Message,
+    notes: &SendNotes,
+    hears: &Hears<'_>,
+    step: Option<&StepStamp>,
+) -> Result<bool, NexusError> {
+    if !notes.answers.is_empty() {
+        tx.execute(
+            "INSERT INTO message_answers (message_id, answers_json) VALUES (?1, ?2)",
+            params![
+                msg.id.0.clone(),
+                serde_json::json!(notes.answers).to_string()
+            ],
+        )
+        .await?;
+    }
+    let plugins = notes.audience.plugins();
+    let (Some(sender_id), false) = (hears.sender_id, plugins.is_empty()) else {
+        return Ok(false);
+    };
+    let to: BTreeSet<&str> = hears
+        .to_agent_id
+        .into_iter()
+        .chain(
+            hears
+                .delivered
+                .iter()
+                .filter_map(|recipient| recipient.agent_id.as_ref().map(|id| id.0.as_str())),
+        )
+        .collect();
+    let mut notice = serde_json::json!({
+        "messageId": msg.id,
+        "scope": msg.scope,
+        "from": { "id": sender_id, "kind": msg.provenance.kind },
+        "to": { "ids": to, "threadId": msg.thread, "topic": msg.topic },
+        "answers": notes.answers,
+        "summary": msg.summary,
+        "body": msg.body,
+        "autoReply": msg.auto_reply,
+        "createdAt": msg.created_at,
+    });
+    if let Some(stamp) = step {
+        stamp_payload_with_step(&mut notice, stamp);
+    }
+    HookNotices::add(tx, MESSAGE_ACCEPTED_HOOK, &notice, &plugins).await?;
+    Ok(true)
 }
 
 fn scope_token(s: Scope) -> &'static str {

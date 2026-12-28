@@ -648,11 +648,11 @@ for line in sys.stdin:
     let state = AppState::wire(store, &cfg).with_nexus_home(nexus_home.to_string_lossy());
     let enable = daemon_ipc::handle_request(
         &state,
-        "test-t1939-tok",
+        "test-ipc-token",
         DaemonIpcRequest {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             request_id: uuid::Uuid::new_v4().to_string(),
-            token: "test-t1939-tok".into(),
+            token: "test-ipc-token".into(),
             caller: Some(DaemonIpcCaller {
                 name: Some("operator".into()),
                 project: "default".into(),
@@ -2015,4 +2015,268 @@ async fn auth_sign_in_requeue_requires_positive_correlation_and_unconfirmed_prom
         "auth sign-in must NOT requeue a prompt already marked delivered=true"
     );
     assert!(!state.is_prompt_retry_held(&sid));
+}
+
+#[tokio::test]
+async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_next_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("quota_restart_recovery.db");
+    let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
+    store.migrate().await.unwrap();
+    let mut cfg = Config::default();
+    cfg.db_path = db_path.to_string_lossy().into_owned();
+    cfg.revive_on_startup = false;
+    let state_before = AppState::wire_pty(store.clone(), &cfg);
+    state_before.wait_for_runtime_identity_ready().await.unwrap();
+
+    let now_ms = nexus_common::now();
+
+    // 1. Session whose reset time passes while Nexus is down (250ms reset, 320ms downtime).
+    let sid_passed = SessionId("s_quota_restart_passed".into());
+    seed_agent_session(
+        &store,
+        "agt_quota_passed",
+        &sid_passed.0,
+        "quota-passed",
+        "claude",
+        "pty",
+        "online",
+    )
+    .await;
+    quota_exhausted::report_quota_exhausted(
+        &state_before,
+        quota_exhausted::QuotaExhaustedInfo {
+            session_id: sid_passed.clone(),
+            agent_id: Some("agt_quota_passed".into()),
+            agent_name: Some("quota-passed".into()),
+            harness: "claude".into(),
+            provider: Some("anthropic".into()),
+            account_ref: Some("acc_a".into()),
+            model: Some("claude-sonnet".into()),
+            reset_at: Some("5:09 AM".into()),
+            retry_after_ms: Some(250),
+            source: "tui_screen".into(),
+            reason: "quota_exhausted".into(),
+            detected_at_ms: now_ms,
+        },
+    )
+    .await;
+
+    // 2. Session whose reset time is still in the future (~1000ms from report, ~680ms after restart).
+    let sid_future = SessionId("s_quota_restart_future".into());
+    seed_agent_session(
+        &store,
+        "agt_quota_future",
+        &sid_future.0,
+        "quota-future",
+        "claude",
+        "pty",
+        "online",
+    )
+    .await;
+    quota_exhausted::report_quota_exhausted(
+        &state_before,
+        quota_exhausted::QuotaExhaustedInfo {
+            session_id: sid_future.clone(),
+            agent_id: Some("agt_quota_future".into()),
+            agent_name: Some("quota-future".into()),
+            harness: "claude".into(),
+            provider: Some("anthropic".into()),
+            account_ref: Some("acc_b".into()),
+            model: Some("claude-sonnet".into()),
+            reset_at: Some("in 1s".into()),
+            retry_after_ms: Some(1_200),
+            source: "proxy_error".into(),
+            reason: "quota_exhausted".into(),
+            detected_at_ms: now_ms,
+        },
+    )
+    .await;
+
+    // 3. Session with untimed quota exhaustion (no parseable reset time).
+    let sid_untimed = SessionId("s_quota_restart_untimed".into());
+    seed_agent_session(
+        &store,
+        "agt_quota_untimed",
+        &sid_untimed.0,
+        "quota-untimed",
+        "claude",
+        "acp",
+        "online",
+    )
+    .await;
+    quota_exhausted::report_quota_exhausted(
+        &state_before,
+        quota_exhausted::QuotaExhaustedInfo {
+            session_id: sid_untimed.clone(),
+            agent_id: Some("agt_quota_untimed".into()),
+            agent_name: Some("quota-untimed".into()),
+            harness: "claude".into(),
+            provider: Some("anthropic".into()),
+            account_ref: Some("acc_c".into()),
+            model: Some("claude-sonnet".into()),
+            reset_at: None,
+            retry_after_ms: None,
+            source: "proxy_error".into(),
+            reason: "quota_exhausted".into(),
+            detected_at_ms: now_ms - 30_000,
+        },
+    )
+    .await;
+
+    // 4. Legacy session written by an older version: durable presence = 'quota_exhausted'
+    //    in SQLite with ZERO persisted quota record.
+    let sid_legacy = SessionId("s_quota_restart_legacy".into());
+    seed_agent_session(
+        &store,
+        "agt_quota_legacy",
+        &sid_legacy.0,
+        "quota-legacy",
+        "claude",
+        "acp",
+        "quota_exhausted",
+    )
+    .await;
+
+    // 5. Offline session that must stay offline (never flipped online on boot).
+    let sid_offline = SessionId("s_quota_restart_offline".into());
+    seed_agent_session(
+        &store,
+        "agt_quota_offline",
+        &sid_offline.0,
+        "quota-offline",
+        "claude",
+        "pty",
+        "offline",
+    )
+    .await;
+
+    // Simulate daemon shutdown + downtime during which sid_passed's reset time passes while
+    // sid_future's reset time remains in the future.
+    for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy, &sid_offline] {
+        quota_exhausted::clear_tracked_only(sid);
+    }
+    drop(state_before);
+    drop(store);
+    tokio::time::sleep(Duration::from_millis(320)).await;
+
+    let store_after = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
+    store_after.migrate().await.unwrap();
+    let state_after =
+        AppState::wire_pty_for_daemon_boot(store_after.clone(), &cfg, None, None, true);
+    state_after.wait_for_runtime_identity_ready().await.unwrap();
+    for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy] {
+        // Simulate surviving adopted runtimes registered before boot presume-dead runs.
+        state_after.wake_session_loop_for_test(sid, "default").await;
+        Sessions::new(&store_after).touch_heartbeat(sid).await.unwrap();
+    }
+    state_after.mark_proxy_boot_settled();
+
+    // Boot/periodic presence reconciliation runs after restart.
+    state_after.reconcile_stale_presence_once().await.unwrap();
+
+    // (1) Passed reset time MUST be lifted to online on boot, and its stale TUI hint marked expired.
+    let row_passed = Sessions::new(&store_after)
+        .find_by_session_id(&sid_passed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_passed.presence.as_deref(),
+        Some("online"),
+        "quota_exhausted whose persisted reset time already passed during restart must lift on boot"
+    );
+    assert!(
+        quota_exhausted::is_expired_reset_screen(&sid_passed, Some("5:09 AM")),
+        "boot lift must mark the passed reset hint expired so a stale TUI banner cannot re-arm a 24h loop"
+    );
+
+    // (2) Future reset time MUST be restored and re-armed, stay held before reset,
+    //     and lift automatically once elapsed.
+    assert!(
+        quota_exhausted::has_reset_timer(&sid_future),
+        "future persisted reset time must re-arm its reset timer on boot"
+    );
+    assert!(
+        !quota_exhausted::clear_for_next_message_retry(&state_after, &sid_future).await,
+        "an armed future reset timer must NOT be bypassed by next-message retry"
+    );
+    for _ in 0..80 {
+        let p = Sessions::new(&store_after)
+            .find_by_session_id(&sid_future)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence;
+        if p.as_deref() == Some("online") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let row_future = Sessions::new(&store_after)
+        .find_by_session_id(&sid_future)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_future.presence.as_deref(),
+        Some("online"),
+        "re-armed future reset timer must lift quota_exhausted automatically once reset time arrives"
+    );
+
+    // (3) Offline session MUST remain offline.
+    let row_offline = Sessions::new(&store_after)
+        .find_by_session_id(&sid_offline)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_offline.presence.as_deref(),
+        Some("offline"),
+        "offline session must never be flipped online by quota reconciliation"
+    );
+
+    // (4) Untimed and legacy older-version quota_exhausted sessions (no known reset time)
+    //     MUST be tried again on the next message instead of staying stuck on quota_exhausted.
+    let send_prompt = |agent_id: &str, sid: &SessionId, name: &str| {
+        let req = nexus_contracts::rpc::Request {
+            jsonrpc: "2.0".into(),
+            id: Some(nexus_contracts::rpc::RequestId::Num(1)),
+            method: "prompt".into(),
+            params: Some(json!({
+                "agentId": agent_id,
+                "name": name,
+                "expectedSessionId": sid.0,
+                "text": "retry after unknown quota reset",
+            })),
+        };
+        nexus::daemon::routing::route_request(&state_after, Some(local_operator()), req)
+    };
+    let _ = send_prompt("agt_quota_untimed", &sid_untimed, "quota-untimed").await;
+    let row_untimed = Sessions::new(&store_after)
+        .find_by_session_id(&sid_untimed)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_untimed.presence.as_deref(),
+        Some("online"),
+        "untimed quota_exhausted session must lift and try again on the next message"
+    );
+
+    let _ = send_prompt("agt_quota_legacy", &sid_legacy, "quota-legacy").await;
+    let row_legacy = Sessions::new(&store_after)
+        .find_by_session_id(&sid_legacy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row_legacy.presence.as_deref(),
+        Some("online"),
+        "legacy older-version quota_exhausted session without persisted reset time must lift and try again on the next message"
+    );
+
+    for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy, &sid_offline] {
+        quota_exhausted::clear_tracked_only(sid);
+    }
 }

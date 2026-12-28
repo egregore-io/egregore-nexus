@@ -397,7 +397,12 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
     pty.attach_codex_proxy_route(codex_sid.clone(), codex_route);
 
     // Simulate a proxy crash by killing the node child matching our isolated proxy.json path.
-    let cfg_path_str = handle.provisioned().proxy_config_path.to_string_lossy().into_owned();
+    let cfg_path_str = handle
+        .provisioned()
+        .expect("provisioned proxy")
+        .proxy_config_path
+        .to_string_lossy()
+        .into_owned();
     let kill_status = std::process::Command::new("pkill")
         .args(["-9", "-f", &cfg_path_str])
         .status()
@@ -778,10 +783,10 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
         .wait_initial_ready(Duration::from_secs(10))
         .await
         .expect("zero-config proxy must become healthy");
+    let prov = proxy_sup.provisioned().expect("provisioned proxy");
     eprintln!(
         "E2E [1/5] PASS: zero-config proxy ready (control={} model={})",
-        proxy_sup.provisioned().control_port,
-        proxy_sup.provisioned().model_port
+        prov.control_port, prov.model_port
     );
 
     // Optionally start isolated Gateway + PACT recorder on ephemeral non-4100 port.

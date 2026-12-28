@@ -17,6 +17,7 @@ pub mod keyring;
 pub mod launch_config;
 pub mod log;
 pub mod mcp_hub;
+pub mod mcp_hub_preflight;
 pub mod node_identity;
 pub mod presence;
 pub mod process_ids;
@@ -44,7 +45,8 @@ pub use agent_memory::{
 pub use config::{
     gateway_projection_delivery_mode_path, persist_gateway_projection_delivery_mode,
     read_gateway_projection_delivery_mode, resolve_nexus_home, user_home_dir, Config,
-    GatewayProjectionBacklogConfig, GatewayProjectionDeliveryMode, HookGatewayMode, PeerConfig,
+    GatewayProjectionBacklogConfig, GatewayProjectionDeliveryMode, HookGatewayMode, HooksOwner,
+    PeerConfig, DEFAULT_HOOK_CHAIN_TIMEOUT_MS,
 };
 pub use credential::hash_runtime_credential;
 pub use error::NexusError;
@@ -85,6 +87,9 @@ pub use mcp_hub::{
     NEXUS_MCP_HUB_ALLOW_STUB_ENV, NEXUS_MCP_HUB_REQUIRED_ENV, NEXUS_MCP_SUPPRESSED_SERVERS_ENV,
     NEXUS_MCP_TOKEN_ENV, NEXUS_MCP_URL_ENV,
 };
+pub use mcp_hub_preflight::{
+    preflight_warm_mcp_hub, McpHubPreflightError, McpHubPreflightOptions, McpHubPreflightResult,
+};
 pub use node_identity::{
     canonicalize_machine_id, derive_node_id, derive_node_id_from_machine_id,
     parse_canonical_node_uuid, LINUX_MACHINE_ID_PATHS, NEXUS_NODE_ID_NAMESPACE,
@@ -98,6 +103,8 @@ pub use provenance::{
 pub use time::now;
 
 pub use proxy::{
-    new_proxy_opaque_id, proxy_owned_path_metadata, read_proxy_owned_file, sha256_hex,
-    validate_proxy_id_segment, ProxyCapability, MAX_PROXY_INSTALLATION_FILE_BYTES,
+    join_proxy_package_rel_path, new_proxy_opaque_id, normalize_proxy_package_rel_path,
+    normalize_proxy_package_rel_str, proxy_owned_path_metadata, read_proxy_owned_file, sha256_hex,
+    strip_windows_verbatim_path, strip_windows_verbatim_str, validate_proxy_id_segment,
+    windows_canonical_paths_match, ProxyCapability, MAX_PROXY_INSTALLATION_FILE_BYTES,
 };

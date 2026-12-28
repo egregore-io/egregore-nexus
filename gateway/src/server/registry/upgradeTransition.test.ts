@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveIdentitiesBinary } from "../accounts/provider";
 import { createMcpHubDiscovery } from "../mcp/hubDiscovery";
+// @ts-expect-error untyped Node .mjs release gate script
 import { checkRegisteredPluginCapabilities } from "../../../../scripts/lib/plugin-registry-gate.mjs";
 
 const tempDirs: string[] = [];

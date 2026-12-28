@@ -629,6 +629,9 @@ pub struct CompactRequest {
     /// Client-generated id used to correlate the terminal command receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    /// Optional instructions / focus note passed to context compaction (e.g. `/compact <note>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// Response: whether compaction was started (completion streams via observe).
@@ -664,6 +667,15 @@ pub struct InterruptRequest {
     pub client_message_id: Option<String>,
 }
 
+/// Why an observed turn began.
+#[typeshare]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    Prompt,
+    ByItself,
+}
+
 /// Response emitted only after the adapter accepted the interrupt.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -680,6 +692,12 @@ pub struct InterruptResponse {
     /// Actual runtime binding selected by the router.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
+    /// Identifier of the turn that was stopped or observed, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Origin of the turn that was stopped or observed (`"prompt"` or `"by_itself"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<TurnOrigin>,
 }
 /// Adapter evidence state, projected for inspection but never a scheduler busy bit.
 #[typeshare]
@@ -707,6 +725,8 @@ pub struct TurnObservation {
     pub state: TurnState,
     pub stamp: Option<TurnObservationStamp>,
     pub steer_capability: SteerCapability,
+    pub turn_id: Option<String>,
+    pub turn_origin: Option<TurnOrigin>,
 }
 
 impl Default for TurnObservation {
@@ -715,6 +735,8 @@ impl Default for TurnObservation {
             state: TurnState::Unknown,
             stamp: None,
             steer_capability: SteerCapability::None,
+            turn_id: None,
+            turn_origin: None,
         }
     }
 }

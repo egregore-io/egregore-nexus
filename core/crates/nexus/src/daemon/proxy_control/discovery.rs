@@ -3,12 +3,13 @@
 //! No installation, registration, grant, epoch advance, process start or native route is created.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_common::{
+    join_proxy_package_rel_path, normalize_proxy_package_rel_path, normalize_proxy_package_rel_str,
     proxy_owned_path_metadata, read_proxy_owned_file, sha256_hex, NexusError,
     MAX_PROXY_INSTALLATION_FILE_BYTES,
 };
@@ -30,8 +31,22 @@ use crate::daemon::daemon_ipc::REGISTERED_QUERY_CREDENTIAL;
 use crate::daemon::AppState;
 
 const PLUGIN_ID: &str = "egregore.proxy";
+const GENERIC_PLUGIN_ID: &str = "egregore.proxy.generic";
 const PACKAGE: &str = "@egregore/nexus-proxy";
+const GENERIC_PACKAGE: &str = "@egregore/nexus-proxy-generic";
 const MAX_PACKAGE_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_supported_proxy_plugin_id(id: &str) -> bool {
+    matches!(id, PLUGIN_ID | GENERIC_PLUGIN_ID)
+}
+
+fn is_expected_proxy_package_for_plugin(plugin_id: &str, pkg: &str) -> bool {
+    match plugin_id {
+        PLUGIN_ID => pkg == PACKAGE,
+        GENERIC_PLUGIN_ID => pkg == GENERIC_PACKAGE,
+        _ => false,
+    }
+}
 
 /// Called only after the ordinary daemon query route has resolved and authenticated its caller.
 pub async fn inspect(
@@ -39,20 +54,25 @@ pub async fn inspect(
     caller: &Caller,
     req: ProxyStatusRequest,
 ) -> Result<ProxyPluginStatus, ContractError> {
-    if req.plugin_id != PLUGIN_ID {
+    if !is_supported_proxy_plugin_id(&req.plugin_id) {
         return Err(ContractError {
             code: codes::INVALID_PARAMS,
-            message: "unsupported plugin id; expected egregore.proxy".into(),
+            message: "unsupported plugin id; expected egregore.proxy or egregore.proxy.generic"
+                .into(),
         });
     }
     let credential = REGISTERED_QUERY_CREDENTIAL
         .try_with(|value| value.clone())
         .ok()
         .flatten();
-    let status = tokio::time::timeout(Duration::from_secs(5), inspect_inner(state))
+    let plugin_id = req.plugin_id.clone();
+    let status = tokio::time::timeout(Duration::from_secs(5), inspect_inner(state, &plugin_id))
         .await
         .unwrap_or_else(|_| {
-            unavailable("Nexus Proxy verification timed out; no process was started.")
+            unavailable_for(
+                &plugin_id,
+                "Nexus Proxy verification timed out; no process was started.",
+            )
         });
     // A registered caller revoked while an installation/health read was held cannot publish a
     // successful authenticated answer merely because its original IPC frame was valid.
@@ -68,32 +88,45 @@ pub async fn inspect(
     Ok(status)
 }
 
-fn unavailable(message: &'static str) -> ProxyPluginStatus {
-    ProxyPluginStatus::unavailable(PLUGIN_ID.into(), message)
+fn unavailable_for(plugin_id: &str, message: &'static str) -> ProxyPluginStatus {
+    ProxyPluginStatus::unavailable(plugin_id.to_string(), message)
 }
 
-async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
+async fn inspect_inner(state: &AppState, plugin_id: &str) -> ProxyPluginStatus {
     let Ok(grants) = ProxyState::new(&state.store).list_grants().await else {
-        return unavailable("The Nexus Proxy registration could not be verified.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy registration could not be verified.",
+        );
     };
-    let grant = match select_active_grant(grants) {
+    let grant = match select_active_grant_for_plugin(grants, plugin_id) {
         Ok(Some(grant)) => grant,
-        Ok(None) => return ProxyPluginStatus::absent(PLUGIN_ID.into()),
-        Err(reason) => return unavailable(reason),
+        Ok(None) => return ProxyPluginStatus::absent(plugin_id.to_string()),
+        Err(reason) => return unavailable_for(plugin_id, reason),
     };
     if grant.installation.is_none() {
-        return unavailable("The Nexus Proxy grant has no verified installation identity; future separately reviewed setup must bind an installed artifact.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy grant has no verified installation identity; future separately reviewed setup must bind an installed artifact.",
+        );
     }
     if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path()) {
-        return unavailable(
+        return unavailable_for(
+            plugin_id,
             "The registered Nexus Proxy grant points outside this NEXUS_HOME and cannot be used.",
         );
     }
     let Ok(epoch) = DaemonState::new(&state.store).current_core_epoch().await else {
-        return unavailable("The Nexus Proxy daemon epoch could not be verified.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy daemon epoch could not be verified.",
+        );
     };
     if epoch == 0 {
-        return unavailable("The Nexus Proxy daemon epoch is not initialized.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy daemon epoch is not initialized.",
+        );
     }
 
     let floor = Arc::new(AtomicU64::new(system_clock_ms()));
@@ -110,7 +143,7 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
     };
     let verified = match verify_files(grant.clone()).await {
         Ok(value) => value,
-        Err(error) => return installation_refusal(error),
+        Err(error) => return installation_refusal_for(plugin_id, error),
     };
     let config = ControlClientConfig {
         grant_id: grant.grant_id.clone(),
@@ -124,38 +157,59 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
         clock: Some(clock.clone()),
     };
     let Ok(client) = ControlClient::new(config) else {
-        return unavailable("The registered Nexus Proxy control interface is incompatible.");
+        return unavailable_for(
+            plugin_id,
+            "The registered Nexus Proxy control interface is incompatible.",
+        );
     };
     let Ok(health) = client.health_discover().await else {
         if let Some(diag) =
             super::supervisor::diagnose_proxy_supervisor_paths(state.nexus_home_path(), None)
         {
-            return ProxyPluginStatus::unavailable(PLUGIN_ID.into(), diag.summary());
+            return ProxyPluginStatus::unavailable(plugin_id.to_string(), diag.summary());
         }
-        return unavailable("Nexus Proxy is installed but authenticated health is unavailable; start the separately installed plugin and inspect its status.");
+        return unavailable_for(
+            plugin_id,
+            "Nexus Proxy is installed but authenticated health is unavailable; start the separately installed plugin and inspect its status.",
+        );
     };
     let expected: BTreeSet<_> = grant.protocols.iter().copied().collect();
     let observed: BTreeSet<_> = health.protocols.iter().copied().collect();
     if health.protocols.len() != observed.len() || expected != observed {
-        return unavailable("Nexus Proxy advertised protocols do not match the operator grant.");
+        return unavailable_for(
+            plugin_id,
+            "Nexus Proxy advertised protocols do not match the operator grant.",
+        );
     }
     // Files and the key are rechecked after held health; changes cannot inherit the old reply.
     let current_files = match verify_files(grant.clone()).await {
         Ok(files) => files,
-        Err(error) => return installation_refusal(error),
+        Err(error) => return installation_refusal_for(plugin_id, error),
     };
     if current_files.manifest != verified.manifest || current_files.key != verified.key {
-        return unavailable(
+        return unavailable_for(
+            plugin_id,
             "The registered Nexus Proxy identity changed during health verification.",
         );
     }
     let Ok(current) = ProxyState::new(&state.store).list_grants().await else {
-        return unavailable("The Nexus Proxy registration could not be revalidated.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy registration could not be revalidated.",
+        );
     };
     // Revalidate the selection, not merely the old row: a competing active grant created
     // during held health makes this plugin ambiguous even if the original row is unchanged.
-    if select_active_grant(current).ok().flatten().as_ref() != Some(&grant) {
-        return unavailable("The Nexus Proxy registration changed during health verification.");
+    if select_active_grant_for_plugin(current, plugin_id)
+        .ok()
+        .flatten()
+        .as_ref()
+        != Some(&grant)
+    {
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy registration changed during health verification.",
+        );
     }
     if DaemonState::new(&state.store)
         .current_core_epoch()
@@ -163,15 +217,21 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
         .ok()
         != Some(epoch)
     {
-        return unavailable("The Nexus Proxy daemon epoch changed during health verification.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy daemon epoch changed during health verification.",
+        );
     }
     let observed_at = clock();
     if regressed.load(Ordering::SeqCst) || observed_at > i64::MAX as u64 {
-        return unavailable("The Nexus Proxy verification clock is unavailable.");
+        return unavailable_for(
+            plugin_id,
+            "The Nexus Proxy verification clock is unavailable.",
+        );
     }
     ProxyPluginStatus::Ready {
         schema_version: 1,
-        plugin_id: PLUGIN_ID.into(),
+        plugin_id: plugin_id.to_string(),
         registration: ProxyRegistrationSummary {
             grant_id: grant.grant_id,
             manifest_sha256: grant.manifest_digest,
@@ -195,11 +255,41 @@ pub struct ReadyProxyControl {
     pub protocols: Vec<nexus_contracts::ProxyProtocol>,
 }
 
-/// Verify installation, key, epoch, and authenticated health; returns exact `proxy_not_installed`
-/// or `proxy_unavailable` refusal errors without starting any process or falling back direct.
+/// Shared, cheaply cloneable verified proxy control handle used to rebind multiple active routes
+/// concurrently after a proxy restart without repeating package verification or `/health` probes.
+#[derive(Clone)]
+pub struct SharedReadyProxyControl {
+    pub client: std::sync::Arc<ControlClient>,
+    pub instance_id: String,
+    pub model_port: u16,
+    pub protocols: Vec<nexus_contracts::ProxyProtocol>,
+}
+
+impl From<ReadyProxyControl> for SharedReadyProxyControl {
+    fn from(value: ReadyProxyControl) -> Self {
+        Self {
+            client: std::sync::Arc::new(value.client),
+            instance_id: value.instance_id,
+            model_port: value.model_port,
+            protocols: value.protocols,
+        }
+    }
+}
+
+/// Verify installation, key, epoch, and authenticated health for the default legacy proxy.
 pub async fn resolve_ready_control(
     state: &AppState,
 ) -> Result<ReadyProxyControl, ProxyDiscoveryError> {
+    resolve_ready_control_for(state, super::lifecycle::ProxySlot::Legacy).await
+}
+
+/// Verify installation, key, epoch, and authenticated health for a specific proxy slot
+/// (`ProxySlot::Legacy` or `ProxySlot::Generic`) without starting any process or falling back.
+pub async fn resolve_ready_control_for(
+    state: &AppState,
+    slot: super::lifecycle::ProxySlot,
+) -> Result<ReadyProxyControl, ProxyDiscoveryError> {
+    let plugin_id = slot.plugin_id();
     let err_unavailable = |msg: &'static str| ProxyDiscoveryError {
         code: ProxyErrorCode::ProxyUnavailable,
         message: msg.into(),
@@ -208,12 +298,12 @@ pub async fn resolve_ready_control(
         .list_grants()
         .await
         .map_err(|_| err_unavailable("The Nexus Proxy registration could not be verified."))?;
-    let grant = match select_active_grant(grants) {
+    let grant = match select_active_grant_for_plugin(grants, plugin_id) {
         Ok(Some(grant)) => grant,
         Ok(None) => {
             return Err(ProxyDiscoveryError {
                 code: ProxyErrorCode::ProxyNotInstalled,
-                message: "No Nexus Proxy registration is available.".into(),
+                message: format!("No Nexus Proxy registration is available for {plugin_id}."),
             })
         }
         Err(reason) => return Err(err_unavailable(reason)),
@@ -240,7 +330,7 @@ pub async fn resolve_ready_control(
     let verified = match verify_files(grant.clone()).await {
         Ok(value) => value,
         Err(error) => {
-            return match installation_refusal(error) {
+            return match installation_refusal_for(plugin_id, error) {
                 ProxyPluginStatus::Absent { error, .. }
                 | ProxyPluginStatus::Unavailable { error, .. } => Err(error),
                 ProxyPluginStatus::Ready { .. } => {
@@ -260,9 +350,11 @@ pub async fn resolve_ready_control(
         replay_fence_capacity: 256,
         clock: None,
     };
-    let client = ControlClient::new(config).map_err(|_| {
-        err_unavailable("The registered Nexus Proxy control interface is incompatible.")
-    })?;
+    let client = ControlClient::new(config)
+        .map_err(|_| {
+            err_unavailable("The registered Nexus Proxy control interface is incompatible.")
+        })?
+        .with_generic_slot(slot == super::lifecycle::ProxySlot::Generic);
     let health = client.health_discover().await.map_err(|_| {
         err_unavailable(
             "Nexus Proxy is installed but authenticated health is unavailable; start the separately installed plugin.",
@@ -283,12 +375,13 @@ pub async fn resolve_ready_control(
     })
 }
 
-fn select_active_grant(
+fn select_active_grant_for_plugin(
     grants: Vec<ProxyGrantRecord>,
+    plugin_id: &str,
 ) -> Result<Option<ProxyGrantRecord>, &'static str> {
     let matches: Vec<_> = grants
         .into_iter()
-        .filter(|grant| grant.plugin_id == PLUGIN_ID)
+        .filter(|grant| grant.plugin_id == plugin_id)
         .collect();
     if matches.is_empty() {
         return Ok(None);
@@ -328,15 +421,20 @@ impl From<NexusError> for InstallationError {
     }
 }
 
-fn installation_refusal(error: InstallationError) -> ProxyPluginStatus {
+fn installation_refusal_for(plugin_id: &str, error: InstallationError) -> ProxyPluginStatus {
     match error {
         InstallationError::Missing => ProxyPluginStatus::Absent {
-            schema_version:1,plugin_id:PLUGIN_ID.into(),error:ProxyDiscoveryError {
-                code:ProxyErrorCode::ProxyNotInstalled,
-                message:"The registered Nexus Proxy artifact or manifest is missing. Reinstall the separate @egregore/nexus-proxy plugin and inspect its registration.".into(),
+            schema_version: 1,
+            plugin_id: plugin_id.to_string(),
+            error: ProxyDiscoveryError {
+                code: ProxyErrorCode::ProxyNotInstalled,
+                message: "The registered Nexus Proxy artifact or manifest is missing. Reinstall the separate @egregore/nexus-proxy plugin and inspect its registration.".into(),
             },
         },
-        InstallationError::Invalid => unavailable("The registered Nexus Proxy artifact, manifest or private control key could not be verified."),
+        InstallationError::Invalid => unavailable_for(
+            plugin_id,
+            "The registered Nexus Proxy artifact, manifest or private control key could not be verified.",
+        ),
     }
 }
 
@@ -364,16 +462,10 @@ pub(super) fn verify_installation(
     let root = Path::new(&installation.package_root);
     let mut expected = BTreeMap::new();
     for file in &installation.files {
-        let path = Path::new(&file.path);
-        if file.path.is_empty()
-            || file.path.len() > 4096
-            || !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-            || !is_valid_digest(&file.sha256)
-            || expected
-                .insert(file.path.clone(), file.sha256.clone())
-                .is_some()
+        let normalized =
+            normalize_proxy_package_rel_str(&file.path).map_err(|_| InstallationError::Invalid)?;
+        if !is_valid_digest(&file.sha256)
+            || expected.insert(normalized, file.sha256.clone()).is_some()
         {
             return Err(InstallationError::Invalid);
         }
@@ -415,7 +507,9 @@ pub(super) fn verify_installation(
         for relative in expected.keys().filter(|path| !actual.contains_key(*path)) {
             // Distinguish a missing admitted file from extra files or altered bytes. Symlinks
             // and permission failures remain invalid identities, not absent installations.
-            proxy_owned_path_metadata(&root.join(relative), false)?;
+            let candidate =
+                join_proxy_package_rel_path(root, relative).map_err(|_| InstallationError::Invalid)?;
+            proxy_owned_path_metadata(&candidate, false)?;
         }
         return Err(InstallationError::Invalid);
     }
@@ -475,8 +569,9 @@ fn verify_manifest_package(
         .collect();
     let protocols: BTreeSet<_> = manifest.protocols.iter().copied().collect();
     if manifest.plugin_interface != grant.interface_version.as_u32()
+        || !is_supported_proxy_plugin_id(&manifest.id)
         || manifest.id != grant.plugin_id
-        || manifest.package != PACKAGE
+        || !is_expected_proxy_package_for_plugin(&manifest.id, &manifest.package)
         || manifest.version != installation.package_version
         || control != grant.control_endpoint
         || model != grant.model_listener
@@ -495,7 +590,7 @@ fn verify_manifest_package(
     }
     let package =
         parse_control_json(&package_bytes, 64 * 1024).map_err(|_| InstallationError::Invalid)?;
-    if package["name"].as_str() != Some(PACKAGE)
+    if package["name"].as_str() != Some(manifest.package.as_str())
         || package["version"].as_str() != Some(manifest.version.as_str())
     {
         return Err(InstallationError::Invalid);
@@ -503,7 +598,8 @@ fn verify_manifest_package(
     let bin = package["bin"]["nexus-proxy"]
         .as_str()
         .ok_or(InstallationError::Invalid)?;
-    if !expected.contains_key(bin) {
+    let bin = normalize_proxy_package_rel_str(bin).map_err(|_| InstallationError::Invalid)?;
+    if !expected.contains_key(&bin) {
         return Err(InstallationError::Invalid);
     }
     Ok(manifest)
@@ -546,9 +642,12 @@ pub(super) fn prepare_registration(
         ControlEndpoint::Http { host, port } => format!("http://{host}:{port}"),
         ControlEndpoint::Unix { path } => format!("unix://{path}"),
     };
+    if !is_supported_proxy_plugin_id(&manifest.id) {
+        return Err(InstallationError::Invalid);
+    }
     let grant = ProxyGrantRecord {
         grant_id: String::new(),
-        plugin_id: PLUGIN_ID.into(),
+        plugin_id: manifest.id.clone(),
         manifest_digest: req.manifest_sha256.clone(),
         interface_version: nexus_contracts::PluginInterfaceVersion::V1,
         control_endpoint,
@@ -611,14 +710,109 @@ fn collect_package(
             if *total > MAX_PACKAGE_BYTES {
                 return Err(InstallationError::Invalid);
             }
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| InstallationError::Invalid)?
-                .to_str()
-                .ok_or(InstallationError::Invalid)?
-                .to_owned();
+            let relative = normalize_proxy_package_rel_path(
+                path.strip_prefix(root)
+                    .map_err(|_| InstallationError::Invalid)?,
+            )
+            .map_err(|_| InstallationError::Invalid)?;
             files.insert(relative, sha256_hex(&bytes));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_store::repos::proxy_state::{ProxyArtifactFile, ProxyInstallation};
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_installation_accepts_windows_backslash_relative_keys_and_bin_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_base = std::fs::canonicalize(dir.path()).expect("canonical tempdir");
+        std::fs::set_permissions(&root_base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let pkg_root = root_base.join("package");
+        let bin_dir = pkg_root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::set_permissions(&pkg_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pkg_json_bytes = br#"{"name":"@egregore/nexus-proxy","version":"0.1.0","bin":{"nexus-proxy":"bin/nexus-proxy.mjs"}}"#.to_vec();
+        let bin_bytes = b"#!/usr/bin/env node\n".to_vec();
+        let pkg_json_path = pkg_root.join("package.json");
+        let bin_path = bin_dir.join("nexus-proxy.mjs");
+        std::fs::write(&pkg_json_path, &pkg_json_bytes).unwrap();
+        std::fs::write(&bin_path, &bin_bytes).unwrap();
+        std::fs::set_permissions(&pkg_json_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = ControlManifest {
+            plugin_interface: 1,
+            id: PLUGIN_ID.to_string(),
+            package: PACKAGE.to_string(),
+            version: "0.1.0".to_string(),
+            control_endpoint: ControlEndpoint::Http {
+                host: "127.0.0.1".to_string(),
+                port: 41991,
+            },
+            model_listener: super::super::hmac_signing::ModelListenerEndpoint {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 41992,
+            },
+            capabilities: vec!["health".to_string(), "model.proxy".to_string()],
+            protocols: vec![nexus_contracts::ProxyProtocol::AnthropicMessages],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_digest = sha256_hex(&manifest_bytes);
+        let manifest_path = root_base.join("manifest.json");
+        std::fs::write(&manifest_path, &manifest_bytes).unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let key_path = root_base.join("control.key");
+        std::fs::write(&key_path, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let grant = ProxyGrantRecord {
+            grant_id: "0123456789abcdef0123456789abcdef".into(),
+            plugin_id: PLUGIN_ID.into(),
+            manifest_digest,
+            interface_version: nexus_contracts::PluginInterfaceVersion::V1,
+            control_endpoint: "http://127.0.0.1:41991".into(),
+            model_listener: "http://127.0.0.1:41992".into(),
+            capabilities: vec![
+                nexus_common::ProxyCapability::Health,
+                nexus_common::ProxyCapability::ModelProxy,
+            ],
+            protocols: vec![nexus_contracts::ProxyProtocol::AnthropicMessages],
+            control_secret_path: key_path.to_string_lossy().into_owned(),
+            installation: Some(ProxyInstallation {
+                package_root: pkg_root.to_string_lossy().into_owned(),
+                manifest_path: manifest_path.to_string_lossy().into_owned(),
+                package_version: "0.1.0".into(),
+                files: vec![
+                    ProxyArtifactFile {
+                        path: "package.json".into(),
+                        sha256: sha256_hex(&pkg_json_bytes),
+                    },
+                    ProxyArtifactFile {
+                        path: r"bin\nexus-proxy.mjs".into(),
+                        sha256: sha256_hex(&bin_bytes),
+                    },
+                ],
+            }),
+            status: ProxyGrantStatus::Active {},
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        assert!(
+            verify_installation(&grant).is_ok(),
+            "installation with Windows backslash relative key must verify against package.json bin/ entry"
+        );
+    }
 }

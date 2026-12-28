@@ -31,6 +31,7 @@ function makeAccount(id: string, label: string, expectedHandle: string): Account
     authRevision: 1,
     lastVerifiedAt: null,
     attachedIdentities: [],
+    sameLoginAs: [],
     usage: { windows: [], observedAt: null, stale: false },
   };
 }
@@ -87,13 +88,11 @@ describe("Gateway multi-account usage attribution and isolation", () => {
       {
         agentId: "agt_shared",
         harness: "agy",
-        accountRef: "acc_work",
         modelReport: makeQuotaReport(nowMs - 5_000, "acc_work", 68),
       },
       {
         agentId: "agt_personal_only",
         harness: "agy",
-        accountRef: "acc_personal",
         modelReport: makeQuotaReport(nowMs - 2_000, "acc_personal", 12),
       },
     ];
@@ -117,7 +116,6 @@ describe("Gateway multi-account usage attribution and isolation", () => {
       {
         agentId: "agt_work",
         harness: "agy",
-        accountRef: "acc_work",
         modelReport: makeQuotaReport(nowMs - 1_000, "acc_work", 91),
       },
     ];

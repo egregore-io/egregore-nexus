@@ -113,7 +113,7 @@ describe("GET /api/v1/admin/secrets", () => {
           project: "default",
           kind: Kind.Agent,
           locality: Locality.Local,
-          tier: Tier.Default,
+          tier: Tier.Agent,
           scopes: ["message:read"],
         },
         scopes: ["message:read"],

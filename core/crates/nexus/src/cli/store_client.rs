@@ -271,24 +271,57 @@ impl StoreClient {
                     let auth = self.gateway_local_auth()?;
                     let resolved = self.resolve_daemon_reply_target(home).await?;
                     let mut concrete = req.clone();
-                    concrete.to = match resolved {
+                    let (to, answered) = match resolved {
                         ReplyTarget::Dm {
                             to_name,
                             to_agent_id,
-                            ..
-                        } => SendTarget::Dm {
-                            name: to_name,
-                            agent_id: to_agent_id,
-                        },
-                        ReplyTarget::Post { thread, .. } => SendTarget::Post { thread },
+                            message_id,
+                        } => (
+                            SendTarget::Dm {
+                                name: to_name,
+                                agent_id: to_agent_id,
+                            },
+                            message_id,
+                        ),
+                        ReplyTarget::Post {
+                            thread, message_id, ..
+                        } => (SendTarget::Post { thread }, message_id),
                     };
+                    concrete.to = to;
                     return gateway
-                        .send_message(&concrete, idempotency_key.as_deref(), &auth)
+                        .send_message_with_expected_thread_id(
+                            &concrete,
+                            None,
+                            answered.as_slice(),
+                            idempotency_key.as_deref(),
+                            &auth,
+                        )
                         .await;
                 }
             }
         }
         self.command_with_idempotency(command_kinds::message_post::SEND, req, idempotency_key)
+            .await
+    }
+
+    /// Send to an exact ID through the running Gateway, as this caller.
+    pub async fn send_to_id(
+        &self,
+        kind: nexus_contracts::NameKind,
+        id: &str,
+        node: Option<&str>,
+        body: &str,
+        idempotency_key: Option<String>,
+    ) -> Result<Ack, ContractError> {
+        let StoreClientBackend::Daemon(home) = &self.backend else {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "send-to requires the running Nexus".into(),
+            });
+        };
+        let auth = self.gateway_local_auth()?;
+        GatewayReadClient::discover(home)?
+            .send_to_id(&auth, kind, id, node, body, idempotency_key.as_deref())
             .await
     }
 

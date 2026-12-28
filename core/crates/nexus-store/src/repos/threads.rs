@@ -36,6 +36,14 @@ pub struct ThreadMemberRef {
 }
 
 /// Persistence for `threads` + `thread_members`.
+pub enum ThreadIdempotentCreate {
+    Created,
+    ExistingOutcome {
+        target_digest: String,
+        outcome_json: String,
+    },
+}
+
 pub struct Threads<'a> {
     store: &'a Store,
 }
@@ -70,6 +78,185 @@ impl<'a> Threads<'a> {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Create a named thread, enroll its creator + initial members, and record its `live.command`
+    /// outcome atomically in the same SQLite write transaction so a crash or restart between
+    /// creation and receipt persistence can never leave a duplicate-name failure on retry.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_with_live_command_outcome(
+        &self,
+        thread_id: &ThreadId,
+        name: &str,
+        project: &str,
+        created_by: &str,
+        initial_members: &[String],
+        call_id: &str,
+        target_digest: &str,
+    ) -> Result<ThreadIdempotentCreate, NexusError> {
+        let mut resolved_members: Vec<(String, Option<String>)> =
+            Vec::with_capacity(1 + initial_members.len());
+        let mut seen = std::collections::HashSet::new();
+        for member in std::iter::once(created_by).chain(initial_members.iter().map(String::as_str))
+        {
+            if !seen.insert(member.to_string()) {
+                continue;
+            }
+            let agent_id = Agents::new(self.store)
+                .find_by_name(member)
+                .await?
+                .map(|agent| agent.agent_id);
+            resolved_members.push((member.to_string(), agent_id));
+        }
+
+        let ts = now();
+        let outcome_json = serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "callId": call_id,
+            "status": "done",
+            "result": serde_json::Value::Null,
+        }))
+        .map_err(|e| NexusError::Store(e.to_string()))?;
+
+        let tx = self
+            .store
+            .begin_write_txn("threads.create_idempotent")
+            .await?;
+
+        let existing = {
+            let mut rows = match tx
+                .query(
+                    "SELECT target_digest, outcome_json FROM live_command_outcomes WHERE call_id = ?1",
+                    params![call_id],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            };
+            match rows.next().await.map_err(store_err) {
+                Ok(Some(row)) => {
+                    let stored_digest: String = match row.get(0).map_err(store_err) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = tx.rollback(&err).await;
+                            return Err(err);
+                        }
+                    };
+                    let stored_outcome: String = match row.get(1).map_err(store_err) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = tx.rollback(&err).await;
+                            return Err(err);
+                        }
+                    };
+                    Some((stored_digest, stored_outcome))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            }
+        };
+
+        if let Some((stored_digest, stored_outcome)) = existing {
+            tx.commit().await?;
+            return Ok(ThreadIdempotentCreate::ExistingOutcome {
+                target_digest: stored_digest,
+                outcome_json: stored_outcome,
+            });
+        }
+
+        let dup_exists = {
+            let mut rows = match tx
+                .query("SELECT 1 FROM threads WHERE name = ?1 LIMIT 1", params![name])
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            };
+            match rows.next().await.map_err(store_err) {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            }
+        };
+        if dup_exists {
+            let err = NexusError::DuplicateName(name.to_string());
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+
+        if let Err(err) = tx
+            .execute(
+                "INSERT INTO threads (thread_id, name, project, created_by, created_at, archived_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+                params![thread_id.0.clone(), name, project, created_by, ts],
+            )
+            .await
+        {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+
+        for (member_name, agent_id) in &resolved_members {
+            if let Err(err) = tx
+                .execute(
+                    "INSERT OR IGNORE INTO thread_members (thread_id, session_name, agent_id, joined_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![thread_id.0.clone(), member_name.as_str(), agent_id.clone(), ts],
+                )
+                .await
+            {
+                let _ = tx.rollback(&err).await;
+                return Err(err);
+            }
+        }
+
+        if let Err(err) = tx
+            .execute(
+                "INSERT INTO live_command_outcomes (
+                    call_id, method, target_digest, resource_id, outcome_json, created_at_ms
+                 ) VALUES (?1, 'thread.new', ?2, ?3, ?4, ?5)",
+                params![
+                    call_id,
+                    target_digest,
+                    thread_id.0.as_str(),
+                    outcome_json.as_str(),
+                    ts,
+                ],
+            )
+            .await
+        {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+
+        tx.commit().await?;
+
+        if self.store.has_split_authority() {
+            let routing = RoutingThreads::new(self.store);
+            routing
+                .upsert_thread(thread_id, name, project, Some(created_by), None)
+                .await?;
+            for (member_name, agent_id) in &resolved_members {
+                routing
+                    .add_member(thread_id, member_name, agent_id.as_deref())
+                    .await?;
+            }
+        }
+
+        Ok(ThreadIdempotentCreate::Created)
     }
 
     /// Legacy scoped lookup. Runtime thread identity should use `find_any_by_name` because thread
@@ -595,7 +782,7 @@ impl<'a> Threads<'a> {
             .conn
             .query(
                 "SELECT session_name, agent_id FROM thread_members \
-                 WHERE thread_id = ?1 ORDER BY joined_at",
+                 WHERE thread_id = ?1 ORDER BY joined_at, rowid",
                 params![thread_id.0.clone()],
             )
             .await
@@ -629,7 +816,7 @@ impl<'a> Threads<'a> {
             .conn
             .query(
                 "SELECT session_name, agent_id FROM thread_members \
-                 WHERE thread_id = ?1 ORDER BY joined_at",
+                 WHERE thread_id = ?1 ORDER BY joined_at, rowid",
                 params![thread_id.0.clone()],
             )
             .await

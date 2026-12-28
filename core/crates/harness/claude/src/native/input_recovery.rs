@@ -80,6 +80,9 @@ pub fn blocks_owned_paste_recovery(outside_composer: &str) -> bool {
         return true;
     }
     let lower = outside_composer.to_ascii_lowercase();
+    if has_startup_confirmation_chrome_lower(&lower) {
+        return true;
+    }
     if lower.contains("welcome to claude code")
         && (lower.contains("dark mode")
             || lower.contains("light mode")
@@ -288,6 +291,7 @@ pub fn has_dialog_hint(line: &str) -> bool {
         || lower.contains("enter to confirm")
         || lower.contains("enter to select")
         || lower.contains("esc to cancel")
+        || lower.contains("esc to exit")
 }
 
 /// A native Claude dialog (permission, question, selection) that owns the keyboard, tracked by
@@ -301,20 +305,23 @@ pub fn has_dialog_hint(line: &str) -> bool {
 ///   is one.
 pub fn blocking_dialog(screen: &str) -> Option<&'static str> {
     let lines: Vec<&str> = screen.lines().collect();
-    if let Some((_, end)) = live_composer(&lines) {
-        let footer = &lines[end + 1..];
-        if option_list(footer) {
-            return Some("a native dialog is asking for a choice");
+    if let Some((top, end)) = live_composer(&lines) {
+        let opening = lines[top].trim();
+        let single_dash_titled = !is_rule(opening) && !is_titled_rule(opening, "──");
+        if !single_dash_titled {
+            let footer = &lines[end + 1..];
+            if option_list(footer) {
+                return Some("a native dialog is asking for a choice");
+            }
+            return dialog_marker(&footer.join("\n"));
         }
-        return dialog_marker(&footer.join("\n"));
     }
     if option_list(&lines) {
         return Some("a native dialog is asking for a choice");
     }
-    // A clipped named-session rule can lose its last cell. The PTY still sees
-    // the composer, but scanning the whole tail here would treat reply prose
-    // or the paste itself as approval UI and hold Enter indefinitely. Require
-    // independent evidence before narrowing the scan on this weaker frame.
+    // A single-dash titled composer border (named sessions on Claude 2.1.354+ or a clipped
+    // title rule) must still allow `option_list(&lines)` above and require a real footer
+    // witness before narrowing the dialog scan to the footer.
     if let Some(end) = clipped_composer_end(&lines) {
         return dialog_marker(&lines[end + 1..].join("\n"));
     }
@@ -391,6 +398,25 @@ fn is_rule(line: &str) -> bool {
     line.chars().count() >= 8 && line.chars().all(|ch| ch == '─')
 }
 
+fn has_composer_footer_witness(lines: &[&str], end: usize) -> bool {
+    let closing = lines[end];
+    if !is_border(closing) {
+        return false;
+    }
+    // Claude can paint footer advice directly into the closing border tail.
+    if !is_rule(closing) {
+        return true;
+    }
+    lines[end + 1..].iter().take(4).any(|row| {
+        let trimmed = row.trim();
+        is_permission_mode_advice(trimmed)
+            || trimmed.starts_with("⏵⏵ ")
+            || trimmed.starts_with("⏸ ")
+            || trimmed.contains("? for shortcuts")
+            || trimmed == "paste again to expand"
+    })
+}
+
 fn clipped_composer_end(lines: &[&str]) -> Option<usize> {
     let prompt = lines.iter().rposition(|row| row.starts_with('❯'))?;
     let opening = lines[prompt.checked_sub(1)?].trim();
@@ -398,11 +424,7 @@ fn clipped_composer_end(lines: &[&str]) -> Option<usize> {
         return None;
     }
     let end = composer_closing_border(lines, prompt + 1)?;
-    let witnessed = lines[end + 1..]
-        .iter()
-        .take(4)
-        .any(|row| is_permission_mode_advice(row) || row.trim() == "? for shortcuts");
-    (is_rule(lines[end]) && witnessed).then_some(end)
+    has_composer_footer_witness(lines, end).then_some(end)
 }
 
 /// Top border row of Claude's live composer: either a pure horizontal rule (`────────...`) or
@@ -627,11 +649,33 @@ pub fn is_queue_edit_hint(pane: &str, prompt_idx: usize, end_idx: usize) -> bool
         && !native_queue_entries(pane).is_empty()
 }
 
-/// Whether `pane` contains Claude Code onboarding, theme-picker, login-method, or folder-trust
-/// chrome that must prevent a borderless `❯` cursor from passing as a ready composer prompt.
+/// Whether an already-lowercased screen shows Claude Code's startup confirmation dialogs:
+/// added-directory trust, bypass-permissions warning, custom API key confirmation, Consumer Terms
+/// review, or any exit-blocking confirmation dialog (`enter to confirm` + `esc to exit`).
+fn has_startup_confirmation_chrome_lower(lower: &str) -> bool {
+    lower.contains("adding a new directory:")
+        || lower.contains("moving to a new directory:")
+        || lower.contains("now in a new directory:")
+        || lower.contains("is this a directory you created or one you trust?")
+        || lower.contains("add and trust this folder?")
+        || lower.contains("warning: claude code running in bypass permissions mode")
+        || lower.contains(
+            "by proceeding, you accept all responsibility for actions taken while running in bypass permissions mode",
+        )
+        || lower.contains("detected a custom api key in your environment")
+        || lower.contains("do you want to use this api key?")
+        || lower.contains("consumer terms and privacy policy")
+        || ((lower.contains("enter to confirm") || lower.contains("enter to select"))
+            && lower.contains("esc to exit"))
+}
+
+/// Whether `pane` contains Claude Code onboarding, theme-picker, login-method, folder-trust, or
+/// startup confirmation chrome that must prevent a borderless `❯` cursor from passing as a ready
+/// composer prompt.
 pub fn has_onboarding_chrome(pane: &str) -> bool {
     let lower = pane.to_ascii_lowercase();
-    lower.contains("choose the text style that looks best with your terminal")
+    has_startup_confirmation_chrome_lower(&lower)
+        || lower.contains("choose the text style that looks best with your terminal")
         || lower.contains("to change this later, run /theme")
         || lower.contains("select login method")
         || lower.contains("claude account with subscription")
@@ -647,9 +691,10 @@ pub fn has_onboarding_chrome(pane: &str) -> bool {
 }
 
 /// Whether an already-lowercased screen shows Claude-specific interactive setup, onboarding,
-/// theme-picker, or sign-in chrome.
+/// theme-picker, startup confirmation, or sign-in chrome.
 pub fn has_setup_screen_lower(lower: &str) -> bool {
-    lower.contains("choose the text style that looks best with your terminal")
+    has_startup_confirmation_chrome_lower(lower)
+        || lower.contains("choose the text style that looks best with your terminal")
         || lower.contains("to change this later, run /theme")
         || (lower.contains("welcome to claude code")
             && (lower.contains("dark mode")
@@ -795,4 +840,103 @@ fn partition_wrapped_lines(raw_lines: &[&str], stripped: &[&str]) -> bool {
         }
     }
     j == stripped.len()
+}
+
+#[cfg(test)]
+mod blocking_dialog_real_screen_tests {
+    use super::blocking_dialog;
+
+    #[test]
+    fn real_claude_2_1_358_named_and_unnamed_screens_do_not_false_positive_on_dialog_prose() {
+        let screens = [
+            // Unnamed narrow 80x28 (Claude Code v2.1.358)
+            concat!(
+                "● permission request\n",
+                "  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and re…\n",
+                "────────────────────────────────────────────────────────────────────────────────\n",
+                "❯\u{a0}Try \"refactor <filepath>\"\n",
+                "────────────────────────────────────────────────────────────────────────────────\n",
+                "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents\n",
+            ),
+            // Named narrow 80x28 (single-dash titled border, Claude Code v2.1.358)
+            concat!(
+                "● permission request\n",
+                "──────────────────────────────────────────────────────────── Egregore lens (2) ─\n",
+                "❯\u{a0}Try \"how do I log an error?\"\n",
+                "────────────────────────────────────────────────────────────────────────────────\n",
+                "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents\n",
+            ),
+            // Named wide 140x32 with bypass permissions footer (Claude Code v2.1.358)
+            concat!(
+                "● permission request\n",
+                "──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── Egregore lens (2) ─\n",
+                "❯\u{a0}Try \"write a test for <filepath>\"\n",
+                "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
+                "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents\n",
+            ),
+            // Named narrow 80x28 after long bracketed paste ("paste again to expand" replaces mode advice)
+            concat!(
+                "● permission request\n",
+                "──────────────────────────────────────────────────────────── Egregore lens (2) ─\n",
+                "❯\u{a0}[Pasted text #1 +40 lines]\n",
+                "────────────────────────────────────────────────────────────────────────────────\n",
+                "  paste again to expand\n",
+            ),
+            // Named session with status line + "? for shortcuts" alongside other text
+            concat!(
+                "● permission request\n",
+                "──────────────────────────────────────────────────────────── Egregore lens (2) ─\n",
+                "❯\u{a0}\n",
+                "────────────────────────────────────────────────────────────────────────────────\n",
+                "  project-status · ? for shortcuts\n",
+            ),
+            // Named session with footer advice painted into the closing border tail
+            concat!(
+                "● permission request\n",
+                "──────────────────────────────────────────────────────────── Egregore lens (2) ─\n",
+                "❯\u{a0}\n",
+                "────────────────────────────────────────────────────── shift+tab to cycle ──\n",
+            ),
+        ];
+        for screen in screens {
+            assert_eq!(
+                blocking_dialog(screen),
+                None,
+                "real Claude 2.1.358 composer screen must not report a blocking dialog:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn real_claude_2_1_358_dialogs_and_footerless_clipped_title_are_detected() {
+        let model_dialog = concat!(
+            "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n",
+            "  Select model\n",
+            "  Your pick is the default for new sessions. For other models, use --model.\n\n",
+            "    1.  Default (recommended)  Opus 5.6 · For complex work and everyday tasks\n",
+            "    2.  Opus 5.6               For complex work and everyday tasks\n",
+            "  ❯ 5.  Haiku 5.5 ✔            Fastest for quick answers\n\n",
+            "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel\n",
+        );
+        assert!(blocking_dialog(model_dialog).is_some());
+
+        let trust_dialog = concat!(
+            "────────────────────────────────────────────────────────────────────────────────\n",
+            " Trust this folder?\n\n",
+            " /home/operator\n\n",
+            " ❯ No, exit\n",
+            "   Yes, I trust this folder\n\n",
+            " enter to confirm · esc to cancel\n",
+        );
+        assert!(blocking_dialog(trust_dialog).is_some());
+
+        // Single-dash titled border with NO footer must NOT mask a permission request above it.
+        let clipped_no_footer = concat!(
+            "● permission request\n",
+            "──────────────────────────────────────────────────────────── triage ─\n",
+            "❯ \n",
+            "────────────────────────────────────────────────────────────────────────────────\n",
+        );
+        assert!(blocking_dialog(clipped_no_footer).is_some());
+    }
 }

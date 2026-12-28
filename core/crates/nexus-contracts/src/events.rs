@@ -256,6 +256,18 @@ pub struct ChildStream {
     pub evidence: Option<String>,
 }
 
+/// Lifecycle state of a pre-send message hook check before canonical commit.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageCheckStatus {
+    Checking,
+    Accepted,
+    Changed,
+    Refused,
+    Cancelled,
+}
+
 /// The canonical event stream. `#[serde(tag = "type")]` puts the dotted name in a `type` field.
 ///
 /// This is an internally-tagged (`type`) serde union. typeshare 1.13 cannot emit internally-tagged
@@ -357,4 +369,19 @@ pub enum WsEvent {
     /// Metadata-only developer event on a reserved `sys.*` topic.
     #[serde(rename = "developer.event", rename_all = "camelCase")]
     DeveloperEvent { event: DeveloperEventEnvelope },
+
+    /// Pre-send hook evaluation lifecycle emitted immediately as `checking`, then settled as
+    /// `accepted`, `changed`, `refused`, or `cancelled`.
+    #[serde(rename = "message.check", rename_all = "camelCase")]
+    MessageCheck {
+        evaluation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        conversation: String,
+        status: MessageCheckStatus,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed_by: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }

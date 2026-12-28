@@ -131,7 +131,7 @@ import {
 } from "./store";
 import {
   applyVisibilityDelta, filterVisiblePeerAgents, resolvePeerVisibilityGroup, resolveVisibilityDelta,
-  resolveVisibilitySelection, InvalidVisibility, VisibilityIsAll, type VisibilityEntry,
+  resolveVisibilitySelection, InvalidVisibility, VisibilityIsAll, type PeerVisibility, type VisibilityEntry,
 } from "./visibility";
 
 import {
@@ -1388,6 +1388,7 @@ export class PeerLinkManager {
       expectedRemoteNodeId?: string;
       label?: string;
       autoDisambiguate?: boolean;
+      visibility?: PeerVisibility;
     } = {},
   ): Promise<{ link: PeerLinkRow }> {
     this.assertModeAllowed(mode);
@@ -1470,6 +1471,7 @@ export class PeerLinkManager {
         now: this.now(),
         localNodeName: this.localNodeName,
         localNodeId,
+        ...(options.visibility ? { visibility: options.visibility } : {}),
       });
     } catch (error) {
       if (error instanceof PeerNodeIdConflictError) {
@@ -2033,6 +2035,7 @@ export class PeerLinkManager {
     url?: string;
     token?: string;
     mode?: PeerLinkMode;
+    visibility?: string;
   }): Promise<{ link: PeerLinkRow }> {
     let node = input.node?.trim().toLowerCase();
     const label = input.label?.trim().toLowerCase() || undefined;
@@ -2078,11 +2081,24 @@ export class PeerLinkManager {
         400,
       );
     }
+    let visibility: PeerVisibility | undefined;
+    if (input.visibility !== undefined) {
+      const db = await this.getDb();
+      try {
+        visibility = await resolveVisibilitySelection(input.visibility, await collectLocalAgentSnapshots(db));
+      } catch (error) {
+        if (error instanceof InvalidVisibility) {
+          throw new PeerLinkError("invalid_visibility", error.message, 400);
+        }
+        throw error;
+      }
+    }
     return this.addOutboundLink(node, url, token, mode, {
       approvalState: input.inviteCode || mode === "owner" ? "approved" : "pending",
       ownerName,
       fingerprint,
       expectedRemoteNodeId,
+      ...(visibility ? { visibility } : {}),
       ...(label ? { label } : { autoDisambiguate: true }),
     });
   }
@@ -2338,6 +2354,7 @@ export class PeerLinkManager {
     head: Buffer,
   ): Promise<void> {
     if (this.stopped) {
+      this.logInboundAuthRefusal({ transport: "direct", reason: "gateway_stopped", httpStatus: 503 });
       rejectUpgrade(socket, 503, "Service Unavailable");
       return;
     }
@@ -2347,6 +2364,7 @@ export class PeerLinkManager {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader);
     const token = match?.[1]?.trim();
     if (!token) {
+      this.logInboundAuthRefusal({ transport: "direct", reason: "missing_token", httpStatus: 401 });
       rejectUpgrade(socket, 401, "Unauthorized");
       return;
     }
@@ -2356,6 +2374,11 @@ export class PeerLinkManager {
     if (!isCompatibleLinkProtocol(linkProtocolVersion)) {
       // Old binaries understand close 4403 and retain its reason. Do not authenticate or
       // consume the invite merely to explain why this bounded upgrade cannot become a link.
+      this.logInboundAuthRefusal({
+        transport: "direct",
+        reason: "incompatible_protocol",
+        wsCloseCode: 4403,
+      });
       process.stderr.write(`[gateway:peer] ${LINK_PROTOCOL_UPDATE_MESSAGE}\n`);
       this.wss.handleUpgrade(req, socket, head, ws => {
         attachSocketErrorGuard(ws);
@@ -2372,7 +2395,7 @@ export class PeerLinkManager {
     const claimedNodeIdHeader =
       rawClaimedNodeId && isValidNodeUuid(rawClaimedNodeId) ? rawClaimedNodeId : undefined;
 
-    const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader, claimedNodeIdHeader);
+    const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader, claimedNodeIdHeader, "direct");
     if (!auth.ok) {
       rejectUpgrade(socket, auth.httpStatus, auth.httpText);
       return;
@@ -2381,6 +2404,12 @@ export class PeerLinkManager {
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       attachSocketErrorGuard(ws);
       if (!this.allowTalkMode && auth.mode === "talk") {
+        this.logInboundAuthRefusal({
+          transport: "direct",
+          reason: "talk_mode_disabled",
+          wsCloseCode: 4403,
+          claimedNode: auth.node,
+        });
         void closeWebSocketQuietly(
           ws,
           4403,
@@ -2389,6 +2418,12 @@ export class PeerLinkManager {
         return;
       }
       if (this.stopped || !this.isCurrentGeneration(auth.node, auth.generation)) {
+        this.logInboundAuthRefusal({
+          transport: "direct",
+          reason: this.stopped ? "gateway_stopped" : "link_superseded",
+          wsCloseCode: 1008,
+          claimedNode: auth.node,
+        });
         void closeWebSocketQuietly(ws, 1008, "link superseded");
         return;
       }
@@ -2409,8 +2444,17 @@ export class PeerLinkManager {
     token: string,
     claimedNode?: string,
     claimedNodeId?: string,
+    transport: "direct" | "relay" = "direct",
   ): Promise<InboundPeerAuthResult> {
+    const cleanClaimedNode = claimedNode?.trim().toLowerCase() || undefined;
     if (this.stopped) {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "gateway_stopped",
+        httpStatus: 503,
+        wsCloseCode: 1001,
+        claimedNode: cleanClaimedNode,
+      });
       return {
         ok: false,
         httpStatus: 503,
@@ -2421,6 +2465,13 @@ export class PeerLinkManager {
     }
     const cleanToken = token.trim();
     if (!cleanToken) {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "missing_token",
+        httpStatus: 401,
+        wsCloseCode: 4401,
+        claimedNode: cleanClaimedNode,
+      });
       return {
         ok: false,
         httpStatus: 401,
@@ -2429,7 +2480,6 @@ export class PeerLinkManager {
         wsReason: "",
       };
     }
-    const cleanClaimedNode = claimedNode?.trim().toLowerCase() || undefined;
     const cleanClaimedNodeId = claimedNodeId?.trim().toLowerCase() || undefined;
 
     let link: PeerLinkSecretRecord | null;
@@ -2449,6 +2499,14 @@ export class PeerLinkManager {
       );
     } catch (error) {
       if (error instanceof PeerLinkError && error.code === "node_identity_unavailable") {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "node_identity_unavailable",
+          httpStatus: 503,
+          wsCloseCode: 1011,
+          claimedNode: cleanClaimedNode,
+          error,
+        });
         return {
           ok: false,
           httpStatus: 503,
@@ -2458,6 +2516,14 @@ export class PeerLinkManager {
         };
       }
       if (error instanceof PeerNodeIdConflictError) {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "node_id_conflict",
+          httpStatus: 409,
+          wsCloseCode: 4409,
+          claimedNode: cleanClaimedNode,
+          error,
+        });
         return {
           ok: false,
           httpStatus: 409,
@@ -2467,6 +2533,14 @@ export class PeerLinkManager {
         };
       }
       if (error instanceof PeerNodeNameConflictError) {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "node_name_conflict",
+          httpStatus: 409,
+          wsCloseCode: 4409,
+          claimedNode: cleanClaimedNode,
+          error,
+        });
         return {
           ok: false,
           httpStatus: 409,
@@ -2475,6 +2549,14 @@ export class PeerLinkManager {
           wsReason: `node_name_conflict: ${error.message}`,
         };
       }
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "auth_store_error",
+        httpStatus: 503,
+        wsCloseCode: 1011,
+        claimedNode: cleanClaimedNode,
+        error,
+      });
       return {
         ok: false,
         httpStatus: 503,
@@ -2484,6 +2566,13 @@ export class PeerLinkManager {
       };
     }
     if (!link) {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "invalid_or_used_token",
+        httpStatus: 401,
+        wsCloseCode: 4401,
+        claimedNode: cleanClaimedNode,
+      });
       return {
         ok: false,
         httpStatus: 401,
@@ -2493,6 +2582,13 @@ export class PeerLinkManager {
       };
     }
     if (link.approvalState === "refused") {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "link_refused",
+        httpStatus: 403,
+        wsCloseCode: 4403,
+        claimedNode: link.node,
+      });
       return {
         ok: false,
         httpStatus: 403,
@@ -2502,6 +2598,13 @@ export class PeerLinkManager {
       };
     }
     if (!this.allowTalkMode && link.mode === "talk") {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "talk_mode_disabled",
+        httpStatus: 403,
+        wsCloseCode: 4403,
+        claimedNode: link.node,
+      });
       return {
         ok: false,
         httpStatus: 403,
@@ -2514,6 +2617,13 @@ export class PeerLinkManager {
     // Re-check authoritative generation after async DB lookup so a concurrent rotation/delete wins.
     const currentGen = this.linkGenerations.get(link.node);
     if (currentGen !== undefined && link.generation < currentGen) {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "generation_superseded",
+        httpStatus: 401,
+        wsCloseCode: 4401,
+        claimedNode: link.node,
+      });
       return {
         ok: false,
         httpStatus: 401,
@@ -2528,6 +2638,13 @@ export class PeerLinkManager {
       const db = await this.getDb();
       const persisted = await getPeerLink(db, link.node);
       if (!persisted || persisted.generation !== link.generation) {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "link_missing_or_rotated",
+          httpStatus: 401,
+          wsCloseCode: 4401,
+          claimedNode: link.node,
+        });
         return {
           ok: false,
           httpStatus: 401,
@@ -2537,6 +2654,13 @@ export class PeerLinkManager {
         };
       }
       if (persisted.approvalState === "refused") {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "link_refused",
+          httpStatus: 403,
+          wsCloseCode: 4403,
+          claimedNode: link.node,
+        });
         return {
           ok: false,
           httpStatus: 403,
@@ -2546,6 +2670,13 @@ export class PeerLinkManager {
         };
       }
       if (!this.allowTalkMode && persisted.mode === "talk") {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: "talk_mode_disabled",
+          httpStatus: 403,
+          wsCloseCode: 4403,
+          claimedNode: link.node,
+        });
         return {
           ok: false,
           httpStatus: 403,
@@ -2555,7 +2686,15 @@ export class PeerLinkManager {
         };
       }
       capturedApprovalState = persisted.approvalState;
-    } catch {
+    } catch (error) {
+      this.logInboundAuthRefusal({
+        transport,
+        reason: "auth_store_recheck_error",
+        httpStatus: 503,
+        wsCloseCode: 1011,
+        claimedNode: link.node,
+        error,
+      });
       return {
         ok: false,
         httpStatus: 503,
@@ -3535,17 +3674,28 @@ export class PeerLinkManager {
       const authFrame = parsePeerAuthFrame(buf);
       if (!authFrame) {
         cleanupAuth();
+        this.logInboundAuthRefusal({
+          transport: "relay",
+          reason: "invalid_auth_frame",
+          wsCloseCode: 4401,
+        });
         void closeWebSocketQuietly(encrypted, 4401, "");
         return;
       }
       if (!isCompatibleLinkProtocol(authFrame.linkProtocolVersion)) {
         cleanupAuth();
+        this.logInboundAuthRefusal({
+          transport: "relay",
+          reason: "incompatible_protocol",
+          wsCloseCode: 4403,
+          claimedNode: authFrame.node,
+        });
         process.stderr.write(`[gateway:peer] ${LINK_PROTOCOL_UPDATE_MESSAGE}\n`);
         void closeWebSocketQuietly(encrypted, 4403, LINK_PROTOCOL_CLOSE_REASON);
         return;
       }
 
-      void this.verifyInboundPeerAuth(authFrame.token, authFrame.node, authFrame.nodeId)
+      void this.verifyInboundPeerAuth(authFrame.token, authFrame.node, authFrame.nodeId, "relay")
         .then((auth) => {
           if (authSettled) return;
           const framesToReplay = queuedPostAuthFrames.splice(0);
@@ -3559,6 +3709,12 @@ export class PeerLinkManager {
             return;
           }
           if (!this.isCurrentGeneration(auth.node, auth.generation)) {
+            this.logInboundAuthRefusal({
+              transport: "relay",
+              reason: "link_superseded",
+              wsCloseCode: 1008,
+              claimedNode: auth.node,
+            });
             void closeWebSocketQuietly(encrypted, 1008, "link superseded");
             return;
           }
@@ -3579,9 +3735,16 @@ export class PeerLinkManager {
             }
           }
         })
-        .catch(() => {
+        .catch((error) => {
           if (authSettled) return;
           cleanupAuth();
+          this.logInboundAuthRefusal({
+            transport: "relay",
+            reason: "pre_auth_error",
+            wsCloseCode: 1011,
+            claimedNode: authFrame.node,
+            error,
+          });
           void closeWebSocketQuietly(encrypted, 1011, "peer auth error");
         });
     };
@@ -3669,6 +3832,7 @@ export class PeerLinkManager {
     const ownsDial = () => this.dialOwners.get(link.node) === owner &&
       !this.stopped && this.isCurrentGeneration(link.node, gen);
     let attached = false;
+    let dialErrorRecorded = false;
 
     const releaseWedgedDialAndReconnect = (errorMessage: string) => {
       if (attached || !ownsDial()) return;
@@ -3677,7 +3841,7 @@ export class PeerLinkManager {
       this.dialOwners.delete(link.node);
       this.notifyConnectAttemptSettled(link.node);
       void this.markStatusBestEffort(link.node, gen, "disconnected", {
-        lastError: redactPeerText(errorMessage),
+        lastError: sanitizePeerDiagnosticText(errorMessage),
         resetRosterSync: true,
       }).then((updated) => {
         if (updated) this.notifyRosterChanged();
@@ -3692,6 +3856,7 @@ export class PeerLinkManager {
       }
       if (attached || !ownsDial() || ws.readyState === WebSocket.OPEN) return;
       const timeoutMsg = `peer connection timed out after ${Math.ceil(this.dialTimeoutMs / 1000)}s`;
+      dialErrorRecorded = true;
       void this.markStatusBestEffort(link.node, gen, "disconnected", {
         lastError: timeoutMsg,
         resetRosterSync: true,
@@ -3844,8 +4009,9 @@ export class PeerLinkManager {
           this.pendingDialSockets.delete(ws);
           if (attached || !ownsDial()) return;
           const errMsg = error instanceof Error ? error.message : "e2e handshake failed";
+          dialErrorRecorded = true;
           this.markDialStatus(link.node, gen, "error", {
-            lastError: redactPeerText(errMsg),
+            lastError: sanitizePeerDiagnosticText(errMsg),
             resetRosterSync: true,
           });
           if (ws.readyState !== WebSocket.CLOSED) {
@@ -3865,8 +4031,9 @@ export class PeerLinkManager {
 
     ws.on("error", (error) => {
       if (attached || !ownsDial()) return;
+      dialErrorRecorded = true;
       this.markDialStatus(link.node, gen, "error", {
-        lastError: redactPeerText(error.message || "peer connection error"),
+        lastError: sanitizePeerDiagnosticText(error.message || "peer connection error"),
         resetRosterSync: true,
       });
     });
@@ -3881,17 +4048,19 @@ export class PeerLinkManager {
       this.notifyConnectAttemptSettled(link.node);
       const closeDetail = reason.toString("utf8").trim();
       const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
-      const relayCloseMessage = describeRelayCloseReason(code, reason);
+      const closeError = describePeerCloseError(code, reason, isRelay);
+      const effectiveError =
+        closeError && !(code === 1006 && !closeDetail && dialErrorRecorded)
+          ? closeError
+          : nonReconnectable
+            ? sanitizePeerDiagnosticText(closeDetail || defaultCloseErrorForCode(code))
+            : undefined;
       if (nonReconnectable) {
         this.cancelReconnect(link.node);
         this.outboundTargets.delete(link.node);
       }
       void this.markStatusBestEffort(link.node, gen, nonReconnectable ? "error" : "disconnected", {
-        ...(relayCloseMessage
-          ? { lastError: relayCloseMessage }
-          : nonReconnectable
-            ? { lastError: closeDetail || defaultCloseErrorForCode(code) }
-            : {}),
+        ...(effectiveError ? { lastError: effectiveError } : {}),
         resetRosterSync: true,
       }).then((updated) => {
         if (updated) this.notifyRosterChanged();
@@ -4045,11 +4214,15 @@ export class PeerLinkManager {
       if (frame.t === "peer.hello" || frame.t === "peer.welcome" || frame.t === "peer.approval") {
         conn.controlChain = conn.controlChain
           .then(() => this.handleFrame(conn, frame))
-          .catch(() => undefined);
+          .catch((error) => {
+            this.logFrameError(conn, frame.t, error);
+          });
       } else {
         void conn.controlChain
           .then(() => this.handleFrame(conn, frame))
-          .catch(() => undefined);
+          .catch((error) => {
+            this.logFrameError(conn, frame.t, error);
+          });
       }
     });
 
@@ -4072,16 +4245,16 @@ export class PeerLinkManager {
         this.lastRosterDigestByPeer.delete(currentLabel);
         const closeDetail = reason.toString("utf8").trim();
         const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
-        const relayCloseMessage = describeRelayCloseReason(code, reason);
+        const closeError = describePeerCloseError(code, reason, isRelayTransport);
         if (nonReconnectable) {
           this.cancelReconnect(currentLabel);
           this.outboundTargets.delete(currentLabel);
         }
         void this.markStatusBestEffort(currentLabel, generation, nonReconnectable ? "error" : "disconnected", {
-          ...(relayCloseMessage
-            ? { lastError: relayCloseMessage }
+          ...(closeError
+            ? { lastError: closeError }
             : nonReconnectable
-              ? { lastError: closeDetail || defaultCloseErrorForCode(code) }
+              ? { lastError: sanitizePeerDiagnosticText(closeDetail || defaultCloseErrorForCode(code)) }
               : {}),
           resetRosterSync: true,
         }).then((updated) => {
@@ -4783,6 +4956,77 @@ export class PeerLinkManager {
     }
   }
 
+  private logInboundAuthRefusal(details: {
+    transport: "direct" | "relay";
+    reason: string;
+    httpStatus?: number;
+    wsCloseCode?: number;
+    claimedNode?: string;
+    error?: unknown;
+  }): void {
+    try {
+      const errorObj = details.error instanceof Error ? details.error : undefined;
+      const rawCode =
+        details.error && typeof details.error === "object" && "code" in details.error
+          ? (details.error as { code?: unknown }).code
+          : undefined;
+      const errorCode =
+        typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : undefined;
+      const errorMessage = errorObj
+        ? sanitizePeerDiagnosticText(errorObj.message)
+        : details.error !== undefined
+          ? sanitizePeerDiagnosticText(String(details.error))
+          : undefined;
+      const safeClaimedNode =
+        details.claimedNode && isValidNodeName(details.claimedNode)
+          ? details.claimedNode
+          : undefined;
+      console.warn(
+        "[gateway:peer] inbound peer rejected",
+        JSON.stringify({
+          transport: details.transport,
+          reason: details.reason,
+          ...(details.httpStatus !== undefined ? { httpStatus: details.httpStatus } : {}),
+          ...(details.wsCloseCode !== undefined ? { wsCloseCode: details.wsCloseCode } : {}),
+          ...(safeClaimedNode ? { claimedNode: safeClaimedNode } : {}),
+          ...(errorObj?.name ? { errorName: errorObj.name } : {}),
+          ...(errorCode ? { errorCode } : {}),
+          ...(errorMessage ? { errorMessage } : {}),
+        }),
+      );
+    } catch {
+      // Logging must never interfere with transport.
+    }
+  }
+
+  private logFrameError(conn: ActivePeerConnection, frameType: string, error: unknown): void {
+    try {
+      const errorObj = error instanceof Error ? error : undefined;
+      const rawCode =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      const errorCode =
+        typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode) : undefined;
+      const errorMessage = errorObj
+        ? sanitizePeerDiagnosticText(errorObj.message)
+        : sanitizePeerDiagnosticText(String(error));
+      console.warn(
+        "[gateway:peer] frame handler failed",
+        JSON.stringify({
+          peer: conn.node,
+          direction: conn.direction,
+          frameType,
+          ...(errorObj?.name ? { errorName: errorObj.name } : {}),
+          ...(errorCode ? { errorCode } : {}),
+          errorMessage,
+        }),
+      );
+    } catch {
+      // Logging must never interfere with transport.
+    }
+  }
+
   private logAbnormalTeardown(details: {
     peer: string;
     direction: "inbound" | "outbound" | "listen";
@@ -5175,6 +5419,15 @@ function defaultCloseErrorForCode(code: number): string {
   return code === 4403 ? "node_id_mismatch" : "node_id_conflict";
 }
 
+function sanitizePeerDiagnosticText(text: string, maxLen = 240): string {
+  const cleaned = redactPeerText(text)
+    .replace(/\b(?:nxinv|nxlink|nxrelay|nxl|nx_pair|nx_dev|nx_br|nx_op)_[A-Za-z0-9_-]+\b/g, "[redacted]")
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
+}
+
 function describeRelayCloseReason(code: number, reason: Buffer): string | undefined {
   const detail = reason.toString("utf8").trim();
   if (
@@ -5184,23 +5437,64 @@ function describeRelayCloseReason(code: number, reason: Buffer): string | undefi
     detail.startsWith("node_id_conflict:") ||
     detail.startsWith("node_name_conflict:")
   ) {
-    return detail;
+    return sanitizePeerDiagnosticText(detail);
   }
   switch (code) {
     case RELAY_CLOSE_MEMBER_REVOKED:
-      return detail ? `relay member revoked: ${detail}` : "relay member revoked";
+      return detail ? `relay member revoked: ${sanitizePeerDiagnosticText(detail)}` : "relay member revoked";
     case RELAY_CLOSE_NOT_FOUND:
-      return detail ? `relay slot or session unavailable: ${detail}` : "relay slot or session unavailable";
+      return detail ? `relay slot or session unavailable: ${sanitizePeerDiagnosticText(detail)}` : "relay slot or session unavailable";
     case RELAY_CLOSE_TIMEOUT:
-      return detail ? `relay timeout: ${detail}` : "relay timeout";
+      return detail ? `relay timeout: ${sanitizePeerDiagnosticText(detail)}` : "relay timeout";
     case RELAY_CLOSE_SLOT_REPLACED:
-      return detail ? `relay slot replaced: ${detail}` : "relay slot replaced";
+      return detail ? `relay slot replaced: ${sanitizePeerDiagnosticText(detail)}` : "relay slot replaced";
     case RELAY_CLOSE_BUFFER_OVERFLOW:
-      return detail ? `relay buffer overflow: ${detail}` : "relay buffer overflow";
+      return detail ? `relay buffer overflow: ${sanitizePeerDiagnosticText(detail)}` : "relay buffer overflow";
     case RELAY_CLOSE_RATE_LIMITED:
-      return detail ? `relay rate limited: ${detail}` : "relay rate limited";
+      return detail ? `relay rate limited: ${sanitizePeerDiagnosticText(detail)}` : "relay rate limited";
     default:
       return undefined;
+  }
+}
+
+function describePeerCloseError(
+  code: number,
+  reason: Buffer,
+  isRelay = false,
+): string | undefined {
+  if (code === 1000 || code === 1001) return undefined;
+  const detail = sanitizePeerDiagnosticText(reason.toString("utf8"));
+  if (code === 4401) {
+    if (isRelay && detail.toLowerCase().startsWith("relay member revoked")) {
+      return detail.includes("4401") ? detail : `${detail} (4401)`;
+    }
+    return detail
+      ? `Peer rejected link credentials (${detail}) (4401)`
+      : "Peer rejected link credentials or invite (4401)";
+  }
+  const relayReason = describeRelayCloseReason(code, reason);
+  if (relayReason) return relayReason;
+  switch (code) {
+    case 4403:
+      return detail || "Peer refused this link (4403)";
+    case 4409:
+      return detail || "Peer link conflict (4409)";
+    case 1011:
+      return detail
+        ? `Peer server error: ${detail} (1011)`
+        : "Peer encountered an internal error (1011)";
+    case 1008:
+      return detail
+        ? `Peer closed connection: ${detail} (1008)`
+        : "Peer closed connection due to policy violation (1008)";
+    case 1006:
+      return detail
+        ? `Connection to peer dropped unexpectedly: ${detail} (1006)`
+        : "Connection to peer dropped unexpectedly (1006)";
+    default:
+      return detail
+        ? `Peer closed connection (${code}): ${detail}`
+        : `Peer closed connection unexpectedly (${code})`;
   }
 }
 

@@ -252,6 +252,69 @@ pub struct SidechainMark {
     pub parent_uuid: Option<String>,
 }
 
+/// Claude's own origin marks on a `user` row (`turnOrigin`, `isMeta`, `wakeupSource`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserInputOriginMarks {
+    pub turn_origin: Option<String>,
+    pub is_meta: bool,
+    pub wakeup_source: Option<String>,
+}
+
+impl UserInputOriginMarks {
+    pub fn is_empty(&self) -> bool {
+        self.turn_origin.is_none() && !self.is_meta && self.wakeup_source.is_none()
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if self.turn_origin.is_none() {
+            self.turn_origin = other.turn_origin.clone();
+        }
+        if other.is_meta {
+            self.is_meta = true;
+        }
+        if self.wakeup_source.is_none() {
+            self.wakeup_source = other.wakeup_source.clone();
+        }
+    }
+}
+
+/// Extract Claude's own row origin marks (`turnOrigin`, `isMeta`, `wakeupSource`) from a
+/// transcript `user` record or `UserPromptSubmit` hook payload without inventing marks.
+pub fn extract_user_input_origin_marks(value: &Value) -> UserInputOriginMarks {
+    let payload = wrapped_payload(value);
+    let read_str = |names: &[&str]| {
+        string_field(payload, names).or_else(|| string_field(value, names))
+    };
+    let read_origin_field = |names: &[&str]| {
+        for source in [payload, value] {
+            if let Some(origin) = source.get("origin") {
+                if let Some(s) = origin.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if names.contains(&"kind") {
+                        return Some(s.to_owned());
+                    }
+                }
+                if let Some(found) = string_field(origin, names) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    };
+    let turn_origin = read_str(&["turnOrigin", "turn_origin"])
+        .or_else(|| read_origin_field(&["turnOrigin", "turn_origin", "kind"]));
+    let is_meta = payload.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || payload.get("is_meta").and_then(Value::as_bool) == Some(true)
+        || value.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || value.get("is_meta").and_then(Value::as_bool) == Some(true);
+    let wakeup_source = read_str(&["wakeupSource", "wakeup_source"])
+        .or_else(|| read_origin_field(&["wakeupSource", "wakeup_source", "source"]));
+    UserInputOriginMarks {
+        turn_origin,
+        is_meta,
+        wakeup_source,
+    }
+}
+
 /// One user prompt submitted into a Claude native session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserPrompt {
@@ -259,6 +322,8 @@ pub struct UserPrompt {
     pub prompt_id: Option<String>,
     /// The prompt text as submitted to Claude.
     pub text: String,
+    /// Claude's own origin marks on this prompt, when present.
+    pub origin_marks: UserInputOriginMarks,
 }
 
 /// One assistant text fragment from a transcript assistant message record.
@@ -302,6 +367,8 @@ pub enum TurnBoundary {
         reason: Option<String>,
         /// Last assistant message from a `Stop` hook record, when present.
         last_assistant_message: Option<String>,
+        /// Frozen opaque owner turn key assigned by `ClaudeTurnCompletion`, when resolved.
+        producer_turn_id: Option<String>,
     },
     /// Claude ended the turn because the API request failed.
     StopFailure {
@@ -311,6 +378,8 @@ pub enum TurnBoundary {
         error_details: Option<String>,
         /// Last assistant message from a `StopFailure` hook record, when present.
         last_assistant_message: Option<String>,
+        /// Frozen opaque owner turn key assigned by `ClaudeTurnCompletion`, when resolved.
+        producer_turn_id: Option<String>,
     },
     /// The turn was interrupted mid-reply (Esc). Claude fires no `Stop` hook for it; its only
     /// native record is the structured interrupted `user` transcript row, recognised by
@@ -318,6 +387,8 @@ pub enum TurnBoundary {
     Interrupted {
         /// Claude prompt id of the interrupted turn.
         prompt_id: String,
+        /// Frozen opaque owner turn key assigned by `ClaudeTurnCompletion`, when resolved.
+        producer_turn_id: Option<String>,
     },
 }
 
@@ -508,6 +579,7 @@ fn user_prompt(value: &Value, event: Option<&str>) -> Option<UserPrompt> {
     Some(UserPrompt {
         prompt_id: string_field(value, &["prompt_id", "promptId"]),
         text,
+        origin_marks: extract_user_input_origin_marks(value),
     })
 }
 
@@ -742,7 +814,10 @@ fn interrupted_row_boundary(
     use super::turn_observation::{parse_native_turn_record, ClaudeNativeTurnRecordKind};
     match parse_native_turn_record(value)?.kind {
         ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
-            Some(TurnBoundary::Interrupted { prompt_id })
+            Some(TurnBoundary::Interrupted {
+                prompt_id: prompt_id?,
+                producer_turn_id: None,
+            })
         }
         _ => None,
     }
@@ -756,6 +831,7 @@ fn boundary(value: &Value, event: Option<&str>) -> Option<TurnBoundary> {
                 value,
                 &["last_assistant_message", "lastAssistantMessage"],
             ),
+            producer_turn_id: None,
         }),
         Some("StopFailure") => Some(TurnBoundary::StopFailure {
             error: string_field(value, &["error"]),
@@ -764,14 +840,21 @@ fn boundary(value: &Value, event: Option<&str>) -> Option<TurnBoundary> {
                 value,
                 &["last_assistant_message", "lastAssistantMessage"],
             ),
+            producer_turn_id: None,
         }),
         _ => {
             let reason = value
                 .pointer("/message/stop_reason")
                 .and_then(string_value)?;
+            // `stop_reason: "tool_use"` means Claude paused mid-turn to execute a tool and will
+            // continue with the matching `tool_result` in the same turn — never a turn end.
+            if reason == "tool_use" {
+                return None;
+            }
             Some(TurnBoundary::Stop {
                 reason: Some(reason),
                 last_assistant_message: None,
+                producer_turn_id: None,
             })
         }
     }
@@ -842,6 +925,26 @@ fn transcript_compaction(value: &Value) -> Option<CompactionMarker> {
             at_ms: transcript_timestamp_ms(value),
         });
     }
+    // Newer Claude records what a command printed as a user row. Only an effort answer is read
+    // from it: compaction settles on its own records.
+    if record_type == "user" {
+        let printed = value
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .filter(|content| content.starts_with("<local-command-stdout>"))
+            .map(local_command_text)
+            .filter(|text| super::model_switch::parse_effort_command_output(text).is_some())?;
+        return Some(CompactionMarker {
+            phase: CompactionPhase::CommandOutput,
+            trigger: None,
+            custom_instructions: None,
+            summary: Some(printed),
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+            at_ms: transcript_timestamp_ms(value),
+        });
+    }
     let is_compaction = matches!(record_type, "summary" | "compact" | "compaction");
     if !is_compaction {
         return None;
@@ -893,6 +996,24 @@ pub struct RootUserBranchRow {
     pub parent_uuid: String,
     pub prompt_id: Option<String>,
     pub text: String,
+}
+
+/// Extract `(prompt_id, text, origin_marks)` from every non-sidechain Claude transcript
+/// `type: "user"` prompt row, including rows with empty marks so a plain prompt records
+/// its unmarked state instead of letting an earlier marked row leak by text.
+pub fn transcript_user_origin_marks(
+    value: &Value,
+) -> Option<(Option<String>, String, UserInputOriginMarks)> {
+    if value.get("type").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let input = transcript_user_input(value)?;
+    let marks = extract_user_input_origin_marks(value);
+    Some((
+        string_field(value, &["promptId", "prompt_id"]),
+        input.text,
+        marks,
+    ))
 }
 
 /// Extract root user branch lineage from a Claude transcript JSONL record when it is a

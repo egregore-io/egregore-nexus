@@ -15,6 +15,9 @@ pub(crate) struct UnsubmittedPasteRecord {
     pub(crate) written_text: String,
     pub(crate) key_seq: u64,
     pub(crate) late_paint_possible: bool,
+    /// We began to take the paste back out: without a keystroke since, whatever is left in the
+    /// composer is a rest of it, however little that looks like the whole text.
+    pub(crate) clearing: bool,
 }
 
 /// Per-session tracker for an owned unsubmitted paste.
@@ -30,7 +33,15 @@ impl UnsubmittedPasteTracker {
             written_text: written_text.to_owned(),
             key_seq,
             late_paint_possible,
+            clearing: false,
         });
+    }
+
+    /// The first key that takes the tracked paste apart is about to be written.
+    pub(crate) fn mark_clearing(&mut self, key_seq: u64) {
+        if let Some(record) = self.active.as_mut().filter(|r| r.key_seq == key_seq) {
+            record.clearing = true;
+        }
     }
 
     /// Mark that the tracked paste has painted on screen (so a later verified empty check
@@ -114,7 +125,7 @@ impl UnsubmittedPasteTracker {
             self.active = None;
             return None;
         }
-        if matcher(&record.written_text, box_text) {
+        if record.clearing || matcher(&record.written_text, box_text) {
             record.late_paint_possible = false;
             Some(record.written_text.clone())
         } else {

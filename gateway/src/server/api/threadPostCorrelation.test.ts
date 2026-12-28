@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { Kind, Locality, Tier } from "@shared/types";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestThread } from "@server/store/tests/durableTestSchema";
 import type { GatewayCallerIdentity } from "./http";
 import { handle, type ApiDeps } from "./router";
 
@@ -31,12 +32,15 @@ describe("thread post correlation", () => {
     let posting: ReturnType<typeof handle> | undefined;
     try {
       await migrateGatewayStore(db);
-      await db.execute("INSERT INTO threads (thread_id, name, created_at, updated_at) VALUES ('t_ops', 'ops', 1, 1)");
-      await applyCanonicalProjection(db, {
+      await applyGatewayDurableTestSchema(db);
+      await seedTestThread(db, { threadId: "t_ops", name: "ops", createdAt: 1, updatedAt: 1 });
+      const ownerEv = {
         version: 1, daemonEpoch: "t606", seq: 1, eventId: "owner", occurredAt: 1,
-        kind: "identity.upserted",
+        kind: "identity.upserted" as const,
         payload: { agentId: "h_owner", name: operator.name, kind: "local.human", project: "default", role: "owner", tier: "admin" },
-      });
+      };
+      await mirrorTestProjectionEvent(db, ownerEv);
+      await applyCanonicalProjection(db, ownerEv);
 
       let publish!: () => void;
       const projected = new Promise<void>((resolve) => { publish = resolve; });
@@ -49,15 +53,17 @@ describe("thread post correlation", () => {
             sent += 1;
             expect(caller).toBe(operator);
             expect(options?.idempotencyKey).toBe("separate-retry-key");
-            await applyCanonicalProjection(db, {
+            const msgEv = {
               version: 1, daemonEpoch: "t606", seq: 2, eventId: "message", occurredAt: 2,
-              kind: "message.accepted",
+              kind: "message.accepted" as const,
               payload: {
                 messageId: "m_server_assigned", scope: "thread", threadId: "t_ops", toName: "ops",
                 fromName: operator.name, fromAgentId: "h_owner", provenance: { kind: "human" },
                 body: request.body, metadata: request.metadata,
               },
-            });
+            };
+            await mirrorTestProjectionEvent(db, msgEv);
+            await applyCanonicalProjection(db, msgEv);
             publish();
             await ackGate;
             return { messageId: "m_server_assigned" };

@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -112,22 +112,14 @@ async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 
 
 async function seedRemoteAgent(db: Client, agentId: string, name: string, sessionId: string) {
   const now = Date.now();
-  await db.batch(
-    [
-      {
-        sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-              VALUES (?, ?, 'operator', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-        args: [agentId, name, now],
-      },
-      {
-        sql: `INSERT INTO runtime_descriptors
-              (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-              VALUES (?, ?, ?, 'claude', 'headed', 'pty', '/work/repo', NULL, 'online', ?)`,
-        args: [sessionId, agentId, sessionId, now],
-      },
-    ],
-    "write",
-  );
+  await seedTestIdentity(db, {
+    agentId, name, owner: "operator", role: "agent", tier: "agent",
+    metadataJson: '{"kind":"local.agent","project":"default"}',
+    updatedAt: now,
+  });
+  await seedTestRuntime(db, {
+    runtimeId: sessionId, agentId, sessionId, harness: "claude", mode: "headed", backend: "pty", cwd: "/work/repo", status: "online", updatedAt: now,
+  });
 }
 
 describe("Owner-peer remote session parity: push (model/transcript) + queue snapshot/stream", () => {

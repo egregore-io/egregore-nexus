@@ -256,6 +256,7 @@ if "--plugin-worker" in sys.argv:
             fail_mode: PluginFailMode::Open,
             tool_prefix: None,
         }],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec![],

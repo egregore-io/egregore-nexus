@@ -14,16 +14,18 @@ use std::sync::{Arc, Mutex, OnceLock};
 use libsql::params;
 use nexus_common::{new_message_id, new_thread_id, now, NexusError};
 use nexus_contracts::entity_kind;
-use nexus_contracts::enums::{Kind, Scope, Tier};
+use nexus_contracts::enums::{Kind, Locality, Scope, Tier};
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::hooks::{
     DeliveryTiming, HookAction, HookBeforeSendRequest, HookMessage, HookSender,
 };
 use nexus_contracts::ids::{AgentId, MessageId, SessionId};
+use nexus_contracts::message::VerifiedMessageProvenance;
 use nexus_contracts::notify::{NotifySendRequest, NotifyTarget};
 use nexus_contracts::ports::{
-    BusPort, Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
-    ExplicitSendTarget, IdentityPort, MessageHookPort, PortResult, PreparedBusSend,
+    AcceptedMessageListeners, BusPort, Caller, CommittedExplicitSend, DispatchPort, EventSink,
+    ExplicitSendObserver, ExplicitSendTarget, IdentityPort, MessageHookPort, PortResult,
+    PreparedBusSend, SendContext, MAX_ANSWERED_MESSAGES,
 };
 use nexus_contracts::send::{
     validate_send_body, validate_send_request, Ack, ReplyTarget, SendRequest, SendTarget,
@@ -50,6 +52,35 @@ use crate::{dm, thread, topic};
 
 const LEGACY_DUPLICATE_WINDOW_MS: i64 = 2_000;
 
+/// Canonical details of a freshly committed bus message, emitted once per durable commit
+/// (never on idempotent replays or duplicate-window hits).
+#[derive(Debug, Clone)]
+pub struct CommittedBusMessage {
+    pub message_id: MessageId,
+    pub created_at: i64,
+    pub scope: Scope,
+    pub thread_id: Option<String>,
+    pub thread_name: Option<String>,
+    pub topic: Option<String>,
+    pub from_name: String,
+    pub from_agent_id: Option<String>,
+    pub caller_had_agent_id: bool,
+    pub sender_is_admin: bool,
+    pub to_name: Option<String>,
+    pub to_agent_id: Option<String>,
+    pub summary: Option<String>,
+    pub body: String,
+    pub client_message_id: Option<String>,
+    pub auto_reply: bool,
+    pub metadata: Option<serde_json::Value>,
+}
+
+/// Synchronous in-memory observer notified once per freshly committed bus message, after the
+/// durable transaction commits.
+pub trait CommittedMessageObserver: Send + Sync {
+    fn on_committed_message(&self, msg: CommittedBusMessage);
+}
+
 #[derive(Clone)]
 struct EvaluatedSend {
     request: SendRequest,
@@ -71,7 +102,45 @@ enum PreparedSendState {
         sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
+        notes: SendNotes,
     },
+}
+
+/// What goes with a message to those who are told of it.
+#[derive(Clone, Default)]
+pub(crate) struct SendNotes {
+    pub answers: Vec<MessageId>,
+    pub audience: Audience,
+}
+
+/// Who may be told of a message. Which plugins that are is only looked up in the transaction that
+/// accepts the message: after it was accepted, switching a plugin on or off comes too late for it.
+#[derive(Clone, Default)]
+pub(crate) struct Audience {
+    listeners: Option<Arc<dyn AcceptedMessageListeners>>,
+    /// The plugin that sent the message. It does not hear itself.
+    sender: Option<String>,
+}
+
+impl Audience {
+    pub fn is_open(&self) -> bool {
+        self.listeners.is_some()
+    }
+
+    pub fn plugins(&self) -> Vec<String> {
+        let mut plugins = self
+            .listeners
+            .as_ref()
+            .map_or_else(Vec::new, |listeners| listeners.listeners());
+        plugins.retain(|plugin| self.sender.as_ref() != Some(plugin));
+        plugins
+    }
+
+    pub fn wake(&self) {
+        if let Some(listeners) = &self.listeners {
+            listeners.noted();
+        }
+    }
 }
 
 struct PreparedSendEntry {
@@ -164,6 +233,8 @@ pub struct Bus {
     /// output across multi-effect producers and the one-shot runtime-hold boundary.
     prepared_sends: Mutex<HashMap<String, PreparedSendEntry>>,
     explicit_send_observer: OnceLock<Arc<dyn ExplicitSendObserver>>,
+    message_listeners: OnceLock<Arc<dyn AcceptedMessageListeners>>,
+    committed_message_observer: OnceLock<Arc<dyn CommittedMessageObserver>>,
 }
 
 impl Bus {
@@ -214,6 +285,8 @@ impl Bus {
             sender_kinds: Mutex::new(HashMap::new()),
             prepared_sends: Mutex::new(HashMap::new()),
             explicit_send_observer: OnceLock::new(),
+            message_listeners: OnceLock::new(),
+            committed_message_observer: OnceLock::new(),
         }
     }
 
@@ -221,6 +294,20 @@ impl Bus {
     /// message commits.
     pub fn set_explicit_send_observer(&self, observer: Arc<dyn ExplicitSendObserver>) -> bool {
         self.explicit_send_observer.set(observer).is_ok()
+    }
+
+    /// Note every accepted message these may hear of, in the transaction that accepts it.
+    pub fn set_message_listeners(&self, listeners: Arc<dyn AcceptedMessageListeners>) -> bool {
+        self.message_listeners.set(listeners).is_ok()
+    }
+
+    /// Install a synchronous observer notified once per freshly committed bus message (never on
+    /// idempotent replays or duplicate-window hits) with the committed destination and timestamp.
+    pub fn set_committed_message_observer(
+        &self,
+        observer: Arc<dyn CommittedMessageObserver>,
+    ) -> bool {
+        self.committed_message_observer.set(observer).is_ok()
     }
 
     /// Build a bus with an injected clock for tests that exercise short timing windows.
@@ -257,7 +344,18 @@ impl Bus {
         expected_thread_id: Option<String>,
     ) -> Result<Ack, NexusError> {
         let prepared = self
-            .prepare_send_inner_checked(caller, req, sender_kind, None, None, expected_thread_id)
+            .prepare_send_inner_checked(
+                caller,
+                req,
+                SendContext {
+                    expected_thread_id,
+                    provenance: VerifiedMessageProvenance {
+                        kind: sender_kind,
+                        ..Default::default()
+                    },
+                    answers: Vec::new(),
+                },
+            )
             .await?;
         self.commit_prepared_inner(caller, prepared).await
     }
@@ -266,44 +364,120 @@ impl Bus {
         &self,
         caller: &Caller,
         req: SendRequest,
-        sender_kind: Option<Kind>,
-        sender_via: Option<String>,
-        sender_node: Option<String>,
+        provenance: VerifiedMessageProvenance,
     ) -> Result<PreparedBusSend, NexusError> {
-        self.prepare_send_inner_checked(caller, req, sender_kind, sender_via, sender_node, None)
-            .await
+        self.prepare_send_inner_checked(
+            caller,
+            req,
+            SendContext {
+                provenance,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn prepare_send_inner_checked(
         &self,
         caller: &Caller,
         req: SendRequest,
-        sender_kind: Option<Kind>,
-        sender_via: Option<String>,
-        sender_node: Option<String>,
-        expected_thread_id: Option<String>,
+        context: SendContext,
     ) -> Result<PreparedBusSend, NexusError> {
+        let SendContext {
+            expected_thread_id,
+            provenance,
+            answers,
+        } = context;
         validate_send_request(&req).map_err(|e| NexusError::Invalid(e.message))?;
         if let Some(prepared) = self.prepared_retry(caller, req.idempotency_key.as_deref()) {
             return Ok(prepared);
         }
-        let resolved = self
-            .router
-            .resolve_with_expected_thread_id(caller, &req.to, expected_thread_id.as_deref())
-            .await?;
+        let (resolved, answers) = if matches!(req.to, SendTarget::Reply) {
+            let (resolved, answered) = self.router.resolve_reply(caller).await?;
+            (resolved, answered.into_iter().collect())
+        } else {
+            let resolved = self
+                .router
+                .resolve_with_expected_thread_id(caller, &req.to, expected_thread_id.as_deref())
+                .await?;
+            let answers = self.proven_answers(caller, &resolved, answers).await?;
+            (resolved, answers)
+        };
+        let audience = self.audience(caller, &provenance);
         let (token, _commits_new_effect) = self
             .prepare_resolved(
                 caller,
                 caller,
                 req,
-                sender_kind,
-                sender_via,
-                sender_node,
+                provenance.kind,
+                provenance.via,
+                provenance.node,
                 resolved,
                 expected_thread_id,
+                SendNotes { answers, audience },
             )
             .await?;
         Ok(PreparedBusSend::resolved(token))
+    }
+
+    /// Of the messages this one is said to answer, those of the same conversation. The rest is
+    /// left out, because nobody but the sender says so.
+    async fn proven_answers(
+        &self,
+        caller: &Caller,
+        resolved: &Resolved,
+        mut claimed: Vec<MessageId>,
+    ) -> Result<Vec<MessageId>, NexusError> {
+        let mut proven = Vec::new();
+        // The newest count: a reply is not lost because it answers too many.
+        claimed.drain(..claimed.len().saturating_sub(MAX_ANSWERED_MESSAGES));
+        if claimed.is_empty() {
+            return Ok(proven);
+        }
+        let sender = match &caller.agent_id {
+            Some(id) => Some(id.clone()),
+            None if is_human_owner_caller(caller) => self
+                .router
+                .identity()
+                .ensure_owner_identity(&caller.project, &caller.name)
+                .await
+                .map_err(NexusError::from)?,
+            None => None,
+        };
+        let (recipient, thread) = match resolved {
+            Resolved::Dm(recipient) => (recipient.agent_id.as_ref(), None),
+            Resolved::LocalOperatorDm { agent_id, .. } => (agent_id.as_ref(), None),
+            Resolved::Thread(thread, _) => (None, Some(thread)),
+            Resolved::Topic(..) | Resolved::Group(..) => (None, None),
+        };
+        let messages = Messages::new(&self.store);
+        for id in claimed {
+            if messages
+                .is_in_conversation(&id, sender.as_ref().zip(recipient), thread)
+                .await?
+            {
+                proven.push(id);
+            } else {
+                tracing::debug!(message = %id, "left out an answered message of another conversation");
+            }
+        }
+        Ok(proven)
+    }
+
+    /// Only agents of this computer and the person at it are heard.
+    fn audience(&self, caller: &Caller, provenance: &VerifiedMessageProvenance) -> Audience {
+        let from_here = is_human_owner_caller(caller)
+            || (caller.agent_id.is_some()
+                && caller.locality == Locality::Local
+                && !matches!(caller.access.as_deref(), Some("peer" | "peer:owner" | "device"))
+                && matches!(provenance.node.as_deref(), None | Some("local")));
+        if !from_here || provenance.kind == Some(Kind::Notification) {
+            return Audience::default();
+        }
+        Audience {
+            listeners: self.message_listeners.get().cloned(),
+            sender: provenance.plugin.clone(),
+        }
     }
 
     async fn notify_inner(
@@ -356,6 +530,16 @@ impl Bus {
             Some(Kind::Human) | None => Kind::Notification,
             Some(other) => other,
         };
+        let metadata = if req.quiet {
+            let mut map = serde_json::Map::new();
+            map.insert(
+                crate::broadcast_messages::MESSAGE_DELIVERY_METADATA_KEY.to_string(),
+                serde_json::Value::String("quiet".to_string()),
+            );
+            Some(map)
+        } else {
+            None
+        };
         let (token, _commits_new_effect) = self
             .prepare_resolved(
                 caller,
@@ -366,7 +550,7 @@ impl Bus {
                     summary: Some(source),
                     body: req.body,
                     mention: Vec::new(),
-                    metadata: None,
+                    metadata,
                     idempotency_key: req.idempotency_key,
                     auto_reply: false,
                 },
@@ -375,6 +559,7 @@ impl Bus {
                 provenance.node,
                 resolved,
                 None,
+                SendNotes::default(),
             )
             .await?;
         Ok(PreparedBusSend::resolved(token))
@@ -391,6 +576,7 @@ impl Bus {
         sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
+        notes: SendNotes,
     ) -> Result<(String, bool), NexusError> {
         let idempotency_key =
             normalized_idempotency_key(req.idempotency_key.as_deref()).map(str::to_string);
@@ -409,7 +595,9 @@ impl Bus {
             MessagePolicy::new(&self.store)
                 .check(effective_caller, &resolved)
                 .await?;
-            let evaluated = self.evaluate_before_send(effective_caller, req).await?;
+            let evaluated = self
+                .evaluate_before_send(effective_caller, req, &notes.answers)
+                .await?;
             (
                 PreparedSendState::Ready {
                     authorized_caller: authorized_caller.clone(),
@@ -420,6 +608,7 @@ impl Bus {
                     sender_node,
                     resolved,
                     expected_thread_id,
+                    notes,
                 },
                 true,
             )
@@ -534,7 +723,11 @@ impl Bus {
         let token = prepared.preparation_id();
         let (state, guard) = self.claim_prepared(caller, token)?;
         let result = match state {
-            PreparedSendState::Existing { ack, .. } => Ok(ack),
+            PreparedSendState::Existing { ack, .. } => {
+                self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                    .await;
+                Ok(ack)
+            }
             PreparedSendState::Ready {
                 effective_caller,
                 evaluated,
@@ -543,6 +736,7 @@ impl Bus {
                 sender_node,
                 resolved,
                 expected_thread_id,
+                notes,
                 ..
             } => {
                 self.commit_evaluated_send(
@@ -554,6 +748,7 @@ impl Bus {
                     sender_node,
                     resolved,
                     expected_thread_id,
+                    notes,
                 )
                 .await
             }
@@ -601,11 +796,14 @@ impl Bus {
         sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
+        notes: SendNotes,
     ) -> Result<Ack, NexusError> {
         let idempotency_key =
             normalized_idempotency_key(req.idempotency_key.as_deref()).map(str::to_string);
         if let Some(key) = idempotency_key.as_deref() {
             if let Some(ack) = self.ack_for_idempotency_key(caller, key).await? {
+                self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                    .await;
                 return Ok(ack);
             }
         }
@@ -614,6 +812,58 @@ impl Bus {
         let explicit_observer = (!req.auto_reply && sender_kind != Some(Kind::Notification))
             .then(|| self.explicit_send_observer.get().cloned())
             .flatten();
+        let committed_observer = self.committed_message_observer.get().cloned();
+        let client_message_id = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("clientMessageId").or_else(|| m.get("client_message_id")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let committed_meta_snapshot = committed_observer
+            .as_ref()
+            .and_then(|_| req.metadata.clone().map(serde_json::Value::Object));
+        let committed_summary_snapshot = committed_observer
+            .as_ref()
+            .and_then(|_| req.summary.clone());
+        let committed_body_snapshot = committed_observer
+            .as_ref()
+            .map(|_| req.body.clone());
+
+        struct CommittedTarget {
+            scope: Scope,
+            thread_id: Option<String>,
+            thread_name: Option<String>,
+            topic: Option<String>,
+            to_name: Option<String>,
+            to_agent_id: Option<String>,
+        }
+
+        let build_committed_push = |target: CommittedTarget| -> Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)> {
+            committed_observer.clone().map(|observer| {
+                (
+                    observer,
+                    Box::new(CommittedBusMessage {
+                        message_id: MessageId(String::new()),
+                        created_at,
+                        scope: target.scope,
+                        thread_id: target.thread_id,
+                        thread_name: target.thread_name,
+                        topic: target.topic,
+                        from_name: caller.name.clone(),
+                        from_agent_id: None,
+                        caller_had_agent_id: caller.agent_id.is_some(),
+                        sender_is_admin: caller.tier == Tier::Admin,
+                        to_name: target.to_name,
+                        to_agent_id: target.to_agent_id,
+                        summary: committed_summary_snapshot.clone(),
+                        body: committed_body_snapshot.clone().unwrap_or_default(),
+                        client_message_id: client_message_id.clone(),
+                        auto_reply: req.auto_reply,
+                        metadata: committed_meta_snapshot.clone(),
+                    }),
+                )
+            })
+        };
 
         let (message_id, fanout, event): (MessageId, Option<u32>, WsEvent) = match resolved {
             Resolved::Dm(recipient) => {
@@ -621,6 +871,7 @@ impl Bus {
                     .name
                     .clone()
                     .unwrap_or_else(|| recipient.session.0.clone());
+                let to_agent_id = recipient.agent_id.as_ref().map(|a| a.0.clone());
                 if use_legacy_duplicate_window {
                     if let Some(ack) = self
                         .ack_for_legacy_duplicate(
@@ -632,6 +883,8 @@ impl Bus {
                         )
                         .await?
                     {
+                        self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                            .await;
                         return Ok(ack);
                     }
                 }
@@ -648,6 +901,14 @@ impl Bus {
                             created_at_ms: created_at,
                         },
                     )
+                });
+                let committed_push = build_committed_push(CommittedTarget {
+                    scope: Scope::Dm,
+                    thread_id: None,
+                    thread_name: None,
+                    topic: None,
+                    to_name: Some(to_name),
+                    to_agent_id,
                 });
                 let recipients = [recipient];
                 let (id, delivered) = self
@@ -667,6 +928,8 @@ impl Bus {
                         sender_via.clone(),
                         sender_node.clone(),
                         explicit_commit,
+                        committed_push,
+                        &notes,
                     )
                     .await?;
                 (
@@ -690,6 +953,8 @@ impl Bus {
                         )
                         .await?
                     {
+                        self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                            .await;
                         return Ok(ack);
                     }
                 }
@@ -706,6 +971,14 @@ impl Bus {
                             created_at_ms: created_at,
                         },
                     )
+                });
+                let committed_push = build_committed_push(CommittedTarget {
+                    scope: Scope::Dm,
+                    thread_id: None,
+                    thread_name: None,
+                    topic: None,
+                    to_name: Some(operator_name.clone()),
+                    to_agent_id: operator_agent_id.as_ref().map(|a| a.0.clone()),
                 });
                 let recipients: [Recipient; 0] = [];
                 let (id, delivered) = self
@@ -725,6 +998,8 @@ impl Bus {
                         sender_via.clone(),
                         sender_node.clone(),
                         explicit_commit,
+                        committed_push,
+                        &notes,
                     )
                     .await?;
                 (
@@ -748,6 +1023,8 @@ impl Bus {
                         )
                         .await?
                     {
+                        self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                            .await;
                         return Ok(ack);
                     }
                 }
@@ -763,6 +1040,14 @@ impl Bus {
                             created_at_ms: created_at,
                         },
                     )
+                });
+                let committed_push = build_committed_push(CommittedTarget {
+                    scope: Scope::Thread,
+                    thread_id: Some(thread_id.0.clone()),
+                    thread_name: Some(thread_name.clone()),
+                    topic: None,
+                    to_name: None,
+                    to_agent_id: None,
                 });
                 let (id, delivered) = self
                     .broadcast_idempotent(
@@ -787,6 +1072,8 @@ impl Bus {
                         sender_via.clone(),
                         sender_node.clone(),
                         explicit_commit,
+                        committed_push,
+                        &notes,
                     )
                     .await?;
                 (
@@ -807,9 +1094,19 @@ impl Bus {
                         )
                         .await?
                     {
+                        self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                            .await;
                         return Ok(ack);
                     }
                 }
+                let committed_push = build_committed_push(CommittedTarget {
+                    scope: Scope::Topic,
+                    thread_id: None,
+                    thread_name: None,
+                    topic: Some(topic_id.0.clone()),
+                    to_name: None,
+                    to_agent_id: None,
+                });
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
@@ -827,6 +1124,8 @@ impl Bus {
                         sender_via.clone(),
                         sender_node.clone(),
                         None,
+                        committed_push,
+                        &notes,
                     )
                     .await?;
                 (
@@ -844,9 +1143,19 @@ impl Bus {
                         .ack_for_legacy_duplicate(caller, Scope::Dm, &group, &req.body, created_at)
                         .await?
                     {
+                        self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                            .await;
                         return Ok(ack);
                     }
                 }
+                let committed_push = build_committed_push(CommittedTarget {
+                    scope: Scope::Dm,
+                    thread_id: None,
+                    thread_name: None,
+                    topic: None,
+                    to_name: Some(group.clone()),
+                    to_agent_id: None,
+                });
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
@@ -864,6 +1173,8 @@ impl Bus {
                         sender_via,
                         sender_node,
                         None,
+                        committed_push,
+                        &notes,
                     )
                     .await?;
                 (
@@ -874,8 +1185,6 @@ impl Bus {
             }
         };
 
-        // The broadcast transaction has committed and projected canonical acceptance
-        // before waking recipients. Only emit the live WsEvent after broadcast returns.
         self.events.emit(event).await;
         Ok(Ack { message_id, fanout })
     }
@@ -915,6 +1224,8 @@ impl Bus {
         sender_via: Option<String>,
         sender_node: Option<String>,
         explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
+        mut committed_message_push: Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)>,
+        notes: &SendNotes,
     ) -> Result<(MessageId, u32), NexusError> {
         let sender_kind = match sender_kind {
             Some(kind) => kind,
@@ -930,10 +1241,13 @@ impl Bus {
                 .map_err(NexusError::from)?,
             None => None,
         };
+        if let Some((_, ref mut committed)) = committed_message_push {
+            committed.from_agent_id = from_agent_id.as_ref().map(|a| a.0.clone());
+        }
         let explicit_send_commit = (!sender_kind.is_system())
             .then_some(explicit_send_commit)
             .flatten();
-        let result = broadcast_messages(
+        let result = Box::pin(broadcast_messages(
             &self.store,
             &self.realtime,
             Some(&self.events),
@@ -953,7 +1267,9 @@ impl Bus {
             sender_node,
             from_agent_id,
             explicit_send_commit,
-        )
+            committed_message_push,
+            notes,
+        ))
         .await;
         match (result, idempotency_key) {
             (Ok((id, fanout)), _) => Ok((id, fanout)),
@@ -962,6 +1278,8 @@ impl Bus {
                     .ack_for_idempotency_key(caller, key)
                     .await?
                     .ok_or(err)?;
+                self.ensure_committed_message_pushed_for_ack(caller, &ack)
+                    .await;
                 for effect in Messages::new(&self.store)
                     .gateway_projection_effects(&ack.message_id)
                     .await?
@@ -974,10 +1292,124 @@ impl Bus {
         }
     }
 
+    async fn ensure_committed_message_pushed_for_ack(&self, caller: &Caller, ack: &Ack) {
+        let Some(observer) = self.committed_message_observer.get().cloned() else {
+            return;
+        };
+        let Ok(Some(committed)) = self
+            .load_committed_bus_message(caller, &ack.message_id)
+            .await
+        else {
+            return;
+        };
+        let should_push = match Messages::new(&self.store)
+            .claim_committed_message_push(&committed.message_id, committed.created_at)
+            .await
+        {
+            Ok(claimed) => claimed,
+            Err(err) => {
+                tracing::warn!(
+                    message_id = %committed.message_id.0,
+                    error = %err,
+                    "failed to claim committed message push on retry"
+                );
+                false
+            }
+        };
+        if should_push {
+            observer.on_committed_message(committed);
+        }
+    }
+
+    async fn load_committed_bus_message(
+        &self,
+        caller: &Caller,
+        message_id: &MessageId,
+    ) -> Result<Option<CommittedBusMessage>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT from_name, kind, to_name, thread_id, topic, summary, body, provenance, \
+                 created_at, from_agent_id, to_agent_id, metadata_json \
+                 FROM messages WHERE message_id = ?1 LIMIT 1",
+                params![message_id.0.clone()],
+            )
+            .await
+            .map_err(|e| NexusError::Store(e.to_string()))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| NexusError::Store(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let from_name: String = row.get(0).map_err(store_row_err)?;
+        let kind: String = row.get(1).map_err(store_row_err)?;
+        let to_name: Option<String> = row.get(2).map_err(store_row_err)?;
+        let thread_id: Option<String> = row.get(3).map_err(store_row_err)?;
+        let topic: Option<String> = row.get(4).map_err(store_row_err)?;
+        let summary: Option<String> = row.get(5).map_err(store_row_err)?;
+        let body: String = row.get(6).map_err(store_row_err)?;
+        let provenance_raw: Option<String> = row.get(7).map_err(store_row_err)?;
+        let created_at: i64 = row.get(8).map_err(store_row_err)?;
+        let from_agent_id: Option<String> = row.get(9).map_err(store_row_err)?;
+        let to_agent_id: Option<String> = row.get(10).map_err(store_row_err)?;
+        let metadata_raw: Option<String> = row.get(11).map_err(store_row_err)?;
+
+        let scope = match kind.as_str() {
+            "thread" => Scope::Thread,
+            "topic" => Scope::Topic,
+            _ => Scope::Dm,
+        };
+        let thread_name = provenance_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|val| {
+                val.get("thread")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            });
+        let metadata = metadata_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        let client_message_id = metadata
+            .as_ref()
+            .and_then(|m| m.get("clientMessageId").or_else(|| m.get("client_message_id")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let auto_reply = metadata
+            .as_ref()
+            .and_then(|m| m.get("auto_reply").or_else(|| m.get("autoReply")))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        Ok(Some(CommittedBusMessage {
+            message_id: message_id.clone(),
+            created_at,
+            scope,
+            thread_id,
+            thread_name,
+            topic,
+            from_name,
+            from_agent_id,
+            caller_had_agent_id: caller.agent_id.is_some(),
+            sender_is_admin: caller.tier == Tier::Admin,
+            to_name,
+            to_agent_id,
+            summary,
+            body,
+            client_message_id,
+            auto_reply,
+            metadata,
+        }))
+    }
+
     async fn evaluate_before_send(
         &self,
         caller: &Caller,
         req: SendRequest,
+        answers: &[MessageId],
     ) -> Result<EvaluatedSend, NexusError> {
         if req
             .metadata
@@ -1003,6 +1435,8 @@ impl Bus {
             name: caller.name.clone(),
         };
         let original_target = req.to.clone();
+        let original_body = req.body.clone();
+        let original_summary = req.summary.clone();
         let result = hooks
             .before_send(HookBeforeSendRequest {
                 evaluation_id: evaluation_id.clone(),
@@ -1013,6 +1447,7 @@ impl Bus {
                     summary: req.summary,
                     mention: req.mention,
                     metadata: req.metadata.unwrap_or_default(),
+                    answers: answers.to_vec(),
                 },
             })
             .await
@@ -1039,20 +1474,60 @@ impl Bus {
         validate_send_body(&result.message.body)
             .map_err(|error| NexusError::Invalid(error.message))?;
 
+        let body_changed = result.message.body != original_body;
+        let summary_changed = result.message.summary != original_summary;
         let mut metadata = result.message.metadata;
         // Hooks may transform the rendered text, but not the opaque transport envelope.
         if let Some(envelope) = bus_envelope {
             metadata.insert("busEnvelope".into(), envelope);
         }
-        if !result.executed_by.is_empty() {
-            metadata.insert(
-                "_nexus".into(),
-                serde_json::json!({
-                    "hooks": {
-                        "executedBy": result.executed_by,
-                    }
-                }),
-            );
+        if !result.executed_by.is_empty() || body_changed || summary_changed {
+            let mut hooks_meta = serde_json::Map::new();
+            if !result.executed_by.is_empty() {
+                hooks_meta.insert(
+                    "executedBy".into(),
+                    serde_json::to_value(&result.executed_by).unwrap_or_default(),
+                );
+            }
+            if body_changed || summary_changed {
+                let mut changed_by: Vec<String> = result
+                    .executed_by
+                    .iter()
+                    .filter(|entry| {
+                        let outcome = entry.outcome.to_ascii_lowercase();
+                        outcome.contains("mutat")
+                            || outcome.contains("modif")
+                            || outcome.contains("chang")
+                            || outcome.contains("rewrit")
+                    })
+                    .map(|entry| entry.hook_id.clone())
+                    .collect();
+                if changed_by.is_empty() {
+                    changed_by = result
+                        .executed_by
+                        .iter()
+                        .map(|entry| entry.hook_id.clone())
+                        .collect();
+                }
+                if !changed_by.is_empty() {
+                    hooks_meta.insert("changedBy".into(), serde_json::json!(changed_by));
+                }
+                // Record only boolean mutation flags — never persist pre-hook text that a hook
+                // may have redacted or removed.
+                if body_changed {
+                    hooks_meta.insert("bodyChanged".into(), serde_json::json!(true));
+                }
+                if summary_changed {
+                    hooks_meta.insert("summaryChanged".into(), serde_json::json!(true));
+                }
+            }
+            let mut nexus_meta = metadata
+                .get("_nexus")
+                .and_then(serde_json::Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            nexus_meta.insert("hooks".into(), serde_json::Value::Object(hooks_meta));
+            metadata.insert("_nexus".into(), serde_json::Value::Object(nexus_meta));
         }
         Ok(EvaluatedSend {
             request: SendRequest {
@@ -1577,7 +2052,7 @@ fn notify_hook_target(target: &NotifyTarget, resolved: &Resolved) -> SendTarget 
     }
 }
 
-fn is_human_owner_caller(caller: &Caller) -> bool {
+pub(crate) fn is_human_owner_caller(caller: &Caller) -> bool {
     caller.agent_id.is_none()
         && (caller.session.0 == "local-operator"
             || (caller.tier == nexus_contracts::enums::Tier::Admin
@@ -1651,7 +2126,11 @@ impl BusPort for Bus {
         req: SendRequest,
         sender_kind: Option<Kind>,
     ) -> PortResult<PreparedBusSend> {
-        to_port(self.prepare_send_inner(caller, req, sender_kind, None, None).await)
+        let provenance = VerifiedMessageProvenance {
+            kind: sender_kind,
+            ..Default::default()
+        };
+        to_port(self.prepare_send_inner(caller, req, provenance).await)
     }
 
     async fn prepare_send_with_provenance(
@@ -1661,14 +2140,7 @@ impl BusPort for Bus {
         provenance: nexus_contracts::message::VerifiedMessageProvenance,
     ) -> PortResult<PreparedBusSend> {
         to_port(
-            self.prepare_send_inner(
-                caller,
-                req,
-                provenance.kind,
-                provenance.via,
-                provenance.node,
-            )
-            .await,
+            self.prepare_send_inner(caller, req, provenance).await,
         )
     }
 
@@ -1748,16 +2220,27 @@ impl BusPort for Bus {
         expected_thread_id: Option<String>,
         provenance: nexus_contracts::message::VerifiedMessageProvenance,
     ) -> PortResult<Ack> {
+        self.send_in_context(
+            caller,
+            req,
+            SendContext {
+                expected_thread_id,
+                provenance,
+                answers: Vec::new(),
+            },
+        )
+        .await
+    }
+
+    async fn send_in_context(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        context: SendContext,
+    ) -> PortResult<Ack> {
         let result = async {
             let prepared = self
-                .prepare_send_inner_checked(
-                    caller,
-                    req,
-                    provenance.kind,
-                    provenance.via,
-                    provenance.node,
-                    expected_thread_id,
-                )
+                .prepare_send_inner_checked(caller, req, context)
                 .await?;
             self.commit_prepared_inner(caller, prepared).await
         }

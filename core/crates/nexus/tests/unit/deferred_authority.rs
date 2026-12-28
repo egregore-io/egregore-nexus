@@ -488,10 +488,18 @@ async fn exercise(backend: Backend, change: Change) {
         let expected = if allowed {
             vec!["/model opus", "\r"]
         } else if matches!(change, Change::AfterStage | Change::SubmitCapture) {
-            vec!["/model opus"]
+            // Revoked before Enter: the typed command is taken back, never submitted.
+            vec!["/model opus", "\x15"]
         } else {
             vec![]
         };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while terminal.writes.lock().unwrap().len() < expected.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(*terminal.writes.lock().unwrap(), expected);
         if change == Change::Revoke {
             grant(&store, &first).await;
@@ -529,13 +537,20 @@ async fn exercise(backend: Backend, change: Change) {
         );
     }
     if change == Change::AfterStage {
-        let err = state
+        let error = state
             .agent
-            .prompt(&session, "leave draft alone".into())
+            .prompt(&session, "next action".into())
             .await
             .unwrap_err();
-        assert!(err.message.contains("model switch pending: waiting_for_composer"));
-        assert_eq!(*terminal.writes.lock().unwrap(), ["/model opus"]);
+        assert!(
+            error.message.contains("fixture received user prompt"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            *terminal.writes.lock().unwrap(),
+            ["/model opus", "\x15", "next action"]
+        );
     }
 }
 
@@ -555,7 +570,7 @@ cases!(Claude,
     claude_unchanged_authority_sends_once => [Unchanged, Revoke],
     claude_pending_authority_unavailable => [Unavailable],
     claude_replacement_retains_new_caller => [Replace, RevokeReplacement],
-    claude_revocation_after_stage_preserves_draft => [AfterStage],
+    claude_revocation_after_stage_empties_composer => [AfterStage],
     claude_rechecks_after_terminal_capture => [StageCapture, SubmitCapture],
 );
 cases!(Codex,

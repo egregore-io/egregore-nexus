@@ -68,6 +68,9 @@ pub struct AgentSummary {
     /// Stored default approval mode (`T-1234`); `None` means each harness's historical default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<ApprovalMode>,
+    /// Stored per-agent model-proxy toggle; `None` means default enabled (`true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_runtime: Option<AgentRuntimeSummary>,
 }
@@ -516,6 +519,11 @@ pub struct AgentRuntimeSummary {
     /// expectedHandle); absent/null when unknown, stale, or stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_login_handle: Option<String>,
+    /// Readable sign-in name for humans when the running session's login is proven (real email,
+    /// readable account label, or "This computer's login"); absent/null when uncertain, stale,
+    /// or stopped. Never contains `"unknown-login"` or raw account IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_login_name: Option<String>,
 }
 
 /// List runtimes for one durable agent.

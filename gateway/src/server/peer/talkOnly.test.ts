@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -106,26 +106,18 @@ async function seedLocalAgent(
 ): Promise<void> {
   const now = Date.now();
   const runtimeId = input.runtimeId ?? input.sessionId;
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, tier, metadata_json, updated_at)
-          VALUES (?, ?, ?, 'agent', ?, ?)`,
-    args: [
-      input.agentId,
-      input.name,
-      input.owner ?? null,
-      JSON.stringify({
-        kind: "agent",
-        defaultHarness: input.harness ?? "claude",
-        ...(input.owner ? { owner: input.owner } : {}),
-      }),
-      now,
-    ],
+  await seedTestIdentity(db, {
+    agentId: input.agentId, name: input.name, owner: input.owner ?? null, tier: "agent",
+    metadataJson: JSON.stringify({
+      kind: "agent",
+      defaultHarness: input.harness ?? "claude",
+      ...(input.owner ? { owner: input.owner } : {}),
+    }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, ?, 'headless', 'acp', '/tmp', 'online', ?)`,
-    args: [runtimeId, input.agentId, input.sessionId, input.harness ?? "claude", now],
+  await seedTestRuntime(db, {
+    runtimeId, agentId: input.agentId, sessionId: input.sessionId,
+    harness: input.harness ?? "claude", mode: "headless", backend: "acp", cwd: "/tmp", status: "online", updatedAt: now,
   });
   bus.publish("runtime-snapshots");
   bus.publish("fleet-roster");
@@ -180,6 +172,7 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
       kind,
       payload,
     };
+    await mirrorTestProjectionEvent(db, event);
     const applied = await applyCanonicalProjection(db, event);
     if (applied === "applied" && kind === "message.accepted" && bridgeRef) {
       await bridgeRef.onLocalMessageAccepted(event);
@@ -257,7 +250,7 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
         if (sendReq.to.verb === "dm") {
           const byId = sendReq.to.agentId
             ? await db.execute({
-                sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+                sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
                 args: [sendReq.to.agentId],
               })
             : { rows: [] };
@@ -760,7 +753,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
         to: { verb: "dm", agentId, name: `${name}@owner-host` }, body: `hello ${name}`,
       })).status).toBe(201);
     }
-    const dmRows = await hostNode.db.execute("SELECT to_agent_id FROM bus_messages WHERE kind='dm'");
+    const dmRows = await hostNode.db.execute("SELECT to_agent_id FROM gateway_peer_messages WHERE kind='dm'");
     expect(dmRows.rows.map(row => row.to_agent_id).sort()).toEqual(["a_private", "a_shared"]);
     await expect(dana.manager.callRpc("owner-host", "bus.dm.send", {
       deliveryId: "operator-control", originNode: "dana-desktop", via: ["dana-desktop"],
@@ -889,7 +882,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     const valid = (await getPeerSharedThread(hostNode.db, "valid", "dana-desktop"))!;
     await dana.manager.stop();
     await waitFor(async () => !hostNode.manager.isPeerConnected("dana-desktop"));
-    await hostNode.db.execute("UPDATE threads SET thread_id='th_replacement' WHERE name='replaced'");
+    await hostNode.db.execute("UPDATE core_shared_threads_v1 SET thread_id='th_replacement' WHERE name='replaced'");
     expect((await jsonRequest(hostNode, "DELETE", "/api/v1/links/dana-desktop/threads/offline-unshare")).status).toBe(200);
     expect(await getPriorSharedThread(hostNode.db, "offline-unshare", "dana-desktop")).toBeTruthy();
     const reconnected = await reconnectTalkNode(dana);
@@ -934,7 +927,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     await waitFor(async () => reconnected.manager.isPeerConnected("owner-host") && hostNode.manager.isPeerConnected("dana-desktop"));
     await hostNode.bridge.syncSharedThreadsForPeer("dana-desktop");
     for (const thread of ["premat-one", "premat-two"]) {
-      expect((await dana.db.execute({ sql: "SELECT 1 FROM threads WHERE name=?", args: [thread] })).rows).toHaveLength(0);
+      expect((await dana.db.execute({ sql: "SELECT 1 FROM core_shared_threads_v1 WHERE name=?", args: [thread] })).rows).toHaveLength(0);
       expect(await getPeerSharedThread(hostNode.db, thread, "dana-desktop")).toBeUndefined();
       const retry = await jsonRequest(hostNode, "POST", "/api/v1/links/dana-desktop/threads", { thread });
       expect(retry.status).toBe(409);
@@ -1027,7 +1020,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     expect(await getPriorSharedThread(hostNode.db, "inflight-revoke", "dana-desktop")).toBeTruthy();
 
     // The public bridge method enforces the same atomic fence with an exact local ID.
-    const directRow = await hostNode.db.execute("SELECT thread_id FROM threads WHERE name='inflight-revoke-direct'");
+    const directRow = await hostNode.db.execute("SELECT thread_id FROM core_shared_threads_v1 WHERE name='inflight-revoke-direct'");
     const secondPause = setupPause("inflight-revoke-direct");
     const sharePromise = hostNode.bridge.shareThread("dana-desktop", "inflight-revoke-direct", "Owner", String(directRow.rows[0]!.thread_id));
     try {
@@ -1113,7 +1106,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     // 3. Late tombstone inserted before commitFencedPeerThreadShare fails closed atomically
     //    (returns { ok: false, reason: "thread_unshared" }, and shareThread fails 409 share_revoked).
     const atomicRow = await hostNode.db.execute({
-      sql: "SELECT thread_id FROM threads WHERE name = 'atomic-tomb' LIMIT 1",
+      sql: "SELECT thread_id FROM core_shared_threads_v1 WHERE name = 'atomic-tomb' LIMIT 1",
     });
     const atomicThreadId = String(atomicRow.rows[0]!.thread_id);
     await hostNode.db.execute({
@@ -1136,7 +1129,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     // Also verify shareThread failing its post-RPC atomic commit throws 409 share_revoked and cleans up Dana.
     await hostNode.commands.submit(COMMAND_KINDS.threadCreate, { name: "atomic-race" }, humanCaller("Owner"));
     const raceRow = await hostNode.db.execute({
-      sql: "SELECT thread_id FROM threads WHERE name = 'atomic-race' LIMIT 1",
+      sql: "SELECT thread_id FROM core_shared_threads_v1 WHERE name = 'atomic-race' LIMIT 1",
     });
     const raceThreadId = String(raceRow.rows[0]!.thread_id);
     const origCallRpc = hostNode.manager.callRpc.bind(hostNode.manager);
@@ -1362,7 +1355,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     );
     expect(dmOutRes.status).toBe(201);
     expect(
-      (await milan2.db.execute("SELECT from_name, body FROM bus_messages WHERE body = 'hello second milan'")).rows,
+      (await milan2.db.execute("SELECT from_name, body FROM gateway_peer_messages WHERE body = 'hello second milan'")).rows,
     ).toHaveLength(1);
 
     const dmBackRes = await milan2.dispatch(
@@ -1377,7 +1370,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     );
     expect(dmBackRes.status).toBe(201);
     const hostInbound = (
-      await hostNode.db.execute("SELECT from_name, body FROM bus_messages WHERE body = 'reply from second milan'")
+      await hostNode.db.execute("SELECT from_name, body FROM gateway_peer_messages WHERE body = 'reply from second milan'")
     ).rows;
     expect(hostInbound).toHaveLength(1);
     expect(String(hostInbound[0]?.from_name)).toMatch(/@milan-2$/);
@@ -1420,7 +1413,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     );
     expect(dmAfterRename.status).toBe(201);
     expect(
-      (await milan2.db.execute("SELECT body FROM bus_messages WHERE body = 'hello milan-laptop'")).rows,
+      (await milan2.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'hello milan-laptop'")).rows,
     ).toHaveLength(1);
   });
 

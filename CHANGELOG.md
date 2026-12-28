@@ -2,8 +2,41 @@
 
 ## Unreleased
 
+### Added
+- Plugins can name hooks in their manifest: `message.accepted` after a message and `data.saved` after another plugin has saved. Nexus calls them itself, also while the Gateway is off. See [Hooks for plugins](docs/hooks.md#hooks-for-plugins).
+- Hooks after a message say which message a reply answers.
+- Plugins with a store of their own can say up to where they have saved (`savedPosition`), and local programs can subscribe to `data.saved` on the socket of Nexus. See [Hooks for plugins](docs/hooks.md#listening-from-another-program).
+- The SDKs resolve a name or ID to one route with `identities`, say who the caller and the operator
+  are, and send by ID with `send(route, text)`. `nexus resolve <name>` and
+  `GET /api/v1/identities/resolve` give the same answer, linked computers included, and
+  `nexus whoami` shows the caller's durable ID.
+- The Lens store keeps ordered attachment references with discussion entries.
+
+### Changed
+- The Lens store in Nexus (`lens.store.*`, `/api/v1/lens/store/*`) is closed: calls answer "not available", and its database is no longer created.
+
 ### Fixed
+- The Gateway keeps waiting while a first start prepares plugin storage, instead of exiting after ten seconds.
+- On Windows, permission requests and questions from agents reach the Gateway, and answers return to the agent.
+- When permission requests cannot be read, the Gateway answers 503 `hook_decisions_unavailable` instead of an empty list, and session sockets send `acp.requests.unavailable`.
+- A message is no longer typed into a headed agent's terminal a second time while the program is
+  not reading or painting. Nexus asks the proxy, the program's own file and the recording first; if
+  none of them knows, the sender hears that it is not known whether the message arrived.
+- Nothing is typed behind the rest of an earlier message that could only be cleared in part.
+- An answer keeps the ID it was given out with first. Later copies of it name their own IDs in
+  `aliases`, live and in the saved history, and a prompt row from Claude carries the ID of the
+  message that was sent.
+- What an agent finished while Nexus was down is recorded too: output read back before the Gateway has
+  reconnected waits for it, for up to two minutes.
+- A Claude agent's turn ends with its Stop hook, also when helpers or background commands go on and
+  when Claude changed the turn's prompt ID in between. A stop after that is answered as idle.
+- Changing the model or effort of a Claude agent in a terminal now submits the command instead of
+  leaving it in the input line. A change that cannot be made takes its command back out.
+- A message held for a model change that then fails reports that it was not sent, and why, instead
+  of an unknown delivery outcome.
+- Paired devices can read Lens data and follow changes. Writes require a message or operate grant.
 - Allow cold agent launches 90 seconds to return the daemon result, including sign-in refusals.
+- Lens store batches accept bounded multi-row inserts and upserts under one revision guard.
 
 ## [0.3.0]
 ### Changed

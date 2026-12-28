@@ -2,8 +2,19 @@ import { constants } from "node:fs";
 import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { ProcessingDestination } from "../hooks/processingTypes";
-import { RecordingError, type RecordingConfig } from "./config";
-import { pruneSupersededUserInputs, trailingEntryNeedsSuccessorPeek, type HistoryPageLike } from "./activeBranch";
+import { isWin32PathVerifiedForConfig, RecordingError, type RecordingConfig } from "./config";
+import {
+  formatWin32VerdictDetail,
+  logWin32Refusal,
+  verifyWin32TargetsSecurity,
+  type Win32PathTarget,
+} from "./windowsPrivateFiles";
+import {
+  attachStepNumbersToHistoryPage,
+  pruneSupersededUserInputs,
+  trailingEntryNeedsSuccessorPeek,
+  type HistoryPageLike,
+} from "./activeBranch";
 import type { HistoryQuery, RecordingBinding, RecordingReader } from "./registry";
 import { RecorderProcess, type WorkerOptions } from "./worker";
 
@@ -67,16 +78,18 @@ function checkedQuery(value: unknown): HistoryQuery {
 }
 
 /** Read-only counterpart of config qualification: never creates or acquires a root. */
-async function checkedPath(path: string, directory: boolean, privateLeaf: boolean): Promise<void> {
-  const code = "recording_configuration_invalid"; const uid = process.getuid?.();
+async function checkedPathLstat(path: string, directory: boolean, privateLeaf: boolean): Promise<void> {
+  const code = "recording_configuration_invalid";
+  const posix = process.platform !== "win32";
+  const uid = posix ? process.getuid?.() : undefined;
   for (let current = path; ; current = dirname(current)) {
     const info = await lstat(current);
-    require(!info.isSymbolicLink() && (info.uid === 0 || info.uid === uid), code);
+    require(!info.isSymbolicLink() && (!posix || info.uid === 0 || info.uid === uid), code);
     if (current === path) {
       require((directory ? info.isDirectory() : info.isFile())
-        && (privateLeaf ? info.uid === uid && (info.mode & 0o077) === 0 : (info.mode & 0o022) === 0), code);
+        && (!posix || (privateLeaf ? info.uid === uid && (info.mode & 0o077) === 0 : (info.mode & 0o022) === 0)), code);
     } else {
-      require(info.isDirectory() && ((info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0), code);
+      require(info.isDirectory() && (!posix || (info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0), code);
     }
     if (dirname(current) === current) break;
   }
@@ -133,29 +146,51 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
       require(timeout === undefined || typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout > 0, configuration);
     }
   }
+  const ownedGatewayUrl = config.gatewayUrl as string;
   const owned: RecordingConfig = {
     python: config.python,
     ...(hasBinary ? { binary: config.binary } : {}),
     root: config.root,
-    gatewayUrl: config.gatewayUrl,
+    gatewayUrl: ownedGatewayUrl,
   };
   const target = Object.freeze({ identity: destination.identity, generation: destination.generation });
   const workerOptions: WorkerOptions = { ...options.worker, module: mode === "hook" ? "hook_service" : "pipeline_service" };
   try {
+    const win32Targets: Win32PathTarget[] = [];
+    const checkTarget = async (targetPath: string, directory: boolean, privateLeaf: boolean) => {
+      await checkedPathLstat(targetPath, directory, privateLeaf);
+      if (process.platform === "win32") {
+        if (!(await isWin32PathVerifiedForConfig(config, targetPath, directory, privateLeaf))) {
+          win32Targets.push({ path: targetPath, isDir: directory, privateLeaf });
+        }
+      }
+    };
     if (owned.binary) {
-      await checkedPath(owned.binary, false, false);
+      await checkTarget(owned.binary, false, false);
       await access(owned.binary, constants.X_OK);
     } else {
       const executable = await realpath(owned.python);
-      await checkedPath(executable, false, false);
+      await checkTarget(executable, false, false);
       if (executable !== owned.python) {
-        await checkedPath(dirname(owned.python), true, false);
-        await checkedPath(join(dirname(dirname(owned.python)), "pyvenv.cfg"), false, false);
+        await checkTarget(dirname(owned.python), true, false);
+        await checkTarget(join(dirname(dirname(owned.python)), "pyvenv.cfg"), false, false);
       }
       await access(owned.python, constants.X_OK);
     }
-    await checkedPath(owned.root, true, true);
-  } catch { throw new RecordingError(configuration); }
+    await checkTarget(owned.root, true, true);
+    if (win32Targets.length > 0) {
+      const verdict = verifyWin32TargetsSecurity(win32Targets);
+      if (!verdict.ok) {
+        logWin32Refusal(configuration, verdict);
+        throw new RecordingError(configuration, 503, formatWin32VerdictDetail(verdict));
+      }
+    }
+  } catch (error) {
+    if (error instanceof RecordingError && error.code === configuration && error.message !== configuration) {
+      throw error;
+    }
+    throw new RecordingError(configuration);
+  }
 
   const readers = new Set<RecorderProcess>();
   const controls = new Set<AbortController>();
@@ -189,10 +224,10 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
     })();
   }
   return {
-    gateway: owned.gatewayUrl,
+    gateway: ownedGatewayUrl,
     status(rawBinding, signal) {
       return track((async () => {
-        const binding = checkedBinding(rawBinding, owned.gatewayUrl); available(signal);
+        const binding = checkedBinding(rawBinding, ownedGatewayUrl); available(signal);
         require(controls.size < maximum, "recording_health_capacity_reached", 429);
         const control = new AbortController(); controls.add(control);
         const cancel = () => control.abort(); signal?.addEventListener("abort", cancel, { once: true });
@@ -217,7 +252,7 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
     },
     history(rawBinding, rawQuery, signal) {
       return track((async () => {
-        const binding = checkedBinding(rawBinding, owned.gatewayUrl); const query = checkedQuery(rawQuery); available(signal);
+        const binding = checkedBinding(rawBinding, ownedGatewayUrl); const query = checkedQuery(rawQuery); available(signal);
         require(readers.size < maximum, "recording_read_capacity_reached", 429);
         let worker: RecorderProcess;
         try { worker = new RecorderProcess(owned, true, workerOptions); }
@@ -248,7 +283,7 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
               if (peekWorker) readers.delete(peekWorker);
             }
           }
-          return pruneSupersededUserInputs(result, successor);
+          return attachStepNumbersToHistoryPage(pruneSupersededUserInputs(result, successor));
         } catch (error) {
           await worker.terminate(); throw failure(error, signal);
         } finally {

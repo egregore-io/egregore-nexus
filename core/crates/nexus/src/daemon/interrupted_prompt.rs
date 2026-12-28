@@ -1493,11 +1493,13 @@ pub(super) fn observe_delivered_prompt_turn_records(
         }
         match &record.kind {
             ClaudeNativeTurnRecordKind::Interrupted { prompt_id, .. } => {
-                interrupted_ids.insert(prompt_id.clone());
+                if let Some(pid) = prompt_id {
+                    interrupted_ids.insert(pid.clone());
+                }
                 saw_interrupted = true;
                 state.interrupted.mark_prompts_interrupted(
                     root,
-                    Some(prompt_id.as_str()),
+                    prompt_id.as_deref(),
                     key_mark,
                     Some(record.at_ms),
                 );

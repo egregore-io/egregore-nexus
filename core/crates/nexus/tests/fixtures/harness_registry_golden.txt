@@ -10,9 +10,9 @@ resolve_tail ["resume", "t-999"] = resume=None argv=["resume", "t-999"] requires
 revive_tail = err(Claude revive requires an exact --resume <session_id>; refusing unsafe --continue)
 headed_cli_command = program="claude" args=["--mcp-config", "{\"mcpServers\":{\"nexus-bus\":{\"command\":\"/usr/bin/nexus\",\"args\":[\"mcp\",\"--as\",\"golden\",\"--project\",\"proj\",\"--client-key\",\"ck-1\",\"--agent\",\"claude\"]}}}", "--flag", "value"]
 headed_pty_command = program="claude" args=["--mcp-config", "{\"mcpServers\":{\"nexus-bus\":{\"command\":\"/usr/bin/nexus\",\"args\":[\"mcp\",\"--as\",\"golden\",\"--project\",\"proj\",\"--client-key\",\"ck-1\",\"--agent\",\"claude\"]}}}", "--permission-mode", "bypassPermissions", "--flag", "value"]
-slash "/compact" = InjectVerbatim
+slash "/compact" = NativeCompact
 slash "/compress" = InjectVerbatim
-slash "/compact now" = InjectVerbatim
+slash "/compact now" = NativeCompact
 slash "/clear" = InjectVerbatim
 
 [codex]

@@ -17,9 +17,17 @@ import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } f
 import * as h from "./handlers";
 import * as accountsH from "./accountsHandlers";
 import * as pluginsH from "./pluginsHandlers";
+import * as jobsH from "./jobsHandlers";
+import * as lensStoreH from "./lensStoreHandlers";
+import { LENS_STORE_OPEN } from "./lensStoreOpen";
+import * as identities from "./identities";
 import * as im from "./imHandlers";
 import * as voiceH from "./voiceHandlers";
-import { createPluginAccountsProvider } from "@server/accounts/provider";
+import {
+  ACCOUNT_REMOVAL_ERROR_CODES,
+  createPluginAccountsProvider,
+  type AccountRemovalErrorCode,
+} from "@server/accounts/provider";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -42,6 +50,25 @@ interface Route {
   projection: RouteProjection;
 }
 
+class StoreProbeTimeoutError extends Error {
+  constructor() {
+    super("store probe timed out");
+    this.name = "StoreProbeTimeoutError";
+  }
+}
+
+function isStoreBusyError(err: unknown): boolean {
+  if (err instanceof StoreProbeTimeoutError) return true;
+  if (err instanceof GatewayPluginDbError) {
+    return (
+      err.kind === "rate_limited"
+      || err.kind === "timeout"
+      || err.kind === "resource_exhausted"
+    );
+  }
+  return false;
+}
+
 // Share the underlying readiness read while storage is busy. A timed-out HTTP
 // request cannot cancel SQLite, so keep that read until it actually settles.
 type CanonicalStoreGetter = NonNullable<ApiDeps["canonicalDb"]>;
@@ -51,12 +78,13 @@ async function probeCanonicalStore(getStore: CanonicalStoreGetter) {
   if (!probe) {
     probe = Promise.resolve().then(getStore).then(db => db.execute("SELECT 1"))
       .finally(() => storeProbes.delete(getStore));
+    probe.catch(() => {});
     storeProbes.set(getStore, probe);
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     await Promise.race([probe, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error("store probe timed out")), 250);
+      timer = setTimeout(() => reject(new StoreProbeTimeoutError()), 250);
     })]);
   } finally { clearTimeout(timer); }
 }
@@ -86,6 +114,9 @@ type ProjectedRoute = Omit<Route, "handler">;
 // handler. Order matters only for overlap; patterns are
 // disjoint by design (static segments distinguish e.g. `/agents/:id` from
 // `/agents/:id/metadata`, longest-static wins via specificity sort below).
+const lensStoreOrClosed = (handler: Handler): Handler =>
+  LENS_STORE_OPEN ? handler : async () => fail(404, "not available", "not_available");
+
 const ROUTES: Route[] = [
   ...["register", "send", "receive", "ack", "nack", "create", "subscribe", "dlq"].map(operation => ({
     method: "POST", pattern: "/bus/" + operation,
@@ -97,12 +128,33 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/plugins/:id/disable", projection: { command: "plugins.disable" }, handler: pluginsH.disablePlugin },
   { method: "POST", pattern: "/plugins/:id/upgrade", projection: { command: "plugins.upgrade" }, handler: pluginsH.upgradePlugin },
   { method: "POST", pattern: "/plugins/:id/remove", projection: { command: "plugins.remove" }, handler: pluginsH.removePlugin },
+  // Scheduled reminder jobs in Nexus core
+  { method: "GET", pattern: "/jobs", projection: { read: "jobs.list" }, handler: jobsH.listJobs },
+  { method: "POST", pattern: "/jobs", projection: { command: "jobs.create" }, handler: jobsH.createJob },
+  { method: "GET", pattern: "/jobs/:id", projection: { read: "jobs.get" }, handler: jobsH.getJob },
+  { method: "PATCH", pattern: "/jobs/:id", projection: { command: "jobs.update" }, handler: jobsH.updateJob },
+  { method: "DELETE", pattern: "/jobs/:id", projection: { command: "jobs.delete" }, handler: jobsH.deleteJob },
+  { method: "POST", pattern: "/jobs/:id/pause", projection: { command: "jobs.pause" }, handler: jobsH.pauseJob },
+  { method: "POST", pattern: "/jobs/:id/resume", projection: { command: "jobs.resume" }, handler: jobsH.resumeJob },
+  { method: "POST", pattern: "/jobs/:id/run", projection: { command: "jobs.runNow" }, handler: jobsH.runJobNow },
+  { method: "GET", pattern: "/jobs/:id/runs", projection: { read: "jobs.runs" }, handler: jobsH.listJobRuns },
+  // First-class routed Lens store (SQL-free, DB-agnostic, caller-authenticated)
+  { method: "POST", pattern: "/lens/store/read", projection: { read: "lens.store.read" }, handler: lensStoreOrClosed(lensStoreH.readLensStore) },
+  { method: "POST", pattern: "/lens/store/batch", projection: { command: "lens.store.batch" }, handler: lensStoreOrClosed(lensStoreH.batchLensStore) },
+  { method: "GET", pattern: "/lens/store/receipts/:mutationId", projection: { read: "lens.store.receipt" }, handler: lensStoreOrClosed(lensStoreH.getLensReceipt) },
+  { method: "GET", pattern: "/lens/store/changes", projection: { read: "lens.store.changes" }, handler: lensStoreOrClosed(lensStoreH.getLensChanges) },
   // T-1310 §9.3 + T-1811: neutral provider-agnostic accounts, sign-in & identity attachment surface
   { method: "GET", pattern: "/accounts", projection: { read: "accounts.list" }, handler: accountsH.listAccounts },
   { method: "GET", pattern: "/accounts/login/harnesses", projection: { read: "accounts.login.harnesses" }, handler: accountsH.listLoginHarnesses },
   { method: "POST", pattern: "/accounts/login/start", projection: { command: "accounts.login.start" }, handler: accountsH.startAccountLogin },
   { method: "GET", pattern: "/accounts/login/:loginId", projection: { read: "accounts.login.status" }, handler: accountsH.getAccountLoginStatus },
   { method: "POST", pattern: "/accounts/login/:loginId/cancel", projection: { command: "accounts.login.cancel" }, handler: accountsH.cancelAccountLogin },
+  { method: "GET", pattern: "/accounts/opencode/keys", projection: { read: "accounts.opencode.keys.list" }, handler: accountsH.listOpenCodeKeys },
+  { method: "POST", pattern: "/accounts/opencode/keys/check", projection: { command: "accounts.opencode.keys.check" }, handler: accountsH.checkOpenCodeKey },
+  { method: "PUT", pattern: "/accounts/opencode/keys/:providerId", projection: { command: "accounts.opencode.keys.set" }, handler: accountsH.saveOpenCodeKey },
+  { method: "DELETE", pattern: "/accounts/opencode/keys/:providerId", projection: { command: "accounts.opencode.keys.delete" }, handler: accountsH.removeOpenCodeKey },
+  { method: "GET", pattern: "/accounts/:id/removal", projection: { read: "accounts.removal" }, handler: accountsH.getAccountRemoval },
+  { method: "DELETE", pattern: "/accounts/:id", projection: { command: "accounts.remove" }, handler: accountsH.removeAccount },
   { method: "GET", pattern: "/accounts/:id", projection: { read: "accounts.get" }, handler: accountsH.getAccount },
   { method: "PATCH", pattern: "/accounts/:id/label", projection: { command: "accounts.rename" }, handler: accountsH.renameAccountLabel },
   { method: "PATCH", pattern: "/accounts/:id/proxy", projection: { command: "accounts.setProxy" }, handler: accountsH.setAccountProxy },
@@ -141,6 +193,16 @@ const ROUTES: Route[] = [
           },
         };
       } catch (e) {
+        if (isStoreBusyError(e)) {
+          return {
+            status: 503,
+            body: {
+              status: "degraded",
+              store: "busy",
+              detail: "backpressure",
+            },
+          };
+        }
         return {
           status: 503,
           body: {
@@ -194,6 +256,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/notifications/feed", projection: { read: "notification.feed" }, handler: h.getNotificationsFeed },
   { method: "GET", pattern: "/routing-rules", projection: { read: "routing_rules.list" }, handler: h.getRoutingRules },
   { method: "GET", pattern: "/projects", projection: { read: "project.list" }, handler: h.getProjects },
+  { method: "GET", pattern: "/identities", projection: { read: "identities.list" }, handler: identities.getIdentities },
+  { method: "GET", pattern: "/identities/resolve", projection: { read: "identities.resolve" }, handler: identities.resolveIdentity },
   { method: "GET", pattern: "/whoami", projection: { read: "identity.whoami" }, handler: h.getWhoami },
   { method: "GET", pattern: "/messages/:id/metadata", projection: { read: "metadata.get" }, handler: h.getMessageMetadata },
   { method: "GET", pattern: "/messages/:id", projection: { read: "message.get" }, handler: h.getMessage },
@@ -271,6 +335,7 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/catalog/refresh", projection: { command: "admin.catalog.refresh" }, handler: h.postCatalogRefresh },
   { method: "GET", pattern: "/sessions/:sessionId/idle-status", projection: { read: "session.idle_status" }, handler: h.getSessionIdleStatus },
   { method: "GET", pattern: "/harnesses/availability", projection: { read: "harness.availability" }, handler: h.getHarnessesAvailability },
+  { method: "GET", pattern: "/harnesses/:kind/models", projection: { read: "harness.models" }, handler: h.getHarnessModels },
   { method: "POST", pattern: "/admin/route", projection: { command: COMMAND_KINDS.adminRoute }, handler: h.postAdminRoute },
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "GET", pattern: "/admin/secrets", projection: { read: "gateway.admin.secrets.list" }, handler: h.getAdminSecrets },
@@ -412,7 +477,8 @@ const EDGE_ROUTES: ProjectedRoute[] = [
 
 /** Project the registered REST routes into the public capabilities/openapi contract. */
 export function restCapabilityRoutes(): RestCapabilityRoute[] {
-  return [...ROUTES, ...EDGE_ROUTES].map((route) => ({
+  const open = ROUTES.filter((route) => LENS_STORE_OPEN || !route.pattern.startsWith("/lens/store/"));
+  return [...open, ...EDGE_ROUTES].map((route) => ({
     method: route.method,
     path: restPath(route.pattern),
     auth: route.auth !== false,
@@ -439,6 +505,13 @@ async function getCapabilities({ deps }: HandlerCtx) {
         eventsLane: { version: 1, replay: "afterSeq-ring" },
         sessionLane: { version: 1, replay: "cursor" },
         canonicalSessionEvents: canonicalSessionEventsCapability,
+        harnessModels: { version: 1, launchModelEffort: true },
+        liveTextPreview: {
+          version: 1,
+          queryParam: "preview",
+          offsetUnit: "code_points",
+          events: ["nexus.text_preview", "nexus.text_preview_clear"],
+        },
         acpSessionConfig: { version: 1, protocol: "acp-jsonrpc", transport: "bound-http", readExtension: "_nexus/session/state",
           methods: [...ACP_READ_METHODS, ...ACP_CONFIG_METHODS],
           scope: { read: "agent:read", write: "agent:configure" }, perSessionNegotiation: true, configOnly: true },
@@ -646,6 +719,46 @@ function mapError(e: unknown): ApiResponse {
         etag ? { ETag: etag } : undefined,
       );
     }
+    if (status === 409 && e.details && typeof e.details === "object" && !Array.isArray(e.details)) {
+      const details = e.details as { errorCode?: unknown; agents?: unknown };
+      if (
+        typeof details.errorCode === "string" &&
+        (ACCOUNT_REMOVAL_ERROR_CODES as readonly string[]).includes(details.errorCode)
+      ) {
+        const extra = Array.isArray(details.agents) ? { agents: details.agents } : undefined;
+        return fail(409, e.message, details.errorCode as AccountRemovalErrorCode, extra);
+      }
+    }
+    if (status === 409 && e.message.startsWith("opencode_not_installed: ")) {
+      return fail(
+        409,
+        e.message.slice("opencode_not_installed: ".length),
+        "opencode_not_installed",
+      );
+    }
+    if (status === 400) {
+      if (e.message.startsWith("model_refused: ")) {
+        return fail(400, e.message.slice("model_refused: ".length), "model_refused");
+      }
+      if (e.message.startsWith("effort_unsupported: ")) {
+        return fail(400, e.message.slice("effort_unsupported: ".length), "effort_unsupported");
+      }
+    }
+    const providerLimitReset = extractProviderLimitReset(e.message);
+    if (providerLimitReset) {
+      const remainingMs = providerLimitReset.resetUnixMs - Date.now();
+      const headers = remainingMs > 0
+        ? { "Retry-After": String(Math.max(1, Math.ceil(remainingMs / 1000))) }
+        : undefined;
+      return fail(status, e.message, undefined, providerLimitReset, headers);
+    }
+    const providerAuth = extractProviderAuthReason(e.message);
+    if (providerAuth) {
+      return fail(status, e.message, providerAuth.code, {
+        authReason: providerAuth.authReason,
+        userMessage: providerAuth.userMessage,
+      });
+    }
     // Pass the command/gateway user-facing message through; never a stack.
     return fail(status, e.message);
   }
@@ -666,6 +779,39 @@ function mapError(e: unknown): ApiResponse {
   }
   // Unknown/unexpected → 500 with a generic message (no internals, no stack).
   return fail(500, "internal error");
+}
+
+function extractProviderLimitReset(
+  message: string,
+): { resetUnixMs: number; resetAt: string } | null {
+  const match = /\bprovider limit for [^\n]+;\s*reset_at_ms=(\d+)\b/.exec(message);
+  if (!match) return null;
+  const resetUnixMs = Number(match[1]);
+  if (!Number.isSafeInteger(resetUnixMs) || resetUnixMs <= 0) return null;
+  const date = new Date(resetUnixMs);
+  if (Number.isNaN(date.getTime())) return null;
+  return { resetUnixMs, resetAt: date.toISOString() };
+}
+
+function extractProviderAuthReason(
+  message: string,
+): {
+  code: "provider_key_expired" | "provider_no_credit" | "provider_invalid_key";
+  authReason: "expired" | "no_credit" | "invalid_key";
+  userMessage: string;
+} | null {
+  const match = /\(([^()\n]+);\s*auth_reason=(expired|no_credit|invalid_key)\)/.exec(message);
+  if (!match) return null;
+  const userMessage = (match[1] ?? "").trim();
+  const authReason = match[2] as "expired" | "no_credit" | "invalid_key";
+  if (!userMessage) return null;
+  const code =
+    authReason === "expired"
+      ? "provider_key_expired"
+      : authReason === "no_credit"
+        ? "provider_no_credit"
+        : "provider_invalid_key";
+  return { code, authReason, userMessage };
 }
 
 function sanitizeNumber(value: unknown, fallback = 0): number {

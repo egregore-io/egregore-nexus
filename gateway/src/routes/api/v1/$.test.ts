@@ -16,10 +16,12 @@ import type { CommandIntentSender, MessagePostSender } from "@server/api/http";
 import { AGENT_ATTACH_SCOPE, AGENT_LIFECYCLE_SCOPE } from "@server/auth/principal";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { Kind, Locality, Tier } from "@shared/types";
 // The chokepoint must expose a `makeDispatch` factory for DI; we test that.
 import { makeDispatch } from "./$";
 import { makeLoginHandler } from "../login";
+import * as requestIdentity from "@server/auth/requestIdentity";
 import { runWithSocketLocality } from "@server/auth/requestIdentity";
 import type { PeerLinkManager } from "@server/peer/manager";
 import { PeerRelay } from "@server/peer/relay";
@@ -68,7 +70,7 @@ it("preserves dotted bearer locality through the stored caller evidence", async 
     kind: Kind.Human,
     locality: Locality.External,
   });
-  expect((await db.execute("SELECT json_extract(metadata_json, '$.actor_kind') AS actor_kind FROM credentials WHERE kind = 'bearer'")).rows[0]?.actor_kind)
+  expect((await db.execute("SELECT json_extract(metadata_json, '$.actor_kind') AS actor_kind FROM gateway_credentials WHERE kind = 'bearer'")).rows[0]?.actor_kind)
     .toBe("external.human");
   db.close();
 });
@@ -124,6 +126,7 @@ async function makeCommandDb(): Promise<Client> {
 async function makeCanonicalDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   return db;
 }
 
@@ -505,10 +508,19 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       now: () => Date.now(),
     });
 
+    const ipcCalls: Array<{ kind: string; request: unknown; caller: unknown; options: unknown }> = [];
     const dispatch = makeDispatch({
       db: async () => db,
-      commandIngressDb: () => commandDb,
-      commandIngress: { pollIntervalMs: 1, timeoutMs: 500 },
+      commandIngress: {
+        daemonBootId: async () => "boot_v1_chokepoint",
+        daemonCommand: async (kind, request, caller, options) => {
+          ipcCalls.push({ kind, request, caller, options });
+          if (kind === "identity.register") {
+            return { sessionId: "sess_mock_chokepoint", agentId: "a_alice" };
+          }
+          return { messageId: "m_v1", fanout: 1 };
+        },
+      },
     });
 
     // POST /api/v1/messages is the real send route in the router's route table.
@@ -523,31 +535,33 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "hello" }),
     });
 
-    const pending = dispatch(req);
-    const row = await waitForCommand(commandDb);
-    await completeCommand(commandDb, String(row.command_id));
-    const res = await pending;
+    const res = await dispatch(req);
 
     expect(res.status).toBe(201);
     expect(spawn).not.toHaveBeenCalled();
-    expect(row).toMatchObject({
+    const sendCall = ipcCalls.find((c) => c.kind === "message.post.send");
+    expect(sendCall).toBeDefined();
+    expect(sendCall).toMatchObject({
       kind: "message.post.send",
-      status: "pending",
-      project: "default",
-      caller_name: "alice",
-      caller_session_id: "sess_mock_chokepoint",
-      caller_agent_id: null,
-      caller_runtime_id: "sess_mock_chokepoint",
-      caller_kind: "local.human",
-      caller_tier: "admin",
-      idempotency_key: "web:post:backend:client-1",
+      caller: {
+        project: "default",
+        name: "alice",
+        sessionId: "sess_mock_chokepoint",
+        runtimeId: "sess_mock_chokepoint",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
+      options: {
+        idempotencyKey: "web:post:backend:client-1",
+      },
     });
-    // T-1234: intents carry the hashed session handle, never the plaintext key.
-    const human = await db.execute({ sql: "SELECT client_key FROM human_user WHERE name = ?", args: ["alice"] });
+    expect(sendCall?.caller).not.toHaveProperty("agentId");
+    const human = await db.execute({ sql: "SELECT client_key FROM gateway_human_user WHERE name = ?", args: ["alice"] });
     const aliceKey = String(human.rows[0]?.client_key);
     expect(aliceKey).toMatch(/^id_/);
-    expect(row.caller_client_key).toBe(hashClientKey(aliceKey));
-    expect(JSON.parse(String(row.request_json))).toEqual({
+    expect((sendCall?.caller as { clientKey?: string }).clientKey).toBe(aliceKey);
+    expect(sendCall?.request).toEqual({
       to: { verb: "post", thread: "backend" },
       body: "hello",
       idempotencyKey: "web:post:backend:client-1",
@@ -638,13 +652,13 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("authorizes a stable agent-session path by owner agent id and returns its canonical binding", async () => {
     const canonicalDb = await makeCanonicalDb();
-    await canonicalDb.batch([
-      `INSERT INTO identities VALUES
-        ('a_target','current-target','old-owner-name','agent','agent',
-         '{"ownerAgentId":"a_owner"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_target','a_target','s_target','codex','headless',NULL,NULL,NULL,'online',2)`,
-    ], "write");
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_target", name: "current-target", owner: "old-owner-name", role: "agent", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_owner"}',
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headless", status: "online", updatedAt: 2,
+    });
     let idSeq = 0;
     const issued = await issueBearerToken(
       {
@@ -688,13 +702,13 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("warms the exact stable agent when an authorized canonical session lane reconnects", async () => {
     const canonicalDb = await makeCanonicalDb();
-    await canonicalDb.batch([
-      `INSERT INTO identities VALUES
-        ('a_target','current-target','old-owner-name','agent','agent',
-         '{"ownerAgentId":"a_owner"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_target','a_target','s_target','codex','headless',NULL,NULL,NULL,'offline',2)`,
-    ], "write");
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_target", name: "current-target", owner: "old-owner-name", role: "agent", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_owner"}',
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headless", status: "offline", updatedAt: 2,
+    });
     const submit = vi.fn(async () => ({ warmed: true }));
     const commands: CommandIntentSender = {
       submit: submit as CommandIntentSender["submit"],
@@ -725,13 +739,13 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("does not let a mutable owner-name match override a different stable owner id", async () => {
     const canonicalDb = await makeCanonicalDb();
-    await canonicalDb.batch([
-      `INSERT INTO identities VALUES
-        ('a_target','current-target','old-owner-name','agent','agent',
-         '{"ownerAgentId":"a_owner"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_target','a_target','s_target','codex','headless',NULL,NULL,NULL,'online',2)`,
-    ], "write");
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_target", name: "current-target", owner: "old-owner-name", role: "agent", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_owner"}',
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headless", status: "online", updatedAt: 2,
+    });
     let idSeq = 0;
     const issued = await issueBearerToken(
       {
@@ -780,30 +794,25 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("authorizes stable delegated access from the canonical Gateway grant snapshot", async () => {
     const canonicalDb = await makeCanonicalDb();
-    await canonicalDb.batch([
-      {
-        sql: `INSERT INTO identities VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          "a_target",
-          "current-target",
-          "owner",
-          "agent",
-          "agent",
-          JSON.stringify({
-            ownerAgentId: "a_owner",
-            accessGrants: [{
-              principalName: "old-delegate-name",
-              principalAgentId: "a_delegate",
-              principalProject: "stale-project",
-              role: "viewer",
-            }],
-          }),
-          1,
-        ],
-      },
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_target','a_target','s_target','codex','headless',NULL,NULL,NULL,'online',2)`,
-    ], "write");
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_target",
+      name: "current-target",
+      owner: "owner",
+      role: "agent",
+      tier: "agent",
+      metadataJson: JSON.stringify({
+        ownerAgentId: "a_owner",
+        accessGrants: [{
+          principalName: "old-delegate-name",
+          principalAgentId: "a_delegate",
+          principalProject: "stale-project",
+          role: "viewer",
+        }],
+      }),
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headless", status: "online", updatedAt: 2,
+    });
     let idSeq = 0;
     const issued = await issueBearerToken(
       {
@@ -845,16 +854,20 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("authorizes the exact session id before a newer colliding runtime alias", async () => {
     const canonicalDb = await makeCanonicalDb();
-    await canonicalDb.batch([
-      `INSERT INTO identities VALUES
-        ('a_exact_target','exact-target','old-owner','agent','agent',
-         '{"ownerAgentId":"a_owner"}',1),
-        ('a_runtime_alias','runtime-alias','alias-owner','agent','agent',
-         '{"ownerAgentId":"a_intruder"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_exact','a_exact_target','s_collision','codex','headless',NULL,NULL,NULL,'online',2),
-        ('s_collision','a_runtime_alias','s_alias','claude','headless',NULL,NULL,NULL,'online',99)`,
-    ], "write");
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_exact_target", name: "exact-target", owner: "old-owner", role: "agent", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_owner"}',
+    });
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_runtime_alias", name: "runtime-alias", owner: "alias-owner", role: "agent", tier: "agent",
+      metadataJson: '{"ownerAgentId":"a_intruder"}',
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "r_exact", agentId: "a_exact_target", sessionId: "s_collision", harness: "codex", mode: "headless", status: "online", updatedAt: 2,
+    });
+    await seedTestRuntime(canonicalDb, {
+      runtimeId: "s_collision", agentId: "a_runtime_alias", sessionId: "s_alias", harness: "claude", mode: "headless", status: "online", updatedAt: 99,
+    });
     let idSeq = 0;
     const issued = await issueBearerToken(
       {
@@ -1133,10 +1146,15 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
   });
 
   it("refuses unauthenticated or stale-cookie local-mode message sends (401) and authenticates direct loopback x-nexus-operator-token", async () => {
+    const ipcCalls: Array<{ kind: string; caller: unknown }> = [];
     const dispatch = makeDispatch({
       db: async () => db,
-      commandIngressDb: () => commandDb,
-      commandIngress: { pollIntervalMs: 1, timeoutMs: 500 },
+      commandIngress: {
+        daemonCommand: async (kind, _request, caller) => {
+          ipcCalls.push({ kind, caller });
+          return { messageId: "m_local", fanout: 1 };
+        },
+      },
       authMode: "local",
       verifyLocalOperatorToken: async (tok) => tok === "nx_op_msg_test",
     });
@@ -1167,23 +1185,24 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "local hello" }),
     });
 
-    const pending = dispatch(req);
-    const row = await waitForCommand(commandDb);
-    await completeCommand(commandDb, String(row.command_id));
-    const res = await pending;
+    const res = await dispatch(req);
     const local = localOperatorCaller();
 
     expect(res.status).toBe(201);
-    expect(row).toMatchObject({
+    expect(ipcCalls).toHaveLength(1);
+    expect(ipcCalls[0]).toMatchObject({
       kind: "message.post.send",
-      project: "default",
-      caller_name: local.name,
-      caller_session_id: "local-operator",
-      caller_runtime_id: "local-operator",
-      caller_client_key: null,
-      caller_kind: "local.human",
-      caller_tier: "admin",
+      caller: {
+        project: "default",
+        name: local.name,
+        sessionId: "local-operator",
+        runtimeId: "local-operator",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
     });
+    expect(ipcCalls[0]?.caller).not.toHaveProperty("clientKey");
   });
 
   it("remote mode requires login even when request headers claim localhost", async () => {
@@ -1935,16 +1954,11 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
   });
 
   it("forwards ETag header on agent metadata 200 and 412 responses", async () => {
-    const canonicalDb = createClient({ url: ":memory:" });
-    const { migrateGatewayStore } = await import("@server/store/migrations");
-    await migrateGatewayStore(canonicalDb);
-    await canonicalDb.execute({
-      sql: "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      args: ["a_alpha", "alpha", null, "agent", "agent", JSON.stringify({ kind: "local.agent" }), 1],
-    });
-    await canonicalDb.execute({
-      sql: "INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES (?, ?, ?, ?)",
-      args: ["a_alpha", JSON.stringify({ lens: { jobRole: "qa" } }), 2, 1],
+    const canonicalDb = await makeCanonicalDb();
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_alpha", name: "alpha", tier: "agent",
+      metadataJson: JSON.stringify({ lens: { jobRole: "qa" } }),
+      revision: 2,
     });
 
     const dispatch = makeDispatch({
@@ -2197,7 +2211,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
           },
           scopes: ["admin:*"],
         },
-        { db, now: () => 2_000_000 },
+        { db, now: () => Date.now() },
       );
       const externalRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
@@ -2221,7 +2235,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
           },
           scopes: ["admin:*"],
         },
-        { db, now: () => 2_000_000 },
+        { db, now: () => Date.now() },
       );
       const agentRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
@@ -2422,7 +2436,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
           },
           scopes: ["admin:*"],
         },
-        { db, now: () => 2_000_000 },
+        { db, now: () => Date.now() },
       );
       const externalRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
@@ -2446,7 +2460,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
           },
           scopes: ["admin:*"],
         },
-        { db, now: () => 2_000_000 },
+        { db, now: () => Date.now() },
       );
       const agentRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
@@ -2468,4 +2482,199 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       canonicalDb.close();
     }
   });
+
+  it("refuses Kind.Agent callers without agentId across all five permissions and proxy control routes", async () => {
+    const db = await makeDb();
+    const canonicalDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(canonicalDb);
+    await applyGatewayDurableTestSchema(canonicalDb);
+    try {
+      const agentBearer = await issueBearerToken(
+        {
+          actor: {
+            name: "agent-without-id",
+            project: "default",
+            kind: Kind.Agent,
+            locality: Locality.Local,
+            tier: Tier.Admin,
+            scopes: ["admin:*"],
+          },
+          scopes: ["admin:*"],
+        },
+        { db, now: () => Date.now() },
+      );
+
+      const dispatch = makeDispatch({
+        db: async () => db as never,
+        canonicalDb: async () => canonicalDb,
+        authMode: "remote",
+        daemonQuery: vi.fn(async () => ({
+          entity: "agent",
+          id: "a_target",
+          metadata: { autoApprovePermissions: true, proxyEnabled: true },
+          revision: 1,
+        })) as never,
+        commands: {
+          submit: vi.fn(async () => ({ entity: "agent", id: "a_target", revision: 2 })),
+        } as never,
+        hookDecisions: {
+          isLive: () => true,
+          listAllOpen: () => [],
+          list: async () => [],
+          subscribe: () => () => undefined,
+          respond: async () => ({ status: 200, body: { ok: true } }),
+          close: () => undefined,
+        },
+      });
+
+      const cases: Array<[string, string, string | undefined, string?]> = [
+        ["GET", "/api/v1/permissions", undefined, "agents cannot read global pending permissions"],
+        ["GET", "/api/v1/agents/a_target/permissions/auto-approve", undefined],
+        ["PUT", "/api/v1/agents/a_target/permissions/auto-approve", JSON.stringify({ enabled: false })],
+        ["GET", "/api/v1/agents/a_target/proxy", undefined],
+        ["PUT", "/api/v1/agents/a_target/proxy", JSON.stringify({ enabled: false })],
+      ];
+
+      for (const [method, path, body, expectedMessage] of cases) {
+        const res = await runWithSocketLocality(
+          { remoteAddress: "127.0.0.1", forwarded: false },
+          () =>
+            dispatch(
+              new Request(`http://127.0.0.1:4100${path}`, {
+                method,
+                headers: {
+                  authorization: `Bearer ${agentBearer.accessToken}`,
+                  ...(body ? { "content-type": "application/json" } : {}),
+                },
+                ...(body ? { body } : {}),
+              }),
+            ),
+        );
+        expect(res.status, `${method} ${path} must reject Kind.Agent without agentId`).toBe(403);
+        if (expectedMessage) {
+          const jsonBody = (await res.json()) as { error?: { message?: string } };
+          expect(jsonBody.error?.message).toBe(expectedMessage);
+        }
+      }
+    } finally {
+      canonicalDb.close();
+    }
+  });
+
+  const deviceBackedAgentCases: Array<{
+    label: string;
+    method: string;
+    path: string;
+    body?: string;
+    expectedMessage: string;
+  }> = [
+    {
+      label: "GET auto-approve refuses Kind.Agent without agentId even with devicePrincipal read access",
+      method: "GET",
+      path: "/api/v1/agents/a_target/permissions/auto-approve",
+      expectedMessage: "cannot read agent auto-approve setting",
+    },
+    {
+      label: "PUT auto-approve refuses Kind.Agent without agentId even with devicePrincipal operate access",
+      method: "PUT",
+      path: "/api/v1/agents/a_target/permissions/auto-approve",
+      body: JSON.stringify({ enabled: false }),
+      expectedMessage: "only operator may toggle auto-approve permissions",
+    },
+    // Defense-in-depth redundancy note for GET/PUT /api/v1/agents/:agentId/proxy:
+    // - With devicePrincipal: rejected earlier by devices/auth.ts route allowlist
+    //   (`owner device is not permitted to read/invoke ...`).
+    // - Without devicePrincipal: rejected by isOperatorControlCaller in
+    //   permissions/authorize.ts (isPrivilegedAgent requires agentId, and kind !== Human).
+    // The `|| apiReq.caller.kind === Kind.Agent` checks in those two handlers therefore
+    // cannot change the HTTP outcome on their own unless the device route allowlist opens
+    // proxy routes. These tests pin the active upstream refusal.
+    {
+      label: "GET proxy refuses Kind.Agent without agentId when devicePrincipal is present",
+      method: "GET",
+      path: "/api/v1/agents/a_target/proxy",
+      expectedMessage: "owner device is not permitted to read /api/v1/agents/a_target/proxy",
+    },
+    {
+      label: "PUT proxy refuses Kind.Agent without agentId when devicePrincipal is present",
+      method: "PUT",
+      path: "/api/v1/agents/a_target/proxy",
+      body: JSON.stringify({ enabled: false }),
+      expectedMessage: "owner device is not permitted to invoke PUT /api/v1/agents/a_target/proxy",
+    },
+  ];
+
+  for (const tc of deviceBackedAgentCases) {
+    it(tc.label, async () => {
+      const canonicalDb = createClient({ url: ":memory:" });
+      await applyGatewayDurableTestSchema(canonicalDb);
+      const spy = vi.spyOn(requestIdentity, "resolveGatewayCaller").mockResolvedValue({
+        caller: {
+          name: "agent-without-id",
+          project: "default",
+          kind: Kind.Agent,
+          locality: Locality.Local,
+          tier: Tier.Admin,
+          scopes: ["admin:*"],
+          devicePrincipal: {
+            deviceId: "dev_probe",
+            sessionId: "ds_probe",
+            keyEpoch: 1,
+            policyRevision: 1,
+            grantRevision: 1,
+            scopes: new Set(["read", "operate"]),
+            resources: {
+              agentIds: ["a_target"],
+              denyAgentIds: [],
+              threadIds: [],
+              denyThreadIds: [],
+              projectIds: [],
+            },
+            operateExpiresAt: null,
+          },
+        },
+      } as never);
+      try {
+        const dispatch = makeDispatch({
+          db: async () => db as never,
+          canonicalDb: async () => canonicalDb,
+          authMode: "remote",
+          daemonQuery: vi.fn(async () => ({
+            entity: "agent",
+            id: "a_target",
+            metadata: { autoApprovePermissions: true, proxyEnabled: true },
+            revision: 1,
+          })) as never,
+          commands: {
+            submit: vi.fn(async () => ({ entity: "agent", id: "a_target", revision: 2 })),
+          } as never,
+          hookDecisions: {
+            isLive: () => true,
+            listAllOpen: () => [],
+            list: async () => [],
+            subscribe: () => () => undefined,
+            respond: async () => ({ status: 200, body: { ok: true } }),
+            close: () => undefined,
+          },
+        });
+        const res = await runWithSocketLocality(
+          { remoteAddress: "127.0.0.1", forwarded: false },
+          () =>
+            dispatch(
+              new Request(`http://127.0.0.1:4100${tc.path}`, {
+                method: tc.method,
+                headers: tc.body ? { "content-type": "application/json" } : {},
+                ...(tc.body ? { body: tc.body } : {}),
+              }),
+            ),
+        );
+        expect(res.status).toBe(403);
+        const jsonBody = (await res.json()) as { error?: { message?: string } };
+        expect(jsonBody.error?.message).toBe(tc.expectedMessage);
+      } finally {
+        spy.mockRestore();
+        canonicalDb.close();
+      }
+    });
+  }
 });

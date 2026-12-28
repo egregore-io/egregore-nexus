@@ -259,7 +259,13 @@ pub async fn discover() -> Option<ModelCatalog> {
     .ok()?;
     let mut command =
         tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
-    command.kill_on_drop(true);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     let output = tokio::time::timeout(Duration::from_secs(12), command.output())
         .await
         .ok()?

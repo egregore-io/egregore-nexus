@@ -2,11 +2,15 @@
 
 [← Nexus docs](README.md)
 
-Nexus Gateway can run local programs at the canonical message boundary. A hook receives one
-versioned JSON document on standard input and must return one JSON object on standard output. The
-same protocol works with shell scripts, JavaScript, Python, or a native executable.
+There are two ways to listen. Hook files are local programs that Nexus Gateway runs; they are
+described first. Plugins name their hooks in their manifest and are told by Nexus itself, also
+while the Gateway is off; see [Hooks for plugins](#hooks-for-plugins).
 
-Nexus exposes three events:
+A hook file receives one versioned JSON document on standard input and must return one JSON object
+on standard output. The same protocol works with shell scripts, JavaScript, Python, or a native
+executable.
+
+Hook files have three events:
 
 - `before_send` runs before Nexus accepts a new logical message. It may change message text,
   summary, mentions, developer metadata, or delivery timing, and it may reject the send.
@@ -20,8 +24,8 @@ Nexus exposes three events:
 > `protocol.surfaces.hooks`. Its `events` list is generated from the same registry that validates
 > hook manifests, so clients should not infer support from documentation or version strings.
 
-Hooks are a Gateway feature. The daemon never loads developer code, and token deltas, model-text
-streams, tool events, and terminal bytes do not enter this hook pipeline.
+The Gateway runs hook files, the daemon does not. Token deltas, model-text streams, and terminal
+bytes do not enter this hook pipeline.
 
 ## Quick start
 
@@ -209,6 +213,8 @@ An `after_receipt` invocation also contains:
 }
 ```
 
+When the message is a reply, `message.answers` lists the IDs of the messages it answers.
+
 Its result may contain only `{ "metadata": { ... } }`. Logs belong on standard error. Empty,
 extra, or malformed standard output, unknown fields, forbidden mutations, non-zero exit, timeout,
 and resource-limit violations are hook failures.
@@ -296,11 +302,141 @@ public key. Administrative callers see local paths and stored results; other aut
 receive a redacted view. The signature attests to the declared entry artifact and execution tuple,
 not to transitive files or programs loaded by that artifact.
 
-## Supported surface
+## Hooks for plugins
+
+A plugin lists its hooks in `nexus-plugin.json`, in a field of their own next to `provides`:
+
+```json
+"requires": { "minNexusVersion": "0.3.2" },
+"hooks": [
+  { "hook": "message.accepted", "rpc": "messages", "transport": "worker", "timeoutMs": 5000 }
+]
+```
+
+Nexus calls the plugin's program with `rpc` as the method, in the same way as for `provides`.
+`timeoutMs` counts up to 10 seconds. These hooks only tell what has already happened: nothing waits
+for the answer, and the answer changes nothing. An answer means that the plugin has what it was told,
+unless it is an error or says `"isError": true` or `"allow": false`. After that or no answer in time the same is told again, up to six times within
+about a minute and a half, and then once there is something new or the plugin or Nexus starts again.
+
+A plugin does one thing at a time in its worker, so a long answer to a hook also holds up its tools.
+
+### `message.accepted`
+
+Told once Nexus has accepted a message, in order, up to 32 messages in one call:
+
+```json
+{
+  "messages": [{
+    "messageId": "m_...",
+    "scope": "dm",
+    "from": { "id": "a_...", "kind": "agent" },
+    "to": { "ids": ["h_..."], "threadId": null, "topic": null },
+    "answers": ["m_..."],
+    "summary": null,
+    "body": "yes",
+    "autoReply": false,
+    "createdAt": 1798106901723
+  }]
+}
+```
+
+- `from` and `to` are the IDs Nexus found itself, never what a sender claims. IDs that start with
+  `h_` are people, `a_` are agents. A person who has never used this Nexus has no ID yet; `to.ids` is
+  then empty.
+- `answers` holds the messages this one replies to, at most the newest 1024. It is empty when nothing
+  says so.
+- A message is written down for each listener together with its acceptance and stays there until the
+  plugin has it, also over a restart. If Nexus or the plugin stops after the plugin has acted and
+  before that is noted, the message comes again with the same `messageId`. Do the work once by that ID.
+- Told are messages of agents on this computer and of the person at it. Messages from other computers
+  and other people, and notifications, are not.
+- A plugin is not told of messages that its own running program, or a program started by it, sends
+  with the `nexus` command, with or without the Gateway. Nexus finds out itself whose program it is.
+  A program that calls the Gateway over HTTP on its own is not recognised. If Nexus does not answer
+  or does not know the program, for example because it no longer runs under the plugin, `nexus`
+  does not send with the Gateway running and says why.
+- Switching a plugin off forgets what was kept for it. Once the switch is reported as done, new
+  messages follow it. If something old cannot be cleared, switching on fails with the reason and the
+  plugin stays off.
+
+### `data.saved`
+
+Told when another plugin has saved something. Never what was saved: read it yourself, from the
+position you have.
+
+```json
+{ "changed": [
+  { "plugin": "shop", "names": ["shop_open_orders"] },
+  { "plugin": "journal", "names": [], "savedPosition": 42 }
+] }
+```
+
+- `names` are published tables and views (`storage.exports`) of the plugin that this plugin reads
+  (`storage.consumes`). A view counts as changed when a table behind it has changed. Changes to
+  tables that are not published are told to nobody.
+- `savedPosition` is for plugins that keep their data in a file of their own. Such a plugin puts
+  `"savedPosition": 42` into the `result` of an answer, a whole number that rises with every commit,
+  also when a repeated request has changed nothing. Plugins that name it in `dependencies` are told.
+- `"savedPosition": null` means that the plugin ended before it had answered. It may have saved
+  something, so read on from your position. This is told once until the plugin answers again.
+- At most one call is under way for each listener. What changes meanwhile comes together in the next,
+  with the last position.
+- At a start of Nexus or of a listener it is told of the published data it may read and of the
+  positions Nexus knows. Read again then: these notices are not kept.
+- Rows that Nexus removes itself when their retention ends are not reported.
+
+### Listening from another program
+
+A program of the person at this computer, or of a plugin, can listen without the Gateway, on the
+socket of Nexus (on Windows a named pipe) that `daemon-ipc-endpoint.json` in the Nexus home names. It
+sends one request in the usual form, a length in four bytes, highest first, and then JSON:
+
+```json
+{ "version": 1, "token": "...", "requestId": "1", "caller": { "...": "..." },
+  "call": { "mode": "query", "method": "events.subscribe", "params": { "events": ["data.saved"] } } }
+```
+
+`version` and `token` are in the same file. After the answer every event is one more frame:
+`{ "event": "data.saved", "data": { "changed": [...] } }`. The person hears of all plugins, a plugin's
+program of the same as the plugin's hook. Agents are refused. The first notice comes at once, further
+ones at most every 50 ms with all that is new by then. Subscribe first, then read, and do both
+again after a lost connection.
+
+### What the log shows
+
+Every call Nexus makes in a plugin and every request a plugin makes to Nexus leaves one line in the
+log of Nexus: the plugin, the hook or function, the IDs of the messages, how long it took, and how it
+ended (`done`, `refused`, `too slow`, `failed` or `stopped`), with the number of the attempt when the
+same is told again. The text of a message, keys and the words of an error are not in it. Neither is
+anything a plugin writes into a request, unless it has the form of an ID; a refused request for
+something that plugins do not use is called `other`.
+
+```sh
+nexus logs --search m_...        # one message through all plugins that heard of it
+```
+
+What a plugin writes to its standard error output goes into the event log as it is, line by line, and
+stays there for as long as other `info` lines, three days by default. It is not in `daemon.log`. Of a
+line longer than 16 KiB the rest is left out.
+
+```sh
+nexus logs --event plugin.worker.stderr --search my-plugin
+```
+
+### Hooks this Nexus does not know
+
+A plugin that names an unknown hook is not started, and `nexus plugins list` says which hook is
+missing. Other plugins are not affected. Versions before 0.3.2 pass over the `hooks` field and would
+run the plugin without its hooks, so set `requires.minNexusVersion`. Going back to such a version
+keeps the list of plugins readable. If that version then changes the list, the field is dropped from
+it; run `nexus plugins upgrade` for the plugin after returning to a newer Nexus.
+
+## Supported surface for hook files
 
 Local executables, the three message-boundary events (`before_send`, `after_receipt`, and
-`before_auto_reply`), and the three named delivery timing policies are the complete public hook
-surface. Additional events, HTTP callback runners, hook language SDKs, and programmable custom
+`before_auto_reply`), and the three named delivery timing policies are the complete public surface
+for hook files. Additional events, HTTP callback runners, hook language SDKs, and programmable custom
 timing policies are not supported.
 
 ## See also

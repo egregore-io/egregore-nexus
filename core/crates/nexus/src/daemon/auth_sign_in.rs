@@ -384,6 +384,13 @@ pub fn detect_sign_in_required(
         "re-authenticate",
         "unauthenticated",
         "invalid api key",
+        "key has expired",
+        "key expired",
+        "account has no credit",
+        "key is invalid",
+        "auth_reason=expired",
+        "auth_reason=no_credit",
+        "auth_reason=invalid_key",
         "401 unauthorized",
         "http 401",
     ]
@@ -401,7 +408,13 @@ pub fn detect_sign_in_required(
     // always surface the Lens sign-in URL (or vendor OAuth URL / device code).
     let command = String::new();
     let dedupe_key = sign_in_dedupe_key(harness, account_ref, session_id);
-    let reason = format_sign_in_reason(None, harness, account_ref);
+    let reason = nexus_agent::adapter::provider_limit::classify_clear_auth_reason(body)
+        .and_then(|clear| {
+            nexus_contracts::HarnessId::new(canonical_sign_in_harness(harness))
+                .ok()
+                .map(|hid| clear.user_message(&hid))
+        })
+        .unwrap_or_else(|| format_sign_in_reason(None, harness, account_ref));
 
     Some(SignInRequirement {
         harness: harness.to_string(),
@@ -906,7 +919,9 @@ async fn report_sign_in_required_with_account_label(
             req.account_ref.as_deref(),
         ));
     }
-    req.reason = format_sign_in_reason(req.agent_name.as_deref(), &req.harness, display_account);
+    if nexus_agent::adapter::provider_limit::classify_clear_auth_reason(&req.reason).is_none() {
+        req.reason = format_sign_in_reason(req.agent_name.as_deref(), &req.harness, display_account);
+    }
 
     // Always requeue the interrupted user prompt (even if sign-in card is already open for this
     // session) so subsequent sends while revoked are never dropped.
@@ -1109,12 +1124,165 @@ pub async fn clear_sign_in_if_active(state: &AppState, session_id: &SessionId, r
     true
 }
 
-/// Raise a Needs-you sign-in requirement from an account probe failure.
+async fn known_agent_session_ids(
+    store: &nexus_store::Store,
+    agent_id: &str,
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let mut collect = |mut rows: libsql::Rows| async move {
+        let mut out = Vec::new();
+        while let Ok(Some(row)) = rows.next().await {
+            if let Ok(id) = row.get::<String>(0) {
+                if !id.is_empty() {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    };
+
+    if let Ok(rows) = store
+        .conn
+        .query(
+            "SELECT session_id FROM sessions WHERE agent_id = ?1",
+            libsql::params![agent_id],
+        )
+        .await
+    {
+        ids.extend(collect(rows).await);
+    }
+    for sql in [
+        "SELECT runtime_id FROM agent_runtimes WHERE agent_id = ?1",
+        "SELECT runtime_id FROM identity_sessions WHERE agent_id = ?1",
+        "SELECT active_session_id FROM session_bindings WHERE agent_id = ?1 AND active_session_id IS NOT NULL",
+    ] {
+        if let Ok(rows) = store
+            .identity_conn()
+            .query(sql, libsql::params![agent_id])
+            .await
+        {
+            ids.extend(collect(rows).await);
+        }
+    }
+    ids
+}
+
+async fn agent_has_waiting_work(
+    store: &nexus_store::Store,
+    agent_id: &str,
+    agent_name: Option<&str>,
+) -> bool {
+    if let Ok(mut rows) = store
+        .conn
+        .query(
+            "SELECT 1 FROM in_flight \
+             WHERE (recipient_agent_id = ?1 \
+                    OR recipient_session IN (SELECT session_id FROM sessions WHERE agent_id = ?1)) \
+               AND state IN ('pending', 'notified', 'injecting', 'error') \
+             LIMIT 1",
+            libsql::params![agent_id],
+        )
+        .await
+    {
+        if matches!(rows.next().await, Ok(Some(_))) {
+            return true;
+        }
+    }
+
+    if let Ok(mut rows) = store
+        .identity_conn()
+        .query(
+            "SELECT 1 FROM delivery_obligations \
+             WHERE recipient_agent_id = ?1 \
+               AND state IN ('pending', 'notified', 'injecting', 'error') \
+             LIMIT 1",
+            libsql::params![agent_id],
+        )
+        .await
+    {
+        if matches!(rows.next().await, Ok(Some(_))) {
+            return true;
+        }
+    }
+
+    if let Ok(mut rows) = store
+        .identity_conn()
+        .query(
+            "SELECT 1 FROM command_intents \
+             WHERE status IN ('pending', 'claimed') \
+               AND kind IN ('harness.prompt', 'harness.steer', 'harness.launch', 'harness.revive', 'admin.spawn') \
+               AND json_valid(request_json) \
+               AND (json_extract(request_json, '$.agentId') = ?1 \
+                    OR (?2 IS NOT NULL AND json_extract(request_json, '$.agentId') IS NULL \
+                        AND json_extract(request_json, '$.name') = ?2)) \
+             LIMIT 1",
+            libsql::params![agent_id, agent_name],
+        )
+        .await
+    {
+        if matches!(rows.next().await, Ok(Some(_))) {
+            return true;
+        }
+    }
+
+    let session_ids = known_agent_session_ids(store, agent_id).await;
+    if session_ids.is_empty() {
+        return false;
+    }
+
+    if let Ok(mut rows) = store
+        .conn
+        .query(
+            "SELECT DISTINCT recipient_session FROM in_flight \
+             WHERE recipient_session IS NOT NULL \
+               AND state IN ('pending', 'notified', 'injecting', 'error')",
+            (),
+        )
+        .await
+    {
+        while let Ok(Some(row)) = rows.next().await {
+            if let Ok(sid) = row.get::<String>(0) {
+                if session_ids.contains(&sid) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut rows) = store
+        .identity_conn()
+        .query(
+            "SELECT json_extract(request_json, '$.sessionId'), \
+                    json_extract(request_json, '$.expectedSessionId') \
+             FROM command_intents \
+             WHERE status IN ('pending', 'claimed') \
+               AND kind IN ('harness.prompt', 'harness.steer', 'harness.launch', 'harness.revive', 'admin.spawn') \
+               AND json_valid(request_json)",
+            (),
+        )
+        .await
+    {
+        while let Ok(Some(row)) = rows.next().await {
+            for col in [0, 1] {
+                if let Ok(Some(sid)) = row.get::<Option<String>>(col) {
+                    if session_ids.contains(&sid) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+/// Apply an account-level auth probe failure across all bound sessions for `(harness, account_id)`.
 ///
-/// Emits NO Needs-you card when zero agents are attached to `(harness, account_id)` (unattached
-/// signed-out accounts are shown in Accounts only). When one or more agents are attached, marks
-/// all live bound sessions as `needs_setup`, emits `WsEvent::AgentUpdate`, and forwards one
-/// deduped system-attributed Needs-you `sign_in` card naming the account label and harness.
+/// Raises a Needs-you sign-in card only when a running agent, or a message/launch waiting for a
+/// bound agent, is actually stopped by this account; otherwise the account stays quietly marked in
+/// Accounts with zero Needs-you card. When one or more bound sessions are live, marks them
+/// `needs_setup`, emits `WsEvent::AgentUpdate`, and forwards one deduped system-attributed
+/// Needs-you `sign_in` card naming the account label and harness.
 pub async fn report_sign_in_for_account(
     state: &AppState,
     harness: &str,
@@ -1196,16 +1364,36 @@ pub async fn report_sign_in_for_account(
 
     if affected.is_empty() {
         let agents_repo = nexus_store::repos::Agents::new(&state.store);
-        let mut attached_agents = Vec::new();
+        let mut blocked_agents = Vec::new();
+        let mut any_waiting = false;
         for binding in &matching_bindings {
-            if let Ok(Some(agent)) = agents_repo.find_by_id(&binding.agent_id).await {
-                if let Some(name) = agent.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    attached_agents.push(name.to_string());
+            let agent_name = agents_repo
+                .find_by_id(&binding.agent_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|agent| {
+                    agent
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+            if agent_has_waiting_work(&state.store, &binding.agent_id, agent_name.as_deref()).await {
+                any_waiting = true;
+                if let Some(name) = agent_name {
+                    blocked_agents.push(name);
                 }
             }
         }
-        attached_agents.sort();
-        attached_agents.dedup();
+        // Only raise a Needs-you card when a running agent or waiting work is actually blocked
+        // by this account; idle stopped agents leave the account quietly marked in Accounts.
+        if !any_waiting {
+            return affected;
+        }
+        blocked_agents.sort();
+        blocked_agents.dedup();
         let placeholder_sid = SessionId(String::new());
         let dedupe_key = sign_in_dedupe_key(&canonical, Some(account_id), &placeholder_sid);
         let fallback_req = SignInRequirement {
@@ -1223,7 +1411,7 @@ pub async fn report_sign_in_for_account(
         spawn_lens_cli_attention(build_account_attention_request_args(
             &fallback_req,
             resolved_label.as_deref(),
-            &attached_agents,
+            &blocked_agents,
             &[],
         ));
     }

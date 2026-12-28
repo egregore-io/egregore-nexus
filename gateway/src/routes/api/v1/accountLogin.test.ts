@@ -14,6 +14,7 @@ import type { ApiDeps, ApiRequest, GatewayCallerIdentity } from "@server/api/htt
 import { createPluginAccountsProvider, type AccountsProviderPort, type AccountView } from "@server/accounts/provider";
 import {
   AccountLoginManager,
+  buildScrubbedLoginEnv,
   extractDeviceCode,
   extractSafeSignInUrl,
   sanitizeLoginError,
@@ -201,6 +202,7 @@ function makeFakeProvider(initialAccounts: AccountView[] = []) {
         authRevision: 1,
         lastVerifiedAt: null,
         attachedIdentities: [],
+        sameLoginAs: [],
         usage: { windows: [], stale: false },
       };
       accounts.set(id, acc);
@@ -314,6 +316,9 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
       "   \x1b[94mABCD-EFGHI\x1b[0m\n";
     expect(extractSafeSignInUrl(ansiCodexOutput)).toBe("https://auth.openai.com/codex/device");
     expect(extractDeviceCode(ansiCodexOutput)).toBe("ABCD-EFGHI");
+    expect(
+      extractDeviceCode("Open https://opencode.ai/console/device?user_code=WXYZ-9876 to authorize"),
+    ).toBe("WXYZ-9876");
     expect(sanitizeLoginError("\x1b[31merror:\x1b[0m failed login")).toBe("error: failed login");
 
     expect(validateProxyUrl("http://192.0.2.5:8080")).toBe("http://192.0.2.5:8080");
@@ -356,6 +361,7 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
         configDrifted: false,
         authRevision: 1,
         attachedIdentities: [],
+        sameLoginAs: [],
         usage: { windows: [], stale: false },
       },
       {
@@ -370,6 +376,7 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
         configDrifted: false,
         authRevision: 1,
         attachedIdentities: [],
+        sameLoginAs: [],
         usage: { windows: [], stale: false },
       },
     ]);
@@ -403,7 +410,7 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
     expect(emptyList.map((h) => h.harness)).toEqual(["claude", "codex", "hermes"]);
   });
 
-  it("drives headed browser login for Claude + agy, device_code + port-1455 fallback for Codex, and terminal mode for OpenCode", async () => {
+  it("drives headed browser login for Claude + agy, device_code for Codex + OpenCode, and terminal mode for Hermes", async () => {
     const binDir = fs.mkdtempSync(path.join(os.tmpdir(), "t1811-flows-"));
     cleanups.push(() => fs.rmSync(binDir, { recursive: true, force: true }));
 
@@ -412,7 +419,7 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
       binDir,
       "claude",
       `#!/bin/sh
-"$BROWSER" "https://claude.com/cai/oauth/authorize?client_id=test&state=xyz"
+"$BROWSER" "https://claude.com/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=xyz"
 echo "Opening browser..."
 sleep 0.25
 exit 0
@@ -450,7 +457,22 @@ exit 0
 `,
     );
 
-    const opencodeBin = makeExecutable(binDir, "opencode", "#!/bin/sh\nexit 0\n");
+    // Fake opencode: verifies exact non-interactive device-code args, emits verification URL
+    // with user_code query parameter, waits briefly for authorization, then exits 0.
+    const opencodeBin = makeExecutable(
+      binDir,
+      "opencode",
+      `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "login" ] && [ "$3" = "opencode" ] && [ "$4" = "--method" ] && [ "$5" = "device" ] && [ "$6" = "--standalone" ]; then
+  echo "Go to https://opencode.ai/console/device?user_code=WXYZ-9876"
+  sleep 0.25
+  exit 0
+fi
+echo "unexpected opencode args: $*" >&2
+exit 2
+`,
+    );
+    const hermesBin = makeExecutable(binDir, "hermes", "#!/bin/sh\nexit 0\n");
 
     const env: NodeJS.ProcessEnv = {
       PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
@@ -459,6 +481,7 @@ exit 0
       NEXUS_ACCOUNTS_CODEX_BIN: codexBin,
       NEXUS_ACCOUNTS_AGY_BIN: agyBin,
       NEXUS_ACCOUNTS_OPENCODE_BIN: opencodeBin,
+      NEXUS_ACCOUNTS_HERMES_BIN: hermesBin,
     };
 
     const fake = makeFakeProvider([]);
@@ -488,7 +511,9 @@ exit 0
     const cs = claudeStart.body as Record<string, unknown>;
     expect(cs.ok).toBe(true);
     expect(cs.mode).toBe("browser");
-    expect(cs.url).toBe("https://claude.com/cai/oauth/authorize?client_id=test&state=xyz");
+    expect(cs.url).toBe(
+      "https://claude.com/cai/oauth/authorize?client_id=test&redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=xyz",
+    );
     const claudeDone = await waitForState(deps, cs.loginId as string, "succeeded");
     expect((claudeDone.account as AccountView).expectedHandle).toBe("claude2@example.com");
     expect((claudeDone.account as AccountView).proxyUrl).toBe("http://192.0.2.5:8080");
@@ -525,7 +550,7 @@ exit 0
     const agyDone = await waitForState(deps, as.loginId as string, "succeeded");
     expect((agyDone.account as AccountView).expectedHandle).toBe("agy2@example.com");
 
-    // 4. OpenCode terminal mode -> detects activation when CLI completes!
+    // 4. OpenCode native device-code OAuth (`opencode auth login opencode --method device --standalone`)
     const ocStart = await handle(
       req("POST", "/api/v1/accounts/login/start", humanOperator, {
         harness: "opencode",
@@ -535,14 +560,30 @@ exit 0
     );
     expect(ocStart.status).toBe(200);
     const osBody = ocStart.body as Record<string, unknown>;
-    expect(osBody.mode).toBe("terminal");
-    expect(osBody.argv).toEqual(["nexus", "accounts", "signin", osBody.accountId]);
-    // Simulate `nexus accounts signin <accId>` completing in terminal tab
-    const ocAcc = fake.accounts.get(osBody.accountId as string)!;
-    ocAcc.status = "active";
-    ocAcc.authRevision += 1;
+    expect(osBody.harness).toBe("opencode");
+    expect(osBody.mode).toBe("device_code");
+    expect(osBody.url).toBe("https://opencode.ai/console/device?user_code=WXYZ-9876");
+    expect(osBody.userCode).toBe("WXYZ-9876");
     const ocDone = await waitForState(deps, osBody.loginId as string, "succeeded");
     expect((ocDone.account as AccountView).status).toBe("active");
+
+    // 5. Hermes terminal mode -> detects activation when CLI completes!
+    const hermesStart = await handle(
+      req("POST", "/api/v1/accounts/login/start", humanOperator, {
+        harness: "hermes",
+        label: "Hermes Work",
+      }),
+      deps,
+    );
+    expect(hermesStart.status).toBe(200);
+    const hsBody = hermesStart.body as Record<string, unknown>;
+    expect(hsBody.mode).toBe("terminal");
+    expect(hsBody.argv).toEqual(["nexus", "accounts", "signin", hsBody.accountId]);
+    const hermesAcc = fake.accounts.get(hsBody.accountId as string)!;
+    hermesAcc.status = "active";
+    hermesAcc.authRevision += 1;
+    const hermesDone = await waitForState(deps, hsBody.loginId as string, "succeeded");
+    expect((hermesDone.account as AccountView).status).toBe("active");
   });
 
   it("cancels running login, purges abandoned staged account, and enforces operator-only 403", async () => {
@@ -552,7 +593,7 @@ exit 0
       binDir,
       "claude",
       `#!/bin/sh
-"$BROWSER" "https://claude.ai/oauth/authorize?state=slow"
+"$BROWSER" "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=slow"
 sleep 30
 `,
     );
@@ -653,6 +694,7 @@ sleep 30
       configDrifted: false,
       authRevision: 1,
       attachedIdentities: [{ agentId: "agt_01WORK" }],
+      sameLoginAs: [],
       usage: { windows: [], stale: false },
     });
 
@@ -760,7 +802,7 @@ sleep 30
       "claude",
       `#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
-  "$BROWSER" "https://claude.ai/oauth/authorize?state=e2e-isolated"
+  "$BROWSER" "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&state=e2e-isolated"
   touch "$CLAUDE_CONFIG_DIR/signed-in.ok"
   sleep 0.2
   exit 0
@@ -887,5 +929,105 @@ exit 0
     expect(body.userCode).toBe("ABCD-EFGHI");
     const done = await waitForState(deps, body.loginId as string, "succeeded");
     expect((done.account as AccountView).expectedHandle).toBe("codex2@example.com");
+  });
+
+  it("preserves Windows OS/profile env vars and Unix XDG vars while honoring isolated overrides and scrubbing NEXUS_*", () => {
+    const basePrepared = {
+      account: {
+        id: "acc_OC1",
+        harness: "opencode",
+        label: "OpenCode",
+        profileMode: "host_default" as const,
+        expectedHandle: null,
+        status: "pending_signin" as const,
+        configVersion: 0,
+        configDrifted: false,
+        authRevision: 0,
+        attachedIdentities: [],
+        sameLoginAs: [],
+        usage: { windows: [], stale: false },
+      },
+      created: false,
+      profileMode: "host_default" as const,
+      hostHome: "C:\\Users\\Test User",
+      envOverrides: { NEXUS_SECRET: "must-not-leak" },
+      envUnset: [],
+    };
+
+    const winEnv = buildScrubbedLoginEnv({
+      sourceEnv: {
+        Path: "C:\\Windows\\System32;C:\\Users\\Test User\\AppData\\Roaming\\npm",
+        SystemRoot: "C:\\Windows",
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        TEMP: "C:\\Users\\Test User\\AppData\\Local\\Temp",
+        TMP: "C:\\Users\\Test User\\AppData\\Local\\Temp",
+        USERPROFILE: "C:\\Users\\Test User",
+        APPDATA: "C:\\Users\\Test User\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\Test User\\AppData\\Local",
+        HOMEDRIVE: "C:",
+        HOMEPATH: "\\Users\\Test User",
+        NEXUS_CLIENT_KEY: "secret-key",
+      },
+      harness: "opencode",
+      prepared: basePrepared,
+      shimDir: "C:\\Temp\\shim",
+      captureScript: "C:\\Temp\\shim\\capture.cmd",
+      platform: "win32",
+    });
+
+    expect(winEnv.PATH).toBe("C:\\Temp\\shim;C:\\Windows\\System32;C:\\Users\\Test User\\AppData\\Roaming\\npm");
+    expect(winEnv.SystemRoot).toBe("C:\\Windows");
+    expect(winEnv.ComSpec).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(winEnv.PATHEXT).toBe(".COM;.EXE;.BAT;.CMD");
+    expect(winEnv.TEMP).toBe("C:\\Users\\Test User\\AppData\\Local\\Temp");
+    expect(winEnv.TMP).toBe("C:\\Users\\Test User\\AppData\\Local\\Temp");
+    expect(winEnv.USERPROFILE).toBe("C:\\Users\\Test User");
+    expect(winEnv.APPDATA).toBe("C:\\Users\\Test User\\AppData\\Roaming");
+    expect(winEnv.LOCALAPPDATA).toBe("C:\\Users\\Test User\\AppData\\Local");
+    expect(winEnv.HOMEDRIVE).toBe("C:");
+    expect(winEnv.HOMEPATH).toBe("\\Users\\Test User");
+    expect(winEnv.NEXUS_CLIENT_KEY).toBeUndefined();
+    expect(winEnv.NEXUS_SECRET).toBeUndefined();
+
+    // Unix host-default preserves XDG_*; isolated override replaces XDG_DATA_HOME cleanly.
+    const unixHostEnv = buildScrubbedLoginEnv({
+      sourceEnv: {
+        PATH: "/usr/bin:/bin",
+        HOME: "/home/user",
+        XDG_DATA_HOME: "/custom/data",
+        XDG_CONFIG_HOME: "/custom/config",
+        XDG_CACHE_HOME: "/custom/cache",
+      },
+      harness: "opencode",
+      prepared: { ...basePrepared, hostHome: "/home/user", envOverrides: {}, envUnset: [] },
+      shimDir: "/tmp/shim",
+      captureScript: "/tmp/shim/capture.sh",
+      platform: "linux",
+    });
+    expect(unixHostEnv.XDG_DATA_HOME).toBe("/custom/data");
+    expect(unixHostEnv.XDG_CONFIG_HOME).toBe("/custom/config");
+    expect(unixHostEnv.XDG_CACHE_HOME).toBe("/custom/cache");
+
+    const unixIsolatedEnv = buildScrubbedLoginEnv({
+      sourceEnv: {
+        PATH: "/usr/bin:/bin",
+        HOME: "/home/user",
+        XDG_DATA_HOME: "/custom/data",
+        XDG_CONFIG_HOME: "/custom/config",
+      },
+      harness: "opencode",
+      prepared: {
+        ...basePrepared,
+        hostHome: "/home/user",
+        envOverrides: { XDG_DATA_HOME: "/isolated/data" },
+        envUnset: ["XDG_CONFIG_HOME"],
+      },
+      shimDir: "/tmp/shim",
+      captureScript: "/tmp/shim/capture.sh",
+      platform: "linux",
+    });
+    expect(unixIsolatedEnv.XDG_DATA_HOME).toBe("/isolated/data");
+    expect(unixIsolatedEnv.XDG_CONFIG_HOME).toBeUndefined();
   });
 });

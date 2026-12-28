@@ -102,6 +102,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
                 &MetadataSetRequest {
                     entity: MetadataEntityKind::Agent,
                     id: agent_id.clone(),
+                    id_kind: None,
                     metadata: invalid,
                     expected_revision: Some(0),
                     replace: Some(true),
@@ -120,6 +121,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
                 metadata: serde_json::json!({
                     "lens": { "project": "nexus", "jobRole": "worker" }
                 }),
@@ -166,6 +168,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: "meta-agent".into(),
+                id_kind: None,
                 metadata: serde_json::json!({
                     "lens": { "jobRole": "lead" },
                     "custom": true
@@ -196,6 +199,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
             &MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
             },
         ),
     )
@@ -238,6 +242,7 @@ async fn runtimeless_agent_metadata_merge_emits_projection_and_enforces_revision
                 params: serde_json::to_value(MetadataSetRequest {
                     entity: MetadataEntityKind::Agent,
                     id: agent_id.clone(),
+                    id_kind: None,
                     metadata: serde_json::json!({ "lens": { "jobRole": "stale" } }),
                     expected_revision: Some(1),
                     replace: None,
@@ -308,6 +313,7 @@ async fn acl_audit_uses_merge_patch_and_identity_upserted_carries_agent_metadata
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
                 metadata: serde_json::json!({ "lens": { "jobRole": "reviewer" } }),
                 expected_revision: Some(0),
                 replace: None,
@@ -344,6 +350,7 @@ async fn acl_audit_uses_merge_patch_and_identity_upserted_carries_agent_metadata
             &MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: agent_id.clone(),
+                id_kind: None,
             },
         ),
     )
@@ -455,6 +462,7 @@ async fn set_agent_metadata(
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: id.into(),
+                id_kind: None,
                 metadata,
                 expected_revision: None,
                 replace: replace.then_some(true),
@@ -477,6 +485,7 @@ async fn agent_metadata_now(state: &AppState, id: &str) -> MetadataResponse {
             &MetadataGetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: id.into(),
+                id_kind: None,
             },
         ),
     )
@@ -768,6 +777,7 @@ async fn protected_agent_metadata_refusal_survives_command_worker_and_ipc_as_for
                 params: serde_json::to_value(MetadataSetRequest {
                     entity: MetadataEntityKind::Agent,
                     id: agent_id.clone(),
+                    id_kind: None,
                     metadata: serde_json::json!({ "nexusAclAudit": { "events": [] } }),
                     expected_revision: None,
                     replace: None,

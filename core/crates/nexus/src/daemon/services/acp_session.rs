@@ -335,6 +335,8 @@ pub fn allow_method(method: &str) -> Result<(), ContractError> {
             | "session/set_mode"
             | "session/set_model"
             | "session/cancel"
+            | crate::daemon::headed_acp::STOP
+            | crate::daemon::headed_acp::COMPACT
             | nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
             | nexus_contracts::history_ops::SESSION_FORK
             | nexus_contracts::history_ops::NEXUS_SESSION_FORK

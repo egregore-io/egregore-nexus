@@ -15,8 +15,9 @@
 6. Preserve stable agent identity across runtime replacement, rename, and revival.
 7. Treat an agent name only as an ingress alias. Resolve it once to the immutable `agent_id`, then
    use that ID for authorization, routing, attribution, runtime lookup, delivery, and revival.
-8. Keep developer message-hook execution in Gateway. The daemon may expose a typed correlated port,
-   but it must never discover or execute hook programs.
+8. Hooks belong to Nexus. The daemon tells plugins that name a hook in their manifest, and runs their
+   programs. Hook files of the user stay in Gateway, which the daemon asks over a typed correlated
+   port. Hooks for plugins must not delay what they report.
 
 ## Boundaries
 

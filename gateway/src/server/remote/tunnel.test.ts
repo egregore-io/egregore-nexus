@@ -25,7 +25,7 @@ import {
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { createPeerRelayMember } from "../peer/store";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -166,16 +166,8 @@ async function startTwoServerTunnelHarness(options: {
   const webDistDir = await createWebconsoleFixtureDir();
 
   // Seed a minimal agent/runtime for WS & auth testing on the node.
-  await nodeDb.batch(
-    [
-      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-       VALUES ('a_triage', 'triage', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-      `INSERT INTO runtime_descriptors
-         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-       VALUES ('r_triage', 'a_triage', 's_triage', 'codex', 'headless', 'online', 100)`,
-    ],
-    "write",
-  );
+  await seedTestIdentity(nodeDb, { agentId: "a_triage", name: "triage", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+  await seedTestRuntime(nodeDb, { runtimeId: "r_triage", agentId: "a_triage", sessionId: "s_triage", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
 
   const signing = loadOrCreateNodeSigningIdentity({
     nexusHome: nodeDir,
@@ -420,7 +412,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     await roundTrip({ ...frame, id: "9007199254740991", command: "sessions.send_message" });
     expect(info).toHaveBeenCalledTimes(2);
     info.mockClear();
-    await h.nodeDb.execute("UPDATE device_sessions SET expires_at=0");
+    await h.nodeDb.execute("UPDATE gateway_device_sessions SET expires_at=0");
     const closed = once(ws, "close");
     ws.send(JSON.stringify(frame));
     await closed;
@@ -534,7 +526,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(isAllowedTunnelHttpRoute("GET", "/api/v1/members")).toBe(true);
   });
 
-  it("defaults remote access to carrierMode 'direct' with null relayUrl/defaultRelayUrl, requires consent for relay, and allows explicit self-hosted relay", async () => {
+  it("defaults untouched remote access to carrierMode 'relay' with default relay URL and chosenAt=null, requires consent for relay, and allows explicit direct or self-hosted relay", async () => {
     const { dir, db } = await createTempDb("nexus-t957-default-relay-");
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,
@@ -550,7 +542,23 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       requireLocalSocket: true,
     });
 
-    // Enable without carrierMode/relayUrl -> defaults to carrierMode: "direct" and relayUrl: null / defaultRelayUrl: null.
+    const initialRes = await dispatch(
+      new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
+        headers: { "x-nexus-operator-token": "nx_op_test_default_relay" },
+      }),
+    );
+    expect(initialRes.status).toBe(200);
+    const initialBody = (await initialRes.json()) as { defaultRelayUrl: string | null };
+    expect(initialBody.defaultRelayUrl).toBeTruthy();
+    expect(initialBody).toMatchObject({
+      enabled: false,
+      carrierMode: "relay",
+      relayUrl: initialBody.defaultRelayUrl,
+      chosenAt: null,
+      tunnelStatus: { state: "disabled" },
+    });
+
+    // Explicitly selecting direct mode disables relay URL and stamps chosenAt.
     const enableRes = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
@@ -558,7 +566,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
           "content-type": "application/json",
           "x-nexus-operator-token": "nx_op_test_default_relay",
         },
-        body: JSON.stringify({ enabled: true }),
+        body: JSON.stringify({ enabled: true, carrierMode: "direct" }),
       }),
     );
     expect(enableRes.status).toBe(200);
@@ -566,7 +574,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       enabled: true,
       carrierMode: "direct",
       relayUrl: null,
-      defaultRelayUrl: null,
+      defaultRelayUrl: initialBody.defaultRelayUrl,
       effectivePublicUrl: null,
       tunnelStatus: { state: "disabled" },
     });
@@ -612,7 +620,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       enabled: true,
       carrierMode: "relay",
       relayUrl: "https://relay.selfhosted.example",
-      defaultRelayUrl: null,
+      defaultRelayUrl: initialBody.defaultRelayUrl,
       effectivePublicUrl: expectedCustomPublicUrl,
     });
 
@@ -819,7 +827,6 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(await settingsRes.json()).toMatchObject({
       enabled: true,
       carrierMode: "relay",
-      defaultRelayUrl: null,
       effectivePublicUrl: harness.expectedPublicUrl,
       tunnelStatus: {
         state: "connected",

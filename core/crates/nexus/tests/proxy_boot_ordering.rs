@@ -106,3 +106,45 @@ async fn proxy_boot_barrier_unblocks_on_shutdown() {
         .unwrap();
     assert!(!res);
 }
+
+#[tokio::test]
+async fn daemon_boot_arms_boot_migration_barrier_while_standalone_wiring_does_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = test_config(tmp.path());
+    let store = Store::open(&cfg.db_path).await.unwrap();
+    store.migrate().await.unwrap();
+    let store = Arc::new(store);
+
+    let standalone = AppState::wire_pty(store.clone(), &cfg);
+    assert!(
+        standalone.plugin_manager.is_boot_migrations_settled(),
+        "standalone wire_pty must leave boot migration barrier settled"
+    );
+    standalone.wait_for_runtime_identity_ready().await.unwrap();
+
+    let daemon_no_proxy =
+        AppState::wire_pty_for_daemon_boot(store.clone(), &cfg, None, None, false);
+    assert!(
+        !daemon_no_proxy.plugin_manager.is_boot_migrations_settled(),
+        "daemon boot must arm boot migration barrier even when proxy boot wait is disabled"
+    );
+    daemon_no_proxy.plugin_manager.mark_boot_migrations_settled();
+    daemon_no_proxy
+        .wait_for_runtime_identity_ready()
+        .await
+        .unwrap();
+
+    let daemon_with_proxy = AppState::wire_pty_for_daemon_boot(store, &cfg, None, None, true);
+    assert!(
+        !daemon_with_proxy.plugin_manager.is_boot_migrations_settled(),
+        "daemon boot must arm boot migration barrier when proxy boot wait is enabled"
+    );
+    daemon_with_proxy
+        .plugin_manager
+        .mark_boot_migrations_settled();
+    daemon_with_proxy.mark_proxy_boot_settled();
+    daemon_with_proxy
+        .wait_for_runtime_identity_ready()
+        .await
+        .unwrap();
+}

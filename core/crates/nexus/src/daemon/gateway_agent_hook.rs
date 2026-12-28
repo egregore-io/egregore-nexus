@@ -2,10 +2,16 @@
 //!
 //! One authenticated socket owns the live observer. A shared budget bounds preparing, queued,
 //! and actively written observations across owner generations. Admission precedes volatile
-//! append, but delivery is lossy on overload/disconnect. No ACK, replay, or retry exists.
+//! append, but delivery is lossy on overload/disconnect. No ACK or retry exists.
+//!
+//! After a daemon start, harness history is read before the Gateway has reconnected. What is
+//! observed while no owner is attached therefore waits, bounded in number, bytes and time, and is
+//! handed to the next owner once, in order, before anything newer.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nexus_contracts::{AgentUpdateKind, SessionId};
 use nexus_store::{
@@ -21,6 +27,9 @@ pub(crate) const PROTOCOL: &str = "nexus.agent-hook/v1";
 const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OBSERVATIONS: usize = 16;
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WAITING_OBSERVATIONS: usize = 4096;
+/// How long observations are kept for an owner that is away. Without a Gateway nothing is kept.
+const OWNER_ABSENCE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -48,20 +57,41 @@ pub struct AgentHookEvent<T = Value> {
 
 #[derive(Clone)]
 pub(crate) struct GatewayAgentHook {
-    owner: Arc<Mutex<Option<Owner>>>,
+    lane: Arc<Mutex<Lane>>,
     budget: Arc<Budget>,
+    waiting_budget: Arc<Budget>,
+    core_events: Arc<Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>,
+}
+
+struct Lane {
+    owner: Option<Owner>,
+    absent_since: Instant,
+    waiting: VecDeque<AgentHookFrame>,
 }
 
 impl Default for GatewayAgentHook {
     fn default() -> Self {
         Self {
-            owner: Arc::new(Mutex::new(None)),
-            budget: Arc::new(Budget {
-                observations: Arc::new(Semaphore::new(MAX_OBSERVATIONS)),
-                bytes: Arc::new(Semaphore::new(MAX_BUFFER_BYTES)),
-            }),
+            lane: Arc::new(Mutex::new(Lane {
+                owner: None,
+                absent_since: Instant::now(),
+                waiting: VecDeque::new(),
+            })),
+            budget: Arc::new(Budget::new(MAX_OBSERVATIONS)),
+            waiting_budget: Arc::new(Budget::new(MAX_WAITING_OBSERVATIONS)),
+            core_events: Arc::new(Mutex::new(None)),
         }
     }
+}
+
+fn extract_str(data: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        data.get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
 }
 
 struct Budget {
@@ -69,10 +99,23 @@ struct Budget {
     bytes: Arc<Semaphore>,
 }
 
+impl Budget {
+    fn new(observations: usize) -> Self {
+        Self {
+            observations: Arc::new(Semaphore::new(observations)),
+            bytes: Arc::new(Semaphore::new(MAX_BUFFER_BYTES)),
+        }
+    }
+}
+
 /// Leases survive dequeue, partial writes, and flush. Dropping the frame releases them once.
 /// The byte bound covers requested encoded body buffers plus four-byte prefixes, not RSS.
 pub(crate) struct AgentHookFrame {
     bytes: Vec<u8>,
+    session_id: String,
+    agent_id: Option<String>,
+    helper_id: Option<String>,
+    turn_id: Option<String>,
     _observation: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
 }
@@ -95,23 +138,73 @@ pub(crate) struct AgentHookOwner {
 
 impl Drop for AgentHookOwner {
     fn drop(&mut self) {
-        let mut owner = self.hook.owner.lock().expect("agent hook owner poisoned");
-        if owner.as_ref().is_some_and(|owner| owner.id == self.id) {
-            *owner = None;
+        let mut lane = self.hook.lane.lock().expect("agent hook owner poisoned");
+        if lane.owner.as_ref().is_some_and(|owner| owner.id == self.id) {
+            lane.owner = None;
+            lane.absent_since = Instant::now();
         }
     }
 }
 
 impl GatewayAgentHook {
+    pub(crate) fn attach_core_events(
+        &self,
+        hub: Arc<crate::daemon::core_events::CoreEventHub>,
+    ) {
+        if let Ok(mut slot) = self.core_events.lock() {
+            *slot = Some(hub);
+        }
+    }
+
+    fn notify_turn_dropped(
+        &self,
+        agent_id: Option<String>,
+        session_id: &str,
+        helper_id: Option<String>,
+        turn_id: Option<String>,
+        reason: &'static str,
+    ) {
+        let Some(turn_id) = turn_id else {
+            return;
+        };
+        let hub = self
+            .core_events
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(hub) = hub {
+            hub.mark_turn_dropped(
+                agent_id,
+                session_id,
+                helper_id,
+                turn_id,
+                reason,
+                nexus_common::now(),
+            );
+        }
+    }
+
+    /// Return true while an authenticated Gateway agent-hook observer socket is actively attached.
+    pub(crate) fn has_owner(&self) -> bool {
+        self.lane
+            .lock()
+            .map(|lane| lane.owner.is_some())
+            .unwrap_or(false)
+    }
+
     /// Refuse a second observer; never displace the existing authenticated socket.
     pub(crate) fn connect(&self) -> Option<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>)> {
-        let mut owner = self.owner.lock().expect("agent hook owner poisoned");
-        if owner.is_some() {
+        let mut lane = self.lane.lock().expect("agent hook owner poisoned");
+        if lane.owner.is_some() {
             return None;
         }
-        let (sender, receiver) = mpsc::channel(MAX_OBSERVATIONS);
+        let (sender, receiver) = mpsc::channel(MAX_OBSERVATIONS + MAX_WAITING_OBSERVATIONS);
+        for frame in lane.waiting.drain(..) {
+            // The budgets keep the number of frames within the channel's capacity.
+            let _ = sender.try_send(frame);
+        }
         let id = Uuid::new_v4();
-        *owner = Some(Owner { id, sender });
+        lane.owner = Some(Owner { id, sender });
         Some((
             AgentHookOwner {
                 hook: self.clone(),
@@ -128,30 +221,101 @@ impl GatewayAgentHook {
         kind: AgentUpdateKind,
         data: &Value,
     ) {
+        let incoming_turn_id = extract_str(data, &["turnId", "turn_id"]);
+        let incoming_helper_id = extract_str(data, &["helperId", "helper_id"]);
+        let incoming_agent_id = extract_str(data, &["agentId", "agent_id"]);
+
         // Capture this owner before any await. A disconnected/replaced owner cannot hand an
-        // in-flight observation to its successor. No owner means no additional identity reads.
-        let sender = self
-            .owner
-            .lock()
-            .expect("agent hook owner poisoned")
-            .as_ref()
-            .map(|owner| owner.sender.clone());
-        let Some(sender) = sender else { return };
-        if let Err(reason) = observe(&sender, &self.budget, store, session_id, kind, data).await {
+        // in-flight observation to its successor. No owner for long means no identity reads,
+        // and every turn whose pieces were dropped is explicitly marked incomplete/dropped.
+        let (sender, timed_out_drops) = {
+            let mut lane = self.lane.lock().expect("agent hook owner poisoned");
+            if lane.owner.is_none() && lane.absent_since.elapsed() >= OWNER_ABSENCE {
+                let drained = std::mem::take(&mut lane.waiting);
+                let mut dropped: Vec<(Option<String>, String, Option<String>, String)> = Vec::new();
+                for frame in drained {
+                    if let Some(tid) = frame.turn_id {
+                        if !dropped.iter().any(|(_, _, _, existing)| existing == &tid) {
+                            dropped.push((frame.agent_id, frame.session_id, frame.helper_id, tid));
+                        }
+                    }
+                }
+                if let Some(tid) = incoming_turn_id.clone() {
+                    if !dropped.iter().any(|(_, _, _, existing)| existing == &tid) {
+                        dropped.push((
+                            incoming_agent_id.clone(),
+                            session_id.0.clone(),
+                            incoming_helper_id.clone(),
+                            tid,
+                        ));
+                    }
+                }
+                (None, Some(dropped))
+            } else {
+                (lane.owner.as_ref().map(|owner| owner.sender.clone()), None)
+            }
+        };
+        if let Some(dropped_turns) = timed_out_drops {
+            for (agent_id, sid, helper_id, tid) in dropped_turns {
+                self.notify_turn_dropped(
+                    agent_id,
+                    &sid,
+                    helper_id,
+                    Some(tid),
+                    "dropped_after_timeout",
+                );
+            }
+            return;
+        }
+        let budget = if sender.is_some() {
+            &self.budget
+        } else {
+            &self.waiting_budget
+        };
+        let sent = match encode(budget, store, session_id, kind, data).await {
+            Ok(frame) => match sender {
+                Some(sender) => send(&sender, frame),
+                None => {
+                    let mut lane = self.lane.lock().expect("agent hook owner poisoned");
+                    match &lane.owner {
+                        Some(owner) => send(&owner.sender, frame),
+                        None => {
+                            lane.waiting.push_back(frame);
+                            Ok(())
+                        }
+                    }
+                }
+            },
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = sent {
+            self.notify_turn_dropped(
+                incoming_agent_id,
+                &session_id.0,
+                incoming_helper_id,
+                incoming_turn_id,
+                reason,
+            );
             tracing::warn!(target: "nexus::agent_hook", session = %session_id, reason,
                            "optional agent hook observation dropped; ordinary emission continues");
         }
     }
 }
 
-async fn observe(
-    sender: &mpsc::Sender<AgentHookFrame>,
+fn send(sender: &mpsc::Sender<AgentHookFrame>, frame: AgentHookFrame) -> Result<(), &'static str> {
+    sender.try_send(frame).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => "queue_full",
+        mpsc::error::TrySendError::Closed(_) => "disconnected",
+    })
+}
+
+async fn encode(
     budget: &Budget,
     store: &Store,
     session_id: &SessionId,
     kind: AgentUpdateKind,
     data: &Value,
-) -> Result<(), &'static str> {
+) -> Result<AgentHookFrame, &'static str> {
     // Never wait for transport capacity. This global lease also covers Store validation and
     // old-owner work still in progress after a successor connects.
     let observation = budget
@@ -184,6 +348,9 @@ async fn observe(
     {
         return Err("invalid_binding");
     }
+    let frame_agent_id = Some(agent_id.clone());
+    let frame_helper_id = extract_str(data, &["helperId", "helper_id"]);
+    let frame_turn_id = extract_str(data, &["turnId", "turn_id"]);
     let event = AgentHookEvent {
         protocol: PROTOCOL.into(),
         invocation_id: Uuid::new_v4().to_string(),
@@ -223,16 +390,15 @@ async fn observe(
         return Err("frame_size_changed");
     }
     // FIFO is successful enqueue order, not the order concurrent Store validations began.
-    sender
-        .try_send(AgentHookFrame {
-            bytes,
-            _observation: observation,
-            _bytes: bytes_lease,
-        })
-        .map_err(|error| match error {
-            mpsc::error::TrySendError::Full(_) => "queue_full",
-            mpsc::error::TrySendError::Closed(_) => "disconnected",
-        })
+    Ok(AgentHookFrame {
+        bytes,
+        session_id: session_id.0.clone(),
+        agent_id: frame_agent_id,
+        helper_id: frame_helper_id,
+        turn_id: frame_turn_id,
+        _observation: observation,
+        _bytes: bytes_lease,
+    })
 }
 
 struct BoundedFrameCount(usize);

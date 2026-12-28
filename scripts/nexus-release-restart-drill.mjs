@@ -709,22 +709,22 @@ async function main() {
       // Wait for box-outbox and build-queue to re-register and re-subscribe after daemon restart
       await waitUntil(
         () => {
-          const r1 = runNexus(
+          const outboxSend = runNexus(
             opts.nexusBin,
             { ...baseEnv, NEXUS_CLIENT_KEY: sender.clientKey, NEXUS_NAME: "drill-sender" },
             ["dm", "drill-box-outbox", "--stdin"],
             5_000,
             `ping-outbox-${tag}`,
           );
-          if (r1.status !== 0) return false;
-          const r2 = runNexus(
+          if (outboxSend.status !== 0) return false;
+          const queueSend = runNexus(
             opts.nexusBin,
             { ...baseEnv, NEXUS_CLIENT_KEY: sender.clientKey, NEXUS_NAME: "drill-sender" },
             ["dm", "drill-build-queue", "--stdin"],
             5_000,
             `ping-bq-${tag}`,
           );
-          return r2.status === 0;
+          return queueSend.status === 0;
         },
         SLA_MS,
         `dm send to resubscribed services (${tag})`,

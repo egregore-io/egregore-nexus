@@ -180,7 +180,7 @@ impl NexusBusProvider {
             ),
             bus_tool(
                 "inbox",
-                "Drain the caller's inbox (held-receive window). Returns queued messages.",
+                "Drain queued bus messages (held-receive window) for standalone/external MCP clients only. Daemon-managed agents receive bus messages automatically inside <nexus ...> tags and must not call inbox.",
                 ToolEffect::Read,
                 "mcp:nexus_bus/read",
                 json!({

@@ -172,6 +172,7 @@ impl AppState {
             agent_id: agent.agent_id,
             name: agent.name,
             project: agent.project,
+            created_new_agent: false,
         }))
     }
 
@@ -197,6 +198,7 @@ impl AppState {
                     agent_id: agent.agent_id,
                     name: agent.name,
                     project: agent.project,
+                    created_new_agent: false,
                 })
             }
             Some(AgentRef::Name(name)) => {
@@ -214,6 +216,7 @@ impl AppState {
                         agent_id: agent.agent_id,
                         name: agent.name,
                         project: agent.project,
+                        created_new_agent: false,
                     });
                 }
                 if let Some(agent) = agents.find_by_name(&name).await? {
@@ -227,18 +230,21 @@ impl AppState {
                         agent_id: agent.agent_id,
                         name: agent.name,
                         project: agent.project,
+                        created_new_agent: false,
                     });
                 }
                 Ok(LaunchIdentity {
                     agent_id: format!("a_{}", session.0),
                     name: Some(name),
                     project: default_project.to_string(),
+                    created_new_agent: true,
                 })
             }
             None => Ok(LaunchIdentity {
                 agent_id: format!("a_{}", session.0),
                 name: None,
                 project: default_project.to_string(),
+                created_new_agent: true,
             }),
         }
     }
@@ -419,11 +425,85 @@ impl AppState {
         }
     }
 
+    /// Hand over a prepared initial prompt on a headless ACP session via the transport-written
+    /// acceptance path (`submit_prompt_for_acceptance`), returning as soon as `session/prompt`
+    /// has been written and flushed to stdin while live streaming and completion continue in the
+    /// background. Falls back to `prompt_observed` only for mock adapters that return
+    /// `METHOD_NOT_FOUND` (unsupported acceptance seam).
+    pub(crate) async fn deliver_prepared_initial_prompt_for_acceptance(
+        &self,
+        registered: &RegisteredRuntime,
+        prepared: PreparedInitialPrompt,
+        fence: &mut super::revive::FreshLaunchFence,
+    ) -> Result<(), nexus_contracts::ContractError> {
+        let accepted_event = Self::initial_prompt_event(registered, &prepared);
+        let delivery = InitialPromptDeliveries::new(&self.store);
+        let lease = match self.admit_fresh_initial_prompt(registered, fence).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                let _ = delivery
+                    .mark_failed(&registered.session.0, &error.message, now())
+                    .await;
+                return Err(error);
+            }
+        };
+        let mut first_poll_lease = Some(lease);
+        let mut accept_fut = std::pin::pin!(self.submit_prompt_for_acceptance(
+            None,
+            &registered.session,
+            prepared.rendered_prompt.clone(),
+            self.initial_prompt_events(),
+            accepted_event.clone(),
+        ));
+        let accept_result = std::future::poll_fn(|cx| {
+            let lease = first_poll_lease.take();
+            let result = std::future::Future::poll(accept_fut.as_mut(), cx);
+            drop(lease);
+            result
+        })
+        .await;
+        let prompt_result = match accept_result {
+            Err(err) if err.code == nexus_contracts::codes::METHOD_NOT_FOUND => {
+                self.agent
+                    .prompt_observed(
+                        &registered.session,
+                        prepared.rendered_prompt,
+                        self.initial_prompt_events(),
+                        accepted_event,
+                    )
+                    .await
+            }
+            other => other,
+        };
+        match prompt_result {
+            Ok(()) => {
+                delivery
+                    .mark_accepted(&registered.session.0, now())
+                    .await
+                    .map_err(|e| e.to_contract_error())?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = delivery
+                    .mark_failed(&registered.session.0, &error.message, now())
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) async fn fail_initial_prompt_runtime(&self, registered: &RegisteredRuntime) {
         if let Ok(Some(row)) = Sessions::new(&self.store)
             .find_by_session_id(&registered.session)
             .await
         {
+            self.record_termination_mark_before_signal(
+                &row.session_id,
+                row.agent_id.as_deref(),
+                nexus_store::repos::daemon_state::TerminationReason::Restart,
+                None,
+            )
+            .await;
             self.teardown_harness_row(&row).await;
         } else {
             if let Some(agent) = &self.agent_concrete {
@@ -450,6 +530,163 @@ impl AppState {
         let _ = self
             .release_native_session_bindings(&registered.session)
             .await;
+    }
+
+    /// Return `true` only when a fresh launch failure is a proven provider-limit refusal
+    /// (`RateLimit`, `UsageLimit`, `QuotaExhausted`, `Overloaded`) or a proven sign-in /
+    /// authentication refusal — never for generic timeouts or uncertain transport errors.
+    pub(crate) fn is_launch_reservation_rollback_error(
+        error: &nexus_contracts::ContractError,
+    ) -> bool {
+        let msg = error.message.as_str();
+        let lower = msg.to_ascii_lowercase();
+        let is_provider_limit = msg.contains("provider limit for ")
+            && (msg.contains("(RateLimit)")
+                || msg.contains("(UsageLimit)")
+                || msg.contains("(QuotaExhausted)")
+                || msg.contains("(Overloaded)"));
+        if is_provider_limit {
+            return true;
+        }
+        let is_proven_signin_refusal = lower.contains("operator action required for ")
+            || lower.contains("operator action required")
+            || lower.contains("acp error code -32000")
+            || lower.contains("acp error code 401")
+            || lower.contains("acp error code 402")
+            || lower.contains("acp error code 403")
+            || lower.contains("authentication required")
+            || lower.contains("auth_required")
+            || lower.contains("sign in required")
+            || lower.contains("not logged in");
+        is_proven_signin_refusal
+    }
+
+    /// Roll back ONLY an exact newly-reserved durable agent and its failed launch session when
+    /// a fresh launch fails with a proven provider limit or proven sign-in refusal, freeing the
+    /// agent name immediately without ever touching pre-existing agents.
+    pub(crate) async fn rollback_new_launch_reservation_if_refused(
+        &self,
+        registered: &RegisteredRuntime,
+        created_new_agent: bool,
+        error: &nexus_contracts::ContractError,
+    ) -> bool {
+        if !created_new_agent || !Self::is_launch_reservation_rollback_error(error) {
+            return false;
+        }
+        if registered.agent_id != format!("a_{}", registered.session.0) {
+            return false;
+        }
+        // Strict lock order: RuntimeReviveGate BEFORE lock_presence_transition().
+        let _lease = self
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(&registered.agent_id), &registered.session)
+            .await;
+        let transition = Arc::new(self.store.lock_presence_transition().await);
+
+        let Ok(Some(row)) = Sessions::new(&self.store)
+            .find_by_session_id(&registered.session)
+            .await
+        else {
+            return false;
+        };
+        if row.agent_id.as_deref() != Some(registered.agent_id.as_str()) {
+            return false;
+        }
+
+        // Verify no other session or runtime exists for this newly minted agent_id.
+        let other_sessions: i64 = match self
+            .store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM sessions WHERE agent_id = ?1 AND session_id != ?2",
+                (registered.agent_id.as_str(), registered.session.0.as_str()),
+            )
+            .await
+        {
+            Ok(mut rows) => rows
+                .next()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.get::<i64>(0).ok())
+                .unwrap_or(1),
+            Err(_) => return false,
+        };
+        if other_sessions != 0 {
+            return false;
+        }
+        let other_runtimes: i64 = match self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM agent_runtimes WHERE agent_id = ?1 AND runtime_id != ?2",
+                (registered.agent_id.as_str(), registered.session.0.as_str()),
+            )
+            .await
+        {
+            Ok(mut rows) => rows
+                .next()
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| r.get::<i64>(0).ok())
+                .unwrap_or(1),
+            Err(_) => return false,
+        };
+        if other_runtimes != 0 {
+            return false;
+        }
+
+        let _ = self
+            .release_native_session_bindings(&registered.session)
+            .await;
+        let _ = NativeThreadBindings::new(&self.store)
+            .delete_for_agent(&registered.agent_id)
+            .await;
+        let mut purge_row = row;
+        purge_row.harness_session_id = None;
+        match self
+            .presence
+            .purge_selected(purge_row, Some(registered.agent_id.clone()), transition)
+            .await
+        {
+            Ok(
+                crate::daemon::services::presence::PresencePurgeOutcome::Managed(
+                    nexus_store::repos::sessions::SelectedIdentityPurge::Purged(_),
+                )
+                | crate::daemon::services::presence::PresencePurgeOutcome::Legacy(_),
+            ) => {
+                let _ = nexus_common::remove_launch_config_snapshot(
+                    std::path::Path::new(&self.nexus_home),
+                    &registered.session,
+                );
+                tracing::info!(
+                    target: "nexus::launch",
+                    event = "agent.launch.reservation_rolled_back",
+                    agent_id = %registered.agent_id,
+                    session_id = %registered.session,
+                    name = registered.name.as_deref().unwrap_or(""),
+                    harness = %registered.kind,
+                    reason = %error.message,
+                    "rolled back newly-reserved agent after refused initial launch"
+                );
+                true
+            }
+            Ok(crate::daemon::services::presence::PresencePurgeOutcome::Managed(
+                nexus_store::repos::sessions::SelectedIdentityPurge::SelectionChanged,
+            )) => false,
+            Err(purge_err) => {
+                tracing::warn!(
+                    target: "nexus::launch",
+                    event = "agent.launch.reservation_rollback_failed",
+                    agent_id = %registered.agent_id,
+                    session_id = %registered.session,
+                    error = %purge_err.into_nexus_error(),
+                    "failed to roll back newly-reserved agent after refused initial launch"
+                );
+                false
+            }
+        }
     }
 
     pub(crate) async fn mark_initial_prompt_failed(
@@ -683,7 +920,12 @@ impl AppState {
                     return Err(err);
                 }
             }
-            if durable_needs_recovery {
+            let missing_runtime = nexus_store::repos::AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .is_none();
+            if durable_needs_recovery || missing_runtime {
                 self.mark_rebound_agent_live(&sid).await?;
             }
             self.make_live_agent_wakeable(&sid, &row.project, row.paused)
@@ -1138,7 +1380,13 @@ impl AppState {
                 return;
             }
 
-            if this.handle_supervision_owned_wake(&target).await {
+            // A direct message must wake an agent in startup-revive failed/backoff state
+            // (`not_responding` with no live process and a Failed/Backoff startup-revive candidate),
+            // while preserving pending mail without tombstoning if that wake attempt fails.
+            let is_failed_or_backoff = target.presence.as_deref() == Some("not_responding")
+                && !this.is_runtime_alive_for_revive(&target)
+                && this.is_startup_revive_failed_or_backoff(&target).await;
+            if !is_failed_or_backoff && this.handle_supervision_owned_wake(&target).await {
                 return;
             }
 
@@ -1152,6 +1400,15 @@ impl AppState {
             match revive {
                 Ok(_) => this.clear_pending_respawn_backoff(&target.session_id),
                 Err(error) => {
+                    if is_failed_or_backoff {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            session = %target.session_id,
+                            error = %error.message,
+                            "direct-message wake of failed/backoff agent did not succeed; preserving pending mail"
+                        );
+                        return;
+                    }
                     if this
                         .is_non_terminal_revive_hold_error(
                             &error,
@@ -1291,11 +1548,34 @@ impl AppState {
         &self,
         thread: &str,
         expected_thread_id: Option<&str>,
-        _project: &str,
+        project: &str,
         exclude: &str,
         message_id: &nexus_contracts::ids::MessageId,
     ) {
-        use nexus_store::repos::{Sessions, Threads};
+        self.wake_thread_agents_for_message(
+            thread,
+            expected_thread_id,
+            project,
+            exclude,
+            message_id,
+            None,
+            &[],
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn wake_thread_agents_for_message(
+        &self,
+        thread: &str,
+        expected_thread_id: Option<&str>,
+        _project: &str,
+        exclude: &str,
+        message_id: &nexus_contracts::ids::MessageId,
+        body: Option<&str>,
+        mention: &[String],
+    ) {
+        use nexus_store::repos::{agent_away_status, AgentAwayStatus, Sessions, Threads};
         if self.is_startup_revive_degraded() {
             return;
         }
@@ -1321,6 +1601,28 @@ impl AppState {
                 Ok(Some(m)) if m.is_agent() && !Self::is_externally_drained_session(&m) => {
                     if self.inbox_subscription_owns_delivery(&m.session_id).await {
                         continue;
+                    }
+                    // An unaddressed thread message must never auto-revive an away/crashed agent;
+                    // it is counted for its one-line away summary when a directly addressed message
+                    // or explicit resume brings the agent back.
+                    if let Some(message_body) = body {
+                        let away = agent_away_status(
+                            &self.store,
+                            m.agent_id.as_deref(),
+                            &m.session_id,
+                        )
+                        .await
+                        .unwrap_or(AgentAwayStatus::Live);
+                        if matches!(away, AgentAwayStatus::Away | AgentAwayStatus::Archived)
+                            && !nexus_bus::broadcast_messages::is_directly_addressed(
+                                nexus_contracts::Scope::Thread,
+                                Some(&name),
+                                message_body,
+                                mention,
+                            )
+                        {
+                            continue;
+                        }
                     }
                     let this = self.clone();
                     let member_row = m;
@@ -1390,3 +1692,7 @@ impl AppState {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/launch_refusal_rollback.rs"]
+mod launch_refusal_rollback_tests;

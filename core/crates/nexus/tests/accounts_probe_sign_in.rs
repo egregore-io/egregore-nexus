@@ -54,14 +54,14 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
     let state = AppState::wire(store.clone(), &Config::default());
     state.wait_for_runtime_identity_ready().await.unwrap();
 
-    let agent_id = "a_t1736_claude";
-    let sid = SessionId("s_t1736_claude".into());
+    let agent_id = "a_probe_claude";
+    let sid = SessionId("s_probe_claude".into());
     let ts = nexus_common::now();
     store
         .identity_conn()
         .execute(
             "INSERT INTO agents (agent_id, project, name, tier, created_at)
-             VALUES (?1, 'default', 't1736-worker', 'agent', ?2)",
+             VALUES (?1, 'default', 'probe-worker', 'agent', ?2)",
             (agent_id, ts),
         )
         .await
@@ -70,7 +70,7 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
         .conn
         .execute(
             "INSERT INTO sessions (session_id, agent_id, name, agent, kind, tier, project, presence, created_at)
-             VALUES (?1, ?2, 't1736-worker', 'claude', 'agent', 'agent', 'default', 'online', ?3)",
+             VALUES (?1, ?2, 'probe-worker', 'claude', 'agent', 'agent', 'default', 'online', ?3)",
             (sid.0.as_str(), agent_id, ts),
         )
         .await
@@ -94,7 +94,7 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
              (agent_id, harness, account_id, provider_id, profile_mode, env_overrides_json,
               env_unset_json, expected_handle, status, attachments_version, updated_at_iso,
               signed_by, signature, updated_at)
-             VALUES (?1, 'claude', 'acc_t1736', 'accounts', 'isolated', '{}',
+             VALUES (?1, 'claude', 'acc_probe_claude', 'accounts', 'isolated', '{}',
                      '[]', 'owner@example.com', 'active', 1, '2026-12-21T00:00:00Z',
                      'test', 'sig', ?2)",
             (agent_id, ts),
@@ -117,7 +117,7 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
                 method: "account_binding.report_auth_probe".into(),
                 params: json!({
                     "harness": "claude",
-                    "accountId": "acc_t1736",
+                    "accountId": "acc_probe_claude",
                     "signedIn": false,
                     "reason": "401 unauthorized"
                 }),
@@ -143,7 +143,7 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
                 method: "account_binding.report_auth_probe".into(),
                 params: json!({
                     "harness": "claude",
-                    "accountId": "acc_t1736",
+                    "accountId": "acc_probe_claude",
                     "signedIn": false,
                     "reason": "OAuth token revoked · Please run /login"
                 }),
@@ -180,7 +180,7 @@ async fn report_auth_probe_raises_and_clears_sign_in_and_resumes_bound_agent() {
                 method: "account_binding.report_auth_probe".into(),
                 params: json!({
                     "harness": "claude",
-                    "accountId": "acc_t1736",
+                    "accountId": "acc_probe_claude",
                     "signedIn": true,
                     "reason": "Account verified signed in"
                 }),

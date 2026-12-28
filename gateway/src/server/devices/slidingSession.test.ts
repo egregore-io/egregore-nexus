@@ -9,7 +9,7 @@ import { mintCredential } from "../identity/credentials";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { deriveLensCacheKey } from "../remote/lens";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { seedSignedUpOwner, TEST_OWNER_DEVICE_ID } from "../../test/ownerFixture";
 
 import { DeviceSessionHub } from "./sessionHub";
@@ -37,7 +37,7 @@ async function setupDb(t0 = 1_700_000_000_000) {
   const dbPath = join(dir, "gateway.db");
   const db = createClient({ url: `file:${dbPath}` });
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   await seedSignedUpOwner(db, t0);
   await updateRemoteAccessPolicy(db, {
     enabled: true,

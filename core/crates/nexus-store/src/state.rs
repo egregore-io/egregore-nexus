@@ -342,6 +342,8 @@ pub struct Store {
     /// One-shot schema initialization guards for lazy extension tables (avoids repeating
     /// `CREATE TABLE IF NOT EXISTS` DDL on every hot-path query).
     schema_guards: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
+    /// Per-store counter of durable conversation-step allocation writes.
+    step_store_writes: Arc<std::sync::atomic::AtomicU64>,
     // Keep the database handle alive for the lifetime of the connection (in-memory dbs are
     // dropped with their `Database`).
     _db: Arc<libsql::Database>,
@@ -493,8 +495,21 @@ impl Store {
                 crate::repos::stream_events::StreamEventsTracker::default(),
             )),
             schema_guards: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            step_store_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             _db: db,
         })
+    }
+
+    /// Record one durable conversation-step allocation transaction against this store.
+    pub fn record_step_store_write(&self) {
+        self.step_store_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Number of durable conversation-step allocation transactions executed on this store.
+    pub fn step_store_write_count(&self) -> u64 {
+        self.step_store_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// File path of this SQLite authority when file-backed (`None` for `:memory:`).
@@ -525,6 +540,7 @@ impl Store {
     /// Build the compatibility handle used while repositories migrate from one mixed store to
     /// explicit identity and transport authorities.
     pub(crate) fn with_identity_authority(transport: &Store, identity: Arc<Store>) -> Store {
+        let step_store_writes = identity.step_store_writes.clone();
         Store {
             conn: transport.conn.clone(),
             delivery_policy: transport.delivery_policy.clone(),
@@ -540,6 +556,7 @@ impl Store {
             child_stream_bounds: transport.child_stream_bounds.clone(),
             stream_events_tracker: transport.stream_events_tracker.clone(),
             schema_guards: transport.schema_guards.clone(),
+            step_store_writes,
             _db: transport._db.clone(),
         }
     }

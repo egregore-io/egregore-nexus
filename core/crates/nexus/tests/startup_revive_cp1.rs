@@ -687,6 +687,8 @@ async fn remove_and_delete_record_operator_stop_and_explicit_launch_clears_it() 
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     let spawned = state
         .launch_agent(launch_req, "proj", Some(&admin_caller("proj")))
@@ -827,6 +829,8 @@ async fn operator_stop_tombstone_write_failure_fails_remove_and_delete_closed() 
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     let launch_err = state
         .launch_agent(launch_req.clone(), "proj", Some(&admin_caller("proj")))

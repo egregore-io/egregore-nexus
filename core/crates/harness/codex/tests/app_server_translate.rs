@@ -510,3 +510,157 @@ fn context_compaction_item_start_and_completion_share_one_operation_id() {
     )
     .is_none());
 }
+
+#[test]
+fn started_tool_items_emit_in_progress_tool_calls_with_matching_id_and_metadata() {
+    let cases = [
+        (
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-1",
+                    "command": "printf HOLDSTART; sleep 35",
+                    "cwd": "/work",
+                    "status": "inProgress"
+                }
+            }),
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "commandExecution",
+                    "id": "cmd-1",
+                    "command": "printf HOLDSTART; sleep 35",
+                    "cwd": "/work",
+                    "aggregatedOutput": "HOLDSTART\n",
+                    "status": "completed"
+                }
+            }),
+            "cmd-1",
+            "shell",
+            "printf HOLDSTART; sleep 35",
+            "commandExecution",
+            serde_json::json!({ "command": "printf HOLDSTART; sleep 35", "cwd": "/work" }),
+        ),
+        (
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc-1",
+                    "changes": [{ "path": "src/lib.rs", "kind": { "type": "update" } }],
+                    "status": "inProgress"
+                }
+            }),
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc-1",
+                    "changes": [{ "path": "src/lib.rs", "kind": { "type": "update" } }],
+                    "status": "completed"
+                }
+            }),
+            "fc-1",
+            "edit",
+            "fileChange",
+            "fileChange",
+            serde_json::json!([{ "path": "src/lib.rs", "kind": { "type": "update" } }]),
+        ),
+        (
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "webSearch",
+                    "id": "ws-1",
+                    "query": "rust async cancel",
+                    "status": "inProgress"
+                }
+            }),
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "webSearch",
+                    "id": "ws-1",
+                    "query": "rust async cancel",
+                    "status": "completed"
+                }
+            }),
+            "ws-1",
+            "search",
+            "rust async cancel",
+            "webSearch",
+            serde_json::json!({ "query": "rust async cancel" }),
+        ),
+        (
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "mcp-1",
+                    "server": "files",
+                    "tool": "read_file",
+                    "arguments": { "path": "/repo/README.md" },
+                    "status": "inProgress"
+                }
+            }),
+            serde_json::json!({
+                "threadId": "t",
+                "turnId": "u",
+                "item": {
+                    "type": "mcpToolCall",
+                    "id": "mcp-1",
+                    "server": "files",
+                    "tool": "read_file",
+                    "arguments": { "path": "/repo/README.md" },
+                    "result": { "content": [] },
+                    "status": "completed"
+                }
+            }),
+            "mcp-1",
+            "files/read_file",
+            "files/read_file",
+            "mcpToolCall",
+            serde_json::json!({ "path": "/repo/README.md" }),
+        ),
+    ];
+
+    for (started_params, completed_params, id, tool, title, kind, expected_input) in cases {
+        let started = ev(method::ITEM_STARTED, started_params)
+            .unwrap_or_else(|| panic!("expected ToolCall on item/started for {kind}"));
+        let completed = ev(method::ITEM_COMPLETED, completed_params)
+            .unwrap_or_else(|| panic!("expected ToolCall on item/completed for {kind}"));
+
+        assert_eq!(started.kind, AgentUpdateKind::ToolCall);
+        assert_eq!(started.data["status"], "in_progress");
+        assert_eq!(started.data["id"], id);
+        assert_eq!(started.data["tool"], tool);
+        assert_eq!(started.data["title"], title);
+        assert_eq!(started.data["kind"], kind);
+        assert_eq!(started.data["input"], expected_input);
+        assert!(started.data.get("output").is_none());
+
+        // Started and completed must share exact id/tool/title/kind so Lens and PACT merge into one row.
+        assert_eq!(started.data["id"], completed.data["id"]);
+        assert_eq!(started.data["tool"], completed.data["tool"]);
+        assert_eq!(started.data["title"], completed.data["title"]);
+        assert_eq!(started.data["kind"], completed.data["kind"]);
+        assert_eq!(completed.data["status"], "completed");
+    }
+
+    // Missing id on item/started must not emit an unmergeable orphan tool call.
+    assert!(ev(
+        method::ITEM_STARTED,
+        serde_json::json!({
+            "item": { "type": "commandExecution", "command": "sleep 5" }
+        })
+    )
+    .is_none());
+}

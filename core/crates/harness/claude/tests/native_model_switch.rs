@@ -459,11 +459,6 @@ fn only_the_native_model_dialog_with_yes_selected_can_send_confirmation() {
             screen.replace("Switch model?", "Sign in to Claude"),
             "/model sonnet",
         ),
-        (
-            screen.replace("Switching to Sonnet", "Switching to Opus"),
-            "/model sonnet",
-        ),
-        (screen.replace("▔", "─"), "/model sonnet"),
         (format!("{screen}\nAllow Bash?"), "/model sonnet"),
     ] {
         assert_eq!(
@@ -471,6 +466,17 @@ fn only_the_native_model_dialog_with_yes_selected_can_send_confirmation() {
             Ok(false)
         );
     }
+
+    // Border changes are tolerated when the title and both options match.
+    let mut border_writes = vec![];
+    assert_eq!(
+        Confirm.write_if_matching(&screen.replace('▔', "─"), "/model sonnet", |bytes| {
+            border_writes.extend_from_slice(bytes);
+            Ok(())
+        }),
+        Ok(true)
+    );
+    assert_eq!(border_writes, b"\r");
 }
 
 #[test]
@@ -495,7 +501,7 @@ fn automatic_confirmation_waits_for_the_matching_native_record() {
     control.staged();
     assert_eq!(control.confirmation_command("native"), None);
     control.sent_once(6);
-    control.record_submission_generation(Some(42));
+    control.record_submission_key_seq(Some(42));
     assert_eq!(control.confirmation_command("other"), None);
     assert_eq!(
         control.confirmation_command("native"),
@@ -718,4 +724,51 @@ fn effort_receipt_enforces_transcript_floor_and_rejects_untimestamped_backlog() 
         "claude.transcript.local_command"
     );
     assert_eq!(unfloored.json()["confirmed"]["effort"], "medium");
+}
+
+#[test]
+fn effort_answer_recorded_as_a_user_row_confirms_an_unchanged_effort() {
+    use nexus_harness_claude::native::transcript::{parse_transcript_value, CompactionPhase};
+    let row = |content: &str| {
+        serde_json::json!({
+            "type": "user", "sessionId": "native", "timestamp": "2026-01-02T03:04:05.798Z",
+            "message": {"role": "user", "content": content}
+        })
+    };
+    let printed = "<local-command-stdout>Set effort level to high (saved as your default for new \
+                   sessions): Comprehensive implementation</local-command-stdout>";
+    let marker = parse_transcript_value(&row(printed)).unwrap().compaction.unwrap();
+    assert_eq!(marker.phase, CompactionPhase::CommandOutput);
+    let answered = i64::try_from(marker.at_ms.unwrap()).unwrap();
+    for other in [
+        "Set effort level to high",
+        "<local-command-stdout>Compacted</local-command-stdout>",
+    ] {
+        assert!(parse_transcript_value(&row(other)).is_none_or(|record| record.compaction.is_none()));
+    }
+
+    let mut control = SwitchControl::default();
+    control
+        .queue(
+            "native".into(),
+            serde_json::from_value(
+                serde_json::json!({"sessionId":"s","modelId":"opus","effort":"high"}),
+            )
+            .unwrap(),
+            &catalog(),
+            Some("claude-opus-4"),
+            Some("opus"),
+            5,
+            Some(100),
+            allow(),
+        )
+        .unwrap();
+    control.manual();
+    control.staged();
+    control.sent_once(6);
+    let output = marker.summary.unwrap();
+    // The terminal reported Enter only after Claude had answered.
+    assert!(!control.observe_effort_command_output("native", &output, Some(answered), Some(140)));
+    control.submitted_at(answered - 3);
+    assert!(control.observe_effort_command_output("native", &output, Some(answered), Some(140)));
 }

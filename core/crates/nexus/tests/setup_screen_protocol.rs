@@ -2049,3 +2049,118 @@ async fn delivery_stuck_surfaces_not_responding_and_resize_recovers_online() {
         .freeze_background_presence_writers_for_shutdown()
         .await;
 }
+
+#[tokio::test]
+async fn proactive_setup_monitor_surfaces_claude_added_directory_and_bypass_warning_until_answered()
+{
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store.clone(), &Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let session = SessionId("s_claude_extra_dir".into());
+    seed_agent(&store, "a_claude_extra_dir", &session.0, "worker-startup").await;
+
+    let terminal = FakeClaudeTerminal::new();
+    let supervisor = state.pty_supervisor().expect("pty supervisor");
+    let (screen, completion) = supervisor
+        .bind_claude_test_terminal(&session, terminal.clone(), Arc::new(AliveHarnessInput))
+        .unwrap();
+    terminal.set_completion(completion);
+
+    let add_dir_screen = "\x1b[2J\x1b[H\
+────────────────────────────────────────────────────────────\r\n\
+Adding a new directory:\r\n\
+\r\n\
+/home/operator/.nexus/runtime/shared/claude-bus\r\n\
+\r\n\
+This session hasn't worked here before. Is this a directory you created or one you trust?\r\n\
+\r\n\
+❯ No, start without it\r\n\
+  Yes, add it\r\n\
+\r\n\
+enter to confirm · esc to exit\r\n";
+
+    terminal.paint_screen(add_dir_screen, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !screen.contents().contains("Adding a new directory:") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("added-directory screen rendered");
+
+    state.poll_setup_screens_once().await;
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&session)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
+        Some("needs_setup")
+    );
+    assert_eq!(
+        screen.waiting_delivery_notice().as_deref(),
+        Some("bus message waiting: waiting for setup")
+    );
+
+    let bypass_warning_screen = "\x1b[2J\x1b[H\
+────────────────────────────────────────────────────────────\r\n\
+WARNING: Claude Code running in Bypass Permissions mode\r\n\
+\r\n\
+By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.\r\n\
+\r\n\
+❯ No, exit\r\n\
+  Yes, I accept\r\n\
+\r\n\
+enter to confirm · esc to cancel\r\n";
+
+    terminal.paint_screen(bypass_warning_screen, false);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !screen.contents().contains("Bypass Permissions mode") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("bypass warning screen rendered");
+
+    state.poll_setup_screens_once().await;
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&session)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
+        Some("needs_setup")
+    );
+
+    terminal.paint_composer("");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !screen.contents().contains("bypass permissions on") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("ready composer rendered");
+
+    state.poll_setup_screens_once().await;
+    assert_eq!(
+        Sessions::new(&store)
+            .find_by_session_id(&session)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
+        Some("online")
+    );
+    assert_eq!(screen.waiting_delivery_notice(), None);
+
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}

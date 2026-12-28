@@ -42,6 +42,12 @@ enum OnEnter {
 #[derive(Default)]
 struct FakeState {
     composer: String,
+    /// While set, Claude neither reads nor paints; it works through these writes when it wakes.
+    frozen: Option<Vec<Vec<u8>>>,
+    /// Every prompt Claude took, in order.
+    submitted: Vec<String>,
+    /// Typed text joins what stands in the composer, and each clearing key takes one line part.
+    real_editor: bool,
     /// A native dialog Claude paints in place of its composer.
     dialog: Option<String>,
     queue: Vec<String>,
@@ -85,6 +91,9 @@ struct FakeClaude {
 impl FakeClaude {
     fn paint(&self) {
         let state = self.state.lock().unwrap();
+        if state.frozen.is_some() {
+            return;
+        }
         let mut frame = String::from("\x1b[2J\x1b[H● earlier reply\r\n\r\n");
         let mut row = 3;
         for entry in &state.queue {
@@ -182,6 +191,18 @@ impl FakeClaude {
         read(&self.state.lock().unwrap())
     }
 
+    fn freeze(&self) {
+        self.state.lock().unwrap().frozen = Some(Vec::new());
+    }
+
+    fn wake(&self) {
+        let missed = self.state.lock().unwrap().frozen.take();
+        for bytes in missed.into_iter().flatten() {
+            nexus_pty::TerminalWriter::write_bytes(self, &bytes).unwrap();
+        }
+        self.paint();
+    }
+
     /// Repaint after changing what Claude shows.
     fn show(&self, change: impl FnOnce(&mut FakeState)) {
         change(&mut self.state.lock().unwrap());
@@ -193,6 +214,10 @@ impl nexus_pty::TerminalWriter for FakeClaude {
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         {
             let mut state = self.state.lock().unwrap();
+            if let Some(missed) = &mut state.frozen {
+                missed.push(bytes.to_vec());
+                return Ok(());
+            }
             if state.dialog.is_some() {
                 state.dialog_keys += 1;
                 return Ok(());
@@ -219,7 +244,11 @@ impl nexus_pty::TerminalWriter for FakeClaude {
             {
                 let mut state = self.state.lock().unwrap();
                 state.pastes += 1;
-                state.composer = text;
+                if state.real_editor {
+                    state.composer.push_str(&text);
+                } else {
+                    state.composer = text;
+                }
             }
             self.paint();
             if self.collapse {
@@ -248,7 +277,10 @@ impl nexus_pty::TerminalWriter for FakeClaude {
                     OnEnter::Ignore => false,
                 };
                 if submit {
-                    state.composer.clear();
+                    let taken = std::mem::take(&mut state.composer);
+                    if !taken.is_empty() {
+                        state.submitted.push(taken);
+                    }
                     state.overflow_top = None;
                     if mode != OnEnter::ClearOnly {
                         self.accepted.store(true, Ordering::SeqCst);
@@ -257,7 +289,17 @@ impl nexus_pty::TerminalWriter for FakeClaude {
             }
             b"\x0b" | b"\x15" | b"\x7f" => {
                 let mut state = self.state.lock().unwrap();
-                state.composer.clear();
+                if state.real_editor {
+                    // The cursor is at the end: a kill takes the last line, delete its break.
+                    if bytes == b"\x7f" {
+                        state.composer.pop();
+                    } else {
+                        let keep = state.composer.rfind('\n').map_or(0, |at| at + 1);
+                        state.composer.truncate(keep);
+                    }
+                } else {
+                    state.composer.clear();
+                }
                 state.overflow_top = None;
                 state.other_writes += 1;
             }
@@ -282,6 +324,7 @@ impl TerminalBackend for FakeTerminal {
         }
     }
     fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+        self.0.paint();
         Ok(())
     }
     fn current_size(&self) -> Option<(u16, u16)> {
@@ -291,6 +334,8 @@ impl TerminalBackend for FakeTerminal {
 
 #[derive(Default)]
 struct FixtureOwner {
+    /// What the shared delivery confirmation answers about the text being typed.
+    seen: Mutex<Option<&'static str>>,
     lane: Mutex<()>,
     retired: AtomicBool,
     question: AtomicBool,
@@ -299,6 +344,12 @@ struct FixtureOwner {
     submission_notify: tokio::sync::Notify,
 }
 impl HeadedTurnState for FixtureOwner {
+    fn begin_typed(&self, _: &str) -> Option<u64> {
+        Some(1)
+    }
+    fn typed_seen(&self, _: u64) -> Option<&'static str> {
+        *self.seen.lock().unwrap()
+    }
     fn raw_write_lane(&self) -> &Mutex<()> {
         &self.lane
     }
@@ -374,6 +425,7 @@ fn fast() -> DeliveryTiming {
         poll: Duration::from_millis(20),
         paste_visible: Duration::from_millis(800),
         enter_retry: Duration::from_millis(150),
+        answer_after: Duration::from_millis(40),
         receipt_wait: Duration::from_millis(600),
         restore_empty: Duration::from_millis(300),
         ..Default::default()
@@ -461,7 +513,7 @@ async fn collapsed_paste_in_the_queue_is_a_queued_receipt() {
 }
 
 #[tokio::test]
-async fn enter_repeats_while_the_paste_remains_at_most_three_times_then_removes_it() {
+async fn enter_repeats_once_while_the_paste_remains_then_removes_it() {
     let rig = make_rig(OnEnter::Ignore, false, &[]).await;
     let error = deliver(&rig, "stuck paste", fast()).await.unwrap_err();
     // Finding 8: the composer kept our paste through every Enter, so nothing was taken: the
@@ -470,8 +522,8 @@ async fn enter_repeats_while_the_paste_remains_at_most_three_times_then_removes_
         nexus_pty::parse_headed_pre_entry_deferred(&error).is_some(),
         "{error}"
     );
-    // One Enter plus three retries; the text itself is written once and never replayed.
-    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 4));
+    // One Enter plus one retry; the text itself is written once and never replayed.
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 2));
     // Never leave our text behind.
     assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
 }
@@ -1565,7 +1617,7 @@ async fn retries_exhausted_with_the_paste_visible_defer_and_leave_nothing_behind
         "{error}"
     );
     assert!(nexus_pty::parse_headed_delivery_uncertain(&error).is_none());
-    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 4));
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 2));
     assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
 }
 
@@ -1795,14 +1847,15 @@ async fn model_switch_pending_defers_the_input() {
             .is_some_and(|reason| reason.contains("model switch pending")),
         "{operator}"
     );
-    let bus = harness
-        .submit_bus_prompt_observed("bus after the switch", Arc::new(CountAcceptance::default()))
+    // Bus messages from other agents may pass a waiting (unwritten) switch mid-turn so
+    // inter-agent traffic is never wedged, while the operator's own message stays held.
+    completion
+        .before_model_sensitive_input_for(
+            &AliveInput,
+            crate::daemon::claude_native_forwarder::ModelSensitiveCaller::Bus,
+        )
         .await
-        .unwrap_err();
-    assert!(
-        nexus_pty::parse_headed_pre_entry_deferred(&bus).is_some(),
-        "{bus}"
-    );
+        .expect("bus message must pass a waiting model switch mid-turn");
 }
 
 // Finding 6: receipts for inputs no longer in Claude's queue expire; the cap counts only while
@@ -5079,7 +5132,7 @@ async fn r1b_headed_delivery_mux_fenced_enter_controls_non_saturated_saturated_a
             },
             paste_visible: Duration::from_secs(3),
             enter_retry: Duration::from_millis(400),
-            max_enter_retries: 2,
+            answer_after: Duration::from_millis(40),
             receipt_wait: Duration::from_secs(3),
             restore_empty: Duration::from_secs(1),
             unreadable_alert_after: Duration::from_secs(15),
@@ -5653,4 +5706,198 @@ async fn unreadable_hold_timeout_clears_own_paste_clears_stuck_and_requeues() {
         None,
         "waiting_delivery_notice must be cleared when our unsent paste is cleaned up and requeued"
     );
+}
+
+/// Deliver as the queue does: a delivery that ended with nothing submitted is tried again.
+async fn deliver_with_retries(rig: &Rig, text: &str) -> Result<Delivered, String> {
+    let mut last = Err(String::new());
+    for _ in 0..4 {
+        last = deliver(rig, text, fast()).await;
+        match &last {
+            Err(error) if nexus_pty::parse_headed_pre_entry_deferred(error).is_some() => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            _ => break,
+        }
+    }
+    last
+}
+
+fn freeze_after_paste(rig: &Rig, wake_after: Option<Duration>) {
+    let fake = Arc::downgrade(&rig.fake);
+    *rig.fake.on_paste.lock().unwrap() = Some(Box::new(move || {
+        let Some(fake) = fake.upgrade() else { return };
+        if fake.snapshot(|s| s.pastes) > 1 {
+            return;
+        }
+        fake.freeze();
+        if let Some(wake_after) = wake_after {
+            later(&fake, wake_after, |fake| fake.wake());
+        }
+    }));
+}
+
+#[tokio::test]
+async fn a_claude_that_wakes_late_gets_the_message_once() {
+    // Waking at different moments: before a second Enter, while the text would have been taken
+    // back out, and after that.
+    for wake_after in [100, 300, 500, 700, 900, 1500, 2500] {
+        let rig = make_rig(OnEnter::Accept, false, &[]).await;
+        freeze_after_paste(&rig, Some(Duration::from_millis(wake_after)));
+        let _ = deliver_with_retries(&rig, "coloring is off too right?").await;
+        tokio::time::sleep(Duration::from_millis(wake_after + 600)).await;
+        assert_eq!(
+            rig.fake.snapshot(|s| s.submitted.clone()),
+            ["coloring is off too right?"],
+            "woke after {wake_after} ms"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_claude_that_never_answers_is_reported_unknown_and_gets_no_more_keys() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    freeze_after_paste(&rig, None);
+    let error = deliver(&rig, "is it there", fast()).await.unwrap_err();
+    assert!(
+        nexus_pty::parse_headed_delivery_uncertain(&error)
+            .is_some_and(|reason| reason.contains("not known whether the message arrived")),
+        "{error}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.frozen.clone().unwrap()),
+        [b"\r".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn a_sign_from_elsewhere_ends_the_delivery_without_another_key() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    freeze_after_paste(&rig, None);
+    let owner = rig.owner.clone();
+    later(&rig.fake, Duration::from_millis(200), move |_| {
+        *owner.seen.lock().unwrap() = Some("proxy");
+    });
+    assert_eq!(
+        deliver(&rig, "seen by the proxy", fast()).await,
+        Ok(Delivered::Accepted)
+    );
+    assert_eq!(rig.fake.snapshot(|s| s.frozen.as_ref().unwrap().len()), 1);
+
+    // The same message handed in again is not typed at all.
+    assert_eq!(
+        deliver(&rig, "seen by the proxy", fast()).await,
+        Ok(Delivered::Accepted)
+    );
+    assert_eq!(rig.fake.snapshot(|s| s.frozen.as_ref().unwrap().len()), 1);
+}
+
+#[tokio::test]
+async fn nothing_is_typed_behind_the_rest_of_a_message_that_was_cleared_halfway() {
+    use crate::daemon::unsubmitted_paste::UnsubmittedPasteTracker;
+    struct Owner(FixtureOwner, Mutex<UnsubmittedPasteTracker>);
+    impl HeadedTurnState for Owner {
+        fn raw_write_lane(&self) -> &Mutex<()> {
+            &self.0.lane
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+        fn has_open_turn(&self) -> bool {
+            false
+        }
+        fn submission_snapshot(&self) -> u64 {
+            0
+        }
+        fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late: bool) {
+            self.1.lock().unwrap().record(written, key_seq, late);
+        }
+        fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+            self.1.lock().unwrap().mark_painted(written, key_seq);
+        }
+        fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
+            self.1.lock().unwrap().mark_clearing(key_seq);
+        }
+        fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+            self.1.lock().unwrap().retire_if_painted(key_seq);
+        }
+        fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+            self.1
+                .lock()
+                .unwrap()
+                .retire_if_painted_and_matches(written, key_seq);
+        }
+        fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+            self.1.lock().unwrap().retire_on_accepted(written);
+        }
+        fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+            self.1.lock().unwrap().at_key_seq(key_seq)
+        }
+        fn match_unsubmitted_readable(&self, text: &str, key_seq: u64) -> Option<String> {
+            self.1
+                .lock()
+                .unwrap()
+                .match_readable(text, key_seq, |written, shown| written == shown)
+        }
+    }
+    let long = (1..=9)
+        .map(|n| format!("line {n} of a long message from another agent"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for freeze_after_keys in [1, 3, 5, 8, 12] {
+        let rig = make_rig(OnEnter::Ignore, false, &[]).await;
+        rig.fake.state.lock().unwrap().real_editor = true;
+        let owner = Owner(FixtureOwner::default(), Mutex::default());
+        let accepted = rig.fake.accepted.clone();
+        let send = async |text: &str| {
+            deliver_headed_prompt(
+                &DeliveryTarget {
+                    input: &AliveInput,
+                    terminal: &rig.screen,
+                    owner: &owner,
+                    strategy: TuiSubmitStrategy::Claude,
+                    append_trailing_newline: true,
+                    label: "fixture",
+                    yields_to_operator: true,
+                },
+                text,
+                &DeliveryEvidence {
+                    accepted: &|| accepted.load(Ordering::SeqCst),
+                    native_queue: false,
+                    receipt_kind: nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+                },
+                fast(),
+            )
+            .await
+        };
+        // Claude stops reading while its composer is being cleared, and wakes later.
+        let fake = rig.fake.clone();
+        let watch = tokio::spawn(async move {
+            while fake.snapshot(|s| s.other_writes) < freeze_after_keys {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            fake.freeze();
+            tokio::time::sleep(Duration::from_millis(2600)).await;
+            *fake.on_enter.lock().unwrap() = OnEnter::Accept;
+            fake.wake();
+        });
+        let error = send(&long).await.unwrap_err();
+        assert!(!error.is_empty());
+        // The next message arrives while the rest still stands there.
+        let mut next = send("the next notification").await;
+        for _ in 0..12 {
+            if next.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            next = send("the next notification").await;
+        }
+        watch.await.unwrap();
+        assert!(next.is_ok(), "{next:?}");
+        assert_eq!(
+            rig.fake.snapshot(|s| s.submitted.clone()),
+            ["the next notification"],
+            "froze after {freeze_after_keys} keys"
+        );
+    }
 }

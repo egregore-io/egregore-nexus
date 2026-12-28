@@ -3,6 +3,7 @@ import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from 
 import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
 import {
   gatewayNowStore,
+  getDurableTopicGeneration,
   hasDeviceReadScope,
   isDeviceResourceAllowedSync,
   isNowTopic,
@@ -27,11 +28,14 @@ import {
   LOCAL_CLIENT_KEY_HEADER,
   LOCAL_IPC_TOKEN_HEADER,
   bindProvenSocketCaller,
+  bindSocketLocality,
   currentSocketLocality,
+  deriveSocketRequest,
   hasForwardedProxyHeaders,
   isDirectLoopbackRequest,
   isLoopbackSocketAddress,
   resolveGatewayCaller,
+  runWithRequestLocality,
 } from "../auth/requestIdentity";
 import { webAuthModeFromEnv } from "../auth/webAuthMode";
 import {
@@ -51,7 +55,7 @@ import {
 import { emptyDeviceResources } from "../devices/crypto";
 import { isDeviceSessionStillActive } from "../devices/store";
 import { sharedDeviceSessionHub } from "../devices/sessionHub";
-import { upgradeLens } from "../remote/lens";
+import { LENS_PER_MESSAGE_DEFLATE, upgradeLens } from "../remote/lens";
 import { parseCookies } from "../http/cookies";
 import {
   inspectTunnelAuthHeaders,
@@ -66,8 +70,30 @@ const RELAY_BUS_WS_PATH = "/api/v1/relay/bus";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
-const MAX_PENDING_LIVE_DURABLE = 4096;
 const MAX_SESSION_CONTROL_FRAME_BYTES = 8 * 1024 * 1024;
+
+// Singleflight in-flight page reads keyed by (db, topic, streamEpoch, afterSeq, limit)
+// so aligned subscribers on the same topic share one store query without caching stale results.
+const inFlightDurablePageReads = new WeakMap();
+
+function readDurablePageCoalesced(db, options) {
+  let byKey = inFlightDurablePageReads.get(db);
+  if (!byKey) {
+    byKey = new Map();
+    inFlightDurablePageReads.set(db, byKey);
+  }
+  const topicGen = getDurableTopicGeneration(options.topic ?? "");
+  const key = `${options.topic ?? ""}\0${topicGen}\0${options.streamEpoch ?? ""}\0${options.afterSeq}\0${options.limit ?? ""}`;
+  const existing = byKey.get(key);
+  if (existing) return existing;
+  const promise = readDurableEventsSince(db, options).finally(() => {
+    if (byKey.get(key) === promise) {
+      byKey.delete(key);
+    }
+  });
+  byKey.set(key, promise);
+  return promise;
+}
 const SESSION_BACKPRESSURE_REASON = "session.bp:";
 const DEVELOPER_BACKPRESSURE_REASON = "developer.backpressure:";
 const TOOL_CALL_TOPIC_PREFIX = "sys.agent.";
@@ -339,7 +365,7 @@ export function handleWs(socket, request, deps = {}) {
         }
         const nextHeaders = new Headers(currentRequest.headers);
         nextHeaders.set("authorization", `Bearer ${bearer}`);
-        const nextRequest = new Request(currentRequest.url, {
+        const nextRequest = deriveSocketRequest(currentRequest, currentRequest.url, {
           method: currentRequest.method,
           headers: nextHeaders,
         });
@@ -454,7 +480,7 @@ export function handleWs(socket, request, deps = {}) {
           const url = new URL(`/api/v1/sessions/${encodeURIComponent(sessionId)}/acp-requests`, request.url);
           url.searchParams.set("agentId", boundTarget.agentId);
           if (remoteNode) url.searchParams.set("node", remoteNode);
-          const response = await deps.fetchHandler(new Request(url, {
+          const response = await deps.fetchHandler(deriveSocketRequest(currentRequest, url, {
             headers: currentRequest.headers, signal: abort.signal,
           }));
           if (!response.ok) return;
@@ -466,7 +492,7 @@ export function handleWs(socket, request, deps = {}) {
         const resolvePeerCaller = deps.fetchHandler && (async () => {
           const localNode = stringField(deps.peerLinkManager?.localNodeName);
           if (!localNode) return undefined;
-          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", currentRequest.url), {
+          const whoamiRes = await deps.fetchHandler(deriveSocketRequest(currentRequest, new URL("/api/v1/whoami", currentRequest.url), {
             headers: currentRequest.headers,
             signal: abort.signal,
           }));
@@ -889,6 +915,11 @@ export async function attachAguiWsUpgrade(server, options = {}) {
   }
   const { WebSocketServer } = await import("ws");
   const wss = new WebSocketServer({ noServer: true });
+  const lensWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: 32 * 1024 * 1024,
+    perMessageDeflate: LENS_PER_MESSAGE_DEFLATE,
+  });
   // ONE watcher per gateway process. Lane sockets subscribe to this hub; they never create their
   // own timers or DB polls. The hub reads the append-only transition projection with a monotonic
   // cursor and fans events out by exact durable session id.
@@ -914,9 +945,9 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     let upgradePath = "";
     try { upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname; }
     catch { socket.destroy(); return; }
-    const isTunneled =
-      override.fromTunnel === true ||
-      Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
+    const upgradeLocality = currentSocketLocality();
+    const tunnelLocality = upgradeLocality?.remoteAddress?.startsWith("tunnel:") ? upgradeLocality : undefined;
+    const isTunneled = override.fromTunnel === true || Boolean(tunnelLocality);
     if (!isTunneled && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
       void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
       return;
@@ -983,6 +1014,17 @@ export async function attachAguiWsUpgrade(server, options = {}) {
     let request;
     try { request = bindWebSocketCsrf(nodeUpgradeRequestToFetch(req, override.publicOrigin ?? publicOrigin)); }
     catch { socket.destroy(); return; }
+    // The real socket, read as for an HTTP request. A tunneled upgrade has the locality its tunnel
+    // set, public origin included. Without one it still counts as tunneled, and is never local.
+    const socketLocality = {
+      remoteAddress: req.socket?.remoteAddress ?? null,
+      forwarded: hasForwardedProxyHeaders(req.headers),
+    };
+    bindSocketLocality(request, !isTunneled ? socketLocality : tunnelLocality ?? {
+      remoteAddress: "tunnel:unknown",
+      forwarded: true,
+      ...(override.publicOrigin ? { tunnelPublicOrigin: override.publicOrigin } : {}),
+    });
     const url = new URL(request.url);
     if (url.pathname === "/lens/socket") {
       const origin = override.publicOrigin ?? currentSocketLocality()?.tunnelPublicOrigin;
@@ -994,7 +1036,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       socket.once("error", () => socket.destroy());
       void upgradeLens(request, origin, options, (connected) => {
         if (stopped || socket.destroyed) return socket.destroy();
-        wss.handleUpgrade(req, socket, head, connected);
+        lensWss.handleUpgrade(req, socket, head, connected);
       }, reject).catch(() => reject(403));
       return;
     }
@@ -1020,16 +1062,18 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       const onErr = () => {};
       socket.on("error", onErr);
       const authMode = options.authMode ?? webAuthModeFromEnv(process.env);
-      void resolveGatewayCaller(
+      // The Host header is not evidence: local authority needs this connection's own socket.
+      void runWithRequestLocality(request, () => resolveGatewayCaller(
         request,
         {
           authMode,
           db: options.db ?? options.canonicalDb,
           canonicalDb: options.canonicalDb,
           verifyLocalOperatorToken: options.verifyLocalOperatorToken,
+          requireLocalSocket: true,
         },
         { rejectInvalidExplicit: true, requireIdentity: false },
-      )
+      ))
         .then((resolved) => {
           socket.removeListener("error", onErr);
           if (stopped || socket.destroyed) return;
@@ -1136,15 +1180,7 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       socket.destroy();
       return;
     }
-    const wsOptions = isTunneled
-      ? socketOptions
-      : {
-          ...socketOptions,
-          socketLocality: {
-            remoteAddress: req.socket?.remoteAddress ?? null,
-            forwarded: hasForwardedProxyHeaders(req.headers),
-          },
-        };
+    const wsOptions = isTunneled ? socketOptions : { ...socketOptions, socketLocality };
     wss.handleUpgrade(req, socket, head, (ws) => {
       const handle = handleWs(ws, request, wsOptions);
       handles.add(handle);
@@ -1166,8 +1202,12 @@ export async function attachAguiWsUpgrade(server, options = {}) {
         const acpBridge = options.acpLaneBridge?.close();
         for (const handle of handles) handle.close(1001, "gateway shutdown");
         for (const ws of wss.clients) ws.terminate();
+        for (const ws of lensWss.clients) ws.terminate();
         const results = await Promise.allSettled([acp, acpBridge, ...[...handles].map(handle => handle.closed)]);
-        await new Promise(resolve => wss.close(() => resolve()));
+        await Promise.all([
+          new Promise(resolve => wss.close(() => resolve())),
+          new Promise(resolve => lensWss.close(() => resolve())),
+        ]);
         if (ownsSharedHookDecisions) closeSharedHookDecisionsClient();
         const errors = results.filter(result => result.status === "rejected");
         if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Gateway WebSocket shutdown failed");
@@ -1180,14 +1220,14 @@ export function toObserveRequest(request, signal = request.signal) {
   const url = new URL(request.url);
   if (SESSION_EVENTS_PATH.test(url.pathname)) {
     if (signal === request.signal) return request;
-    return new Request(url, {
+    return deriveSocketRequest(request, url, {
       method: request.method,
       headers: request.headers,
       signal,
     });
   }
   url.pathname = "/api/agui/observe";
-  return new Request(url, {
+  return deriveSocketRequest(request, url, {
     method: "GET",
     headers: request.headers,
     signal,
@@ -1606,9 +1646,17 @@ async function handleClientFrame(
         : (normalizeSessionLookup(frame.target, frame.agentId)
           ?? sessionTargetFromRequest(request));
       if (!target) throw new Error("interrupt requires a target session");
+      const rawActionId =
+        (typeof frame.actionId === "string" && /^[A-Za-z0-9._:-]{1,96}$/.test(frame.actionId.trim())
+          ? frame.actionId.trim()
+          : undefined) ??
+        (typeof frame.traceId === "string" && /^[A-Za-z0-9._:-]{1,96}$/.test(frame.traceId.trim())
+          ? frame.traceId.trim()
+          : undefined) ??
+        (/^[A-Za-z0-9._:-]{1,96}$/.test(clientMessageId) ? clientMessageId : undefined);
       logStopTiming({
         phase: "stop.gateway_interrupt_received",
-        stop_id: createHash("sha256").update(clientMessageId).digest("hex").slice(0, 16),
+        stop_id: rawActionId ?? createHash("sha256").update(clientMessageId).digest("hex").slice(0, 16),
         session_id: target.expectedSessionId,
       });
       const response = await interruptInput({ target: sessionTargetWireValue(target), clientMessageId }, request);
@@ -1904,6 +1952,9 @@ class SessionAcpRequests {
           if (!this.#closed) sendJson(this.#socket, frame);
         },
         onSettled: (frame) => {
+          if (!this.#closed) sendJson(this.#socket, frame);
+        },
+        onUnavailable: (frame) => {
           if (!this.#closed) sendJson(this.#socket, frame);
         },
       },
@@ -2368,7 +2419,7 @@ export class CommandQueueHub {
       owner: observation.owner,
       revision: observation.revision,
       // Correlation metadata is never an authority field or forwarded client payload.
-      ...(typeof frame.stopId === "string" && /^[a-f0-9]{16}$/.test(frame.stopId)
+      ...(typeof frame.stopId === "string" && /^[A-Za-z0-9._:-]{1,96}$/.test(frame.stopId)
         ? { stopId: frame.stopId } : {}),
     };
     const group = this.#groups.get(subscriber.authKey);
@@ -2686,7 +2737,7 @@ export class CommandQueueHub {
     if (target.agentId) url.searchParams.set("agentId", target.agentId);
     if (target.expectedSessionId)
       url.searchParams.set("expectedSessionId", target.expectedSessionId);
-    const snapshotReq = new Request(url, { method: "GET", headers: request.headers });
+    const snapshotReq = deriveSocketRequest(request, url, { method: "GET", headers: request.headers });
     const response = group?.queueFetch
       ? await group.queueFetch(snapshotReq)
       : await routeThroughFetchHandler(this.#deps, snapshotReq);
@@ -2914,7 +2965,7 @@ export class CommandQueueHub {
         url.pathname = "/api/conversation/prompt";
         url.search = "";
         url.searchParams.set("eventsAfter", String(requestCursor));
-        const eventsReq = new Request(url, { method: "GET", headers: group.request.headers });
+        const eventsReq = deriveSocketRequest(group.request, url, { method: "GET", headers: group.request.headers });
         const response = group.queueFetch
           ? await group.queueFetch(eventsReq)
           : await routeThroughFetchHandler(this.#deps, eventsReq);
@@ -3577,7 +3628,7 @@ function defaultResolveHarness(deps) {
     url.search = "?includeOffline=true";
     const response = await routeThroughFetchHandler(
       deps,
-      new Request(url, { method: "GET", headers: request.headers }),
+      deriveSocketRequest(request, url, { method: "GET", headers: request.headers }),
     );
     if (!response.ok) return undefined;
     const members = await response.json();
@@ -4203,7 +4254,7 @@ class DeveloperEventSubscriptions {
           resolved = await this.#deps.resolveCaller(this.#request).catch(() => undefined);
         } else if (typeof this.#deps.fetchHandler === "function") {
           const res = await this.#deps.fetchHandler(
-            new Request(new URL("/api/v1/whoami", this.#request.url), {
+            deriveSocketRequest(this.#request, new URL("/api/v1/whoami", this.#request.url), {
               method: "GET",
               headers: this.#request.headers,
             }),
@@ -4253,7 +4304,9 @@ class DeveloperEventSubscriptions {
     if (target?.sessionId && typeof this.#deps.fetchHandler === "function") {
       try {
         const url = new URL(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/hitl-status`, this.#request.url);
-        const res = await this.#deps.fetchHandler(new Request(url, { method: "GET", headers: this.#request.headers }));
+        const res = await this.#deps.fetchHandler(
+          deriveSocketRequest(this.#request, url, { method: "GET", headers: this.#request.headers }),
+        );
         if (res.ok) return true;
         if (res.status === 503) {
           const body = await res.json().catch(() => null);
@@ -4694,240 +4747,150 @@ class DeveloperEventSubscriptions {
       return this.#cachedCaller ?? caller;
     };
 
-    let catchingUp = true;
-    let liveOverflow = false;
-    const pendingLive = [];
-    let durableLiveChain = Promise.resolve();
-    let durableLivePending = 0;
+    const pageSize = this.#deps.durableCatchupPageSize;
+    let resolvedDb = null;
+    let currentEpoch = streamEpoch;
+    let ackSent = false;
+    let catchupDone = false;
+    let reading = false;
+    let needsAnotherRead = false;
 
-    const deliverLiveDurable = async (committed) => {
-      if (!state.active || this.#closed || committed.topic !== topic) return;
-      if (committed.seq <= state.cursor) return;
-      const activeCaller = await resolveActiveCaller();
-      if (!state.active || this.#closed || !activeCaller) return;
-      if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
-      state.cursor = committed.seq;
-      if (!this.#sendTopicFrame({
-        t: "topic.event",
-        topic,
-        streamEpoch: committed.durableEpoch,
-        seq: committed.seq,
-        eventId: committed.eventId,
-        kind: committed.kind,
-        occurredAt: committed.occurredAt,
-        data: committed.payload,
-      })) {
-        cleanupIfCurrent();
-      }
-    };
-
-    state.daemonUnsubscribe = subscribeDurableEventsCommitted((committed) => {
-      if (!state.active || this.#closed || committed.topic !== topic) return;
-      if (catchingUp) {
-        if (pendingLive.length >= MAX_PENDING_LIVE_DURABLE) {
-          liveOverflow = true;
-          return;
-        }
-        pendingLive.push(committed);
+    const drainFromStore = async () => {
+      if (reading) {
+        needsAnotherRead = true;
         return;
       }
-      if (committed.seq <= state.cursor) return;
-      if (
-        (this.#deps.caller
-          || (this.#cachedCaller
-            && (!this.#nowStore || this.#cachedCallerAuthRev === this.#nowStore.authRevision)
-            && !this.#callerResolvePromise))
-        && durableLivePending === 0
-      ) {
-        const activeCaller = this.#deps.caller ?? this.#cachedCaller ?? caller;
-        if (!this.#canObserveDurableEvent(activeCaller, topic, committed.payload)) return;
-        state.cursor = committed.seq;
-        if (!this.#sendTopicFrame({
-          t: "topic.event",
-          topic,
-          streamEpoch: committed.durableEpoch,
-          seq: committed.seq,
-          eventId: committed.eventId,
-          kind: committed.kind,
-          occurredAt: committed.occurredAt,
-          data: committed.payload,
-        })) {
-          cleanupIfCurrent();
-        }
-        return;
-      }
-      durableLivePending += 1;
-      durableLiveChain = durableLiveChain
-        .then(() => deliverLiveDurable(committed))
-        .catch(() => {})
-        .finally(() => { durableLivePending -= 1; });
-    });
-
-    try {
-      const db = await this.#deps.canonicalDb();
-      if (!state.active || this.#closed) {
-        cleanupIfCurrent();
-        return;
-      }
-
-      let pageAfterSeq = afterSeq;
-      let pageEpoch = streamEpoch;
-      let replayedMaxSeq = afterSeq;
-      let ackSent = false;
-      let catchupCursor = afterSeq;
-      let catchupEpoch = streamEpoch;
-      const pageSize = this.#deps.durableCatchupPageSize;
-
-      while (true) {
-        const read = await readDurableEventsSince(db, {
-          topic,
-          streamEpoch: pageEpoch,
-          afterSeq: pageAfterSeq,
-          ...(pageSize !== undefined ? { limit: pageSize } : {}),
-        });
-        if (!state.active || this.#closed) {
-          cleanupIfCurrent();
-          return;
-        }
-        catchupEpoch = read.durableEpoch;
-
-        if (!ackSent) {
-          ackSent = true;
-          sendJson(this.#socket, {
-            t: "subscribe.ack",
-            topic,
-            streamEpoch: read.durableEpoch,
-            afterSeq,
-            resumed: !read.gap && (streamEpoch !== null || afterSeq > 0),
-          });
-        }
-
-        if (read.gap) {
-          catchupCursor = read.currentSeq;
-          if (!this.#sendTopicFrame({
-            t: "subscribe.gap",
-            topic,
-            streamEpoch: read.durableEpoch,
-            afterSeq: pageAfterSeq,
-            currentSeq: read.currentSeq,
-            reason: read.gap,
-            ...(read.firstRetainedSeq !== undefined ? { firstRetainedSeq: read.firstRetainedSeq } : {}),
-          })) {
-            cleanupIfCurrent();
-            return;
-          }
-          break;
-        }
-
-        for (const row of read.events) {
+      reading = true;
+      try {
+        do {
+          needsAnotherRead = false;
           if (!state.active || this.#closed) {
             cleanupIfCurrent();
             return;
           }
-          if (row.seq > replayedMaxSeq) replayedMaxSeq = row.seq;
-          const activeCaller = await resolveActiveCaller();
-          if (!state.active || this.#closed || !activeCaller) {
+
+          const db = resolvedDb ?? (resolvedDb = await this.#deps.canonicalDb());
+          if (!state.active || this.#closed) {
             cleanupIfCurrent();
             return;
           }
-          if (!this.#canObserveDurableEvent(activeCaller, topic, row.payload)) continue;
-          if (!this.#sendTopicFrame({
-            t: "topic.event",
-            topic,
-            streamEpoch: read.durableEpoch,
-            seq: row.seq,
-            eventId: row.eventId,
-            kind: row.kind,
-            occurredAt: row.occurredAt,
-            data: row.payload,
-          })) {
-            cleanupIfCurrent();
-            return;
+
+          while (true) {
+            if (!state.active || this.#closed) {
+              cleanupIfCurrent();
+              return;
+            }
+            const readAfterSeq = state.cursor;
+            const read = await readDurablePageCoalesced(db, {
+              topic,
+              streamEpoch: currentEpoch,
+              afterSeq: readAfterSeq,
+              ...(pageSize !== undefined ? { limit: pageSize } : {}),
+            });
+            if (!state.active || this.#closed) {
+              cleanupIfCurrent();
+              return;
+            }
+            currentEpoch = read.durableEpoch;
+
+            if (!ackSent) {
+              ackSent = true;
+              sendJson(this.#socket, {
+                t: "subscribe.ack",
+                topic,
+                streamEpoch: read.durableEpoch,
+                afterSeq,
+                resumed: !read.gap && (streamEpoch !== null || afterSeq > 0),
+              });
+            }
+
+            if (read.gap) {
+              state.cursor = read.currentSeq;
+              if (!this.#sendTopicFrame({
+                t: "subscribe.gap",
+                topic,
+                streamEpoch: read.durableEpoch,
+                afterSeq: readAfterSeq,
+                currentSeq: read.currentSeq,
+                reason: read.gap,
+                ...(read.firstRetainedSeq !== undefined ? { firstRetainedSeq: read.firstRetainedSeq } : {}),
+              })) {
+                cleanupIfCurrent();
+                return;
+              }
+              break;
+            }
+
+            for (const row of read.events) {
+              if (!state.active || this.#closed) {
+                cleanupIfCurrent();
+                return;
+              }
+              const activeCaller = await resolveActiveCaller();
+              if (!state.active || this.#closed || !activeCaller) {
+                cleanupIfCurrent();
+                return;
+              }
+              if (this.#canObserveDurableEvent(activeCaller, topic, row.payload)) {
+                if (!this.#sendTopicFrame({
+                  t: "topic.event",
+                  topic,
+                  streamEpoch: read.durableEpoch,
+                  seq: row.seq,
+                  eventId: row.eventId,
+                  kind: row.kind,
+                  occurredAt: row.occurredAt,
+                  data: row.payload,
+                })) {
+                  cleanupIfCurrent();
+                  return;
+                }
+              }
+              if (row.seq > state.cursor) {
+                state.cursor = row.seq;
+              }
+            }
+
+            if (!read.hasMore) {
+              if (read.currentSeq > state.cursor) {
+                state.cursor = read.currentSeq;
+              }
+              break;
+            }
           }
-        }
 
-        if (!read.hasMore) {
-          catchupCursor = Math.max(read.currentSeq, replayedMaxSeq);
-          break;
-        }
-        pageAfterSeq = read.lastReturnedSeq;
-        pageEpoch = read.durableEpoch;
-      }
-
-      if (liveOverflow) {
-        if (this.#sendTopicFrame({
-          t: "subscribe.gap",
-          topic,
-          streamEpoch: catchupEpoch ?? "",
-          afterSeq: catchupCursor,
-          currentSeq: catchupCursor,
-          reason: "live_buffer_overflow",
-        })) {
-          this.#sendTopicFrame({
-            t: "catchup.end",
-            topic,
-            streamEpoch: catchupEpoch ?? "",
-            seq: catchupCursor,
-          });
-        }
+          if (!catchupDone) {
+            catchupDone = true;
+            if (!this.#sendTopicFrame({
+              t: "catchup.end",
+              topic,
+              streamEpoch: currentEpoch ?? "",
+              seq: state.cursor,
+            })) {
+              cleanupIfCurrent();
+              return;
+            }
+          }
+        } while (needsAnotherRead && state.active && !this.#closed);
+      } catch (error) {
         cleanupIfCurrent();
+        if (this.#closed) return;
+        sendJson(this.#socket, { t: "subscribe.err", topic, error: messageForError(error) });
+      } finally {
+        reading = false;
+      }
+    };
+
+    state.daemonUnsubscribe = subscribeDurableEventsCommitted((notice) => {
+      if (!state.active || this.#closed || notice?.topic !== topic) return;
+      if (reading) {
+        needsAnotherRead = true;
         return;
       }
+      void drainFromStore();
+    });
 
-      if (!this.#sendTopicFrame({
-        t: "catchup.end",
-        topic,
-        streamEpoch: catchupEpoch ?? "",
-        seq: catchupCursor,
-      })) {
-        cleanupIfCurrent();
-        return;
-      }
-
-      state.cursor = catchupCursor;
-      while (pendingLive.length > 0) {
-        if (!state.active || this.#closed) {
-          cleanupIfCurrent();
-          return;
-        }
-        if (liveOverflow) {
-          this.#sendTopicFrame({
-            t: "subscribe.gap",
-            topic,
-            streamEpoch: catchupEpoch ?? "",
-            afterSeq: state.cursor,
-            currentSeq: state.cursor,
-            reason: "live_buffer_overflow",
-          });
-          cleanupIfCurrent();
-          return;
-        }
-        const committed = pendingLive.shift();
-        if (!committed || committed.seq <= state.cursor) continue;
-        if (catchupEpoch && committed.durableEpoch !== catchupEpoch) {
-          if (!this.#sendTopicFrame({
-            t: "subscribe.gap",
-            topic,
-            streamEpoch: committed.durableEpoch,
-            afterSeq: state.cursor,
-            currentSeq: committed.seq,
-            reason: "epoch_changed",
-          })) {
-            cleanupIfCurrent();
-            return;
-          }
-          catchupEpoch = committed.durableEpoch;
-          state.cursor = committed.seq;
-          continue;
-        }
-        await deliverLiveDurable(committed);
-      }
-      catchingUp = false;
-    } catch (error) {
-      cleanupIfCurrent();
-      if (this.#closed) return;
-      sendJson(this.#socket, { t: "subscribe.err", topic, error: messageForError(error) });
-    }
+    await drainFromStore();
   }
 
   #sendEvent(state, event) {
@@ -5622,7 +5585,7 @@ function requestWithJson(parent, path, body, idempotencyKey, method = "POST") {
       headers.delete(name);
     }
   }
-  const request = new Request(url, {
+  const request = deriveSocketRequest(parent, url, {
     method,
     headers,
     body: JSON.stringify(body),
@@ -5855,7 +5818,7 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
   if (typeof deps.fetchHandler === "function") {
     const whoamiUrl = new URL("/api/v1/whoami", request.url);
     const res = await deps.fetchHandler(
-      new Request(whoamiUrl, { headers: request.headers, signal }),
+      deriveSocketRequest(request, whoamiUrl, { headers: request.headers, signal }),
     );
     if (res.status === 403) {
       const body = await res.json().catch(() => null);
@@ -5942,7 +5905,7 @@ async function resolveBearerPrincipal(request, deps, signal) {
     }
     if (typeof deps.fetchHandler === "function") {
       const res = await deps.fetchHandler(
-        new Request(new URL("/api/v1/whoami", request.url), {
+        deriveSocketRequest(request, new URL("/api/v1/whoami", request.url), {
           method: "GET",
           headers: request.headers,
           signal,

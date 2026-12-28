@@ -589,3 +589,483 @@ fn production_routing_turn_exec_mounts_daemon_acp_sessions() {
         "production RoutingTurnExec must mount daemon-internal RoutedAcpSessionPort"
     );
 }
+
+struct FakeBoundedStopHarness {
+    stop_calls: Mutex<Vec<bool>>,
+    outcome: Mutex<Result<nexus_pty::HeadedStopOutcome, String>>,
+}
+
+impl FakeBoundedStopHarness {
+    fn new(outcome: Result<nexus_pty::HeadedStopOutcome, String>) -> Arc<Self> {
+        Arc::new(Self {
+            stop_calls: Mutex::new(Vec::new()),
+            outcome: Mutex::new(outcome),
+        })
+    }
+}
+
+#[async_trait]
+impl HarnessInput for FakeBoundedStopHarness {
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn interrupt_active_turn(&self) -> Result<(), String> {
+        panic!("bound headed ACP session must dispatch stop through ACP stop_active_turn_with_outcome, not raw interrupt_active_turn")
+    }
+    async fn stop_active_turn(&self) -> Result<(), String> {
+        panic!("bound headed ACP session must dispatch stop through ACP stop_active_turn_with_outcome, not raw stop_active_turn")
+    }
+    async fn stop_active_turn_with_outcome(
+        &self,
+        deliver_queued: bool,
+    ) -> Result<nexus_pty::HeadedStopOutcome, String> {
+        self.stop_calls.lock().unwrap().push(deliver_queued);
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn stop_routes_through_headed_acp_port_with_mode_and_surfaces_failure() {
+    let pty = PtyTransport::default();
+    let session_ok = SessionId("s_stop_acp_ok".into());
+    let harness_ok = FakeBoundedStopHarness::new(Ok(nexus_pty::HeadedStopOutcome::Stopped {
+        evidence: "native-turn-ended".into(),
+    }));
+    pty.bind(session_ok.clone(), harness_ok.clone());
+
+    let session_err = SessionId("s_stop_acp_err".into());
+    let harness_err = FakeBoundedStopHarness::new(Err(
+        "stop_failed: Claude turn is still running after interrupt and fallback key press".into(),
+    ));
+    pty.bind(session_err.clone(), harness_err.clone());
+
+    let updates = GatewayStreamPublisher::new(64);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty.clone(), Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_internal_headed_dispatch(),
+    );
+    let exec = RoutingTurnExec::new(
+        CodexAppServerTransport::new(),
+        pty,
+        Arc::new(NeverHeadlessAcp),
+    )
+    .with_acp_session_port(routed);
+
+    exec.stop_active_turn(&session_ok, nexus_contracts::ports::StopMode::DeliverQueued)
+        .await
+        .expect("headed ACP stop DeliverQueued succeeds");
+    exec.interrupt_active_turn(&session_ok)
+        .await
+        .expect("headed ACP interrupt_active_turn succeeds");
+    assert_eq!(*harness_ok.stop_calls.lock().unwrap(), vec![true, false]);
+
+    let err = exec
+        .stop_active_turn(&session_err, nexus_contracts::ports::StopMode::DeliverQueued)
+        .await
+        .expect_err("running turn past bound must surface stop_failed through ACP");
+    assert!(
+        err.message.contains("stop_failed"),
+        "expected stop_failed reason, got: {}",
+        err.message
+    );
+    assert_eq!(*harness_err.stop_calls.lock().unwrap(), vec![true]);
+}
+
+#[tokio::test]
+async fn stop_and_interrupt_fall_back_when_headed_binding_lacks_prompt_controls_or_acp() {
+    struct NoPromptControlsHarness {
+        interrupts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+    #[async_trait]
+    impl HarnessInput for NoPromptControlsHarness {
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn headed_acp_turns(&self) -> bool {
+            true
+        }
+        fn headed_acp_supports_prompt_controls(&self) -> bool {
+            false
+        }
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            self.interrupts.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        async fn stop_active_turn(&self) -> Result<(), String> {
+            self.stops.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    struct RawPtyStopHarness {
+        interrupts: AtomicUsize,
+        stops: AtomicUsize,
+    }
+    #[async_trait]
+    impl HarnessInput for RawPtyStopHarness {
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn interrupt_active_turn(&self) -> Result<(), String> {
+            self.interrupts.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+        async fn stop_active_turn(&self) -> Result<(), String> {
+            self.stops.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let pty = PtyTransport::default();
+    let s_no_ctrl = SessionId("s_no_prompt_controls".into());
+    let h_no_ctrl = Arc::new(NoPromptControlsHarness {
+        interrupts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    pty.bind(s_no_ctrl.clone(), h_no_ctrl.clone());
+
+    let s_raw = SessionId("s_raw_pty_stop".into());
+    let h_raw = Arc::new(RawPtyStopHarness {
+        interrupts: AtomicUsize::new(0),
+        stops: AtomicUsize::new(0),
+    });
+    pty.bind(s_raw.clone(), h_raw.clone());
+
+    let updates = GatewayStreamPublisher::new(64);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty.clone(), Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_internal_headed_dispatch(),
+    );
+    let exec = RoutingTurnExec::new(
+        CodexAppServerTransport::new(),
+        pty,
+        Arc::new(NeverHeadlessAcp),
+    )
+    .with_acp_session_port(routed);
+
+    exec.interrupt_active_turn(&s_no_ctrl)
+        .await
+        .expect("interrupt must fall back for headed binding without prompt controls");
+    exec.stop_active_turn(&s_no_ctrl, nexus_contracts::ports::StopMode::DeliverQueued)
+        .await
+        .expect("stop must fall back for headed binding without prompt controls");
+    assert_eq!(h_no_ctrl.interrupts.load(Ordering::Acquire), 1);
+    assert_eq!(h_no_ctrl.stops.load(Ordering::Acquire), 1);
+
+    exec.interrupt_active_turn(&s_raw)
+        .await
+        .expect("interrupt must fall back for non-ACP PTY binding");
+    exec.stop_active_turn(&s_raw, nexus_contracts::ports::StopMode::DeliverQueued)
+        .await
+        .expect("stop must fall back for non-ACP PTY binding");
+    assert_eq!(h_raw.interrupts.load(Ordering::Acquire), 1);
+    assert_eq!(h_raw.stops.load(Ordering::Acquire), 1);
+}
+
+struct FakeBoundedCompactHarness {
+    compact_notes: Mutex<Vec<Option<String>>>,
+    outcome: Mutex<Result<nexus_pty::HeadedCompactOutcome, String>>,
+}
+
+impl FakeBoundedCompactHarness {
+    fn new(outcome: Result<nexus_pty::HeadedCompactOutcome, String>) -> Arc<Self> {
+        Arc::new(Self {
+            compact_notes: Mutex::new(Vec::new()),
+            outcome: Mutex::new(outcome),
+        })
+    }
+}
+
+#[async_trait]
+impl HarnessInput for FakeBoundedCompactHarness {
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    async fn compact(&self) -> Result<(), String> {
+        panic!("bound headed ACP session must dispatch compact through ACP compact_with_instructions")
+    }
+    async fn compact_with_instructions(
+        &self,
+        instructions: Option<&str>,
+    ) -> Result<nexus_pty::HeadedCompactOutcome, String> {
+        self.compact_notes
+            .lock()
+            .unwrap()
+            .push(instructions.map(str::to_owned));
+        self.outcome.lock().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn compact_with_instructions_routes_through_headed_acp_port_with_unknown_and_refusal() {
+    let pty = PtyTransport::default();
+    let s_ok = SessionId("s_compact_ok".into());
+    let h_ok = FakeBoundedCompactHarness::new(Ok(nexus_pty::HeadedCompactOutcome::Started {
+        evidence: "pre-compact-hook".into(),
+    }));
+    pty.bind(s_ok.clone(), h_ok.clone());
+
+    let s_unknown = SessionId("s_compact_unknown".into());
+    let h_unknown = FakeBoundedCompactHarness::new(Ok(nexus_pty::HeadedCompactOutcome::Unknown {
+        reason: "unknown, no sign from Claude".into(),
+    }));
+    pty.bind(s_unknown.clone(), h_unknown.clone());
+
+    let s_refused = SessionId("s_compact_refused".into());
+    let h_refused = FakeBoundedCompactHarness::new(Err(
+        "compact_refused: Not enough messages to compact.".into(),
+    ));
+    pty.bind(s_refused.clone(), h_refused.clone());
+
+    let updates = GatewayStreamPublisher::new(64);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty.clone(), Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_internal_headed_dispatch(),
+    );
+    let exec = RoutingTurnExec::new(
+        CodexAppServerTransport::new(),
+        pty,
+        Arc::new(NeverHeadlessAcp),
+    )
+    .with_acp_session_port(routed);
+
+    exec.compact_with_instructions(&s_ok, Some("keep API decisions"))
+        .await
+        .expect("compact with note succeeds through ACP port");
+    assert_eq!(
+        *h_ok.compact_notes.lock().unwrap(),
+        vec![Some("keep API decisions".to_string())]
+    );
+
+    exec.compact_with_instructions(&s_unknown, None)
+        .await
+        .expect("unknown without Claude hook ends non-failed through ACP port");
+    assert_eq!(*h_unknown.compact_notes.lock().unwrap(), vec![None]);
+
+    let err = exec
+        .compact_with_instructions(&s_refused, Some("focus"))
+        .await
+        .expect_err("Claude compact refusal must surface through ACP port");
+    assert!(
+        err.message.contains("Not enough messages to compact"),
+        "expected refusal reason, got: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn compact_falls_back_when_headed_binding_lacks_prompt_controls_or_acp() {
+    struct NoPromptControlsCompactHarness {
+        compacts: AtomicUsize,
+    }
+    #[async_trait]
+    impl HarnessInput for NoPromptControlsCompactHarness {
+        fn is_alive(&self) -> bool {
+            true
+        }
+        fn headed_acp_turns(&self) -> bool {
+            true
+        }
+        fn headed_acp_supports_prompt_controls(&self) -> bool {
+            false
+        }
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn compact(&self) -> Result<(), String> {
+            self.compacts.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    struct RawPtyCompactHarness {
+        compacts: AtomicUsize,
+    }
+    #[async_trait]
+    impl HarnessInput for RawPtyCompactHarness {
+        fn is_alive(&self) -> bool {
+            true
+        }
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        async fn compact(&self) -> Result<(), String> {
+            self.compacts.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    let pty = PtyTransport::default();
+    let s_no_ctrl = SessionId("s_compact_no_ctrl".into());
+    let h_no_ctrl = Arc::new(NoPromptControlsCompactHarness {
+        compacts: AtomicUsize::new(0),
+    });
+    pty.bind(s_no_ctrl.clone(), h_no_ctrl.clone());
+
+    let s_raw = SessionId("s_compact_raw".into());
+    let h_raw = Arc::new(RawPtyCompactHarness {
+        compacts: AtomicUsize::new(0),
+    });
+    pty.bind(s_raw.clone(), h_raw.clone());
+
+    let updates = GatewayStreamPublisher::new(64);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty.clone(), Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_internal_headed_dispatch(),
+    );
+    let exec = RoutingTurnExec::new(
+        CodexAppServerTransport::new(),
+        pty,
+        Arc::new(NeverHeadlessAcp),
+    )
+    .with_acp_session_port(routed);
+
+    exec.compact(&s_no_ctrl)
+        .await
+        .expect("compact must fall back for headed binding without prompt controls");
+    assert_eq!(h_no_ctrl.compacts.load(Ordering::Acquire), 1);
+
+    exec.compact(&s_raw)
+        .await
+        .expect("compact must fall back for non-ACP PTY binding");
+    assert_eq!(h_raw.compacts.load(Ordering::Acquire), 1);
+}
+
+struct FakeModelSwitchAcpHarness {
+    calls: Mutex<Vec<(String, serde_json::Value)>>,
+}
+
+#[async_trait]
+impl HarnessInput for FakeModelSwitchAcpHarness {
+    fn is_alive(&self) -> bool {
+        true
+    }
+    fn headed_acp_turns(&self) -> bool {
+        true
+    }
+    async fn send_turn(&self, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    }
+    async fn acp_call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), params.clone()));
+        Ok(serde_json::json!({
+            "modelSwitch": {
+                "requested": {
+                    "modelId": params["modelId"],
+                    "effort": params["effort"],
+                },
+                "reason": "waiting_for_idle"
+            }
+        }))
+    }
+}
+
+#[tokio::test]
+async fn queue_model_switch_is_advertised_and_routed_on_headed_acp_port() {
+    let pty = PtyTransport::default();
+    let session = SessionId("s_model_acp".into());
+    let harness = Arc::new(FakeModelSwitchAcpHarness {
+        calls: Mutex::new(Vec::new()),
+    });
+    pty.bind(session.clone(), harness.clone());
+
+    let updates = GatewayStreamPublisher::new(64);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty, Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_internal_headed_dispatch(),
+    );
+    let caller = Caller {
+        agent_id: None,
+        session: session.clone(),
+        name: "lens".into(),
+        project: String::new(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: Some("operator".into()),
+        principal_id: None,
+    };
+    let target = AcpSessionTarget {
+        agent_id: AgentId("a_model_acp".into()),
+        runtime_id: session.clone(),
+        session_id: session.clone(),
+        conversation_id: Some("primary".into()),
+    };
+    let mut attachment = routed.attach_acp(&caller, &target).await.unwrap();
+    assert!(attachment
+        .profile()
+        .send_methods
+        .contains(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH));
+
+    let req = nexus_contracts::acp::AcpMessage::parse(
+        1,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "m1",
+            "method": nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
+            "params": {
+                "sessionId": "primary",
+                "modelId": "opus",
+                "effort": "high"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    attachment.sender().send(req).await.unwrap();
+    let reply = loop {
+        let msg = attachment.recv().await.unwrap().expect("response frame");
+        let val = msg.message().value();
+        if val.get("id").and_then(serde_json::Value::as_str) == Some("m1") {
+            break val.clone();
+        }
+    };
+    assert_eq!(
+        reply["result"]["modelSwitch"]["requested"]["modelId"],
+        serde_json::json!("opus")
+    );
+    assert_eq!(
+        reply["result"]["modelSwitch"]["requested"]["effort"],
+        serde_json::json!("high")
+    );
+    let calls = harness.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, nexus_contracts::headed_models::QUEUE_MODEL_SWITCH);
+    assert_eq!(calls[0].1["sessionId"], serde_json::json!("s_model_acp"));
+    let _ = attachment.close().await;
+}

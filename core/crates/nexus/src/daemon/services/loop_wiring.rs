@@ -102,10 +102,14 @@ impl MessageHookPort for GatewayMessageHookPort {
             return self.unavailable_or_bypass(request);
         };
         let retained = request.clone();
-        match bridge
-            .evaluate(HookEvaluationRequest::BeforeSend(request), self.timeout)
-            .await
-        {
+        let (evaluation, fail_closed) = bridge
+            .evaluate_with_policy(
+                HookEvaluationRequest::BeforeSend(request),
+                self.timeout,
+                self.timeout.max(DEFAULT_REQUIRED_HOOK_TIMEOUT),
+            )
+            .await;
+        match evaluation {
             Ok(HookEvaluationResponse::BeforeSend(result)) => Ok(result),
             Ok(
                 HookEvaluationResponse::AfterReceipt(_)
@@ -117,8 +121,18 @@ impl MessageHookPort for GatewayMessageHookPort {
             Err(GatewayHookBridgeError::NoActiveHooks(_)) => Ok(passthrough_hook_result(retained)),
             Err(
                 GatewayHookBridgeError::Unavailable
-                | GatewayHookBridgeError::UnsupportedEvent(_)
-                | GatewayHookBridgeError::Backpressure
+                | GatewayHookBridgeError::UnsupportedEvent(_),
+            ) => self.unavailable_or_bypass(retained),
+            Err(
+                GatewayHookBridgeError::Backpressure
+                | GatewayHookBridgeError::Disconnected
+                | GatewayHookBridgeError::TimedOut,
+            ) if fail_closed => Err(ContractError {
+                code: codes::HOOK_GATEWAY_UNAVAILABLE,
+                message: "Gateway fail-closed before_send hook did not complete".into(),
+            }),
+            Err(
+                GatewayHookBridgeError::Backpressure
                 | GatewayHookBridgeError::Disconnected
                 | GatewayHookBridgeError::TimedOut,
             ) => self.unavailable_or_bypass(retained),
@@ -141,13 +155,14 @@ impl AutoReplyHookPort for GatewayMessageHookPort {
                 .auto_reply_unavailable_or_bypass(request, "hook-capable Gateway is unavailable");
         };
         let retained = request.clone();
-        match bridge
-            .evaluate(
+        let (evaluation, _fail_closed) = bridge
+            .evaluate_with_policy(
                 HookEvaluationRequest::BeforeAutoReply(request),
                 self.timeout,
+                self.timeout.max(DEFAULT_REQUIRED_HOOK_TIMEOUT),
             )
-            .await
-        {
+            .await;
+        match evaluation {
             Ok(HookEvaluationResponse::BeforeAutoReply(result)) => Ok(result),
             Ok(HookEvaluationResponse::BeforeSend(_) | HookEvaluationResponse::AfterReceipt(_)) => {
                 Err(ContractError {
@@ -263,6 +278,7 @@ pub struct LaunchIdentity {
     pub agent_id: String,
     pub name: Option<String>,
     pub project: String,
+    pub created_new_agent: bool,
 }
 
 impl LaunchIdentity {

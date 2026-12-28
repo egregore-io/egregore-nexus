@@ -37,6 +37,7 @@ pub mod spawn_spec;
 pub use engine::build_acp_spawn_command;
 pub use engine::{
     set_harness_stderr_observer, AcpEngine, HarnessCommand, HarnessStderrObserver,
+    UnsolicitedRelayItem,
 };
 pub use hermes::HermesAdapter;
 pub use mock::MockAdapter;
@@ -822,6 +823,18 @@ pub trait Adapter: Send + Sync {
     fn settles_bus_at_first_model_event(&self) -> bool {
         false
     }
+
+    /// Install a persistent unsolicited-update relay for ACP `session/update` notifications that
+    /// arrive outside an active `session/prompt` turn. Adapters without a live ACP engine return
+    /// `None`.
+    fn install_unsolicited_relay(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<UnsolicitedRelayItem>> {
+        None
+    }
+
+    /// Detach the persistent unsolicited-update relay on session close or replacement.
+    fn clear_unsolicited_relay(&self) {}
 
     /// Inject one rendered prompt and, when the adapter owns a live engine, install an exact-owned
     /// realtime relay channel ONLY AFTER acquiring the native turn serialization lock, passing its

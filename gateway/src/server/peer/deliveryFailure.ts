@@ -145,12 +145,23 @@ export async function reconcilePendingDeliveryFailureForMessage(
   return enqueued;
 }
 
+const DM_FAILURE_RETRY_DELAY_MS = 5_000;
+
 export class PeerDeliveryFailureReporter {
-  private timer?: ReturnType<typeof setInterval>;
+  private retryTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private stopped = true;
+  private pendingWake = false;
   private unsubscribe?: () => void;
-  private readonly wake = () => { void this.flush().catch(() => undefined); };
+  private readonly wake = () => {
+    if (this.stopped) return;
+    if (this.running) {
+      this.pendingWake = true;
+      return;
+    }
+    this.clearRetryTimer();
+    void this.flush().catch(() => undefined);
+  };
   constructor(private readonly deps: {
     db: () => Promise<Client> | Client;
     manager: Pick<PeerLinkManager, "registerRpcHandler" | "onPeerConnected" | "callRpcForGeneration" | "localNodeName">;
@@ -165,24 +176,45 @@ export class PeerDeliveryFailureReporter {
     this.deps.manager.registerRpcHandler(DM_FAILURE_RPC, (params, ctx) => this.receive(params, ctx));
     this.unsubscribe = this.deps.manager.onPeerConnected(this.wake);
     wakeups.add(this.wake);
-    this.timer = setInterval(this.wake, 5000);
-    this.timer.unref?.();
     this.wake();
   }
   stop(): void {
     this.stopped = true;
-    clearInterval(this.timer);
+    this.pendingWake = false;
+    this.clearRetryTimer();
     this.unsubscribe?.();
+    this.unsubscribe = undefined;
     wakeups.delete(this.wake);
+  }
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+  private scheduleRetry(): void {
+    if (this.stopped || this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.wake();
+    }, DM_FAILURE_RETRY_DELAY_MS);
+    this.retryTimer.unref?.();
   }
   async flush(): Promise<void> {
     if (this.running || this.stopped) return;
     this.running = true;
+    this.clearRetryTimer();
+    let hasPending = false;
+    let drainedFullBatch = false;
     try {
       const db = await this.deps.db();
       const rows = await db.execute("SELECT * FROM gateway_peer_delivery_failures WHERE state = 'pending' ORDER BY last_attempt_at, created_at, report_id LIMIT 16");
+      drainedFullBatch = rows.rows.length >= 16;
       for (const row of rows.rows) {
-        if (this.stopped) break;
+        if (this.stopped) {
+          hasPending = true;
+          break;
+        }
         const link = await getPeerLinkByLinkId(db, String(row.link_id));
         if (!link || link.remoteNodeId !== row.node_id || link.generation !== Number(row.generation) || link.approvalState !== "approved") {
           await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET state = 'superseded' WHERE report_id = ?", args: [String(row.report_id)] });
@@ -191,18 +223,37 @@ export class PeerDeliveryFailureReporter {
         try {
           // Round-robin pending failures; an unavailable sender cannot starve newer reports.
           await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET last_attempt_at = ? WHERE report_id = ?", args: [Date.now(), String(row.report_id)] });
-          if (this.stopped) break;
+          if (this.stopped) {
+            hasPending = true;
+            break;
+          }
           const receipt = await this.deps.manager.callRpcForGeneration<{ ok?: boolean; messageId?: string }>(
             link.node, link.generation, DM_FAILURE_RPC, JSON.parse(String(row.report_json)), 3000,
           );
           if (receipt.ok === true && text(receipt.messageId)) {
             await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET state = 'done' WHERE report_id = ?", args: [String(row.report_id)] });
+          } else {
+            hasPending = true;
           }
         } catch {
           // Missing origin receipt, disconnect and lost report ACK all retain the SAME report.
+          hasPending = true;
         }
       }
-    } finally { this.running = false; }
+    } catch (error) {
+      hasPending = true;
+      throw error;
+    } finally {
+      this.running = false;
+      if (!this.stopped) {
+        if (this.pendingWake || (!hasPending && drainedFullBatch)) {
+          this.pendingWake = false;
+          this.wake();
+        } else if (hasPending) {
+          this.scheduleRetry();
+        }
+      }
+    }
   }
 
   async receive(raw: unknown, ctx: PeerLinkRequestContext): Promise<{ ok: true; messageId: string }> {

@@ -61,6 +61,8 @@ pub enum Command {
     #[command(hide = true)]
     Register(commands::lifecycle::RegisterArgs),
     Whoami,
+    /// Find the ID behind a name: a person, agent, thread, group or topic (`name@computer` for a linked one).
+    Resolve(commands::resolve::ResolveArgs),
     /// Rename yourself on the bus (`nexus rename <new>`).
     Rename(commands::lifecycle::RenameArgs),
     // interactive attach
@@ -172,6 +174,8 @@ pub enum MsgCmd {
     Reply(commands::send::ReplyArgs),
     Publish(commands::send::PublishArgs),
     Send(commands::send::SendArgs),
+    /// Send stdin to an exact ID, never to a name. For commands that programs build.
+    SendTo(commands::send::SendToArgs),
     /// Deliver one notification to an agent id/name, group, or thread.
     Notify(commands::notify::NotifyArgs),
     // memory (§7)
@@ -228,6 +232,10 @@ pub async fn run(cli: Cli) -> ExitCode {
         },
         Command::Whoami => match resolve_read_client().await {
             Ok(read) => commands::lifecycle::whoami(&read, json).await,
+            Err(e) => render::finish::<serde_json::Value>(Err(e), json),
+        },
+        Command::Resolve(a) => match resolve_read_client().await {
+            Ok(read) => commands::resolve::resolve(&read, a, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
         },
         Command::Rename(a) => match resolve_store_client().await {
@@ -396,6 +404,10 @@ async fn run_msg(cmd: MsgCmd, json: bool) -> ExitCode {
         },
         MsgCmd::Send(a) => match resolve_store_client().await {
             Ok(store) => commands::send::send(&store, a, json).await,
+            Err(e) => render::finish::<Ack>(Err(e), json),
+        },
+        MsgCmd::SendTo(a) => match resolve_store_client().await {
+            Ok(store) => commands::send::send_to(&store, a, json).await,
             Err(e) => render::finish::<Ack>(Err(e), json),
         },
         MsgCmd::Notify(a) => match resolve_store_client().await {

@@ -126,6 +126,8 @@ fn spawn_request(name: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 

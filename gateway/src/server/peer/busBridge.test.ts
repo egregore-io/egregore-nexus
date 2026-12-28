@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -123,6 +123,7 @@ async function createBusNode(
       kind,
       payload,
     };
+    await mirrorTestProjectionEvent(db, event);
     const applied = await applyCanonicalProjection(db, event);
     if (applied === "applied" && kind === "message.accepted") {
       await bridge.onLocalMessageAccepted(event);
@@ -244,7 +245,7 @@ async function createBusNode(
           let resolvedAgentId = targetAgentId;
           if (targetAgentId) {
             const byId = await db.execute({
-              sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+              sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
               args: [targetAgentId],
             });
             if (byId.rows[0]) {
@@ -255,7 +256,7 @@ async function createBusNode(
             }
           } else if (targetName) {
             const byName = await db.execute({
-              sql: "SELECT agent_id, name FROM identities WHERE name = ? LIMIT 1",
+              sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE name = ? LIMIT 1",
               args: [targetName],
             });
             if (byName.rows[0]) {
@@ -376,29 +377,14 @@ async function seedLocalAgent(
   agent: { agentId: string; name: string; harness?: string; status?: string },
 ): Promise<void> {
   const now = Date.now();
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, ?, 'agent', 'agent', ?, ?)`,
-    args: [
-      agent.agentId,
-      agent.name,
-      "owner",
-      JSON.stringify({ kind: "local.agent", defaultHarness: agent.harness ?? "claude" }),
-      now,
-    ],
+  await seedTestIdentity(db, {
+    agentId: agent.agentId, name: agent.name, owner: "owner", role: "agent", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", defaultHarness: agent.harness ?? "claude" }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, ?, 'headless', 'acp', '/workspace', ?, ?)`,
-    args: [
-      `rt_${agent.agentId}`,
-      agent.agentId,
-      `s_${agent.agentId}`,
-      agent.harness ?? "claude",
-      agent.status ?? "online",
-      now,
-    ],
+  await seedTestRuntime(db, {
+    runtimeId: `rt_${agent.agentId}`, agentId: agent.agentId, sessionId: `s_${agent.agentId}`,
+    harness: agent.harness ?? "claude", mode: "headless", backend: "acp", cwd: "/workspace", status: agent.status ?? "online", updatedAt: now,
   });
 }
 
@@ -849,7 +835,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(shareRes.status).toBe(201);
 
     // Deleting & recreating `team-sync` on box2 with a new immutable thread_id breaks the old share!
-    await box2.db.execute("UPDATE threads SET thread_id = 'th_box2_recreated' WHERE name = 'team-sync'");
+    await box2.db.execute("UPDATE core_shared_threads_v1 SET thread_id = 'th_box2_recreated' WHERE name = 'team-sync'");
     await expect(
       desk.manager.callRpc("box2", "bus.thread.deliver", {
         deliveryId: "post_after_recreate",
@@ -1068,7 +1054,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
         createdAt: Date.now(),
       }),
     ).rejects.toMatchObject({ code: "dm_target_not_found", status: 404 });
-    const box2Msgs = await box2.db.execute("SELECT 1 FROM bus_messages WHERE body = 'must not become human DM'");
+    const box2Msgs = await box2.db.execute("SELECT 1 FROM gateway_peer_messages WHERE body = 'must not become human DM'");
     expect(box2Msgs.rows).toHaveLength(0);
     box2.commands.submit = origSubmit;
 
@@ -1270,7 +1256,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     for (const node of [desk, box2]) {
       const newId = `th_${node.name}_replacement`;
       await node.db.execute({
-        sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+        sql: "UPDATE core_shared_threads_v1 SET thread_id = ? WHERE name = ?",
         args: [newId, thread],
       });
       await node.db.execute({
@@ -1304,7 +1290,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
 
     const replacement = "th_box2_replacement";
     await box2.db.execute({
-      sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+      sql: "UPDATE core_shared_threads_v1 SET thread_id = ? WHERE name = ?",
       args: [replacement, thread],
     });
     box2.threads.get(thread)!.threadId = replacement;
@@ -1413,7 +1399,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     const replacement = "th_box2_new_local";
     // A normal thread replacement does not delete the separate peer-share row.
     await box2.db.execute({
-      sql: "UPDATE threads SET thread_id = ? WHERE name = ?",
+      sql: "UPDATE core_shared_threads_v1 SET thread_id = ? WHERE name = ?",
       args: [replacement, thread],
     });
     box2.threads.get(thread)!.threadId = replacement;
@@ -1732,7 +1718,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
 
     const parentHumanRow = (
       await hostNode.db.execute(
-        "SELECT message_id, from_name, from_agent_id FROM bus_messages WHERE body = 'from-A-to-operator' LIMIT 1",
+        "SELECT message_id, from_name, from_agent_id FROM gateway_peer_messages WHERE body = 'from-A-to-operator' LIMIT 1",
       )
     ).rows[0]!;
     const parentHumanMsgId = String(parentHumanRow.message_id);
@@ -1741,7 +1727,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
 
     const parentAgentRow = (
       await hostNode.db.execute(
-        "SELECT message_id, from_name FROM bus_messages WHERE body = 'from-A-to-alpha' LIMIT 1",
+        "SELECT message_id, from_name FROM gateway_peer_messages WHERE body = 'from-A-to-alpha' LIMIT 1",
       )
     ).rows[0]!;
     const parentAgentMsgId = String(parentAgentRow.message_id);
@@ -1812,11 +1798,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(replyHumanRes.status).toBe(201);
     expect(
-      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'reply-to-A-human'"))
+      (await milanA.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'reply-to-A-human'"))
         .rows,
     ).toHaveLength(1);
     expect(
-      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'reply-to-A-human'"))
+      (await milanB.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'reply-to-A-human'"))
         .rows,
     ).toHaveLength(0);
 
@@ -1854,11 +1840,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(implicitRes.status).toBe(201);
     expect(
-      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-reply-to-A'"))
+      (await milanA.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'implicit-reply-to-A'"))
         .rows,
     ).toHaveLength(1);
     expect(
-      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-reply-to-A'"))
+      (await milanB.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'implicit-reply-to-A'"))
         .rows,
     ).toHaveLength(0);
 
@@ -1882,11 +1868,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(implicitNoIdRes.status).toBe(201);
     expect(
-      (await milanA.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-no-id-to-A'"))
+      (await milanA.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'implicit-no-id-to-A'"))
         .rows,
     ).toHaveLength(1);
     expect(
-      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'implicit-no-id-to-A'"))
+      (await milanB.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'implicit-no-id-to-A'"))
         .rows,
     ).toHaveLength(0);
 
@@ -1919,7 +1905,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(refusedAfterDelete.status).toBe(409);
     expect(refusedAfterDelete.body).toMatchObject({ error: { code: "dm_recipient_mismatch" } });
     expect(
-      (await milanB.db.execute("SELECT body FROM bus_messages WHERE body = 'must-not-reach-rogue-milan'"))
+      (await milanB.db.execute("SELECT body FROM gateway_peer_messages WHERE body = 'must-not-reach-rogue-milan'"))
         .rows,
     ).toHaveLength(0);
   });
@@ -2124,13 +2110,13 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
 
     // Exactly ONE canonical message row each in bus_messages!
     expect(
-      (await hostNode.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-op-msg'")).rows,
+      (await hostNode.db.execute("SELECT message_id FROM gateway_peer_messages WHERE body = 'r2-op-msg'")).rows,
     ).toHaveLength(1);
     expect(
-      (await hostNode.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-ag-msg'")).rows,
+      (await hostNode.db.execute("SELECT message_id FROM gateway_peer_messages WHERE body = 'r2-ag-msg'")).rows,
     ).toHaveLength(1);
     expect(
-      (await hostNode.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-th-msg'")).rows,
+      (await hostNode.db.execute("SELECT message_id FROM core_shared_thread_messages_v1 WHERE body = 'r2-th-msg'")).rows,
     ).toHaveLength(1);
   });
 
@@ -2224,7 +2210,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       senderLocality: Locality.Local,
       now: 100,
     });
-    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(0);
 
     // Hold DM retry right between getPeerDmDelivery (remoteMessageId = null) and bindPeerDmDelivery.
     const origExecute = hostNode.db.execute.bind(hostNode.db);
@@ -2266,7 +2252,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     const ctx = { peerNode: "milan", linkMode: "owner" as const, linkGeneration: link.generation };
     const firstNotice = await reporter.receive(report, ctx);
     expect(firstNotice).toEqual({ ok: true, messageId: "notif_1" });
-    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(0);
 
     // Release held retry -> takes post-bind `if (bound.remoteMessageId)` branch and creates origin bus_messages row.
     releaseBind();
@@ -2276,7 +2262,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(milan.receivedDms).toHaveLength(0);
 
     const originRows = await hostNode.db.execute({
-      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT provenance_json FROM gateway_peer_messages WHERE message_id = ?",
       args: [localMessageId],
     });
     expect(originRows.rows).toHaveLength(1);
@@ -2401,7 +2387,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(ack).toEqual({ messageId: localMessageId });
 
     const originRows = await hostNode.db.execute({
-      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT provenance_json FROM gateway_peer_messages WHERE message_id = ?",
       args: [localMessageId],
     });
     const provenance = JSON.parse(String(originRows.rows[0]!.provenance_json));

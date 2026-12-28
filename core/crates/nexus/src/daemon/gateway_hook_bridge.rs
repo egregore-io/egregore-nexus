@@ -88,6 +88,50 @@ impl GatewayHookBridge {
         *self.inner.connect_generation.borrow()
     }
 
+    /// True when the connected Gateway provider advertises at least one fail-closed hook for `event`.
+    pub fn has_fail_closed_event(&self, event: &str) -> bool {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("Gateway hook bridge poisoned");
+        state.provider.as_ref().is_some_and(|provider| {
+            provider
+                .capabilities
+                .fail_closed_events
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|value| value == event))
+        })
+    }
+
+    /// Effective timeout advertised by the connected Gateway provider for `event`, clamped to
+    /// `[base_timeout, max_timeout.max(base_timeout)]`.
+    pub fn event_timeout(
+        &self,
+        event: &str,
+        base_timeout: Duration,
+        max_timeout: Duration,
+    ) -> Duration {
+        let effective_max = max_timeout.max(base_timeout);
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("Gateway hook bridge poisoned");
+        state
+            .provider
+            .as_ref()
+            .and_then(|provider| provider.capabilities.event_timeouts_ms.as_ref())
+            .and_then(|timeouts| timeouts.get(event))
+            .copied()
+            .map(|ms| {
+                base_timeout
+                    .max(Duration::from_millis(u64::from(ms)))
+                    .min(effective_max)
+            })
+            .unwrap_or(base_timeout)
+    }
+
     /// Subscribe to monotonic provider-connect generations.
     pub fn subscribe_connect_generation(&self) -> watch::Receiver<u64> {
         self.inner.connect_generation.subscribe()
@@ -133,19 +177,27 @@ impl GatewayHookBridge {
         request: HookEvaluationRequest,
         timeout: Duration,
     ) -> Result<HookEvaluationResponse, GatewayHookBridgeError> {
+        self.evaluate_with_policy(request, timeout, timeout).await.0
+    }
+
+    pub async fn evaluate_with_policy(
+        &self,
+        request: HookEvaluationRequest,
+        base_timeout: Duration,
+        max_timeout: Duration,
+    ) -> (Result<HookEvaluationResponse, GatewayHookBridgeError>, bool) {
         let event = request.event_name();
         let correlation_id = format!("hc_{}", Uuid::new_v4().simple());
         let (result_tx, result_rx) = oneshot::channel();
-        let (provider_id, requests) = {
+        let (provider_id, requests, fail_closed, deadline) = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .expect("Gateway hook bridge poisoned");
-            let provider = state
-                .provider
-                .as_ref()
-                .ok_or(GatewayHookBridgeError::Unavailable)?;
+            let Some(provider) = state.provider.as_ref() else {
+                return (Err(GatewayHookBridgeError::Unavailable), false);
+            };
             if provider.capabilities.protocol_version != 1
                 || !provider
                     .capabilities
@@ -153,7 +205,10 @@ impl GatewayHookBridge {
                     .iter()
                     .any(|value| value == event)
             {
-                return Err(GatewayHookBridgeError::UnsupportedEvent(event.to_string()));
+                return (
+                    Err(GatewayHookBridgeError::UnsupportedEvent(event.to_string())),
+                    false,
+                );
             }
             if provider
                 .capabilities
@@ -161,8 +216,29 @@ impl GatewayHookBridge {
                 .as_ref()
                 .is_some_and(|active| !active.iter().any(|value| value == event))
             {
-                return Err(GatewayHookBridgeError::NoActiveHooks(event.to_string()));
+                return (
+                    Err(GatewayHookBridgeError::NoActiveHooks(event.to_string())),
+                    false,
+                );
             }
+            let fail_closed = provider
+                .capabilities
+                .fail_closed_events
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|value| value == event));
+            let effective_max = max_timeout.max(base_timeout);
+            let deadline = provider
+                .capabilities
+                .event_timeouts_ms
+                .as_ref()
+                .and_then(|timeouts| timeouts.get(event))
+                .copied()
+                .map(|ms| {
+                    base_timeout
+                        .max(Duration::from_millis(u64::from(ms)))
+                        .min(effective_max)
+                })
+                .unwrap_or(base_timeout);
             let provider_id = provider.id;
             let requests = provider.requests.clone();
             state.pending.insert(
@@ -172,7 +248,7 @@ impl GatewayHookBridge {
                     result: result_tx,
                 },
             );
-            (provider_id, requests)
+            (provider_id, requests, fail_closed, deadline)
         };
 
         let evaluation = GatewayHookEvaluation {
@@ -181,13 +257,14 @@ impl GatewayHookBridge {
         };
         if let Err(error) = requests.try_send(evaluation) {
             self.remove_pending(&correlation_id, provider_id);
-            return Err(match error {
+            let err = match error {
                 mpsc::error::TrySendError::Full(_) => GatewayHookBridgeError::Backpressure,
                 mpsc::error::TrySendError::Closed(_) => GatewayHookBridgeError::Disconnected,
-            });
+            };
+            return (Err(err), fail_closed);
         }
 
-        match tokio::time::timeout(timeout, result_rx).await {
+        let result = match tokio::time::timeout(deadline, result_rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => {
                 self.remove_pending(&correlation_id, provider_id);
@@ -197,7 +274,8 @@ impl GatewayHookBridge {
                 self.remove_pending(&correlation_id, provider_id);
                 Err(GatewayHookBridgeError::TimedOut)
             }
-        }
+        };
+        (result, fail_closed)
     }
 
     pub fn pending_count(&self) -> usize {

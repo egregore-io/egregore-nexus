@@ -73,11 +73,13 @@ import {
 } from "../devices/androidAssetLinks";
 import {
   currentSocketLocality,
+  deriveSocketRequest,
   hasForwardedProxyHeaders,
   isLoopbackSocketAddress,
   HUB_GRANT_PROOF_HEADER,
   LOCAL_CLIENT_KEY_HEADER,
   LOCAL_IPC_TOKEN_HEADER,
+  runWithRequestLocality,
   runWithSocketLocality,
 } from "../auth/requestIdentity";
 import { browserMutationCsrfFailure } from "../auth/browserMutationAuth.mjs";
@@ -1063,8 +1065,17 @@ export async function createMigrationAwareHeadlessGatewayServer(
 /** Attach the bundled AG-UI upgrade lane with Gateway-owned durable message subscriptions. */
 export async function attachHeadlessGatewayWs(
   server: Server,
-  options: HeadlessGatewayWsOptions,
+  socketOptions: HeadlessGatewayWsOptions,
 ) {
+  // Every authorization on this lane, at the upgrade and for later frames, runs under the locality
+  // of the connection's own socket. Both bootstraps attach here.
+  const { acp } = socketOptions;
+  const options: HeadlessGatewayWsOptions = {
+    ...socketOptions,
+    fetchHandler: (request) => runWithRequestLocality(request, () => socketOptions.fetchHandler(request)),
+    ...(acp ? { acp: { ...acp, authorize: (request, ...rest) =>
+      runWithRequestLocality(request, () => acp.authorize(request, ...rest)) } } : {}),
+  };
   const ownsDeveloperEvents = !options.developerEvents;
   const developerEvents = options.developerEvents ?? createGatewayDeveloperEventSource();
   const ownsRuntimeSnapshots = !options.runtimeSnapshots;
@@ -1083,7 +1094,7 @@ export async function attachHeadlessGatewayWs(
     request: Request,
   ): Promise<GatewayCallerIdentity | undefined> => {
     const whoamiRes = await options.fetchHandler(
-      new Request(new URL("/api/v1/whoami", request.url), {
+      deriveSocketRequest(request, new URL("/api/v1/whoami", request.url), {
         method: "GET",
         headers: request.headers,
       }),
@@ -1127,7 +1138,7 @@ export async function attachHeadlessGatewayWs(
       const hitlUrl = new URL(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/hitl-status`, request.url);
       if (target.agentId) hitlUrl.searchParams.set("agentId", target.agentId);
       const hitlRes = await options.fetchHandler(
-        new Request(hitlUrl, { method: "GET", headers: request.headers }),
+        deriveSocketRequest(request, hitlUrl, { method: "GET", headers: request.headers }),
       ).catch(() => undefined);
       if (!hitlRes) return false;
       if (hitlRes.ok) return true;

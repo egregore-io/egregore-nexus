@@ -13,6 +13,11 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { computeSpkiFingerprint, verifyNodeStatement } from "../peer/nodeIdentity";
 import { authenticatePeerRelayMember } from "../peer/store";
 import { startLensHeartbeat } from "./lensHeartbeat";
+import {
+  createLensOutboundQueue,
+  LENS_PER_MESSAGE_DEFLATE,
+  type LensOutboundQueue,
+} from "./lensOutbound";
 import { RelayBusHub } from "./relayBus";
 import { endAfterDrain } from "./responseDrain";
 import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
@@ -90,6 +95,7 @@ interface PendingWsStream {
   kind: "ws";
   streamId: string;
   ws: WebSocket;
+  outbound?: LensOutboundQueue;
   opened: boolean;
   ended: boolean;
   earlyFrames: Array<{ isBinary: boolean; data: Buffer }>;
@@ -153,6 +159,7 @@ export class TunnelRelay {
 
   private readonly tunnelWss?: WebSocketServer;
   private readonly clientWss?: WebSocketServer;
+  private readonly lensClientWss?: WebSocketServer;
   private readonly sniListenPort?: number;
   private readonly sniListenHost: string;
   private sniServer?: NetServer;
@@ -204,6 +211,11 @@ export class TunnelRelay {
       this.clientWss = new WebSocketServer({
         noServer: true,
         maxPayload: MAX_TUNNEL_FRAME_BYTES,
+      });
+      this.lensClientWss = new WebSocketServer({
+        noServer: true,
+        maxPayload: MAX_TUNNEL_FRAME_BYTES,
+        perMessageDeflate: LENS_PER_MESSAGE_DEFLATE,
       });
       this.relayBus = new RelayBusHub({
         db: this.getDb,
@@ -286,6 +298,9 @@ export class TunnelRelay {
         : Promise.resolve(),
       this.clientWss
         ? new Promise<void>((resolve) => this.clientWss!.close(() => resolve()))
+        : Promise.resolve(),
+      this.lensClientWss
+        ? new Promise<void>((resolve) => this.lensClientWss!.close(() => resolve()))
         : Promise.resolve(),
       this.relayBus ? this.relayBus.stop() : Promise.resolve(),
     ]);
@@ -455,7 +470,9 @@ export class TunnelRelay {
       .map((p) => p.trim())
       .filter(Boolean);
 
-    this.clientWss.handleUpgrade(req, socket, head, (clientWs) => {
+    const upgradeWss =
+      pathname === "/lens/socket" && this.lensClientWss ? this.lensClientWss : this.clientWss;
+    upgradeWss.handleUpgrade(req, socket, head, (clientWs) => {
       if (tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
         void closeWsQuietly(clientWs, 1001, "tunnel unavailable");
         return;
@@ -478,7 +495,26 @@ export class TunnelRelay {
 
       // Framed mode terminates WebSocket here; node pings only reach
       // TunnelClient's in-process socket, not the phone.
-      if (pathname === "/lens/socket") startLensHeartbeat(clientWs);
+      if (pathname === "/lens/socket") {
+        startLensHeartbeat(clientWs);
+        stream.outbound = createLensOutboundQueue(clientWs, {
+          maxBytes: MAX_STREAM_BUFFER_BYTES,
+          onOverflow: () => {
+            if (stream.ended) return;
+            stream.ended = true;
+            tunnel.streams.delete(streamId);
+            if (!tunnel.closed && tunnel.ws.readyState === WebSocket.OPEN) {
+              sendTunnelFrame(tunnel.ws, {
+                t: "ws.close",
+                streamId,
+                code: TUNNEL_CLOSE_OVERFLOW,
+                reason: "client buffer overflow",
+              });
+            }
+            void closeWsQuietly(clientWs, TUNNEL_CLOSE_OVERFLOW, "client buffer overflow");
+          },
+        });
+      }
       clientWs.on("message", (data, isBinary) => {
         if (stream.ended || tunnel.closed) return;
         const buf = rawDataToBuffer(data);
@@ -1444,6 +1480,12 @@ export class TunnelRelay {
 
     if (frame.t === "ws.frame") {
       if (stream.ws.readyState !== WebSocket.OPEN) return;
+      const data = Buffer.from(frame.dataB64, "base64");
+      this.totalBytesOut += data.length;
+      if (stream.outbound) {
+        stream.outbound.enqueue(data, frame.isBinary);
+        return;
+      }
       if (stream.ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
         stream.ended = true;
         tunnel.streams.delete(stream.streamId);
@@ -1456,14 +1498,13 @@ export class TunnelRelay {
         void closeWsQuietly(stream.ws, TUNNEL_CLOSE_OVERFLOW, "client buffer overflow");
         return;
       }
-      const data = Buffer.from(frame.dataB64, "base64");
-      this.totalBytesOut += data.length;
       stream.ws.send(data, { binary: frame.isBinary });
       return;
     }
 
     if (frame.t === "ws.close") {
       stream.ended = true;
+      stream.outbound?.clear();
       tunnel.streams.delete(stream.streamId);
       void closeWsQuietly(
         stream.ws,

@@ -172,6 +172,11 @@ impl<E> Fixture<E> {
             .join(&session.0)
             .join("ready.json");
         let _ = std::fs::remove_file(ready);
+        for name in ["identity.transport.db", "transport.db"] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(self.dir.path().join(format!("{name}{suffix}")));
+            }
+        }
         self.state = Some(Self::open(self.dir.path(), Some(session)).await);
     }
 

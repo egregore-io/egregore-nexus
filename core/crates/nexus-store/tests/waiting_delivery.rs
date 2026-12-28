@@ -16,7 +16,7 @@ async fn migrated() -> Store {
 async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_delivers_past_ttl(
 ) {
     let store = migrated().await;
-    let recipient = SessionId("s_t1856_agy".into());
+    let recipient = SessionId("s_wait_agy".into());
     let old_ts = 1_000_i64;
     let past_ttl_ts = old_ts + DELIVERY_TIMEOUT_TTL_MS + 60_000;
     let metadata = serde_json::json!({
@@ -37,7 +37,7 @@ async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_de
         .conn
         .execute(
             "INSERT INTO messages (message_id, from_name, kind, body, provenance, project, created_at, metadata_json)
-             VALUES ('m_t1856_wait', 'alpha', 'dm', 'hello idle agy', ?1, 'p', ?2, ?3)",
+             VALUES ('m_wait_reply', 'alpha', 'dm', 'hello idle agy', ?1, 'p', ?2, ?3)",
             params![provenance, old_ts, metadata],
         )
         .await
@@ -46,7 +46,7 @@ async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_de
         .conn
         .execute(
             "INSERT INTO in_flight (in_flight_id, message_id, recipient_session, state)
-             VALUES ('if_t1856_wait', 'm_t1856_wait', ?1, 'notified')",
+             VALUES ('if_wait_reply', 'm_wait_reply', ?1, 'notified')",
             params![recipient.0.clone()],
         )
         .await
@@ -54,14 +54,14 @@ async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_de
     store
         .conn
         .execute(
-            "UPDATE in_flight SET state = 'injecting', attempt_count = 1 WHERE in_flight_id = 'if_t1856_wait'",
+            "UPDATE in_flight SET state = 'injecting', attempt_count = 1 WHERE in_flight_id = 'if_wait_reply'",
             (),
         )
         .await
         .unwrap();
 
     let inbox = Inbox::new(&store);
-    let msg_id = MessageId("m_t1856_wait".into());
+    let msg_id = MessageId("m_wait_reply".into());
     let reason = "composer input ownership is unavailable";
     assert_eq!(
         inbox
@@ -74,7 +74,7 @@ async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_de
     let mut rows = store
         .conn
         .query(
-            "SELECT state, attempt_count, error_code, error_reason FROM in_flight WHERE in_flight_id = 'if_t1856_wait'",
+            "SELECT state, attempt_count, error_code, error_reason FROM in_flight WHERE in_flight_id = 'if_wait_reply'",
             (),
         )
         .await
@@ -114,7 +114,7 @@ async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_de
     let mut rows = store
         .conn
         .query(
-            "SELECT state, error_code, error_reason FROM in_flight WHERE in_flight_id = 'if_t1856_wait'",
+            "SELECT state, error_code, error_reason FROM in_flight WHERE in_flight_id = 'if_wait_reply'",
             (),
         )
         .await

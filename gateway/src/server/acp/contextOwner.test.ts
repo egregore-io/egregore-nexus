@@ -2,6 +2,7 @@
 import { afterEach, expect, it } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { registerHuman } from "../identity/human";
 import { issueOperatorBearerToken, refreshBearerToken } from "../identity/bearer";
 import type { CommandIntentSender } from "../api/http";
@@ -18,11 +19,9 @@ const request = (cookie?: string, bearer?: string, browser = true) => new Reques
   ...(browser ? { origin: "http://localhost", "sec-websocket-protocol": "nexus-csrf.proof" } : {}),
 } });
 async function fixture() {
-  const db = createClient({ url: ":memory:" }); clients.push(db); await migrateGatewayStore(db);
-  await db.batch([
-    `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES('target','target','default','agent','{}',1)`,
-    `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('runtime','target','session','other','headless','online',1)`,
-  ], "write");
+  const db = createClient({ url: ":memory:" }); clients.push(db); await migrateGatewayStore(db); await applyGatewayDurableTestSchema(db);
+  await seedTestIdentity(db, { agentId: "target", name: "target", tier: "agent", metadataJson: "{}", updatedAt: 1 });
+  await seedTestRuntime(db, { runtimeId: "runtime", agentId: "target", sessionId: "session", harness: "other", mode: "headless", status: "online", updatedAt: 1 });
   let time = 10_000; let serial = 0;
   const deps = { db: async () => db, canonicalDb: async () => db, authMode: "remote" as const, now: () => time, storeInstanceId: async () => instance };
   const login = (name = "human") => registerHuman({ name, password: "disposable-test-password" }, {

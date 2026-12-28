@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { migrateGatewayStore } from "@server/store/migrations";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestMessage } from "@server/store/tests/durableTestSchema";
 import { createImAccount } from "@server/im/accounts";
 import { mapImRoom } from "@server/im/rooms";
 import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
@@ -21,12 +21,12 @@ describe("chat-addressed transport outbox", () => {
     await applyGatewayDurableTestSchema(db);
     await bindLane(db, { provider: "telegram", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
     await db.batch([
-      "INSERT INTO principals VALUES ('x_1','external.human','guest',1)",
-      "INSERT INTO principals VALUES ('x_2','external.human','guest',1)",
-      "INSERT INTO principals VALUES ('x_3','external.human','guest',1)",
-      "INSERT INTO subject_bindings VALUES ('telegram','u1','x_1','One',1)",
-      "INSERT INTO subject_bindings VALUES ('telegram','u2','x_2','Two',1)",
-      "INSERT INTO subject_bindings VALUES ('telegram','u3','x_3','Three',1)",
+      "INSERT INTO gateway_principals VALUES ('x_1','external.human','guest',1)",
+      "INSERT INTO gateway_principals VALUES ('x_2','external.human','guest',1)",
+      "INSERT INTO gateway_principals VALUES ('x_3','external.human','guest',1)",
+      "INSERT INTO identities_subject_bindings_v1 VALUES ('telegram','u1','x_1','One',1)",
+      "INSERT INTO identities_subject_bindings_v1 VALUES ('telegram','u2','x_2','Two',1)",
+      "INSERT INTO identities_subject_bindings_v1 VALUES ('telegram','u3','x_3','Three',1)",
     ], "write");
 
     await expect(enqueueObligationsForMessage(db, message("m_group", "thread", "design")))
@@ -188,11 +188,16 @@ async function projectedMessage(
   messageId: string,
   input: { fromAgentId?: string; provenance: Record<string, unknown>; metadata?: Record<string, unknown> },
 ) {
-  await db.execute({
-    sql: `INSERT INTO bus_messages (message_id, kind, from_name, from_agent_id, body, provenance_json, metadata_json, created_at)
-          VALUES (?, 'thread', ?, ?, 'hello', ?, ?, 10)`,
-    args: [messageId, String(input.provenance.from ?? "x"), input.fromAgentId ?? null,
-      JSON.stringify(input.provenance), JSON.stringify(input.metadata ?? {})],
+  await seedTestMessage(db, {
+    messageId,
+    kind: "thread",
+    fromName: String(input.provenance.from ?? "x"),
+    fromAgentId: input.fromAgentId ?? null,
+    threadId: "t_projected",
+    body: "hello",
+    provenanceJson: JSON.stringify(input.provenance),
+    metadataJson: JSON.stringify(input.metadata ?? {}),
+    createdAt: 10,
   });
 }
 

@@ -52,6 +52,7 @@ import {
 import { PeerLinkError, resolveLocalNodeName } from "@server/peer/manager";
 import { isValidNodeName, parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
+import { reachesLinkedThread, sendTargetForRoute } from "./identities";
 import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
 import { gatewayTunnelRelay } from "@server/remote/registry";
 import { emptyTunnelRelayStats } from "@server/remote/tunnelRelay";
@@ -92,6 +93,7 @@ import { PROVIDER_ID_PATTERN } from "@server/mcp/hubClient";
 import {
   notifySchema,
   notifySendSchema,
+  routeSendSchema,
   sendSchema,
   spawnSchema,
   agentCredentialCreateSchema,
@@ -959,14 +961,46 @@ async function lookupThreadNameById(db: Client, threadId: string): Promise<strin
 
 export const postMessage: Handler = async ({ deps, ...rest }) => {
   if (!rest.req.caller) return fail(401, "not logged in", "unauthorized");
-  const body = parseBody({ deps, ...rest }, sendSchema);
+  const isRoute = (rest.req.body as { to?: { verb?: unknown } } | undefined)?.to?.verb === "route";
+  const parsed = isRoute
+    ? parseBody({ deps, ...rest }, routeSendSchema)
+    : parseBody({ deps, ...rest }, sendSchema);
+  const routed = parsed.to.verb === "route" ? await sendTargetForRoute(deps, parsed.to, rest.req.caller) : undefined;
+  if (routed && "group" in routed) {
+    if (parsed.metadata || parsed.summary || parsed.mention || parsed.autoReply || parsed.clientMessageId || parsed.expectedThreadId) {
+      return fail(400, "a group takes only a body and an idempotencyKey", "bad_request");
+    }
+    const key = messagePostIdempotencyKey(rest.req);
+    const ack = await requireCommands(deps).submit<Ack>(
+      COMMAND_KINDS.notificationSend,
+      { target: { kind: "group", group: routed.group }, body: parsed.body, ...(key ? { idempotencyKey: key } : {}) },
+      rest.req.caller,
+      key ? { idempotencyKey: key } : undefined,
+    );
+    return ok({ messageId: ack.messageId }, 201);
+  }
+  if (routed && parsed.expectedThreadId) {
+    return fail(400, "expectedThreadId is part of the route", "bad_request");
+  }
+  const body = {
+    ...parsed,
+    to: routed ? routed.to : (parsed.to as Exclude<typeof parsed.to, { verb: "route" }>),
+    ...(routed?.expectedThreadId ? { expectedThreadId: routed.expectedThreadId } : {}),
+  };
   const idempotencyKey = messagePostIdempotencyKey(rest.req);
   const idempotencyOpts = idempotencyKey ? { idempotencyKey } : undefined;
   const requestBody = idempotencyKey && !body.idempotencyKey
     ? { ...body, idempotencyKey }
     : body;
   const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
-  const { expectedThreadId: rawExpectedThreadId, clientMessageId, ...requestBodyBase } = requestBody;
+  const {
+    expectedThreadId: rawExpectedThreadId,
+    clientMessageId,
+    answers: claimedAnswers,
+    originProof,
+    ...requestBodyBase
+  } = requestBody;
+  let answers = claimedAnswers;
   let effectiveRequestBody: SendRequest = requestBodyBase as SendRequest;
   let mirrorThreadName: string | undefined =
     effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
@@ -1016,6 +1050,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         if (!resolved) {
           return fail(404, "no conversation to reply to", "not_found");
         }
+        answers = resolved.messageId ? [resolved.messageId] : undefined;
         if (resolved.kind === "dm") {
           if (resolved.messageId && deps.canonicalDb) {
             const db = await deps.canonicalDb();
@@ -1062,6 +1097,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
       if (!parent) {
         return fail(404, `reply parent message not found: ${explicitMessageId}`, "not_found");
       }
+      answers = [explicitMessageId];
       if (parent.kind === "dm") {
         const durableCallerId = await resolveCallerDurableIdentityId(db, rest.req.caller);
         const participant = isDmParticipant(parent, rest.req.caller, durableCallerId);
@@ -1144,7 +1180,14 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
       );
     }
   }
-  if (effectiveRequestBody.to.verb === "dm" && peerBus) {
+  // A route to a linked computer never becomes a local send: without the link it is refused.
+  const linked = routed?.linked;
+  if (linked && !peerBus) return fail(503, "the link to this computer is unavailable", "peer_unreachable");
+  if (linked?.threadId && !(await reachesLinkedThread(deps, linked, sharedThreadTarget?.peers))) {
+    return fail(409, "the thread is no longer shared with this computer", "thread_not_shared");
+  }
+  if (linked) replyPeerWitness = { linkId: linked.linkId, nodeId: linked.nodeId };
+  if (effectiveRequestBody.to.verb === "dm" && peerBus && (!routed || linked)) {
     try {
       const remoteAck = await peerBus.trySendRemoteDm(
         effectiveRequestBody,
@@ -1167,6 +1210,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           201,
         );
       }
+      if (linked) return fail(503, "the link did not take the message", "peer_unreachable");
     } catch (error) {
       if (error instanceof PeerLinkError) {
         return fail(error.status, error.message, error.code);
@@ -1179,7 +1223,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
   // threads). `sendMetadataSchema` is `.strict()` and daemon-owned keys are stamped last, so
   // callers cannot spoof `metadata.peerTargets` or `metadata.clientMessageId`.
   const resolvedExpectedThreadId = sharedThreadTarget?.localThreadId ?? pinnedThreadId;
-  const sendPayload =
+  const routedPayload =
     mirrorThreadName !== undefined
       ? ({
           ...effectiveRequestBody,
@@ -1199,6 +1243,11 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           },
         } as SendRequest)
       : effectiveRequestBody;
+  const sendPayload = {
+    ...routedPayload,
+    ...(answers?.length ? { answers } : {}),
+    ...(originProof ? { originProof } : {}),
+  } as SendRequest;
   if (rest.req.caller.devicePrincipal) {
     const dp = rest.req.caller.devicePrincipal;
     if (!isDeviceResourceAllowed(dp, "project", rest.req.caller.project)) {
@@ -1927,16 +1976,11 @@ export const getSessionSubagents: Handler = async ({ deps, req, params }) => {
     const runtimes = deps.nowStore.getRuntimes({ includeStopped: true });
     const rt =
       runtimes.find((r) => r.runtimeId === sessionId) ??
-      (member?.runtimeId ? runtimes.find((r) => r.runtimeId === member.runtimeId) : undefined) ??
       (member?.agentId ? runtimes.find((r) => r.agentId === member.agentId) : undefined);
     if (rt) {
       runtimeId = rt.runtimeId;
       agentId = rt.agentId;
       harness = rt.harness ?? undefined;
-    } else if (member?.runtimeId) {
-      runtimeId = member.runtimeId;
-      agentId = member.agentId ?? undefined;
-      harness = member.harness ?? undefined;
     }
   }
   if (!runtimeId && deps.canonicalDb) {
@@ -3131,6 +3175,22 @@ export const getHarnessesAvailability: Handler = async ({ deps, req }) => {
   );
 };
 
+export const getHarnessModels: Handler = async ({ deps, req, params }) => {
+  const kind = params.kind?.trim();
+  if (!kind) {
+    throw new ValidationError("harness kind is required");
+  }
+  const refreshRaw = req.query.refresh?.trim().toLowerCase();
+  const refresh = refreshRaw === "1" || refreshRaw === "true";
+  return ok(
+    await requireCommands(deps).submit(
+      "harness.models",
+      { kind, ...(refresh ? { refresh: true } : {}) },
+      req.caller,
+    ),
+  );
+};
+
 export const getSessionIdleStatus: Handler = async ({ deps, req, params }) => {
   const sessionId = params.sessionId?.trim();
   if (!sessionId) {
@@ -3242,7 +3302,7 @@ export const getAdminProxyActivity: Handler = async ({ deps, req }) => {
     ? deps.nowStore.getRuntimes({ includeStopped: true }).map((rt) => ({
         runtimeId: rt.runtimeId ?? null,
         agentId: rt.agentId ?? null,
-        name: rt.name ?? null,
+        name: members.find((m) => m.agentId && m.agentId === rt.agentId)?.name ?? null,
         harness: rt.harness ?? null,
         active: rt.active,
         stoppedAt: rt.stoppedAt ?? null,

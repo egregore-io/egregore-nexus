@@ -49,8 +49,9 @@ use nexus_harness_core::{
 use nexus_pty::{ScreenModelBackend, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, oneshot};
@@ -64,10 +65,12 @@ const PENDING_JOURNAL_FILE: &str = "pending_decisions.jsonl";
 const AUDIT_LOG_FILE: &str = "decision_audit.jsonl";
 const SOCKET_FILE: &str = "hook-decisions.sock";
 const ENDPOINT_MANIFEST_FILE: &str = "endpoint.json";
+#[cfg(windows)]
+const PIPE_ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Maximum inbound NDJSON request frame size and per-line pending journal bound (64 KiB).
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
-/// Maximum simultaneous local Unix socket client connections.
+/// Maximum simultaneous local client connections.
 pub const MAX_SOCKET_CONNECTIONS: usize = 64;
 /// Default in-memory and compacted-journal cap on retained settled tombstones.
 pub const MAX_SETTLED_CACHE_ENTRIES: usize = 512;
@@ -848,6 +851,7 @@ pub struct HookDecisionBroker {
     state: Mutex<BrokerState>,
     events_tx: broadcast::Sender<BroadcastWireEvent>,
     delivery_bell: OnceLock<Bell>,
+    core_events: OnceLock<Arc<crate::daemon::core_events::CoreEventHub>>,
     consumer_bus_tx: OnceLock<tokio::sync::mpsc::UnboundedSender<PermissionLaneBusEvent>>,
     consumer_bus_store: OnceLock<Arc<nexus_store::Store>>,
     auto_approve_default_on: std::sync::atomic::AtomicBool,
@@ -1009,6 +1013,7 @@ impl HookDecisionBroker {
             state: Mutex::new(broker_state),
             events_tx,
             delivery_bell: OnceLock::new(),
+            core_events: OnceLock::new(),
             consumer_bus_tx: OnceLock::new(),
             consumer_bus_store: OnceLock::new(),
             auto_approve_default_on: std::sync::atomic::AtomicBool::new(false),
@@ -1043,6 +1048,10 @@ impl HookDecisionBroker {
 
     pub(crate) fn attach_delivery_bell(&self, bell: Bell) {
         let _ = self.delivery_bell.set(bell);
+    }
+
+    pub(crate) fn attach_core_events(&self, hub: Arc<crate::daemon::core_events::CoreEventHub>) {
+        let _ = self.core_events.set(hub);
     }
 
     /// Wire non-blocking publication of every `open` / `settled` / `expired` broker transition
@@ -1143,6 +1152,15 @@ impl HookDecisionBroker {
     }
 
     fn emit_open_event(&self, item: PendingAcpRequestItem) {
+        if let Some(hub) = self.core_events.get() {
+            hub.publish_question(
+                Some(item.agent_id.clone()),
+                &item.session_id,
+                None,
+                serde_json::to_value(&item).unwrap_or(Value::Null),
+                nexus_common::now(),
+            );
+        }
         if let Some(tx) = self.consumer_bus_tx.get() {
             let _ = tx.send(PermissionLaneBusEvent::Open(item.clone()));
         }
@@ -1151,6 +1169,15 @@ impl HookDecisionBroker {
     }
 
     fn publish_settled(&self, event: AcpRequestSettledEvent) {
+        if let Some(hub) = self.core_events.get() {
+            hub.publish_question_settled(
+                Some(event.agent_id.clone()),
+                &event.session_id,
+                &event.request_id,
+                serde_json::to_value(&event).unwrap_or(Value::Null),
+                nexus_common::now(),
+            );
+        }
         let session = SessionId(event.session_id.clone());
         if let Some(tx) = self.consumer_bus_tx.get() {
             let _ = tx.send(PermissionLaneBusEvent::Settled(event.clone()));
@@ -3737,7 +3764,6 @@ fn notify_waiter_timeout(target: AnswerBackTarget) {
     }
 }
 
-#[cfg(unix)]
 async fn wait_for_client_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
     loop {
         match reader.fill_buf().await {
@@ -4794,7 +4820,7 @@ impl ScreenApprovalTracker {
     }
 }
 
-/// Handle owning the authenticated local Unix socket listener for the hook decision broker.
+/// Handle owning the authenticated local socket or pipe listener for the hook decision broker.
 pub struct HookDecisionServerHandle {
     endpoint: HookDecisionEndpoint,
     manifest_path: PathBuf,
@@ -4827,7 +4853,7 @@ impl HookDecisionServerHandle {
                 let _ = task.await;
             }
         }
-        let _ = std::fs::remove_file(&self.endpoint.socket_path);
+        cleanup_service_address(&self.endpoint.socket_path);
         let _ = std::fs::remove_file(&self.manifest_path);
     }
 }
@@ -4838,13 +4864,97 @@ impl Drop for HookDecisionServerHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let _ = std::fs::remove_file(&self.endpoint.socket_path);
+        cleanup_service_address(&self.endpoint.socket_path);
         let _ = std::fs::remove_file(&self.manifest_path);
     }
 }
 
-/// Bind the daemon-owned authenticated Unix socket (`0600`) under `<state_dir>/hook-decisions/`.
+/// Service address for one listener. Kept as a pure platform contract so every CI host checks both
+/// shapes: Unix uses a socket file next to the manifest, Windows a local named pipe. A pipe name is
+/// machine-wide, so it is unique per listener and clients always learn it from the manifest.
+#[doc(hidden)]
+pub fn service_address(dir: &Path, windows: bool) -> PathBuf {
+    if windows {
+        return PathBuf::from(format!(
+            r"\\.\pipe\nexus-hook-decisions-{}",
+            Uuid::new_v4().simple()
+        ));
+    }
+    dir.join(SOCKET_FILE)
+}
+
 #[cfg(unix)]
+fn cleanup_service_address(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+/// A named pipe disappears with its last server handle; there is no file to remove.
+#[cfg(not(unix))]
+fn cleanup_service_address(_path: &Path) {}
+
+#[cfg(unix)]
+struct ServiceListener(UnixListener);
+
+#[cfg(unix)]
+impl ServiceListener {
+    fn bind(address: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+        cleanup_service_address(address);
+        let listener = UnixListener::bind(address)?;
+        std::fs::set_permissions(address, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self(listener))
+    }
+
+    async fn accept(&mut self) -> std::io::Result<tokio::net::UnixStream> {
+        self.0.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+/// Byte-mode local pipe restricted to the current user SID: remote clients are rejected, and each
+/// request must carry the manifest token.
+#[cfg(windows)]
+struct ServiceListener {
+    name: String,
+    /// The instance the next client connects to. `None` only after a failed create.
+    waiting: Option<NamedPipeServer>,
+}
+
+#[cfg(windows)]
+impl ServiceListener {
+    fn bind(address: &Path) -> std::io::Result<Self> {
+        let name = address.to_string_lossy().into_owned();
+        let first = crate::daemon::win_pipe_security::create_owner_only_pipe(&name, true)?;
+        Ok(Self {
+            name,
+            waiting: Some(first),
+        })
+    }
+
+    fn next_instance(&self) -> std::io::Result<NamedPipeServer> {
+        crate::daemon::win_pipe_security::create_owner_only_pipe(&self.name, false)
+    }
+
+    /// Cancel-safe: the waiting instance stays in `self` until a client is connected.
+    async fn accept(&mut self) -> std::io::Result<NamedPipeServer> {
+        if self.waiting.is_none() {
+            self.waiting = Some(self.next_instance()?);
+        }
+        if let Some(server) = self.waiting.as_ref() {
+            if let Err(error) = server.connect().await {
+                // The client left before the connection completed. Replace only this instance.
+                self.waiting = self.next_instance().ok();
+                return Err(error);
+            }
+        }
+        // Create the next instance before handing this one over, so the name never disappears.
+        let next = self.next_instance().ok();
+        std::mem::replace(&mut self.waiting, next)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))
+    }
+}
+
+/// Bind the daemon-owned authenticated local service and publish its address under
+/// `<state_dir>/hook-decisions/`.
 pub fn spawn_hook_decision_server(
     broker: Arc<HookDecisionBroker>,
     state_dir: &Path,
@@ -4852,8 +4962,7 @@ pub fn spawn_hook_decision_server(
     spawn_hook_decision_server_with_config(broker, state_dir, HookDecisionServerConfig::default())
 }
 
-/// Bind the daemon-owned authenticated Unix socket (`0600`) with explicit I/O & shutdown bounds.
-#[cfg(unix)]
+/// Bind the daemon-owned authenticated local service with explicit I/O & shutdown bounds.
 pub fn spawn_hook_decision_server_with_config(
     broker: Arc<HookDecisionBroker>,
     state_dir: &Path,
@@ -4861,13 +4970,14 @@ pub fn spawn_hook_decision_server_with_config(
 ) -> std::io::Result<HookDecisionServerHandle> {
     let dir = state_dir.join(HOOK_DECISIONS_DIR);
     std::fs::create_dir_all(&dir)?;
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
 
-    let socket_path = dir.join(SOCKET_FILE);
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+    let socket_path = service_address(&dir, cfg!(windows));
+    let mut listener = ServiceListener::bind(&socket_path)?;
 
     let endpoint = HookDecisionEndpoint {
         version: 1,
@@ -4879,7 +4989,11 @@ pub fn spawn_hook_decision_server_with_config(
     let body = serde_json::to_string_pretty(&endpoint)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     std::fs::write(&manifest_path, format!("{body}\n"))?;
-    std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600))?;
+    }
 
     let shutdown = CancellationToken::new();
     let token = endpoint.token.clone();
@@ -4900,7 +5014,22 @@ pub fn spawn_hook_decision_server_with_config(
                 _ = conns.join_next(), if !conns.is_empty() => continue,
                 res = listener.accept(), if conns.len() < max_conns => res,
             };
-            let Ok((stream, _)) = accepted else { break };
+            let stream = match accepted {
+                Ok(stream) => stream,
+                #[cfg(not(windows))]
+                Err(_) => break,
+                // One failed pipe instance must not end the service: requests would then wait
+                // forever for an answer nobody can give.
+                #[cfg(windows)]
+                Err(error) => {
+                    tracing::warn!(%error, "hook decision pipe accept failed; retrying");
+                    tokio::select! {
+                        _ = sd.cancelled() => break,
+                        _ = tokio::time::sleep(PIPE_ACCEPT_RETRY_DELAY) => {}
+                    }
+                    continue;
+                }
+            };
             let broker = broker.clone();
             let token = token.clone();
             let conn_sd = sd.clone();
@@ -4927,7 +5056,6 @@ pub fn spawn_hook_decision_server_with_config(
     })
 }
 
-#[cfg(unix)]
 enum BoundedLineRead {
     Line(String),
     Eof,
@@ -4936,7 +5064,6 @@ enum BoundedLineRead {
     TimedOut,
 }
 
-#[cfg(unix)]
 async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -4988,7 +5115,6 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(unix)]
 fn build_snapshot_envelope(broker: &HookDecisionBroker, session_filter: Option<&str>) -> Value {
     let items = match session_filter {
         Some(sid) => broker.open_pending_for_session(sid),
@@ -5018,14 +5144,16 @@ fn build_snapshot_envelope(broker: &HookDecisionBroker, session_filter: Option<&
     })
 }
 
-#[cfg(unix)]
-async fn serve_client(
-    stream: tokio::net::UnixStream,
+async fn serve_client<S>(
+    stream: S,
     broker: Arc<HookDecisionBroker>,
     expected_token: String,
     shutdown: CancellationToken,
     config: HookDecisionServerConfig,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::with_capacity(8192, read_half);
     let line = match read_bounded_line(
@@ -5349,7 +5477,6 @@ async fn serve_client(
     Ok(())
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_hook_reply<T, R, W, F>(
     rx: oneshot::Receiver<T>,
@@ -5436,7 +5563,6 @@ where
     Ok(())
 }
 
-#[cfg(unix)]
 async fn write_line_bounded<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,

@@ -212,3 +212,148 @@ it("emits durable HotCache row.seq (not small admittedSeq) on contiguous PACT co
     await rm(root, { recursive: true, force: true });
   }
 });
+
+it("notifies onTurnEndCommitted with strict 1..n completeness by turnId only after turn_end commits", async () => {
+  const notified: Array<Record<string, unknown>> = [];
+  let failWrite = true;
+  const health = new HookRecordingHealth(
+    gateway,
+    async () => {
+      if (failWrite) throw new ProcessingAdapterError("unavailable", "writer_unavailable");
+    },
+    {
+      onTurnEndCommitted: async (turn) => {
+        notified.push(turn as unknown as Record<string, unknown>);
+      },
+    },
+  );
+  health.ready();
+
+  // Failed turn_end commit must NOT notify turn_recorded.
+  await expect(
+    health.handle({
+      ...event,
+      invocationId: "turn_fail_end",
+      document: {
+        kind: "turn_end",
+        data: { stepNumber: 5, turnId: "turn_fail", pieceSeq: 1, pieceCount: 1 },
+      },
+    }),
+  ).rejects.toThrow();
+  expect(notified).toHaveLength(0);
+
+  // Successful complete 1..=3 sequence (with identical retry of piece 2 counted once).
+  failWrite = false;
+  await health.handle({
+    ...event,
+    invocationId: "turn_ok_user",
+    document: {
+      kind: "user_input",
+      data: { text: "hi", clientMessageId: "cmsg_7", stepNumber: 7, turnId: "turn_7", pieceSeq: 1 },
+    },
+  });
+  const piece2 = {
+    kind: "text",
+    data: { text: "hello", stepNumber: 7, stepId: "st_7", turnId: "turn_7", pieceSeq: 2 },
+  };
+  await health.handle({ ...event, invocationId: "turn_ok_text", document: piece2 });
+  await health.handle({ ...event, invocationId: "turn_ok_text_retry", document: piece2 });
+  expect(notified).toHaveLength(0);
+
+  await health.handle({
+    ...event,
+    invocationId: "turn_ok_end",
+    document: { kind: "turn_end", data: { turnId: "turn_7", pieceSeq: 3, pieceCount: 3 } },
+  });
+  expect(notified).toEqual([
+    {
+      agentId: binding.agentId,
+      sessionId: binding.sessionId,
+      step: 7,
+      stepId: "st_7",
+      turnId: "turn_7",
+      clientMessageId: "cmsg_7",
+      complete: true,
+      expectedPieces: 3,
+      recordedPieces: 3,
+      missingPieces: [],
+      dropped: false,
+      reason: "complete",
+    },
+  ]);
+
+  // Partial turn with missing middle piece (simulating >120s Gateway drop) MUST emit complete: false.
+  notified.length = 0;
+  await health.handle({
+    ...event,
+    invocationId: "gap_p1",
+    document: { kind: "user_input", data: { text: "start", turnId: "turn_gap", pieceSeq: 1 } },
+  });
+  await health.handle({
+    ...event,
+    invocationId: "gap_end",
+    document: { kind: "turn_end", data: { turnId: "turn_gap", pieceSeq: 3, pieceCount: 3 } },
+  });
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({
+    turnId: "turn_gap",
+    complete: false,
+    expectedPieces: 3,
+    recordedPieces: 2,
+    missingPieces: [2],
+    dropped: false,
+    reason: "missing_pieces",
+  });
+
+  // Conflicting payload at the same pieceSeq MUST emit complete: false.
+  notified.length = 0;
+  await health.handle({
+    ...event,
+    invocationId: "conf_1a",
+    document: { kind: "text", data: { text: "alpha", turnId: "turn_conf", pieceSeq: 1 } },
+  });
+  await health.handle({
+    ...event,
+    invocationId: "conf_1b",
+    document: { kind: "text", data: { text: "beta", turnId: "turn_conf", pieceSeq: 1 } },
+  });
+  await health.handle({
+    ...event,
+    invocationId: "conf_end",
+    document: { kind: "turn_end", data: { turnId: "turn_conf", pieceSeq: 2, pieceCount: 2 } },
+  });
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({
+    turnId: "turn_conf",
+    complete: false,
+    reason: "conflicting_piece_seq",
+  });
+
+  // Legacy turn_end without turnId emits complete: false (`legacy_no_turn_id`).
+  notified.length = 0;
+  await health.handle({
+    ...event,
+    invocationId: "legacy_end",
+    document: { kind: "turn_end", data: { stepNumber: 9 } },
+  });
+  expect(notified).toHaveLength(1);
+  expect(notified[0]).toMatchObject({
+    complete: false,
+    reason: "legacy_no_turn_id",
+  });
+
+  // A rejecting onTurnEndCommitted callback must never fail the durable PACT commit.
+  const resilient = new HookRecordingHealth(gateway, async () => {}, {
+    onTurnEndCommitted: async () => {
+      throw new Error("daemon ipc unavailable");
+    },
+  });
+  resilient.ready();
+  await expect(
+    resilient.handle({
+      ...event,
+      invocationId: "turn_resilient_end",
+      document: { kind: "turn_end", data: { stepNumber: 8, turnId: "turn_res", pieceSeq: 1, pieceCount: 1 } },
+    }),
+  ).resolves.toBeUndefined();
+});

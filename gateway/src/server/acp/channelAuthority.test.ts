@@ -3,7 +3,8 @@ import { createServer } from "node:http";
 import { createClient } from "@libsql/client";
 import { WebSocket } from "ws";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
+import { seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { issueBearerToken } from "../identity/bearer";
 import { registerHuman } from "../identity/human";
 import type { CommandIntentSender } from "../api/http";
@@ -17,11 +18,9 @@ const update = '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId"
 const newSession = '{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/fixture/workspace","mcpServers":[]}}';
 const cancel = '{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}';
 async function fixture(options: { publicOrigin?: string } = {}) {
-  const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); await applyDomain2DurableTestSchema(db); let now = 10_000;
-  await db.batch([
-    `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES('a','target','default','agent','{"ownerAgentId":"owner"}',1)`,
-    `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('r','a','s','claude','headless','online',1)`,
-  ], "write");
+  const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); await applyGatewayDurableTestSchema(db); let now = 10_000;
+  await seedTestIdentity(db, { agentId: "a", name: "target", tier: "agent", metadataJson: '{"ownerAgentId":"owner"}', updatedAt: 1 });
+  await seedTestRuntime(db, { runtimeId: "r", agentId: "a", sessionId: "s", harness: "claude", mode: "headless", status: "online", updatedAt: 1 });
   const sent: string[] = []; let receive: ((raw: string | null) => void) | undefined;
   const open = vi.fn(async () => ({
     profile: { target: { agentId: "a", runtimeId: "r", sessionId: "s", conversationId: "primary" }, backend: "native-acp" as const, sendMethods: [], limitations: [] },
@@ -144,8 +143,8 @@ describe("real-socket ACP current authority", () => {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
       if (kind === "revoked") await f.db.execute("UPDATE gateway_credentials SET revoked_at=10001 WHERE kind='bearer'");
       if (kind === "expired") f.advance();
-      if (kind === "acl") await f.db.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"foreign"}'`);
-      if (kind === "runtime") await f.db.execute("UPDATE runtime_descriptors SET runtime_id='successor'");
+      if (kind === "acl") await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"ownerAgentId":"foreign"}'`);
+      if (kind === "runtime") await f.db.execute("UPDATE core_shared_runtime_status_v1 SET runtime_id='successor'");
       ws.send(prompt); await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED)); expect(f.sent).toEqual([]);
     } finally { await f.close(); }
   });
@@ -161,7 +160,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       await expect(f.connect({ authorization: `Bearer ${await f.bearer("owner", ["agent:read"])}` })).rejects.toThrow();
-      await f.db.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"owner","accessGrants":[{"principalAgentId":"viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}'`);
+      await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"ownerAgentId":"owner","accessGrants":[{"principalAgentId":"viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}'`);
       await expect(f.connect({ authorization: `Bearer ${await f.bearer("viewer")}` })).rejects.toThrow(); expect(f.open).not.toHaveBeenCalled();
     } finally { await f.close(); }
   });

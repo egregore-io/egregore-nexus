@@ -10,7 +10,7 @@ import type {
 import { HUMAN_ADMIN_SCOPES } from "../auth/principal";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
-import { isDevicePrincipalAllowedApiRoute } from "../remote/tunnelProtocol";
+import { isDeviceLensStoreRoute, isDevicePrincipalAllowedApiRoute } from "../remote/tunnelProtocol";
 import { ALLOWED_DEVICE_OPERATE_ACTIONS, type DeviceOperateAction } from "./crypto";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
@@ -319,6 +319,9 @@ export function checkDevicePrincipalApiRoute(
       message: "owner devices cannot access administration or link endpoints",
     };
   }
+
+  // Delegate store scopes to enforceLensStoreCaller, including reads with a write grant.
+  if (isDeviceLensStoreRoute(upper, path)) return null;
 
   if (upper === "GET") {
     if (!dp.scopes.has("read")) {

@@ -497,10 +497,12 @@ class DaemonPushConnection {
           subscriptions: [...this.#subscriptions.values()]
             .filter((entry) => entry.subscription.lane !== "turn_observation")
             .map((entry) => entry.subscription),
-          ...(helloAgentHook ? { hooks: { protocolVersion: 1, generation: hooks?.generation ?? "agent-hook",
+          ...(helloAgentHook ? { hooks: {
+            ...(hooks ?? {}),
+            protocolVersion: 1,
+            generation: hooks?.generation ?? "agent-hook",
             events: [...new Set([...(hooks?.events ?? []), "agent.output"])],
-            ...(hooks?.activeEvents !== undefined ? { activeEvents: hooks.activeEvents } : {}) } }
-            : hooks ? { hooks } : {}),
+          } } : hooks ? { hooks } : {}),
         });
       });
       socket.once("error", (error) => {
@@ -740,7 +742,16 @@ class DaemonPushConnection {
       }
       return;
     }
-    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;
+    if (
+      frame.t !== "agent.update"
+      && frame.t !== "raw"
+      && frame.t !== "developer.event"
+      && frame.t !== "turn.observation"
+      && frame.t !== "queue.state"
+      && frame.t !== "text.preview"
+      && frame.t !== "text.preview.clear"
+      && frame.t !== "gap"
+    ) return;
     if (frame.t === "turn.observation" || frame.t === "queue.state") {
       for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
     }
@@ -756,6 +767,11 @@ class DaemonPushConnection {
     const key = subscriptionKey({ lane, sessionId: frame.sessionId });
     const entry = this.#subscriptions.get(key);
     if (!entry) return;
+    if (frame.t === "text.preview" || frame.t === "text.preview.clear") {
+      // Strictly ephemeral: never advances subscription cursor or participates in replay.
+      for (const handlers of [...entry.handlers]) handlers.onFrame(frame);
+      return;
+    }
     if (frame.t === "agent.update" || frame.t === "raw") {
       const cursor = frame.t === "raw" ? frame.streamRawId : frame.streamEventId;
       if (

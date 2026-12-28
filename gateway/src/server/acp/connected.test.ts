@@ -8,7 +8,7 @@ import { mkdtemp, access, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { Kind, Tier } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
@@ -33,7 +33,7 @@ it.skipIf(!enabled)("real Core IPC and native ACP through Gateway and both SDK w
       try { await access(join(home, "daemon-ipc-endpoint.json")); break; } catch { await new Promise(r => setTimeout(r, 25)); }
     }
     await migrateGatewayStore(db);
-    await applyDomain2DurableTestSchema(db);
+    await applyGatewayDurableTestSchema(db);
     await db.batch([
       `INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at) VALUES ('agent-config','config','default','agent','{}',1)`,
       `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('runtime-config','agent-config','runtime-config','fake-config','headless','online',1)`,

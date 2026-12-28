@@ -358,13 +358,13 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     db.close();
   });
 
-  it("agent show reads auto_reply and default_mode from the live metadata bag", async () => {
+  it("agent show reads auto_reply, default_mode, and proxyEnabled from the live metadata bag", async () => {
     const db = createClient({ url: ":memory:" });
     await bootstrapGatewayCutoverTestDb(db);
     await seedSharedIdentity(db, {
       agentId: "a_mode",
       name: "moded",
-      metadata: { auto_reply: "off", default_mode: "skip-all" },
+      metadata: { auto_reply: "off", default_mode: "skip-all", proxyEnabled: false },
       metadataRevision: 2,
     });
     await seedSharedIdentity(db, {
@@ -374,11 +374,12 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     });
 
     await expect(canonicalAgentShow(db, "a_mode")).resolves.toMatchObject({
-      agent: { agentId: "a_mode", autoReply: "off", defaultMode: "skip-all" },
+      agent: { agentId: "a_mode", autoReply: "off", defaultMode: "skip-all", proxyEnabled: false },
     });
     const plain = await canonicalAgentShow(db, "a_plain");
     expect(plain?.agent.autoReply).toBe("off");
     expect(plain?.agent.defaultMode).toBeUndefined();
+    expect(plain?.agent.proxyEnabled).toBeUndefined();
     db.close();
   });
 
@@ -1265,6 +1266,7 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
         updated_at BIGINT,
         account_ref TEXT,
         account_login_handle TEXT,
+        account_login_name TEXT,
         model_report_revision BIGINT NOT NULL DEFAULT 0,
         model_report_json TEXT,
         supervision_revision BIGINT NOT NULL DEFAULT 0,
@@ -1322,7 +1324,7 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     const executedSql: string[] = [];
     const origExecute = coreOnlyDb.execute.bind(coreOnlyDb);
     (coreOnlyDb as { execute: typeof coreOnlyDb.execute }).execute = (async (stmt: Parameters<typeof coreOnlyDb.execute>[0]) => {
-      const sql = typeof stmt === "string" ? stmt : stmt.sql;
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql: string }).sql;
       executedSql.push(sql);
       return origExecute(stmt);
     }) as typeof coreOnlyDb.execute;

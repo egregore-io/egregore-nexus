@@ -18,7 +18,7 @@ import {
 import { registerHuman } from "../identity/human";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
@@ -115,7 +115,7 @@ async function createTestEnv() {
   const db = createClient({ url: dbUrl });
   openDbs.push(db);
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   await seedSignedUpOwner(db);
 
   let clock = Date.now();
@@ -1437,7 +1437,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     const reopened = createClient({ url: env.dbUrl });
     openDbs.push(reopened);
     await migrateGatewayStore(reopened);
-    await applyDomain2DurableTestSchema(reopened);
+    await applyGatewayDurableTestSchema(reopened);
 
     const reopenedDispatch = makeDispatch({
       db: async () => reopened,
@@ -1560,7 +1560,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
       openDbs.push(db);
       await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
       await seedSignedUpOwner(db);
       const clock = 1_700_000_000_000;
       const signing = loadOrCreateNodeSigningIdentity({

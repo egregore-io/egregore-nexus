@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestThread } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,10 +68,9 @@ async function linked(db: Client, node = "remote", mode: "talk" | "owner" = "tal
 }
 
 async function seedAgent(db: Client, name: string) {
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id,name,tier,metadata_json,updated_at)
-          VALUES (?,?,'agent',?,1)`,
-    args: [`a_${name}`, name, JSON.stringify({ kind: "local.agent", defaultHarness: "other" })],
+  await seedTestIdentity(db, {
+    agentId: `a_${name}`, name, tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", defaultHarness: "other" }),
   });
 }
 
@@ -217,7 +216,7 @@ describe("linked-node messaging policy", () => {
   it("commits shared-thread identity without grants and still refuses replacement IDs, mode changes and tombstones", async () => {
     const { db } = await fixture();
     const link = await linked(db);
-    await db.execute("INSERT INTO threads (thread_id,name,created_at,updated_at) VALUES ('t_local','work',1,1)");
+    await seedTestThread(db, { threadId: "t_local", name: "work", createdAt: 1, updatedAt: 1 });
     const input = { node: "remote", threadName: "work", expectedGeneration: link.generation, expectedLocalThreadId: "t_local", remoteThreadId: "t_remote", expectedLinkMode: "talk" as const };
     expect(await commitFencedPeerThreadShare(db, input)).toEqual({ ok: true });
     expect((await getPeerSharedThread(db, "work", "remote"))?.remoteThreadId).toBe("t_remote");

@@ -36,7 +36,7 @@ export class RecorderProcess {
       ? [module, "--root", config.root, ...(readOnly ? ["--read-only"] : [])]
       : ["-I", "-m", `nexus_pact_recorder.${module}`, "--root", config.root, ...(readOnly ? ["--read-only"] : [])];
     this.child = (options.spawn ?? spawn)(cmd, args,
-      { env, shell: false, stdio: ["pipe", "pipe", "pipe"], cwd: config.root }) as ChildProcessWithoutNullStreams;
+      { env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], cwd: config.root }) as ChildProcessWithoutNullStreams;
     this.closed = new Promise(resolve => this.child.once("close", (code, signal) => {
       if (!this.stopping || (code !== 0 && code !== null)) {
         emitGatewayLog({

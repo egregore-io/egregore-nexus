@@ -202,6 +202,7 @@ async fn committed_notification_projects_once_with_id_only_target_and_no_fanout_
         source: Some("build-watch".into()),
         body: "ready".into(),
         idempotency_key: Some("notify:ready".into()),
+        quiet: false,
     };
     let first = bus.notify(&caller(), request.clone()).await.unwrap();
     let replay = bus.notify(&caller(), request).await.unwrap();

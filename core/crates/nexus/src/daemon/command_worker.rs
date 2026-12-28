@@ -1699,6 +1699,31 @@ async fn execute_rpc(
         .and_then(|val| serde_json::from_value::<nexus_contracts::VerifiedMessageProvenance>(val).ok())
         .unwrap_or_default();
     promote_message_post_idempotency_key(&row, &mut params);
+    let action_code = nexus_contracts::NonMessageActionCode::from_command_kind(row.kind.as_str());
+    let action_id = action_code.map(|_| {
+        nexus_contracts::resolve_action_id(
+            nexus_contracts::extract_action_id_from_params(&params).as_deref(),
+            nexus_common::new_trace_id,
+        )
+    });
+    if let (Some(code), Some(id)) = (action_code, action_id.as_deref()) {
+        if let Some(obj) = params.as_object_mut() {
+            obj.entry("actionId".to_string())
+                .or_insert_with(|| Value::String(id.to_string()));
+            obj.entry("traceId".to_string())
+                .or_insert_with(|| Value::String(id.to_string()));
+        }
+        tracing::info!(
+            target: "nexus::actions",
+            event = "action.dispatch",
+            action_id = %id,
+            trace_id = %id,
+            action_code = code.as_str(),
+            command_id = %row.command_id,
+            kind = %row.kind,
+            "dispatching non-message action"
+        );
+    }
     if row.kind == command_kinds::inbox::CONSUME
         || row.kind == command_kinds::inbox::SUBSCRIPTION_NEXT
     {
@@ -1714,12 +1739,14 @@ async fn execute_rpc(
         kind: daemon_provenance.kind.or(sender_kind),
         via: daemon_provenance.via,
         node: daemon_provenance.node,
+        plugin: daemon_provenance.plugin,
     };
     if row.kind == command_kinds::notification::SEND {
         let caller = caller.as_ref().ok_or_else(|| ContractError {
             code: codes::UNAUTHORIZED,
             message: "notification.send requires a verified caller".into(),
         })?;
+        let _ = super::routing::take_envelope_action_trace_ids(&mut params);
         let request = serde_json::from_value::<nexus_contracts::NotifySendRequest>(params)
             .map_err(|error| ContractError {
                 code: codes::INVALID_PARAMS,
@@ -1733,6 +1760,7 @@ async fn execute_rpc(
             kind: daemon_provenance.kind.filter(|kind| *kind != Kind::Human),
             via: merged_provenance.via,
             node: merged_provenance.node,
+            plugin: None,
         };
         // Resolve the immutable recipient, authorize policy, and execute `before_send` before the
         // runtime registry is touched. The returned preparation freezes that exact delivery set;
@@ -1761,6 +1789,7 @@ async fn execute_rpc(
             code: codes::UNAUTHORIZED,
             message: "source.push command requires a verified caller".into(),
         })?;
+        let _ = super::routing::take_envelope_action_trace_ids(&mut params);
         let request =
             serde_json::from_value::<nexus_contracts::PushRequest>(params).map_err(|e| {
                 ContractError {
@@ -1813,8 +1842,14 @@ async fn execute_verified_notification(
             message: "notification HMAC secret is not configured".into(),
         });
     }
+    let mut raw_envelope =
+        serde_json::from_str::<Value>(&row.request_json).map_err(|error| ContractError {
+            code: codes::INVALID_PARAMS,
+            message: format!("invalid notification command envelope: {error}"),
+        })?;
+    let _ = super::routing::take_envelope_action_trace_ids(&mut raw_envelope);
     let envelope: NotifyCommandRequest =
-        serde_json::from_str(&row.request_json).map_err(|error| ContractError {
+        serde_json::from_value(raw_envelope).map_err(|error| ContractError {
             code: codes::INVALID_PARAMS,
             message: format!("invalid notification command envelope: {error}"),
         })?;
@@ -2199,6 +2234,17 @@ async fn execute_prompt_attempt(
                     timing.finish_and_log("error");
                     PromptAttemptOutcome::Uncertain
                 }
+                // Held behind the foreground turn before entry (slash compaction): nothing was
+                // written. The row returns to pending and is sent once the turn ends.
+                Err(error)
+                    if !is_steer
+                        && crate::daemon::idle::parse_foreground_turn_hold(&error.message)
+                            .is_some()
+                        && attempt.close_before_entry() =>
+                {
+                    timing.finish_and_log("busy_deferred");
+                    PromptAttemptOutcome::BusyDeferred { setup_hold: false }
+                }
                 Err(error) if attempt.close_before_entry() => {
                     timing.finish_and_log("rejected");
                     PromptAttemptOutcome::Rejected(error)
@@ -2215,6 +2261,14 @@ async fn execute_prompt_attempt(
                         )
                         .is_some(),
                     }
+                }
+                // Ended before anything was written, and only the caller may decide to send again.
+                Err(mut error) if nexus_pty::parse_headed_not_sent(&error.message).is_some() => {
+                    timing.finish_and_log("rejected");
+                    if let Some(reason) = nexus_pty::parse_headed_not_sent(&error.message) {
+                        error.message = reason.to_owned();
+                    }
+                    PromptAttemptOutcome::Rejected(error)
                 }
                 // The native queue capacity check runs before any model or composer write.
                 Err(error) if !is_steer && error.code == codes::COMMAND_QUEUE_FULL => {
@@ -2391,6 +2445,7 @@ fn busy_deferred_backoff(row: &CommandIntentRow) -> Duration {
 fn message_known_not_admitted(message: &str) -> bool {
     nexus_pty::parse_headed_pre_entry_deferred(message).is_some()
         || nexus_pty::parse_headed_operator_action_deferred(message).is_some()
+        || crate::daemon::idle::parse_foreground_turn_hold(message).is_some()
 }
 
 fn prompt_known_not_admitted(error: &ContractError) -> bool {
@@ -2452,6 +2507,9 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::harness::STEER => Some("steer"),
         command_kinds::harness::INTERRUPT => Some("interrupt"),
         command_kinds::harness::COMPACT => Some("compact"),
+        command_kinds::harness::MODEL => Some("model"),
+        command_kinds::harness::CLEAR => Some("clear"),
+        command_kinds::harness::SLASH_COMMAND => Some("slash_command"),
         command_kinds::harness::WARM => Some("warm"),
         command_kinds::admin::SPAWN => Some("admin.spawn"),
         command_kinds::admin::REMOVE => Some("admin.remove"),
@@ -2472,6 +2530,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::session::IDLE_STATUS => Some("session.idle_status"),
         command_kinds::session::IDLE_SUBSCRIBE => Some("session.idle.subscribe"),
         command_kinds::harness::AVAILABILITY => Some("harness.availability"),
+        command_kinds::harness::MODELS => Some("harness.models"),
         command_kinds::agent::CREATE => Some("agent.create"),
         command_kinds::agent::GRANT_ACCESS => Some("agent.grantAccess"),
         command_kinds::agent::REVOKE_ACCESS => Some("agent.revokeAccess"),

@@ -1185,6 +1185,7 @@ export class TunnelClient {
       createConnection: () => clientSide as unknown as import("node:net").Socket,
       headers: headerRecord,
       maxPayload: MAX_TUNNEL_FRAME_BYTES,
+      perMessageDeflate: false,
     });
 
     const stream: ActiveWsStream = {

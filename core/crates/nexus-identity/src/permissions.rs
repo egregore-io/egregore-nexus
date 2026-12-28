@@ -50,6 +50,15 @@ pub fn actions() -> impl Iterator<Item = (&'static str, Rule)> {
     table().iter().map(|(name, rule)| (name.as_str(), *rule))
 }
 
+const DELEGATED_FULL_OPERATOR_ACCESS: &str = "system:full_operator";
+
+fn has_full_operator_delegation(caller: &Caller) -> bool {
+    caller.tier == Tier::System
+        && caller.locality == nexus_contracts::enums::Locality::Local
+        && caller.agent_id.is_some()
+        && caller.access.as_deref() == Some(DELEGATED_FULL_OPERATOR_ACCESS)
+}
+
 /// Decide one action for `caller`. Unknown actions fail closed.
 pub fn authorize(caller: &Caller, action: &str) -> Result<(), NexusError> {
     let Some(rule) = table().get(action) else {
@@ -58,7 +67,9 @@ pub fn authorize(caller: &Caller, action: &str) -> Result<(), NexusError> {
     let allowed = match caller.tier {
         Tier::Admin => true,
         Tier::Agent => rule.tier == Tier::Agent,
-        Tier::System => rule.tier == Tier::Agent || rule.user_reach,
+        Tier::System => {
+            rule.tier == Tier::Agent || rule.user_reach || has_full_operator_delegation(caller)
+        }
     };
     if allowed {
         Ok(())
@@ -67,17 +78,19 @@ pub fn authorize(caller: &Caller, action: &str) -> Result<(), NexusError> {
     }
 }
 
-/// Decide one action for `caller` with its daemon-verified [`Kind`] (T-940).
+/// Decide one action for `caller` with its daemon-verified [`Kind`].
 ///
-/// A canonical `system` sender (`Kind::System` or legacy `Kind::Notification`) is strictly capped
-/// at system reach (`Tier::Agent` and `userReach` actions) and can never pass admin-only actions
-/// even if a legacy row or caller carries `Tier::Admin`.
+/// A canonical `system` sender (`Kind::System` or legacy `Kind::Notification`) is capped at
+/// system reach (`Tier::Agent` and `userReach` actions) unless the daemon explicitly stamped
+/// `system:full_operator` delegation on a verified `Tier::System` caller. A misconfigured or
+/// spoofed `Tier::Admin` caller with `Kind::System` is never treated as delegated.
 pub fn authorize_with_kind(caller: &Caller, kind: Kind, action: &str) -> Result<(), NexusError> {
     let Some(rule) = table().get(action) else {
         return Err(NexusError::Unauthorized);
     };
     if kind.canonical() == Kind::System {
-        let allowed = rule.tier == Tier::Agent || rule.user_reach;
+        let allowed =
+            rule.tier == Tier::Agent || rule.user_reach || has_full_operator_delegation(caller);
         return if allowed {
             Ok(())
         } else {

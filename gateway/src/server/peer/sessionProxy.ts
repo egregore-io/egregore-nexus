@@ -973,6 +973,7 @@ export function registerPeerSessionHandlers(
             if (rec.runtimeId !== undefined && rec.runtimeId !== auth.target.runtimeId) return;
             emitter.send({ kind: "frame", frame });
           },
+          onUnavailable: (frame) => emitter.send({ kind: "frame", frame }),
         },
         { agentId: auth.target.agentId, runtimeId: auth.target.runtimeId },
       );

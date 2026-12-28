@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
+
 use nexus_contracts::{
-    Ack, DeliveryTiming, HookAction, HookAfterReceiptRequest, HookAfterReceiptResult,
-    HookBeforeSendRequest, HookBeforeSendResult, HookExecutedBy, HookMessage, HookSender,
-    MessageId, MessageMetadataMergeRequest, SendRequest, SendTarget,
+    Ack, DeliveryTiming, GatewayHookCapabilities, HookAction, HookAfterReceiptRequest,
+    HookAfterReceiptResult, HookBeforeSendRequest, HookBeforeSendResult, HookExecutedBy,
+    HookMessage, HookSender, MessageId, MessageMetadataMergeRequest, SendRequest, SendTarget,
 };
 use serde_json::json;
 
@@ -18,6 +20,7 @@ fn hook_message() -> HookMessage {
         summary: None,
         mention: vec!["fable".into()],
         metadata: serde_json::Map::from_iter([("nested".into(), json!({"owner": "gateway"}))]),
+        answers: Vec::new(),
     }
 }
 
@@ -157,4 +160,32 @@ fn metadata_merge_carries_a_stable_invocation_id() {
         serde_json::from_value::<MessageMetadataMergeRequest>(wire).unwrap(),
         request
     );
+}
+
+#[test]
+fn gateway_hook_capabilities_round_trips_fail_closed_events_and_timeouts() {
+    let caps = GatewayHookCapabilities {
+        protocol_version: 1,
+        generation: "gen-1".into(),
+        events: vec!["before_send".into(), "before_auto_reply".into()],
+        active_events: Some(vec!["before_send".into()]),
+        fail_closed_events: Some(vec!["before_send".into()]),
+        event_timeouts_ms: Some(BTreeMap::from([("before_send".into(), 6000)])),
+    };
+    let wire = serde_json::to_value(&caps).unwrap();
+    assert_eq!(wire["failClosedEvents"], json!(["before_send"]));
+    assert_eq!(wire["eventTimeoutsMs"]["before_send"], 6000);
+    assert_eq!(
+        serde_json::from_value::<GatewayHookCapabilities>(wire).unwrap(),
+        caps
+    );
+
+    let legacy: GatewayHookCapabilities = serde_json::from_value(json!({
+        "protocolVersion": 1,
+        "generation": "gen-legacy",
+        "events": ["before_send"]
+    }))
+    .unwrap();
+    assert_eq!(legacy.fail_closed_events, None);
+    assert_eq!(legacy.event_timeouts_ms, None);
 }

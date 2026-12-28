@@ -16,7 +16,7 @@ import type { CommandIntentSender } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
 import { initSchema } from "../conversation/store";
 import { readRemoteAccessPolicy, resolveActiveDeviceSession, updateRemoteAccessPolicy } from "../devices/store";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { Kind, Locality, Tier } from "@shared/types";
 import {
   currentBearer,
@@ -47,7 +47,7 @@ async function freshDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   dbs.push(db);
   await initSchema(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   return db;
 }
 
@@ -311,9 +311,9 @@ describe("tokens issued before the migration keep verifying", () => {
     const policy = await readRemoteAccessPolicy(db);
     await db.execute(
       `INSERT INTO gateway_owner_devices
-         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
+         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision, last_synced_grant_revision,
           status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
-       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
+       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 1, 'active',
                '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, 1, 1, NULL, NULL, NULL)`,
     );
     await db.execute({
@@ -374,14 +374,14 @@ describe("tokens issued before the migration keep verifying", () => {
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
     dbs.push(db);
     await initSchema(db);
-    await applyDomain2DurableTestSchema(db);
+    await applyGatewayDurableTestSchema(db);
     const device = "nx_dev_legacy_device_value_0123456789";
     const policy = await readRemoteAccessPolicy(db);
     await db.execute(
       `INSERT INTO gateway_owner_devices
-         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
+         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision, last_synced_grant_revision,
           status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
-       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
+       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 1, 'active',
                '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, 1, 1, NULL, NULL, NULL)`,
     );
     await db.execute({
@@ -453,9 +453,9 @@ describe("requestIdentity resolves each kind with today's identity fields", () =
     const device = "nx_dev_legacy_device_value_0123456789";
     await db.execute(
       `INSERT INTO gateway_owner_devices
-         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
+         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision, last_synced_grant_revision,
           status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
-       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
+       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 1, 'active',
                '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, 1, 1, NULL, NULL, NULL)`,
     );
     const policy = await readRemoteAccessPolicy(db);

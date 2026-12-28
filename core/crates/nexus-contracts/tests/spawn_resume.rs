@@ -17,6 +17,8 @@ fn resumed_codex_spawn() -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -47,6 +49,8 @@ fn spawn_request_harness_args_roundtrips() {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
 
     let json = serde_json::to_value(&req).unwrap();

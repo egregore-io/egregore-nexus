@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestMessage, seedTestRuntime, seedTestThread } from "@server/store/tests/durableTestSchema";
 import { handle } from "./router";
 import type { ApiDeps, ApiRequest, DevicePrincipal } from "./http";
 import { gatewayChangeBus } from "@server/store/changeBus";
@@ -44,33 +45,26 @@ describe("cross-session notification feed, mark-read, mobile scope & SSE", () =>
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
+
+    await seedTestIdentity(db, { agentId: "a_triage", name: "triage", owner: "owner", role: "pm", tier: "agent", updatedAt: 1000 });
+    await seedTestIdentity(db, { agentId: "a_other", name: "other", owner: "owner", role: "worker", tier: "agent", updatedAt: 1000 });
+    await seedTestRuntime(db, {
+      runtimeId: "s_triage_live", agentId: "a_triage", sessionId: "s_triage_live",
+      harness: "claude", mode: "acp", cwd: "/tmp", status: "online", updatedAt: 2000,
+    });
+    await seedTestThread(db, { threadId: "th_ops", name: "ops-channel", createdAt: 1000, updatedAt: 1000 });
+    await seedTestMessage(db, {
+      messageId: "m_dm_failed", kind: "dm", fromName: "owner", fromAgentId: "a_owner",
+      toName: "triage", toAgentId: "a_triage", body: "Did the release build pass?",
+      provenanceJson: JSON.stringify({ from: "owner", kind: "human" }), createdAt: 40_000,
+    });
 
     await db.batch(
       [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          args: ["a_triage", "triage", "owner", "pm", "agent", "{}", 1000],
-        },
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          args: ["a_other", "other", "owner", "worker", "agent", "{}", 1000],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: ["s_triage_live", "a_triage", "s_triage_live", "claude", "acp", null, "/tmp", null, "online", 2000],
-        },
-        {
-          sql: `INSERT INTO threads (thread_id, name, archived_at, created_at, updated_at)
-                VALUES (?, ?, NULL, ?, ?)`,
-          args: ["th_ops", "ops-channel", 1000, 1000],
-        },
         // 1. Agent-targeted notification (target_json uses agentId, not name)
         {
-          sql: `INSERT INTO notifications
+          sql: `INSERT INTO gateway_notifications
                   (notification_id, message_id, source, target_json, summary, body, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
           args: [
@@ -85,7 +79,7 @@ describe("cross-session notification feed, mark-read, mobile scope & SSE", () =>
         },
         // 2. Thread-targeted notification (target_json uses threadId)
         {
-          sql: `INSERT INTO notifications
+          sql: `INSERT INTO gateway_notifications
                   (notification_id, message_id, source, target_json, summary, body, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
           args: [
@@ -100,7 +94,7 @@ describe("cross-session notification feed, mark-read, mobile scope & SSE", () =>
         },
         // 3. Notification to a different agent whose delivery failed (must appear once, enriched, not duplicated)
         {
-          sql: `INSERT INTO notifications
+          sql: `INSERT INTO gateway_notifications
                   (notification_id, message_id, source, target_json, summary, body, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)`,
           args: [
@@ -114,54 +108,16 @@ describe("cross-session notification feed, mark-read, mobile scope & SSE", () =>
           ],
         },
         {
-          sql: `INSERT INTO delivery_outcomes
-                  (message_id, recipient_agent_id, recipient_session_id, state, error_json, attempted_at, settled_at, last_event_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            "m_n_other_failed",
-            "a_other",
-            "s_other_1",
-            "error",
-            JSON.stringify({ code: "session_offline", message: "Agent session is offline" }),
-            30_100,
-            30_200,
-            "ev_1",
-          ],
-        },
-        // 4. Standalone DM delivery failure (not in notifications table -> kind: "delivery_failure")
-        {
-          sql: `INSERT INTO bus_messages
-                  (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, thread_id, topic, summary, body, provenance_json, created_at, metadata_json, mention_json)
-                VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            "m_dm_failed",
-            "dm",
-            "owner",
-            "a_owner",
-            "triage",
-            "a_triage",
-            null,
-            "Did the release build pass?",
-            JSON.stringify({ from: "owner", kind: "human" }),
-            40_000,
-            "{}",
-            "[]",
-          ],
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: ["m_n_other_failed", "a_other", "s_other_1", "error", 1, 30_100, 30_200],
         },
         {
-          sql: `INSERT INTO delivery_outcomes
-                  (message_id, recipient_agent_id, recipient_session_id, state, error_json, attempted_at, settled_at, last_event_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            "m_dm_failed",
-            "a_triage",
-            "s_triage_live",
-            "error",
-            JSON.stringify({ message: "Timed out waiting for turn ack" }),
-            40_100,
-            40_500,
-            "ev_2",
-          ],
+          sql: `INSERT INTO core_shared_delivery_v1
+                  (message_id, recipient_agent_id, recipient_runtime_id, state, attempt, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: ["m_dm_failed", "a_triage", "s_triage_live", "error", 1, 40_100, 40_500],
         },
       ],
       "write",

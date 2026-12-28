@@ -58,7 +58,7 @@ it.skipIf(!process.env.SDK_RECORDING_TEST_PYTHON)("Gateway owns SDK/native recor
     await vi.waitFor(async () => {
       const state = await manager!.status(binding) as { state: string; error: string | null; receipt: { version: { revision: number } } | null };
       expect(state.error, JSON.stringify(state)).toBeNull();
-      expect(state.receipt?.version.revision).toBe(7);
+      expect(state.receipt?.version.revision).toBe(packet.events.length);
     }, { timeout: 8_000 });
     const reader = await issueOperatorBearerToken({ name: 'read-fixture', scopes: ['message:read', 'agent:read'] }, { db, now: Date.now });
     child = spawn(python, ['-I', '-c', `
@@ -100,7 +100,7 @@ asyncio.run(main())
     expect(result.records.map((row: { record: { payload: { envelope: unknown } } }) => row.record.payload.envelope)).toEqual(packet.events);
     expect(result.status.receipt.checkpoint).toBe(packet.events.at(-1).cursor);
     if (process.env.SDK_LENS_RECORDING_ADAPTER) {
-      expect(result.lens.events).toHaveLength(7);
+      expect(result.lens.events).toHaveLength(packet.events.length);
       expect(result.lens.events.map((row: { evidence: { entry: unknown } }) => row.evidence.entry)).toEqual(result.records);
       expect(result.lens.events.every((row: { role: string; tool: unknown; messageId: unknown }) => row.role === 'evidence' && row.tool === null && row.messageId === null)).toBe(true);
       expect(result.lens.recording_warning).toBeNull();

@@ -446,7 +446,15 @@ pub async fn handle_session_queue_request(
                 .await
             {
                 Ok(outcome) => match outcome.status {
-                    200 => queue_rpc_result(raw_id, outcome.body),
+                    200 => {
+                        authority.state.core_events.publish_queue_state(
+                            row.agent_id.clone(),
+                            &authority.target.session_id.0,
+                            outcome.body.clone(),
+                            now_epoch_ms(),
+                        );
+                        queue_rpc_result(raw_id, outcome.body)
+                    }
                     400 => {
                         let msg = outcome.body["error"]
                             .as_str()

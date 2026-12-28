@@ -1,0 +1,672 @@
+use super::{AntigravityTurnCompletion, ClaudeTurnCompletion, HeadedTurnState};
+use crate::daemon::activity_liveness::ActivityLivenessTracker;
+use crate::daemon::subagents::RuntimeSubagentRegistry;
+use nexus_contracts::TurnState;
+use nexus_harness_antigravity::native::{
+    forwarder::AntigravityHookObservationSink, transcript::parse_hook_record as parse_agy_hook,
+};
+use nexus_harness_claude::native::{
+    forwarder::ClaudeHookObservationSink, transcript::parse_hook_record as parse_claude_hook,
+};
+use serde_json::json;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
+
+fn append_line(path: &Path, line: &str) -> u64 {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(line.as_bytes()).unwrap();
+    file.write_all(b"\n").unwrap();
+    file.flush().unwrap();
+    fs::metadata(path).unwrap().len()
+}
+
+fn claude_hook_line(event: &str, at: u64, payload: serde_json::Value) -> String {
+    json!({
+        "event": event,
+        "at": at,
+        "payload": payload,
+    })
+    .to_string()
+}
+
+#[test]
+fn adopted_claude_midturn_daemon_restart_replays_exact_hook_sequence_and_settles_verified_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let hook_path = temp.path().join("hooks.jsonl");
+    let transcript_path = temp.path().join("session.jsonl");
+    let sid = "bd80d32e-be8d-4645-b337-438b0a68155d";
+    let tpath = transcript_path.to_string_lossy().to_string();
+
+    // Pre-restart history matching the recorded live headed session:
+    // 1. SessionStart(startup)
+    // 2. Turn 1: UserPromptSubmit -> PreToolUse -> PostToolUse -> Stop
+    // 3. Turn 2: UserPromptSubmit -> SubagentStop -> PreToolUse (interrupted without Stop hook)
+    // 4. Turn 3: UserPromptSubmit -> PreToolUse -> PostToolUse -> Stop -> SubagentStop
+    // 5. Turn 4 (in-flight across daemon restart): UserPromptSubmit -> PARTA Pre/Post -> PARTB Pre
+    let pre_restart_hooks = [
+        claude_hook_line(
+            "SessionStart",
+            1000,
+            json!({"session_id": sid, "transcript_path": tpath, "hook_event_name": "SessionStart", "source": "startup", "model": "claude-haiku-5-5"}),
+        ),
+        claude_hook_line(
+            "UserPromptSubmit",
+            2000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-a", "hook_event_name": "UserPromptSubmit", "prompt": "run first command"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            2500,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-a", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_a"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            2600,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-a", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_a"}),
+        ),
+        claude_hook_line(
+            "Stop",
+            3000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-a", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "ANS_A", "background_tasks": [], "session_crons": []}),
+        ),
+        // Interrupted hold turn (no Stop hook written by Claude)
+        claude_hook_line(
+            "UserPromptSubmit",
+            4000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-hold", "hook_event_name": "UserPromptSubmit", "prompt": "hold command"}),
+        ),
+        claude_hook_line(
+            "SubagentStop",
+            4500,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-hold", "agent_id": "sub_a", "agent_type": "", "hook_event_name": "SubagentStop", "background_tasks": []}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            4600,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-hold", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_hold"}),
+        ),
+        // Turn after stop
+        claude_hook_line(
+            "UserPromptSubmit",
+            6000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-after", "hook_event_name": "UserPromptSubmit", "prompt": "after stop"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            6500,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-after", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_after"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            6600,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-after", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_after"}),
+        ),
+        claude_hook_line(
+            "Stop",
+            7000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-after", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "AFTERANS", "background_tasks": [], "session_crons": []}),
+        ),
+        claude_hook_line(
+            "SubagentStop",
+            7800,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-after", "agent_id": "sub_b", "agent_type": "", "hook_event_name": "SubagentStop", "background_tasks": []}),
+        ),
+        // Multi-step turn in-flight when daemon restarts
+        claude_hook_line(
+            "UserPromptSubmit",
+            10000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "UserPromptSubmit", "prompt": "four sequential commands"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            10900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_a"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            11000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_a"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            11900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_b"}),
+        ),
+        // Lands while daemon is down
+        claude_hook_line(
+            "PostToolUse",
+            14900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_b"}),
+        ),
+    ];
+    for line in &pre_restart_hooks {
+        append_line(&hook_path, line);
+    }
+
+    // Daemon restarts and adopts the running headed pane.
+    let liveness = Arc::new(ActivityLivenessTracker::new());
+    let subagents = Arc::new(RuntimeSubagentRegistry::new());
+    subagents.attach_activity_liveness(liveness.clone());
+
+    let owner = ClaudeTurnCompletion::for_adoption(Some(hook_path.clone()));
+    owner.attach_subagent_registry("s_adopted_claude", None, subagents.clone());
+    owner.attach_hook_source(hook_path.clone());
+    owner.attach_resume_identity(Some(sid.to_owned()));
+    owner.seed_adopted_idle(&hook_path);
+
+    // Mid-turn adoption must reconstruct the open pre-restart turn from hooks.jsonl, not Unknown.
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::NativeOpen,
+        "adopted Claude mid-turn must observe NativeOpen from hooks.jsonl"
+    );
+
+    // Remaining tool calls and Stop land after daemon restart.
+    let post_restart_hooks = [
+        claude_hook_line(
+            "PreToolUse",
+            17900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_c"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            20900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_c"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            21900,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_d"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            22000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_part_d"}),
+        ),
+        claude_hook_line(
+            "Stop",
+            22700,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "FINAL_MARKER", "background_tasks": [], "session_crons": []}),
+        ),
+        claude_hook_line(
+            "SubagentStop",
+            23600,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-turn-restart", "agent_id": "sub_c", "agent_type": "", "hook_event_name": "SubagentStop", "background_tasks": []}),
+        ),
+    ];
+    for line in &post_restart_hooks {
+        let len = append_line(&hook_path, line);
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        let record = parse_claude_hook(&value, len);
+        owner.observe_hooks(&[record], Some(len), true);
+    }
+
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "Stop after mid-turn adoption must settle observe_turn to VerifiedIdle (not stuck Unknown)"
+    );
+    let snap = liveness.snapshot_for_session_with_turn_state(
+        "s_adopted_claude",
+        24_000,
+        true,
+        false,
+        false,
+        0,
+        0,
+    );
+    assert!(
+        !snap.tool_call_active && !snap.turn_in_progress && !snap.direct_transcript_or_hook_active,
+        "Stop hook must clear activity liveness so presence returns to online: {snap:?}"
+    );
+}
+
+#[test]
+fn adopted_claude_turn_finished_during_daemon_downtime_is_verified_idle_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    let hook_path = temp.path().join("hooks.jsonl");
+    let sid = "session-finished-while-down";
+
+    for line in [
+        claude_hook_line(
+            "SessionStart",
+            1000,
+            json!({"session_id": sid, "hook_event_name": "SessionStart", "source": "startup"}),
+        ),
+        claude_hook_line(
+            "UserPromptSubmit",
+            2000,
+            json!({"session_id": sid, "prompt_id": "p-down", "hook_event_name": "UserPromptSubmit", "prompt": "work"}),
+        ),
+        claude_hook_line(
+            "PreToolUse",
+            2500,
+            json!({"session_id": sid, "prompt_id": "p-down", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1"}),
+        ),
+        claude_hook_line(
+            "PostToolUse",
+            2600,
+            json!({"session_id": sid, "prompt_id": "p-down", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1"}),
+        ),
+        claude_hook_line(
+            "Stop",
+            3000,
+            json!({"session_id": sid, "prompt_id": "p-down", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "DONE", "background_tasks": []}),
+        ),
+        claude_hook_line(
+            "SubagentStop",
+            3800,
+            json!({"session_id": sid, "prompt_id": "p-down", "agent_id": "sub_1", "hook_event_name": "SubagentStop", "background_tasks": []}),
+        ),
+    ] {
+        append_line(&hook_path, &line);
+    }
+
+    let owner = ClaudeTurnCompletion::for_adoption(Some(hook_path.clone()));
+    owner.attach_hook_source(hook_path.clone());
+    owner.attach_resume_identity(Some(sid.to_owned()));
+    owner.seed_adopted_idle(&hook_path);
+
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "adopted Claude whose turn ended during downtime must observe VerifiedIdle immediately"
+    );
+    assert!(owner.recovery_idle());
+    assert_eq!(owner.snapshot(), 0);
+    assert_eq!(owner.submission_snapshot(), 0);
+
+    // Appending a fresh UserPromptSubmit before observe_hooks runs must immediately fail closed.
+    append_line(
+        &hook_path,
+        &claude_hook_line(
+            "UserPromptSubmit",
+            4000,
+            json!({"session_id": sid, "prompt_id": "p-next", "hook_event_name": "UserPromptSubmit", "prompt": "next"}),
+        ),
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::Unknown,
+        "unread hook append must fail closed out of adopted VerifiedIdle until forwarder reads it"
+    );
+}
+
+#[test]
+fn adopted_agy_midturn_stop_and_downtime_completion_settle_verified_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let hook_path = temp.path().join("agy-hooks.jsonl");
+    let cid = "conv-adopted-agy";
+
+    // Case 1: adopted mid-turn, Stop lands after restart.
+    append_line(
+        &hook_path,
+        &json!({
+            "event": "PreInvocation",
+            "at": 1000,
+            "payload": {"conversationId": cid, "invocationNum": 0, "lastUserInput": "run task"}
+        })
+        .to_string(),
+    );
+    let liveness = Arc::new(ActivityLivenessTracker::new());
+    let subagents = Arc::new(RuntimeSubagentRegistry::new());
+    subagents.attach_activity_liveness(liveness.clone());
+
+    let owner = AntigravityTurnCompletion::for_adoption(Some(hook_path.clone()));
+    owner.attach_subagent_registry("s_adopted_agy", None, subagents);
+    owner.attach_hook_source(hook_path.clone());
+    owner.attach_resume_identity(Some(cid.to_owned()));
+    owner.seed_adopted_idle(&hook_path);
+
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::NativeOpen,
+        "adopted Antigravity mid-turn must observe NativeOpen from hooks.jsonl"
+    );
+
+    let stop_line = json!({
+        "event": "Stop",
+        "at": 2000,
+        "payload": {"conversationId": cid, "fullyIdle": true, "lastUserInput": "run task"}
+    })
+    .to_string();
+    let len = append_line(&hook_path, &stop_line);
+    let stop_val: serde_json::Value = serde_json::from_str(&stop_line).unwrap();
+    owner.observe_hooks(&[parse_agy_hook(&stop_val, len)], Some(len), true);
+
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "Stop after mid-turn Antigravity adoption must settle VerifiedIdle"
+    );
+
+    // Case 2: adopted after Stop already landed during downtime.
+    let owner_after = AntigravityTurnCompletion::for_adoption(Some(hook_path.clone()));
+    owner_after.attach_hook_source(hook_path.clone());
+    owner_after.attach_resume_identity(Some(cid.to_owned()));
+    owner_after.seed_adopted_idle(&hook_path);
+
+    assert_eq!(
+        owner_after.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "adopted Antigravity whose Stop landed during downtime must observe VerifiedIdle immediately"
+    );
+
+    // Case 3: foreground Stop with fullyIdle=false observes VerifiedIdle while deferring bus.
+    let fg_path = temp.path().join("agy-fg-hooks.jsonl");
+    append_line(
+        &fg_path,
+        &json!({
+            "event": "PreInvocation",
+            "at": 1000,
+            "payload": {"conversationId": cid, "invocationNum": 0, "lastUserInput": "bg task"}
+        })
+        .to_string(),
+    );
+    append_line(
+        &fg_path,
+        &json!({
+            "event": "Stop",
+            "at": 2000,
+            "payload": {"conversationId": cid, "fullyIdle": false, "lastUserInput": "bg task"}
+        })
+        .to_string(),
+    );
+    let owner_fg = AntigravityTurnCompletion::for_adoption(Some(fg_path.clone()));
+    owner_fg.attach_hook_source(fg_path.clone());
+    owner_fg.attach_resume_identity(Some(cid.to_owned()));
+    owner_fg.seed_adopted_idle(&fg_path);
+    assert_eq!(owner_fg.observe_turn().state, TurnState::VerifiedIdle);
+    assert!(!owner_fg.recovery_idle());
+}
+
+#[test]
+fn adopted_claude_interrupted_in_transcript_without_stop_hook_is_verified_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let hook_path = temp.path().join("hooks.jsonl");
+    let transcript_path = temp.path().join("session.jsonl");
+    let sid = "session-interrupted-transcript";
+    let tpath = transcript_path.to_string_lossy().to_string();
+
+    append_line(
+        &hook_path,
+        &claude_hook_line(
+            "UserPromptSubmit",
+            1000,
+            json!({"session_id": sid, "transcript_path": tpath, "prompt_id": "p-int", "hook_event_name": "UserPromptSubmit", "prompt": "long sleep"}),
+        ),
+    );
+    append_line(
+        &transcript_path,
+        &json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "promptId": "p-int",
+            "type": "user",
+            "message": {"role": "user", "content": "long sleep"},
+            "uuid": "u-int-1",
+            "timestamp": "2026-12-26T03:40:10.000Z",
+            "sessionId": sid
+        })
+        .to_string(),
+    );
+    append_line(
+        &transcript_path,
+        &json!({
+            "parentUuid": "u-int-1",
+            "isSidechain": false,
+            "type": "assistant",
+            "message": {
+                "id": "msg_int_1",
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {}}],
+                "stop_reason": "tool_use"
+            },
+            "uuid": "a-int-1",
+            "timestamp": "2026-12-26T03:40:11.000Z",
+            "sessionId": sid
+        })
+        .to_string(),
+    );
+    append_line(
+        &transcript_path,
+        &json!({
+            "parentUuid": "a-int-1",
+            "isSidechain": false,
+            "promptId": "p-int",
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]},
+            "rowSource": "harness",
+            "uuid": "u-int-2",
+            "timestamp": "2026-12-26T03:40:13.000Z",
+            "interruptedMessageId": "msg_int_1",
+            "sessionId": sid
+        })
+        .to_string(),
+    );
+
+    let owner = ClaudeTurnCompletion::for_adoption(Some(hook_path.clone()));
+    owner.attach_hook_source(hook_path.clone());
+    owner.attach_resume_identity(Some(sid.to_owned()));
+    owner.seed_adopted_idle(&hook_path);
+
+    assert_eq!(
+        owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "interrupted turn confirmed in transcript must adopt as VerifiedIdle even without a Stop hook"
+    );
+}
+
+#[tokio::test]
+async fn adopted_opencode_seeds_turn_state_from_native_db_and_status_clears_liveness() {
+    use crate::daemon::opencode_plugin_bridge::{
+        OpenCodePluginBridge, OpenCodePluginBridgeOptions,
+    };
+    use nexus_contracts::ids::SessionId;
+    use nexus_pty::HarnessInput;
+
+    struct NoopEvents;
+    #[async_trait::async_trait]
+    impl nexus_contracts::ports::EventSink for NoopEvents {
+        async fn emit(&self, _event: nexus_contracts::events::WsEvent) {}
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("opencode.db");
+    let db = nexus_store::Store::open(&db_path.to_string_lossy())
+        .await
+        .unwrap();
+    db.conn
+        .execute(
+            "CREATE TABLE event (aggregate_id TEXT NOT NULL, seq INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL)",
+            (),
+        )
+        .await
+        .unwrap();
+    // Completed turn in opencode.db
+    db.conn
+        .execute(
+            "INSERT INTO event (aggregate_id, seq, type, data) VALUES (?1, 1, 'message.updated.1', ?2)",
+            libsql::params![
+                "oc_sess_idle",
+                json!({"sessionID": "oc_sess_idle", "info": {"id": "m1", "role": "user"}}).to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO event (aggregate_id, seq, type, data) VALUES (?1, 2, 'message.part.updated.1', ?2)",
+            libsql::params![
+                "oc_sess_idle",
+                json!({"sessionID": "oc_sess_idle", "part": {"type": "step-finish", "reason": "stop"}}).to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    // Open turn (mid tool-calls) in opencode.db
+    db.conn
+        .execute(
+            "INSERT INTO event (aggregate_id, seq, type, data) VALUES (?1, 1, 'message.updated.1', ?2)",
+            libsql::params![
+                "oc_sess_busy",
+                json!({"sessionID": "oc_sess_busy", "info": {"id": "m2", "role": "user"}}).to_string()
+            ],
+        )
+        .await
+        .unwrap();
+    db.conn
+        .execute(
+            "INSERT INTO event (aggregate_id, seq, type, data) VALUES (?1, 2, 'message.part.updated.1', ?2)",
+            libsql::params![
+                "oc_sess_busy",
+                json!({"sessionID": "oc_sess_busy", "part": {"type": "step-finish", "reason": "tool-calls"}}).to_string()
+            ],
+        )
+        .await
+        .unwrap();
+
+    let events: Arc<dyn nexus_contracts::ports::EventSink> = Arc::new(NoopEvents);
+    let bridge_idle = OpenCodePluginBridge::start(
+        SessionId("s_oc_idle".into()),
+        events.clone(),
+        OpenCodePluginBridgeOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bridge_idle.input().observe_turn().state, TurnState::Unknown);
+    assert_eq!(
+        bridge_idle
+            .seed_adopted_turn_state_from_db(&db_path, "oc_sess_idle")
+            .await,
+        Some(false)
+    );
+    assert_eq!(
+        bridge_idle.input().observe_turn().state,
+        TurnState::VerifiedIdle
+    );
+
+    let bridge_busy = OpenCodePluginBridge::start(
+        SessionId("s_oc_busy".into()),
+        events,
+        OpenCodePluginBridgeOptions::default(),
+    )
+    .await
+    .unwrap();
+    let liveness = Arc::new(ActivityLivenessTracker::new());
+    let subagents = Arc::new(RuntimeSubagentRegistry::new());
+    subagents.attach_activity_liveness(liveness.clone());
+    bridge_busy.attach_subagent_registry(None, subagents);
+    liveness.record_acp_turn_activity("s_oc_busy", 10_000);
+
+    assert_eq!(
+        bridge_busy
+            .seed_adopted_turn_state_from_db(&db_path, "oc_sess_busy")
+            .await,
+        Some(true)
+    );
+    assert_eq!(
+        bridge_busy.input().observe_turn().state,
+        TurnState::NativeOpen
+    );
+
+    // Live /status { busy: false } settles both observe_turn and activity liveness.
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = bridge_busy
+            .endpoint()
+            .base_url()
+            .strip_prefix("http://")
+            .unwrap();
+        let body = r#"{"busy":false}"#;
+        let req = format!(
+            "POST /status HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            bridge_busy.endpoint().token(),
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 204"),
+            "expected 204 from /status, got: {resp}"
+        );
+    }
+    assert_eq!(
+        bridge_busy.input().observe_turn().state,
+        TurnState::VerifiedIdle
+    );
+    let snap = liveness.snapshot_for_session_with_turn_state(
+        "s_oc_busy",
+        11_000,
+        true,
+        false,
+        false,
+        0,
+        0,
+    );
+    assert!(
+        !snap.turn_in_progress && !snap.direct_transcript_or_hook_active,
+        "OpenCode /status busy=false must clear activity liveness: {snap:?}"
+    );
+}
+
+#[tokio::test]
+async fn empty_text_alias_after_turn_end_does_not_re_busy_session() {
+    use crate::daemon::services::ws_sink::WsSink;
+    use nexus_contracts::events::{AgentUpdateKind, WsEvent};
+    use nexus_contracts::ids::SessionId;
+    use nexus_contracts::ports::EventSink;
+
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let liveness = Arc::new(ActivityLivenessTracker::new());
+    let sink = WsSink::new(16, Some(store));
+    sink.attach_activity_liveness(liveness.clone());
+    let sid = SessionId("s_alias_check".into());
+
+    sink.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::Text,
+        data: json!({"text": "FINAL_ANSWER", "itemId": "hook-1"}),
+    })
+    .await;
+    assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(true));
+
+    sink.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::TurnEnd,
+        data: json!({"reason": "end_turn"}),
+    })
+    .await;
+    assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(false));
+
+    // Late transcript alias carrying empty text must not re-open turn_in_progress or foreground busy.
+    sink.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::Text,
+        data: json!({"text": "", "itemId": "hook-1", "aliases": ["msg_transcript_1"]}),
+    })
+    .await;
+    assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(false));
+    let snap = liveness.snapshot_for_session_with_turn_state(
+        &sid.0,
+        nexus_common::now() + 100,
+        true,
+        false,
+        false,
+        0,
+        0,
+    );
+    assert!(
+        !snap.turn_in_progress && !snap.direct_transcript_or_hook_active,
+        "empty text alias after TurnEnd must not re-mark activity liveness busy: {snap:?}"
+    );
+}

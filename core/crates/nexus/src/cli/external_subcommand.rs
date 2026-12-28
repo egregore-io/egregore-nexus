@@ -1103,6 +1103,10 @@ mod tests {
                 installed_at: 1,
                 updated_at: 1,
                 last_failure: None,
+                origin: None,
+                origin_note: None,
+                bundled_manifest_digest: None,
+                refresh_warning: None,
                 manifest: PluginManifest {
                     schema_version: 2,
                     id: id.to_string(),
@@ -1119,6 +1123,7 @@ mod tests {
                     dependencies: Vec::new(),
                     storage: None,
                     provides: Vec::new(),
+                    hooks: vec![],
                     lifecycle_states: Vec::new(),
                     lifecycle: PluginLifecycleHooks::default(),
                     capabilities: Vec::new(),
@@ -1519,6 +1524,7 @@ mod tests {
             dependencies: vec![],
             storage: None,
             provides: vec![],
+            hooks: vec![],
             lifecycle_states: vec![],
             lifecycle: plugin_registry::PluginLifecycleHooks::default(),
             capabilities: vec![],
@@ -1538,6 +1544,10 @@ mod tests {
                 installed_at: 1,
                 updated_at: 1,
                 last_failure: None,
+                origin: None,
+                origin_note: None,
+                bundled_manifest_digest: None,
+                refresh_warning: None,
             },
         );
         plugin_registry::save_registry(&home, &reg).unwrap();

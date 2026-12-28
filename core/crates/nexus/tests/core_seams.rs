@@ -263,6 +263,10 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
                 installed_at: 1,
                 updated_at: 1,
                 last_failure: None,
+                origin: None,
+                origin_note: None,
+                bundled_manifest_digest: None,
+                refresh_warning: None,
                 manifest: PluginManifest {
                     schema_version: 1,
                     id: "accounts".into(),
@@ -279,6 +283,7 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
                     dependencies: vec![],
                     storage: None,
                     provides: vec![],
+                    hooks: vec![],
                     lifecycle_states: vec![],
                     lifecycle: PluginLifecycleHooks::default(),
                     capabilities: vec![ACCOUNTS_PROVIDER_CAPABILITY.into()],

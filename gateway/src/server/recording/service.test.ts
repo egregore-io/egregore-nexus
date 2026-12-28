@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { createServer } from "node:http";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { currentBearer, issueBearerToken } from "../identity/bearer";
 import { localOperatorCaller } from "../auth/webAuthMode";
 import { Kind, Tier } from "@shared/types";
@@ -158,11 +158,12 @@ describe("Gateway-owned recording manager", () => {
     } finally { await f.manager.stop(); f.db.close(); }
   });
   it("joins children immediately on fence loss even while a status request is pending", async () => {
-    const f = await setup({ intervalMs: 10 });
+    const f = await setup();
     let resolve!: (value: unknown) => void;
     try {
       await f.manager.start();
       const request = vi.spyOn(f.workers[0]!, "request").mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+      f.manager.wake();
       await vi.waitFor(() => expect(request).toHaveBeenCalledWith("status"));
       await unlink(join(f.root, ".gateway-owner.fence"));
       await vi.waitFor(() => expect(f.workers[0]!.ops).toContain("close"));
@@ -228,8 +229,9 @@ describe("Gateway-owned recording manager", () => {
     expect(credential).not.toHaveBeenCalled(); expect(createWorker).not.toHaveBeenCalled();
   });
   it("rotates only after the previous child really closes, then revokes its credential", async () => {
-    let now = Date.now(); const f = await setup({ intervalMs: 10, now: () => now });
+    let now = Date.now(); const f = await setup({ now: () => now });
     await f.manager.start(); now += 11 * 60_000;
+    f.manager.wake();
     await vi.waitFor(() => expect(f.workers[0]!.ops).toContain("close"));
     expect(f.workers).toHaveLength(1); expect(f.revokes).toEqual([]);
     f.workers[0]!.finish();
@@ -249,13 +251,11 @@ describe("Gateway-owned recording manager", () => {
       const tokenFile = join(root, "access-token"); const recordingRoot = join(root, "recordings");
       await mkdir(recordingRoot, { mode: 0o700 });
       const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); await applyGatewayDurableTestSchema(db);
-      await db.batch([
-        `INSERT INTO identities VALUES ('a_one','one','default','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
-        `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_one','a_one','s_one','claude','headed','online',1)`,
-      ], "write");
+      await seedTestIdentity(db, { agentId: "a_one", name: "one", owner: "default", role: "agent", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+      await seedTestRuntime(db, { runtimeId: "r_one", agentId: "a_one", sessionId: "s_one", harness: "claude", mode: "headed", status: "online" });
       const issued = await issueBearerToken({ actor: { ...localOperatorCaller(), name: "reader", agentId: actor, kind: Kind.Agent }, scopes: [...scopes] }, { db, now: Date.now });
       // Retain the non-admin actor tier: only exact owner/grant ACL may admit this token.
-      await db.execute({ sql: "UPDATE credentials SET metadata_json = json_set(metadata_json, '$.actor_tier', ?) WHERE credential_id = ?", args: [Tier.Agent, issued.tokenId] });
+      await db.execute({ sql: "UPDATE gateway_credentials SET metadata_json = json_set(metadata_json, '$.actor_tier', ?) WHERE credential_id = ?", args: [Tier.Agent, issued.tokenId] });
       await writeFile(tokenFile, issued.accessToken, { mode: 0o600 });
       const createWorker = vi.fn(() => ({ exited: false, closed: Promise.resolve(), close: async () => {},
         request: async () => ({ version: 1, binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null }),
@@ -268,7 +268,7 @@ describe("Gateway-owned recording manager", () => {
       expect(await manager.status(binding)).toMatchObject({ state: expected ? "recording" : "error" });
       await manager.stop();
       expect(await currentBearer(issued.accessToken, { db, now: Date.now })).not.toBeNull();
-      expect((await db.execute("SELECT COUNT(*) AS n FROM credentials WHERE kind = 'bearer'")).rows[0]!.n).toBe(1);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_credentials WHERE kind = 'bearer'")).rows[0]!.n).toBe(1);
       db.close();
     }
   });
@@ -280,19 +280,22 @@ describe("Gateway-owned recording manager", () => {
     expect(f.workers).toHaveLength(1);
     const stop = f.manager.stop(); f.workers[0]!.finish(); await stop; f.db.close();
   });
-  it("coalesces discovery ticks while a worker request is pending", async () => {
+  it("coalesces discovery wakeups while a worker request is pending", async () => {
     vi.useFakeTimers();
-    const f = await setup({ intervalMs: 10 });
+    const f = await setup();
     try {
       await f.manager.start();
       let release!: (value: unknown) => void;
       vi.spyOn(f.workers[0]!, "request").mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
       const execute = vi.spyOn(f.db, "execute");
+      f.manager.wake();
       await vi.advanceTimersByTimeAsync(100);
+      f.manager.wake();
+      f.manager.wake();
       expect(execute).toHaveBeenCalledTimes(1);
       release({ version: 1, binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null });
       await vi.advanceTimersByTimeAsync(0);
-      expect(execute).toHaveBeenCalledTimes(1);
+      expect(execute).toHaveBeenCalledTimes(2);
     } finally {
       const stop = f.manager.stop(); f.workers.forEach(w => w.finish()); await stop;
       f.db.close(); vi.useRealTimers();

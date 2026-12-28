@@ -255,6 +255,8 @@ pub async fn run(client: &StoreClient, cmd: AdminCmd, json: bool) -> ExitCode {
                         backend: None,
                         auto_reply: None,
                         launch_config: None,
+                        model: None,
+                        effort: None,
                     },
                 )
                 .await;

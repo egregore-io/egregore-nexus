@@ -86,6 +86,9 @@ export interface AguiConversationState {
   openUserCommittedMessageId: string | null;
   openUserName: string | null;
   openUserKind: string | null;
+  openUserTurnOrigin?: string | null;
+  openUserIsMeta?: boolean;
+  openUserWakeupSource?: string | null;
   userBuffer: string;
   /**
    * Optimistic `you` rows (`appendUserMessage`) awaiting their stream copy. Agent-session prompts
@@ -484,6 +487,9 @@ export function reduceAguiEvents(
           openUserCommittedMessageId: committedMessageId,
           openUserName: str(field(ev, "name")) || null,
           openUserKind: str(field(ev, "kind")) || null,
+          openUserTurnOrigin: str(field(ev, "turnOrigin")) || null,
+          openUserIsMeta: field(ev, "isMeta") === true,
+          openUserWakeupSource: str(field(ev, "wakeupSource")) || null,
           userBuffer: "",
         };
       }
@@ -559,6 +565,9 @@ export function reduceAguiEvents(
           from: state.openUserName ?? "",
           fromKind: state.openUserKind ?? undefined,
           body: text,
+          turnOrigin: state.openUserTurnOrigin ?? null,
+          isMeta: state.openUserIsMeta === true,
+          wakeupSource: state.openUserWakeupSource ?? null,
         });
         if (system) {
           const committed = state.openUserCommittedMessageId;
@@ -571,6 +580,9 @@ export function reduceAguiEvents(
             openUserCommittedMessageId: null,
             openUserName: null,
             openUserKind: null,
+            openUserTurnOrigin: null,
+            openUserIsMeta: false,
+            openUserWakeupSource: null,
             userBuffer: "",
           };
         }

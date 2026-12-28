@@ -10,7 +10,9 @@ import {
   RelayBusHub,
   type RelayBusFrame,
 } from "./relayBus";
-import { isAllowedTunnelHttpRoute } from "./tunnelProtocol";
+import { createPeerRelayMember } from "../peer/store";
+import { migrateGatewayStore } from "../store/migrations";
+import { isAllowedTunnelHttpRoute, TUNNEL_CLOSE_FORBIDDEN } from "./tunnelProtocol";
 
 function signStatement(privateKeyPem: string, statement: string): string {
   return sign(null, Buffer.from(statement, "utf8"), privateKeyPem).toString("base64");
@@ -268,5 +270,57 @@ describe("RelayBusHub (register/send/receive/ack opaque contract)", () => {
       fromNodeId: alice.nodeId,
       payloadB64: "Yw==",
     });
+  });
+
+  it("authenticates requireToken upgrades by memberId and disconnects the member's live socket on revokeMember", async () => {
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    const { member, token } = await createPeerRelayMember(db, { label: "laptop-member" });
+
+    const hub = new RelayBusHub({ db: () => db, enabled: true, requireToken: true });
+    const server: Server = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    server.on("upgrade", (req, socket, head) => {
+      void hub.handleUpgrade(req, socket, head);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    closers.push(async () => {
+      await hub.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    });
+
+    const node = makeNodeIdentity();
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${RELAY_BUS_WS_PATH}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    closers.push(async () => { ws.close(); });
+    const challenge = await nextFrame(ws);
+    expect(challenge.t).toBe("bus.challenge");
+    const nonce = (challenge as { t: "bus.challenge"; nonce: string }).nonce;
+    ws.send(
+      JSON.stringify({
+        t: "bus.register",
+        nodeId: node.nodeId,
+        keyEpoch: node.keyEpoch,
+        publicKeySpkiB64: node.publicKeySpkiB64,
+        signatureB64: signStatement(node.privateKeyPkcs8Pem, buildRelayBusStatement(node.nodeId, node.keyEpoch, nonce)),
+      }),
+    );
+    expect(await nextFrame(ws)).toEqual({ t: "bus.registered", nodeId: node.nodeId });
+
+    const closed = new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("expected revoked member socket to close")), 2_000);
+      ws.once("close", (code, reason) => {
+        clearTimeout(timer);
+        resolve({ code, reason: reason.toString() });
+      });
+    });
+
+    hub.revokeMember(member.memberId);
+    expect(await closed).toEqual({ code: TUNNEL_CLOSE_FORBIDDEN, reason: "member_revoked" });
   });
 });

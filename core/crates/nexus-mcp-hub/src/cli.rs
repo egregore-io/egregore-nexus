@@ -522,6 +522,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
 
     let json_mode = cli.json;
     let default_home = cli.nexus_home.clone().unwrap_or_else(default_nexus_home);
+    crate::logging::set_logs_dir(default_home.join("logs"));
     let Some(cmd) = cli.command else {
         eprintln!("usage: nexus-mcp-hub <run|doctor|grant|revoke|reset|list|effective|audit|install|uninstall|start|stop|restart|status>");
         return ExitCode::from(2);
@@ -535,6 +536,18 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             if args.state_dir.is_none() {
                 args.state_dir = cli.state_dir;
             }
+            let run_logs_dir = args
+                .nexus_home
+                .clone()
+                .or_else(|| {
+                    args.state_dir
+                        .as_deref()
+                        .and_then(|sd| sd.parent().map(Path::to_path_buf))
+                })
+                .unwrap_or_else(|| default_home.clone())
+                .join("logs");
+            crate::logging::set_logs_dir(run_logs_dir);
+            crate::logging::set_stderr_enabled(true);
             let bound = match BoundHubServer::prepare(&args).await {
                 Ok(b) => b,
                 Err((code, msg)) => {

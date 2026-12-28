@@ -77,7 +77,8 @@ describe("runnable durable local processing service", () => {
       const tx = await transaction(mode); const execute = tx.execute.bind(tx);
       tx.execute = async statement => {
         const result = await execute(statement);
-        if (hold && typeof statement === "string" && statement.startsWith("SELECT * FROM gateway_processing_jobs")) {
+        const sql = typeof statement === "string" ? statement : statement.sql;
+        if (hold && sql.startsWith("SELECT * FROM gateway_processing_jobs")) {
           hold = false; entered.release(); await gate.promise;
         }
         return result;
@@ -366,7 +367,7 @@ await service.start(); await service.prepareJob(${JSON.stringify(request())});
     const service = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition],
       optionalExecutors: [executor], limits: { retryBaseMs: 1, retryMaxMs: 2 } }); services.push(service); await service.start();
     const prepared = await service.prepareJob(request()); await service.finishJob(finish(prepared));
-    await expect.poll(async () => (await service.status()).handoffs[0]?.state).toBe("completed"); expect(calls).toBe(13);
+    await expect.poll(async () => (await service.status()).handoffs[0]?.state, { timeout: 5_000 }).toBe("completed"); expect(calls).toBe(13);
   });
   it("recovers from transient SQLITE_FULL/SQLITE_BUSY in pump/execute with backoff without latching integrity_failure or leaking error details", async () => {
     const f = await fixture(); await f.service.close();

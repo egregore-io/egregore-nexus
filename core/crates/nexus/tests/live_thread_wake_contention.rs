@@ -46,6 +46,8 @@ async fn already_live_headless_agent_wake_does_not_wait_for_an_unrelated_write_l
                 backend: None,
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "release-test",
             None,

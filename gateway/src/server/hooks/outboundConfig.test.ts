@@ -9,6 +9,7 @@ import { canonicalExactSessionBinding } from "../read/canonical";
 import { HotCacheStore } from "../recording/hotCacheSqlite";
 import { migrateGatewayStore } from "../store/migrations";
 import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
+import { seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { GatewayHotCacheCursorRepo } from "../store/repos/hotCacheCursors";
 import { GatewayHookVerdictRepo } from "../store/repos/hookVerdicts";
 import { SessionFanoutHub, encodeCursor, type SessionFanoutFrame } from "../stream/sessionFanout";
@@ -30,10 +31,11 @@ async function canonicalDb() {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
   await applyDurableHooksTestSchema(db);
-  await db.execute("INSERT INTO identities VALUES ('a_real','real',NULL,'agent','agent','{}',1)");
-  await db.execute(`INSERT INTO runtime_descriptors
-    (runtime_id,agent_id,session_id,harness,mode,backend,status,updated_at)
-    VALUES ('runtime-alias','a_real','s_real','codex','pty','native','online',1)`);
+  await seedTestIdentity(db, { agentId: "a_real", name: "real", role: "agent", tier: "agent" });
+  await seedTestRuntime(db, {
+    runtimeId: "runtime-alias", agentId: "a_real", sessionId: "s_real",
+    harness: "codex", mode: "pty", backend: "native", status: "online",
+  });
   return db;
 }
 
@@ -69,10 +71,11 @@ describe("operator outbound-hook configuration", () => {
       await expect(canonicalExactSessionBinding(db, "runtime-alias")).rejects.toThrow("binding_unavailable");
       await expect(canonicalExactSessionBinding(db, "real")).rejects.toThrow("binding_unavailable");
       await expect(canonicalExactSessionBinding(db, "missing")).rejects.toThrow("binding_unavailable");
-      await db.execute("INSERT INTO identities VALUES ('a_other','other',NULL,'agent','agent','{}',1)");
-      await db.execute(`INSERT INTO runtime_descriptors
-        (runtime_id,agent_id,session_id,harness,mode,backend,status,updated_at)
-        VALUES ('other-runtime','a_other','s_real','codex','pty','native','online',2)`);
+      await seedTestIdentity(db, { agentId: "a_other", name: "other", role: "agent", tier: "agent" });
+      await seedTestRuntime(db, {
+        runtimeId: "other-runtime", agentId: "a_other", sessionId: "s_real",
+        harness: "codex", mode: "pty", backend: "native", status: "online", updatedAt: 2,
+      });
       await expect(canonicalExactSessionBinding(db, "s_real")).rejects.toThrow("binding_unavailable");
     } finally { db.close(); }
   });

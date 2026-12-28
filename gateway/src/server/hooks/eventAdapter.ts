@@ -341,6 +341,7 @@ function cloneMessage(message: HookMessage): HookMessage {
     ...(message.summary !== undefined ? { summary: message.summary } : {}),
     mention: [...(message.mention ?? [])],
     metadata: structuredClone(message.metadata ?? {}),
+    ...(message.answers?.length ? { answers: [...message.answers] } : {}),
   };
 }
 

@@ -109,11 +109,11 @@ describe("Gateway v2 manifest & durable table catalog", () => {
     expect(manifest.storage.prefix).toBe(GATEWAY_TABLE_PREFIX);
     expect(manifest.storage.volatile).toBe(false);
 
-    // Exact 58 durable tables (43 original 9A2 + 15 cutover tables).
+    // Exact 57 durable tables (after retiring gateway_logs).
     const manifestTables = Object.keys(manifest.storage.tables);
-    expect(manifestTables).toHaveLength(58);
-    expect(GATEWAY_DURABLE_TABLES).toHaveLength(58);
-    expect(LEGACY_TO_GATEWAY_TABLE.size).toBe(58);
+    expect(manifestTables).toHaveLength(57);
+    expect(GATEWAY_DURABLE_TABLES).toHaveLength(57);
+    expect(LEGACY_TO_GATEWAY_TABLE.size).toBe(57);
 
     for (const spec of GATEWAY_DURABLE_TABLES) {
       expect(spec.table.startsWith("gateway_")).toBe(true);
@@ -434,5 +434,76 @@ describe("GatewayPluginDbClient over daemon-ipc-endpoint.json", () => {
     expect(Array.from(objQuery.rows[0]!.payload)).toEqual(Array.from(batchBlob));
     expect(Array.from(objQuery.rows[1]!.payload)).toEqual([]);
     expect(Array.from(objQuery.rows[2]!.payload)).toEqual(Array.from(execBlob));
+  });
+
+  it("does not retry query timeouts or readiness probes, and retries rate_limited with jittered backoff", async () => {
+    let mode: "timeout" | "rate_limited_once" | "rate_limited_always" = "timeout";
+    let attempts = 0;
+    const mock = await startMockPluginDbDaemon((req) => {
+      if (req.call.method !== "plugin.db.query") {
+        return { error: { code: -32601, message: "method not found" } };
+      }
+      attempts += 1;
+      if (mode === "timeout") {
+        return {
+          error: {
+            code: -32004,
+            message: "read query exceeded 1000 ms deadline",
+            data: { kind: "timeout" },
+          },
+        };
+      }
+      if (mode === "rate_limited_always") {
+        return {
+          error: {
+            code: -32003,
+            message: "rate limited: plugin 'gateway' concurrent read limit exceeded (max 16)",
+            data: { kind: "rate_limited" },
+          },
+        };
+      }
+      if (attempts === 1) {
+        return {
+          error: {
+            code: -32003,
+            message: "rate limited: plugin 'gateway' concurrent read limit exceeded (max 16)",
+            data: { kind: "rate_limited" },
+          },
+        };
+      }
+      return { result: { columns: ["n"], rows: [[1]], truncated: false } };
+    });
+    closers.push(mock.close);
+
+    const client = new GatewayPluginDbClient({
+      pluginToken: "nx_plg_gateway_retry_policy",
+      nexusHome: mock.nexusHome,
+    });
+
+    // 1. Timeout must NOT retry (1 attempt only).
+    attempts = 0;
+    mode = "timeout";
+    await expect(client.query("SELECT * FROM gateway_items")).rejects.toMatchObject({
+      kind: "timeout",
+    });
+    expect(attempts).toBe(1);
+
+    // 2. Readiness probe (`SELECT 1`) must NOT retry even on rate_limited (1 attempt only).
+    attempts = 0;
+    mode = "rate_limited_always";
+    await expect(client.query("SELECT 1")).rejects.toMatchObject({
+      kind: "rate_limited",
+    });
+    expect(attempts).toBe(1);
+
+    // 3. Normal query retries rate_limited with a longer randomized pause (>= 35ms) and succeeds.
+    attempts = 0;
+    mode = "rate_limited_once";
+    const t0 = Date.now();
+    const okRes = await client.query("SELECT * FROM gateway_items");
+    const elapsedMs = Date.now() - t0;
+    expect(okRes.rows).toEqual([[1]]);
+    expect(attempts).toBe(2);
+    expect(elapsedMs).toBeGreaterThanOrEqual(35);
   });
 });

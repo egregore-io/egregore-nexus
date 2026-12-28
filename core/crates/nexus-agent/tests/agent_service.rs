@@ -419,6 +419,8 @@ async fn adapter_init_failure_surfaces_errored_status_and_retains_session() {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     let err = agent
         .launch(req)
@@ -1340,4 +1342,678 @@ async fn recovery_cleanup_evidence_requires_exact_native_owner_to_be_absent() {
             "cleanup must create no native input or turn events"
         );
     }
+}
+
+#[tokio::test]
+async fn unsolicited_acp_self_started_turn_relays_all_pieces_and_seals_cleanly() {
+    use nexus_agent::adapter::engine::LaunchCtx;
+    use nexus_agent::adapter::{HarnessCommand, SpawnSpecAdapter};
+
+    let script = r#"
+import json, sys, threading, time
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def self_started():
+    time.sleep(0.08)
+    for i in range(1, 21):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-self-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"[SELF:P{i:02d}] "}
+                }
+            }
+        })
+        time.sleep(0.005)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+            "agentInfo": {"name": "self-started-fake", "version": "1.0.0"}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-self-1"}})
+    elif m == "session/prompt":
+        prompt = msg.get("params", {}).get("prompt", "")
+        text = prompt if isinstance(prompt, str) else " ".join(x.get("text", "") for x in prompt if isinstance(x, dict))
+        if "trigger-self" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-self-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ack-turn-1"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            threading.Thread(target=self_started, daemon=True).start()
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-self-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "after-self-ok"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+    };
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.expect("open fake ACP session");
+
+    let sink = RecordingSink::default();
+    let agent = Agent::new(
+        AdapterRegistry::with_builtins(),
+        Arc::new(StubIdentity),
+        Arc::new(sink.clone()),
+    );
+    let session = SessionId("s_unsolicited_self_started".into());
+    agent.bind_session(session.clone(), "self-agent", "demo", adapter.clone(), false);
+
+    agent
+        .inject_turn(
+            &session,
+            &batch(vec![dm("operator", Kind::Human, "trigger-self")], vec![]),
+        )
+        .await
+        .expect("first prompt succeeds");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("first turn completes");
+
+    // Wait up to 3s for all 20 unsolicited chunks to arrive (no premature silence cutoff).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let events = sink.events();
+        let self_chunks: Vec<String> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::Text,
+                    data,
+                } if session_id == &session => data
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|t| t.contains("[SELF:P"))
+                    .map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        if self_chunks.len() == 20 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "expected 20 unsolicited self-started chunks, got {}",
+                self_chunks.len(),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Silence alone must NEVER cut an open unsolicited turn before program end or next prompt.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let ends_before_followup = sink
+        .events()
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::TurnEnd,
+                    ..
+                } if session_id == &session
+            )
+        })
+        .count();
+    assert_eq!(
+        ends_before_followup, 1,
+        "silence alone must not prematurely seal an open unsolicited turn"
+    );
+
+    // Follow-up prompt seals the open unsolicited turn as incomplete BEFORE starting its own turn.
+    agent
+        .inject_turn(
+            &session,
+            &batch(vec![dm("operator", Kind::Human, "follow-up")], vec![]),
+        )
+        .await
+        .expect("follow-up prompt succeeds");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("follow-up turn completes");
+
+    let events = sink.events();
+    let mut observed = Vec::new();
+    let mut saw_incomplete_seal_after_20 = false;
+    let mut saw_followup_after_seal = false;
+    for ev in &events {
+        if let WsEvent::AgentUpdate {
+            session_id,
+            kind,
+            data,
+        } = ev
+        {
+            if session_id != &session {
+                continue;
+            }
+            if *kind == AgentUpdateKind::Text {
+                if let Some(t) = data.get("text").and_then(|v| v.as_str()) {
+                    if t.contains("[SELF:P") {
+                        observed.push(t.trim().to_string());
+                    } else if t == "after-self-ok" && saw_incomplete_seal_after_20 {
+                        saw_followup_after_seal = true;
+                    }
+                }
+            } else if *kind == AgentUpdateKind::TurnEnd
+                && observed.len() == 20
+                && !saw_incomplete_seal_after_20
+            {
+                assert_eq!(
+                    data.get("incomplete").and_then(|v| v.as_bool()),
+                    Some(true),
+                    "unsolicited turn sealed by next prompt must be marked incomplete"
+                );
+                saw_incomplete_seal_after_20 = true;
+            }
+        }
+    }
+    let expected: Vec<String> = (1..=20).map(|i| format!("[SELF:P{i:02}]")).collect();
+    assert_eq!(observed, expected);
+    assert!(
+        saw_incomplete_seal_after_20,
+        "unsolicited turn must seal as incomplete before follow-up prompt"
+    );
+    assert!(
+        saw_followup_after_seal,
+        "follow-up prompt output must arrive strictly after the unsolicited turn seal"
+    );
+    let _ = adapter.kill().await;
+}
+
+#[tokio::test]
+async fn unsolicited_acp_program_usage_update_seals_completed_without_waiting_for_next_prompt() {
+    use nexus_agent::adapter::engine::LaunchCtx;
+    use nexus_agent::adapter::{HarnessCommand, SpawnSpecAdapter};
+
+    let script = r#"
+import json, sys, threading, time
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def self_started_with_usage():
+    time.sleep(0.06)
+    for i in range(1, 5):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-usage-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"[USAGE:P{i:02d}] "}
+                }
+            }
+        })
+        time.sleep(0.005)
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "acp-usage-1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 1000
+            }
+        }
+    })
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+            "agentInfo": {"name": "usage-fake", "version": "1.0.0"}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-usage-1"}})
+    elif m == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-usage-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ack"}}}})
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        threading.Thread(target=self_started_with_usage, daemon=True).start()
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+    };
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.expect("open fake ACP session");
+
+    let sink = RecordingSink::default();
+    let agent = Agent::new(
+        AdapterRegistry::with_builtins(),
+        Arc::new(StubIdentity),
+        Arc::new(sink.clone()),
+    );
+    let session = SessionId("s_unsolicited_usage_end".into());
+    agent.bind_session(session.clone(), "usage-agent", "demo", adapter.clone(), false);
+
+    agent
+        .inject_turn(
+            &session,
+            &batch(vec![dm("operator", Kind::Human, "go")], vec![]),
+        )
+        .await
+        .expect("prompt succeeds");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("prompt completes");
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let events = sink.events();
+        let completed_program_end = events.iter().any(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::TurnEnd,
+                    data,
+                } if session_id == &session
+                    && data.get("status").and_then(|v| v.as_str()) == Some("completed")
+                    && data.get("source").and_then(|v| v.as_str()) == Some("unsolicited_program_end")
+            )
+        });
+        if completed_program_end {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("expected unsolicited turn to seal as completed on usage_update");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let observed: Vec<String> = sink
+        .events()
+        .iter()
+        .filter_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                session_id,
+                kind: AgentUpdateKind::Text,
+                data,
+            } if session_id == &session => data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .filter(|t| t.contains("[USAGE:P"))
+                .map(|t| t.trim().to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observed, vec!["[USAGE:P01]", "[USAGE:P02]", "[USAGE:P03]", "[USAGE:P04]"]);
+    let _ = adapter.kill().await;
+}
+
+#[tokio::test]
+async fn post_cancel_late_acp_chunk_is_tagged_late_after_end_and_never_opens_self_started_turn() {
+    use nexus_agent::adapter::engine::LaunchCtx;
+    use nexus_agent::adapter::{HarnessCommand, SpawnSpecAdapter};
+
+    let script = r#"
+import json, sys, threading, time
+lock = threading.Lock()
+cancel_ev = threading.Event()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def run_prompt(rid):
+    cancel_ev.clear()
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-cancel-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "before-cancel"}}}})
+    cancel_ev.wait(timeout=5.0)
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "cancelled"}})
+    time.sleep(0.05)
+    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-cancel-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "late-trailing-chunk"}}}})
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+            "agentInfo": {"name": "cancel-fake", "version": "1.0.0"}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-cancel-1"}})
+    elif m == "session/cancel":
+        cancel_ev.set()
+        if rid is not None:
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif m == "session/prompt":
+        threading.Thread(target=run_prompt, args=(rid,), daemon=True).start()
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+    };
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.expect("open fake ACP session");
+
+    let sink = RecordingSink::default();
+    let agent = Agent::new(
+        AdapterRegistry::with_builtins(),
+        Arc::new(StubIdentity),
+        Arc::new(sink.clone()),
+    );
+    let session = SessionId("s_post_cancel_late".into());
+    agent.bind_session(session.clone(), "cancel-agent", "demo", adapter.clone(), false);
+
+    let prompt_task = tokio::spawn({
+        let agent = agent.clone();
+        let session = session.clone();
+        async move {
+            agent
+                .inject_turn(
+                    &session,
+                    &batch(vec![dm("operator", Kind::Human, "start")], vec![]),
+                )
+                .await
+        }
+    });
+
+    // Wait for initial chunk before cancelling.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if sink.events().iter().any(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::Text,
+                    data,
+                } if session_id == &session && data.get("text").and_then(|v| v.as_str()) == Some("before-cancel")
+            )
+        }) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for before-cancel");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    adapter.stop_active_turn().await.expect("stop active turn");
+    prompt_task.await.unwrap().expect("cancelled prompt settles");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("cancelled turn completes");
+
+    // Wait for the late trailing chunk to arrive.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if sink.events().iter().any(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::Text,
+                    data,
+                } if session_id == &session && data.get("text").and_then(|v| v.as_str()) == Some("late-trailing-chunk")
+            )
+        }) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for late trailing chunk");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    let events = sink.events();
+    let late_ev = events
+        .iter()
+        .find_map(|ev| match ev {
+            WsEvent::AgentUpdate {
+                session_id,
+                kind: AgentUpdateKind::Text,
+                data,
+            } if session_id == &session
+                && data.get("text").and_then(|v| v.as_str()) == Some("late-trailing-chunk") =>
+            {
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("late trailing chunk present");
+    assert_eq!(late_ev.get("lateAfterEnd").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(late_ev.get("scopedAfterEnd").and_then(|v| v.as_bool()), Some(true));
+
+    // Only the cancelled prompt's single TurnEnd should exist (no new self-started turn opened).
+    let turn_ends: Vec<_> = events
+        .iter()
+        .filter(|ev| {
+            matches!(
+                ev,
+                WsEvent::AgentUpdate {
+                    session_id,
+                    kind: AgentUpdateKind::TurnEnd,
+                    ..
+                } if session_id == &session
+            )
+        })
+        .collect();
+    assert_eq!(turn_ends.len(), 1);
+    let _ = adapter.kill().await;
+}
+
+#[tokio::test]
+async fn prompt_arriving_mid_self_started_turn_preserves_order_and_never_mixes() {
+    use nexus_agent::adapter::engine::LaunchCtx;
+    use nexus_agent::adapter::{HarnessCommand, SpawnSpecAdapter};
+
+    let script = r#"
+import json, sys, threading, time
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+def slow_self_started():
+    time.sleep(0.05)
+    for i in range(1, 6):
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-mid-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": f"[MID:P{i:02d}] "}
+                }
+            }
+        })
+        time.sleep(0.03)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "promptCapabilities": {"image": False, "audio": False, "embeddedContext": False}},
+            "agentInfo": {"name": "mid-fake", "version": "1.0.0"}
+        }})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": "acp-mid-1"}})
+    elif m == "session/prompt":
+        prompt = msg.get("params", {}).get("prompt", "")
+        text = prompt if isinstance(prompt, str) else " ".join(x.get("text", "") for x in prompt if isinstance(x, dict))
+        if "kick" in text:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-mid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "kick-ack"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            threading.Thread(target=slow_self_started, daemon=True).start()
+        else:
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "acp-mid-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "prompt-reply-ok"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
+    let cmd = HarnessCommand {
+        program: "python3".into(),
+        args: vec!["-u".into(), "-c".into(), script.into()],
+        cwd: None,
+        env: Vec::new(),
+    };
+    let adapter = Arc::new(SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        cmd,
+        LaunchCtx::default(),
+    ));
+    adapter.open_session().await.expect("open fake ACP session");
+
+    let sink = RecordingSink::default();
+    let agent = Agent::new(
+        AdapterRegistry::with_builtins(),
+        Arc::new(StubIdentity),
+        Arc::new(sink.clone()),
+    );
+    let session = SessionId("s_mid_self_started".into());
+    agent.bind_session(session.clone(), "mid-agent", "demo", adapter.clone(), false);
+
+    agent
+        .inject_turn(
+            &session,
+            &batch(vec![dm("operator", Kind::Human, "kick")], vec![]),
+        )
+        .await
+        .expect("kick succeeds");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("kick completes");
+
+    // Wait until chunk 2 arrives (self-started turn is actively mid-stream), then send a prompt.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let count = sink
+            .events()
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    WsEvent::AgentUpdate {
+                        session_id,
+                        kind: AgentUpdateKind::Text,
+                        data,
+                    } if session_id == &session
+                        && data.get("text").and_then(|v| v.as_str()).is_some_and(|t| t.contains("[MID:P"))
+                )
+            })
+            .count();
+        if count >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for mid-stream self-started chunk");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    agent
+        .inject_turn(
+            &session,
+            &batch(vec![dm("operator", Kind::Human, "interrupting-prompt")], vec![]),
+        )
+        .await
+        .expect("mid-stream prompt succeeds");
+    agent
+        .wait_for_turn_completion(&session)
+        .await
+        .expect("mid-stream prompt completes");
+
+    // Verify all 5 [MID:P01..05] pieces were delivered in order (zero lost) and the incomplete
+    // seal preceded "prompt-reply-ok".
+    let events = sink.events();
+    let mut mid_seen = Vec::new();
+    let mut seal_idx = None;
+    let mut reply_idx = None;
+    for (idx, ev) in events.iter().enumerate() {
+        if let WsEvent::AgentUpdate {
+            session_id,
+            kind,
+            data,
+        } = ev
+        {
+            if session_id != &session {
+                continue;
+            }
+            if *kind == AgentUpdateKind::Text {
+                if let Some(t) = data.get("text").and_then(|v| v.as_str()) {
+                    if t.contains("[MID:P") {
+                        mid_seen.push(t.trim().to_string());
+                    } else if t == "prompt-reply-ok" {
+                        reply_idx = Some(idx);
+                    }
+                }
+            } else if *kind == AgentUpdateKind::TurnEnd
+                && data.get("incomplete").and_then(|v| v.as_bool()) == Some(true)
+            {
+                seal_idx = Some(idx);
+            }
+        }
+    }
+    assert!(
+        mid_seen.len() >= 2,
+        "self-started pieces emitted before prompt must be preserved"
+    );
+    assert!(
+        seal_idx.is_some() && reply_idx.is_some() && seal_idx.unwrap() < reply_idx.unwrap(),
+        "unsolicited turn incomplete seal ({seal_idx:?}) must precede follow-up prompt reply ({reply_idx:?})"
+    );
+    let _ = adapter.kill().await;
 }

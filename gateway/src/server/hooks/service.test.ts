@@ -529,4 +529,166 @@ describe("Gateway hook service", () => {
       await removeTempPath(root, { recursive: true });
     }
   });
+
+  it("allows fail-open before_send evaluations when audit record writes fail", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-hook-audit-write-fail-"));
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
+    let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
+    const connection: GatewayHookConnection = {
+      ready: Promise.resolve(),
+      registerHooks(_capabilities, handler) {
+        evaluate = handler;
+        return () => undefined;
+      },
+      close() {},
+    };
+    try {
+      await mkdir(hooks, { recursive: true });
+      await writeFile(join(hooks, "tag.mjs"), [
+        "let body = '';",
+        "for await (const chunk of process.stdin) body += chunk;",
+        "process.stdout.write(JSON.stringify({ action: 'continue', metadata: { tagged: true } }));",
+      ].join("\n"));
+      await writeFile(join(hooks, "tag.toml"), [
+        "version = 1",
+        "id = \"tag\"",
+        "event = \"before_send\"",
+        "on_failure = \"continue\"",
+        "[handler]",
+        "kind = \"local\"",
+        "entry = \"tag.mjs\"",
+        "run = [\"node\", \"{entry}\"]",
+      ].join("\n"));
+
+      const service = await createGatewayHookService({ db, nexusHome: root, connection });
+      try {
+        await db.execute("PRAGMA query_only = ON");
+
+        const bridged = await evaluate?.({
+          event: "before_send",
+          request: {
+            evaluationId: "he_readonly_bridge",
+            message: {
+              sender: { name: "person" },
+              target: { verb: "dm", name: "agent" },
+              body: "hello despite readonly audit db",
+              mention: [],
+              metadata: {},
+            },
+          },
+        });
+        expect(bridged?.event).toBe("before_send");
+        if (bridged?.event !== "before_send") throw new Error("missing before_send result");
+        expect(bridged.result.action).toBe("continue");
+        expect(bridged.result.message.metadata).toEqual({ tagged: true });
+
+        const direct = await service.evaluateBeforeSend({
+          sender: { name: "person" },
+          target: { verb: "dm", name: "agent" },
+          body: "prompt despite readonly audit db",
+          mention: [],
+          metadata: {},
+        });
+        expect(direct.action).toBe("continue");
+        expect(direct.message.metadata).toEqual({ tagged: true });
+      } finally {
+        await db.execute("PRAGMA query_only = OFF").catch(() => undefined);
+        await service.close();
+      }
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
+
+  it("advertises failClosedEvents and eventTimeoutsMs and preserves reject policy without blocking valid sends on audit failure", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-hook-fail-closed-cap-"));
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
+    let capabilities: GatewayHookCapabilities | undefined;
+    let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
+    const connection: GatewayHookConnection = {
+      ready: Promise.resolve(),
+      registerHooks(next, handler) {
+        capabilities = next;
+        evaluate = handler;
+        return () => undefined;
+      },
+      close() {},
+    };
+    try {
+      await mkdir(hooks, { recursive: true });
+      await writeFile(join(hooks, "guard.mjs"), [
+        "let body = '';",
+        "for await (const chunk of process.stdin) body += chunk;",
+        "const input = JSON.parse(body);",
+        "const action = input.message?.body?.includes('forbidden') ? 'reject' : 'continue';",
+        "process.stdout.write(JSON.stringify({ action }));",
+      ].join("\n"));
+      await writeFile(join(hooks, "guard.toml"), [
+        "version = 1",
+        "id = \"guard\"",
+        "event = \"before_send\"",
+        "timeout_ms = 5000",
+        "on_failure = \"reject\"",
+        "[handler]",
+        "kind = \"local\"",
+        "entry = \"guard.mjs\"",
+        "run = [\"node\", \"{entry}\"]",
+      ].join("\n"));
+
+      const service = await createGatewayHookService({ db, nexusHome: root, connection });
+      try {
+        expect(capabilities).toMatchObject({
+          events: ["before_send", "before_auto_reply"],
+          activeEvents: ["before_send"],
+          failClosedEvents: ["before_send"],
+          eventTimeoutsMs: { before_send: 6000 },
+        });
+
+        await db.execute("PRAGMA query_only = ON");
+
+        const allowed = await evaluate?.({
+          event: "before_send",
+          request: {
+            evaluationId: "he_guard_allow",
+            message: {
+              sender: { name: "person" },
+              target: { verb: "dm", name: "agent" },
+              body: "safe message",
+              mention: [],
+              metadata: {},
+            },
+          },
+        });
+        if (allowed?.event !== "before_send") throw new Error("missing allow result");
+        expect(allowed.result.action).toBe("continue");
+
+        const rejected = await evaluate?.({
+          event: "before_send",
+          request: {
+            evaluationId: "he_guard_reject",
+            message: {
+              sender: { name: "person" },
+              target: { verb: "dm", name: "agent" },
+              body: "forbidden message",
+              mention: [],
+              metadata: {},
+            },
+          },
+        });
+        if (rejected?.event !== "before_send") throw new Error("missing reject result");
+        expect(rejected.result.action).toBe("reject");
+      } finally {
+        await db.execute("PRAGMA query_only = OFF").catch(() => undefined);
+        await service.close();
+      }
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
 });

@@ -17,7 +17,7 @@ use nexus_transcript::{
 use serde_json::{json, Value};
 
 use crate::native::transcript::{
-    ClaudeToolUpdate, CompactionMarker, CompactionPhase, TurnBoundary,
+    ClaudeToolUpdate, CompactionMarker, CompactionPhase, TurnBoundary, UserInputOriginMarks,
 };
 
 /// Renderable Claude-native event after harness-specific parsing.
@@ -31,9 +31,50 @@ pub struct ClaudeNativeEvent {
 
 impl ClaudeNativeEvent {
     /// Attach the source creation timestamp (Unix ms) to the event payload when present and > 0.
+    /// This prompt row is the message `id` that was sent through Nexus: it carries that id, and
+    /// the id Claude's own record would have given it becomes an alias.
+    pub fn as_message(mut self, id: &str) -> Self {
+        if let Value::Object(obj) = &mut self.data {
+            if let Some(own) = obj.insert("clientMessageId".to_string(), json!(id)) {
+                if own != id {
+                    obj.insert("aliases".to_string(), json!([own]));
+                }
+            }
+        }
+        self
+    }
+
     pub fn with_created_at(mut self, created_at_ms: Option<u64>) -> Self {
         if let (Some(ms), Value::Object(obj)) = (created_at_ms.filter(|&v| v > 0), &mut self.data) {
             obj.entry("createdAt".to_string()).or_insert_with(|| json!(ms));
+        }
+        self
+    }
+
+    pub fn with_origin_marks(mut self, marks: &UserInputOriginMarks) -> Self {
+        if marks.is_empty() {
+            return self;
+        }
+        if let Value::Object(obj) = &mut self.data {
+            if let Some(origin) = marks
+                .turn_origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("turnOrigin".to_string(), json!(origin));
+            }
+            if marks.is_meta {
+                obj.insert("isMeta".to_string(), json!(true));
+            }
+            if let Some(wakeup) = marks
+                .wakeup_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("wakeupSource".to_string(), json!(wakeup));
+            }
         }
         self
     }
@@ -132,6 +173,16 @@ pub fn text_event_with_item_id(text: impl Into<String>, item_id: Option<&str>) -
     ClaudeNativeEvent {
         kind: AgentUpdateKind::Text,
         data,
+    }
+}
+
+/// A later copy of an answer that was already given out as `first_id`: the first id stays the
+/// answer's only id, and the copy's own ids are named in `aliases`. Carries no text, because the
+/// text went out with the first copy.
+pub fn text_alias_event(first_id: &str, aliases: &[&str]) -> ClaudeNativeEvent {
+    ClaudeNativeEvent {
+        kind: AgentUpdateKind::Text,
+        data: json!({ "text": "", "itemId": first_id, "aliases": aliases }),
     }
 }
 
@@ -297,22 +348,34 @@ pub fn tool_observation(update: &ClaudeToolUpdate) -> ToolCallObservation {
 
 /// A native Claude turn boundary.
 pub fn turn_boundary_event(boundary: &TurnBoundary) -> ClaudeNativeEvent {
-    let data = match boundary {
-        TurnBoundary::Stop { reason, .. } => {
-            json!({ "reason": reason })
-        }
+    let (mut data, producer_turn_id) = match boundary {
+        TurnBoundary::Stop {
+            reason,
+            producer_turn_id,
+            ..
+        } => (json!({ "reason": reason }), producer_turn_id.as_deref()),
         TurnBoundary::StopFailure {
             error,
             error_details,
+            producer_turn_id,
             ..
-        } => {
-            json!({ "status": "failed", "error": error, "errorDetails": error_details })
-        }
+        } => (
+            json!({ "status": "failed", "error": error, "errorDetails": error_details }),
+            producer_turn_id.as_deref(),
+        ),
         // Same shape the PTY transport publishes for an interrupted turn.
-        TurnBoundary::Interrupted { .. } => {
-            json!({ "status": "interrupted", "reason": "interrupted" })
-        }
+        TurnBoundary::Interrupted {
+            producer_turn_id, ..
+        } => (
+            json!({ "status": "interrupted", "reason": "interrupted" }),
+            producer_turn_id.as_deref(),
+        ),
     };
+    if let Some(tid) = producer_turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("producerTurnId".to_string(), json!(tid));
+        }
+    }
     ClaudeNativeEvent {
         kind: AgentUpdateKind::TurnEnd,
         data,
@@ -463,6 +526,7 @@ mod tests {
                 error: Some("rate_limit".to_string()),
                 error_details: Some(r#"{"retry_after_ms":1000}"#.to_string()),
                 last_assistant_message: Some("partial visible text".to_string()),
+                producer_turn_id: None,
             },
         )
         .expect("structured StopFailure should classify");

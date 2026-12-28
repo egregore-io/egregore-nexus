@@ -479,3 +479,61 @@ fn quiet_synchronized_body_flushes_to_canonical_viewer_without_more_native_bytes
     );
     assert!(output.ends_with(b"\x1b[?2026l"));
 }
+
+/// A backend that reports every resize back, as the terminal host does.
+struct EchoingBackend {
+    output: tokio::sync::broadcast::Sender<Vec<u8>>,
+    sizes: tokio::sync::broadcast::Sender<(u16, u16)>,
+}
+
+struct NoWriter;
+impl nexus_pty::TerminalWriter for NoWriter {
+    fn write_bytes(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl nexus_pty::TerminalBackend for EchoingBackend {
+    fn attach(&self) -> nexus_pty::TerminalAttachment {
+        nexus_pty::TerminalAttachment {
+            reader: self.output.subscribe(),
+            writer: std::sync::Arc::new(NoWriter),
+        }
+    }
+    fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        let _ = self.sizes.send((cols, rows));
+        Ok(())
+    }
+    fn current_size(&self) -> Option<(u16, u16)> {
+        Some((120, 40))
+    }
+    fn subscribe_size(&self) -> Option<tokio::sync::broadcast::Receiver<(u16, u16)>> {
+        Some(self.sizes.subscribe())
+    }
+}
+
+#[tokio::test]
+async fn a_repaint_nudge_leaves_the_grid_as_wide_as_before() {
+    let backend = std::sync::Arc::new(EchoingBackend {
+        output: tokio::sync::broadcast::channel(16).0,
+        sizes: tokio::sync::broadcast::channel(16).0,
+    });
+    let screen = nexus_pty::ScreenModelBackend::wrap(backend.clone());
+    screen.nudge_composer_redraw().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let rule = "─".repeat(120);
+    backend
+        .output
+        .send(format!("\x1b[H{rule}\r\n❯ \r\n{rule}\r\n  end").into_bytes())
+        .unwrap();
+    for _ in 0..100 {
+        if screen.contents().contains("end") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let contents = screen.contents();
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(lines[0], rule);
+    assert_eq!(lines[2], rule);
+}

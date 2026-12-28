@@ -203,6 +203,7 @@ fn package_proxy_consumer_plugin(root: &Path) -> PathBuf {
             }],
         }),
         provides: vec![],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec!["proxy.routing".into()],

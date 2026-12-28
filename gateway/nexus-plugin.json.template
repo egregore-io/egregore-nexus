@@ -4,7 +4,7 @@
   "package": "@egregore/nexus-gateway",
   "displayName": "Nexus Gateway",
   "summary": "Over-the-wire remote access, device pairing, relay, and IM bridge server",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "tier": "privileged",
   "cliSubcommand": null,
   "commands": [],

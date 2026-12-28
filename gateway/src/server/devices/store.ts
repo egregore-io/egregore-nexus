@@ -15,6 +15,11 @@ import {
   touchCredential,
 } from "../identity/credentials";
 import {
+  isRelayDisableSentinel,
+  loadRelayCatalog,
+  pickDefaultRelayFromCatalog,
+} from "../peer/relayConfig";
+import {
   ALLOWED_DEVICE_SCOPES,
   DEVICE_AUTH_KINDS,
   DEVICE_KINDS,
@@ -130,6 +135,8 @@ export interface RemoteAccessPolicyState {
   relayUrl: string | null;
   relayConsentAt: number | null;
   relayConsentHost: string | null;
+  /** Epoch ms when the operator explicitly saved a policy choice, or `null` if untouched. */
+  chosenAt: number | null;
   policyRevision: number;
   updatedAt: number;
 }
@@ -291,15 +298,41 @@ export function validateRequestedDeviceScopes(raw: unknown): DeviceScope[] {
   return ALLOWED_DEVICE_SCOPES.filter((scope) => seen.has(scope));
 }
 
+/** Single toggle controlling whether brand-new untouched computers start with remote access enabled. */
+export const DEFAULT_REMOTE_ACCESS_ENABLED = false;
+
 export const REMOTE_ACCESS_CARRIER_MODES = ["none", "direct", "proxy", "relay"] as const;
 export type RemoteAccessCarrierMode = (typeof REMOTE_ACCESS_CARRIER_MODES)[number];
 
-export function resolveDefaultRemoteRelayUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env.NEXUS_REMOTE_RELAY_URL?.trim() || env.NEXUS_PEER_RELAY_URL?.trim();
-  if (raw) {
-    return validateOptionalEndpointUrl(raw, ["http:", "https:", "ws:", "wss:"], "relayUrl");
+export function resolveDefaultRemoteRelayUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { nexusHome?: string } = {},
+): string | null {
+  const rawRemote = env.NEXUS_REMOTE_RELAY_URL?.trim();
+  if (rawRemote) {
+    if (isRelayDisableSentinel(rawRemote)) return null;
+    return validateOptionalEndpointUrl(rawRemote, ["http:", "https:", "ws:", "wss:"], "relayUrl");
   }
-  return null;
+  const rawPeer = env.NEXUS_PEER_RELAY_URL?.trim();
+  if (rawPeer) {
+    if (isRelayDisableSentinel(rawPeer)) return null;
+    return validateOptionalEndpointUrl(rawPeer, ["http:", "https:", "ws:", "wss:"], "relayUrl");
+  }
+  const catalog = loadRelayCatalog({ env, nexusHome: options.nexusHome });
+  const picked = pickDefaultRelayFromCatalog(catalog);
+  if (!picked?.url) return null;
+  return validateOptionalEndpointUrl(picked.url, ["http:", "https:", "ws:", "wss:"], "relayUrl");
+}
+
+export function tryResolveDefaultRemoteRelayUrl(
+  env: NodeJS.ProcessEnv = process.env,
+  options: { nexusHome?: string } = {},
+): string | null {
+  try {
+    return resolveDefaultRemoteRelayUrl(env, options);
+  } catch {
+    return null;
+  }
 }
 
 function validateOptionalEndpointUrl(
@@ -532,6 +565,7 @@ export async function updateRemoteAccessPolicy(
     relayUrl?: string | null;
     relayConsentAccepted?: boolean;
     actorId?: string;
+    nexusHome?: string;
     now?: number;
     sync?: DeviceAuthoritySync;
     onLocalCommit?: (state: RemoteAccessPolicyState) => void;
@@ -541,6 +575,7 @@ export async function updateRemoteAccessPolicy(
   if (params.carrierMode !== undefined && !REMOTE_ACCESS_CARRIER_MODES.includes(params.carrierMode)) {
     throw new DeviceStoreError(400, "invalid_carrier_mode", "invalid carrierMode");
   }
+  const readOptions = params.nexusHome ? { nexusHome: params.nexusHome } : undefined;
 
   // Authority reductions (enabled: false) MUST commit locally and retire live streams BEFORE Core sync,
   // and MUST NEVER roll back if Core sync fails or hangs.
@@ -550,7 +585,7 @@ export async function updateRemoteAccessPolicy(
     let committed = false;
     let nextState: RemoteAccessPolicyState | undefined;
     try {
-      const current = await readRemoteAccessPolicy(tx);
+      const current = await readRemoteAccessPolicy(tx, readOptions);
       const nextCarrier = params.carrierMode ?? current.carrierMode;
       const nextPublicUrl =
         params.publicUrl !== undefined
@@ -559,23 +594,23 @@ export async function updateRemoteAccessPolicy(
       const explicitRelay =
         params.relayUrl !== undefined
           ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
-          : current.relayUrl;
+          : nextCarrier === "relay"
+            ? current.relayUrl
+            : null;
       const nextRelayUrl = explicitRelay;
-      const nextConsentAt =
-        nextCarrier === "relay" && params.relayConsentAccepted
-          ? now
-          : current.relayConsentAt;
-      const nextConsentHost =
-        nextCarrier === "relay" && params.relayConsentAccepted && nextRelayUrl
-          ? new URL(nextRelayUrl).host
-          : current.relayConsentHost;
+      const canRecordConsent =
+        nextCarrier === "relay" && params.relayConsentAccepted === true && nextRelayUrl !== null;
+      const nextConsentAt = canRecordConsent ? now : current.relayConsentAt;
+      const nextConsentHost = canRecordConsent
+        ? new URL(nextRelayUrl).host
+        : current.relayConsentHost;
       const nextRevision = current.policyRevision + 1;
 
       if (syncCols) {
         await tx.execute({
           sql: `INSERT INTO gateway_remote_access_policy
-                  (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, core_sync_pending, updated_at)
-                VALUES (1, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                  (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, chosen_at, policy_revision, core_sync_pending, updated_at)
+                VALUES (1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   enabled = excluded.enabled,
                   carrier_mode = excluded.carrier_mode,
@@ -583,6 +618,7 @@ export async function updateRemoteAccessPolicy(
                   relay_url = excluded.relay_url,
                   relay_consent_at = excluded.relay_consent_at,
                   relay_consent_host = excluded.relay_consent_host,
+                  chosen_at = excluded.chosen_at,
                   policy_revision = excluded.policy_revision,
                   core_sync_pending = excluded.core_sync_pending,
                   updated_at = excluded.updated_at`,
@@ -592,6 +628,7 @@ export async function updateRemoteAccessPolicy(
             nextRelayUrl,
             nextConsentAt,
             nextConsentHost,
+            now,
             nextRevision,
             params.sync ? 1 : 0,
             now,
@@ -600,19 +637,21 @@ export async function updateRemoteAccessPolicy(
       } else {
         await tx.execute({
           sql: `INSERT INTO gateway_remote_access_policy
-                  (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
-                VALUES (1, 0, ?, ?, ?, ?, ?)
+                  (id, enabled, carrier_mode, public_url, relay_url, chosen_at, policy_revision, updated_at)
+                VALUES (1, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   enabled = excluded.enabled,
                   carrier_mode = excluded.carrier_mode,
                   public_url = excluded.public_url,
                   relay_url = excluded.relay_url,
+                  chosen_at = excluded.chosen_at,
                   policy_revision = excluded.policy_revision,
                   updated_at = excluded.updated_at`,
           args: [
             nextCarrier,
             nextPublicUrl,
             nextRelayUrl,
+            now,
             nextRevision,
             now,
           ],
@@ -650,6 +689,7 @@ export async function updateRemoteAccessPolicy(
         relayUrl: nextRelayUrl,
         relayConsentAt: nextConsentAt,
         relayConsentHost: nextConsentHost,
+        chosenAt: now,
         policyRevision: nextRevision,
         updatedAt: now,
       };
@@ -703,7 +743,7 @@ export async function updateRemoteAccessPolicy(
   let committed = false;
   let nextState: RemoteAccessPolicyState | undefined;
   try {
-    const current = await readRemoteAccessPolicy(tx);
+    const current = await readRemoteAccessPolicy(tx, readOptions);
     const nextCarrier = params.carrierMode ?? (current.carrierMode === "none" ? "direct" : current.carrierMode);
     const nextPublicUrl =
       params.publicUrl !== undefined
@@ -712,8 +752,13 @@ export async function updateRemoteAccessPolicy(
     const explicitRelay =
       params.relayUrl !== undefined
         ? validateOptionalEndpointUrl(params.relayUrl, ["http:", "https:", "ws:", "wss:"], "relayUrl")
-        : current.relayUrl;
-    const nextRelayUrl = explicitRelay ?? (nextCarrier === "relay" ? resolveDefaultRemoteRelayUrl() : null);
+        : nextCarrier === "relay"
+          ? current.relayUrl
+          : null;
+    const nextRelayUrl =
+      params.relayUrl !== undefined
+        ? explicitRelay
+        : explicitRelay ?? (nextCarrier === "relay" ? resolveDefaultRemoteRelayUrl(process.env, readOptions) : null);
 
     let nextConsentAt = current.relayConsentAt;
     let nextConsentHost = current.relayConsentHost;
@@ -722,12 +767,12 @@ export async function updateRemoteAccessPolicy(
         throw new DeviceStoreError(400, "relay_url_required", "relayUrl is required when carrierMode is relay");
       }
       const relayHost = new URL(nextRelayUrl).host;
-      const consentChangedHost =
-        current.relayConsentHost !== null && current.relayConsentHost !== relayHost;
+      const hasValidConsentForHost =
+        current.relayConsentAt !== null && current.relayConsentHost === relayHost;
       if (params.relayConsentAccepted === true) {
         nextConsentAt = now;
         nextConsentHost = relayHost;
-      } else if (!current.relayConsentAt || consentChangedHost) {
+      } else if (!hasValidConsentForHost) {
         throw new DeviceStoreError(
           400,
           "relay_consent_required",
@@ -740,8 +785,8 @@ export async function updateRemoteAccessPolicy(
     if (syncCols) {
       await tx.execute({
         sql: `INSERT INTO gateway_remote_access_policy
-                (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at)
-              VALUES (1, 1, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, chosen_at, policy_revision, core_sync_pending, last_synced_policy_revision, updated_at)
+              VALUES (1, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
                 carrier_mode = excluded.carrier_mode,
@@ -749,6 +794,7 @@ export async function updateRemoteAccessPolicy(
                 relay_url = excluded.relay_url,
                 relay_consent_at = excluded.relay_consent_at,
                 relay_consent_host = excluded.relay_consent_host,
+                chosen_at = excluded.chosen_at,
                 policy_revision = excluded.policy_revision,
                 core_sync_pending = 0,
                 last_synced_policy_revision = CASE
@@ -762,6 +808,7 @@ export async function updateRemoteAccessPolicy(
           nextRelayUrl,
           nextConsentAt,
           nextConsentHost,
+          now,
           nextRevision,
           params.sync ? nextRevision : 0,
           now,
@@ -771,19 +818,21 @@ export async function updateRemoteAccessPolicy(
     } else {
       await tx.execute({
         sql: `INSERT INTO gateway_remote_access_policy
-                (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
-              VALUES (1, 1, ?, ?, ?, ?, ?)
+                (id, enabled, carrier_mode, public_url, relay_url, chosen_at, policy_revision, updated_at)
+              VALUES (1, 1, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(id) DO UPDATE SET
                 enabled = excluded.enabled,
                 carrier_mode = excluded.carrier_mode,
                 public_url = excluded.public_url,
                 relay_url = excluded.relay_url,
+                chosen_at = excluded.chosen_at,
                 policy_revision = excluded.policy_revision,
                 updated_at = excluded.updated_at`,
         args: [
           nextCarrier,
           nextPublicUrl,
           nextRelayUrl,
+          now,
           nextRevision,
           now,
         ],
@@ -820,6 +869,7 @@ export async function updateRemoteAccessPolicy(
       relayUrl: nextRelayUrl,
       relayConsentAt: nextConsentAt,
       relayConsentHost: nextConsentHost,
+      chosenAt: now,
       policyRevision: nextRevision,
       updatedAt: now,
     };
@@ -830,39 +880,118 @@ export async function updateRemoteAccessPolicy(
   return params.sync ? { ...nextState!, synced: true } : nextState!;
 }
 
-export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promise<RemoteAccessPolicyState> {
+async function hasAnyPairedDevice(db: Pick<Client, "execute">): Promise<boolean> {
   try {
     const res = await db.execute(
-      "SELECT enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, updated_at FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1",
+      "SELECT 1 FROM gateway_owner_devices WHERE COALESCE(role, 'device') = 'device' LIMIT 1",
     );
-    const row = res.rows[0];
-    if (!row) {
-      return {
-        enabled: false,
-        carrierMode: "direct",
-        publicUrl: null,
-        relayUrl: null,
-        relayConsentAt: null,
-        relayConsentHost: null,
-        policyRevision: 1,
-        updatedAt: 0,
-      };
+    return res.rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function readRemoteAccessPolicy(
+  db: Pick<Client, "execute">,
+  options: { env?: NodeJS.ProcessEnv; nexusHome?: string } = {},
+): Promise<RemoteAccessPolicyState> {
+  // Resolve the default relay lazily ONLY when returning an untouched default policy so an
+  // unused invalid env/catalog default never blocks reading a saved or paired-device policy.
+  const untouchedDefault = (policyRevision = 1, updatedAt = 0): RemoteAccessPolicyState => ({
+    enabled: DEFAULT_REMOTE_ACCESS_ENABLED,
+    carrierMode: "relay",
+    publicUrl: null,
+    relayUrl: tryResolveDefaultRemoteRelayUrl(options.env ?? process.env, options),
+    relayConsentAt: null,
+    relayConsentHost: null,
+    chosenAt: null,
+    policyRevision,
+    updatedAt,
+  });
+
+  try {
+    let row: Row | undefined;
+    try {
+      const res = await db.execute(
+        "SELECT enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, chosen_at, policy_revision, updated_at FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1",
+      );
+      row = res.rows[0];
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/no such column:\s*chosen_at/i.test(msg)) {
+        throw err;
+      }
+      const fallback = await db.execute(
+        "SELECT enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, updated_at FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1",
+      );
+      row = fallback.rows[0];
     }
-    const carrierRaw = String(row.carrier_mode ?? "direct");
-    const carrierMode =
+    if (!row) {
+      if (await hasAnyPairedDevice(db)) {
+        return {
+          enabled: DEFAULT_REMOTE_ACCESS_ENABLED,
+          carrierMode: "direct",
+          publicUrl: null,
+          relayUrl: null,
+          relayConsentAt: null,
+          relayConsentHost: null,
+          chosenAt: 1,
+          policyRevision: 1,
+          updatedAt: 0,
+        };
+      }
+      return untouchedDefault();
+    }
+    const enabled = Number(row.enabled) === 1;
+    const carrierRaw = String(row.carrier_mode ?? "none");
+    const carrierMode: RemoteAccessCarrierMode =
       carrierRaw === "direct" || carrierRaw === "proxy" || carrierRaw === "relay" || carrierRaw === "none"
         ? carrierRaw
         : "direct";
-    return {
-      enabled: Number(row.enabled) === 1,
-      carrierMode,
-      publicUrl: typeof row.public_url === "string" ? row.public_url : null,
-      relayUrl: typeof row.relay_url === "string" ? row.relay_url : null,
-      relayConsentAt: typeof row.relay_consent_at === "number" ? row.relay_consent_at : null,
-      relayConsentHost: typeof row.relay_consent_host === "string" ? row.relay_consent_host : null,
-      policyRevision: Number(row.policy_revision ?? 1),
-      updatedAt: Number(row.updated_at ?? 0),
-    };
+    const publicUrl = typeof row.public_url === "string" && row.public_url.trim() ? row.public_url : null;
+    const relayUrl = typeof row.relay_url === "string" && row.relay_url.trim() ? row.relay_url : null;
+    const relayConsentAt = typeof row.relay_consent_at === "number" ? row.relay_consent_at : null;
+    const relayConsentHost = typeof row.relay_consent_host === "string" ? row.relay_consent_host : null;
+    const policyRevision = Number(row.policy_revision ?? 1);
+    const updatedAt = Number(row.updated_at ?? 0);
+    const rawChosenAt = typeof row.chosen_at === "number" ? row.chosen_at : null;
+
+    if (rawChosenAt !== null) {
+      return {
+        enabled,
+        carrierMode,
+        publicUrl,
+        relayUrl,
+        relayConsentAt,
+        relayConsentHost,
+        chosenAt: rawChosenAt,
+        policyRevision,
+        updatedAt,
+      };
+    }
+
+    const existingConfigured =
+      enabled ||
+      publicUrl !== null ||
+      relayUrl !== null ||
+      relayConsentAt !== null ||
+      carrierMode !== "none" ||
+      (await hasAnyPairedDevice(db));
+    if (existingConfigured) {
+      return {
+        enabled,
+        carrierMode,
+        publicUrl,
+        relayUrl,
+        relayConsentAt,
+        relayConsentHost,
+        chosenAt: updatedAt > 0 ? updatedAt : 1,
+        policyRevision,
+        updatedAt,
+      };
+    }
+
+    return untouchedDefault(policyRevision, updatedAt);
   } catch {
     // Fail closed if policy storage cannot be read.
     return {
@@ -872,6 +1001,7 @@ export async function readRemoteAccessPolicy(db: Pick<Client, "execute">): Promi
       relayUrl: null,
       relayConsentAt: null,
       relayConsentHost: null,
+      chosenAt: null,
       policyRevision: 1,
       updatedAt: 0,
     };

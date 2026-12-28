@@ -15,8 +15,21 @@ use std::time::Duration;
 
 pub const CACHE_FILENAME: &str = "claude-model-catalog-cache.json";
 pub const HOST_ACCOUNT_KEY: &str = "host";
+/// Claude CLI versions explicitly checked against this headed adapter.
+pub const CHECKED_CLAUDE_VERSIONS: &[&str] = &["2.1.354", "2.1.357"];
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// Whether a reported Claude CLI version string matches a checked adapter version.
+pub fn is_checked_claude_version(version: &str) -> bool {
+    let normalized = version
+        .trim()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('v');
+    !normalized.is_empty() && CHECKED_CLAUDE_VERSIONS.contains(&normalized)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -262,6 +275,8 @@ pub async fn detect_claude_version(ctx: &ClaudeProbeContext) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     if let Some(cwd) = ctx.cwd.as_deref().filter(|path| path.is_dir()) {
         command.current_dir(cwd);
     }

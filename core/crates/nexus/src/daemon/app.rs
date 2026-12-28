@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 mod acp_host;
 pub mod agents_doctor;
 pub mod harness_availability;
+pub mod harness_models;
 mod adoption;
 mod auto_reply;
 mod delivery_recovery;
@@ -344,12 +345,13 @@ impl Drop for StopFenceGuard {
     }
 }
 
-/// Two-phase boot readiness state for the supervised `@egregore/nexus-proxy` child (`8.3.71.1`).
-/// Prevents `wait_for_proxy_boot_ready` from starting its timeout clock before the proxy has even
-/// been spawned (e.g. while a slow plugin `on-enable` hook is running).
+/// Two-phase boot readiness state for the supervised `@egregore/nexus-proxy` child.
+/// Gives pre-spawn startup a bounded grace window so slow pre-proxy setup does not trigger a
+/// premature timeout before the proxy has spawned, while still preventing an indefinite hang if
+/// proxy startup stalls before spawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProxyBootPhase {
-    /// Proxy supervisor has not been spawned yet; revive waits event-driven with no timeout.
+    /// Proxy supervisor has not been spawned yet; waits event-driven up to a bounded grace window.
     Pending,
     /// Proxy supervisor has been spawned; post-spawn readiness budget now ticks.
     Spawned,
@@ -439,6 +441,8 @@ pub struct AppState {
     pub(crate) provider_recovery_holds: Arc<Mutex<HashMap<String, ProviderRecoveryHold>>>,
     /// Optional test override for the boot-time prompt wait window (defaults to 30 seconds).
     pub(crate) boot_prompt_wait_window: Option<std::time::Duration>,
+    /// Optional test override for the pre-handover initial-prompt bus-delivery hold upper limit.
+    pub(crate) initial_prompt_bus_hold_timeout: Option<std::time::Duration>,
     /// Deferred `harness.compact` commands waiting out bounded per-session retry backoff after
     /// pre-entry deferral (e.g. human draft or transient dialog). Pending durably in SQLite so a
     /// restart retries cleanly without stranding.
@@ -467,7 +471,8 @@ pub struct AppState {
     /// pending for the next daemon instead of becoming ambiguous during transport teardown.
     command_worker_shutting_down: Arc<AtomicBool>,
     /// Boot-local operator shutdown wake; handled by the same drain as OS signals.
-    shutdown_requested: Arc<tokio::sync::Notify>,
+    pub(crate) shutdown_requested: Arc<tokio::sync::Notify>,
+    pub(crate) jobs_wake: Arc<tokio::sync::Notify>,
     /// Shutdown signal and join handle for the periodic presence-reconciler task so daemon
     /// shutdown can freeze and join stale-presence sweeps before capturing revive state.
     presence_reconciler_shutdown: tokio_util::sync::CancellationToken,
@@ -486,6 +491,16 @@ pub struct AppState {
     stop_fence: Arc<SessionStopFence>,
     /// Unified delivery-confirmation tracker (proxy first, else harness transcript JSON, T-1786).
     pub delivery_confirmation: Arc<crate::daemon::delivery_confirmation::DeliveryConfirmationTracker>,
+    /// Numbered raw proxy stream hub: caller enrichment, text-in-request matching, reader fan-out.
+    pub proxy_raw_stream: Arc<crate::daemon::proxy_control::raw_stream::RawStreamHub>,
+    /// Global legacy proxy on/off mode and bounded recovery backoff (`0, 0.5, 1, 2, 4, 8s`).
+    pub proxy_lifecycle: Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+    /// Side-by-side generic proxy on/off mode and bounded recovery backoff.
+    pub generic_proxy_lifecycle: Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle>,
+    /// Tracks which side-by-side proxy slot currently owns each proxy-routed session so a crash
+    /// of one proxy stops every active turn routed through it without touching the other proxy.
+    session_proxy_slots:
+        Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>>,
     /// Shared activity-based liveness tracker across all harnesses (T-1147).
     pub activity_liveness: Arc<crate::daemon::activity_liveness::ActivityLivenessTracker>,
     /// Per-session active fast stop observation generation (T-1789): makes Repeat/Retry Stop
@@ -528,10 +543,28 @@ pub struct AppState {
     pub retention_registry: Arc<std::sync::RwLock<nexus_store::RetentionRegistry>>,
     /// Dedicated `nexus.db` plugin storage engine (writer queue + SQLite authorizer, `T-1866`).
     pub plugin_db: Option<Arc<nexus_store::PluginDbEngine>>,
+    /// First-class embedded Lens store (`$NEXUS_HOME/lens/lens.db`) behind the DB-agnostic
+    /// `LensStoreBackend` trait. Out of use: Nexus does not open it, so `lens.store.*` answers
+    /// "not available".
+    pub lens_store: Option<Arc<dyn nexus_store::LensStoreBackend>>,
     /// Daemon-resident hot plugin lifecycle manager (`T-1866` Slice 3).
     pub plugin_manager: Arc<crate::daemon::plugin_manager::PluginManager>,
     /// Extension point runtime dispatcher + core `mcp.tools` grant engine (`T-1866` Slice 4).
     pub plugin_runtime: Arc<crate::daemon::plugin_runtime::PluginRuntime>,
+    /// Tells plugins what has happened, for as long as this state lives.
+    plugin_hooks: Option<Arc<crate::daemon::plugin_hooks::PluginHooks>>,
+    /// Core-owned pre-send hook coordinator (per-conversation serialization, chain budget, Stop cancel).
+    pre_send_hooks: Option<Arc<crate::daemon::pre_send_hooks::CoreMessageHookPort>>,
+    /// The plugins the bus notes accepted messages for.
+    message_listeners: Arc<crate::daemon::plugin_hooks::MessageListeners>,
+    /// Single core event hub feeding unified `live.subscribe` streams beside the Gateway.
+    pub core_events: Arc<crate::daemon::core_events::CoreEventHub>,
+    /// The plugins notified when a message delivery settles.
+    settled_listeners: Arc<crate::daemon::plugin_hooks::MessageListeners>,
+    /// Per-boot local-operator Ed25519 proof service for `bridge.connect` and `live.command`.
+    pub operator_proofs: Arc<crate::daemon::operator_proof::OperatorProofService>,
+    /// In-daemon operator vendor CLI account sign-in supervisor.
+    pub account_logins: Arc<crate::daemon::account_login::AccountLoginManager>,
     /// Shared live slot mirroring `plugin_runtime` into `DaemonAcpHost` and `PtySupervisor`.
     shared_plugin_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
@@ -555,9 +588,56 @@ impl AppState {
     /// True when the daemon's supervisor currently holds an attached `nexus-proxy` route for
     /// `session` across any harness (`claude`, `codex`, `agy`, `opencode`, `hermes`, `pi`).
     pub fn has_attached_proxy_route(&self, session: &SessionId) -> bool {
-        self.pty
-            .as_ref()
-            .is_some_and(|pty| pty.has_proxy_route(session))
+        self.session_proxy_slot(session).is_some()
+            || self
+                .pty
+                .as_ref()
+                .is_some_and(|pty| pty.has_proxy_route(session))
+    }
+
+    /// Lifecycle state machine for one managed proxy slot (`Legacy` or `Generic`).
+    pub fn proxy_lifecycle_for(
+        &self,
+        slot: crate::daemon::proxy_control::lifecycle::ProxySlot,
+    ) -> &Arc<crate::daemon::proxy_control::lifecycle::ProxyLifecycle> {
+        match slot {
+            crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy => &self.proxy_lifecycle,
+            crate::daemon::proxy_control::lifecycle::ProxySlot::Generic => {
+                &self.generic_proxy_lifecycle
+            }
+        }
+    }
+
+    /// Record which managed proxy slot owns an attached route for `session`.
+    pub fn record_session_proxy_slot(
+        &self,
+        session: &SessionId,
+        slot: crate::daemon::proxy_control::lifecycle::ProxySlot,
+    ) {
+        self.session_proxy_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.clone(), slot);
+    }
+
+    /// Clear any recorded managed proxy slot for `session`.
+    pub fn clear_session_proxy_slot(&self, session: &SessionId) {
+        self.session_proxy_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
+    }
+
+    /// Look up which managed proxy slot currently owns an attached route for `session`.
+    pub fn session_proxy_slot(
+        &self,
+        session: &SessionId,
+    ) -> Option<crate::daemon::proxy_control::lifecycle::ProxySlot> {
+        self.session_proxy_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session)
+            .copied()
     }
 
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
@@ -619,6 +699,16 @@ impl AppState {
         let activity_liveness = Arc::new(
             crate::daemon::activity_liveness::ActivityLivenessTracker::new(),
         );
+        let core_events = Arc::new(crate::daemon::core_events::CoreEventHub::new());
+        let operator_proofs = Arc::new(
+            crate::daemon::operator_proof::OperatorProofService::new(
+                core_events.boot_id().to_string(),
+            ),
+        );
+        let account_logins = Arc::new(crate::daemon::account_login::AccountLoginManager::new(
+            core_events.clone(),
+        ));
+        ws.attach_core_events(core_events.clone());
         ws.attach_activity_liveness(activity_liveness.clone());
         subagents.attach_activity_liveness(activity_liveness.clone());
         let ws_bg_presence = ws.clone();
@@ -694,12 +784,14 @@ impl AppState {
             boot_wait_prompt_holds: Arc::new(Mutex::new(HashMap::new())),
             provider_recovery_holds: Arc::new(Mutex::new(HashMap::new())),
             boot_prompt_wait_window: None,
+            initial_prompt_bus_hold_timeout: None,
             compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
             proxy_boot_ready: Arc::new(tokio::sync::watch::channel(ProxyBootPhase::Settled).0),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
+            jobs_wake: Arc::new(tokio::sync::Notify::new()),
             presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
             presence_reconciler: Arc::new(Mutex::new(None)),
             setup_monitor_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -712,6 +804,20 @@ impl AppState {
             delivery_confirmation: Arc::new(
                 crate::daemon::delivery_confirmation::DeliveryConfirmationTracker::new(),
             ),
+            proxy_raw_stream: Arc::new(
+                crate::daemon::proxy_control::raw_stream::RawStreamHub::new(),
+            ),
+            proxy_lifecycle: Arc::new(
+                crate::daemon::proxy_control::lifecycle::ProxyLifecycle::new_unsupervised(
+                    crate::daemon::proxy_control::policy::proxy_enabled_env(),
+                ),
+            ),
+            generic_proxy_lifecycle: Arc::new(
+                crate::daemon::proxy_control::lifecycle::ProxyLifecycle::new_unsupervised(
+                    crate::daemon::proxy_control::policy::proxy_enabled_env(),
+                ),
+            ),
+            session_proxy_slots: Arc::new(Mutex::new(HashMap::new())),
             activity_liveness,
             pending_stop_observations: Arc::new(Mutex::new(HashMap::new())),
             pending_stop_observation_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -726,9 +832,17 @@ impl AppState {
             agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
             retention_registry,
             plugin_db: None,
+            lens_store: None,
             plugin_manager,
             shared_plugin_runtime: Arc::new(std::sync::RwLock::new(Some(plugin_runtime.clone()))),
             plugin_runtime,
+            plugin_hooks: None,
+            pre_send_hooks: None,
+            message_listeners: Arc::default(),
+            core_events,
+            settled_listeners: Arc::default(),
+            operator_proofs,
+            account_logins,
             session_key_proofs: Arc::new(
                 crate::daemon::session_key_proof::SessionKeyProofRegistry::new(),
             ),
@@ -746,6 +860,23 @@ impl AppState {
         }
     }
 
+    /// Override the upper bound on the pre-handover initial-prompt bus-delivery hold (tests).
+    #[doc(hidden)]
+    pub fn with_initial_prompt_bus_hold_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.initial_prompt_bus_hold_timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn initial_prompt_bus_hold_timeout(&self) -> std::time::Duration {
+        self.initial_prompt_bus_hold_timeout
+            .unwrap_or(nexus_agent::service::DEFAULT_INITIAL_PROMPT_BUS_HOLD_TIMEOUT)
+    }
+
+    /// Attach a [`nexus_store::LensStoreBackend`] explicitly (mainly for tests or custom backends).
+    pub fn with_lens_store(mut self, store: Arc<dyn nexus_store::LensStoreBackend>) -> Self {
+        self.lens_store = Some(store);
+        self
+    }
     /// Attach a [`nexus_store::PluginDbEngine`] explicitly (mainly for tests).
     pub fn with_plugin_db(mut self, engine: Arc<nexus_store::PluginDbEngine>) -> Self {
         self.plugin_db = Some(engine.clone());
@@ -765,9 +896,26 @@ impl AppState {
         }
         if let Some(pty) = &self.pty {
             pty.attach_plugin_runtime(self.plugin_runtime.clone());
+            pty.attach_proxy_lifecycles(
+                self.proxy_lifecycle.clone(),
+                self.generic_proxy_lifecycle.clone(),
+                self.session_proxy_slots.clone(),
+            );
             pty.attach_ws_sink(self.ws.clone());
         }
+        self.start_plugin_hooks();
         self
+    }
+
+    fn start_plugin_hooks(&mut self) {
+        self.ws
+            .attach_settled_listeners(self.settled_listeners.clone());
+        self.plugin_hooks = Some(crate::daemon::plugin_hooks::PluginHooks::start(
+            self.plugin_runtime.clone(),
+            self.store.clone(),
+            self.message_listeners.clone(),
+            self.settled_listeners.clone(),
+        ));
     }
 
     /// Attach the daemon-owned durable hook decision broker (`T-118` / `T-341`).
@@ -775,6 +923,7 @@ impl AppState {
         mut self,
         broker: Arc<crate::daemon::hook_decisions::HookDecisionBroker>,
     ) -> Self {
+        broker.attach_core_events(self.core_events.clone());
         if let Some(agent) = &self.agent_concrete {
             agent.attach_acp_host(Arc::new(acp_host::DaemonAcpHost {
                 store: self.store.clone(),
@@ -787,6 +936,11 @@ impl AppState {
         }
         if let Some(pty) = &self.pty {
             pty.attach_plugin_runtime(self.plugin_runtime.clone());
+            pty.attach_proxy_lifecycles(
+                self.proxy_lifecycle.clone(),
+                self.generic_proxy_lifecycle.clone(),
+                self.session_proxy_slots.clone(),
+            );
             pty.attach_ws_sink(self.ws.clone());
             if let Some(wiring) = &self.loop_wiring {
                 broker.attach_delivery_bell(wiring.bell.clone());
@@ -1225,7 +1379,50 @@ impl AppState {
         &self.stop_fence
     }
 
+    pub(crate) fn cancel_pre_send_hooks_for_session(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) {
+        if let Some(hooks) = &self.pre_send_hooks {
+            hooks.cancel_for_agent(Some(session_id), agent_id, name);
+        }
+    }
+
+    pub(crate) fn begin_session_stop_with_identity(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        name: Option<&str>,
+    ) -> StopFenceGuard {
+        self.cancel_pre_send_hooks_for_session(session_id, agent_id, name);
+        self.stop_fence.begin(session_id);
+        StopFenceGuard {
+            fence: self.stop_fence.clone(),
+            session_id: session_id.to_string(),
+            store: self.store.clone(),
+        }
+    }
+
     pub(crate) fn begin_session_stop(&self, session_id: &str) -> StopFenceGuard {
+        if let Some(hooks) = &self.pre_send_hooks {
+            hooks.cancel_for_agent(Some(session_id), None, None);
+            let hooks = hooks.clone();
+            let store = self.store.clone();
+            let sid = SessionId(session_id.to_string());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Ok(Some(row)) = Sessions::new(&store).find_by_session_id(&sid).await {
+                        hooks.cancel_for_agent(
+                            Some(&sid.0),
+                            row.agent_id.as_deref(),
+                            row.name.as_deref(),
+                        );
+                    }
+                });
+            }
+        }
         self.stop_fence.begin(session_id);
         StopFenceGuard {
             fence: self.stop_fence.clone(),
@@ -1531,7 +1728,7 @@ impl AppState {
         config: &Config,
         registry: nexus_agent::AdapterRegistry,
     ) -> Self {
-        Self::wire_pty_inner(store, config, None, registry, None, false)
+        Self::wire_pty_inner(store, config, None, registry, None, false, false)
     }
 
     /// Production PTY-native wiring with an optional daemon-to-gateway stream publisher. Tests and
@@ -1557,15 +1754,24 @@ impl AppState {
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
     ) -> Self {
-        Self::wire_pty_for_daemon_boot(store, config, gateway_stream, hook_decisions, false)
+        Self::wire_pty_inner(
+            store,
+            config,
+            gateway_stream,
+            Self::wire_pty_default_registry(),
+            hook_decisions,
+            false,
+            false,
+        )
     }
 
-    /// Production daemon boot wiring with an optional proxy-boot readiness gate (`T-1683`).
+    /// Production daemon boot wiring with an optional proxy-boot readiness gate.
     ///
-    /// When `wait_for_proxy_boot` is `true`, boot adoption and startup revive wait (bounded)
-    /// until [`Self::mark_proxy_boot_settled`] is called after the proxy supervisor completes its
-    /// initial readiness check, while [`Self::wait_for_runtime_identity_ready`] still unblocks
-    /// immediately once directory restoration finishes.
+    /// Always arms the boot-time plugin storage-migration barrier (even when `wait_for_proxy_boot`
+    /// is `false`). When `wait_for_proxy_boot` is `true`, boot adoption and startup revive wait
+    /// (bounded) until [`Self::mark_proxy_boot_settled`] is called after the proxy supervisor
+    /// completes its initial readiness check, while [`Self::wait_for_runtime_identity_ready`]
+    /// still unblocks immediately once directory restoration finishes.
     pub fn wire_pty_for_daemon_boot(
         store: Arc<Store>,
         config: &Config,
@@ -1573,19 +1779,24 @@ impl AppState {
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
         wait_for_proxy_boot: bool,
     ) -> Self {
+        Self::wire_pty_inner(
+            store,
+            config,
+            gateway_stream,
+            Self::wire_pty_default_registry(),
+            hook_decisions,
+            wait_for_proxy_boot,
+            true,
+        )
+    }
+
+    fn wire_pty_default_registry() -> nexus_agent::AdapterRegistry {
         let mut registry = nexus_agent::AdapterRegistry::with_builtins();
         nexus_harness_antigravity::register(&mut registry);
         nexus_harness_claude::register(&mut registry);
         nexus_harness_codex::register(&mut registry);
         crate::spawn_spec::install_spawn_specs(&mut registry);
-        Self::wire_pty_inner(
-            store,
-            config,
-            gateway_stream,
-            registry,
-            hook_decisions,
-            wait_for_proxy_boot,
-        )
+        registry
     }
 
     fn wire_pty_inner(
@@ -1595,6 +1806,7 @@ impl AppState {
         registry: nexus_agent::AdapterRegistry,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
         wait_for_proxy_boot: bool,
+        arm_boot_migrations: bool,
     ) -> Self {
         use nexus_agent::Agent;
         use nexus_identity::Identity;
@@ -1728,18 +1940,22 @@ impl AppState {
             state = state.with_hook_decisions(broker);
         }
 
+        supervisor.attach_delivery_confirmation(state.delivery_confirmation.clone());
         supervisor.transport().set_paste_recovery(Arc::new(
             crate::daemon::bus_paste_recovery::PasteRecoveryReporter::new(
                 state.store.clone(),
                 state.bus.clone(),
+                config.paste_recovery_notice_target.clone(),
             ),
         ));
         state.install_codex_setup_hooks(&supervisor, &codex_setup_hook_slot);
         crate::daemon::auth_sign_in::install_headless_sign_in_observers(&state, &sign_in_hook_slot);
-        // Always arm the independent plugin storage-migration readiness barrier before
-        // `spawn_boot_respawn()` runs (even when `NEXUS_PROXY_ENABLED=0`) so no launch, restore,
-        // revive, or plugin dispatch can race ahead of post-IPC `boot_reconcile()`.
-        state.plugin_manager.arm_boot_migration_barrier();
+        if arm_boot_migrations {
+            // Always arm the independent plugin storage-migration readiness barrier before
+            // `spawn_boot_respawn()` runs (even when `NEXUS_PROXY_ENABLED=0`) so no launch,
+            // restore, revive, or plugin dispatch can race ahead of post-IPC `boot_reconcile()`.
+            state.plugin_manager.arm_boot_migration_barrier();
+        }
         if wait_for_proxy_boot {
             state.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
         }
@@ -1768,6 +1984,8 @@ impl AppState {
 
     /// Arm the boot-time proxy readiness barrier to [`ProxyBootPhase::Pending`].
     pub fn arm_proxy_boot_pending(&self) {
+        self.proxy_lifecycle.mark_supervised();
+        self.generic_proxy_lifecycle.mark_supervised();
         self.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
     }
 
@@ -1796,12 +2014,12 @@ impl AppState {
     }
 
     /// Wait event-driven for initial proxy supervisor startup to settle before reviving or
-    /// adopting agents (`T-1683` / `8.3.71.1`).
+    /// adopting agents.
     ///
-    /// Two-phase event-driven barrier:
-    /// 1. While [`ProxyBootPhase::Pending`] (proxy not spawned yet), waits event-driven with NO
-    ///    premature timeout so slow plugin `on-enable` hooks cannot starve proxy startup and force
-    ///    headed session respawns.
+    /// Two-stage event-driven barrier:
+    /// 1. While [`ProxyBootPhase::Pending`] (proxy not spawned yet), waits event-driven up to a
+    ///    bounded pre-spawn grace window (`5 * budget`) so slow pre-proxy startup cannot starve
+    ///    proxy spawn while a stalled pre-spawn never hangs forever.
     /// 2. Once [`ProxyBootPhase::Spawned`], starts the `budget` clock and wakes immediately when
     ///    [`ProxyBootPhase::Settled`] fires (or returns `false` on timeout / shutdown).
     pub async fn wait_for_proxy_boot_ready(&self, budget: std::time::Duration) -> bool {
@@ -1811,12 +2029,23 @@ impl AppState {
             return true;
         }
         if phase == ProxyBootPhase::Pending {
+            let pre_spawn_budget = budget.saturating_mul(5);
             let phase_after_wait = tokio::select! {
                 res = rx.wait_for(|p| *p != ProxyBootPhase::Pending) => match res {
                     Ok(p) => *p,
                     Err(_) => return false,
                 },
                 _ = self.startup_revive.shutdown.cancelled() => return false,
+                _ = tokio::time::sleep(pre_spawn_budget) => {
+                    tracing::warn!(
+                        target: "nexus::proxy",
+                        event = "proxy.boot_wait_timeout",
+                        wait_stage = "pre_spawn",
+                        budget_ms = pre_spawn_budget.as_millis() as u64,
+                        "timed out waiting for proxy supervisor to spawn; proceeding with startup revive"
+                    );
+                    return false;
+                }
             };
             if phase_after_wait == ProxyBootPhase::Settled {
                 return true;
@@ -1829,6 +2058,7 @@ impl AppState {
                 tracing::warn!(
                     target: "nexus::proxy",
                     event = "proxy.boot_wait_timeout",
+                    wait_stage = "post_spawn",
                     budget_ms = budget.as_millis() as u64,
                     "timed out waiting for proxy supervisor readiness after spawn; proceeding with startup revive"
                 );
@@ -1878,16 +2108,34 @@ impl AppState {
         let realtime: Arc<dyn DispatchPort> = realtime_svc.clone();
 
         // bus
-        let message_hooks = Arc::new(
-            crate::daemon::services::loop_wiring::GatewayMessageHookPort::new(
-                ws.gateway_stream_publisher()
-                    .map(|publisher| publisher.hook_bridge()),
-                config.hook_gateway_mode,
-                crate::daemon::services::loop_wiring::GatewayMessageHookPort::default_timeout_for(
+        let message_hooks = Arc::new(match config.hooks_owner {
+            nexus_common::HooksOwner::Core => {
+                let nexus_home = store
+                    .persistent_db_path()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(nexus_common::resolve_nexus_home);
+                let hooks_dirs =
+                    crate::daemon::user_hooks::default_user_hook_dirs(&nexus_home);
+                crate::daemon::pre_send_hooks::CoreMessageHookPort::with_user_hooks(
+                    &hooks_dirs,
+                    std::time::Duration::from_millis(config.hook_chain_timeout_ms),
+                    events.clone(),
+                )
+            }
+            nexus_common::HooksOwner::Gateway => {
+                crate::daemon::pre_send_hooks::CoreMessageHookPort::with_gateway(
+                    ws.gateway_stream_publisher()
+                        .map(|publisher| publisher.hook_bridge()),
                     config.hook_gateway_mode,
-                ),
-            ),
-        );
+                    crate::daemon::services::loop_wiring::GatewayMessageHookPort::default_timeout_for(
+                        config.hook_gateway_mode,
+                    ),
+                    std::time::Duration::from_millis(config.hook_chain_timeout_ms),
+                    events.clone(),
+                )
+            }
+        }
+        .with_store(store.clone()));
         let bus_svc = Arc::new(Bus::new_with_message_hooks(
             store.clone(),
             realtime.clone(),
@@ -1973,9 +2221,22 @@ impl AppState {
             }
             if let Some(pty) = &state.pty {
                 pty.attach_plugin_runtime(state.plugin_runtime.clone());
+                pty.attach_proxy_lifecycles(
+                    state.proxy_lifecycle.clone(),
+                    state.generic_proxy_lifecycle.clone(),
+                    state.session_proxy_slots.clone(),
+                );
                 pty.attach_ws_sink(state.ws.clone());
             }
         }
+        bus_svc.set_message_listeners(state.message_listeners.clone());
+        bus_svc.set_committed_message_observer(Arc::new(
+            crate::daemon::messaging_views::CoreCommittedMessageObserver::new(
+                state.core_events.clone(),
+            ),
+        ));
+        state.pre_send_hooks = Some(message_hooks.clone());
+        state.start_plugin_hooks();
         state.wire_auto_reply(&bus_svc, agent_concrete.as_ref(), message_hooks);
         state.presence = state
             .presence
@@ -2339,10 +2600,6 @@ impl AppState {
     ) -> Result<serde_json::Value, ContractError> {
         use super::services::acp_session::{authorize, binding};
         let session = SessionId(req.expected_session_id);
-        let _lifecycle = self
-            .runtime_revive_gate
-            .acquire_for_runtime(Some(&req.agent_id), &session)
-            .await;
         authorize(&self.store, caller, &req.agent_id, &session, false).await?;
         let before = binding(&self.store, &req.agent_id, &session).await?;
         let mut state = self.agent.acp_state(&session).await?;
@@ -2543,7 +2800,27 @@ impl AppState {
         caller: &Caller,
         req: MetadataSetRequest,
     ) -> Result<MetadataResponse, RpcError> {
-        self.identity_admin.set_entity_metadata(caller, req).await
+        let requested_proxy_off = req.entity == nexus_contracts::MetadataEntityKind::Agent
+            && req.metadata.as_object().is_some_and(|obj| {
+                obj.get(nexus_store::repos::AGENT_PROXY_ENABLED_METADATA_KEY)
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| {
+                        obj.get("proxy_enabled")
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    == Some(false)
+            });
+        let out = self.identity_admin.set_entity_metadata(caller, req).await?;
+        if requested_proxy_off {
+            let target_agent = out.agent_id.as_deref().unwrap_or(&out.id);
+            crate::daemon::proxy_control::lifecycle::stop_active_proxy_routed_turns_for_agent(
+                self,
+                target_agent,
+                crate::daemon::proxy_control::lifecycle::ProxyTurnStopReason::SwitchedOff,
+            )
+            .await;
+        }
+        Ok(out)
     }
 
     /// Snapshot the current agent memory settings as the normalized wire response.

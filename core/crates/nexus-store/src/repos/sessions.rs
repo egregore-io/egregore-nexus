@@ -14,6 +14,70 @@ use crate::repos::{AgentRuntimes, Agents, DeveloperEvents};
 use crate::state::{Store, WriteTxn};
 use crate::types::SessionRow;
 
+/// Single authoritative answer for whether an agent is live, away (offline/crashed), or archived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentAwayStatus {
+    Live,
+    Away,
+    Archived,
+}
+
+/// Authoritative check for whether an agent is currently away (offline/crashed) or archived.
+///
+/// Unifies `session_bindings` and `sessions.presence` into one place so message filtering,
+/// away-summary recording, and auto-revive wake decisions never disagree.
+pub async fn agent_away_status(
+    store: &Store,
+    agent_id: Option<&str>,
+    session_id: &SessionId,
+) -> Result<AgentAwayStatus, NexusError> {
+    // Non-agent sessions (humans, apps, notifications, system sessions) are never counted as
+    // away agents and must continue receiving full inbox rows even while offline.
+    let initial_row = Sessions::new(store).find_by_session_id(session_id).await?;
+    if let Some(ref row) = initial_row {
+        if !row.is_agent() {
+            return Ok(AgentAwayStatus::Live);
+        }
+    }
+    let mut effective_session = session_id.clone();
+    if let Some(aid) = agent_id {
+        if aid.starts_with("h_") {
+            return Ok(AgentAwayStatus::Live);
+        }
+        if let Some(binding) = crate::repos::SessionBindings::new(store).get(aid).await? {
+            match binding.status {
+                crate::repos::SessionBindingStatus::Archived => {
+                    return Ok(AgentAwayStatus::Archived);
+                }
+                crate::repos::SessionBindingStatus::Offline => {
+                    return Ok(AgentAwayStatus::Away);
+                }
+                crate::repos::SessionBindingStatus::Active => {
+                    if let Some(active_sid) = binding.active_session_id {
+                        effective_session = SessionId(active_sid);
+                    }
+                }
+            }
+        }
+    }
+    let row = if effective_session == *session_id {
+        initial_row
+    } else {
+        Sessions::new(store)
+            .find_by_session_id(&effective_session)
+            .await?
+    };
+    match row {
+        Some(ref r) if !r.is_agent() => Ok(AgentAwayStatus::Live),
+        Some(ref r) if matches!(r.presence.as_deref(), None | Some("offline")) => {
+            Ok(AgentAwayStatus::Away)
+        }
+        Some(_) => Ok(AgentAwayStatus::Live),
+        None if agent_id.is_some() => Ok(AgentAwayStatus::Away),
+        None => Ok(AgentAwayStatus::Live),
+    }
+}
+
 /// Fields needed to create a session row. Named rows are globally addressable; `None` means this
 /// is a staged identity that must be explicitly named later.
 #[derive(Debug, Clone)]
@@ -960,6 +1024,18 @@ impl<'a> Sessions<'a> {
             .execute(
                 "UPDATE sessions SET name = ?2 WHERE session_id = ?1",
                 params![session.0.clone(), name],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    pub async fn clear_name(&self, session: &SessionId) -> Result<(), NexusError> {
+        self.store
+            .conn
+            .execute(
+                "UPDATE sessions SET name = NULL WHERE session_id = ?1",
+                params![session.0.clone()],
             )
             .await
             .map_err(store_err)?;

@@ -523,11 +523,14 @@ async fn reap_operational_tables_with_presence(
                   state = 'error'
                   AND (
                     (failed_at IS NOT NULL AND failed_at <= ?1)
-                    OR EXISTS (
-                      SELECT 1 FROM messages m
-                      WHERE m.message_id = in_flight.message_id
-                        AND m.created_at IS NOT NULL
-                        AND m.created_at <= ?1
+                    OR (
+                      failed_at IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM messages m
+                        WHERE m.message_id = in_flight.message_id
+                          AND m.created_at IS NOT NULL
+                          AND m.created_at <= ?1
+                      )
                     )
                   )
                 )",
@@ -1263,7 +1266,11 @@ mod tests {
         assert_eq!(sweep.inbox_subscription_batches, 1);
         assert_eq!(sweep.inbox_subscriptions, 1);
 
-        assert_eq!(count_where(&store, "messages", "1=1").await, 2);
+        // Product history messages survive; orphan initial_prompt_deliveries also record a DLQ entry.
+        assert_eq!(
+            count_where(&store, "messages", "message_id IN ('m_old', 'm_recent')").await,
+            2
+        );
         assert_eq!(
             count_where(&store, "command_intents", "command_id = 'cmd_pending'").await,
             1

@@ -1,9 +1,16 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 
+import { createClient } from "@libsql/client";
 import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import {
+  bindLocalMessagesPageReader,
+  type LocalMessageIpcRow,
+} from "@server/read/canonical";
+import {
+  canonicalMessagesForTargetAfter,
+  canonicalMessagesForTargetAfterWithCursor,
   createReadViewMessagePostRegistry,
   messagesForTargetAfter,
   type MessagePostMessage,
@@ -272,5 +279,284 @@ describe("shared Message Post poller registry", () => {
     }
 
     expect(fetchMessages).toHaveBeenCalledTimes(50);
+  });
+
+  it("matches durable DM agentIds strictly and skips different agents reusing the same name", async () => {
+    const db = createClient({ url: ":memory:" });
+    const rows: LocalMessageIpcRow[] = [
+      {
+        messageId: "m_target",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_target",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "from target",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 101,
+      },
+      {
+        messageId: "m_reused_name",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_other",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "from different agent reusing name",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 102,
+      },
+      {
+        messageId: "m_legacy_null_id",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: null,
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "legacy row without agentId",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 103,
+      },
+    ];
+    bindLocalMessagesPageReader(db, async (params) => {
+      const limit = params.limit ?? 50;
+      return rows
+        .filter((r) => {
+          if (params.afterCreatedAt !== undefined) {
+            if (r.createdAt < params.afterCreatedAt) return false;
+            if (r.createdAt === params.afterCreatedAt && params.afterMessageId && r.messageId <= params.afterMessageId) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+        .slice(0, limit);
+    });
+    try {
+      const result = await canonicalMessagesForTargetAfter(
+        db,
+        { verb: "dm", name: "worker", agentId: "a_target" },
+        { after: 100, selfName: "Owner", selfAgentId: "h_owner", limit: 10 },
+      );
+      expect(result.map((m) => m.id)).toEqual(["m_target", "m_legacy_null_id"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("pages past a full page of rejected reused-name DM rows to deliver later valid replies", async () => {
+    const db = createClient({ url: ":memory:" });
+    const rows: LocalMessageIpcRow[] = [
+      {
+        messageId: "m_rej_1",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_other",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "wrong agent 1",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 201,
+      },
+      {
+        messageId: "m_rej_2",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_other",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "wrong agent 2",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 202,
+      },
+      {
+        messageId: "m_valid_after_full_page",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_target",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "valid reply on page two",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 203,
+      },
+    ];
+    let pageCalls = 0;
+    bindLocalMessagesPageReader(db, async (params) => {
+      pageCalls += 1;
+      const limit = params.limit ?? 50;
+      return rows
+        .filter((r) => {
+          if (params.afterCreatedAt !== undefined) {
+            if (r.createdAt < params.afterCreatedAt) return false;
+            if (r.createdAt === params.afterCreatedAt && params.afterMessageId && r.messageId <= params.afterMessageId) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+        .slice(0, limit);
+    });
+    try {
+      const result = await canonicalMessagesForTargetAfter(
+        db,
+        { verb: "dm", name: "worker", agentId: "a_target" },
+        { after: 200, selfName: "Owner", selfAgentId: "h_owner", limit: 2 },
+      );
+      expect(result.map((m) => m.id)).toEqual(["m_valid_after_full_page"]);
+      expect(pageCalls).toBeGreaterThanOrEqual(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("returns nextCursor at the 200-page cap so the next poll reaches a valid DM just past it", async () => {
+    const db = createClient({ url: ":memory:" });
+    const rejectedCount = 200;
+    const rows: LocalMessageIpcRow[] = [
+      ...Array.from({ length: rejectedCount }, (_, i) => ({
+        messageId: `m_rej_${String(i + 1).padStart(3, "0")}`,
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_other",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: `rejected ${i + 1}`,
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 1_000 + i,
+      })),
+      {
+        messageId: "m_valid_past_cap",
+        kind: "dm",
+        fromName: "worker",
+        fromAgentId: "a_target",
+        toName: "Owner",
+        toAgentId: "h_owner",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: "valid message right past the 200-page cap",
+        provenanceJson: "{}",
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+        createdAt: 1_000 + rejectedCount,
+      },
+    ];
+    bindLocalMessagesPageReader(db, async (params) => {
+      const limit = params.limit ?? 50;
+      return rows
+        .filter((r) => {
+          if (params.afterCreatedAt !== undefined) {
+            if (r.createdAt < params.afterCreatedAt) return false;
+            if (r.createdAt === params.afterCreatedAt && params.afterMessageId && r.messageId <= params.afterMessageId) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0))
+        .slice(0, limit);
+    });
+    try {
+      const first = await canonicalMessagesForTargetAfterWithCursor(
+        db,
+        { verb: "dm", name: "worker", agentId: "a_target" },
+        { after: 999, selfName: "Owner", selfAgentId: "h_owner", limit: 1 },
+      );
+      expect(first.messages).toEqual([]);
+      expect(first.nextCursor).toEqual({
+        createdAt: 1_000 + rejectedCount - 1,
+        rowid: 0,
+        messageId: "m_rej_200",
+      });
+
+      const second = await canonicalMessagesForTargetAfterWithCursor(
+        db,
+        { verb: "dm", name: "worker", agentId: "a_target" },
+        {
+          after: first.nextCursor!.createdAt,
+          afterMessageId: first.nextCursor!.messageId,
+          selfName: "Owner",
+          selfAgentId: "h_owner",
+          limit: 1,
+        },
+      );
+      expect(second.messages.map((m) => m.id)).toEqual(["m_valid_past_cap"]);
+      expect(second.nextCursor).toBeUndefined();
+
+      // Verify the poller registry advances subscriber.cursor on nextCursor and delivers on the next tick.
+      const onMessage = vi.fn();
+      const changeBus = new GatewayChangeBus();
+      const registry = createReadViewMessagePostRegistry({
+        changeBus,
+        fetchMessages: (target, opts) => canonicalMessagesForTargetAfterWithCursor(db, target, { ...opts, limit: 1 }),
+      });
+      const source = registry.createSource({
+        target: { verb: "dm", name: "worker", agentId: "a_target" },
+        after: 999,
+        selfName: "Owner",
+        selfAgentId: "h_owner",
+        pollIntervalMs: 60_000,
+        onMessage,
+      });
+      try {
+        await source.ready;
+        expect(onMessage).not.toHaveBeenCalled();
+        changeBus.publish("dm:a_target");
+        await vi.waitFor(() =>
+          expect(onMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "m_valid_past_cap" })),
+        );
+      } finally {
+        source.close();
+        registry.close();
+      }
+    } finally {
+      db.close();
+    }
   });
 });

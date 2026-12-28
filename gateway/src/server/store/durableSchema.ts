@@ -128,6 +128,7 @@ export const GATEWAY_DURABLE_SCHEMA_STATEMENTS: readonly string[] = Object.freez
     relay_url TEXT,
     relay_consent_at BIGINT,
     relay_consent_host TEXT,
+    chosen_at BIGINT,
     policy_revision BIGINT NOT NULL DEFAULT 1,
     core_sync_pending BIGINT NOT NULL DEFAULT 0,
     last_synced_policy_revision BIGINT NOT NULL DEFAULT 0,

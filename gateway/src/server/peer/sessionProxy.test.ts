@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,22 +118,15 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
 
     // Seed Claude Code running on box2.
     const now = Date.now();
-    await box2.db.batch(
-      [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES ('a_box2_claude', 'claude', 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-          args: [now],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                VALUES ('s_box2_claude', 'a_box2_claude', 's_box2_claude', 'claude', 'headed', 'pty', '/work/repo', NULL, 'online', ?)`,
-          args: [now],
-        },
-      ],
-      "write",
-    );
+    await seedTestIdentity(box2.db, {
+      agentId: "a_box2_claude", name: "claude", owner: "owner", role: "agent", tier: "agent",
+      metadataJson: '{"kind":"local.agent","project":"default"}',
+      updatedAt: now,
+    });
+    await seedTestRuntime(box2.db, {
+      runtimeId: "s_box2_claude", agentId: "a_box2_claude", sessionId: "s_box2_claude",
+      harness: "claude", mode: "headed", backend: "pty", cwd: "/work/repo", status: "online", updatedAt: now,
+    });
 
     // Home-side fake handlers on box2 simulating the real home Gateway routes + live HookDecisions.
     const receivedPrompts: Array<{ body: Record<string, unknown>; auth: PeerHomeAuthorizedContext }> = [];
@@ -525,22 +518,15 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
     const desk = await createProxyNode("desk");
     const now = Date.now();
 
-    await host.db.batch(
-      [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES ('a_live', 'claude-live', 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-          args: [now],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-                VALUES ('rt_live_1', 'a_live', 's_live', 'claude', 'headless', 'acp', '/work', 'online', ?)`,
-          args: [now],
-        },
-      ],
-      "write",
-    );
+    await seedTestIdentity(host.db, {
+      agentId: "a_live", name: "claude-live", owner: "owner", role: "agent", tier: "agent",
+      metadataJson: '{"kind":"local.agent","project":"default"}',
+      updatedAt: now,
+    });
+    await seedTestRuntime(host.db, {
+      runtimeId: "rt_live_1", agentId: "a_live", sessionId: "s_live",
+      harness: "claude", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: now,
+    });
 
     const hostDispatch = makeDispatch({
       db: async () => host.db,
@@ -719,22 +705,15 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
 
     // 6. Explicit remote lookup failure (`?node=host` with unknown session) returns 404,
     //    NEVER falling back to a local agent with the same name/session on desk!
-    await desk.db.batch(
-      [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES ('a_local_shadow', 'shadow', 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-          args: [now],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-                VALUES ('s_shadow', 'a_local_shadow', 's_shadow', 'claude', 'headless', 'acp', '/tmp', 'online', ?)`,
-          args: [now],
-        },
-      ],
-      "write",
-    );
+    await seedTestIdentity(desk.db, {
+      agentId: "a_local_shadow", name: "shadow", owner: "owner", role: "agent", tier: "agent",
+      metadataJson: '{"kind":"local.agent","project":"default"}',
+      updatedAt: now,
+    });
+    await seedTestRuntime(desk.db, {
+      runtimeId: "s_shadow", agentId: "a_local_shadow", sessionId: "s_shadow",
+      harness: "claude", mode: "headless", backend: "acp", cwd: "/tmp", status: "online", updatedAt: now,
+    });
     const noFallback = await deskDispatch(
       new Request(
         "http://127.0.0.1/api/v1/agent-sessions/s_shadow/history?agentId=a_local_shadow&expectedSessionId=s_shadow&node=host",
@@ -745,7 +724,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
     // 7. Runtime rollover fails closed 409 at prompt/interrupt effect time, AND a runtime lookup miss
     //    (deleted runtime_descriptors row) refuses reads AND HITL with 409 (NO synthesized evidence)!
     await host.db.execute(
-      "UPDATE runtime_descriptors SET runtime_id = 'rt_live_2' WHERE agent_id = 'a_live'",
+      "UPDATE core_shared_runtime_status_v1 SET runtime_id = 'rt_live_2' WHERE agent_id = 'a_live'",
     );
     const stalePeerAuth: PeerHomeAuthorizedContext = {
       peerNode: "desk",
@@ -793,7 +772,7 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
     expect(rolledInterruptRes.status).toBe(409);
 
     // Runtime witness lookup miss (`runtime_id = ''` or deleted row) MUST refuse (409/404), never synthesize sessionId!
-    await host.db.execute("UPDATE runtime_descriptors SET runtime_id = '' WHERE agent_id = 'a_live'");
+    await host.db.execute("UPDATE core_shared_runtime_status_v1 SET runtime_id = '' WHERE agent_id = 'a_live'");
     await expect(
       desk.manager.callRpc("host", PEER_SESSION_RPC_METHODS.acpRequestsList, {
         caller: deskCaller,
@@ -801,7 +780,8 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
         sessionId: "s_live",
       }),
     ).rejects.toMatchObject({ code: "runtime_unavailable", status: 409 });
-    await host.db.execute("DELETE FROM runtime_descriptors WHERE agent_id = 'a_live'");
+    await host.db.execute("DELETE FROM core_shared_runtime_status_v1 WHERE agent_id = 'a_live'");
+    await host.db.execute("DELETE FROM core_shared_sessions_v1 WHERE agent_id = 'a_live'");
     await expect(
       desk.manager.callRpc("host", PEER_SESSION_RPC_METHODS.acpRequestsList, {
         caller: deskCaller,
@@ -811,11 +791,9 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
     ).rejects.toMatchObject({ status: 404 });
 
     // Restore runtime row, open live SSE stream, and verify removing the link aborts it immediately.
-    await host.db.execute({
-      sql: `INSERT INTO runtime_descriptors
-            (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-            VALUES ('rt_live_1', 'a_live', 's_live', 'claude', 'headless', 'acp', '/work', 'online', ?)`,
-      args: [now],
+    await seedTestRuntime(host.db, {
+      runtimeId: "rt_live_1", agentId: "a_live", sessionId: "s_live",
+      harness: "claude", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: now,
     });
     const sseRes = await proxyRemoteSessionEvents(desk.manager, remoteTarget, deskCaller, {});
     expect(sseRes.status).toBe(200);
@@ -836,22 +814,15 @@ describe("Gateway two-node peer session proxy + HITL forwarding", () => {
     const now = Date.now();
 
     const seedAgent = async (db: Client, agentName: string) => {
-      await db.batch(
-        [
-          {
-            sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                  VALUES ('a_shared', ?, 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
-            args: [agentName, now],
-          },
-          {
-            sql: `INSERT INTO runtime_descriptors
-                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-                  VALUES ('s_shared', 'a_shared', 's_shared', 'claude', 'headless', 'acp', '/work', 'online', ?)`,
-            args: [now],
-          },
-        ],
-        "write",
-      );
+      await seedTestIdentity(db, {
+        agentId: "a_shared", name: agentName, owner: "owner", role: "agent", tier: "agent",
+        metadataJson: '{"kind":"local.agent","project":"default"}',
+        updatedAt: now,
+      });
+      await seedTestRuntime(db, {
+        runtimeId: "s_shared", agentId: "a_shared", sessionId: "s_shared",
+        harness: "claude", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: now,
+      });
     };
 
     await seedAgent(desk.db, "shared-local");

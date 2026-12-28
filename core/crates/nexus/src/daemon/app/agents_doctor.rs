@@ -293,6 +293,7 @@ impl AppState {
                                     .detect_quota_exhausted(&contents)
                             }
                             "codex" => nexus_pty::detect_codex_quota_screen(&contents),
+                            "opencode" => nexus_pty::detect_opencode_quota_screen(&contents),
                             _ => None,
                         };
                         if let Some(hit) = &live_quota_hit {
@@ -705,5 +706,58 @@ impl AppState {
         }
 
         false
+    }
+
+    /// Evaluate agent health and emit `live.agent_health` frames only for sessions whose health
+    /// state changed since the last publication.
+    pub async fn publish_agent_health_snapshot(&self, name: Option<String>) {
+        let full_scan = name.is_none();
+        let Ok(resp) = self
+            .agents_doctor(AgentsDoctorRequest {
+                name,
+                include_stopped: false,
+            })
+            .await
+        else {
+            return;
+        };
+        let mut active_sessions = std::collections::HashSet::with_capacity(resp.agents.len());
+        for entry in resp.agents {
+            let aid = (!entry.agent_id.is_empty()).then(|| entry.agent_id.clone());
+            let sid = entry.session_id.clone();
+            active_sessions.insert(sid.clone());
+            if let Ok(mut payload) = serde_json::to_value(&entry) {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("checkedAtMs".to_string(), serde_json::json!(resp.checked_at_ms));
+                }
+                self.core_events
+                    .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);
+            }
+        }
+        if full_scan {
+            self.core_events
+                .retain_agent_health_sessions(&active_sessions, resp.checked_at_ms);
+        }
+    }
+
+    /// Spawn the single event-driven background task that refreshes `live.agent_health` when
+    /// agent status, queue, or lifecycle state changes (zero idle timers).
+    pub fn ensure_agent_health_watcher(&self) {
+        if !self.core_events.claim_health_watcher() {
+            return;
+        }
+        let state = self.clone();
+        let notify = self.core_events.health_refresh_notifier();
+        tokio::spawn(async move {
+            loop {
+                notify.notified().await;
+                // Coalesce bursts of status/queue events into one doctor pass.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                if state.core_events.subscriber_count() == 0 {
+                    continue;
+                }
+                state.publish_agent_health_snapshot(None).await;
+            }
+        });
     }
 }

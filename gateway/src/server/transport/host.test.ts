@@ -132,7 +132,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       expect(childEnv).toEqual(expectedEnv);
     }
     unsubscribeLogs();
-    expect(capturedLogs.map((row) => String(row.msg)).join("\n")).not.toContain("super-secret");
+    expect(capturedLogs.map((row) => JSON.stringify(row)).join("\n")).not.toContain("super-secret");
     await host.stop();
     db.close();
   });

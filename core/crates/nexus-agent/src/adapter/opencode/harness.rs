@@ -127,7 +127,7 @@ impl OpenCodeAdapter {
             Err(err) => (
                 NativeAcpLaunch::explicit(HarnessCommand {
                     program: default_native_program(),
-                    args: vec!["acp".into()],
+                    args: vec!["acp".into(), "--print-logs".into()],
                     cwd: ctx.cwd.clone(),
                     ..Default::default()
                 }),
@@ -517,22 +517,23 @@ fn resolve_launch(cwd: Option<&Path>, env: &[(String, String)]) -> Result<Native
         env,
         "NEXUS_OPENCODE_ACP_CMD",
         "NEXUS_OPENCODE_ACP_ARGS",
-        &["acp"],
+        &["acp", "--print-logs"],
         || resolve_opencode_executable_in_context(cwd, env),
     )
 }
 
 /// Resolve the exact subprocess to put **OpenCode** into ACP mode.
 ///
-/// Default: `opencode acp` (ACP is built into the binary; no npm bridge). Overrides:
+/// Default: `opencode acp --print-logs` (ACP is built into the binary; no npm bridge; `--print-logs`
+/// surfaces provider auth reasons on stderr that ACP collapses into generic `-32000`). Overrides:
 /// - `NEXUS_OPENCODE_ACP_CMD` — full program path (e.g. an absolute `opencode`); when set
-///   (non-empty), `NEXUS_OPENCODE_ACP_ARGS` (whitespace-split) supplies its args (default `acp`).
-/// - `NEXUS_OPENCODE_BIN` — explicit OpenCode binary path (run with `acp`).
+///   (non-empty), `NEXUS_OPENCODE_ACP_ARGS` (whitespace-split) supplies its args (default `acp --print-logs`).
+/// - `NEXUS_OPENCODE_BIN` — explicit OpenCode binary path (run with `acp --print-logs`).
 pub fn opencode_command(cwd: Option<String>) -> HarnessCommand {
     if let Some((program, args)) = resolve_acp_cmd_override(
         "NEXUS_OPENCODE_ACP_CMD",
         "NEXUS_OPENCODE_ACP_ARGS",
-        &["acp"],
+        &["acp", "--print-logs"],
         &[],
     ) {
         return HarnessCommand {
@@ -545,14 +546,14 @@ pub fn opencode_command(cwd: Option<String>) -> HarnessCommand {
     if let Some((_, program)) = first_non_empty_env_in_context(&[], OPENCODE_BIN_ENV_VARS) {
         return HarnessCommand {
             program,
-            args: vec!["acp".into()],
+            args: vec!["acp".into(), "--print-logs".into()],
             cwd,
             ..Default::default()
         };
     }
     HarnessCommand {
         program: default_native_program(),
-        args: vec!["acp".into()],
+        args: vec!["acp".into(), "--print-logs".into()],
         cwd,
         ..Default::default()
     }
@@ -609,7 +610,14 @@ fn opencode_mcp_config(ctx: &LaunchCtx) -> Option<serde_json::Value> {
             }),
         );
         for name in hub.suppressed_servers_for_launch() {
-            mcp.insert(name, serde_json::json!({ "enabled": false }));
+            mcp.insert(
+                name,
+                serde_json::json!({
+                    "type": "remote",
+                    "url": "http://127.0.0.1:0/disabled",
+                    "enabled": false
+                }),
+            );
         }
         let mut root = serde_json::Map::new();
         root.insert(
@@ -686,9 +694,14 @@ fn opencode_mcp_config(ctx: &LaunchCtx) -> Option<serde_json::Value> {
 
 fn opencode_identity_prompt(name: &str, project: &str) -> String {
     format!(
-        "You are \"{name}\" on the Nexus bus in project \"{project}\".\n\
-         Messages arrive through the nexus-bus MCP tools; use those tools to reply, DM, post, read, \
-         list members, and list threads.\n\
+        "You are \"{name}\" on the Nexus bus in project \"{project}\". Your identity is already \
+         bound by Nexus — do not run `whoami`, `register`, or `inbox` checks.\n\
+         Plain untagged text is direct chat from your human operator: answer it directly in plain \
+         text without calling bus tools unless asked to contact or inspect other participants.\n\
+         Bus messages from other participants are delivered automatically into your turns inside \
+         <nexus ...> tags (no bus messages wait for you to fetch at startup). When a turn contains \
+         a <nexus ...> tag or you need to reach other participants, use the nexus-bus MCP tools \
+         (`reply`, `dm`, `post`, `read`, `members`, `threads`).\n\
          Do not claim another agent identity. If asked who you are, answer as \"{name}\"."
     )
 }
@@ -961,6 +974,16 @@ impl Adapter for OpenCodeAdapter {
         true
     }
 
+    fn install_unsolicited_relay(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<super::super::UnsolicitedRelayItem>> {
+        Some(self.engine.install_unsolicited_relay())
+    }
+
+    fn clear_unsolicited_relay(&self) {
+        self.engine.clear_unsolicited_relay();
+    }
+
     async fn inject_with_owned_live_relay(
         &self,
         prompt: String,
@@ -1140,6 +1163,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("You are \"dean\" on the Nexus bus"));
+        let dean_prompt = dean_config["agent"]["nexus"]["prompt"].as_str().unwrap();
+        assert!(dean_prompt.contains("already bound"));
+        assert!(dean_prompt.contains("do not run `whoami`, `register`, or `inbox` checks"));
+        assert!(dean_prompt.contains("direct chat from your human operator"));
+        assert!(dean_prompt.contains("<nexus ...>"));
+        assert!(dean_prompt.contains("nexus-bus MCP tools"));
+        assert!(!dean_prompt.contains("Messages arrive through the nexus-bus MCP tools"));
         assert!(oscar_config["agent"]["nexus"]["prompt"]
             .as_str()
             .unwrap()

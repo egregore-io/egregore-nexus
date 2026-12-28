@@ -24,15 +24,15 @@ pub(super) struct Dispatch {
     fence: u64,
     mode: Correlation,
     digest: Option<String>,
+    /// Trimmed text kept in memory only for raw-request delivery matching. Never logged.
+    needle: Option<String>,
     pub(super) command: String,
     attempt: i64,
     store: Weak<Store>,
 }
 
-// Same line-preserving normalization as nexus-proxy. Never log either side of this comparison.
-fn fingerprint(text: &str) -> Option<String> {
-    let normalized = text
-        .split(['\r', '\n'])
+fn normalize_text(text: &str) -> String {
+    text.split(['\r', '\n'])
         .map(|line| {
             line.split([' ', '\t', '\u{a0}'])
                 .filter(|word| !word.is_empty())
@@ -41,8 +41,158 @@ fn fingerprint(text: &str) -> Option<String> {
         })
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+}
+
+// Same line-preserving normalization as nexus-proxy. Never log either side of this comparison.
+pub(super) fn fingerprint(text: &str) -> Option<String> {
+    let normalized = normalize_text(text);
     (!normalized.is_empty()).then(|| format!("{:x}", Sha256::digest(normalized.as_bytes())))
+}
+
+/// Minimum normalized length for substring matching inside a user message turn.
+/// Shorter prompts (`"ok"`, `"yes"`, `"1"`) must match the entire latest user message or a
+/// standalone line inside it so unrelated prose/tool schemas never false-confirm delivery.
+const SHORT_NEEDLE_EXACT_THRESHOLD: usize = 16;
+
+fn flatten_json_text(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    parts.push(s.to_string());
+                } else if let Some(obj) = item.as_object() {
+                    if let Some(t) = obj
+                        .get("text")
+                        .or_else(|| obj.get("input_text"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        serde_json::Value::Object(obj) => obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Extract ONLY the latest user-role message text from a JSON model request payload
+/// (Anthropic `/v1/messages`, OpenAI Chat `/chat/completions`, OpenAI Responses `/responses`,
+/// Google `:generateContent`, or generic `{prompt|message|text}` test payloads).
+/// Never inspects `system`, `instructions`, `tools`, JSON keys, or prior turns.
+fn extract_latest_user_message_text(val: &serde_json::Value) -> Option<String> {
+    let obj = val.as_object()?;
+    if let Some(msgs) = obj.get("messages").and_then(serde_json::Value::as_array) {
+        let last_user = msgs
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("user"))?;
+        let text = last_user.get("content").map(flatten_json_text).unwrap_or_default();
+        return (!text.trim().is_empty()).then_some(text);
+    }
+    if let Some(input) = obj.get("input") {
+        if let Some(s) = input.as_str() {
+            return (!s.trim().is_empty()).then(|| s.to_string());
+        }
+        if let Some(items) = input.as_array() {
+            let last_user = items.iter().rev().find(|item| {
+                let role = item.get("role").and_then(serde_json::Value::as_str);
+                role == Some("user")
+                    || (role.is_none()
+                        && item
+                            .get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|t| t == "input_text"))
+            })?;
+            let text = last_user
+                .get("content")
+                .map(flatten_json_text)
+                .or_else(|| {
+                    last_user
+                        .get("text")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            return (!text.trim().is_empty()).then_some(text);
+        }
+    }
+    let contents = obj
+        .get("contents")
+        .or_else(|| obj.get("request").and_then(|r| r.get("contents")))
+        .and_then(serde_json::Value::as_array);
+    if let Some(items) = contents {
+        let last_user = items.iter().rev().find(|item| {
+            item.get("role")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|r| r == "user")
+        })?;
+        let text = last_user.get("parts").map(flatten_json_text).unwrap_or_default();
+        return (!text.trim().is_empty()).then_some(text);
+    }
+    for key in ["prompt", "message", "text"] {
+        if let Some(s) = obj.get(key).and_then(serde_json::Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn normalized_text_matches_needle(norm_haystack: &str, norm_needle: &str) -> bool {
+    if norm_needle.is_empty() || norm_haystack.is_empty() {
+        return false;
+    }
+    if norm_haystack == norm_needle {
+        return true;
+    }
+    if norm_needle.len() < SHORT_NEEDLE_EXACT_THRESHOLD {
+        // Short prompts (`"ok"`, `"yes"`, `"1"`) must match the whole latest user message or a
+        // standalone line inside it, never an incidental substring.
+        return norm_haystack.lines().any(|line| line.trim() == norm_needle);
+    }
+    norm_haystack.contains(norm_needle)
+}
+
+/// Check whether `needle` appears as the latest user message in a model request body.
+/// Never logs either side.
+pub(crate) fn request_contains_text(body: &[u8], needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() || body.is_empty() {
+        return false;
+    }
+    let norm_needle = normalize_text(trimmed);
+    if norm_needle.is_empty() {
+        return false;
+    }
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+        let Some(latest_user) = extract_latest_user_message_text(&val) else {
+            return false;
+        };
+        let norm_user = normalize_text(&latest_user);
+        return normalized_text_matches_needle(&norm_user, &norm_needle);
+    }
+
+    // If the bytes begin like a JSON document that is still streaming / incomplete, wait until
+    // the full JSON arrives rather than scanning raw JSON keys/system prompts.
+    let first_non_ws = body.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if matches!(first_non_ws, Some(b'{') | Some(b'[')) {
+        return false;
+    }
+
+    let text = String::from_utf8_lossy(body);
+    let norm_body = normalize_text(&text);
+    normalized_text_matches_needle(&norm_body, &norm_needle)
 }
 
 impl Dispatch {
@@ -114,14 +264,29 @@ impl DeliveryConfirmationTracker {
             digest: (mode != Correlation::ExplicitOnly)
                 .then(|| fingerprint(text))
                 .flatten(),
+            needle: (mode != Correlation::ExplicitOnly)
+                .then(|| {
+                    let t = text.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                })
+                .flatten(),
             command: command.clone(),
             attempt: *attempt,
             store: Arc::downgrade(&state.store),
         };
-        tracing::info!(target:"nexus::delivery", event="delivery.dispatch.accepted", trace_id=%command,
-            session_id=session,client_message_id=id,?mode,attempt=*attempt,"operator prompt handed to harness");
         {
             let mut pending = self.dispatches.lock().unwrap_or_else(|e| e.into_inner());
+            // Registered once before typing and once when the harness took it over.
+            let event = if pending
+                .iter()
+                .any(|d| d.command == *command && d.attempt == *attempt)
+            {
+                "delivery.dispatch.accepted"
+            } else {
+                "delivery.dispatch.expected"
+            };
+            tracing::info!(target:"nexus::delivery", event, trace_id=%command,
+                session_id=session,client_message_id=id,?mode,attempt=*attempt,"operator prompt dispatch");
             if !self.was_confirmed(session, id) {
                 pending.retain(|d| !(d.session == session && d.id == id));
                 if pending.len() >= super::MAX_CONFIRMED_DEDUPE {
@@ -144,9 +309,7 @@ impl DeliveryConfirmationTracker {
     }
 
     pub(crate) fn was_confirmed(&self, session: &str, id: &str) -> bool {
-        self.confirmed_keys
-            .lock()
-            .is_ok_and(|set| set.contains(&format!("{session}\0{id}")))
+        self.confirmed_source(session, id).is_some()
     }
 
     // One sighting can retire at most one dispatch, even when consecutive
@@ -203,6 +366,15 @@ impl DeliveryConfirmationTracker {
             .and_then(|row| row.name)
             .unwrap_or_else(|| session.to_owned());
         let fence = state.stop_fence().epoch(session);
+        // The harness repeats its last input with every request of a turn. Only a sighting of a
+        // new input may confirm a message.
+        let new_input = event.user_text_sha256.as_deref().is_none_or(|digest| {
+            self.sight_typed(
+                session,
+                digest,
+                event.native_position.as_ref().and_then(|at| at.index),
+            )
+        });
         let mut pending = self.dispatches.lock().unwrap_or_else(|e| e.into_inner());
         let before = pending.len();
         pending.retain(|d| {
@@ -219,10 +391,27 @@ impl DeliveryConfirmationTracker {
         let mut candidates = pending.iter().filter(|d| {
             binding.is_some() && d.session == session && d.mode != Correlation::ExplicitOnly
         });
-        // A queued Claude prompt has no ordering guarantee. Infer only when unambiguous.
-        let head = candidates
+        // A queued Claude prompt has no ordering guarantee, but its words say which one it is:
+        // the oldest message with exactly these. Without a position in the conversation a second
+        // message with the same words looks like the first one repeated: then only a lone one
+        // is certain.
+        let has_position = event
+            .native_position
+            .as_ref()
+            .is_some_and(|at| at.index.is_some());
+        let mut same_words = pending.iter().filter(|d| {
+            d.mode == Correlation::SingleClaude
+                && new_input
+                && d.matches(event, binding.as_deref(), fence)
+        });
+        let head = same_words
             .next()
-            .filter(|d| d.mode == Correlation::Fifo || candidates.next().is_none());
+            .filter(|_| has_position || same_words.next().is_none())
+            .or_else(|| {
+                candidates
+                    .next()
+                    .filter(|d| d.mode == Correlation::Fifo || candidates.next().is_none())
+            });
         let trace = event
             .trace_id
             .as_deref()
@@ -238,7 +427,7 @@ impl DeliveryConfirmationTracker {
             }
         }
         let resolved = explicit.or_else(|| {
-            head.filter(|d| d.matches(event, binding.as_deref(), fence))
+            head.filter(|d| new_input && d.matches(event, binding.as_deref(), fence))
                 .filter(|_| {
                     event
                         .ts
@@ -259,5 +448,121 @@ impl DeliveryConfirmationTracker {
             outcome, match_kind, duration_ms,
             "matched proxy input against dispatch head");
         resolved.map(str::to_owned)
+    }
+
+    /// Match raw request body bytes against the unambiguous head pending dispatch for `session`
+    /// by checking whether the dispatched message text appears in the request.
+    pub(crate) async fn match_request_body_text(
+        &self,
+        state: &AppState,
+        session: &str,
+        body: &[u8],
+        ts: i64,
+    ) -> Option<String> {
+        if body.is_empty() {
+            return None;
+        }
+        let rx = self
+            .accepting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session)
+            .cloned();
+        if let Some(mut rx) = rx {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(100), rx.changed()).await;
+        }
+        let binding = DaemonState::new(&state.store)
+            .runtime_binding_epoch(session)
+            .await
+            .ok();
+        let fence = state.stop_fence().epoch(session);
+        let mut pending = self.dispatches.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|d| {
+            d.session != session
+                || (d.fence == fence
+                    && binding
+                        .as_ref()
+                        .is_none_or(|b| d.binding.as_ref() == Some(b))
+                    && !self.was_confirmed(session, &d.id))
+        });
+        let mut candidates = pending.iter().filter(|d| {
+            binding.is_some() && d.session == session && d.mode != Correlation::ExplicitOnly
+        });
+        let head = candidates
+            .next()
+            .filter(|d| d.mode == Correlation::Fifo || candidates.next().is_none())?;
+        if head.fence != fence || head.binding != binding || ts < head.written {
+            return None;
+        }
+        let needle = head.needle.as_deref()?;
+        if !request_contains_text(body, needle) {
+            return None;
+        }
+        if !self.reserve_sighting(session, ts) {
+            return None;
+        }
+        Some(head.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_contains_text;
+    use serde_json::json;
+
+    #[test]
+    fn short_prompts_never_false_confirm_against_system_tools_or_prose() {
+        let req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "max_tokens": 1024,
+            "system": "Always confirm status ok and yes for step 1.",
+            "tools": [{ "name": "confirm_ok", "description": "Returns yes or 1" }],
+            "messages": [
+                { "role": "user", "content": "ok" },
+                { "role": "assistant", "content": "yes 1" },
+                { "role": "user", "content": "Please check the workbook yesterday for item 100." }
+            ]
+        }))
+        .unwrap();
+
+        assert!(!request_contains_text(&req, "ok"));
+        assert!(!request_contains_text(&req, "yes"));
+        assert!(!request_contains_text(&req, "1"));
+
+        // Partial JSON streaming chunk must wait instead of raw-scanning system prompt.
+        assert!(!request_contains_text(br#"{"system":"ok yes 1","messages":["#, "ok"));
+    }
+
+    #[test]
+    fn short_prompts_confirm_when_they_are_the_latest_user_turn() {
+        let anthropic = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-20250514",
+            "messages": [
+                { "role": "user", "content": "Earlier message" },
+                { "role": "assistant", "content": "Proceed?" },
+                { "role": "user", "content": [{ "type": "text", "text": "yes" }] }
+            ]
+        }))
+        .unwrap();
+        assert!(request_contains_text(&anthropic, "yes"));
+        assert!(!request_contains_text(&anthropic, "ok"));
+
+        let openai_responses = serde_json::to_vec(&json!({
+            "instructions": "ok yes 1",
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "1" }] }
+            ]
+        }))
+        .unwrap();
+        assert!(request_contains_text(&openai_responses, "1"));
+        assert!(!request_contains_text(&openai_responses, "ok"));
+
+        let google = serde_json::to_vec(&json!({
+            "contents": [
+                { "role": "user", "parts": [{ "text": "ok" }] }
+            ]
+        }))
+        .unwrap();
+        assert!(request_contains_text(&google, "ok"));
     }
 }

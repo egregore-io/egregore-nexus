@@ -306,6 +306,118 @@ impl<'a> AgentSessionMessages<'a> {
         }
     }
 
+    /// Return a page of turns for `session_id`, newest first, with an opaque cursor
+    /// `(started_at, first_stream_event_id, turn_id)` and `has_more` indicator.
+    pub async fn turns_page_for_session(
+        &self,
+        session_id: &SessionId,
+        before: Option<(i64, i64, &str)>,
+        limit_turns: i64,
+    ) -> Result<(Vec<AgentSessionTurnRow>, bool), NexusError> {
+        if limit_turns <= 0 {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = limit_turns.saturating_add(1);
+        let mut rows = if let Some((b_started, b_first_event, b_id)) = before {
+            self.store
+                .conn
+                .query(
+                    &format!(
+                        "{SELECT_TURN} WHERE session_id = ?1 \
+                         AND (started_at < ?2 \
+                              OR (started_at = ?2 AND first_stream_event_id < ?3) \
+                              OR (started_at = ?2 AND first_stream_event_id = ?3 AND id < ?4)) \
+                         ORDER BY started_at DESC, first_stream_event_id DESC, id DESC LIMIT ?5"
+                    ),
+                    params![
+                        session_id.0.clone(),
+                        b_started,
+                        b_first_event,
+                        b_id.to_string(),
+                        fetch_limit
+                    ],
+                )
+                .await
+                .map_err(store_err)?
+        } else {
+            self.store
+                .conn
+                .query(
+                    &format!(
+                        "{SELECT_TURN} WHERE session_id = ?1 \
+                         ORDER BY started_at DESC, first_stream_event_id DESC, id DESC LIMIT ?2"
+                    ),
+                    params![session_id.0.clone(), fetch_limit],
+                )
+                .await
+                .map_err(store_err)?
+        };
+
+        let mut turns = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            turns.push(row_to_turn(&row)?);
+        }
+        let has_more = turns.len() as i64 > limit_turns;
+        if has_more {
+            turns.truncate(limit_turns as usize);
+        }
+        Ok((turns, has_more))
+    }
+
+    /// Return all materialized messages belonging to `turn_ids`, ordered by `turn_id` and `ordinal`.
+    pub async fn messages_for_turns(
+        &self,
+        turn_ids: &[String],
+    ) -> Result<Vec<AgentSessionMessageRow>, NexusError> {
+        if turn_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders: String = (1..=turn_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "{SELECT_MESSAGE} WHERE turn_id IN ({placeholders}) \
+             ORDER BY turn_id ASC, ordinal ASC, created_at ASC"
+        );
+        let values: Vec<libsql::Value> = turn_ids
+            .iter()
+            .map(|id| libsql::Value::Text(id.clone()))
+            .collect();
+        let mut rows = self
+            .store
+            .conn
+            .query(&sql, libsql::params_from_iter(values))
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(row_to_message(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Return one materialized message by its `id` scoped to `session_id`.
+    pub async fn message_by_id(
+        &self,
+        session_id: &SessionId,
+        message_id: &str,
+    ) -> Result<Option<AgentSessionMessageRow>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                &format!("{SELECT_MESSAGE} WHERE session_id = ?1 AND id = ?2"),
+                params![session_id.0.clone(), message_id.to_string()],
+            )
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(row_to_message(&row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Return the last materialized raw stream event id for a session.
     pub async fn cursor_for_session(
         &self,

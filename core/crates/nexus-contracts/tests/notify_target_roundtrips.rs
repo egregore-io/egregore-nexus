@@ -49,6 +49,7 @@ fn explicit_notify_targets_round_trip_without_fanout_controls() {
         source: Some("watchdog".into()),
         body: "checkpoint failed".into(),
         idempotency_key: Some("gate:42".into()),
+        quiet: false,
     };
     let json = serde_json::to_value(&request).unwrap();
     assert_eq!(json["source"], "watchdog");

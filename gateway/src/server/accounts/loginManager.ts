@@ -20,6 +20,7 @@ import type { Client } from "@libsql/client";
 import { GatewayError, ValidationError } from "@server/api/http";
 import { gatewayChangeBus } from "@server/store/changeBus";
 import type { AccountsProviderPort, AccountView, PreparedLogin } from "./provider";
+import { buildOpenCodeSpawnSpec, resolveOpenCodeBinary } from "./opencodeKeys";
 
 export type LoginHarness = "claude" | "codex" | "antigravity" | "opencode" | "hermes";
 export type LoginMode = "browser" | "device_code" | "terminal";
@@ -100,8 +101,8 @@ const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = [
     label: "OpenCode",
     binEnv: "NEXUS_ACCOUNTS_OPENCODE_BIN",
     defaultBin: "opencode",
-    modes: ["terminal"],
-    defaultMode: "terminal",
+    modes: ["device_code", "terminal"],
+    defaultMode: "device_code",
   },
   {
     harness: "hermes",
@@ -234,25 +235,107 @@ export function stripAnsiEscapeCodes(text: string): string {
   return text.replace(ANSI_ESCAPE_RE, "");
 }
 
-export function extractSafeSignInUrl(text: string): string | null {
+const URL_WRAPPER_CHAR_RE = /^[()[\]<>"',;.]$/;
+
+function trimSignInUrlToken(raw: string): string {
+  let s = raw;
+  for (;;) {
+    const before = s;
+    if (s.startsWith('\\"') || s.startsWith('^"')) {
+      s = s.slice(2);
+    } else if (s.length > 0 && URL_WRAPPER_CHAR_RE.test(s[0]!)) {
+      s = s.slice(1);
+    }
+    if (s.endsWith('\\"') || s.endsWith('^"')) {
+      s = s.slice(0, -2);
+    } else if (s.length > 0 && URL_WRAPPER_CHAR_RE.test(s[s.length - 1]!)) {
+      s = s.slice(0, -1);
+    }
+    if (s === before) break;
+  }
+  return s;
+}
+
+function normalizeCmdUrlEscapes(raw: string): string {
+  // Pass 1: unescape cmd.exe caret-escaped URL/shell metacharacters (^&, ^%, ^=, ^(, ^)).
+  const caretClean = raw.replace(/\^([&%=()])/g, "$1");
+  // Pass 2: collapse cmd.exe doubled percent escapes (%%HH where HH are ASCII hex digits -> %HH).
+  return caretClean.replace(/%%([0-9A-Fa-f]{2})/g, "%$1");
+}
+
+function percentDecodeOnce(input: string): string {
+  return input.replace(/%([0-9A-Fa-f]{2})/g, (_m, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
+
+function hasExplicitDefaultPort(raw: string, protocol: string): boolean {
+  const sep = raw.indexOf("://");
+  if (sep < 0) return false;
+  const authority = raw.slice(sep + 3).split(/[/?#]/, 1)[0] ?? "";
+  if (protocol === "http:") return authority.endsWith(":80");
+  if (protocol === "https:") return authority.endsWith(":443");
+  return false;
+}
+
+function isLoopbackCallbackUrl(raw: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (parsed.username || parsed.password) return false;
+  const hasValidPort =
+    parsed.port !== ""
+      ? Number.parseInt(parsed.port, 10) >= 1 && Number.parseInt(parsed.port, 10) <= 65535
+      : hasExplicitDefaultPort(raw, parsed.protocol);
+  if (!hasValidPort) return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+function hasLocalhostRedirectUri(parsed: URL): boolean {
+  const values = parsed.searchParams.getAll("redirect_uri");
+  if (values.length === 0) return false;
+  return values.every((val) => isLoopbackCallbackUrl(val));
+}
+
+export function extractSafeSignInUrl(text: string, harness?: LoginHarness): string | null {
   const tokens = stripAnsiEscapeCodes(text).split(/\s+/);
   for (const raw of tokens) {
-    const cleaned = raw.replace(/^[()[\]<>"',;.]+|[()[\]<>"',;.]+$/g, "");
+    const cleaned = normalizeCmdUrlEscapes(trimSignInUrlToken(raw));
     if (!cleaned.startsWith("https://") || cleaned.length <= "https://a.b".length) {
       continue;
     }
-    if (cleaned.length > 2048 || /[\x00-\x1f\x7f]/.test(cleaned)) {
+    if (
+      cleaned.length > 2048 ||
+      cleaned.includes("\\") ||
+      cleaned.includes("^") ||
+      /[\x00-\x1f\x7f]/.test(cleaned)
+    ) {
       continue;
     }
-    const lower = cleaned.toLowerCase();
-    if (FORBIDDEN_URL_PATTERNS.some((pat) => lower.includes(pat))) {
+    const lowerRaw = cleaned.toLowerCase();
+    const decoded1 = percentDecodeOnce(cleaned).toLowerCase();
+    const decoded2 = percentDecodeOnce(decoded1).toLowerCase();
+    if (
+      FORBIDDEN_URL_PATTERNS.some(
+        (pat) => lowerRaw.includes(pat) || decoded1.includes(pat) || decoded2.includes(pat),
+      )
+    ) {
       continue;
     }
+    let parsed: URL;
     try {
-      const parsed = new URL(cleaned);
+      parsed = new URL(cleaned);
       if (parsed.protocol !== "https:" || !parsed.hostname) continue;
-      if (parsed.username || parsed.password) continue;
+      if (parsed.username || parsed.password || parsed.port === "0") continue;
     } catch {
+      continue;
+    }
+    if (harness === "claude" && !hasLocalhostRedirectUri(parsed)) {
       continue;
     }
     return cleaned;
@@ -262,6 +345,15 @@ export function extractSafeSignInUrl(text: string): string | null {
 
 export function extractDeviceCode(text: string): string | null {
   const plain = stripAnsiEscapeCodes(text);
+  // First check explicit device-verification URL query parameters (e.g. OpenCode's
+  // `https://opencode.ai/console/device?user_code=ABCD-EFGH`).
+  const queryMatch = plain.match(/[?&]user_code=([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\b/i);
+  if (queryMatch?.[1]) {
+    const candidate = queryMatch[1].toUpperCase();
+    if (/[A-Z]/.test(candidate)) {
+      return candidate;
+    }
+  }
   const lower = plain.toLowerCase();
   const hasContext = ["code", "enter", "device", "verify", "activation", "one-time"].some((w) =>
     lower.includes(w),
@@ -295,11 +387,38 @@ export function sanitizeLoginError(raw: string): string {
   return redacted.length > 240 ? `${redacted.slice(0, 237)}...` : redacted;
 }
 
-function isExecutableFile(candidate: string): boolean {
+/** Why a vendor sign-in ended without success, in words a person can act on. */
+export function describeSignInEnd(
+  harness: LoginHarness,
+  output: string,
+  code: number | null,
+  signal: NodeJS.Signals | null,
+): string {
+  const label = HARNESS_CATALOG.find((h) => h.harness === harness)?.label ?? harness;
+  const lines = stripAnsiEscapeCodes(output).split(/\r?\n/).map((line) => line.trim());
+  const reported = lines.filter((line) => /^(error|failed)\b/i.test(line)).pop();
+  if (reported && /access_denied/i.test(reported)) {
+    return `The ${label} sign-in was declined in the browser. Start the sign-in again.`;
+  }
+  if (reported && /timed? ?out|deadline exceeded/i.test(reported)) {
+    return `${label} stopped waiting for the browser. Start the sign-in again.`;
+  }
+  const detail =
+    reported?.replace(/^error:\s*/i, "").replace(/\S+@\S+/g, "[address]") ??
+    (signal ? `the program was stopped (${signal})` : `the program ended with code ${code ?? "unknown"}`);
+  return `The ${label} sign-in ended before it was complete: ${detail}. Start the sign-in again.`;
+}
+
+function isExecutableFile(
+  candidate: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
   try {
     const st = fs.statSync(candidate);
     if (!st.isFile()) return false;
-    fs.accessSync(candidate, fs.constants.X_OK);
+    if (platform !== "win32") {
+      fs.accessSync(candidate, fs.constants.X_OK);
+    }
     return true;
   } catch {
     return false;
@@ -309,33 +428,81 @@ function isExecutableFile(candidate: string): boolean {
 export function resolveHarnessBinary(
   harness: LoginHarness,
   env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): string | null {
+  if (harness === "opencode") {
+    return resolveOpenCodeBinary(env, platform);
+  }
   const entry = HARNESS_CATALOG.find((h) => h.harness === harness);
   if (!entry) return null;
-  const override = env[entry.binEnv]?.trim();
+  const override = findEnvValue(env, entry.binEnv, platform)?.trim();
   if (override) {
-    if (path.isAbsolute(override)) {
-      return isExecutableFile(override) ? override : null;
+    const isAbs = platform === "win32" ? path.win32.isAbsolute(override) || path.posix.isAbsolute(override) : path.isAbsolute(override);
+    if (isAbs) {
+      return isExecutableFile(override, platform) ? override : null;
     }
-    return resolveOnPath(override, env);
+    return resolveOnPath(override, env, platform);
   }
-  return resolveOnPath(entry.defaultBin, env);
+  return resolveOnPath(entry.defaultBin, env, platform);
 }
 
-function resolveOnPath(binName: string, env: NodeJS.ProcessEnv): string | null {
-  const pathEnv = env.PATH ?? "";
-  const home = env.HOME ?? os.homedir();
+function findEnvValue(
+  env: NodeJS.ProcessEnv,
+  wanted: string,
+  platform: NodeJS.Platform,
+): string | undefined {
+  if (platform !== "win32") {
+    return env[wanted];
+  }
+  const lower = wanted.toLowerCase();
+  for (const [key, val] of Object.entries(env)) {
+    if (key.toLowerCase() === lower) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function resolveOnPath(
+  binName: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const pathDelim = platform === "win32" ? ";" : ":";
+  const pathEnv = findEnvValue(env, "PATH", platform) ?? "";
+  const home =
+    findEnvValue(env, "HOME", platform) ||
+    findEnvValue(env, "USERPROFILE", platform) ||
+    os.homedir();
   const dirs = [
-    ...pathEnv.split(path.delimiter).filter(Boolean),
+    ...pathEnv
+      .split(pathDelim)
+      .map((s) => (platform === "win32" ? s.trim().replace(/^"+|"+$/g, "") : s))
+      .filter(Boolean),
     path.join(home, ".local", "bin"),
     path.join(home, ".bun", "bin"),
   ];
+  if (platform === "win32") {
+    const appData = findEnvValue(env, "APPDATA", platform)?.trim();
+    if (appData) {
+      dirs.push(path.join(appData, "npm"));
+    }
+  }
   const seen = new Set<string>();
   for (const dir of dirs) {
-    if (seen.has(dir)) continue;
-    seen.add(dir);
+    const dedupeKey = platform === "win32" ? dir.toLowerCase() : dir;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    if (platform === "win32") {
+      for (const ext of ["exe", "cmd", "bat"]) {
+        const withExt = path.join(dir, `${binName}.${ext}`);
+        if (isExecutableFile(withExt, platform)) {
+          return withExt;
+        }
+      }
+    }
     const full = path.join(dir, binName);
-    if (isExecutableFile(full)) {
+    if (isExecutableFile(full, platform)) {
       return full;
     }
   }
@@ -437,6 +604,7 @@ export interface AccountLoginManagerOptions {
   ttlMs?: number;
   captureTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
 }
 
 export class AccountLoginManager {
@@ -444,11 +612,13 @@ export class AccountLoginManager {
   private readonly ttlMs: number;
   private readonly captureTimeoutMs: number;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly platform: NodeJS.Platform;
 
   constructor(opts: AccountLoginManagerOptions = {}) {
     this.ttlMs = opts.ttlMs ?? DEFAULT_LOGIN_TTL_MS;
     this.captureTimeoutMs = opts.captureTimeoutMs ?? DEFAULT_CAPTURE_TIMEOUT_MS;
     this.env = opts.env ?? process.env;
+    this.platform = opts.platform ?? process.platform;
   }
 
   async start(
@@ -475,7 +645,7 @@ export class AccountLoginManager {
       throw new GatewayError(503, "installed accounts provider does not support login flows");
     }
 
-    const binPath = resolveHarnessBinary(harness, this.env);
+    const binPath = resolveHarnessBinary(harness, this.env, this.platform);
     if (!binPath) {
       throw new GatewayError(400, `${harness} CLI is not installed on this node`);
     }
@@ -505,7 +675,7 @@ export class AccountLoginManager {
     const expiresAtMs = Date.now() + this.ttlMs;
     const expiresAt = new Date(expiresAtMs).toISOString();
 
-    if (harness === "opencode" || harness === "hermes") {
+    if (harness === "hermes") {
       const cliSubcommand = provider.getCliSubcommand?.()?.trim() ?? "";
       if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(cliSubcommand)) {
         throw new GatewayError(
@@ -535,8 +705,9 @@ export class AccountLoginManager {
       return { ok: true, ...this.toSnapshot(session) };
     }
 
-    // Headed browser or device_code flow for claude, codex, antigravity.
-    const wantDeviceCode = harness === "codex" && Boolean(req.preferDeviceCode);
+    // Headed browser or device_code flow for claude, codex, antigravity, and opencode.
+    const wantDeviceCode =
+      harness === "opencode" || (harness === "codex" && Boolean(req.preferDeviceCode));
     try {
       const launched = await this.launchVendorFlowWithFallback(
         provider,
@@ -602,6 +773,7 @@ export class AccountLoginManager {
     if (session.state === "pending") {
       this.clearTtlTimer(session);
       session.state = "cancelled";
+      session.error = "The sign-in was cancelled.";
       session.finishedAtMs = Date.now();
       this.terminateChild(session);
       this.cleanupShimDir(session);
@@ -610,6 +782,21 @@ export class AccountLoginManager {
       }
     }
     return this.toSnapshot(session);
+  }
+
+  isSigningIn(accountId: string): boolean {
+    this.pruneExpiredTerminalSessions();
+    const now = Date.now();
+    for (const session of this.sessions.values()) {
+      if (
+        session.accountId === accountId &&
+        session.state === "pending" &&
+        now < session.expiresAtMs
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   async disposeAll(): Promise<void> {
@@ -672,7 +859,9 @@ export class AccountLoginManager {
         ? ["auth", "login"]
         : harness === "codex"
           ? ["login", "--device-auth"]
-          : ["login"];
+          : harness === "opencode"
+            ? ["auth", "login", "opencode", "--method", "device", "--standalone"]
+            : ["login"];
     const mode: LoginMode = wantDeviceCode ? "device_code" : "browser";
     return this.spawnAndCaptureVendorFlow(
       provider,
@@ -698,9 +887,8 @@ export class AccountLoginManager {
     expiresAtMs: number,
     expiresAt: string,
   ): Promise<InternalLoginSession> {
-    const shimDir = this.createBrowserCaptureShim();
+    const { shimDir, captureScript } = createBrowserCaptureShim(this.platform);
     const capturedUrlFile = path.join(shimDir, "captured-url.txt");
-    const captureScript = path.join(shimDir, "capture-browser.sh");
 
     const childEnv = this.buildScrubbedLoginEnv(
       harness,
@@ -725,10 +913,13 @@ export class AccountLoginManager {
       provider,
     };
 
-    const child = spawn(binPath, args, {
+    const spawnSpec = buildOpenCodeSpawnSpec(binPath, args, this.platform);
+    const child = spawn(spawnSpec.command, spawnSpec.spawnArgs, {
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
+      detached: this.platform !== "win32",
+      windowsHide: true,
+      windowsVerbatimArguments: spawnSpec.windowsVerbatimArguments,
     });
     session.child = child;
 
@@ -758,21 +949,29 @@ export class AccountLoginManager {
           try {
             if (fs.existsSync(capturedUrlFile)) {
               const rawFile = fs.readFileSync(capturedUrlFile, "utf8");
-              capturedUrl = extractSafeSignInUrl(rawFile) ?? undefined;
+              if (rawFile.endsWith("\n")) {
+                capturedUrl = extractSafeSignInUrl(rawFile, harness) ?? undefined;
+              }
             }
           } catch {
             // Ignore transient shim read errors.
           }
         }
         if (!capturedUrl) {
-          capturedUrl = extractSafeSignInUrl(outputBuf) ?? undefined;
+          // Only finished lines: the output can arrive cut in the middle of the address.
+          const finished = outputBuf.slice(0, outputBuf.lastIndexOf("\n") + 1);
+          capturedUrl = extractSafeSignInUrl(finished, harness) ?? undefined;
         }
         if (capturedUrl) {
           session.url = capturedUrl;
         }
 
         if (mode === "device_code") {
-          const code = session.userCode ?? extractDeviceCode(outputBuf) ?? undefined;
+          const code =
+            session.userCode ??
+            extractDeviceCode(outputBuf) ??
+            (session.url ? extractDeviceCode(session.url) : null) ??
+            undefined;
           if (code) session.userCode = code;
           if (session.url && session.userCode) {
             settledStart = true;
@@ -805,13 +1004,29 @@ export class AccountLoginManager {
         if (settledStart) return;
         settledStart = true;
         clearStartWatches();
+        let rawCaptured = "";
+        try {
+          if (fs.existsSync(capturedUrlFile)) {
+            rawCaptured = fs.readFileSync(capturedUrlFile, "utf8");
+          }
+        } catch {
+          // Ignore transient read error on timeout.
+        }
+        const sawNonLocalClaudeUrl =
+          harness === "claude" &&
+          (extractSafeSignInUrl(rawCaptured) !== null || extractSafeSignInUrl(outputBuf) !== null);
         session.state = "failed";
         this.terminateChild(session);
         this.cleanupShimDir(session);
+        const secs = Math.round(this.captureTimeoutMs / 1000);
         const detail =
           mode === "device_code"
-            ? `${harness} login did not emit a device sign-in URL and code within ${Math.round(this.captureTimeoutMs / 1000)}s`
-            : `${harness} login did not emit a sign-in URL within ${Math.round(this.captureTimeoutMs / 1000)}s`;
+            ? `${harness} login did not emit a device sign-in URL and code within ${secs}s`
+            : harness === "claude" && sawNonLocalClaudeUrl
+              ? `Claude sign-in did not open a local callback address within ${secs}s (only a manual paste-code link was shown). Start the sign-in again.`
+              : harness === "claude"
+                ? `Claude sign-in did not provide a local callback address within ${secs}s. Start the sign-in again.`
+                : `${harness} login did not emit a sign-in URL within ${secs}s`;
         reject(new GatewayError(502, detail));
       }, this.captureTimeoutMs);
       captureTimer.unref?.();
@@ -856,9 +1071,7 @@ export class AccountLoginManager {
         if (code === 0) {
           void this.completeAfterExit(session);
         } else {
-          const reason = signal
-            ? `${harness} login terminated (${signal})`
-            : `${harness} login did not complete (exit ${code ?? "unknown"})`;
+          const reason = describeSignInEnd(harness, outputBuf, code, signal);
           void this.failPendingSession(session, reason);
         }
       });
@@ -883,7 +1096,7 @@ export class AccountLoginManager {
       gatewayChangeBus.publish("account-roster");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await this.failPendingSession(session, `sign-in verification failed: ${msg}`);
+      await this.failPendingSession(session, msg.replace(/^probe failed: /, ""));
     }
   }
 
@@ -904,7 +1117,7 @@ export class AccountLoginManager {
     if (session.state !== "pending") return;
     this.clearTtlTimer(session);
     session.state = "expired";
-    session.error = "sign-in timed out before completion";
+    session.error = "The sign-in was not finished in time. Start the sign-in again.";
     session.finishedAtMs = Date.now();
     this.terminateChild(session);
     this.cleanupShimDir(session);
@@ -928,82 +1141,20 @@ export class AccountLoginManager {
     }
   }
 
-  private createBrowserCaptureShim(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-login-shim-"));
-    fs.chmodSync(dir, 0o700);
-    const outFile = path.join(dir, "captured-url.txt");
-    const captureScript = path.join(dir, "capture-browser.sh");
-    const scriptBody = `#!/bin/sh\nprintf '%s\\n' "$1" > ${JSON.stringify(outFile)}\nexit 0\n`;
-    fs.writeFileSync(captureScript, scriptBody, { mode: 0o700 });
-    for (const alias of ["xdg-open", "open"]) {
-      const aliasPath = path.join(dir, alias);
-      fs.writeFileSync(
-        aliasPath,
-        `#!/bin/sh\nexec ${JSON.stringify(captureScript)} "$@"\n`,
-        { mode: 0o700 },
-      );
-    }
-    return dir;
-  }
-
   private buildScrubbedLoginEnv(
     harness: LoginHarness,
     prepared: PreparedLogin,
     shimDir: string,
     captureScript: string,
   ): NodeJS.ProcessEnv {
-    const basePath = this.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
-    const hostHome = prepared.hostHome || this.env.HOME || os.homedir();
-    const env: NodeJS.ProcessEnv = {
-      PATH: `${shimDir}${path.delimiter}${basePath}`,
-      HOME: hostHome,
-      BROWSER: captureScript,
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
-    };
-    if (this.env.SSH_AUTH_SOCK) env.SSH_AUTH_SOCK = this.env.SSH_AUTH_SOCK;
-    if (this.env.GIT_CONFIG_GLOBAL) {
-      env.GIT_CONFIG_GLOBAL = this.env.GIT_CONFIG_GLOBAL;
-    } else {
-      const hostGit = path.join(hostHome, ".gitconfig");
-      try {
-        if (fs.statSync(hostGit).isFile()) env.GIT_CONFIG_GLOBAL = hostGit;
-      } catch {
-        // Optional host gitconfig.
-      }
-    }
-    if (this.env.DISPLAY) env.DISPLAY = this.env.DISPLAY;
-    if (this.env.WAYLAND_DISPLAY) env.WAYLAND_DISPLAY = this.env.WAYLAND_DISPLAY;
-    if (harness === "antigravity" && !env.DISPLAY && !env.WAYLAND_DISPLAY) {
-      // Ensure agy chooses localhost OAuth callback mode instead of manual stdin code paste.
-      env.DISPLAY = ":0";
-    }
-    for (const k of prepared.envUnset) {
-      delete env[k];
-    }
-    for (const [k, v] of Object.entries(prepared.envOverrides)) {
-      if (!k.startsWith("NEXUS_")) {
-        env[k] = v;
-      }
-    }
-    if (prepared.account.proxyUrl) {
-      env.HTTPS_PROXY = prepared.account.proxyUrl;
-      env.HTTP_PROXY = prepared.account.proxyUrl;
-      env.ALL_PROXY = prepared.account.proxyUrl;
-      const existingNoProxy = this.env.NO_PROXY ?? this.env.no_proxy ?? "";
-      const parts = existingNoProxy
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      for (const loopback of ["127.0.0.1", "localhost", "::1"]) {
-        if (!parts.some((p) => p.toLowerCase() === loopback)) {
-          parts.push(loopback);
-        }
-      }
-      const noProxy = parts.join(",");
-      env.NO_PROXY = noProxy;
-      env.no_proxy = noProxy;
-    }
-    return env;
+    return buildScrubbedLoginEnv({
+      sourceEnv: this.env,
+      harness,
+      prepared,
+      shimDir,
+      captureScript,
+      platform: this.platform,
+    });
   }
 
   private terminateChild(session: InternalLoginSession): void {
@@ -1011,8 +1162,32 @@ export class AccountLoginManager {
     session.child = undefined;
     if (!child || child.exitCode !== null || child.signalCode !== null) return;
     const pid = child.pid;
+    if (pid && process.platform === "win32") {
+      try {
+        const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          detached: false,
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        killer.on("error", () => {
+          try {
+            child.kill();
+          } catch {
+            // Process already exited.
+          }
+        });
+        killer.unref();
+      } catch {
+        try {
+          child.kill();
+        } catch {
+          // Process already exited.
+        }
+      }
+      return;
+    }
     try {
-      if (pid && process.platform !== "win32") {
+      if (pid) {
         process.kill(-pid, "SIGTERM");
       } else {
         child.kill("SIGTERM");
@@ -1027,7 +1202,7 @@ export class AccountLoginManager {
     const forceKill = setTimeout(() => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       try {
-        if (pid && process.platform !== "win32") {
+        if (pid) {
           process.kill(-pid, "SIGKILL");
         } else {
           child.kill("SIGKILL");
@@ -1082,6 +1257,177 @@ export class AccountLoginManager {
     if (session.error !== undefined) snap.error = session.error;
     return snap;
   }
+}
+
+const WINDOWS_REQUIRED_ENV_KEYS = [
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "ProgramData",
+  "PROGRAMDATA",
+  "WINDIR",
+  "OS",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+] as const;
+
+const XDG_ENV_KEYS = [
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+] as const;
+
+export const WINDOWS_BROWSER_CAPTURE_CMD =
+  "@echo off\r\n" +
+  "setlocal DisableDelayedExpansion\r\n" +
+  'set "OUT=%~dp0captured-url.txt"\r\n' +
+  "setlocal EnableDelayedExpansion\r\n" +
+  'set "LINE=!CMDCMDLINE!"\r\n' +
+  'if defined LINE if not "!LINE:https://=!"=="!LINE!" goto got_cmd\r\n' +
+  "endlocal\r\n" +
+  ":loop\r\n" +
+  'if "%~1"=="" goto done\r\n' +
+  'set "ARG=%~1"\r\n' +
+  "setlocal EnableDelayedExpansion\r\n" +
+  '>> "!OUT!" echo(!ARG!\r\n' +
+  "endlocal\r\n" +
+  "shift\r\n" +
+  "goto loop\r\n" +
+  ":got_cmd\r\n" +
+  'set "LINE=!LINE:^&=&!"\r\n' +
+  '>> "!OUT!" echo(!LINE!\r\n' +
+  "endlocal\r\n" +
+  ":done\r\n" +
+  "exit /b 0\r\n";
+
+export function createBrowserCaptureShim(
+  platform: NodeJS.Platform = process.platform,
+): { shimDir: string; captureScript: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-login-shim-"));
+  if (platform !== "win32") {
+    fs.chmodSync(dir, 0o700);
+  }
+  if (platform === "win32") {
+    const captureScript = path.join(dir, "capture-browser.cmd");
+    fs.writeFileSync(captureScript, WINDOWS_BROWSER_CAPTURE_CMD, { mode: 0o700 });
+    return { shimDir: dir, captureScript };
+  }
+  const outFile = path.join(dir, "captured-url.txt");
+  const captureScript = path.join(dir, "capture-browser.sh");
+  const scriptBody = `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(outFile)}\nexit 0\n`;
+  fs.writeFileSync(captureScript, scriptBody, { mode: 0o700 });
+  for (const alias of ["xdg-open", "open"]) {
+    const aliasPath = path.join(dir, alias);
+    fs.writeFileSync(
+      aliasPath,
+      `#!/bin/sh\nexec ${JSON.stringify(captureScript)} "$@"\n`,
+      { mode: 0o700 },
+    );
+  }
+  return { shimDir: dir, captureScript };
+}
+
+export function buildScrubbedLoginEnv(opts: {
+  sourceEnv: NodeJS.ProcessEnv;
+  harness: LoginHarness;
+  prepared: PreparedLogin;
+  shimDir: string;
+  captureScript: string;
+  platform?: NodeJS.Platform;
+}): NodeJS.ProcessEnv {
+  const { sourceEnv, harness, prepared, shimDir, captureScript } = opts;
+  const platform = opts.platform ?? process.platform;
+  const pathDelim = platform === "win32" ? ";" : ":";
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const basePath =
+    sourceEnv.PATH ??
+    sourceEnv.Path ??
+    (platform === "win32" ? "" : "/usr/local/bin:/usr/bin:/bin");
+  const hostHome =
+    prepared.hostHome || sourceEnv.HOME || sourceEnv.USERPROFILE || os.homedir();
+
+  const env: NodeJS.ProcessEnv = {
+    PATH: basePath ? `${shimDir}${pathDelim}${basePath}` : shimDir,
+    HOME: hostHome,
+    BROWSER: captureScript,
+    AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+  };
+
+  if (platform === "win32") {
+    for (const key of WINDOWS_REQUIRED_ENV_KEYS) {
+      const val = sourceEnv[key];
+      if (val !== undefined && val !== "") {
+        env[key] = val;
+      }
+    }
+    if (!env.USERPROFILE) {
+      env.USERPROFILE = hostHome;
+    }
+  }
+
+  for (const key of XDG_ENV_KEYS) {
+    const val = sourceEnv[key];
+    if (val !== undefined && val !== "") {
+      env[key] = val;
+    }
+  }
+
+  if (sourceEnv.SSH_AUTH_SOCK) env.SSH_AUTH_SOCK = sourceEnv.SSH_AUTH_SOCK;
+  if (sourceEnv.GIT_CONFIG_GLOBAL) {
+    env.GIT_CONFIG_GLOBAL = sourceEnv.GIT_CONFIG_GLOBAL;
+  } else {
+    const hostGit = pathMod.join(hostHome, ".gitconfig");
+    try {
+      if (fs.statSync(hostGit).isFile()) env.GIT_CONFIG_GLOBAL = hostGit;
+    } catch {
+      // Optional host gitconfig.
+    }
+  }
+  if (sourceEnv.DISPLAY) env.DISPLAY = sourceEnv.DISPLAY;
+  if (sourceEnv.WAYLAND_DISPLAY) env.WAYLAND_DISPLAY = sourceEnv.WAYLAND_DISPLAY;
+  if (harness === "antigravity" && !env.DISPLAY && !env.WAYLAND_DISPLAY) {
+    // Ensure agy chooses localhost OAuth callback mode instead of manual stdin code paste.
+    env.DISPLAY = ":0";
+  }
+  for (const k of prepared.envUnset) {
+    delete env[k];
+  }
+  for (const [k, v] of Object.entries(prepared.envOverrides)) {
+    if (!k.startsWith("NEXUS_")) {
+      env[k] = v;
+    }
+  }
+  if (prepared.account.proxyUrl) {
+    env.HTTPS_PROXY = prepared.account.proxyUrl;
+    env.HTTP_PROXY = prepared.account.proxyUrl;
+    env.ALL_PROXY = prepared.account.proxyUrl;
+    const existingNoProxy = sourceEnv.NO_PROXY ?? sourceEnv.no_proxy ?? "";
+    const parts = existingNoProxy
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const loopback of ["127.0.0.1", "localhost", "::1"]) {
+      if (!parts.some((p) => p.toLowerCase() === loopback)) {
+        parts.push(loopback);
+      }
+    }
+    const noProxy = parts.join(",");
+    env.NO_PROXY = noProxy;
+    env.no_proxy = noProxy;
+  }
+  return env;
 }
 
 let defaultLoginManager: AccountLoginManager | undefined;

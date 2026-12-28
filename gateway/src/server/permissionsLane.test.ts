@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import { HookDecisionsClient } from "./hookDecisionsClient.mjs";
+import { createHookDecisionsClient } from "./hookDecisionsClient.mjs";
 import { handleMemberEvents } from "./stream/memberEvents";
 import { GatewayChangeBus } from "./store/changeBus";
 import { restCapabilityRoutes } from "./api/router";
@@ -11,10 +11,10 @@ describe("Consolidated permissions lane (Gateway)", () => {
     const published: string[] = [];
     changeBus.subscribe("permissions", () => published.push("permissions"));
 
-    const client = new HookDecisionsClient({
+    const client = createHookDecisionsClient({
       endpointPath: "/tmp/nonexistent-permissions-lane-test.json",
       onGlobalChange: () => changeBus.publish("permissions"),
-    } as any);
+    });
 
     expect(typeof (client as any).listAllOpen).toBe("function");
     expect(typeof (client as any).subscribeGlobal).toBe("function");

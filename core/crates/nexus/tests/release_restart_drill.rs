@@ -345,6 +345,7 @@ async fn authoritative_idle_read_answers_and_became_idle_event_fires_without_cli
                     revision: 1,
                 }),
                 steer_capability: SteerCapability::None,
+                ..Default::default()
             }
         }
     }

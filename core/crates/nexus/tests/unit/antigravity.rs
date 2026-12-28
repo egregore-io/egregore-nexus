@@ -113,6 +113,8 @@ async fn m7_agy_revive_reconstructs_persisted_add_dir_and_normalizes_conversatio
         identity_policy: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     let matched = state
         .same_identity_resume_row(&eq_req, "default")
@@ -140,6 +142,8 @@ async fn m7_agy_revive_reconstructs_persisted_add_dir_and_normalizes_conversatio
         identity_policy: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
     let mismatch_err = state
         .launch_agent(mismatch_req, "default", None)

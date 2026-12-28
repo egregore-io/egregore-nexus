@@ -97,7 +97,7 @@ impl IdentityAdminService {
             .unwrap_or_default()
     }
 
-    async fn supervision_snapshot(
+    pub(crate) async fn supervision_snapshot(
         &self,
     ) -> Result<HashMap<(String, String), RuntimeSupervisionReport>, ContractError> {
         let plan = DaemonState::new(&self.store)
@@ -191,11 +191,15 @@ impl IdentityAdminService {
         } else {
             None
         };
-        let account_login_handle = if row.active
-            && row.stopped_at.is_none()
-            && presence != Presence::Offline
-        {
+        let login_allowed =
+            row.active && row.stopped_at.is_none() && presence != Presence::Offline;
+        let account_login_handle = if login_allowed {
             row.account_login_handle
+        } else {
+            None
+        };
+        let account_login_name = if login_allowed {
+            row.account_login_name.or_else(|| account_login_handle.clone())
         } else {
             None
         };
@@ -216,6 +220,7 @@ impl IdentityAdminService {
             turn_active,
             background_tasks,
             account_login_handle,
+            account_login_name,
         }
     }
 
@@ -248,6 +253,8 @@ impl IdentityAdminService {
         ));
         let default_mode =
             nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref());
+        let proxy_enabled =
+            nexus_store::repos::parse_agent_proxy_enabled(row.metadata_json.as_deref());
         AgentSummary {
             agent_id: AgentId(row.agent_id),
             name: row.name,
@@ -258,6 +265,7 @@ impl IdentityAdminService {
             disabled: row.disabled_at.is_some(),
             auto_reply,
             default_mode,
+            proxy_enabled,
             active_runtime: active_runtime.map(|rt| {
                 self.row_to_runtime_summary_with_subagents(
                     rt,
@@ -1407,10 +1415,26 @@ impl IdentityAdminService {
         req: MetadataGetRequest,
     ) -> Result<MetadataResponse, RpcError> {
         let entity = metadata_entity(req.entity);
-        let row = Metadata::new(&self.store)
-            .get(&caller.project, entity, &req.id)
-            .await
-            .map_err(|e| crate::error::nexus_error_to_rpc(&e))?;
+        let repo = Metadata::new(&self.store);
+        let row = if entity == MetadataEntity::Thread {
+            let selector = match req.id_kind.as_deref() {
+                Some("id") => nexus_store::repos::metadata::ThreadSelector::Id(&req.id),
+                Some("name") => nexus_store::repos::metadata::ThreadSelector::Name(&req.id),
+                None => nexus_store::repos::metadata::ThreadSelector::IdOrName(&req.id),
+                Some(other) => {
+                    return Err(crate::error::nexus_error_to_rpc(&NexusError::Invalid(
+                        format!("invalid thread idKind {other:?}; expected \"id\" or \"name\""),
+                    )));
+                }
+            };
+            repo.get_thread_by_selector(&caller.project, selector)
+                .await
+                .map_err(|e| crate::error::nexus_error_to_rpc(&e))?
+        } else {
+            repo.get(&caller.project, entity, &req.id)
+                .await
+                .map_err(|e| crate::error::nexus_error_to_rpc(&e))?
+        };
         let etag = (row.entity == MetadataEntity::Agent).then(|| format!("\"{}\"", row.revision));
         Ok(MetadataResponse {
             entity: metadata_entity_kind(row.entity),
@@ -1441,6 +1465,36 @@ impl IdentityAdminService {
                 .agent_metadata_writer(caller)
                 .await
                 .map_err(|e| crate::error::contract_to_rpc(&e))?;
+            if let Some(obj) = req.metadata.as_object() {
+                let requested_proxy_off = obj
+                    .get(nexus_store::repos::AGENT_PROXY_ENABLED_METADATA_KEY)
+                    .and_then(serde_json::Value::as_bool)
+                    .or_else(|| {
+                        obj.get("proxy_enabled")
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    == Some(false);
+                if requested_proxy_off {
+                    if !writer.human_operator {
+                        return Err(crate::error::nexus_error_to_rpc(&NexusError::Forbidden(
+                            "agent metadata key `proxyEnabled` is operator-only: only a local \
+                             operator can set, change or clear an agent's proxy routing setting"
+                                .into(),
+                        )));
+                    }
+                    if let Ok(existing) = repo.get(&caller.project, MetadataEntity::Agent, &req.id).await {
+                        if let Some(target_agent_id) = existing.agent_id.as_deref() {
+                            crate::daemon::account_launch::validate_agent_proxy_disable_allowed(
+                                &self.store,
+                                target_agent_id,
+                                None,
+                            )
+                            .await
+                            .map_err(|e| crate::error::nexus_error_to_rpc(&e))?;
+                        }
+                    }
+                }
+            }
             let updated = repo
                 .write_agent_metadata_as(
                     &req.id,
@@ -1467,6 +1521,20 @@ impl IdentityAdminService {
                 .await;
             }
             updated
+        } else if entity == MetadataEntity::Thread {
+            let selector = match req.id_kind.as_deref() {
+                Some("id") => nexus_store::repos::metadata::ThreadSelector::Id(&req.id),
+                Some("name") => nexus_store::repos::metadata::ThreadSelector::Name(&req.id),
+                None => nexus_store::repos::metadata::ThreadSelector::IdOrName(&req.id),
+                Some(other) => {
+                    return Err(crate::error::nexus_error_to_rpc(&NexusError::Invalid(
+                        format!("invalid thread idKind {other:?}; expected \"id\" or \"name\""),
+                    )));
+                }
+            };
+            repo.set_thread_by_selector(&caller.project, selector, &req.metadata)
+                .await
+                .map_err(|e| crate::error::nexus_error_to_rpc(&e))?
         } else {
             repo.set(&caller.project, entity, &req.id, &req.metadata)
                 .await

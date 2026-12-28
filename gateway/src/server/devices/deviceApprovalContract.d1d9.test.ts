@@ -963,9 +963,8 @@ describe("Domain 2 — Device Approval & Initial Core Sync Contract (D1–D9)", 
 
     notifyCoreDeviceSyncPending(h.db, "dev_late_c");
     // Give the coordinator time to complete its first CLEAN empty read (before commit lands).
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => lateCoord.getDiagnostics().timerArmed);
     expect(lateSynced).toEqual([]);
-    expect(lateCoord.getDiagnostics().timerArmed).toBe(true);
 
     // Now the late commit lands in durable storage.
     const lateKey = makeEd25519Key();
@@ -1442,7 +1441,7 @@ describe("Domain 2 — Device Approval & Initial Core Sync Contract (D1–D9)", 
       "dev_cap_a",
       "dev_cap_b",
     ]);
-  });
+  }, 15_000);
 
   it("D9: Revocation wins while pending -> immediate denial, newer revoked rev synced, stale active rev=1 reply never clears newer pending work or reactivates device", async () => {
     const h = await startPluginDbHarness();

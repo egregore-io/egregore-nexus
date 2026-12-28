@@ -94,7 +94,7 @@ async fn opencode_adapter_honors_nexus_opencode_bin_ignores_empty_acp_cmd_and_re
     ];
     let cmd = opencode_command_in_context(Some(&root), &env).unwrap();
     assert_eq!(cmd.program, custom_canon.to_string_lossy());
-    assert_eq!(cmd.args, vec!["acp"]);
+    assert_eq!(cmd.args, vec!["acp", "--print-logs"]);
 
     let adapter = OpenCodeAdapter::new(LaunchCtx {
         cwd: Some(root.to_string_lossy().into_owned()),
@@ -102,7 +102,7 @@ async fn opencode_adapter_honors_nexus_opencode_bin_ignores_empty_acp_cmd_and_re
         ..Default::default()
     });
     assert_eq!(adapter.command().program, custom_canon.to_string_lossy());
-    assert_eq!(adapter.command().args, vec!["acp"]);
+    assert_eq!(adapter.command().args, vec!["acp", "--print-logs"]);
 
     // Relative NEXUS_OPENCODE_BIN fails closed on open_session.
     let bad_adapter = OpenCodeAdapter::new(LaunchCtx {

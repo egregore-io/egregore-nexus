@@ -204,7 +204,12 @@ fn build_initialize_instructions(caller: &VerifiedCaller) -> String {
         parts.push(format!("project={}", caller.project.trim()));
     }
     format!(
-        "Nexus MCP Hub ({}). Follow your boot-loaded standing instructions and use nexus-bus tools for bus messaging.",
+        "Nexus MCP Hub ({}). Your identity is already bound and inbound bus messages are \
+         delivered automatically inside <nexus ...> tags (no bus messages wait to be polled at \
+         startup). Answer plain operator chat directly without calling whoami, inbox, or other \
+         bus tools; follow your boot-loaded standing instructions and use nexus-bus tools \
+         (`reply`, `dm`, `post`, `read`, `members`, `threads`) when answering <nexus ...> traffic \
+         or messaging other participants.",
         parts.join(", ")
     )
 }
@@ -980,5 +985,38 @@ async fn handle_submit_dynamic_result(
         )
             .into_response(),
         Err(err) => dynamic_err_response(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CallerOrigin;
+
+    #[test]
+    fn initialize_instructions_state_bound_identity_and_forbid_startup_housekeeping() {
+        let caller = VerifiedCaller {
+            agent_id: "a_1".into(),
+            session_id: "s_1".into(),
+            incarnation_id: "inc_1".into(),
+            name: "alpha".into(),
+            project: "default".into(),
+            role: "builder".into(),
+            origin: CallerOrigin::Local,
+            node: "local".into(),
+            client_key: None,
+            sender_kind: "agent".into(),
+            tier: "agent".into(),
+            tier_version: 1,
+            key_id: None,
+        };
+        let instructions = build_initialize_instructions(&caller);
+        assert!(instructions.contains("agent=alpha"));
+        assert!(instructions.contains("role=builder"));
+        assert!(instructions.contains("project=default"));
+        assert!(instructions.contains("already bound"));
+        assert!(instructions.contains("without calling whoami, inbox, or other bus tools"));
+        assert!(instructions.contains("<nexus ...>"));
+        assert!(instructions.contains("nexus-bus tools"));
     }
 }

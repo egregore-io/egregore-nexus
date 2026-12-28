@@ -33,6 +33,7 @@ import {
   type AgentLifecycleAction,
   type AgentLifecyclePhase,
 } from "@server/agui/pushEventsBus.mjs";
+import { currentTraceId, sanitizeTraceId } from "@server/logging/nexusLogsDb";
 
 export const COMMAND_KINDS = {
   messagePostSend: "message.post.send",
@@ -60,6 +61,9 @@ export const COMMAND_KINDS = {
   harnessSteer: "harness.steer",
   harnessInterrupt: "harness.interrupt",
   harnessCompact: "harness.compact",
+  harnessModel: "harness.model",
+  harnessClear: "harness.clear",
+  harnessSlashCommand: "harness.slash_command",
   harnessWarm: "harness.warm",
   harnessSwitchMode: "harness.switch_mode",
   harnessRevive: "harness.revive",
@@ -171,7 +175,7 @@ interface CommandCallerRow {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
-const SPAWN_TIMEOUT_MS = 90_000;
+const SPAWN_TIMEOUT_MS = 120_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 
 interface HumanDaemonBinding {
@@ -207,6 +211,35 @@ export const LIFECYCLE_COMMAND_KINDS: ReadonlySet<string> = new Set([
   COMMAND_KINDS.harnessRecover,
 ]);
 
+/** Non-message operator actions that share one action/trace ID end-to-end. */
+export const NON_MESSAGE_ACTION_KINDS: ReadonlySet<string> = new Set([
+  COMMAND_KINDS.harnessInterrupt,
+  COMMAND_KINDS.harnessStop,
+  COMMAND_KINDS.harnessSteer,
+  COMMAND_KINDS.harnessCompact,
+  COMMAND_KINDS.harnessModel,
+  COMMAND_KINDS.harnessSwitchMode,
+  COMMAND_KINDS.harnessClear,
+  COMMAND_KINDS.harnessSlashCommand,
+]);
+
+function withActionTraceId(kind: string, req: unknown): unknown {
+  if (!NON_MESSAGE_ACTION_KINDS.has(kind)) return req;
+  if (!req || typeof req !== "object" || Array.isArray(req)) return req;
+  const record = req as Record<string, unknown>;
+  const existing =
+    sanitizeTraceId(typeof record.actionId === "string" ? record.actionId : undefined) ??
+    sanitizeTraceId(typeof record.traceId === "string" ? record.traceId : undefined) ??
+    sanitizeTraceId(currentTraceId());
+  if (!existing) return req;
+  if (record.actionId === existing && record.traceId === existing) return req;
+  return {
+    ...record,
+    actionId: existing,
+    traceId: existing,
+  };
+}
+
 /** Operator lifecycle (session stop, restart, resume, recover) needs operator authority: an explicit
  *  human admin or (T-1296) a privileged agent; an absent kind is never authority. */
 export function assertLifecycleOperator(
@@ -232,6 +265,7 @@ export async function submitCommandIntent<T = unknown>(
   idempotencyKey?: string,
 ): Promise<T> {
   const timeoutMs = opts.timeoutMs ?? (kind === COMMAND_KINDS.adminSpawn ? SPAWN_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+  req = withActionTraceId(kind, req);
   const lifecycleAction = lifecycleActionForCommand(kind, req);
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
   const commandCaller = callerRow(currentCaller);
@@ -291,6 +325,7 @@ export async function enqueueCommandIntent(
   retryFailed?: boolean,
 ): Promise<CommandEnqueueReceipt> {
   const lifecycleAction = lifecycleActionForCommand(kind, req);
+  req = withActionTraceId(kind, req);
   const now = opts.now ?? Date.now;
   const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
@@ -651,7 +686,9 @@ function gatewayIpcError(error: unknown): unknown {
       ? 404
       : error.code === -32004
         ? 403
-        : error.code === -32010
+        : error.code === -32006
+          ? 409
+          : error.code === -32010
           ? 429
           : error.code === -32012
             ? 409

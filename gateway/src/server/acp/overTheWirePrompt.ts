@@ -149,9 +149,10 @@ export async function dispatchOverTheWirePromptViaAcp(params: {
         agentId: params.caller.agentId,
         session: params.caller.sessionId ?? openTarget.sessionId,
         name: params.caller.name || "operator",
+        kind: params.caller.kind ?? (params.caller.agentId ? ("agent" as const) : ("human" as const)),
         project: params.caller.project ?? "",
-        tier: params.caller.tier ?? "agent",
-        locality: params.caller.locality ?? "external",
+        tier: params.caller.tier ?? ("agent" as const),
+        locality: params.caller.locality ?? ("external" as const),
         access: params.caller.access,
         principalId: params.caller.principalId,
       }

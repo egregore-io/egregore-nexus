@@ -116,6 +116,9 @@ pub struct VerifiedMessageProvenance {
     pub via: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// The plugin whose program sent the message, as the process that called shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
 }
 
 /// `read` request — fetch a full message by id (used to pull a truncated batch body,

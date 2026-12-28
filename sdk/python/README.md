@@ -23,6 +23,38 @@ value raises `NexusConfigError` naming the variable. `nexus.client` is the share
 `egregore/nexus/` and no `egregore/__init__.py`. The import name was `egregore_nexus` and the
 distribution `egregore-nexus-sdk` before this change; there is no compatibility alias.
 
+## Identities and routes
+
+```python
+found = await nexus.identities.resolve("review")      # or "review@desk", or id=..., node=...
+if found["status"] == "found":
+    await nexus.send(found["route"], "hello", idempotency_key="k1")
+elif found["status"] == "ambiguous":
+    choose(found["choices"])                        # never guessed
+
+operator = await nexus.identities.operator()        # the owner of this computer
+me = await nexus.identities.who_am_i()              # as Nexus has verified it
+async for route in nexus.identities:                # or await list(kind=..., node=...)
+    show(route)
+
+command = await nexus.send_command(operator, for_agent=review)   # {"argv": [...], "stdin": True}
+```
+
+A route is a plain dict: `id`, `kind`, `name` and `node` are for display. Store it whole and pass it
+back; `send` goes by ID and looks no name up again. `resolve` and `list` also search what linked
+computers share, and `notChecked` names the ones that could not answer. `operator()` and
+`who_am_i()` raise `IdentityError` with a `code` when there is no single identity.
+
+`send_command` gives the command an agent runs later to send its own message to the route, with the
+text on stdin. It carries no sender and no credential, and no argument needs quoting in sh, cmd or
+PowerShell. For an agent on a linked computer it raises `IdentityError` with the code `unsupported`.
+
+An application with its own Gateway connection uses `bind_identities(request)` from
+`egregore.nexus.identities`, which returns `identities`, `send` and `send_command`.
+`await request(method, path, *, query=None, body=None)` sends one authenticated request to
+`<gateway>/api/v1<path>` and returns parsed JSON. For an error answer it raises an exception whose
+`code` is the Gateway's `error.code`.
+
 ## Consumer bus
 
 `nexus.bus` and `client.bus` use the Gateway. A successful send admits bytes; it does

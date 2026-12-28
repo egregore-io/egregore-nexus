@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomUUID } from "node:crypto";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -145,16 +145,13 @@ function routerDepsFor(node: TestPeerNode): ApiDeps {
 
 async function seedLocalAgent(db: Client, agentId: string, name: string): Promise<void> {
   const now = Date.now();
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'operator', 'agent', 'agent', ?, ?)`,
-    args: [agentId, name, JSON.stringify({ kind: "local.agent", defaultHarness: "codex" }), now],
+  await seedTestIdentity(db, {
+    agentId, name, owner: "operator", role: "agent", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", defaultHarness: "codex" }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, 'codex', 'headless', 'acp', '/workspace', 'online', ?)`,
-    args: [`rt_${agentId}`, agentId, `s_${agentId}`, now],
+  await seedTestRuntime(db, {
+    runtimeId: `rt_${agentId}`, agentId, sessionId: `s_${agentId}`, harness: "codex", mode: "headless", backend: "acp", cwd: "/workspace", status: "online", updatedAt: now,
   });
 }
 

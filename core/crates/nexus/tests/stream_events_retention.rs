@@ -142,9 +142,24 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             queue_events: true,
         }
     );
+    fn strip_and_check_created_at(mut frame: GatewayStreamFrame) -> GatewayStreamFrame {
+        if let GatewayStreamFrame::AgentUpdate { ref mut data, .. } = frame {
+            if let Some(obj) = data.as_object_mut() {
+                let ts = obj
+                    .remove("createdAt")
+                    .and_then(|v| v.as_i64())
+                    .expect("catch-up AgentUpdate frame must carry numeric createdAt");
+                assert!(ts > 0, "createdAt must be positive, got {ts}");
+            }
+        }
+        frame
+    }
+
     for expected_id in [3_i64, 4, 5] {
         assert_eq!(
-            read_frame_named(&mut client_read, "fresh retained catch-up").await,
+            strip_and_check_created_at(
+                read_frame_named(&mut client_read, "fresh retained catch-up").await
+            ),
             GatewayStreamFrame::AgentUpdate {
                 session_id: session.0.clone(),
                 stream_event_id: expected_id,
@@ -208,7 +223,9 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
     .unwrap();
     for expected_id in [5_i64, 6] {
         assert_eq!(
-            read_frame_named(&mut client_read, "in-window catch-up").await,
+            strip_and_check_created_at(
+                read_frame_named(&mut client_read, "in-window catch-up").await
+            ),
             GatewayStreamFrame::AgentUpdate {
                 session_id: session.0.clone(),
                 stream_event_id: expected_id,
@@ -243,7 +260,9 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
     .unwrap();
     for expected_id in [4_i64, 5, 6] {
         assert_eq!(
-            read_frame_named(&mut client_read, "exact-watermark catch-up").await,
+            strip_and_check_created_at(
+                read_frame_named(&mut client_read, "exact-watermark catch-up").await
+            ),
             GatewayStreamFrame::AgentUpdate {
                 session_id: session.0.clone(),
                 stream_event_id: expected_id,
@@ -287,7 +306,9 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
     );
     for expected_id in [4_i64, 5, 6] {
         assert_eq!(
-            read_frame_named(&mut client_read, "post-gap retained catch-up").await,
+            strip_and_check_created_at(
+                read_frame_named(&mut client_read, "post-gap retained catch-up").await
+            ),
             GatewayStreamFrame::AgentUpdate {
                 session_id: session.0.clone(),
                 stream_event_id: expected_id,

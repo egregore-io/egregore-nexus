@@ -347,6 +347,8 @@ fn spawn_request() -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -365,6 +367,8 @@ fn id_launch_request(agent_id: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -440,6 +444,8 @@ fn codex_resume_request(name: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -458,6 +464,8 @@ fn codex_resume_request_without_name() -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -476,6 +484,8 @@ fn claude_resume_request(name: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -494,6 +504,8 @@ fn opencode_resume_request(name: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 
@@ -629,6 +641,8 @@ async fn explicit_launch_rejects_cross_project_name_collision() {
                 backend: None,
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             PROJECT,
             None,
@@ -1236,6 +1250,8 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         backend: Some("pty".into()),
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
 
     let response = state
@@ -2072,6 +2088,8 @@ async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     };
 
     let response = state.launch_agent(request, PROJECT, None).await.unwrap();
@@ -2110,6 +2128,8 @@ fn fresh_request(name: &str) -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 

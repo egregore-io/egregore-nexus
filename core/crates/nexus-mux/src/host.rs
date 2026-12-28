@@ -22,6 +22,59 @@ use crate::{
 
 const SUBSCRIBER_QUEUE_CAP: usize = 8192;
 
+/// Per-program behavior when a viewer presses `Ctrl+C` (`0x03`) inside a terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerCtrlCRule {
+    /// Plain shell / non-agent terminal: forward `0x03` unchanged.
+    #[default]
+    PassThrough,
+    /// Agent terminal: never forward raw `0x03` to the child. Clear typed input using
+    /// `clear_input_bytes` when text is present; drop `0x03` when empty or pressed again.
+    DropOrClearInput,
+}
+
+/// Filter viewer input bytes according to the configured `Ctrl+C` (`0x03`) rule.
+///
+/// Tracks whether the viewer currently has unsent text in the input box so a first `Ctrl+C`
+/// clears typed text (when `clear_input_bytes` is configured), while an empty input box or
+/// repeated `Ctrl+C` drops `0x03` completely without killing the program or stopping a turn.
+pub fn filter_viewer_ctrl_c(
+    rule: ViewerCtrlCRule,
+    clear_input_bytes: Option<&[u8]>,
+    has_typed_text: &mut bool,
+    bytes: &[u8],
+) -> Vec<u8> {
+    if rule == ViewerCtrlCRule::PassThrough {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            0x03 => {
+                if *has_typed_text {
+                    if let Some(seq) = clear_input_bytes.filter(|s| !s.is_empty()) {
+                        out.extend_from_slice(seq);
+                    }
+                    *has_typed_text = false;
+                }
+            }
+            b'\r' | b'\n' | 0x1b => {
+                *has_typed_text = false;
+                out.push(b);
+            }
+            0x20..=0x7e | 0x80..=0xff => {
+                *has_typed_text = true;
+                out.push(b);
+            }
+            _ => {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 /// Launch specification passed to `nexus mux-host --spec <path>`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MuxHostConfig {
@@ -39,6 +92,10 @@ pub struct MuxHostConfig {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    #[serde(default)]
+    pub ctrl_c_rule: ViewerCtrlCRule,
+    #[serde(default)]
+    pub clear_input_bytes: Option<Vec<u8>>,
 }
 
 impl MuxHostConfig {
@@ -64,6 +121,8 @@ impl MuxHostConfig {
             args: Vec::new(),
             env: Vec::new(),
             env_remove: Vec::new(),
+            ctrl_c_rule: ViewerCtrlCRule::PassThrough,
+            clear_input_bytes: None,
         }
     }
 }
@@ -79,6 +138,7 @@ struct HostInner {
     seq: u64,
     viewer_input_seq: u64,
     viewer_key_seq: u64,
+    viewer_has_typed_text: bool,
     subscribers: HashMap<u64, Subscriber>,
     active_driver: Option<u64>,
     child_alive: bool,
@@ -616,6 +676,7 @@ where
             seq: 0,
             viewer_input_seq: 0,
             viewer_key_seq: 0,
+            viewer_has_typed_text: false,
             subscribers: HashMap::new(),
             active_driver: None,
             child_alive: true,
@@ -1001,7 +1062,21 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
                             evict_subscribers_locked(&mut guard, dropped);
                         }
                     }
-                    let _ = shared_in.write_pty(&bytes);
+                    let bytes_to_write = if role != ClientRole::Daemon && !bytes.is_empty() {
+                        let mut guard =
+                            shared_in.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        filter_viewer_ctrl_c(
+                            shared_in.config.ctrl_c_rule,
+                            shared_in.config.clear_input_bytes.as_deref(),
+                            &mut guard.viewer_has_typed_text,
+                            &bytes,
+                        )
+                    } else {
+                        bytes
+                    };
+                    if !bytes_to_write.is_empty() {
+                        let _ = shared_in.write_pty(&bytes_to_write);
+                    }
                 }
                 Ok(ClientFrame::FencedInput {
                     request_id,

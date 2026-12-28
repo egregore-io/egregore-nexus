@@ -4,7 +4,7 @@ members = ["crates/nexus-contracts", "crates/nexus-common", "crates/nexus-store"
 exclude = ["crates/nexus-mcp-hub"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.7"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/egregore-io/egregore-nexus"
@@ -44,27 +44,27 @@ libsql = { path = "vendor/libsql" }
 portable-pty = { path = "vendor/portable-pty" }
 
 [workspace.dependencies]
-nexus-contracts = { path = "crates/nexus-contracts", version = "=0.3.0" }
-nexus-common = { package = "egregore-nexus-common", path = "crates/nexus-common", version = "=0.3.0" }
-nexus-store = { path = "crates/nexus-store", version = "=0.3.0" }
-nexus-dispatch = { path = "crates/nexus-dispatch", version = "=0.3.0" }
-nexus-identity = { path = "crates/nexus-identity", version = "=0.3.0" }
-nexus-bus = { path = "crates/nexus-bus", version = "=0.3.0" }
-nexus-acp-stream = { path = "crates/nexus-acp-stream", version = "=0.3.0" }
-nexus-agent = { path = "crates/nexus-agent", version = "=0.3.0" }
-nexus-search = { path = "crates/nexus-search", version = "=0.3.0" }
-nexus-notify = { package = "egregore-nexus-notify", path = "crates/nexus-notify", version = "=0.3.0" }
-nexus-admin = { path = "crates/nexus-admin", version = "=0.3.0" }
-nexus-mux = { path = "crates/nexus-mux", version = "=0.3.0" }
-nexus-pty = { path = "crates/nexus-pty", version = "=0.3.0" }
-nexus-transcript = { path = "crates/nexus-transcript", version = "=0.3.0" }
-nexus-harness-telemetry = { path = "crates/harness/telemetry", version = "=0.3.0" }
-nexus-harness-core = { path = "crates/harness/core", version = "=0.3.0" }
-nexus-harness-antigravity = { path = "crates/harness/antigravity", version = "=0.3.0" }
-nexus-harness-claude = { path = "crates/harness/claude", version = "=0.3.0" }
-nexus-harness-codex = { path = "crates/harness/codex", version = "=0.3.0" }
-nexus-harness-opencode = { path = "crates/harness/opencode", version = "=0.3.0" }
-nexus-harness-hermes = { path = "crates/harness/hermes", version = "=0.3.0" }
+nexus-contracts = { path = "crates/nexus-contracts", version = "=0.3.7" }
+nexus-common = { package = "egregore-nexus-common", path = "crates/nexus-common", version = "=0.3.7" }
+nexus-store = { path = "crates/nexus-store", version = "=0.3.7" }
+nexus-dispatch = { path = "crates/nexus-dispatch", version = "=0.3.7" }
+nexus-identity = { path = "crates/nexus-identity", version = "=0.3.7" }
+nexus-bus = { path = "crates/nexus-bus", version = "=0.3.7" }
+nexus-acp-stream = { path = "crates/nexus-acp-stream", version = "=0.3.7" }
+nexus-agent = { path = "crates/nexus-agent", version = "=0.3.7" }
+nexus-search = { path = "crates/nexus-search", version = "=0.3.7" }
+nexus-notify = { package = "egregore-nexus-notify", path = "crates/nexus-notify", version = "=0.3.7" }
+nexus-admin = { path = "crates/nexus-admin", version = "=0.3.7" }
+nexus-mux = { path = "crates/nexus-mux", version = "=0.3.7" }
+nexus-pty = { path = "crates/nexus-pty", version = "=0.3.7" }
+nexus-transcript = { path = "crates/nexus-transcript", version = "=0.3.7" }
+nexus-harness-telemetry = { path = "crates/harness/telemetry", version = "=0.3.7" }
+nexus-harness-core = { path = "crates/harness/core", version = "=0.3.7" }
+nexus-harness-antigravity = { path = "crates/harness/antigravity", version = "=0.3.7" }
+nexus-harness-claude = { path = "crates/harness/claude", version = "=0.3.7" }
+nexus-harness-codex = { path = "crates/harness/codex", version = "=0.3.7" }
+nexus-harness-opencode = { path = "crates/harness/opencode", version = "=0.3.7" }
+nexus-harness-hermes = { path = "crates/harness/hermes", version = "=0.3.7" }
 
 agent-client-protocol = { version = "0.15", features = ["unstable_end_turn_token_usage", "unstable_boolean_config"] }
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -78,6 +78,9 @@ thiserror = "1"
 uuid = { version = "1", features = ["v4"] }
 keyring = { version = "3", default-features = false }
 time = "0.3"
+chrono = "0.4"
+chrono-tz = "0.10"
+regex = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 figment = { version = "0.10", features = ["toml", "env"] }
@@ -95,4 +98,5 @@ http-body-util = "0.1"
 clap = { version = "4", features = ["derive"] }
 bincode = "1"
 tokio-tungstenite = "0.24"
+url = "2"
 alacritty_terminal = "0.25"

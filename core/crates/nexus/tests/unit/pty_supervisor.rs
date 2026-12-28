@@ -3,6 +3,9 @@ use super::*;
 #[path = "adopted_bus_idle.rs"]
 mod adopted_bus_idle;
 
+#[path = "adopted_turn_state.rs"]
+mod adopted_turn_state;
+
 #[path = "bus_paste_recovery.rs"]
 mod bus_paste_recovery;
 
@@ -3360,7 +3363,7 @@ async fn t24_gap2_post_clear_paste_or_submit_failure_restores_saved_draft_byte_f
     }
 
     impl FailingDeliveryWriter {
-        fn repaint(&self) {
+        fn frame(&self) -> Vec<u8> {
             let buf = self.buffer.lock().unwrap().clone();
             let mut frame = String::from("\x1b[2J\x1b[H────────────────────\r\n");
             if buf.is_empty() {
@@ -3378,7 +3381,20 @@ async fn t24_gap2_post_clear_paste_or_submit_failure_restores_saved_draft_byte_f
                 }
             }
             frame.push_str("────────────────────\r\n");
-            let _ = self.output.send(frame.into_bytes());
+            frame.into_bytes()
+        }
+
+        fn repaint(&self) {
+            let _ = self.output.send(self.frame());
+        }
+
+        /// A program that ignores a key still paints on.
+        fn paint_on(&self) {
+            let (output, frame) = (self.output.clone(), self.frame());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = output.send(frame);
+            });
         }
     }
 
@@ -3394,7 +3410,9 @@ async fn t24_gap2_post_clear_paste_or_submit_failure_restores_saved_draft_byte_f
                 self.buffer.lock().unwrap().push_str(&inner);
                 self.repaint();
             } else if bytes == b"\r" {
-                if !self.ignore_enter {
+                if self.ignore_enter {
+                    self.paint_on();
+                } else {
                     self.buffer.lock().unwrap().clear();
                     self.repaint();
                 }
@@ -5622,11 +5640,16 @@ async fn managed_full_purge_app_cancellation_before_presence_has_no_effects() {
         .find_by_runtime_id(&session.0)
         .await
         .unwrap();
-    let caller = state
-        .identity
-        .resolve("default", "outer-tail")
-        .await
-        .unwrap();
+    let caller = nexus_contracts::Caller {
+        session: SessionId("local-operator".into()),
+        agent_id: None,
+        name: "operator".into(),
+        tier: nexus_contracts::Tier::Admin,
+        project: "default".into(),
+        locality: nexus_contracts::Locality::Local,
+        access: None,
+        principal_id: None,
+    };
     let agent = before.agent_id.clone().map(nexus_contracts::AgentId);
     let guard = state.store.lock_presence_transition().await;
     let mut delete = Box::pin(state.delete_agent(&caller, agent.as_ref(), "outer-tail"));
@@ -5691,11 +5714,16 @@ async fn managed_full_purge_app_case(mode: u8) {
         .unwrap()
         .unwrap();
     assert!(before.harness_session_id.is_some());
-    let caller = state
-        .identity
-        .resolve("default", "outer-tail")
-        .await
-        .unwrap();
+    let caller = nexus_contracts::Caller {
+        session: SessionId("local-operator".into()),
+        agent_id: None,
+        name: "operator".into(),
+        tier: nexus_contracts::Tier::Admin,
+        project: "default".into(),
+        locality: nexus_contracts::Locality::Local,
+        access: None,
+        principal_id: None,
+    };
     let agent = before.agent_id.clone().map(nexus_contracts::AgentId);
     match mode {
         1 => state.drain_model_reporting_for_shutdown(Duration::from_secs(2)).await.unwrap(),
@@ -6375,7 +6403,7 @@ async fn shared_activation_generated_late_failure_retains_coupled_state() {
             }
         };
         state.wait_for_runtime_identity_ready().await.unwrap();
-        store.conn.execute_batch("CREATE TRIGGER shared_activation_stamp_fail BEFORE UPDATE OF agent_id ON sessions WHEN OLD.client_key='late-stamp' BEGIN SELECT RAISE(ABORT,'original late generated stamp failure'); END;").await.unwrap();
+        store.conn.execute_batch("CREATE TRIGGER shared_activation_stamp_fail BEFORE UPDATE OF agent_id ON sessions WHEN OLD.name='late-stamp' BEGIN SELECT RAISE(ABORT,'original late generated stamp failure'); END;").await.unwrap();
         let error = state
             .identity
             .register(shared_activation_request("late-stamp"))
@@ -7394,6 +7422,71 @@ fn claude_user_config_path_honors_custom_config_dir() {
 }
 
 #[test]
+fn claude_trust_dirs_include_shared_bus_dir_only_and_never_arbitrary_add_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let shared_bus = dir.path().join("runtime").join("shared").join("claude-bus");
+    let external_dir = dir.path().join("external-repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&shared_bus).unwrap();
+    std::fs::create_dir_all(&external_dir).unwrap();
+
+    let workspace_str = workspace.to_string_lossy().into_owned();
+    let shared_str = shared_bus.to_string_lossy().into_owned();
+    let external_str = external_dir.to_string_lossy().into_owned();
+    let args = vec![
+        "--permission-mode".to_string(),
+        "bypassPermissions".to_string(),
+        "--add-dir".to_string(),
+        shared_str.clone(),
+        "--add-dir".to_string(),
+        external_str.clone(),
+    ];
+
+    let trust_dirs = claude_trust_dirs_for_launch(&workspace_str, &args, &shared_bus);
+    assert!(trust_dirs.iter().any(|d| d == &workspace_str));
+    assert!(trust_dirs.iter().any(|d| d == &shared_str));
+    assert!(
+        !trust_dirs.iter().any(|d| d == &external_str),
+        "arbitrary user --add-dir paths must never be auto-trusted: {trust_dirs:?}"
+    );
+
+    let merged = merge_claude_trust_dirs(
+        serde_json::json!({
+            "someTopLevel": true,
+            "projects": { "/existing": { "hasTrustDialogAccepted": true, "keep": 7 } }
+        }),
+        &trust_dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert_eq!(merged["someTopLevel"], true);
+    assert_eq!(merged["projects"]["/existing"]["keep"], 7);
+    assert_eq!(
+        merged["projects"][&workspace_str]["hasTrustDialogAccepted"],
+        true
+    );
+    assert_eq!(
+        merged["projects"][&shared_str]["hasTrustDialogAccepted"],
+        true
+    );
+    assert!(merged["projects"].get(&external_str).is_none());
+}
+
+#[test]
+fn effective_claude_config_dir_honors_account_overrides_and_unsets() {
+    assert_eq!(
+        effective_claude_config_dir(
+            &[("CLAUDE_CONFIG_DIR".to_string(), "/custom/cfg".to_string())],
+            &[]
+        ),
+        Some("/custom/cfg".to_string())
+    );
+    assert_eq!(
+        effective_claude_config_dir(&[], &["CLAUDE_CONFIG_DIR".to_string()]),
+        None
+    );
+}
+
+#[test]
 fn pi_headed_standing_instructions_materializes_in_session_dir_and_appends_flag() {
     let dir = tempfile::tempdir().unwrap();
     let state_dir = dir.path();
@@ -7809,8 +7902,9 @@ fn nexus_runtime_env_exports_stable_session_id() {
     assert!(env.iter().any(|(k, v)| k == "NEXUS_AGENT" && v == "codex"));
     assert!(env.iter().any(|(k, v)| k == "NEXUS_TIER" && v.is_empty()));
     assert!(
-        !env.iter().any(|(k, _)| k == "NEXUS_NAME"),
-        "staged launch env must not fabricate NEXUS_NAME: {env:?}"
+        env.iter()
+            .any(|(k, v)| k == "NEXUS_NAME" && v == "a_s_stable_runtime"),
+        "staged launch env falls back NEXUS_NAME to agent_id when name is omitted: {env:?}"
     );
 }
 
@@ -8852,13 +8946,17 @@ async fn boot_presume_dead_preserves_fresh_launch_captured_observer() {
     if std::env::var_os(CHILD).is_none() {
         let scratch = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(scratch.path().join("nexus")).unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.env_clear()
             .env("HOME", scratch.path())
             .env("NEXUS_HOME", scratch.path().join("nexus"))
             .env("TMPDIR", "/tmp")
             .env("PATH", "/usr/bin:/bin")
-            .env(CHILD, "1")
+            .env(CHILD, "1");
+        if let Ok(stack) = std::env::var("RUST_MIN_STACK") {
+            cmd.env("RUST_MIN_STACK", stack);
+        }
+        let mut child = cmd
             .args(["--exact", TEST, "--nocapture"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -10790,7 +10888,7 @@ async fn delayed_empty_repaint_preserves_original(
     struct DelayedEmptyWriter {
         inner: Arc<SimulatedComposerWriter>,
         clear_rounds: AtomicUsize,
-        final_clear: tokio::sync::Notify,
+        first_clear: tokio::sync::Notify,
     }
     impl nexus_pty::TerminalWriter for DelayedEmptyWriter {
         fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
@@ -10801,8 +10899,8 @@ async fn delayed_empty_repaint_preserves_original(
                     // withhold repaint so the mirror still shows the original.
                     self.inner.buffer.lock().unwrap().clear();
                 }
-                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 12 {
-                    self.final_clear.notify_one();
+                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.first_clear.notify_one();
                 }
                 Ok(())
             } else {
@@ -10822,7 +10920,7 @@ async fn delayed_empty_repaint_preserves_original(
     let writer = Arc::new(DelayedEmptyWriter {
         inner: inner.clone(),
         clear_rounds: AtomicUsize::new(0),
-        final_clear: tokio::sync::Notify::new(),
+        first_clear: tokio::sync::Notify::new(),
     });
     let terminal = ScreenModelBackend::wrap(Arc::new(NoopTerminal {
         output: output.clone(),
@@ -10853,27 +10951,30 @@ async fn delayed_empty_repaint_preserves_original(
         prompt_ready: Duration::from_secs(1),
         poll: Duration::from_millis(10),
         paste_settle: Duration::from_millis(5),
-        restore_empty: Duration::from_millis(60),
+        answer_after: Duration::from_millis(50),
+        paste_visible: Duration::from_millis(100),
+        restore_empty: Duration::from_secs(5),
         ..Default::default()
     };
     let delayed_repaint = async {
-        writer.final_clear.notified().await;
-        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 12);
+        writer.first_clear.notified().await;
+        // Longer than the driver waits for an answer to its clearing keys, and well inside the
+        // recovery window.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            writer.clear_rounds.load(Ordering::SeqCst),
+            1,
+            "no further clearing keys while the first ones are unanswered"
+        );
         assert!(
             inner.current_buffer().is_empty(),
             "native clear must have taken effect"
         );
         assert!(
             terminal.non_dim_contents().contains(original),
-            "mirror must stay stale through all clear attempts"
+            "mirror must stay stale through the clear attempt"
         );
-        // The sixth/final clear cycle has one 10ms poll left. Repaint at
-        // +15ms: after bounded clear failure, inside the 60ms recovery window.
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        assert!(terminal.non_dim_contents().contains(original));
         inner.repaint();
-        // Hold Tokio time steady until the dedicated VT reader applies the
-        // frame; recovery can then observe Empty on its next scheduled poll.
         while terminal.non_dim_contents().contains(original) {
             tokio::task::yield_now().await;
         }
@@ -10908,12 +11009,12 @@ async fn delayed_empty_repaint_preserves_original(
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn claude_shared_driver_preserves_draft_after_delayed_empty_repaint() {
     delayed_empty_repaint_preserves_original(TuiSubmitStrategy::Claude, "❯").await;
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn agy_shared_driver_preserves_draft_after_delayed_empty_repaint() {
     delayed_empty_repaint_preserves_original(TuiSubmitStrategy::Antigravity, ">").await;
 }
@@ -11364,7 +11465,7 @@ async fn owned_literal_hint_and_footer_payloads_submit_once() {
     }
 
     impl Ownedpayloadwriter {
-        fn repaint(&self) {
+        fn frame(&self) -> Vec<u8> {
             let rule = "─".repeat(80);
             let glyph = match self.strategy {
                 TuiSubmitStrategy::Antigravity => "\x1b[0;38;2;138;180;248m>\x1b[m",
@@ -11391,7 +11492,20 @@ async fn owned_literal_hint_and_footer_payloads_submit_once() {
                 "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
                 self.footer
             );
-            let _ = self.output.send(frame.into_bytes());
+            frame.into_bytes()
+        }
+
+        fn repaint(&self) {
+            let _ = self.output.send(self.frame());
+        }
+
+        /// A program that ignores a key still paints on.
+        fn paint_on(&self) {
+            let (output, frame) = (self.output.clone(), self.frame());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = output.send(frame);
+            });
         }
     }
 
@@ -11409,6 +11523,8 @@ async fn owned_literal_hint_and_footer_payloads_submit_once() {
                 self.submitted.lock().unwrap().push(sent);
                 self.accepted.store(true, Ordering::SeqCst);
                 self.repaint();
+            } else if bytes == b"\r" {
+                self.paint_on();
             } else if matches!(bytes, [0x0b] | [0x15]) {
                 self.buffer.lock().unwrap().clear();
                 self.repaint();
@@ -11665,7 +11781,7 @@ async fn owned_literal_hint_and_footer_payloads_submit_once() {
                 paste_settle: Duration::from_millis(5),
                 paste_visible: Duration::from_millis(250),
                 enter_retry: Duration::from_millis(15),
-                max_enter_retries: 1,
+                answer_after: Duration::from_millis(40),
                 restore_empty: Duration::from_millis(60),
                 ..Default::default()
             },
@@ -11888,7 +12004,7 @@ async fn fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_
     }
 
     impl LineOrientedComposerWriter {
-        fn repaint(&self) {
+        fn frame(&self) -> Vec<u8> {
             let rule = "─".repeat(80);
             let glyph = match self.strategy {
                 TuiSubmitStrategy::Antigravity => "\x1b[0;38;2;138;180;248m>\x1b[m",
@@ -11915,7 +12031,20 @@ async fn fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_
                 "\x1b[2J\x1b[Hprevious turn\r\n{rule}\r\n{composer_body}\r\n{rule}\r\n{}\x1b[3;3H",
                 self.footer
             );
-            let _ = self.output.send(frame.into_bytes());
+            frame.into_bytes()
+        }
+
+        fn repaint(&self) {
+            let _ = self.output.send(self.frame());
+        }
+
+        /// A program that ignores a key still paints on.
+        fn paint_on(&self) {
+            let (output, frame) = (self.output.clone(), self.frame());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                let _ = output.send(frame);
+            });
         }
     }
 
@@ -11941,6 +12070,8 @@ async fn fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_
                 self.submitted.lock().unwrap().push(sent);
                 self.accepted.store(true, Ordering::SeqCst);
                 self.repaint();
+            } else if bytes == b"\r" {
+                self.paint_on();
             } else if bytes == b"\x01" {
                 let mut guard = self.state.lock().unwrap();
                 let (buf, cursor) = &mut *guard;
@@ -12074,7 +12205,7 @@ async fn fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_
                 paste_settle: Duration::from_millis(5),
                 paste_visible: Duration::from_millis(250),
                 enter_retry: Duration::from_millis(15),
-                max_enter_retries: 1,
+                answer_after: Duration::from_millis(40),
                 restore_empty: Duration::from_millis(60),
                 ..Default::default()
             },

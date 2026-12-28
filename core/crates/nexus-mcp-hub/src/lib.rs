@@ -26,6 +26,7 @@ pub mod grants;
 pub mod http;
 pub mod ipc;
 pub mod live_broker;
+pub mod logging;
 pub mod service;
 pub mod session;
 pub mod tokens;
@@ -125,6 +126,9 @@ pub struct McpHub {
     admission_hook: RwLock<Option<Arc<dyn types::ToolAdmissionHook>>>,
     /// Optional bridge to Nexus Core's `plugin.mcp.*` double-gating IPC (T-1866 Slice 8).
     plugin_tools: RwLock<Option<Arc<dyn types::PluginToolsBridge>>>,
+    /// External provider ids currently warming in the background so concurrent `tools/list`
+    /// callers never trigger duplicate warm-up attempts for the same cold server.
+    warming_providers: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 /// How many removed dynamic provider ids are remembered, and for how long (T-896).
@@ -233,6 +237,7 @@ impl McpHub {
             removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
             admission_hook: RwLock::new(None),
             plugin_tools: RwLock::new(None),
+            warming_providers: Arc::new(std::sync::Mutex::new(HashSet::new())),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -816,6 +821,83 @@ impl McpHub {
         http::dispatch_tool_call(self, caller, wire_name, arguments, None, None).await
     }
 
+    /// Kick off a deduplicated background warm-up for a cold external provider so `tools/list`
+    /// returns Nexus-own built-in tools immediately without waiting on outside tool servers.
+    fn spawn_provider_warm(&self, provider: Arc<dyn McpProvider>, trigger: &'static str) {
+        let pid = provider.id().to_string();
+        {
+            let mut warming = self
+                .warming_providers
+                .lock()
+                .expect("warming_providers lock poisoned");
+            if !warming.insert(pid.clone()) {
+                return;
+            }
+        }
+        let warming_set = Arc::clone(&self.warming_providers);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            struct WarmGuard {
+                set: Arc<std::sync::Mutex<HashSet<String>>>,
+                pid: String,
+            }
+            impl Drop for WarmGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut guard) = self.set.lock() {
+                        guard.remove(&self.pid);
+                    }
+                }
+            }
+            let _guard = WarmGuard {
+                set: warming_set,
+                pid: pid.clone(),
+            };
+            let started = std::time::Instant::now();
+            match provider.list_tools().await {
+                Ok(tools) if !tools.is_empty() => {
+                    tracing::info!(
+                        target: "nexus.structured",
+                        event = "mcp_hub.provider.list_tools_ready_late",
+                        provider_id = %pid,
+                        trigger = trigger,
+                        tool_count = tools.len(),
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "External MCP Hub provider finished warm-up; announcing tools/list_changed"
+                    );
+                    sessions.notify_tools_list_changed_all();
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus.structured",
+                        event = "mcp_hub.provider.list_tools_error",
+                        provider_id = %pid,
+                        trigger = trigger,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        error = %err,
+                        "External MCP Hub provider failed during background warm-up"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Eagerly warm every online non-built-in provider in the background so external tool servers
+    /// are already running and cached before the first agent requests `tools/list`.
+    pub fn prewarm_external_providers(&self) {
+        let external: Vec<Arc<dyn McpProvider>> = self
+            .providers
+            .read()
+            .expect("providers lock poisoned")
+            .values()
+            .filter(|p| p.online() && p.kind() != ProviderKind::Builtin && p.cached_tools().is_none())
+            .cloned()
+            .collect();
+        for provider in external {
+            self.spawn_provider_warm(provider, "startup_prewarm");
+        }
+    }
+
     /// List all tools visible to `caller` after enforcing Nexus-owned access grants and then
     /// applying the caller's soft focus toggle.
     pub async fn list_tools_for_caller(&self, caller: &VerifiedCaller) -> Vec<ToolSpec> {
@@ -871,8 +953,11 @@ impl McpHub {
                 }
             }
         }
-        let mut out = Vec::new();
-        let mut seen_wire_names = HashSet::new();
+        // Bound every provider's `tools/list` call concurrently so one slow/hanging external MCP
+        // server never stalls tool discovery for the built-in bus or other healthy servers.
+        const PROVIDER_LIST_TOOLS_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_secs(2);
+        let mut eligible_providers = Vec::new();
         for provider in providers {
             if !provider.online() {
                 continue;
@@ -904,9 +989,86 @@ impl McpHub {
             {
                 continue;
             }
-            let Ok(tools) = provider.list_tools().await else {
+            eligible_providers.push(provider);
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (idx, provider) in eligible_providers.into_iter().enumerate() {
+            if let Some(cached) = provider.cached_tools() {
+                join_set.spawn(async move { (idx, Some(cached)) });
                 continue;
-            };
+            }
+            // Nexus-own built-in tools must never wait on cold external tool servers (Playwright,
+            // PixelLab, external MCP servers). Warm cold external providers in the background and
+            // announce `notifications/tools/list_changed` when they become ready.
+            if provider.kind() != ProviderKind::Builtin {
+                self.spawn_provider_warm(provider, "tools_list_cold");
+                continue;
+            }
+            let pid = provider.id().to_string();
+            let caller_agent_id = caller.agent_id.clone();
+            let sessions = Arc::clone(&self.sessions);
+            join_set.spawn(async move {
+                let started = std::time::Instant::now();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let pid_bg = pid.clone();
+                let caller_bg = caller_agent_id.clone();
+                tokio::spawn(async move {
+                    let res = provider.list_tools().await;
+                    let completed_ok_nonempty = matches!(&res, Ok(tools) if !tools.is_empty());
+                    if tx.send(res).is_err() && completed_ok_nonempty {
+                        tracing::info!(
+                            target: "nexus.structured",
+                            event = "mcp_hub.provider.list_tools_ready_late",
+                            provider_id = %pid_bg,
+                            agent_id = %caller_bg,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "Slow MCP Hub provider finished startup; announcing tools/list_changed"
+                        );
+                        sessions.notify_tools_list_changed_all();
+                    }
+                });
+                match tokio::time::timeout(PROVIDER_LIST_TOOLS_TIMEOUT, rx).await {
+                    Ok(Ok(Ok(tools))) => (idx, Some(tools)),
+                    Ok(Ok(Err(err))) => {
+                        tracing::warn!(
+                            target: "nexus.structured",
+                            event = "mcp_hub.provider.list_tools_error",
+                            provider_id = %pid,
+                            agent_id = %caller_agent_id,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            error = %err,
+                            "MCP Hub provider failed during tools/list; returning available tools"
+                        );
+                        (idx, None)
+                    }
+                    Ok(Err(_)) => (idx, None),
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "nexus.structured",
+                            event = "mcp_hub.provider.list_tools_timeout",
+                            provider_id = %pid,
+                            agent_id = %caller_agent_id,
+                            timeout_ms = PROVIDER_LIST_TOOLS_TIMEOUT.as_millis() as u64,
+                            "MCP Hub provider timed out during tools/list; returning available tools"
+                        );
+                        (idx, None)
+                    }
+                }
+            });
+        }
+
+        let mut provider_results: Vec<(usize, Vec<ToolSpec>)> = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((idx, Some(tools))) = joined {
+                provider_results.push((idx, tools));
+            }
+        }
+        provider_results.sort_by_key(|(idx, _)| *idx);
+
+        let mut out = Vec::new();
+        let mut seen_wire_names = HashSet::new();
+        for (_idx, tools) in provider_results {
             for tool in tools {
                 if caller.tier == "restricted" && tool.effect != crate::types::ToolEffect::Read {
                     continue;
@@ -1535,6 +1697,7 @@ impl McpHub {
         }
 
         let router = self.router();
+        self.prewarm_external_providers();
         let (reap_stop_tx_raw, mut reap_stop_rx) = oneshot::channel::<()>();
         let (drain_start_tx, drain_start_rx) = oneshot::channel::<()>();
         let hub_for_reaper = Arc::clone(&self);

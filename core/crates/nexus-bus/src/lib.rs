@@ -22,6 +22,7 @@ pub mod agent;
 pub mod broadcast_messages;
 mod dm;
 mod error;
+pub mod name_resolver;
 mod policy;
 pub mod router;
 pub mod service;
@@ -30,7 +31,7 @@ mod thread;
 mod topic;
 
 pub use router::Router;
-pub use service::Bus;
+pub use service::{Bus, CommittedBusMessage, CommittedMessageObserver};
 
 #[cfg(test)]
 mod tests {

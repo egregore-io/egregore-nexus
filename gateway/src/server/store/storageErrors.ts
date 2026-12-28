@@ -84,6 +84,7 @@ const NON_STORAGE_CODE_PREFIXES = [
   "INVALID_RESULT",
   "IDENTITY_MISMATCH",
   "INPUT_REJECTED",
+  "PLUGIN_DB_TX",
 ] as const;
 
 const CODE_RULES: ReadonlyArray<readonly [string, TransientStorageErrorClass]> = [
@@ -163,6 +164,7 @@ const ALLOWED_ERROR_NAMES: ReadonlySet<string> = new Set([
   "ProjectionError",
   "StorageError",
   "GatewayError",
+  "GatewayPluginDbError",
   "ValidationError",
   "DaemonIpcError",
   "ProcessingAdapterError",
@@ -339,6 +341,9 @@ const ALLOWED_RAW_CODES: ReadonlySet<string> = new Set([
   "INVALID_RESULT",
   "IDENTITY_MISMATCH",
   "INPUT_REJECTED",
+  "PLUGIN_DB_TX_INTERLEAVED_READ",
+  "PLUGIN_DB_TX_READONLY_WRITE",
+  "PLUGIN_DB_TX_CLOSED",
 ]);
 
 export interface SafeErrorLogContext {

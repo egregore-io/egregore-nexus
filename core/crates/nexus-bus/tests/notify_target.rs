@@ -80,6 +80,7 @@ async fn notify_with_h_prefixed_agent_name_delivers_to_that_agent() {
                 source: Some("build-watch".into()),
                 body: "build completed".into(),
                 idempotency_key: None,
+                quiet: false,
             },
         )
         .await
@@ -412,6 +413,7 @@ async fn one_shot_notify_resolves_group_thread_and_unnamed_id_with_one_body_each
                     source: Some("watchdog".into()),
                     body: body.into(),
                     idempotency_key: Some(format!("test:{body}")),
+                    quiet: false,
                 },
             )
             .await

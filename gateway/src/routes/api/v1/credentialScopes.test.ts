@@ -2,6 +2,7 @@ import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 import { initSchema } from "@server/conversation/store";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { issueOperatorBearerToken } from "@server/identity/bearer";
 import { makeDispatch } from "./$";
 
@@ -10,11 +11,12 @@ describe("credential management scope", () => {
     const db = createClient({ url: ":memory:" });
     await initSchema(db);
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     const deps = { db, now: () => 1000 };
     const reader = await issueOperatorBearerToken({ name: "recorder", scopes: ["message:read", "agent:read"] }, deps);
     const admin = await issueOperatorBearerToken({ name: "admin", scopes: ["admin:*"] }, deps);
     const dispatch = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode: "remote", now: deps.now });
-    const before = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
+    const before = (await db.execute("SELECT * FROM gateway_credentials ORDER BY credential_id")).rows;
     const responses: { status: number; body: unknown }[] = [];
     for (const [method, path, body] of [
       ["POST", "/api/v1/auth/tokens", { scopes: ["message:read"] }],
@@ -39,7 +41,7 @@ describe("credential management scope", () => {
     }));
     expect(refreshWithoutSecret.status).toBe(400);
     // Authentication usage timestamps may advance; credential authority cannot.
-    const after = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
+    const after = (await db.execute("SELECT * FROM gateway_credentials ORDER BY credential_id")).rows;
     expect(after.map(({ last_used_at: _, ...row }) => row)).toEqual(before.map(({ last_used_at: _, ...row }) => row));
     db.close();
   });

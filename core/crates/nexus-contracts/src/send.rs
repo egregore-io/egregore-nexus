@@ -101,9 +101,39 @@ pub struct SendRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    /// True when this send is an automatic reply emitted by the daemon (`T-954`).
+    /// True when this send is an automatic reply emitted by the daemon.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_reply: bool,
+}
+
+/// Optional metadata key carrying a sender-supplied replacement key: when present, a newer
+/// undelivered message with the same key for the same recipient replaces older pending ones.
+pub const REPLACE_KEY_METADATA_FIELD: &str = "replaceKey";
+
+impl SendRequest {
+    /// Attach a general replacement key to this send request's metadata.
+    pub fn with_replace_key(mut self, key: impl Into<String>) -> Self {
+        let trimmed = key.into().trim().to_string();
+        if !trimmed.is_empty() && trimmed.len() <= 200 {
+            self.metadata
+                .get_or_insert_with(serde_json::Map::new)
+                .insert(
+                    REPLACE_KEY_METADATA_FIELD.to_string(),
+                    serde_json::Value::String(trimmed),
+                );
+        }
+        self
+    }
+
+    /// Return the normalized replacement key attached to this send request, if any.
+    pub fn replace_key(&self) -> Option<&str> {
+        self.metadata
+            .as_ref()
+            .and_then(|m| m.get(REPLACE_KEY_METADATA_FIELD))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|k| !k.is_empty() && k.len() <= 200)
+    }
 }
 
 /// Public send acknowledgement. Routing and recipient counts stay internal; callers receive only

@@ -161,3 +161,75 @@ export function pruneSupersededUserInputs<T extends HistoryPageLike>(
 
   return pruned ? { ...page, records: kept } : page;
 }
+
+const MAX_ORDINAL_PER_REVISION = 16384;
+
+function extractDocumentData(entry: unknown): Record<string, unknown> | null {
+  const entryObj = asObj(entry);
+  if (!entryObj) return null;
+  const record = asObj(entryObj.record);
+  const payload = asObj(record?.payload);
+
+  const hookEvent = asObj(payload?.event) ?? asObj(entryObj.hook);
+  const hookDoc = asObj(hookEvent?.document);
+  if (hookDoc && asObj(hookDoc.data)) return asObj(hookDoc.data);
+
+  const handoff = asObj(payload?.handoff) ?? asObj(entryObj.processing);
+  const prepared = asObj(handoff?.prepared);
+  const origDoc = asObj(prepared?.originalDocument);
+  if (origDoc && asObj(origDoc.data)) return asObj(origDoc.data);
+
+  const envelope = asObj(payload?.envelope);
+  const ev = asObj(envelope?.event);
+  if (ev && asObj(ev.data)) return asObj(ev.data);
+
+  return null;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+/**
+ * Attach authoritative `stepNumber` / `stepId` / `turnId` (and helper fields) to every entry of a
+ * PACT history page on read.
+ *
+ * - Recorded entries that already carry `stepNumber` keep their exact live-stamped values.
+ * - Legacy unnumbered PACT entries get a deterministic read-only `stepNumber` derived purely from
+ *   PACT's `(revision, ordinal)` order (`(revision - 1) * 16384 + ordinal + 1`), identical on every
+ *   read and across pagination boundaries without rewriting any legacy PACT files.
+ */
+export function attachStepNumbersToHistoryPage<T extends HistoryPageLike>(page: T): T {
+  if (!Array.isArray(page.records) || page.records.length === 0) return page;
+  const enriched = page.records.map((entry, idx) => {
+    const entryObj = asObj(entry);
+    if (!entryObj) return entry;
+    const data = extractDocumentData(entryObj);
+    const recordedStepNumber = positiveInt(data?.stepNumber ?? data?.step_number ?? entryObj.stepNumber);
+    const stepId = nonEmptyString(data?.stepId ?? data?.step_id ?? entryObj.stepId);
+    const turnId = nonEmptyString(data?.turnId ?? data?.turn_id ?? entryObj.turnId);
+    const helperId = nonEmptyString(data?.helperId ?? data?.helper_id ?? entryObj.helperId);
+    const parentTurnId = nonEmptyString(data?.parentTurnId ?? data?.parent_turn_id ?? entryObj.parentTurnId);
+
+    const rev = positiveInt(entryObj.revision);
+    const ord = typeof entryObj.ordinal === "number" && Number.isSafeInteger(entryObj.ordinal) && entryObj.ordinal >= 0
+      ? entryObj.ordinal
+      : undefined;
+    const stepNumber = recordedStepNumber ?? (
+      rev !== undefined && ord !== undefined
+        ? (rev - 1) * MAX_ORDINAL_PER_REVISION + ord + 1
+        : idx + 1
+    );
+
+    return {
+      ...entryObj,
+      stepNumber,
+      ...(stepId ? { stepId } : {}),
+      ...(turnId ? { turnId } : {}),
+      ...(helperId ? { helperId } : {}),
+      ...(parentTurnId ? { parentTurnId } : {}),
+    };
+  });
+  return { ...page, records: enriched };
+}

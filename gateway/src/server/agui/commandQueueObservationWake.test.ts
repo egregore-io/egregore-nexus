@@ -218,4 +218,35 @@ describe("private native observation wakes", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(client.snapshots).toHaveLength(count);
   });
+
+  it("preserves a caller action/trace ID in stopId correlation metadata", async () => {
+    vi.useFakeTimers();
+    const timingLog = vi.spyOn(console, "info").mockImplementation(() => {});
+    const source = privateWakeFixture();
+    const client = recorder();
+    let proof = observation("nativeOpen", 1);
+    const hub = new CommandQueueHub({
+      commandQueueObservationConnector: source.connector,
+      commandQueueEventPollMs: 10_000,
+      fetchHandler: async (incoming) => {
+        if (new URL(incoming.url).searchParams.has("eventsAfter")) {
+          return Response.json({ events: [], latestSeq: 7, nextSeq: 7 });
+        }
+        return Response.json(snapshot(proof));
+      },
+    });
+    const off = hub.subscribe(request(), target, client.handlers);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      proof = observation("verifiedIdle", 2);
+      source.send({ ...wake(), stopId: "tr_single_action_id_01" });
+      await vi.advanceTimersByTimeAsync(0);
+      const timing = timingLog.mock.calls.map(([line]) => JSON.parse(String(line)));
+      expect(timing).toHaveLength(1);
+      expect(timing[0]).toMatchObject({
+        phase: "stop.gateway_verified_idle_snapshot_push",
+        stop_id: "tr_single_action_id_01",
+      });
+    } finally { off(); }
+  });
 });

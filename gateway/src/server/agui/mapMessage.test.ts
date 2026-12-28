@@ -59,4 +59,36 @@ describe("messageToAguiEvents (committed message → Lane A text message)", () =
   it("renders nothing for an empty body", () => {
     expect(messageToAguiEvents(msg({ body: "  " }), "alpha")).toEqual([]);
   });
+
+  it("extracts stepNumber, stepId, and turnId from top-level fields or metadata/_nexus/metadataJson", () => {
+    const fromTop = messageToAguiEvents(
+      msg({ stepNumber: 12, stepId: "st_top", turnId: "t_top" } as Partial<Message>),
+      "alpha",
+    );
+    expect(fromTop[0]).toMatchObject({ stepNumber: 12, stepId: "st_top", turnId: "t_top" });
+
+    const fromNestedMeta = messageToAguiEvents(
+      msg({
+        metadata: { _nexus: { stepNumber: 34, stepId: "st_nested", turnId: "t_nested" } },
+      } as Partial<Message>),
+      "alpha",
+    );
+    expect(fromNestedMeta[0]).toMatchObject({
+      stepNumber: 34,
+      stepId: "st_nested",
+      turnId: "t_nested",
+    });
+
+    const fromMetadataJson = messageToAguiEvents(
+      msg({
+        metadata_json: JSON.stringify({ _nexus: { step_number: 56, step_id: "st_json", turn_id: "t_json" } }),
+      } as Partial<Message>),
+      "alpha",
+    );
+    expect(fromMetadataJson[0]).toMatchObject({
+      stepNumber: 56,
+      stepId: "st_json",
+      turnId: "t_json",
+    });
+  });
 });

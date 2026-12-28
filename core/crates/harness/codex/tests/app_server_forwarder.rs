@@ -1058,27 +1058,39 @@ async fn forwarder_enriches_command_output_delta_with_shell_tool_and_started_tit
             _ => None,
         })
         .collect();
-    assert_eq!(tool_calls.len(), 3, "got tool_calls={tool_calls:?}");
+    assert_eq!(tool_calls.len(), 4, "got tool_calls={tool_calls:?}");
 
-    // Streaming delta after item/started carries tool="shell" + started command title + kind.
+    // item/started emits an in_progress tool call immediately with tool="shell" + command title + input.
     assert_eq!(tool_calls[0]["id"], "exec-1");
     assert_eq!(tool_calls[0]["status"], "in_progress");
     assert_eq!(tool_calls[0]["tool"], "shell");
     assert_eq!(tool_calls[0]["title"], "git status --short");
     assert_eq!(tool_calls[0]["kind"], "commandExecution");
+    assert_eq!(
+        tool_calls[0]["input"],
+        json!({ "command": "git status --short", "cwd": "/repo" })
+    );
 
-    // Completed item keeps tool="shell" + title.
+    // Streaming delta after item/started carries tool="shell" + started command title + kind + output.
     assert_eq!(tool_calls[1]["id"], "exec-1");
-    assert_eq!(tool_calls[1]["status"], "completed");
+    assert_eq!(tool_calls[1]["status"], "in_progress");
     assert_eq!(tool_calls[1]["tool"], "shell");
     assert_eq!(tool_calls[1]["title"], "git status --short");
+    assert_eq!(tool_calls[1]["kind"], "commandExecution");
+    assert_eq!(tool_calls[1]["output"], "M egregore-nexus/translate.rs\n");
+
+    // Completed item keeps tool="shell" + title.
+    assert_eq!(tool_calls[2]["id"], "exec-1");
+    assert_eq!(tool_calls[2]["status"], "completed");
+    assert_eq!(tool_calls[2]["tool"], "shell");
+    assert_eq!(tool_calls[2]["title"], "git status --short");
 
     // Streaming delta WITHOUT prior item/started still carries tool="shell" + fallback title.
-    assert_eq!(tool_calls[2]["id"], "exec-2");
-    assert_eq!(tool_calls[2]["status"], "in_progress");
-    assert_eq!(tool_calls[2]["tool"], "shell");
-    assert_eq!(tool_calls[2]["title"], "commandExecution");
-    assert_eq!(tool_calls[2]["kind"], "commandExecution");
+    assert_eq!(tool_calls[3]["id"], "exec-2");
+    assert_eq!(tool_calls[3]["status"], "in_progress");
+    assert_eq!(tool_calls[3]["tool"], "shell");
+    assert_eq!(tool_calls[3]["title"], "commandExecution");
+    assert_eq!(tool_calls[3]["kind"], "commandExecution");
 
     h.abort();
     srv.shutdown().await;

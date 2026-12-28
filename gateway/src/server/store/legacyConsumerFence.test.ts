@@ -482,12 +482,12 @@ describe("legacy consumer startup fence (hooks + projection)", () => {
           code: "invalid_owner_lock_path",
         });
 
-        const projectionService = new GatewayProjectionService({
-          db: adapter,
-          changeBus: new GatewayChangeBus(),
-          connection: createNoopProjectionConnection(),
-          afterCommit: async () => undefined,
-        });
+        const projectionService = new GatewayProjectionService(
+          adapter,
+          createNoopProjectionConnection(),
+          new GatewayChangeBus(),
+          { afterReceipt: async () => undefined },
+        );
         await expect(projectionService.start()).rejects.toMatchObject({
           name: "LegacyConsumerFenceError",
           code: "invalid_owner_lock_path",

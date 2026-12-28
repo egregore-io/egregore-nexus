@@ -7,7 +7,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { initSchema } from "../conversation/store";
 import { issueBearerToken } from "../identity/bearer";
 import { makeDispatch } from "../httpApi/v1/$";
-import { closeNexusLogsDbForTest, nexusLogsDbPath, openNexusLogsDb } from "../logging/nexusLogsDb";
+import { nexusLogsDbPath } from "../logging/nexusLogsDb";
 import { migrateGatewayStore } from "../store/migrations";
 import type { ApiDeps, ApiRequest } from "./http";
 import { handle } from "./router";
@@ -24,7 +24,6 @@ function makeTempNexusHome(): string {
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0, tempDirs.length)) {
-    closeNexusLogsDbForTest(nexusLogsDbPath(dir));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -32,7 +31,7 @@ afterEach(() => {
 function writeProxyConfig(
   home: string,
   extra: Record<string, unknown> = {},
-  relDir = path.join("runtime", "proxy-supervisor"),
+  relDir = "proxy-state",
 ): void {
   const dir = path.join(home, relDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -53,6 +52,43 @@ function writeProxyConfig(
         "openai.chat": { origin: "https://api.openai.com", basePath: "/v1" },
       },
       ...extra,
+    }),
+    { mode: 0o600 },
+  );
+  const pluginsDir = path.join(home, "plugins");
+  fs.mkdirSync(pluginsDir, { recursive: true, mode: 0o700 });
+  fs.writeFileSync(
+    path.join(pluginsDir, "registry.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        "routing-plugin": {
+          id: "routing-plugin",
+          state: "enabled",
+          stateDir: relDir,
+          installDir: path.join(pluginsDir, "routing-plugin"),
+          manifest: {
+            schemaVersion: 2,
+            id: "routing-plugin",
+            package: "@egregore/nexus-proxy",
+            version: "0.3.0",
+            binary: "bin/nexus-proxy",
+            stateDir: relDir,
+            capabilities: ["proxy.routing"],
+            storage: {
+              prefix: "proxy_",
+              ownedFiles: [
+                {
+                  file: "proxy.json",
+                  format: "json",
+                  mode: "0600",
+                  purpose: "routing config",
+                },
+              ],
+            },
+          },
+        },
+      },
     }),
     { mode: 0o600 },
   );
@@ -130,26 +166,29 @@ describe("GET /api/v1/admin/proxy/activity & /api/v1/admin/proxy/policy", () => 
     const nowMs = Date.UTC(2026, 11, 16, 12, 0, 0);
     writeProxyConfig(home);
 
-    // Populate logs.db with observed proxy requests and one upstream error.
-    const dbPath = nexusLogsDbPath(home);
-    const logsDb = openNexusLogsDb(dbPath);
-    const insert = logsDb.prepare(
-      `INSERT INTO log_events (v, ts_ms, ts, level, level_rank, component, event, summary, outcome, node, agent, session_id, data_json)
-       VALUES (1, ?, ?, ?, ?, 'proxy', ?, 'summary', ?, 'local', ?, ?, '{}')`,
-    );
+    // Populate gateway-logs.jsonl with observed proxy requests and one upstream error.
+    const logsDir = path.join(home, "logs");
+    fs.mkdirSync(logsDir, { recursive: true, mode: 0o700 });
     const t1 = nowMs - 45 * 60_000; // 11:15 (bucket 46)
     const t2 = nowMs - 10 * 60_000; // 11:50 (bucket 47)
-    insert.run(t1, new Date(t1).toISOString(), "info", 20, "delivery.proxy.input_seen", "ok", "a_claude", "s_claude");
-    insert.run(t2, new Date(t2).toISOString(), "info", 20, "delivery.proxy.input_seen", "ok", "a_claude", "s_claude");
-    insert.run(t2, new Date(t2).toISOString(), "warn", 30, "delivery.proxy.error", "fail", "a_claude", "s_claude");
-    // Out-of-window event (>24h ago) must be excluded.
     const oldTs = nowMs - 26 * 60 * 60_000;
-    insert.run(oldTs, new Date(oldTs).toISOString(), "info", 20, "delivery.proxy.input_seen", "ok", "a_claude", "s_claude");
+    const journalLines = [
+      { v: 1, ts_ms: t1, ts: new Date(t1).toISOString(), level: "info", component: "proxy", event: "delivery.proxy.input_seen", summary: "summary", outcome: "ok", node: "local", agent: "a_claude", session_id: "s_claude" },
+      { v: 1, ts_ms: t2, ts: new Date(t2).toISOString(), level: "info", component: "proxy", event: "delivery.proxy.input_seen", summary: "summary", outcome: "ok", node: "local", agent: "a_claude", session_id: "s_claude" },
+      { v: 1, ts_ms: t2, ts: new Date(t2).toISOString(), level: "warn", component: "proxy", event: "delivery.proxy.error", summary: "summary", outcome: "fail", node: "local", agent: "a_claude", session_id: "s_claude" },
+      // Out-of-window event (>24h ago) must be excluded.
+      { v: 1, ts_ms: oldTs, ts: new Date(oldTs).toISOString(), level: "info", component: "proxy", event: "delivery.proxy.input_seen", summary: "summary", outcome: "ok", node: "local", agent: "a_claude", session_id: "s_claude" },
+    ];
+    fs.writeFileSync(
+      path.join(logsDir, "gateway-log-journal.jsonl"),
+      `${journalLines.map((rec) => JSON.stringify(rec)).join("\n")}\n`,
+      { mode: 0o600 },
+    );
 
-    // Also drop one spooled Codex observation in spool-proxy.jsonl to confirm spool drain works.
+    // Also drop one spooled Codex observation in spool-proxy.jsonl to confirm local fallback reads spool files.
     const t3 = nowMs - 5 * 60_000;
     fs.writeFileSync(
-      path.join(home, "logs", "spool-proxy.jsonl"),
+      path.join(logsDir, "spool-proxy.jsonl"),
       `${JSON.stringify({
         v: 1,
         ts_ms: t3,

@@ -125,6 +125,61 @@ const AGENT_DEFAULT_MODE_CAMEL_KEY: &str = "defaultMode";
 pub const AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY: &str = "autoApprovePermissions";
 const AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY: &str = "auto_approve_permissions";
 
+/// Canonical agent-metadata key holding the durable per-agent model-proxy toggle (`bool`).
+/// Defaults to `true` (proxy ON) when unset. Human-operator-only; self-toggle is refused.
+pub const AGENT_PROXY_ENABLED_METADATA_KEY: &str = "proxyEnabled";
+const AGENT_PROXY_ENABLED_SNAKE_KEY: &str = "proxy_enabled";
+
+/// Canonical agent-metadata key choosing which side-by-side proxy package routes one agent
+/// (`"legacy"` = built-in Node proxy, default; `"generic"` = pass-through native proxy).
+/// Human-operator-only; takes effect on the agent's next start.
+pub const AGENT_PROXY_CHOICE_METADATA_KEY: &str = "proxyChoice";
+const AGENT_PROXY_CHOICE_SNAKE_KEY: &str = "proxy_choice";
+
+/// Normalize an explicit proxy choice string to its canonical token (`"legacy"` or `"generic"`).
+pub fn normalize_proxy_choice_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "legacy" | "default" | "current" => Some("legacy"),
+        "generic" | "native" | "new" | "passthrough" => Some("generic"),
+        _ => None,
+    }
+}
+
+/// Parse an explicit `proxyChoice` token from serialized agent `metadata_json`.
+pub fn parse_agent_proxy_choice(metadata_json: Option<&str>) -> Option<&'static str> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_PROXY_CHOICE_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            obj.get(AGENT_PROXY_CHOICE_SNAKE_KEY)
+                .and_then(serde_json::Value::as_str)
+        })
+        .and_then(normalize_proxy_choice_token)
+}
+
+/// Resolve the effective per-agent proxy choice (defaults to `"legacy"`).
+pub fn resolve_agent_proxy_choice(metadata_json: Option<&str>) -> &'static str {
+    parse_agent_proxy_choice(metadata_json).unwrap_or("legacy")
+}
+
+/// Parse an explicit `proxyEnabled` boolean from serialized agent `metadata_json`.
+pub fn parse_agent_proxy_enabled(metadata_json: Option<&str>) -> Option<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_PROXY_ENABLED_METADATA_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| {
+            obj.get(AGENT_PROXY_ENABLED_SNAKE_KEY)
+                .and_then(serde_json::Value::as_bool)
+        })
+}
+
+/// Resolve the effective per-agent proxy toggle (default ON = `true`).
+pub fn resolve_agent_proxy_enabled(metadata_json: Option<&str>) -> bool {
+    parse_agent_proxy_enabled(metadata_json).unwrap_or(true)
+}
+
 /// Parse an explicit `autoApprovePermissions` boolean from serialized agent `metadata_json`.
 pub fn parse_agent_auto_approve_permissions(metadata_json: Option<&str>) -> Option<bool> {
     let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
@@ -336,6 +391,15 @@ pub fn json_merge_patch(target: &mut serde_json::Value, patch: &serde_json::Valu
     }
 }
 
+/// Explicit thread selector so callers preserve whether they addressed a thread by stable id,
+/// by public name, or via an untyped legacy string (which refuses ambiguous collisions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadSelector<'a> {
+    Id(&'a str),
+    Name(&'a str),
+    IdOrName(&'a str),
+}
+
 /// Repository for reading, merging, and replacing core entity metadata.
 pub struct Metadata<'a> {
     store: &'a Store,
@@ -380,6 +444,43 @@ impl<'a> Metadata<'a> {
         Ok(EntityMetadataRow {
             entity,
             id: id.to_string(),
+            agent_id: None,
+            metadata,
+            revision: 0,
+        })
+    }
+
+    /// Fetch the metadata bag for a thread addressed by an explicit [`ThreadSelector`].
+    pub async fn get_thread_by_selector(
+        &self,
+        _project: &str,
+        selector: ThreadSelector<'_>,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        let raw_selector = match selector {
+            ThreadSelector::Id(s) | ThreadSelector::Name(s) | ThreadSelector::IdOrName(s) => s,
+        };
+        let Some(thread_id) = self.resolve_thread_selector(selector).await? else {
+            return Err(NexusError::NotFound(format!("thread:{raw_selector}")));
+        };
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT metadata_json FROM threads WHERE thread_id = ?1",
+                params![thread_id.as_str()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Err(NexusError::NotFound(format!("thread:{raw_selector}")));
+        };
+        let metadata = match get_opt_text(&row, 0)? {
+            Some(raw) => serde_json::from_str(&raw).map_err(store_msg)?,
+            None => serde_json::json!({}),
+        };
+        Ok(EntityMetadataRow {
+            entity: MetadataEntity::Thread,
+            id: raw_selector.to_string(),
             agent_id: None,
             metadata,
             revision: 0,
@@ -445,13 +546,9 @@ impl<'a> Metadata<'a> {
                     .await
             }
             MetadataEntity::Thread => {
-                self.store
-                    .conn
-                    .execute(
-                        "UPDATE threads SET metadata_json = ?2 WHERE name = ?1",
-                        params![id, raw],
-                    )
-                    .await
+                return self
+                    .set_thread_by_selector(project, ThreadSelector::IdOrName(id), metadata)
+                    .await;
             }
             MetadataEntity::Agent => unreachable!("agent metadata handled atomically above"),
         }
@@ -460,6 +557,57 @@ impl<'a> Metadata<'a> {
             return Err(NexusError::NotFound(format!("{}:{id}", entity.token())));
         }
         self.get(project, entity, id).await
+    }
+
+    /// Replace the metadata JSON bag for a thread addressed by an explicit [`ThreadSelector`].
+    pub async fn set_thread_by_selector(
+        &self,
+        _project: &str,
+        selector: ThreadSelector<'_>,
+        metadata: &serde_json::Value,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        let raw_selector = match selector {
+            ThreadSelector::Id(s) | ThreadSelector::Name(s) | ThreadSelector::IdOrName(s) => s,
+        };
+        let Some(thread_id) = self.resolve_thread_selector(selector).await? else {
+            return Err(NexusError::NotFound(format!("thread:{raw_selector}")));
+        };
+        let raw = serde_json::to_string(metadata).map_err(store_msg)?;
+        let changed = self
+            .store
+            .conn
+            .execute(
+                "UPDATE threads SET metadata_json = ?2 WHERE thread_id = ?1",
+                params![thread_id.as_str(), raw],
+            )
+            .await
+            .map_err(store_err)?;
+        if changed == 0 {
+            return Err(NexusError::NotFound(format!("thread:{raw_selector}")));
+        }
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT metadata_json FROM threads WHERE thread_id = ?1",
+                params![thread_id.as_str()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Err(NexusError::NotFound(format!("thread:{thread_id}")));
+        };
+        let parsed = match get_opt_text(&row, 0)? {
+            Some(text) => serde_json::from_str(&text).map_err(store_msg)?,
+            None => serde_json::json!({}),
+        };
+        Ok(EntityMetadataRow {
+            entity: MetadataEntity::Thread,
+            id: raw_selector.to_string(),
+            agent_id: None,
+            metadata: parsed,
+            revision: 0,
+        })
     }
 
     /// Replace the metadata JSON bag for one durable agent with optional optimistic concurrency.
@@ -485,6 +633,45 @@ impl<'a> Metadata<'a> {
             MetadataEntity::Agent,
             id,
             &serde_json::json!({ AGENT_AUTO_REPLY_METADATA_KEY: mode.as_str() }),
+            None,
+        )
+        .await
+    }
+
+    /// Persist `proxyEnabled` (`true` | `false`) into one agent's metadata bag cleanly via merge
+    /// patch (daemon internal configuration path).
+    pub async fn set_agent_proxy_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        self.merge_patch(
+            "",
+            MetadataEntity::Agent,
+            id,
+            &serde_json::json!({ AGENT_PROXY_ENABLED_METADATA_KEY: enabled }),
+            None,
+        )
+        .await
+    }
+
+    /// Persist `proxyChoice` (`"legacy"` | `"generic"`) into one agent's metadata bag cleanly via
+    /// merge patch (daemon internal configuration path).
+    pub async fn set_agent_proxy_choice(
+        &self,
+        id: &str,
+        choice: &str,
+    ) -> Result<EntityMetadataRow, NexusError> {
+        let Some(canonical) = normalize_proxy_choice_token(choice) else {
+            return Err(NexusError::Invalid(format!(
+                "invalid `{AGENT_PROXY_CHOICE_METADATA_KEY}` value {choice:?} (expected legacy|generic)"
+            )));
+        };
+        self.merge_patch(
+            "",
+            MetadataEntity::Agent,
+            id,
+            &serde_json::json!({ AGENT_PROXY_CHOICE_METADATA_KEY: canonical }),
             None,
         )
         .await
@@ -589,6 +776,8 @@ impl<'a> Metadata<'a> {
             };
             normalize_and_validate_agent_auto_reply(&mut next_metadata)?;
             normalize_and_validate_agent_default_mode(&mut next_metadata)?;
+            normalize_and_validate_agent_proxy_enabled(&mut next_metadata)?;
+            normalize_and_validate_agent_proxy_choice(&mut next_metadata)?;
             normalize_and_validate_agent_avatar(&mut next_metadata)?;
             let next_revision = current_revision
                 .checked_add(1)
@@ -855,11 +1044,117 @@ impl<'a> Metadata<'a> {
         }
     }
 
+    pub async fn resolve_thread_selector(
+        &self,
+        selector: ThreadSelector<'_>,
+    ) -> Result<Option<String>, NexusError> {
+        match selector {
+            ThreadSelector::Id(id) => {
+                let mut by_id = self
+                    .store
+                    .conn
+                    .query(
+                        "SELECT thread_id FROM threads WHERE thread_id = ?1 LIMIT 1",
+                        params![id],
+                    )
+                    .await
+                    .map_err(store_err)?;
+                match by_id.next().await.map_err(store_err)? {
+                    Some(row) => Ok(Some(get_text(&row, 0)?)),
+                    None => Ok(None),
+                }
+            }
+            ThreadSelector::Name(name) => {
+                let mut by_name = self
+                    .store
+                    .conn
+                    .query(
+                        "SELECT thread_id FROM threads WHERE name = ?1 LIMIT 2",
+                        params![name],
+                    )
+                    .await
+                    .map_err(store_err)?;
+                let Some(first) = by_name.next().await.map_err(store_err)? else {
+                    return Ok(None);
+                };
+                let first_id = get_text(&first, 0)?;
+                if by_name.next().await.map_err(store_err)?.is_some() {
+                    return Err(NexusError::Ambiguous(format!(
+                        "thread name {name:?} matches multiple threads; address it by stable thread id"
+                    )));
+                }
+                Ok(Some(first_id))
+            }
+            ThreadSelector::IdOrName(raw) => {
+                let mut matched_ids: Vec<String> = Vec::new();
+                let mut by_id = self
+                    .store
+                    .conn
+                    .query(
+                        "SELECT thread_id FROM threads WHERE thread_id = ?1 LIMIT 1",
+                        params![raw],
+                    )
+                    .await
+                    .map_err(store_err)?;
+                if let Some(row) = by_id.next().await.map_err(store_err)? {
+                    matched_ids.push(get_text(&row, 0)?);
+                }
+                drop(by_id);
+
+                let mut by_name = self
+                    .store
+                    .conn
+                    .query(
+                        "SELECT thread_id FROM threads WHERE name = ?1 LIMIT 2",
+                        params![raw],
+                    )
+                    .await
+                    .map_err(store_err)?;
+                while let Some(row) = by_name.next().await.map_err(store_err)? {
+                    let tid = get_text(&row, 0)?;
+                    if !matched_ids.contains(&tid) {
+                        matched_ids.push(tid);
+                    }
+                }
+                match matched_ids.len() {
+                    0 => Ok(None),
+                    1 => Ok(Some(matched_ids.remove(0))),
+                    _ => Err(NexusError::Ambiguous(format!(
+                        "thread selector {raw:?} is ambiguous; pass threadId or name explicitly"
+                    ))),
+                }
+            }
+        }
+    }
+
+    async fn resolve_thread_id(&self, id: &str) -> Result<Option<String>, NexusError> {
+        self.resolve_thread_selector(ThreadSelector::IdOrName(id))
+            .await
+    }
+
     async fn select_metadata(
         &self,
         entity: MetadataEntity,
         id: &str,
     ) -> Result<Option<Option<String>>, NexusError> {
+        if entity == MetadataEntity::Thread {
+            let Some(thread_id) = self.resolve_thread_id(id).await? else {
+                return Ok(None);
+            };
+            let mut rows = self
+                .store
+                .conn
+                .query(
+                    "SELECT metadata_json FROM threads WHERE thread_id = ?1",
+                    params![thread_id],
+                )
+                .await
+                .map_err(store_err)?;
+            let Some(row) = rows.next().await.map_err(store_err)? else {
+                return Ok(None);
+            };
+            return Ok(Some(get_opt_text(&row, 0)?));
+        }
         let sql = match entity {
             MetadataEntity::Message => {
                 "SELECT message_id, metadata_json FROM messages WHERE message_id = ?1"
@@ -867,7 +1162,7 @@ impl<'a> Metadata<'a> {
             MetadataEntity::Session => {
                 "SELECT session_id, metadata_json FROM sessions WHERE session_id = ?1"
             }
-            MetadataEntity::Thread => "SELECT name, metadata_json FROM threads WHERE name = ?1",
+            MetadataEntity::Thread => unreachable!("thread metadata resolved by thread_id above"),
             MetadataEntity::Agent => unreachable!("agent metadata uses select_agent_metadata"),
         };
         let mut rows = self
@@ -948,6 +1243,86 @@ fn normalize_and_validate_agent_default_mode(
         serde_json::Value::String(mode.as_str().to_string()),
     );
     Ok(())
+}
+
+fn normalize_and_validate_agent_proxy_enabled(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    let camel = map.remove(AGENT_PROXY_ENABLED_METADATA_KEY);
+    let snake = map.remove(AGENT_PROXY_ENABLED_SNAKE_KEY);
+    let parse_bool_field =
+        |key: &str, val: Option<serde_json::Value>| -> Result<Option<bool>, NexusError> {
+            let Some(v) = val else {
+                return Ok(None);
+            };
+            if v.is_null() {
+                return Ok(None);
+            }
+            v.as_bool().map(Some).ok_or_else(|| {
+                NexusError::Invalid(format!(
+                    "invalid `{key}` value {v} (expected boolean true|false)"
+                ))
+            })
+        };
+    let c = parse_bool_field(AGENT_PROXY_ENABLED_METADATA_KEY, camel)?;
+    let s = parse_bool_field(AGENT_PROXY_ENABLED_SNAKE_KEY, snake)?;
+    match (c, s) {
+        (Some(a), Some(b)) if a != b => Err(NexusError::Invalid(format!(
+            "conflicting `{AGENT_PROXY_ENABLED_METADATA_KEY}` and `{AGENT_PROXY_ENABLED_SNAKE_KEY}` values"
+        ))),
+        (Some(enabled), _) | (_, Some(enabled)) => {
+            map.insert(
+                AGENT_PROXY_ENABLED_METADATA_KEY.to_string(),
+                serde_json::Value::Bool(enabled),
+            );
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
+}
+
+fn normalize_and_validate_agent_proxy_choice(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    let camel = map.remove(AGENT_PROXY_CHOICE_METADATA_KEY);
+    let snake = map.remove(AGENT_PROXY_CHOICE_SNAKE_KEY);
+    let parse_choice_field =
+        |key: &str, val: Option<serde_json::Value>| -> Result<Option<&'static str>, NexusError> {
+            match val {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(raw)) => normalize_proxy_choice_token(&raw)
+                    .map(Some)
+                    .ok_or_else(|| {
+                        NexusError::Invalid(format!(
+                            "invalid `{key}` value {raw:?} (expected legacy|generic)"
+                        ))
+                    }),
+                Some(_) => Err(NexusError::Invalid(format!(
+                    "agent metadata `{key}` must be 'legacy' or 'generic'"
+                ))),
+            }
+        };
+    let c = parse_choice_field(AGENT_PROXY_CHOICE_METADATA_KEY, camel)?;
+    let s = parse_choice_field(AGENT_PROXY_CHOICE_SNAKE_KEY, snake)?;
+    match (c, s) {
+        (Some(a), Some(b)) if a != b => Err(NexusError::Invalid(format!(
+            "conflicting `{AGENT_PROXY_CHOICE_METADATA_KEY}` and `{AGENT_PROXY_CHOICE_SNAKE_KEY}` values"
+        ))),
+        (Some(choice), _) | (_, Some(choice)) => {
+            map.insert(
+                AGENT_PROXY_CHOICE_METADATA_KEY.to_string(),
+                serde_json::Value::String(choice.to_string()),
+            );
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
 }
 
 fn image_magic_matches_mime(mime: &str, bytes: &[u8]) -> bool {
@@ -1152,6 +1527,26 @@ fn guard_protected_agent_metadata(
         (
             AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY,
             "auto-approve permissions",
+            writer.human_operator,
+        ),
+        (
+            AGENT_PROXY_ENABLED_METADATA_KEY,
+            "proxy routing setting",
+            writer.human_operator,
+        ),
+        (
+            AGENT_PROXY_ENABLED_SNAKE_KEY,
+            "proxy routing setting",
+            writer.human_operator,
+        ),
+        (
+            AGENT_PROXY_CHOICE_METADATA_KEY,
+            "proxy package selection",
+            writer.human_operator,
+        ),
+        (
+            AGENT_PROXY_CHOICE_SNAKE_KEY,
+            "proxy package selection",
             writer.human_operator,
         ),
     ] {

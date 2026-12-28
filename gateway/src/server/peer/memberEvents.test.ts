@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -289,22 +289,15 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
     const desk = await createPeerNode("desk");
 
     const now = Date.now();
-    await box2.db.batch(
-      [
-        {
-          sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES ('a_box2_claude', 'claude', 'owner', 'agent', 'agent', ?, ?)`,
-          args: [JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: "claude" }), now],
-        },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-                VALUES ('s_box2_claude', 'a_box2_claude', 's_box2_claude', 'claude', 'headed', 'pty', '/work', NULL, 'online', ?)`,
-          args: [now],
-        },
-      ],
-      "write",
-    );
+    await seedTestIdentity(box2.db, {
+      agentId: "a_box2_claude", name: "claude", owner: "owner", role: "agent", tier: "agent",
+      metadataJson: JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: "claude" }),
+      updatedAt: now,
+    });
+    await seedTestRuntime(box2.db, {
+      runtimeId: "s_box2_claude", agentId: "a_box2_claude", sessionId: "s_box2_claude",
+      harness: "claude", mode: "headed", backend: "pty", cwd: "/work", status: "online", updatedAt: now,
+    });
     box2.bus.publish("runtime-snapshots");
     box2.bus.publish("fleet-roster");
 

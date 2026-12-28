@@ -206,6 +206,10 @@ pub struct Decision {
 
 impl Decision {
     pub fn acquire(home: &Path) -> Result<Option<Self>, String> {
+        #[cfg(windows)]
+        crate::daemon::win_pipe_security::ensure_private_dir_win32(home)
+            .map_err(|e| format!("secure nexus home {}: {e}", home.display()))?;
+        #[cfg(not(windows))]
         fs::create_dir_all(home).map_err(|e| e.to_string())?;
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);

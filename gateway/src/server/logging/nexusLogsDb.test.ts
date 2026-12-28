@@ -437,9 +437,10 @@ describe("nexusLogsDb", () => {
           ownerSession: {
             sessionId: "ds_owner_logs",
             deviceId: "dev_owner_logs",
-            label: "Phone",
-            issuedAt: 1_000,
+            keyEpoch: 1,
+            policyRevision: 1,
             expiresAt: 9_999_999_999,
+            idleTimeoutMs: 60_000,
           },
           scopes: ["admin:*"],
         },

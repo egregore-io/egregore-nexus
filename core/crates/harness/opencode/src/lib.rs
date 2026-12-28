@@ -10,6 +10,134 @@ pub mod storage;
 pub const SERVE_SOURCE: &str = include_str!("serve.mjs");
 /// The harness id OpenCode runtimes and their children are attributed under.
 pub const HARNESS_ID: &str = "opencode";
+/// Clear refusal shown when a headed terminal launch targets OpenCode 2 or newer.
+pub const OPENCODE_HEADED_UNSUPPORTED_MESSAGE: &str =
+    "OpenCode 2 cannot run in a terminal here yet. Start it without a terminal.";
+
+/// Extract the major version number from `opencode --version` output.
+pub fn parse_opencode_major_version(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let candidate = token
+            .trim_start_matches(['v', 'V'])
+            .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        if let Some((major_str, rest)) = candidate.split_once('.') {
+            if !major_str.is_empty()
+                && major_str.bytes().all(|b| b.is_ascii_digit())
+                && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            {
+                return major_str.parse::<u32>().ok();
+            }
+        }
+    }
+    None
+}
+
+const MAX_OPENCODE_PACKAGE_JSON_BYTES: u64 = 64 * 1024;
+const MAX_OPENCODE_VERSION_FILE_BYTES: u64 = 64;
+
+fn is_opencode_package_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "opencode"
+        || lower == "opencode-ai"
+        || lower.starts_with("opencode-")
+        || lower.starts_with("@opencode/")
+}
+
+fn read_major_version_from_marker(path: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_OPENCODE_VERSION_FILE_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_OPENCODE_VERSION_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_OPENCODE_VERSION_FILE_BYTES {
+        return None;
+    }
+    parse_opencode_major_version(std::str::from_utf8(&raw).ok()?)
+}
+
+fn read_major_version_from_package_json(path: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_OPENCODE_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_OPENCODE_PACKAGE_JSON_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_OPENCODE_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let name = doc.get("name").and_then(serde_json::Value::as_str)?;
+    if !is_opencode_package_name(name) {
+        return None;
+    }
+    let version = doc.get("version").and_then(serde_json::Value::as_str)?;
+    parse_opencode_major_version(version)
+}
+
+fn push_package_json_candidates(
+    base_dir: &std::path::Path,
+    candidates: &mut Vec<std::path::PathBuf>,
+) {
+    candidates.push(base_dir.join("package.json"));
+    candidates.push(base_dir.join("node_modules/opencode-ai/package.json"));
+    candidates.push(base_dir.join("node_modules/@opencode/cli/package.json"));
+    if let Some(parent) = base_dir.parent() {
+        candidates.push(parent.join("package.json"));
+        candidates.push(parent.join("lib/node_modules/opencode-ai/package.json"));
+        candidates.push(parent.join("lib/node_modules/@opencode/cli/package.json"));
+        candidates.push(parent.join("node_modules/opencode-ai/package.json"));
+        candidates.push(parent.join("node_modules/@opencode/cli/package.json"));
+    }
+}
+
+/// Detect the OpenCode major version strictly from an adjacent `opencode.version` marker (written
+/// by Lens on standalone downloads) or nearby `package.json` metadata without spawning the
+/// executable. Checks all metadata for the resolved symlink target before any lexical fallback
+/// directory. Returns `None` when unknown so callers proceed as before.
+pub fn detect_opencode_major_version(bin: &std::path::Path) -> Option<u32> {
+    let mut dirs = Vec::new();
+    if let Ok(resolved) = std::fs::canonicalize(bin) {
+        if let Some(dir) = resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(dir) = bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if !dirs.iter().any(|existing| existing == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    for dir in &dirs {
+        if let Some(major) = read_major_version_from_marker(&dir.join("opencode.version")) {
+            return Some(major);
+        }
+        let mut candidates = Vec::new();
+        push_package_json_candidates(dir, &mut candidates);
+        for candidate in candidates {
+            if let Some(major) = read_major_version_from_package_json(&candidate) {
+                return Some(major);
+            }
+        }
+    }
+    None
+}
+
+/// Return `true` when the resolved OpenCode binary reports major version 2 or newer.
+pub fn opencode_requires_headless_mode(bin: &std::path::Path) -> bool {
+    detect_opencode_major_version(bin).is_some_and(|major| major >= 2)
+}
 
 use nexus_harness_core::{
     native_harness_program, Harness, HarnessError, HarnessHookCapabilities, HarnessMode,

@@ -17,6 +17,34 @@ pub enum GatewayProjectionDeliveryMode {
     BestEffort,
 }
 
+/// Which runtime owns user-defined message hook execution (`$NEXUS_HOME/hooks/*.toml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HooksOwner {
+    /// Gateway executes user hooks; Core owns the pre-send choke point and delegates to Gateway.
+    #[default]
+    Gateway,
+    /// Core executes user hooks directly; Gateway acts only as a listener.
+    Core,
+}
+
+impl std::str::FromStr for HooksOwner {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "gateway" => Ok(Self::Gateway),
+            "core" => Ok(Self::Core),
+            other => Err(format!(
+                "invalid hooks_owner {other:?}; expected gateway or core"
+            )),
+        }
+    }
+}
+
+/// Default whole-chain timeout budget for pre-send message hook evaluation (milliseconds).
+pub const DEFAULT_HOOK_CHAIN_TIMEOUT_MS: u64 = 8_000;
+
 /// Whether canonical sends may bypass Gateway-owned message hooks when no provider is available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -143,6 +171,16 @@ pub struct Config {
     pub gateway_projection: GatewayProjectionBacklogConfig,
     /// Availability policy for the blocking Gateway-owned `before_send` hook boundary.
     pub hook_gateway_mode: HookGatewayMode,
+    /// Optional recipient name notified when automatic bus-paste recovery fails or is uncertain.
+    /// When unset, notifies the affected agent's owner or the local operator.
+    #[serde(default)]
+    pub paste_recovery_notice_target: Option<String>,
+    /// Which runtime owns user-defined message hook execution (`gateway` or `core`).
+    #[serde(default)]
+    pub hooks_owner: HooksOwner,
+    /// Whole-chain timeout budget for pre-send message hook evaluation in milliseconds.
+    #[serde(default = "default_hook_chain_timeout_ms")]
+    pub hook_chain_timeout_ms: u64,
     /// Bounded volatile child lane (native subagent streams): rows retained per owner session.
     pub child_stream_max_rows_per_session: u32,
     /// Bytes retained per owner session, counting data plus child identity, source reference
@@ -219,6 +257,9 @@ impl Default for Config {
             launch_backend: None,
             gateway_projection: GatewayProjectionBacklogConfig::default(),
             hook_gateway_mode: HookGatewayMode::Optional,
+            paste_recovery_notice_target: None,
+            hooks_owner: HooksOwner::Gateway,
+            hook_chain_timeout_ms: DEFAULT_HOOK_CHAIN_TIMEOUT_MS,
             child_stream_max_rows_per_session: 2048,
             child_stream_max_bytes_per_session: 4 * 1024 * 1024,
             child_stream_max_lanes_per_session: 256,
@@ -460,6 +501,10 @@ pub fn read_gateway_projection_delivery_mode(
         .parse()
         .map(Some)
         .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
+fn default_hook_chain_timeout_ms() -> u64 {
+    DEFAULT_HOOK_CHAIN_TIMEOUT_MS
 }
 
 fn is_client_url(s: &str) -> bool {

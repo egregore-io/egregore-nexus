@@ -28,6 +28,10 @@ pub struct MetadataSetRequest {
     pub entity: MetadataEntityKind,
     /// Entity id. For threads and agents this may be the public name; messages/sessions use ids.
     pub id: String,
+    /// Optional explicit selector kind for threads (`"id"` or `"name"`). When omitted, untyped
+    /// selectors refuse ambiguous id-vs-name collisions.
+    #[serde(default, alias = "id_kind", skip_serializing_if = "Option::is_none")]
+    pub id_kind: Option<String>,
     /// Opaque JSON payload. For agents this is an RFC 7396 JSON Merge Patch by default unless `replace` is `true`.
     pub metadata: serde_json::Value,
     /// Optional optimistic concurrency revision fence (`If-Match` / `expectedRevision`).
@@ -50,6 +54,10 @@ pub struct MetadataSetRequest {
 pub struct MetadataGetRequest {
     pub entity: MetadataEntityKind,
     pub id: String,
+    /// Optional explicit selector kind for threads (`"id"` or `"name"`). When omitted, untyped
+    /// selectors refuse ambiguous id-vs-name collisions.
+    #[serde(default, alias = "id_kind", skip_serializing_if = "Option::is_none")]
+    pub id_kind: Option<String>,
 }
 
 /// Metadata response for REST and command-intent callers.

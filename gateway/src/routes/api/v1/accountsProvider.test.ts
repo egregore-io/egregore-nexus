@@ -3,7 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { handle, type ApiDeps, type GatewayCallerIdentity } from "@server/api/router";
+import { handle, type ApiDeps, type ApiRequest } from "@server/api/router";
+import type { GatewayCallerIdentity } from "@server/api/http";
 import { createPluginAccountsProvider, verifyPluginBinary } from "@server/accounts/provider";
 import { closeNexusLogsDbForTest, queryNexusLogs } from "@server/logging/nexusLogsDb";
 import { Kind, Locality, Tier } from "@shared/types";
@@ -65,6 +66,12 @@ function stubDeps(nexusHome: string): ApiDeps {
   };
 }
 
+function apiReq(
+  init: Omit<ApiRequest, "query" | "headers"> & Partial<Pick<ApiRequest, "query" | "headers">>,
+): ApiRequest {
+  return { query: {}, headers: {}, ...init };
+}
+
 function installSyntheticPlugin(
   nexusHome: string,
   opts: { id: string; capabilities: string[]; scriptBody: string },
@@ -118,16 +125,16 @@ describe("Gateway provider-agnostic accounts surface", () => {
     const home = makeTempHome();
     const deps = stubDeps(home);
 
-    const caps = await handle({ method: "GET", path: "/api/v1/capabilities", caller: humanAdmin }, deps);
+    const caps = await handle(apiReq({ method: "GET", path: "/api/v1/capabilities", caller: humanAdmin }), deps);
     expect(caps.status).toBe(200);
     expect((caps.body as any).protocol.surfaces.accountsProvider).toEqual({
       available: false,
       version: 1,
     });
 
-    const list = await handle({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }, deps);
+    const list = await handle(apiReq({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }), deps);
     expect(list.status).toBe(200);
-    expect(list.body).toEqual({ accounts: [], providerAvailable: false });
+    expect(list.body).toEqual({ accounts: [], providerAvailable: false, canRemove: false });
   });
 
   it("routes reads & human-operator mutations to ANY synthetic accounts.provider plugin and denies privileged agents", async () => {
@@ -163,6 +170,8 @@ if (req.method === "accounts.list") {
   console.log(JSON.stringify({ result: { ...base, status: "active" } }));
 } else if (req.method === "accounts.refreshUsage") {
   console.log(JSON.stringify({ result: base }));
+} else if (req.method === "accounts.setOwnLogin") {
+  console.log(JSON.stringify({ result: { ok: true, agentId: req.params.agentId, harness: req.params.harness, own: req.params.own } }));
 }
 `;
     const mockIdentitiesScript = `#!/usr/bin/env node
@@ -186,14 +195,14 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
     });
     installSyntheticPlugin(home, {
       id: "identities",
-      capabilities: [],
+      capabilities: ["identities.carrier"],
       scriptBody: mockIdentitiesScript,
     });
 
     const deps = stubDeps(home);
 
     // Capabilities advertises the synthetic provider dynamically without naming any hardcoded plugin.
-    const caps = await handle({ method: "GET", path: "/api/v1/capabilities", caller: humanAdmin }, deps);
+    const caps = await handle(apiReq({ method: "GET", path: "/api/v1/capabilities", caller: humanAdmin }), deps);
     expect((caps.body as any).protocol.surfaces.accountsProvider).toEqual({
       available: true,
       providerId: "custom-accounts-alt",
@@ -202,28 +211,28 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
 
     // Privileged agent (Tier::Admin + isPrivilegedAgent) and standard agent are DENIED on reads AND mutations!
     for (const caller of [privilegedAgent, standardAgent]) {
-      const r1 = await handle({ method: "GET", path: "/api/v1/accounts", caller }, deps);
+      const r1 = await handle(apiReq({ method: "GET", path: "/api/v1/accounts", caller }), deps);
       expect(r1.status).toBe(403);
       const r2 = await handle(
-        { method: "PATCH", path: "/api/v1/accounts/acc_01SYNTH/label", caller, body: { label: "Hacked" } },
+        apiReq({ method: "PATCH", path: "/api/v1/accounts/acc_01SYNTH/label", caller, body: { label: "Hacked" } }),
         deps,
       );
       expect(r2.status).toBe(403);
       const r3 = await handle(
-        { method: "POST", path: "/api/v1/identities/agt_01A/accounts/attach", caller, body: { accountId: "acc_01SYNTH" } },
+        apiReq({ method: "POST", path: "/api/v1/identities/agt_01A/accounts/attach", caller, body: { accountId: "acc_01SYNTH" } }),
         deps,
       );
       expect(r3.status).toBe(403);
     }
 
     // Human local operator succeeds on list, detail, T-1279 rename, pause, resume, attach, detach.
-    const list = await handle({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }, deps);
+    const list = await handle(apiReq({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }), deps);
     expect(list.status).toBe(200);
     expect((list.body as any).providerAvailable).toBe(true);
     expect((list.body as any).accounts[0].id).toBe("acc_01SYNTH");
 
     const renamed = await handle(
-      { method: "PATCH", path: "/api/v1/accounts/acc_01SYNTH/label", caller: humanAdmin, body: { label: "Primary" } },
+      apiReq({ method: "PATCH", path: "/api/v1/accounts/acc_01SYNTH/label", caller: humanAdmin, body: { label: "Primary" } }),
       deps,
     );
     expect(renamed.status).toBe(200);
@@ -231,14 +240,14 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
     expect((renamed.body as any).account.authRevision).toBe(4);
 
     const paused = await handle(
-      { method: "POST", path: "/api/v1/accounts/acc_01SYNTH/pause", caller: humanAdmin },
+      apiReq({ method: "POST", path: "/api/v1/accounts/acc_01SYNTH/pause", caller: humanAdmin }),
       deps,
     );
     expect(paused.status).toBe(200);
     expect((paused.body as any).account.status).toBe("disabled");
 
     const attached = await handle(
-      { method: "POST", path: "/api/v1/identities/agt_01A/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } },
+      apiReq({ method: "POST", path: "/api/v1/identities/agt_01A/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } }),
       deps,
     );
     expect(attached.status).toBe(200);
@@ -246,14 +255,14 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
 
     // Headless locked operator key fails closed with 503 operator_key_unavailable.
     const locked = await handle(
-      { method: "POST", path: "/api/v1/identities/agt_LOCKED/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } },
+      apiReq({ method: "POST", path: "/api/v1/identities/agt_LOCKED/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } }),
       deps,
     );
     expect(locked.status).toBe(503);
     expect(JSON.stringify(locked.body)).toContain("operator_key_unavailable");
 
     const detached = await handle(
-      { method: "DELETE", path: "/api/v1/identities/agt_01A/accounts/claude", caller: humanAdmin },
+      apiReq({ method: "DELETE", path: "/api/v1/identities/agt_01A/accounts/claude", caller: humanAdmin }),
       deps,
     );
     expect(detached.status).toBe(200);
@@ -261,12 +270,12 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
 
     // Leading '-' option-like IDs are rejected (400).
     const badId = await handle(
-      { method: "PATCH", path: "/api/v1/accounts/-flag/label", caller: humanAdmin, body: { label: "Ok" } },
+      apiReq({ method: "PATCH", path: "/api/v1/accounts/-flag/label", caller: humanAdmin, body: { label: "Ok" } }),
       deps,
     );
     expect(badId.status).toBe(400);
     const badAttach = await handle(
-      { method: "POST", path: "/api/v1/identities/-agent/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } },
+      apiReq({ method: "POST", path: "/api/v1/identities/-agent/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } }),
       deps,
     );
     expect(badAttach.status).toBe(400);
@@ -283,7 +292,7 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
     // Tamper binary bytes -> SHA-256 verification fails closed.
     fs.writeFileSync(binaryPath, "#!/bin/sh\necho 'tampered'\n", { mode: 0o700 });
     const deps = stubDeps(home);
-    const tampered = await handle({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }, deps);
+    const tampered = await handle(apiReq({ method: "GET", path: "/api/v1/accounts", caller: humanAdmin }), deps);
     expect(tampered.status).toBe(503);
 
     // Symlink binary -> lstat check fails closed.
@@ -324,6 +333,8 @@ if (req.method === "accounts.rename") {
   console.log(JSON.stringify({ result: { ...base, label: req.params.label } }));
 } else if (req.method === "accounts.pause") {
   console.log(JSON.stringify({ result: { ...base, status: "disabled", authRevision: 3 } }));
+} else if (req.method === "accounts.setOwnLogin") {
+  console.log(JSON.stringify({ result: { ok: true, agentId: req.params.agentId, harness: req.params.harness, own: req.params.own } }));
 } else {
   console.log(JSON.stringify({ result: base }));
 }
@@ -331,7 +342,7 @@ if (req.method === "accounts.rename") {
       });
       installSyntheticPlugin(home, {
         id: "identities",
-        capabilities: [],
+        capabilities: ["identities.carrier"],
         scriptBody: `#!/usr/bin/env node
 const args = process.argv.slice(2);
 const dashIdx = args.indexOf("--");
@@ -345,10 +356,10 @@ console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-acc
       });
 
       const deps = stubDeps(home);
-      expect((await handle({ method: "POST", path: "/api/v1/identities/agt_01LOG/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01LOG" } }, deps)).status).toBe(200);
-      expect((await handle({ method: "POST", path: "/api/v1/identities/agt_01LOG/accounts/attach", caller: humanAdmin, body: { accountId: "acc_02LOG", replace: true } }, deps)).status).toBe(200);
-      expect((await handle({ method: "POST", path: "/api/v1/identities/agt_FAIL/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01LOG" } }, deps)).status).toBe(503);
-      expect((await handle({ method: "DELETE", path: "/api/v1/identities/agt_01LOG/accounts/claude", caller: humanAdmin }, deps)).status).toBe(200);
+      expect((await handle(apiReq({ method: "POST", path: "/api/v1/identities/agt_01LOG/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01LOG" } }), deps)).status).toBe(200);
+      expect((await handle(apiReq({ method: "POST", path: "/api/v1/identities/agt_01LOG/accounts/attach", caller: humanAdmin, body: { accountId: "acc_02LOG", replace: true } }), deps)).status).toBe(200);
+      expect((await handle(apiReq({ method: "POST", path: "/api/v1/identities/agt_FAIL/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01LOG" } }), deps)).status).toBe(503);
+      expect((await handle(apiReq({ method: "DELETE", path: "/api/v1/identities/agt_01LOG/accounts/claude", caller: humanAdmin }), deps)).status).toBe(200);
 
       const rows = queryNexusLogs({ events: ["account.*"], ascending: true }, { nexusHome: home });
       expect(rows.map((r) => [r.event, r.outcome, r.agent])).toEqual([

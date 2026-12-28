@@ -21,6 +21,7 @@ import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
 import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 import type { AccountsProviderPort } from "@server/accounts/provider";
 import type { AccountLoginManager } from "@server/accounts/loginManager";
+import type { OpenCodeKeyManager } from "@server/accounts/opencodeKeys";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -88,6 +89,18 @@ export interface GatewayCallerIdentity {
   clientKey?: string;
   tokenId?: string;
   expiresAt?: number;
+  /** Verified server-derived delegation scope on a local registered system program (`"full_operator"` | `null`). */
+  delegationScope?: string | null;
+  /** Whether a registered local system program's entrypoint content changed since registration. */
+  contentChanged?: boolean;
+  /** Program registration mode (`"manual"` | `"auto"`). */
+  registrationMode?: "manual" | "auto";
+  /** Whether an operator desktop login session was active when minted. */
+  operatorSessionUnlocked?: boolean;
+  /** Registered child program names owned by this system program. */
+  registeredChildNames?: string[];
+  /** Pending unverified operator proof metadata (when present, delegation must never apply). */
+  pendingOperatorProof?: Record<string, unknown>;
 }
 
 /** Gateway-local operational error used by command-ingress and API handlers. */
@@ -326,6 +339,8 @@ export interface ApiDeps {
   accountsProvider?: AccountsProviderPort;
   /** Optional account login flow supervisor (T-1811; defaults to process singleton). */
   accountLoginManager?: AccountLoginManager;
+  /** Optional manager for OpenCode API key verification and CLI storage. */
+  openCodeKeyManager?: OpenCodeKeyManager;
   /** Optional env override for registered login harness discovery (tests). */
   loginHarnessEnv?: NodeJS.ProcessEnv;
   /** Live process-local transport host registry; absent means no configured host. */

@@ -20,8 +20,8 @@ use crate::harness_registry::harness_registry_by_id;
 pub(crate) enum PromptSlashAction {
     /// Send the prompt text through the normal harness prompt injection path.
     PromptVerbatim,
-    /// Execute the runtime's native context-compaction operation.
-    NativeCompact,
+    /// Execute the runtime's native context-compaction operation with optional instructions.
+    NativeCompact(Option<String>),
     /// Queue a headed model change through the exact session configuration port.
     QueueModelSwitch(String),
 }
@@ -68,14 +68,15 @@ pub(crate) fn prompt_slash_action(
             }
         }
         SlashCommandAction::NativeCompact => {
-            if (kind.as_str() == "codex"
-                && matches!(
-                    row.transport.as_deref(),
-                    Some("codex-appserver") | Some("acp")
-                ))
-                || (kind.as_str() == "hermes" && row.transport.as_deref() == Some("pty"))
+            if matches!(
+                row.transport.as_deref(),
+                Some("pty") | Some("codex-appserver")
+            ) || (kind.as_str() == "codex" && row.transport.as_deref() == Some("acp"))
             {
-                Ok(Some(PromptSlashAction::NativeCompact))
+                let note = command.args.trim();
+                Ok(Some(PromptSlashAction::NativeCompact(
+                    (!note.is_empty()).then(|| note.to_owned()),
+                )))
             } else {
                 Err(unsupported(
                     row,

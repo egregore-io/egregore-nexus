@@ -209,10 +209,7 @@ impl DaemonPaths {
 
 /// Return the daemon state root. All lifecycle-created files go through this helper.
 pub fn nexus_home() -> PathBuf {
-    env::var_os("NEXUS_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(default_nexus_home)
+    nexus_common::config::resolve_nexus_home()
 }
 
 /// Return the user's default Nexus home (`~/.nexus`), independent of `NEXUS_HOME`.
@@ -351,10 +348,21 @@ async fn start(args: StartArgs) -> Result<(), LifecycleError> {
     start_with_announcement(args, true).await
 }
 
+fn ensure_nexus_home_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::daemon::win_pipe_security::ensure_private_dir_win32(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
 async fn start_with_announcement(args: StartArgs, announce: bool) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("start")?;
     let paths = DaemonPaths::resolve();
-    fs::create_dir_all(&paths.home)?;
+    ensure_nexus_home_dir(&paths.home)?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
     supervisor.start()?;
@@ -513,7 +521,7 @@ pub fn rewrite_service_after_update(binary: PathBuf) -> Result<(), LifecycleErro
 async fn stop(args: StopArgs) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("stop")?;
     let paths = DaemonPaths::resolve();
-    fs::create_dir_all(&paths.home)?;
+    ensure_nexus_home_dir(&paths.home)?;
     write_shutdown_attribution(&paths, "stop")?;
     let home_for_keyring = paths.home.clone();
     #[cfg(target_os = "linux")]
@@ -543,7 +551,7 @@ async fn restart_with_announcement(
 ) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("restart")?;
     let paths = DaemonPaths::resolve();
-    fs::create_dir_all(&paths.home)?;
+    ensure_nexus_home_dir(&paths.home)?;
     write_shutdown_attribution(&paths, "restart")?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let supervisor = select_control_supervisor(&paths, binary);
@@ -583,7 +591,7 @@ async fn install_service_inner(
     ensure_operator_supervision_for("install")?;
     let paths = DaemonPaths::resolve();
     ensure_default_nexus_home_for_service(&paths.home, "install")?;
-    fs::create_dir_all(&paths.home)?;
+    ensure_nexus_home_dir(&paths.home)?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let previous_supervisor = select_control_supervisor(&paths, binary.clone());
     let was_running = read_pid(&paths.pid_file)
@@ -1017,7 +1025,7 @@ fn ensure_operator_supervision_for(verb: &str) -> Result<(), LifecycleError> {
     if let Some(identity) = ambient_supervision_identity() {
         let paths = DaemonPaths::resolve();
         let label = format_ambient_identity(identity);
-        if let Err(error) = fs::create_dir_all(&paths.home)
+        if let Err(error) = ensure_nexus_home_dir(&paths.home)
             .and_then(|_| write_shutdown_attribution_with_identity(&paths, verb, "refused", &label))
         {
             eprintln!("{OPERATOR_ONLY}: failed to record refused {verb}: {error}");
@@ -1159,7 +1167,7 @@ impl Supervisor for SelfDaemonSupervisor {
                 )));
             }
         }
-        fs::create_dir_all(&self.paths.home)?;
+        ensure_nexus_home_dir(&self.paths.home)?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)

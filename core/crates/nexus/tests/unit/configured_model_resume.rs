@@ -53,6 +53,7 @@ fn fixture() -> (SessionRow, AgentRuntimeRow) {
         model_report_revision: 8,
         model_report: Some(report),
         account_login_handle: None,
+        account_login_name: None,
     };
     (row, stored)
 }
@@ -527,8 +528,11 @@ async fn self_registered_acp_planner_cold_resume_and_failed_publication_rollback
             .await
             .unwrap();
         assert!(
-            prior_capsule.is_none(),
-            "self-registration only binds the runtime"
+            prior_capsule
+                .as_ref()
+                .and_then(|c| c.native_resume_key.as_deref())
+                .is_none(),
+            "self-registration only binds the runtime without a native resume key"
         );
         if replace_prior_root || replace_after_commit {
             let lease = state.acquire_revive_gate(&before).await;
@@ -1695,6 +1699,7 @@ async fn explicit_resume_of_rootless_acp_refuses_fresh_open_before_constructor()
         .find_identity_capsule(&registered.session_id)
         .await
         .unwrap()
+        .and_then(|c| c.native_resume_key)
         .is_none());
     let lease = state.acquire_revive_gate(&row).await;
     let plan = state

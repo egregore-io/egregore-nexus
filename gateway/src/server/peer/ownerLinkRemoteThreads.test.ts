@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -155,6 +155,7 @@ async function createOwnerNode(
       kind,
       payload,
     };
+    await mirrorTestProjectionEvent(db, event);
     const applied = await applyCanonicalProjection(db, event);
     if (applied === "applied" && kind === "message.accepted") {
       publishCanonicalMessageKeys(changeBus, {
@@ -299,7 +300,7 @@ async function createOwnerNode(
         if (sendReq.to.verb === "dm") {
           const byId = sendReq.to.agentId
             ? await db.execute({
-                sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+                sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
                 args: [sendReq.to.agentId],
               })
             : { rows: [] };
@@ -429,15 +430,12 @@ async function seedLocalAgent(
   harness = "claude",
 ): Promise<void> {
   const sessionId = `s_${agentId}`;
-  await node.db.execute({
-    sql: `INSERT INTO identities (agent_id, name, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'agent', ?, 1)`,
-    args: [agentId, name, JSON.stringify({ kind: "agent", defaultHarness: harness })],
+  await seedTestIdentity(node.db, {
+    agentId, name, tier: "agent",
+    metadataJson: JSON.stringify({ kind: "agent", defaultHarness: harness }),
   });
-  await node.db.execute({
-    sql: `INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, ?, 'headless', 'acp', '/tmp', 'online', 1)`,
-    args: [sessionId, agentId, sessionId, harness],
+  await seedTestRuntime(node.db, {
+    runtimeId: sessionId, agentId, sessionId, harness, mode: "headless", backend: "acp", cwd: "/tmp", status: "online",
   });
   node.localCallers.set(clientKey, {
     agentId,
@@ -571,7 +569,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     expect(postRes.status).toBe(201);
 
     const box2ProjRows = await box2.db.execute(
-      "SELECT message_id, from_name, body FROM bus_messages WHERE kind = 'thread' AND to_name = 'proj'",
+      "SELECT message_id, from_name, body FROM core_shared_thread_messages_v1 WHERE kind = 'thread' AND to_name = 'proj'",
     );
     expect(box2ProjRows.rows).toHaveLength(1);
     const operatorMirroredMsgId = String(box2ProjRows.rows[0]!.message_id);
@@ -744,7 +742,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
 
     // Find Owner's inbound DM messageId on box2.
     const box2DmRows = await box2.db.execute(
-      "SELECT message_id, from_name, body FROM bus_messages WHERE kind = 'dm' AND to_agent_id = 'a_box2_claude'",
+      "SELECT message_id, from_name, body FROM gateway_peer_messages WHERE kind = 'dm' AND to_agent_id = 'a_box2_claude'",
     );
     expect(box2DmRows.rows).toHaveLength(1);
     expect(box2DmRows.rows[0]?.from_name).toBe("Owner@desk");
@@ -795,7 +793,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
       body: "all green Owner via dm",
     });
     const projectedReply = await desk.db.execute({
-      sql: "SELECT to_name FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT to_name FROM gateway_peer_messages WHERE message_id = ?",
       args: [replyPollRows[0]!.messageId],
     });
     expect(projectedReply.rows[0]?.to_name).toBe("Owner");
@@ -914,7 +912,7 @@ describe("Owner-link remote threads & bidirectional DM loop (E2E)", () => {
     expect(opDm.status).toBe(201);
     expect(desk.receivedAgentDms).toHaveLength(0);
     const deskOpRows = await desk.db.execute(
-      "SELECT from_name, to_name, to_agent_id, body FROM bus_messages WHERE body = 'for human operator only'",
+      "SELECT from_name, to_name, to_agent_id, body FROM gateway_peer_messages WHERE body = 'for human operator only'",
     );
     expect(deskOpRows.rows).toHaveLength(1);
     expect(deskOpRows.rows[0]).toMatchObject({

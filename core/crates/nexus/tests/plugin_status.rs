@@ -184,7 +184,9 @@ impl InstalledFixture {
     async fn new(state: &AppState, held: bool, protocols: Vec<&str>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let root = tempfile::tempdir().unwrap();
+        let home = state.nexus_home_path().to_path_buf();
+        std::fs::create_dir_all(&home).unwrap();
+        let root = tempfile::tempdir_in(&home).unwrap();
         let root_path = root.path().canonicalize().unwrap();
         let package = root_path.join("package");
         std::fs::create_dir(&package).unwrap();

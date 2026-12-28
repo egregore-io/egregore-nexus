@@ -208,10 +208,40 @@ impl Connection {
     }
 
     async fn read(&mut self) -> Value {
-        let len = self.reader.read_u32().await.unwrap() as usize;
-        let mut bytes = vec![0; len];
-        self.reader.read_exact(&mut bytes).await.unwrap();
-        serde_json::from_slice(&bytes).unwrap()
+        loop {
+            let len = self.reader.read_u32().await.unwrap() as usize;
+            let mut bytes = vec![0; len];
+            self.reader.read_exact(&mut bytes).await.unwrap();
+            let frame: Value = serde_json::from_slice(&bytes).unwrap();
+            // Gateway stream connections unconditionally forward canonical projection frames
+            // even with empty session subscriptions; skip them when inspecting hook frames.
+            if matches!(
+                frame.get("t").and_then(Value::as_str),
+                Some("projection" | "projection.batch")
+            ) {
+                continue;
+            }
+            return frame;
+        }
+    }
+
+    async fn read_large_hook_len(&mut self, min_bytes: usize) -> usize {
+        loop {
+            let len = self.reader.read_u32().await.unwrap() as usize;
+            if len >= min_bytes {
+                return len;
+            }
+            let mut skipped = vec![0; len];
+            self.reader.read_exact(&mut skipped).await.unwrap();
+            let frame: Value = serde_json::from_slice(&skipped).unwrap();
+            assert!(
+                matches!(
+                    frame.get("t").and_then(Value::as_str),
+                    Some("projection" | "projection.batch")
+                ),
+                "unexpected small frame before large hook: {frame}"
+            );
+        }
     }
 
     async fn ready(&mut self) {
@@ -251,6 +281,7 @@ fn capabilities(version: u32, events: &[&str]) -> GatewayHookCapabilities {
         generation: "hook-fixture-v1".into(),
         events: events.iter().map(|event| (*event).into()).collect(),
         active_events: None,
+        ..Default::default()
     }
 }
 
@@ -308,9 +339,57 @@ async fn authenticated_emit_delivers_original_documents_without_subscription_or_
 }
 
 #[tokio::test]
+async fn output_before_the_observer_attaches_reaches_it_once_and_in_order() {
+    async fn observed_until_pong(socket: &mut Connection) -> Vec<Value> {
+        socket.ping().await;
+        let mut texts = Vec::new();
+        loop {
+            let frame = socket.frame().await;
+            match frame["t"].as_str() {
+                Some("agent.hook") => {
+                    texts.push(frame["event"]["document"]["data"]["text"].clone())
+                }
+                Some("pong") => return texts,
+                _ => {}
+            }
+        }
+    }
+    let fixture = Fixture::new().await;
+    // An answer the harness finished while the daemon was down, read back at start.
+    fixture.emit(json!({"text": "finished while away"})).await;
+    fixture.emit(json!({"text": "turn end"})).await;
+    let mut first = fixture
+        .connect(output_hook(), "private-token", vec![], 16 * 1024)
+        .await;
+    first.ready().await;
+    fixture.emit(json!({"text": "live"})).await;
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        seen.extend(observed_until_pong(&mut first).await);
+    }
+    assert_eq!(seen, ["finished while away", "turn end", "live"]);
+    first.task.abort();
+    let _ = (&mut first.task).await;
+    let mut next = fixture
+        .connect(output_hook(), "private-token", vec![], 16 * 1024)
+        .await;
+    next.ready().await;
+    for _ in 0..20 {
+        assert!(observed_until_pong(&mut next).await.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn ordinary_catchup_never_replays_agent_hooks() {
     let fixture = Fixture::new().await;
+    let mut observer = fixture
+        .connect(output_hook(), "private-token", vec![], 16 * 1024)
+        .await;
+    observer.ready().await;
     fixture.emit(json!({"text": "historical"})).await;
+    observer.frame().await;
+    observer.task.abort();
+    let _ = (&mut observer.task).await;
     let mut socket = fixture
         .connect(
             output_hook(),
@@ -327,6 +406,7 @@ async fn ordinary_catchup_never_replays_agent_hooks() {
     let replay = socket.frame().await;
     assert_eq!(replay["t"], "agent.update");
     assert_eq!(replay["data"]["text"], "historical");
+    assert_eq!(socket.frame().await["t"], "catchup.end");
     socket.ping().await;
     assert_eq!(socket.frame().await["t"], "pong");
     socket.quiet().await;
@@ -526,10 +606,45 @@ async fn immediate_observation_burst(count: usize) {
             row.get::<String>(0).unwrap(),
             serde_json::to_value(kind).unwrap().as_str().unwrap()
         );
-        assert_eq!(
-            serde_json::from_str::<Value>(&row.get::<String>(1).unwrap()).unwrap(),
-            *data
-        );
+        let mut stored: Value =
+            serde_json::from_str(&row.get::<String>(1).unwrap()).unwrap();
+        if matches!(
+            *kind,
+            AgentUpdateKind::Text
+                | AgentUpdateKind::Thinking
+                | AgentUpdateKind::ToolCall
+                | AgentUpdateKind::UserInput
+                | AgentUpdateKind::Plan
+                | AgentUpdateKind::Compaction
+                | AgentUpdateKind::DeliveryStatus
+        ) && data.get("createdAt").is_none()
+        {
+            if let Some(obj) = stored.as_object_mut() {
+                assert!(
+                    obj.remove("createdAt").is_some_and(|v| v.is_number()),
+                    "persisted {kind:?} row should stamp numeric createdAt"
+                );
+            }
+        }
+        if let Some(obj) = stored.as_object_mut() {
+            if data.get("stepNumber").is_none() {
+                if let Some(step_num) = obj.remove("stepNumber") {
+                    assert!(
+                        step_num.is_u64(),
+                        "persisted {kind:?} row stepNumber must be an unsigned integer"
+                    );
+                }
+            }
+            if data.get("stepId").is_none() {
+                if let Some(step_id) = obj.remove("stepId") {
+                    assert!(
+                        step_id.is_string(),
+                        "persisted {kind:?} row stepId must be a string"
+                    );
+                }
+            }
+        }
+        assert_eq!(stored, *data);
     }
     assert!(appended.next().await.unwrap().is_none());
     let mut observed = Vec::new();
@@ -603,7 +718,8 @@ async fn sixteen_mib_aggregate_includes_active_frame_and_releases_after_write() 
     let data = data_with_wire_size(8 * 1024 * 1024, "aggregate");
     fixture.emit(data.clone()).await;
     // Prefix receipt is an explicit active-write barrier in this separate boundary test.
-    let first_len = socket.reader.read_u32().await.unwrap() as usize;
+    // Skip any small canonical projection frame racing ahead of the 8 MiB hook frame.
+    let first_len = socket.read_large_hook_len(1024 * 1024).await;
     fixture.emit(data.clone()).await;
     fixture.emit(json!({"text": "byte overflow"})).await;
     assert_eq!(fixture.row_count().await, 3);
@@ -643,7 +759,7 @@ async fn active_write_holds_count_lease_until_completion() {
     socket.ready().await;
     let first = json!({"text": "x".repeat(64 * 1024), "index": 0});
     fixture.emit(first.clone()).await;
-    let first_len = socket.reader.read_u32().await.unwrap() as usize;
+    let first_len = socket.read_large_hook_len(32 * 1024).await;
     for index in 1..17 {
         fixture
             .emit(json!({"text": "queued", "index": index}))
@@ -696,7 +812,7 @@ async fn dropped_partial_write_releases_budgets(cancel: bool) {
     socket.ready().await;
     let data = data_with_wire_size(1024 * 1024, "cancelled");
     fixture.emit(data.clone()).await;
-    socket.reader.read_u32().await.unwrap();
+    socket.read_large_hook_len(512 * 1024).await;
     for _ in 1..16 {
         fixture.emit(data.clone()).await;
     }
@@ -714,7 +830,11 @@ async fn dropped_partial_write_releases_budgets(cancel: bool) {
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(error.to_string().contains("write agent hook"), "{error}");
+        let msg = error.to_string();
+        assert!(
+            msg.contains("write agent hook") || msg.contains("write projection"),
+            "{error}"
+        );
     }
     let mut successor = fixture
         .connect(output_hook(), "private-token", vec![], 128)
@@ -739,6 +859,8 @@ async fn dropped_partial_write_releases_budgets(cancel: bool) {
 #[derive(Default)]
 struct FlushGate {
     held: std::sync::atomic::AtomicBool,
+    hold_after_bytes: std::sync::atomic::AtomicUsize,
+    written_bytes: std::sync::atomic::AtomicUsize,
     entered: tokio::sync::Notify,
     waker: futures::task::AtomicWaker,
 }
@@ -764,7 +886,13 @@ impl tokio::io::AsyncWrite for HeldFlushStream {
         cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, bytes)
+        let res = std::pin::Pin::new(&mut self.stream).poll_write(cx, bytes);
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            self.gate
+                .written_bytes
+                .fetch_add(n, std::sync::atomic::Ordering::Release);
+        }
+        res
     }
 
     fn poll_flush(
@@ -772,7 +900,15 @@ impl tokio::io::AsyncWrite for HeldFlushStream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         self.gate.waker.register(cx.waker());
-        if self.gate.held.load(std::sync::atomic::Ordering::Acquire) {
+        let threshold = self
+            .gate
+            .hold_after_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        let written = self
+            .gate
+            .written_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.gate.held.load(std::sync::atomic::Ordering::Acquire) && written >= threshold {
             self.gate.entered.notify_one();
             std::task::Poll::Pending
         } else {
@@ -801,6 +937,8 @@ async fn completed_body_keeps_its_leases_until_flush_finishes() {
         })
         .await;
     socket.ready().await;
+    gate.hold_after_bytes
+        .store(1024 * 1024, std::sync::atomic::Ordering::Release);
     gate.held.store(true, std::sync::atomic::Ordering::Release);
     let data = data_with_wire_size(1024 * 1024, "held flush");
     fixture.emit(data.clone()).await;
@@ -1020,6 +1158,7 @@ async fn old_owner_validation_shares_successor_budget_and_never_redirects() {
         return;
     }
     let fixture = Fixture::new().await;
+    fixture.emit(json!({"text": "warm-presence"})).await;
     let mut first = fixture
         .connect(output_hook(), "private-token", vec![], 128)
         .await;
@@ -1036,11 +1175,11 @@ async fn old_owner_validation_shares_successor_budget_and_never_redirects() {
             .emit(json!({"text": "successor", "index": index}))
             .await;
     }
-    assert_eq!(fixture.row_count().await, 16);
+    assert_eq!(fixture.row_count().await, 17);
     // Finishing validation targets the captured closed sender, not the successor. Its failed
     // send must return the final count lease and any byte lease exactly once.
     pending.finish();
-    assert_eq!(fixture.row_count().await, 17);
+    assert_eq!(fixture.row_count().await, 18);
     for index in 0..15 {
         assert_hook(
             &successor.frame().await,
@@ -1073,10 +1212,15 @@ async fn sixteen_preparing_observations_exhaust_count_before_more_store_queries(
         return;
     }
     let fixture = Fixture::new().await;
+    // Warm WsSink's turn_presence_cache before attaching the hook so PausedObservation
+    // intercepts only observe_agent_output's Store validation query.
+    fixture.emit(json!({"text": "warm-presence"})).await;
     let mut socket = fixture
         .connect(output_hook(), "private-token", vec![], 128)
         .await;
     socket.ready().await;
+    // Drain the pre-connect warm-presence observation buffered in the waiting lane.
+    assert_hook(&socket.frame().await, &json!({"text": "warm-presence"}));
     let mut preparing = Vec::new();
     for _ in 0..16 {
         preparing.push(PausedObservation::start(fixture.sink.clone()).await);
@@ -1095,13 +1239,13 @@ async fn sixteen_preparing_observations_exhaust_count_before_more_store_queries(
     overflow.finish();
     assert_eq!(
         fixture.row_count().await,
-        1,
+        2,
         "ordinary emission finishes while all preparations are held"
     );
     for pending in preparing {
         pending.finish();
     }
-    assert_eq!(fixture.row_count().await, 17);
+    assert_eq!(fixture.row_count().await, 18);
     for _ in 0..16 {
         assert_hook(
             &socket.frame().await,
@@ -1203,6 +1347,7 @@ async fn observer_attachment_does_not_displace_legacy_message_hook_owner() {
             summary: None,
             mention: vec![],
             metadata: Default::default(),
+            answers: Vec::new(),
         },
     };
     let bridge = fixture.publisher.hook_bridge();

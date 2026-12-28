@@ -10,7 +10,9 @@ pub mod pi_route;
 pub mod discovery;
 pub mod events;
 pub mod hmac_signing;
+pub mod lifecycle;
 pub mod policy;
+pub mod raw_stream;
 pub mod registration;
 pub mod route_recovery;
 pub mod supervisor;
@@ -56,7 +58,13 @@ pub fn standing_instructions_for_session(
 }
 
 /// Attach `standingInstructions` onto a `nexus-proxy` `launch` / `rebind` request payload when the
-/// session has boot-loaded standing instructions.
+/// session has boot-loaded standing instructions AND the resulting JSON control body fits within
+/// `hmac_signing::MAX_BODY_BYTES`.
+///
+/// Harnesses already receive their full 64 KiB `LaunchConfig` instructions directly at launch and
+/// proxy-side standing-instruction injection is a wire-compat no-op, so omitting an oversized
+/// `standingInstructions` field avoids exceeding the 64 KiB Control v1 body cap on max-size
+/// instruction payloads without breaking older proxies.
 pub fn insert_standing_instructions(
     payload: &mut serde_json::Value,
     nexus_home: &std::path::Path,
@@ -65,6 +73,20 @@ pub fn insert_standing_instructions(
     if let Some(si) = standing_instructions_for_session(nexus_home, session_id) {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("standingInstructions".to_string(), si);
+            let encoded_len = serde_json::to_vec(obj)
+                .map(|buf| buf.len())
+                .unwrap_or(usize::MAX);
+            if encoded_len > hmac_signing::MAX_BODY_BYTES {
+                obj.remove("standingInstructions");
+                tracing::debug!(
+                    target: "nexus::proxy",
+                    event = "proxy.control.standing_instructions_omitted_size",
+                    session_id,
+                    encoded_len,
+                    max_body_bytes = hmac_signing::MAX_BODY_BYTES,
+                    "omitting standingInstructions from proxy control payload to stay within MAX_BODY_BYTES"
+                );
+            }
         }
     }
 }

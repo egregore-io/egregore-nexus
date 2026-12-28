@@ -264,7 +264,7 @@ describe("headless gateway", () => {
         "SELECT version FROM gateway_schema_migrations ORDER BY version DESC LIMIT 1",
       );
       expect(Number(rows.rows[0]?.version)).toBe(result.schemaVersion);
-      expect((await db.execute("SELECT COUNT(*) AS count FROM notifications")).rows[0])
+      expect((await db.execute("SELECT COUNT(*) AS count FROM gateway_notifications")).rows[0])
         .toMatchObject({ count: 0 });
       db.close();
     } finally {
@@ -824,8 +824,8 @@ describe("flag-gated ACP context alias bootstrap", () => {
       const options = await gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db);
       expect(options.authorize).toBe(authorizeGatewayAcp);
       expect(options.context?.attach).toEqual(expect.any(Function));
-      const tables = await db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'acp_context_%' ORDER BY name");
-      expect(tables.rows.map(row => row.name)).toEqual(["acp_context_aliases", "acp_context_instance", "acp_context_schema"]);
+      const tables = await db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'gateway_acp_context_%' ORDER BY name");
+      expect(tables.rows.map(row => row.name)).toEqual(["gateway_acp_context_aliases", "gateway_acp_context_instance", "gateway_acp_context_schema"]);
       expect((await db.execute("SELECT version FROM gateway_schema_migrations")).rows).toMatchObject([{ version: CURRENT_GATEWAY_SCHEMA_VERSION }]);
     } finally { db.close(); await rm(dir, { recursive: true, force: true }); }
   });
@@ -836,7 +836,7 @@ describe("flag-gated ACP context alias bootstrap", () => {
     const calls: string[] = [];
     try {
       await gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db);
-      await db.execute("UPDATE acp_context_schema SET version=2");
+      await db.execute("UPDATE gateway_acp_context_schema SET version=2");
       const streams: HeadlessGatewayDispatchers = { ...dispatchers(), acp: () => gatewayAcpOptions({ NEXUS_ACP_CONTEXT_ALIASES: "1" }, async () => db) };
       await expect(createHeadlessGatewayServer(streams, {
         async startHooks() { calls.push("hooks:start"); return undefined; }, async startProjection() {},

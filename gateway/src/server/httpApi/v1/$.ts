@@ -163,6 +163,7 @@ import {
 } from "@server/read/canonical";
 import {
   getSharedHookDecisionsClient,
+  HOOK_DECISIONS_UNAVAILABLE,
   HookDecisionsUnavailableError,
   sanitizeHookRequestItem,
   type HookDecisionsClient,
@@ -202,13 +203,20 @@ import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
 import type { TunnelRelay } from "@server/remote/tunnelRelay";
 import { gatewayTunnelClient, gatewayTunnelRelay } from "@server/remote/registry";
 import type { TunnelClient } from "@server/remote/tunnelClient";
-import { inspectTunnelAuthHeaders } from "@server/remote/tunnelProtocol";
+import { inspectTunnelAuthHeaders, MAX_REQ_BODY_BYTES } from "@server/remote/tunnelProtocol";
 
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_ACP_RESPOND_BODY_BYTES = 48 * 1024;
-const MAX_AGENT_LIFECYCLE_BODY_BYTES = 4 * 1024;
+/** Shared launch/lifecycle body ceiling matching the full launchConfig and tunnel cap (4 MiB). */
+export const MAX_LAUNCH_BODY_BYTES = MAX_REQ_BODY_BYTES;
+export const MAX_AGENT_LIFECYCLE_BODY_BYTES = MAX_LAUNCH_BODY_BYTES;
 const ALLOWED_ELICITATION_ACTIONS = new Set(["accept", "decline", "cancel"]);
+
+/** Agent launch route; reads bounded body via readBoundedUtf8Body after auth checks. */
+function isAgentLaunchPostPath(path: string, method: string): boolean {
+  return method.toUpperCase() === "POST" && path.replace(/\/+$/, "") === "/api/v1/agents";
+}
 
 /** Operator lifecycle submit/status; identity is checked before the body or target is read. */
 function isAgentLifecyclePath(path: string): boolean {
@@ -227,6 +235,14 @@ function isAgentAutoApprovePutPath(path: string, method: string): boolean {
   return (
     method.toUpperCase() === "PUT" &&
     /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path.replace(/\/+$/, ""))
+  );
+}
+
+/** Operator per-agent proxy toggle; reads bounded body via readBoundedUtf8Body after auth checks. */
+function isAgentProxyPutPath(path: string, method: string): boolean {
+  return (
+    method.toUpperCase() === "PUT" &&
+    /^\/api\/v1\/agents\/[^/]+\/proxy$/.test(path.replace(/\/+$/, ""))
   );
 }
 
@@ -358,7 +374,7 @@ export interface DispatchDeps {
     agentId?: string;
     runtimeId?: string;
     limit?: number;
-  }) => Promise<import("../api/http").RecentSubagentSummary[]>;
+  }) => Promise<import("../../api/http").RecentSubagentSummary[]>;
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
@@ -549,7 +565,7 @@ const realDispatchDeps: DispatchDeps = {
   fetchRecentSubagents: async (opts) => {
     try {
       const result = await callDaemonQuery<{
-        subagents?: import("../api/http").RecentSubagentSummary[];
+        subagents?: import("../../api/http").RecentSubagentSummary[];
       }>(
         "local.runtime.subagentsRecent",
         {
@@ -609,6 +625,11 @@ export const resolveGatewayAcpContextOwner = (storeInstanceId: () => Promise<str
   makeAcpContextOwnerResolver({ ...realDispatchDeps, storeInstanceId });
 
 // ── dispatch factory ──────────────────────────────────────────────────────────
+
+function hookDecisionsUnavailable(): Response {
+  const { status, error } = HOOK_DECISIONS_UNAVAILABLE;
+  return json({ error }, status);
+}
 
 /**
  * Build the per-request dispatch function.  Exported for unit testing via DI.
@@ -697,8 +718,10 @@ export function makeDispatch(deps: DispatchDeps) {
       if (csrfFailure) return csrfFailure;
     }
     const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
+      || isAgentLaunchPostPath(canonicalPath, request.method)
       || isAgentLifecyclePath(canonicalPath)
       || isAgentAutoApprovePutPath(canonicalPath, request.method)
+      || isAgentProxyPutPath(canonicalPath, request.method)
       || isLogsIngestPostPath(canonicalPath, request.method);
     const apiReq = await toApiRequest(request, { skipBody });
     apiReq.path = canonicalPath;
@@ -809,7 +832,7 @@ export function makeDispatch(deps: DispatchDeps) {
         nodeSigningIdentity: deps.nodeSigningIdentity,
         remoteAccessEnabled: deps.remoteAccessEnabled,
         allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
-        nexusHome: deps.commandIngress?.nexusHome,
+        nexusHome: deps.nexusHome ?? deps.commandIngress?.nexusHome,
         deviceSessionHub: deps.deviceSessionHub,
         syncDeviceAuthority: deps.syncDeviceAuthority,
         tunnelClient: deps.tunnelClient,
@@ -880,10 +903,26 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
 
+    if (isAgentLaunchPostPath(apiReq.path, apiReq.method)) {
+      const bounded = await readBoundedUtf8Body(request, MAX_LAUNCH_BODY_BYTES);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "launch payload exceeds 4 MiB" } }, 413);
+      }
+      if (bounded.text) {
+        apiReq.rawBody = bounded.text;
+        try {
+          apiReq.body = JSON.parse(bounded.text);
+        } catch {
+          // Leave `body` undefined so per-route Zod validation reports the 400 clearly.
+          apiReq.body = undefined;
+        }
+      }
+    }
+
     if (isAgentLifecyclePath(apiReq.path) && apiReq.method.toUpperCase() === "POST") {
       const bounded = await readBoundedUtf8Body(request, MAX_AGENT_LIFECYCLE_BODY_BYTES);
       if (bounded.tooLarge) {
-        return json({ error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 KiB" } }, 413);
+        return json({ error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 MiB" } }, 413);
       }
       try {
         apiReq.body = JSON.parse(bounded.text);
@@ -897,7 +936,7 @@ export function makeDispatch(deps: DispatchDeps) {
         return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
       }
       const isAgentCaller =
-        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+        Boolean(apiReq.caller.agentId) || apiReq.caller.kind === Kind.Agent;
       const dp = apiReq.caller.devicePrincipal;
       if (isAgentCaller) {
         return json(
@@ -922,10 +961,16 @@ export function makeDispatch(deps: DispatchDeps) {
       const filterAgentId = query.get("agentId")?.trim() || undefined;
       const filterSessionId = query.get("sessionId")?.trim() || undefined;
       const hookDecisions = deps.hookDecisions ?? getSharedHookDecisionsClient();
-      const rawItems =
-        typeof (hookDecisions as any).listAllOpen === "function"
-          ? ((hookDecisions as any).listAllOpen() as Record<string, unknown>[])
-          : [];
+      // The cache is only true while the live subscription runs; otherwise ask the daemon.
+      let rawItems: Record<string, unknown>[];
+      try {
+        rawItems = hookDecisions.isLive?.() && hookDecisions.listAllOpen
+          ? hookDecisions.listAllOpen()
+          : await hookDecisions.list();
+      } catch (error) {
+        if (!(error instanceof HookDecisionsUnavailableError)) throw error;
+        return hookDecisionsUnavailable();
+      }
       const filtered = rawItems
         .filter((item) => {
           if (filterAgentId && item.agentId !== filterAgentId) return false;
@@ -961,7 +1006,7 @@ export function makeDispatch(deps: DispatchDeps) {
       }
       if (apiReq.method.toUpperCase() === "GET") {
         const isAgentCaller =
-          Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+          Boolean(apiReq.caller.agentId) || apiReq.caller.kind === Kind.Agent;
         const dp = apiReq.caller.devicePrincipal;
         const canRead =
           !isAgentCaller &&
@@ -1021,7 +1066,7 @@ export function makeDispatch(deps: DispatchDeps) {
       }
       // PUT: operator-only; ANY agent caller (including self-toggle) is strictly refused 403.
       const isAgentCaller =
-        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+        Boolean(apiReq.caller.agentId) || apiReq.caller.kind === Kind.Agent;
       const dp = apiReq.caller.devicePrincipal;
       const operatorAllowed =
         !isAgentCaller &&
@@ -1080,6 +1125,143 @@ export function makeDispatch(deps: DispatchDeps) {
         ok: true,
         agentId: targetAgentId,
         autoApprovePermissions: parsedBody.enabled,
+      });
+    }
+
+    const agentProxyMatch = /^\/api\/v1\/agents\/([^/]+)\/proxy$/.exec(apiReq.path);
+    if (agentProxyMatch && (apiReq.method.toUpperCase() === "GET" || apiReq.method.toUpperCase() === "PUT")) {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      let targetAgentId: string;
+      try {
+        targetAgentId = decodeURIComponent(agentProxyMatch[1]!);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid agentId encoding" } }, 400);
+      }
+      if (!targetAgentId.trim()) {
+        return json({ error: { code: "bad_request", message: "agentId is required" } }, 400);
+      }
+      if (apiReq.method.toUpperCase() === "GET") {
+        const isAgentCaller =
+          Boolean(apiReq.caller.agentId) || apiReq.caller.kind === Kind.Agent;
+        const dp = apiReq.caller.devicePrincipal;
+        const canRead =
+          !isAgentCaller &&
+          (dp
+            ? dp.scopes.has("read") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+            : isOperatorControlCaller(apiReq.caller));
+        if (!canRead) {
+          return json(
+            { error: { code: "forbidden", message: "cannot read agent proxy setting" } },
+            403,
+          );
+        }
+        if (!deps.daemonQuery) {
+          return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
+        }
+        let fetched: unknown;
+        try {
+          fetched = await deps.daemonQuery(
+            "metadata.get",
+            { entity: "agent", id: targetAgentId },
+            apiReq.caller,
+          );
+        } catch (error) {
+          return metadataDaemonErrorResponse(error, "failed to read agent proxy setting");
+        }
+        if (!fetched || typeof fetched !== "object" || Array.isArray(fetched)) {
+          return json(
+            { error: { code: "bad_gateway", message: "invalid agent metadata response" } },
+            502,
+          );
+        }
+        const rawMeta = (fetched as { metadata?: unknown }).metadata;
+        if (
+          rawMeta !== undefined &&
+          rawMeta !== null &&
+          (typeof rawMeta !== "object" || Array.isArray(rawMeta))
+        ) {
+          return json(
+            { error: { code: "bad_gateway", message: "invalid agent metadata payload" } },
+            502,
+          );
+        }
+        let enabled = true;
+        if (rawMeta && typeof rawMeta === "object") {
+          const parsed = rawMeta as Record<string, unknown>;
+          if (Object.prototype.hasOwnProperty.call(parsed, "proxyEnabled")) {
+            if (typeof parsed.proxyEnabled === "boolean") {
+              enabled = parsed.proxyEnabled;
+            }
+          } else if (Object.prototype.hasOwnProperty.call(parsed, "proxy_enabled")) {
+            if (typeof parsed.proxy_enabled === "boolean") {
+              enabled = parsed.proxy_enabled;
+            }
+          }
+        }
+        return json({ ok: true, agentId: targetAgentId, proxyEnabled: enabled });
+      }
+      // PUT: operator-only; any agent caller is strictly refused 403.
+      const isAgentCaller =
+        Boolean(apiReq.caller.agentId) || apiReq.caller.kind === Kind.Agent;
+      const dp = apiReq.caller.devicePrincipal;
+      const operatorAllowed =
+        !isAgentCaller &&
+        (dp
+          ? dp.scopes.has("operate") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+          : isOperatorControlCaller(apiReq.caller));
+      if (!operatorAllowed) {
+        console.warn("[gateway.proxy] agent proxy toggle refused", {
+          status: 403,
+          targetAgentId,
+          callerAgentId: apiReq.caller.agentId ?? null,
+          credentialFacet: apiReq.caller.credentialFacet ?? null,
+        });
+        return json(
+          {
+            error: {
+              code: "forbidden",
+              message: "only operator may toggle agent proxy setting",
+            },
+          },
+          403,
+        );
+      }
+      const bounded = await readBoundedUtf8Body(request, 4096);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "payload too large" } }, 413);
+      }
+      let parsedBody: any;
+      try {
+        parsedBody = JSON.parse(bounded.text);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid JSON body" } }, 400);
+      }
+      if (typeof parsedBody?.enabled !== "boolean") {
+        return json({ error: { code: "bad_request", message: "enabled must be a boolean" } }, 400);
+      }
+      if (!deps.daemonQuery) {
+        return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
+      }
+      try {
+        await deps.daemonQuery(
+          "metadata.set",
+          {
+            entity: "agent",
+            id: targetAgentId,
+            metadata: { proxyEnabled: parsedBody.enabled },
+          },
+          apiReq.caller,
+        );
+      } catch (error) {
+        return metadataDaemonErrorResponse(error, "failed to update agent proxy setting");
+      }
+      gatewayChangeBus.publish("fleet-roster");
+      return json({
+        ok: true,
+        agentId: targetAgentId,
+        proxyEnabled: parsedBody.enabled,
       });
     }
 
@@ -1201,7 +1383,7 @@ export function makeDispatch(deps: DispatchDeps) {
         if (!(error instanceof HookDecisionsUnavailableError)) {
           throw error;
         }
-        items = [];
+        return withAgentSessionBinding(hookDecisionsUnavailable(), target, runtimeId);
       }
       return withAgentSessionBinding(
         json({
@@ -1558,7 +1740,7 @@ export function makeDispatch(deps: DispatchDeps) {
           if (acpRoute[2] !== "models") return bound(state);
           const report =
             state.backend === "headed"
-              ? await canonicalSessionModelReport(canonicalDb, state.binding, deps.nowStore).catch(() => undefined)
+              ? await canonicalSessionModelReport(canonicalDb, state.binding, deps.nowStore)
               : undefined;
           return bound(projectSessionModels(state, report));
         } catch (error) {
@@ -2644,10 +2826,12 @@ function isLocalIpcBusRoute(apiReq: ApiRequest): boolean {
   if (method === "POST" && /^\/api\/v1\/bus\/(register|send|receive|ack|nack|create|subscribe|dlq)$/.test(path)) return true;
   if (
     method === "GET" &&
-    (path === "/api/v1/members" || path === "/api/v1/search" || path === "/api/v1/history")
+    (path === "/api/v1/members" || path === "/api/v1/search" || path === "/api/v1/history"
+      || path === "/api/v1/identities" || path === "/api/v1/identities/resolve")
   ) {
     return true;
   }
+  if (method === "GET" && /^\/api\/v1\/dms\/[^/]+\/history$/.test(path)) return true;
   return method === "GET" && /^\/api\/v1\/messages\/[^/]+$/.test(path);
 }
 
@@ -2793,6 +2977,8 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (method === "GET" && path === "/api/v1/permissions") return { action: "agent.read" };
   if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.read" };
   if (method === "PUT" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.configure" };
+  if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/proxy$/.test(path)) return { action: "agent.read" };
+  if (method === "PUT" && /^\/api\/v1\/agents\/[^/]+\/proxy$/.test(path)) return { action: "agent.configure" };
   if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(path)) {
@@ -2825,7 +3011,8 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     /^\/api\/v1\/sessions\/[^/]+\/subagents$/.test(path) ||
     path === "/api/v1/runtimes" ||
     path === "/api/v1/subagents/recent" ||
-    path === "/api/v1/harnesses/availability"
+    path === "/api/v1/harnesses/availability" ||
+    /^\/api\/v1\/harnesses\/[^/]+\/models$/.test(path)
   )) {
     return { action: "agent.read" };
   }

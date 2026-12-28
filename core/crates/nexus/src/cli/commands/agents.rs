@@ -38,7 +38,7 @@ pub enum AgentsCmd {
         auto_reply: Option<AutoReplyMode>,
     },
     /// Update settings on one durable agent identity (at least one setting is required).
-    #[command(group(clap::ArgGroup::new("setting").required(true).multiple(true).args(["auto_reply", "mode"])))]
+    #[command(group(clap::ArgGroup::new("setting").required(true).multiple(true).args(["auto_reply", "mode", "proxy"])))]
     Update {
         name: String,
         #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
@@ -46,6 +46,9 @@ pub enum AgentsCmd {
         /// Default approval mode applied on every launch, resume and switch (operator only).
         #[arg(long = "mode", value_parser = parse::approval_mode)]
         mode: Option<nexus_contracts::ApprovalMode>,
+        /// Enable or disable the local model proxy for this agent (applies on next launch/resume).
+        #[arg(long = "proxy", value_parser = parse::on_off_bool, value_name = "on|off")]
+        proxy: Option<bool>,
     },
     /// Show one durable agent identity.
     Show { name: String },
@@ -125,7 +128,8 @@ pub async fn run(store: &StoreClient, read: &ReadClient, cmd: AgentsCmd, json: b
             name,
             auto_reply,
             mode,
-        } => update(store, name, auto_reply, mode, json).await,
+            proxy,
+        } => update(store, name, auto_reply, mode, proxy, json).await,
         AgentsCmd::Show { name } => show(read, name, json).await,
         AgentsCmd::GrantAccess {
             name,
@@ -301,6 +305,7 @@ async fn update(
     name: String,
     auto_reply: Option<AutoReplyMode>,
     mode: Option<nexus_contracts::ApprovalMode>,
+    proxy: Option<bool>,
     json: bool,
 ) -> ExitCode {
     let mut patch = serde_json::Map::new();
@@ -316,12 +321,19 @@ async fn update(
             mode.as_str().into(),
         );
     }
+    if let Some(proxy) = proxy {
+        patch.insert(
+            nexus_store::repos::AGENT_PROXY_ENABLED_METADATA_KEY.into(),
+            proxy.into(),
+        );
+    }
     let res: Result<MetadataResponse, _> = client
         .command(
             nexus_store::command_kinds::metadata::SET,
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: name.clone(),
+                id_kind: None,
                 metadata: serde_json::Value::Object(patch),
                 expected_revision: None,
                 replace: Some(false),
@@ -336,11 +348,20 @@ async fn update(
                 .unwrap_or("default")
                 .to_string()
         };
+        let proxy_label = match r
+            .metadata
+            .get(nexus_store::repos::AGENT_PROXY_ENABLED_METADATA_KEY)
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(false) => "off",
+            _ => "on",
+        };
         format!(
-            "{} auto_reply={} mode={}",
+            "{} auto_reply={} mode={} proxy={}",
             r.agent_id.as_deref().unwrap_or(&name),
             setting(nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY),
             setting(nexus_store::repos::AGENT_DEFAULT_MODE_METADATA_KEY),
+            proxy_label,
         )
     })
 }
@@ -352,12 +373,23 @@ async fn show(client: &ReadClient, name: String, json: bool) -> ExitCode {
         if !r.runtimes.is_empty() {
             out.push_str("\nRUNTIMES");
             for runtime in &r.runtimes {
+                let login = if runtime.active {
+                    runtime
+                        .account_login_name
+                        .as_deref()
+                        .or(runtime.account_login_handle.as_deref())
+                        .map(|name| format!(" login={name}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "\n{} {} {:?} {}",
+                    "\n{} {} {:?} {}{}",
                     runtime.runtime_id.0,
                     runtime.harness,
                     runtime.presence,
-                    if runtime.active { "active" } else { "stopped" }
+                    if runtime.active { "active" } else { "stopped" },
+                    login
                 ));
             }
         }
@@ -502,7 +534,11 @@ async fn doctor(
                             extra.push(format!("resets={reset}"));
                         }
                         if let Some(acc) = a.quota_account_ref.as_deref() {
-                            extra.push(format!("account={acc}"));
+                            if !acc.eq_ignore_ascii_case("unknown-login")
+                                && !acc.starts_with("acc_")
+                            {
+                                extra.push(format!("account={acc}"));
+                            }
                         }
                         if let Some(model) = a.quota_model.as_deref() {
                             extra.push(format!("model={model}"));
@@ -559,6 +595,10 @@ fn format_agent_summary(agent: &nexus_contracts::AgentSummary) -> String {
         .default_mode
         .map(|mode| format!(" mode={}", mode.as_str()))
         .unwrap_or_default()
+        + &agent
+            .proxy_enabled
+            .map(|enabled| format!(" proxy={}", if enabled { "on" } else { "off" }))
+            .unwrap_or_default()
 }
 
 fn agent_access_role_label(role: AgentAccessRole) -> &'static str {

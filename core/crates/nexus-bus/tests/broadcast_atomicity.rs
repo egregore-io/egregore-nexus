@@ -497,3 +497,62 @@ async fn recipient_bells_run_in_parallel_and_one_failure_does_not_reject_durable
     assert_eq!(ack.fanout, Some(3));
     assert_eq!(realtime.entered.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn committed_message_is_pushed_exactly_once_after_crash_and_idempotent_retry() {
+    use nexus_bus::{CommittedBusMessage, CommittedMessageObserver};
+    use std::sync::Mutex;
+
+    struct RecordingObserver {
+        ids: Mutex<Vec<String>>,
+    }
+    impl CommittedMessageObserver for RecordingObserver {
+        fn on_committed_message(&self, msg: CommittedBusMessage) {
+            self.ids.lock().unwrap().push(msg.message_id.0);
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let ana = caller("ana", "s_ana");
+
+    // 1. Simulate crash strictly between SQLite commit and live observer push:
+    //    first Bus instance commits the durable row with no observer attached.
+    let (bus_before_crash, _) = build(store.clone());
+    let req = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("crash window".into()),
+        body: "must be pushed exactly once".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("crash-once-key-1".into()),
+        auto_reply: false,
+    };
+    let first_ack = bus_before_crash.send(&ana, req.clone()).await.unwrap();
+
+    // 2. After restart, a new Bus instance with a live observer receives the retry:
+    //    because the committed message was NEVER pushed before the crash, this retry
+    //    MUST push it once.
+    let (bus_after_restart, _) = build(store.clone());
+    let observer = Arc::new(RecordingObserver {
+        ids: Mutex::new(Vec::new()),
+    });
+    bus_after_restart.set_committed_message_observer(observer.clone());
+
+    let retry_ack = bus_after_restart.send(&ana, req.clone()).await.unwrap();
+    assert_eq!(retry_ack.message_id, first_ack.message_id);
+    assert_eq!(
+        *observer.ids.lock().unwrap(),
+        vec![first_ack.message_id.0.clone()],
+        "committed message not pushed before crash must be pushed once on retry"
+    );
+
+    // 3. A second retry MUST NOT push it again (strictly once).
+    let retry2_ack = bus_after_restart.send(&ana, req).await.unwrap();
+    assert_eq!(retry2_ack.message_id, first_ack.message_id);
+    assert_eq!(
+        *observer.ids.lock().unwrap(),
+        vec![first_ack.message_id.0],
+        "already-pushed committed message must never be pushed a second time"
+    );
+}

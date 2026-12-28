@@ -14,8 +14,8 @@ fn default_tracing_admits_delivery_timeline_at_info() {
         "default tracing filter must admit delivery timeline at info: {default_spec}"
     );
     assert!(
-        default_spec.starts_with("error,"),
-        "default tracing filter must keep unrelated targets at error: {default_spec}"
+        default_spec.starts_with("info,") && default_spec.contains("hyper=warn"),
+        "default tracing filter must admit info while keeping noisy crates at warn: {default_spec}"
     );
 
     let custom_spec = default_tracing_filter_spec(Some("warn"));

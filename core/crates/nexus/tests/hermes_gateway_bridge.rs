@@ -648,8 +648,10 @@ fn hermes_gateway_profile_is_isolated_and_loads_nexus_platform() {
         "Hermes v0.17 platform plugins must register with the keyword platform API"
     );
     assert!(init.contains("You are hermes-one (session s_hermes_one)"));
-    assert!(init.contains("Never sign messages as anyone else"));
-    assert!(init.contains("nexus whoami"));
+    assert!(init.contains("already bound"));
+    assert!(init.contains("never sign messages as anyone else"));
+    assert!(init.contains("do not run `nexus whoami`"));
+    assert!(!init.contains("If unsure, use the launch-pinned Nexus CLI to run `nexus whoami`"));
     assert!(
         adapter.contains("async def edit_message"),
         "streaming deltas reach platform adapters through edit_message"

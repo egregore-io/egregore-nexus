@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { createClient, type Client } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createGatewayStore } from "@server/store/client";
 import { createGatewayHookService } from "@server/hooks/service";
 import { LocalCommandRunner } from "@server/hooks/localCommandRunner";
@@ -197,37 +198,39 @@ async function makeCommandDb(): Promise<Client> {
 
 describe("POST /api/conversation/prompt", () => {
   it("keeps the existing durable prompt receipt for an explicitly headless target", async () => {
-    const db = await makeCommandDb();
     const canonical = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(canonical);
-      await canonical.batch([
-        `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES ('a_target','target','default','agent','{}',1)`,
-        `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at)
-         VALUES ('s_target','a_target','s_target','codex','headless','online',1)`,
-      ], "write");
+      await applyGatewayDurableTestSchema(canonical);
+      await seedTestIdentity(canonical, { agentId: "a_target", name: "target", role: "default", tier: "agent" });
+      await seedTestRuntime(canonical, { runtimeId: "s_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headless", status: "online" });
       const dispatchAcp = vi.fn(async () => Response.json({}, { status: 400 }));
+      const daemonEnqueue = vi.fn(async (_kind, _req, _caller, opts) => ({
+        commandId: opts.commandId,
+        status: "pending",
+        createdAt: 1_000,
+        revision: 1,
+        seq: 0,
+      }));
       const response = await handleConversationPromptPost(new Request("http://localhost/api/conversation/prompt", {
         method: "POST", headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_conv_prompt" },
         body: JSON.stringify({ name: "target", text: "/model old" }),
-      }), { env: { NEXUS_WEB_AUTH_MODE: "local" }, verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt", getWriteDb: async () => db,
-        canonicalDb: () => canonical, dispatchAcp, commandIngress: { db } });
+      }), { env: { NEXUS_WEB_AUTH_MODE: "local" }, verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+        canonicalDb: () => canonical, dispatchAcp, commandIngress: { daemonEnqueue } });
       expect(response.status).toBe(201);
       expect(dispatchAcp).not.toHaveBeenCalled();
+      expect(daemonEnqueue).toHaveBeenCalledOnce();
       expect((await response.json()).receipt.state).toBe("queued");
-    } finally { db.close(); canonical.close(); }
+    } finally { canonical.close(); }
   });
 
   it("routes typed model switches through exact configuration authority before prompt enqueue", async () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
-      await db.batch([
-        `INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at)
-         VALUES ('a_target','target','default','agent','{"ownerAgentId":"a_owner"}',1)`,
-        `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at)
-         VALUES ('s_target','a_target','s_target','codex','headed','online',1)`,
-      ], "write");
+      await applyGatewayDurableTestSchema(db);
+      await seedTestIdentity(db, { agentId: "a_target", name: "target", role: "default", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+      await seedTestRuntime(db, { runtimeId: "s_target", agentId: "a_target", sessionId: "s_target", harness: "codex", mode: "headed", status: "online" });
       const modelSwitch = { requested: { modelId: "provider/exact-id" }, sent: null, confirmed: null };
       const call = vi.fn(async () => ({ modelSwitch }));
       const dispatchAcp = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode: "remote",
@@ -263,8 +266,7 @@ describe("POST /api/conversation/prompt", () => {
         canonicalDb: () => db, commandIngress: { db, daemonEnqueue }, dispatchAcp };
       expect((await handleConversationPromptPost(legacy.clone(), deps)).status).toBe(200);
       expect(call).toHaveBeenCalledTimes(2);
-      await db.execute(`INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at)
-        VALUES ('a_ambiguous','target','default','agent','{}',1)`);
+      await seedTestIdentity(db, { agentId: "a_ambiguous", name: "target", role: "default", tier: "agent" });
       expect((await handleConversationPromptPost(legacy, deps)).ok).toBe(false);
       expect(call).toHaveBeenCalledTimes(2);
       call.mockRejectedValueOnce(new DaemonIpcError("older daemon has no model control", -32601));
@@ -302,7 +304,7 @@ describe("POST /api/conversation/prompt", () => {
   });
 
   it("returns a stable durable queued receipt without claiming delivery", async () => {
-    const db = await makeCommandDb();
+    const calls: Array<{ kind: string; request: unknown; caller: unknown; options: unknown }> = [];
 
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
@@ -314,9 +316,18 @@ describe("POST /api/conversation/prompt", () => {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
-          db,
           genCommandId: () => "cmd_prompt_claimed",
           now: () => 1_000,
+          daemonEnqueue: async (kind, request, caller, options) => {
+            calls.push({ kind, request, caller, options });
+            return {
+              commandId: options.commandId,
+              status: "pending",
+              createdAt: 1_000,
+              revision: 1,
+              seq: 0,
+            };
+          },
         },
       },
     );
@@ -332,21 +343,28 @@ describe("POST /api/conversation/prompt", () => {
       },
     });
 
-    const rows = await db.execute("SELECT * FROM command_intents");
     const local = localOperatorCaller();
-    expect(rows.rows).toHaveLength(1);
-    expect(rows.rows[0]).toMatchObject({
-      command_id: "cmd_prompt_claimed",
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
       kind: "harness.prompt",
-      status: "pending",
-      caller_name: local.name,
-      caller_session_id: "local-operator",
+      caller: {
+        name: local.name,
+        sessionId: "local-operator",
+      },
+      options: {
+        commandId: "cmd_prompt_claimed",
+      },
     });
   });
 
   it("acknowledges a durably queued prompt even while it remains unclaimed", async () => {
-    const db = await makeCommandDb();
-    const clock = [1_000, 2_000];
+    const daemonEnqueue = vi.fn(async (_kind, _req, _caller, options) => ({
+      commandId: options.commandId,
+      status: "pending",
+      createdAt: 1_000,
+      revision: 1,
+      seq: 0,
+    }));
 
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
@@ -358,10 +376,9 @@ describe("POST /api/conversation/prompt", () => {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
-          db,
           genCommandId: () => "cmd_prompt_pending",
           timeoutMs: 50,
-          now: () => clock.shift() ?? 2_000,
+          daemonEnqueue,
         },
       },
     );
@@ -376,14 +393,15 @@ describe("POST /api/conversation/prompt", () => {
         seq: 0,
       },
     });
-
-    const rows = await db.execute("SELECT status FROM command_intents");
-    expect(rows.rows).toEqual([{ status: "pending" }]);
+    expect(daemonEnqueue).toHaveBeenCalledOnce();
   });
 
   it("uses clientMessageId as the durable idempotency key", async () => {
-    const db = await makeCommandDb();
+    const ingressDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(ingressDb);
+    await applyGatewayDurableTestSchema(ingressDb);
     const ids = ["cmd_prompt_first", "cmd_prompt_retry"];
+    const calls: Array<{ commandId?: string; idempotencyKey?: string }> = [];
     const request = () =>
       new Request("http://localhost/api/conversation/prompt", {
         method: "POST",
@@ -398,35 +416,41 @@ describe("POST /api/conversation/prompt", () => {
       env: { NEXUS_WEB_AUTH_MODE: "local" },
       verifyLocalOperatorToken: async (tok: string) => tok === "nx_op_conv_prompt",
       commandIngress: {
-        db,
+        ingressDb,
         genCommandId: () => ids.shift() ?? "cmd_prompt_extra",
+        daemonEnqueue: async (_kind: string, _req: unknown, _caller: unknown, options: { commandId?: string; idempotencyKey?: string }) => {
+          calls.push({ commandId: options.commandId, idempotencyKey: options.idempotencyKey });
+          return {
+            commandId: options.commandId ?? "cmd_prompt_first",
+            status: "pending",
+            createdAt: 1_000,
+            revision: 1,
+            seq: 1,
+          };
+        },
       },
     };
 
-    const first = await handleConversationPromptPost(request(), deps);
-    await db.execute(
-      "UPDATE command_intents SET kind = 'harness.steer' WHERE command_id = 'cmd_prompt_first'",
-    );
-    const retry = await handleConversationPromptPost(request(), deps);
+    try {
+      const first = await handleConversationPromptPost(request(), deps);
+      const retry = await handleConversationPromptPost(request(), deps);
 
-    expect(first.status).toBe(201);
-    expect(retry.status).toBe(201);
-    const rows = await db.execute(
-      "SELECT command_id, kind, idempotency_key, status FROM command_intents",
-    );
-    expect(rows.rows).toEqual([
-      {
-        command_id: "cmd_prompt_first",
-        kind: "harness.steer",
-        idempotency_key: "cm_prompt_1",
-        status: "pending",
-      },
-    ]);
+      expect(first.status).toBe(201);
+      expect(retry.status).toBe(201);
+      expect(calls).toEqual([
+        { commandId: "cmd_prompt_first", idempotencyKey: "cm_prompt_1" },
+      ]);
+      expect(await retry.json()).toMatchObject({
+        ok: true,
+        receipt: { commandId: "cmd_prompt_first" },
+      });
+    } finally {
+      ingressDb.close();
+    }
   });
 
   it("preserves stable agentId in the queued prompt request", async () => {
-    const db = await makeCommandDb();
-    const clock = [1_000, 1_000, 2_000];
+    const seen: unknown[] = [];
 
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
@@ -438,34 +462,32 @@ describe("POST /api/conversation/prompt", () => {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
-          db,
           genCommandId: () => "cmd_prompt_id",
           timeoutMs: 50,
-          pollIntervalMs: 1,
-          now: () => clock.shift() ?? 2_000,
-          sleep: async () => {
-            await db.execute({
-              sql:
-                "UPDATE command_intents SET status = 'claimed', claimed_at = ?, " +
-                "lease_until = ? WHERE command_id = ?",
-              args: [1_010, 61_010, "cmd_prompt_id"],
-            });
+          daemonEnqueue: async (_kind, request, _caller, options) => {
+            seen.push(request);
+            return {
+              commandId: options.commandId,
+              status: "pending",
+              createdAt: 1_000,
+              revision: 1,
+              seq: 0,
+            };
           },
         },
       },
     );
 
     expect(res.status).toBe(201);
-    const rows = await db.execute("SELECT request_json FROM command_intents");
-    expect(JSON.parse(String(rows.rows[0]!.request_json))).toEqual({
+    expect(seen).toEqual([{
       name: "a_ellie",
       agentId: "a_ellie",
       text: "hello",
-    });
+    }]);
   });
 
   it("does not infer agentId from an a_-prefixed name", async () => {
-    const db = await makeCommandDb();
+    const seen: unknown[] = [];
 
     const res = await handleConversationPromptPost(
       new Request("http://localhost/api/conversation/prompt", {
@@ -477,18 +499,26 @@ describe("POST /api/conversation/prompt", () => {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
         commandIngress: {
-          db,
           genCommandId: () => "cmd_prompt_prefixed_name",
+          daemonEnqueue: async (_kind, request, _caller, options) => {
+            seen.push(request);
+            return {
+              commandId: options.commandId,
+              status: "pending",
+              createdAt: 1_000,
+              revision: 1,
+              seq: 0,
+            };
+          },
         },
       },
     );
 
     expect(res.status).toBe(201);
-    const rows = await db.execute("SELECT request_json FROM command_intents");
-    expect(JSON.parse(String(rows.rows[0]!.request_json))).toEqual({
+    expect(seen).toEqual([{
       name: "a_team",
       text: "hello by name",
-    });
+    }]);
   });
 
   it("rejects non-object prompt metadata with 400", async () => {
@@ -518,109 +548,127 @@ describe("POST /api/conversation/prompt", () => {
   });
 
   it("runs before_send hook stage on prompts with metadata and enqueues the altered text", async () => {
-    const db = await makeCommandDb();
-    try {
-      const seen: Array<{ body: string; metadata: Record<string, unknown> }> = [];
-      const evaluateBeforeSend = vi.fn(async (message: HookMessage) => {
-        const meta = message.metadata ?? {};
-        seen.push({ body: message.body, metadata: meta });
-        if (meta.origin === "voice") {
-          return {
-            action: "continue" as const,
-            message: { ...message, body: "Make it 24 on Nexus." },
-            executedBy: [
-              {
-                hookId: "voice-cleanup",
-                entrypoint: "voiceCleanupBeforeSend",
-                runtime: "node",
-                artifactDigest: "sha256:test",
-                invocationId: "hi_prompt_1",
-                outcome: "completed",
-                attestation: { algorithm: "ed25519" },
-              },
-            ],
-          };
-        }
-        return { action: "continue" as const, message, executedBy: [] };
-      });
-
-      const voiceRes = await handleConversationPromptPost(
-        new Request("http://localhost/api/conversation/prompt", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-nexus-operator-token": "nx_op_conv_prompt",
-          },
-          body: JSON.stringify({
-            name: "vector",
-            text: "um make it 42 sorry 24 on nexus",
-            metadata: {
-              origin: "voice",
-              voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
+    const enqueued: Array<{ commandId?: string; request: unknown }> = [];
+    const daemonEnqueue = vi.fn(async (_kind, request, _caller, options) => {
+      enqueued.push({ commandId: options.commandId, request });
+      return {
+        commandId: options.commandId,
+        status: "pending",
+        createdAt: 1_000,
+        revision: 1,
+        seq: enqueued.length,
+      };
+    });
+    const seen: Array<{ body: string; metadata: Record<string, unknown> }> = [];
+    const evaluateBeforeSend = vi.fn(async (message: HookMessage) => {
+      const meta = message.metadata ?? {};
+      seen.push({ body: message.body, metadata: meta });
+      if (meta.origin === "voice") {
+        return {
+          action: "continue" as const,
+          message: { ...message, body: "Make it 24 on Nexus." },
+          executedBy: [
+            {
+              hookId: "voice-cleanup",
+              entrypoint: "voiceCleanupBeforeSend",
+              runtime: "node",
+              artifactDigest: "sha256:test",
+              invocationId: "hi_prompt_1",
+              outcome: "completed",
+              attestation: { algorithm: "ed25519" },
             },
-          }),
-        }),
-        {
-          env: { NEXUS_WEB_AUTH_MODE: "local" },
-          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
-          commandIngress: { db, genCommandId: () => "cmd_voice_1" },
-          evaluateBeforeSend,
-        },
-      );
+          ],
+        };
+      }
+      return { action: "continue" as const, message, executedBy: [] };
+    });
 
-      expect(voiceRes.status).toBe(201);
-      const voicePayload = await voiceRes.json();
-      expect(voicePayload.receipt.executedBy).toHaveLength(1);
-      expect(voicePayload.receipt.executedBy[0].hookId).toBe("voice-cleanup");
-      expect(seen).toEqual([
-        {
-          body: "um make it 42 sorry 24 on nexus",
+    const voiceRes = await handleConversationPromptPost(
+      new Request("http://localhost/api/conversation/prompt", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_conv_prompt",
+        },
+        body: JSON.stringify({
+          name: "vector",
+          text: "um make it 42 sorry 24 on nexus",
           metadata: {
             origin: "voice",
             voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
           },
-        },
-      ]);
+        }),
+      }),
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+        commandIngress: { genCommandId: () => "cmd_voice_1", daemonEnqueue },
+        evaluateBeforeSend,
+      },
+    );
 
-      const rows = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_voice_1'");
-      expect(JSON.parse(String(rows.rows[0]!.request_json))).toEqual({
+    expect(voiceRes.status).toBe(201);
+    const voicePayload = await voiceRes.json();
+    expect(voicePayload.receipt.executedBy).toHaveLength(1);
+    expect(voicePayload.receipt.executedBy[0].hookId).toBe("voice-cleanup");
+    expect(seen).toEqual([
+      {
+        body: "um make it 42 sorry 24 on nexus",
+        metadata: {
+          origin: "voice",
+          voiceContext: { before: "Nexus: ", selection: "", after: "", cue: "sorry" },
+        },
+      },
+    ]);
+
+    expect(enqueued).toEqual([{
+      commandId: "cmd_voice_1",
+      request: {
         name: "vector",
         text: "Make it 24 on Nexus.",
-      });
+      },
+    }]);
 
-      // Hook rejection returns 403 and enqueues nothing.
-      const rejectRes = await handleConversationPromptPost(
-        new Request("http://localhost/api/conversation/prompt", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-nexus-operator-token": "nx_op_conv_prompt",
-          },
-          body: JSON.stringify({ name: "vector", text: "blocked text" }),
-        }),
-        {
-          env: { NEXUS_WEB_AUTH_MODE: "local" },
-          verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
-          commandIngress: { db, genCommandId: () => "cmd_rejected_1" },
-          evaluateBeforeSend: async (message: HookMessage) => ({
-            action: "reject" as const,
-            message,
-            executedBy: [],
-          }),
+    // Hook rejection returns 403 and enqueues nothing.
+    const rejectRes = await handleConversationPromptPost(
+      new Request("http://localhost/api/conversation/prompt", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_conv_prompt",
         },
-      );
-      expect(rejectRes.status).toBe(403);
-      const rejectedRows = await db.execute("SELECT command_id FROM command_intents WHERE command_id = 'cmd_rejected_1'");
-      expect(rejectedRows.rows).toHaveLength(0);
-    } finally {
-      db.close();
-    }
+        body: JSON.stringify({ name: "vector", text: "blocked text" }),
+      }),
+      {
+        env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
+        commandIngress: { genCommandId: () => "cmd_rejected_1", daemonEnqueue },
+        evaluateBeforeSend: async (message: HookMessage) => ({
+          action: "reject" as const,
+          message,
+          executedBy: [],
+        }),
+      },
+    );
+    expect(rejectRes.status).toBe(403);
+    expect(enqueued).toHaveLength(1);
   });
 
   it("executes the userland voice-cleanup hook end-to-end on POST /api/conversation/prompt with Ed25519 receipt", async () => {
-    const db = await makeCommandDb();
+    const enqueued = new Map<string, unknown>();
+    const daemonEnqueue = vi.fn(async (_kind, request, _caller, options) => {
+      enqueued.set(options.commandId, request);
+      return {
+        commandId: options.commandId,
+        status: "pending",
+        createdAt: 1_000,
+        revision: 1,
+        seq: enqueued.size,
+      };
+    });
     const root = await mkdtemp(join(tmpdir(), "nexus-prompt-voice-e2e-"));
     const hookDb = await createGatewayStore({ url: `file:${join(root, "hooks.db")}` });
+    await applyGatewayDurableTestSchema(hookDb);
     const stubBin = join(root, "fake-codex");
     let stubCalls = 0;
     const markerFile = join(root, "calls.log");
@@ -680,7 +728,7 @@ process.stdin.on("end", () => {
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
           verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
-          commandIngress: { db, genCommandId: () => "cmd_voice_e2e" },
+          commandIngress: { genCommandId: () => "cmd_voice_e2e", daemonEnqueue },
           evaluateBeforeSend,
         },
       );
@@ -692,8 +740,7 @@ process.stdin.on("end", () => {
         verifyHookExecution(voiceBody.receipt.executedBy[0], "before_send", service.signer.publicKey),
       ).toBe(true);
 
-      const voiceRow = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_voice_e2e'");
-      expect(JSON.parse(String(voiceRow.rows[0]!.request_json))).toEqual({
+      expect(enqueued.get("cmd_voice_e2e")).toEqual({
         name: "vector",
         text: "Make it 24 on Nexus, please.",
       });
@@ -714,13 +761,12 @@ process.stdin.on("end", () => {
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
           verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
-          commandIngress: { db, genCommandId: () => "cmd_typed_e2e" },
+          commandIngress: { genCommandId: () => "cmd_typed_e2e", daemonEnqueue },
           evaluateBeforeSend,
         },
       );
       expect(typedRes.status).toBe(201);
-      const typedRow = await db.execute("SELECT request_json FROM command_intents WHERE command_id = 'cmd_typed_e2e'");
-      expect(JSON.parse(String(typedRow.rows[0]!.request_json))).toEqual({
+      expect(enqueued.get("cmd_typed_e2e")).toEqual({
         name: "vector",
         text: "um keep typed text verbatim",
       });
@@ -732,7 +778,6 @@ process.stdin.on("end", () => {
     } finally {
       await service.close();
       hookDb.close();
-      db.close();
       await rm(root, { recursive: true, force: true });
     }
   });

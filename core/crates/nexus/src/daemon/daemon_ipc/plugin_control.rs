@@ -31,9 +31,110 @@ pub(super) fn is_plugin_control_method(method: &str) -> bool {
             | "plugin.legacy.export_proxy_grants"
             | "plugin.legacy.export_gateway_store"
             | "plugin.proxy.evaluate_request"
+            | "plugin.proxy.evaluate_response"
+            | "proxy.mode.get"
+            | "proxy.exchange.stop"
+            | "proxy.raw_stream.read"
             | "local.proxy.utility_codex_route"
             | "plugin.cli.verify_caller_tier"
     )
+}
+
+fn extract_plugin_token<'a>(
+    params: &'a Value,
+    caller: Option<&'a DaemonIpcCaller>,
+) -> Option<&'a str> {
+    params
+        .get("pluginToken")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            caller
+                .and_then(|c| c.client_key.as_deref())
+                .filter(|k| k.starts_with(nexus_store::PLUGIN_CREDENTIAL_PREFIX))
+        })
+}
+
+/// Extract ONLY `HOME` from a NUL-separated `/proc/<pid>/environ` buffer.
+/// Never retains, logs, or returns any other environment variable.
+pub fn parse_home_only_from_proc_environ(raw: &[u8]) -> Option<String> {
+    for entry in raw.split(|&b| b == 0) {
+        if let Some(val) = entry.strip_prefix(b"HOME=") {
+            let text = std::str::from_utf8(val).ok()?.trim();
+            if !text.is_empty() && !text.bytes().any(|b| b.is_ascii_control()) {
+                return Some(text.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_home_only(os_pid: u32) -> Option<String> {
+    use std::io::Read as _;
+    let path = format!("/proc/{os_pid}/environ");
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(8192);
+    file.take(256 * 1024).read_to_end(&mut buf).ok()?;
+    parse_home_only_from_proc_environ(&buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_process_home_only(_os_pid: u32) -> Option<String> {
+    None
+}
+
+fn cached_process_home_only(session_id: &str, os_pid: u32) -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(String, u32), Option<String>>>> =
+        std::sync::Mutex::new(None);
+    let key = (session_id.to_string(), os_pid);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some(map) = guard.as_ref() {
+            if let Some(cached) = map.get(&key) {
+                return cached.clone();
+            }
+        }
+    }
+    let home = read_process_home_only(os_pid);
+    if let Ok(mut guard) = CACHE.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(key, home.clone());
+    }
+    home
+}
+
+fn is_authenticated_proxy_routing_plugin(
+    state: &AppState,
+    params: &Value,
+    caller: Option<&DaemonIpcCaller>,
+) -> bool {
+    extract_plugin_token(params, caller)
+        .and_then(|tok| state.plugin_db.as_ref().map(|db| (db, tok)))
+        .is_some_and(|(db, tok)| {
+            db.authenticate(tok).is_ok_and(|p| {
+                state
+                    .plugin_manager
+                    .plugin_has_capability(&p.plugin_id, "proxy.routing")
+            })
+        })
+}
+
+fn is_authenticated_proxy_dependent_plugin(
+    state: &AppState,
+    params: &Value,
+    caller: Option<&DaemonIpcCaller>,
+) -> bool {
+    let Some(tok) = extract_plugin_token(params, caller) else {
+        return false;
+    };
+    state.plugin_db.as_ref().is_some_and(|db| {
+        db.authenticate(tok)
+            .is_ok_and(|p| state.plugin_manager.plugin_depends_on_proxy(&p.plugin_id))
+    })
 }
 
 fn is_strict_local_operator(caller: Option<&DaemonIpcCaller>) -> bool {
@@ -904,23 +1005,12 @@ pub(super) async fn handle_query(
         }
         "plugin.proxy.evaluate_request" => {
             // Production seam for `nexus-proxy`: evaluates the ordered `proxy.request` chain
-            // (`accounts` order 100 -> `proxy` order 200) for a live model HTTP request.
+            // for a live model HTTP request.
             // Strictly restricted to an authenticated `pluginToken` whose plugin declares the
             // `proxy.routing` capability OR a strict local human operator (`is_strict_local_operator`).
             // Never allows `caller: None` or arbitrary local Admin/System callers (prevents
             // credential exfiltration by local agents reading `daemon-ipc-endpoint.json`).
-            let proxy_plugin_ok = params
-                .get("pluginToken")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .and_then(|tok| state.plugin_db.as_ref().map(|db| (db, tok)))
-                .is_some_and(|(db, tok)| {
-                    db.authenticate(tok).is_ok_and(|p| {
-                        state
-                            .plugin_manager
-                            .plugin_has_capability(&p.plugin_id, "proxy.routing")
-                    })
-                });
+            let proxy_plugin_ok = is_authenticated_proxy_routing_plugin(state, &params, caller.as_ref());
             let operator_ok = is_strict_local_operator(caller.as_ref());
             if !proxy_plugin_ok && !operator_ok {
                 tracing::warn!(
@@ -935,16 +1025,262 @@ pub(super) async fn handle_query(
                     "plugin.proxy.evaluate_request requires an authenticated proxy.routing pluginToken or strict local operator",
                 );
             }
-            match state.plugin_runtime.dispatch_proxy_request(params).await {
+            let mut eval_params = params;
+            if let Some(obj) = eval_params.as_object_mut() {
+                obj.remove("pluginToken");
+            }
+            let (eval_session_id, eval_agent_id) = {
+                let input = eval_params.get("input").unwrap_or(&eval_params);
+                let sid = input
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let aid = input
+                    .get("agentId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                (sid, aid)
+            };
+            if let Some(ref sid) = eval_session_id {
+                if let Ok(Some(rt)) = nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(sid)
+                    .await
+                {
+                    if rt.active && rt.stopped_at.is_none() {
+                        let runtime_home = rt
+                            .os_pid
+                            .and_then(|pid| u32::try_from(pid).ok())
+                            .and_then(|pid| cached_process_home_only(sid, pid));
+                        let runtime_observed_login = rt
+                            .account_login_handle
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let target = if eval_params.get("input").is_some_and(Value::is_object) {
+                            eval_params.get_mut("input").and_then(Value::as_object_mut)
+                        } else {
+                            eval_params.as_object_mut()
+                        };
+                        if let Some(obj) = target {
+                            if let Some(home) = runtime_home {
+                                obj.insert("runtimeHome".to_string(), Value::String(home));
+                            }
+                            if let Some(obs) = runtime_observed_login {
+                                obj.entry("runtimeObservedLogin".to_string())
+                                    .or_insert(Value::String(obs));
+                            }
+                        }
+                    }
+                }
+            }
+            match state.plugin_runtime.dispatch_proxy_request(eval_params).await {
+                Ok(decision) => {
+                    if let Some(ref sid) = eval_session_id {
+                        if decision.login_handle.is_some() || decision.login_name.is_some() {
+                            crate::daemon::proxy_control::events::update_runtime_account_login_from_proxy(
+                                state,
+                                sid,
+                                eval_agent_id.as_deref(),
+                                decision.login_handle.as_deref(),
+                                decision.login_name.as_deref(),
+                            )
+                            .await;
+                        }
+                    }
+                    match serde_json::to_value(decision) {
+                        Ok(val) => DaemonIpcResponse::success(request_id, val),
+                        Err(err) => failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!("serialize proxy.request decision: {err}"),
+                        ),
+                    }
+                }
+                Err(err) => failure(request_id, err.code, err.message),
+            }
+        }
+        "plugin.proxy.evaluate_response" => {
+            let proxy_plugin_ok =
+                is_authenticated_proxy_routing_plugin(state, &params, caller.as_ref());
+            let operator_ok = is_strict_local_operator(caller.as_ref());
+            if !proxy_plugin_ok && !operator_ok {
+                tracing::warn!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "plugin.proxy.evaluate_response.denied",
+                    outcome = "forbidden",
+                    "refused plugin.proxy.evaluate_response without proxy.routing pluginToken or strict local operator"
+                );
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "plugin.proxy.evaluate_response requires an authenticated proxy.routing pluginToken or strict local operator",
+                );
+            }
+            let mut eval_params = params;
+            if let Some(obj) = eval_params.as_object_mut() {
+                obj.remove("pluginToken");
+            }
+            match state
+                .plugin_runtime
+                .dispatch_proxy_response(eval_params)
+                .await
+            {
                 Ok(decision) => match serde_json::to_value(decision) {
                     Ok(val) => DaemonIpcResponse::success(request_id, val),
                     Err(err) => failure(
                         request_id,
                         codes::INTERNAL_ERROR,
-                        format!("serialize proxy.request decision: {err}"),
+                        format!("serialize proxy.response decision: {err}"),
                     ),
                 },
                 Err(err) => failure(request_id, err.code, err.message),
+            }
+        }
+        "proxy.mode.get" => {
+            let authorized = is_strict_local_operator(caller.as_ref())
+                || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
+            if !authorized {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "proxy.mode.get requires strict local operator or a proxy-dependent pluginToken",
+                );
+            }
+            let req = if params.is_null() {
+                crate::daemon::proxy_control::lifecycle::ProxyModeGetRequest {
+                    agent_id: None,
+                    proxy_choice: None,
+                }
+            } else {
+                match serde_json::from_value::<
+                    crate::daemon::proxy_control::lifecycle::ProxyModeGetRequest,
+                >(params)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid proxy.mode.get params: {err}"),
+                        );
+                    }
+                }
+            };
+            let explicit_slot = match req
+                .proxy_choice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => match crate::daemon::proxy_control::lifecycle::ProxySlot::parse(raw) {
+                    Some(slot) => Some(slot),
+                    None => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid proxyChoice {raw:?} (expected 'legacy' or 'generic')"),
+                        );
+                    }
+                },
+                None => None,
+            };
+            let resp = crate::daemon::proxy_control::lifecycle::build_mode_response_for(
+                state,
+                req.agent_id.as_deref(),
+                explicit_slot,
+            )
+            .await;
+            match serde_json::to_value(resp) {
+                Ok(val) => DaemonIpcResponse::success(request_id, val),
+                Err(err) => failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!("serialize proxy.mode.get response: {err}"),
+                ),
+            }
+        }
+        "proxy.exchange.stop" => {
+            let authorized = is_strict_local_operator(caller.as_ref())
+                || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
+            if !authorized {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "proxy.exchange.stop requires strict local operator or a proxy-dependent pluginToken",
+                );
+            }
+            let req = match serde_json::from_value::<
+                crate::daemon::proxy_control::lifecycle::ProxyExchangeStopRequest,
+            >(params)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid proxy.exchange.stop params: {err}"),
+                    );
+                }
+            };
+            match crate::daemon::proxy_control::lifecycle::stop_proxy_exchange(
+                state,
+                &req.exchange_id,
+                req.reason.as_deref(),
+                req.agent_id.as_deref(),
+                req.proxy_choice.as_deref(),
+            )
+            .await
+            {
+                Ok(val) => DaemonIpcResponse::success(request_id, val),
+                Err(err) => failure(request_id, err.code, err.message),
+            }
+        }
+        "proxy.raw_stream.read" => {
+            let authorized = is_strict_local_operator(caller.as_ref())
+                || is_authenticated_proxy_dependent_plugin(state, &params, caller.as_ref());
+            if !authorized {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "proxy.raw_stream.read requires strict local operator or a proxy-dependent pluginToken",
+                );
+            }
+            let req = if params.is_null() {
+                crate::daemon::proxy_control::raw_stream::RawStreamReadRequest {
+                    after: 0,
+                    wait_ms: 0,
+                    limit: None,
+                }
+            } else {
+                match serde_json::from_value::<
+                    crate::daemon::proxy_control::raw_stream::RawStreamReadRequest,
+                >(params)
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return failure(
+                            request_id,
+                            codes::INVALID_PARAMS,
+                            format!("invalid proxy.raw_stream.read params: {err}"),
+                        );
+                    }
+                }
+            };
+            let resp =
+                crate::daemon::proxy_control::raw_stream::read_raw_stream_for_request(state, req)
+                    .await;
+            match serde_json::to_value(resp) {
+                Ok(val) => DaemonIpcResponse::success(request_id, val),
+                Err(err) => failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!("serialize proxy.raw_stream.read response: {err}"),
+                ),
             }
         }
         "local.proxy.utility_codex_route" => {
@@ -1388,5 +1724,540 @@ mod utility_proxy_route_tests {
             None,
             Some(GATEWAY_SERVICE_SESSION_ID),
         ))));
+    }
+}
+
+#[cfg(test)]
+mod proxy_access_control_tests {
+    use super::*;
+    use crate::cli::plugin_registry::{
+        PluginDependency, PluginLifecycleHooks, PluginManifest, PluginRequires, PluginTier,
+    };
+    use crate::daemon::plugin_manager::ActivePluginRuntime;
+    use crate::daemon::proxy_control::raw_stream::RawStreamRecord;
+    use nexus_common::Config;
+    use nexus_store::{PluginDbPolicy, PluginStorageTier, Store};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn strict_operator() -> DaemonIpcCaller {
+        DaemonIpcCaller {
+            name: Some("operator".to_string()),
+            project: "default".to_string(),
+            session_id: Some(LOCAL_OPERATOR_SESSION_ID.to_string()),
+            agent_id: None,
+            runtime_id: None,
+            client_key: None,
+            kind: Kind::Human,
+            locality: Locality::Local,
+            access: Some("local-operator".to_string()),
+            principal_id: None,
+            tier: Tier::Admin,
+            device_authority: None,
+        }
+    }
+
+    fn active_plugin(
+        id: &str,
+        deps: &[&str],
+        caps: &[&str],
+        db_token: Option<String>,
+    ) -> ActivePluginRuntime {
+        let manifest = PluginManifest {
+            schema_version: 2,
+            id: id.to_string(),
+            package: format!("@test/{id}"),
+            version: "1.0.0".to_string(),
+            display_name: None,
+            summary: None,
+            tier: PluginTier::Standard,
+            cli_subcommand: None,
+            commands: Vec::new(),
+            binary: "bin/plugin".to_string(),
+            state_dir: None,
+            requires: PluginRequires::default(),
+            dependencies: deps
+                .iter()
+                .map(|dep| PluginDependency {
+                    plugin: (*dep).to_string(),
+                    min_version: None,
+                    optional: false,
+                })
+                .collect(),
+            storage: None,
+            provides: Vec::new(),
+            hooks: Vec::new(),
+            lifecycle_states: Vec::new(),
+            lifecycle: PluginLifecycleHooks::default(),
+            capabilities: caps.iter().map(|c| (*c).to_string()).collect(),
+            files: BTreeMap::new(),
+            provider_protocol: None,
+        };
+        ActivePluginRuntime {
+            id: id.to_string(),
+            install_dir: PathBuf::from("/tmp"),
+            binary_path: PathBuf::from("/tmp/plugin"),
+            activated_binary: None,
+            state_dir: id.to_string(),
+            manifest,
+            db_token,
+        }
+    }
+
+    async fn setup_state_with_plugins() -> (tempfile::TempDir, AppState, String, String, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("nexus.db");
+        let store = Arc::new(Store::open(&db_path.to_string_lossy()).await.unwrap());
+        store.migrate().await.unwrap();
+        let engine = nexus_store::PluginDbEngine::open(&db_path).unwrap();
+        let mut cfg = Config::default();
+        cfg.db_path = db_path.to_string_lossy().into_owned();
+        let state = AppState::wire(store, &cfg).with_plugin_db(engine);
+        let db = state
+            .plugin_db
+            .as_ref()
+            .expect("AppState must initialize plugin_db");
+
+        let issue = |plugin_id: &str, prefix: &str| {
+            db.issue_credential(PluginDbPolicy {
+                plugin_id: plugin_id.to_string(),
+                prefix: prefix.to_string(),
+                tier: PluginStorageTier::Standard,
+                derived_read_tables: HashSet::new(),
+                derived_read_view_prefixes: HashMap::new(),
+                in_migration_hook: false,
+                budget_override: None,
+                read_deadline_ms: None,
+            })
+            .expect("issue plugin token")
+        };
+
+        let dep_tok = issue("proxy-consumer", "pcons_");
+        let legacy_dep_tok = issue("egregore-proxy-consumer", "epcons_");
+        let unrelated_tok = issue("unrelated-plugin", "unrel_");
+
+        let mut active = BTreeMap::new();
+        active.insert(
+            "proxy-consumer".to_string(),
+            active_plugin("proxy-consumer", &["proxy"], &[], Some(dep_tok.clone())),
+        );
+        active.insert(
+            "egregore-proxy-consumer".to_string(),
+            active_plugin(
+                "egregore-proxy-consumer",
+                &["egregore.proxy"],
+                &[],
+                Some(legacy_dep_tok.clone()),
+            ),
+        );
+        active.insert(
+            "proxy-provider".to_string(),
+            active_plugin("proxy-provider", &[], &["proxy.routing"], None),
+        );
+        active.insert(
+            "unrelated-plugin".to_string(),
+            active_plugin("unrelated-plugin", &["identities"], &[], Some(unrelated_tok.clone())),
+        );
+        state.plugin_manager.install_test_active_plugins(active);
+        (dir, state, dep_tok, legacy_dep_tok, unrelated_tok)
+    }
+
+    #[tokio::test]
+    async fn plugin_depends_on_proxy_checks_enabled_dependencies_and_routing_capability() {
+        let (_dir, state, _, _, _) = setup_state_with_plugins().await;
+        assert!(state.plugin_manager.plugin_depends_on_proxy("proxy-consumer"));
+        assert!(
+            state
+                .plugin_manager
+                .plugin_depends_on_proxy("egregore-proxy-consumer")
+        );
+        assert!(state.plugin_manager.plugin_depends_on_proxy("proxy-provider"));
+        assert!(!state.plugin_manager.plugin_depends_on_proxy("unrelated-plugin"));
+        assert!(!state.plugin_manager.plugin_depends_on_proxy("disabled-or-missing"));
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_get_reports_proxy_on_accurately_and_enforces_access() {
+        let (_dir, state, dep_tok, _, unrelated_tok) = setup_state_with_plugins().await;
+        assert!(is_plugin_control_method("proxy.mode.get"));
+
+        // Unrelated plugin and anonymous caller are forbidden.
+        let denied_anon = handle_query(
+            &state,
+            "req-anon".into(),
+            None,
+            "proxy.mode.get",
+            json!({}),
+        )
+        .await;
+        assert_eq!(denied_anon.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+        let denied_unrel = handle_query(
+            &state,
+            "req-unrel".into(),
+            None,
+            "proxy.mode.get",
+            json!({ "pluginToken": unrelated_tok }),
+        )
+        .await;
+        assert_eq!(
+            denied_unrel.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        // Initially not healthy & routing not ready -> proxyOn == false.
+        state.proxy_lifecycle.set_global_enabled(false, Some("stopped".into()));
+        state.plugin_runtime.set_proxy_routing_endpoint(None);
+        let off_resp = handle_query(
+            &state,
+            "req-off".into(),
+            None,
+            "proxy.mode.get",
+            json!({ "pluginToken": dep_tok }),
+        )
+        .await;
+        assert!(off_resp.error.is_none(), "expected ok: {off_resp:?}");
+        let off_val = off_resp.result.expect("result");
+        assert_eq!(off_val["mode"], json!("off"));
+        assert_eq!(off_val["globalEnabled"], json!(false));
+        assert_eq!(off_val["proxyOn"], json!(false));
+        assert_eq!(off_val["reason"], json!("stopped"));
+
+        // Mode On + global enabled, but routing endpoint not yet ready -> proxyOn still false.
+        state.proxy_lifecycle.set_global_enabled(true, None);
+        state.proxy_lifecycle.mark_healthy();
+        let not_ready_resp = handle_query(
+            &state,
+            "req-not-ready".into(),
+            Some(strict_operator()),
+            "proxy.mode.get",
+            Value::Null,
+        )
+        .await;
+        assert!(not_ready_resp.error.is_none());
+        let not_ready_val = not_ready_resp.result.expect("result");
+        assert_eq!(not_ready_val["mode"], json!("on"));
+        assert_eq!(not_ready_val["globalEnabled"], json!(true));
+        assert_eq!(not_ready_val["proxyOn"], json!(false));
+
+        // Routing endpoint ready + mode On + global enabled -> proxyOn == true.
+        state
+            .plugin_runtime
+            .set_proxy_routing_endpoint(Some("http://127.0.0.1:4199".into()));
+        let on_resp = handle_query(
+            &state,
+            "req-on".into(),
+            None,
+            "proxy.mode.get",
+            json!({ "pluginToken": dep_tok }),
+        )
+        .await;
+        assert!(on_resp.error.is_none());
+        let on_val = on_resp.result.expect("result");
+        assert_eq!(on_val["mode"], json!("on"));
+        assert_eq!(on_val["globalEnabled"], json!(true));
+        assert_eq!(on_val["proxyOn"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn proxy_raw_stream_read_allows_proxy_dependent_plugin_and_rejects_others() {
+        let (_dir, state, dep_tok, _, unrelated_tok) = setup_state_with_plugins().await;
+        assert!(is_plugin_control_method("proxy.raw_stream.read"));
+
+        state
+            .proxy_raw_stream
+            .ingest(
+                &state,
+                RawStreamRecord::End {
+                    number: 0,
+                    exchange_id: "0123456789abcdef0123456789abcdef".into(),
+                    binding_id: "b_demo".into(),
+                    ts: 1000,
+                    ok: true,
+                    status: Some(200),
+                    reason: None,
+                    caller: None,
+                    step: None,
+                },
+            )
+            .await;
+
+        let denied = handle_query(
+            &state,
+            "req-unrel".into(),
+            None,
+            "proxy.raw_stream.read",
+            json!({ "pluginToken": unrelated_tok, "after": 0 }),
+        )
+        .await;
+        assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+        let ok = handle_query(
+            &state,
+            "req-dep".into(),
+            None,
+            "proxy.raw_stream.read",
+            json!({ "pluginToken": dep_tok, "after": 0, "waitMs": 0 }),
+        )
+        .await;
+        assert!(ok.error.is_none(), "expected ok: {ok:?}");
+        let res = ok.result.expect("result");
+        assert_eq!(res["lastNumber"], json!(1));
+        assert_eq!(res["records"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[tokio::test]
+    async fn proxy_exchange_stop_enforces_access_and_validates_exchange_id() {
+        let (_dir, state, dep_tok, _, unrelated_tok) = setup_state_with_plugins().await;
+        assert!(is_plugin_control_method("proxy.exchange.stop"));
+
+        let denied = handle_query(
+            &state,
+            "req-unrel".into(),
+            None,
+            "proxy.exchange.stop",
+            json!({
+                "pluginToken": unrelated_tok,
+                "exchangeId": "0123456789abcdef0123456789abcdef"
+            }),
+        )
+        .await;
+        assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+        let invalid = handle_query(
+            &state,
+            "req-bad-id".into(),
+            None,
+            "proxy.exchange.stop",
+            json!({
+                "pluginToken": dep_tok,
+                "exchangeId": "not-an-opaque-id"
+            }),
+        )
+        .await;
+        assert_eq!(
+            invalid.error.as_ref().map(|e| e.code),
+            Some(codes::INVALID_PARAMS)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_evaluate_response_enforces_routing_token_or_strict_operator() {
+        let (_dir, state, dep_tok, _, unrelated_tok) = setup_state_with_plugins().await;
+        assert!(is_plugin_control_method("plugin.proxy.evaluate_response"));
+
+        // Issue a token for the proxy.routing provider plugin too.
+        let routing_tok = state
+            .plugin_db
+            .as_ref()
+            .expect("plugin_db")
+            .issue_credential(PluginDbPolicy {
+                plugin_id: "proxy-provider".to_string(),
+                prefix: "pprov_".to_string(),
+                tier: PluginStorageTier::Standard,
+                derived_read_tables: HashSet::new(),
+                derived_read_view_prefixes: HashMap::new(),
+                in_migration_hook: false,
+                budget_override: None,
+                read_deadline_ms: None,
+            })
+            .expect("issue routing token");
+
+        // Anonymous, unrelated plugin, and proxy-dependent (non-routing) plugin are denied.
+        let denied_anon = handle_query(
+            &state,
+            "req-anon".into(),
+            None,
+            "plugin.proxy.evaluate_response",
+            json!({ "stage": "piece" }),
+        )
+        .await;
+        assert_eq!(
+            denied_anon.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        let denied_unrel = handle_query(
+            &state,
+            "req-unrel".into(),
+            None,
+            "plugin.proxy.evaluate_response",
+            json!({ "pluginToken": unrelated_tok, "stage": "piece" }),
+        )
+        .await;
+        assert_eq!(
+            denied_unrel.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        let denied_dep = handle_query(
+            &state,
+            "req-dep".into(),
+            None,
+            "plugin.proxy.evaluate_response",
+            json!({ "pluginToken": dep_tok, "stage": "piece" }),
+        )
+        .await;
+        assert_eq!(
+            denied_dep.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
+
+        // Authenticated proxy.routing pluginToken succeeds.
+        let ok_routing = handle_query(
+            &state,
+            "req-routing".into(),
+            None,
+            "plugin.proxy.evaluate_response",
+            json!({ "pluginToken": routing_tok, "stage": "piece" }),
+        )
+        .await;
+        assert!(ok_routing.error.is_none(), "expected ok: {ok_routing:?}");
+        assert_eq!(ok_routing.result.expect("result")["action"], json!("pass"));
+
+        // Strict local operator succeeds.
+        let ok_op = handle_query(
+            &state,
+            "req-op".into(),
+            Some(strict_operator()),
+            "plugin.proxy.evaluate_response",
+            json!({ "stage": "head" }),
+        )
+        .await;
+        assert!(ok_op.error.is_none(), "expected ok: {ok_op:?}");
+        assert_eq!(ok_op.result.expect("result")["action"], json!("pass"));
+    }
+
+    #[test]
+    fn parse_home_only_from_proc_environ_extracts_only_home_and_ignores_secrets() {
+        let raw = b"ANTHROPIC_API_KEY=sk-ant-secret\0HOME=/srv/accounts/homes/acc_123\0NEXUS_TOKEN=nx_secret\0";
+        assert_eq!(
+            parse_home_only_from_proc_environ(raw).as_deref(),
+            Some("/srv/accounts/homes/acc_123")
+        );
+        assert_eq!(
+            parse_home_only_from_proc_environ(b"ANTHROPIC_API_KEY=sk-ant-secret\0PATH=/usr/bin\0"),
+            None
+        );
+        assert_eq!(
+            parse_home_only_from_proc_environ(b"HOME=\0OTHER=1\0"),
+            None
+        );
+        assert_eq!(
+            parse_home_only_from_proc_environ(b"HOME=/bad\nline\0"),
+            None
+        );
+    }
+
+    #[test]
+    fn proxy_request_decision_deserializes_login_handle_name_and_project_id() {
+        let decision: crate::daemon::plugin_runtime::ProxyRequestDecision =
+            serde_json::from_value(json!({
+                "allow": true,
+                "accountRef": "acc_work",
+                "loginHandle": "work@example.test",
+                "loginName": "work@example.test",
+                "projectId": "proj-1"
+            }))
+            .expect("deserialize ProxyRequestDecision");
+        assert_eq!(decision.account_ref.as_deref(), Some("acc_work"));
+        assert_eq!(decision.login_handle.as_deref(), Some("work@example.test"));
+        assert_eq!(decision.login_name.as_deref(), Some("work@example.test"));
+        assert_eq!(decision.project_id.as_deref(), Some("proj-1"));
+    }
+
+    #[tokio::test]
+    async fn runtime_account_login_update_keeps_display_name_out_of_handle_and_rejects_raw_ids() {
+        let (_dir, state, _, _, _) = setup_state_with_plugins().await;
+        let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+        let agents = nexus_store::repos::Agents::new(&state.store);
+        agents
+            .create(nexus_store::repos::NewAgent {
+                agent_id: "a_login_test".into(),
+                name: Some("login-worker".into()),
+                project: "default".into(),
+                default_harness: Some("agy".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .expect("create agent");
+        runtimes
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: "s_login_test".into(),
+                agent_id: "a_login_test".into(),
+                harness: "agy".into(),
+                cwd: None,
+                transport: Some("pty".into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .expect("create runtime");
+
+        // Display-only host login must go into account_login_name ONLY, never account_login_handle.
+        crate::daemon::proxy_control::events::update_runtime_account_login_from_proxy(
+            &state,
+            "s_login_test",
+            Some("a_login_test"),
+            Some("This computer's login"),
+            Some("This computer's login"),
+        )
+        .await;
+        let row = runtimes
+            .find_by_runtime_id("s_login_test")
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row.account_login_handle, None);
+        assert_eq!(
+            row.account_login_name.as_deref(),
+            Some("This computer's login")
+        );
+
+        // Raw IDs and unknown-login must be ignored (leaving previous proven login intact).
+        crate::daemon::proxy_control::events::update_runtime_account_login_from_proxy(
+            &state,
+            "s_login_test",
+            Some("a_login_test"),
+            Some("unknown-login"),
+            Some("acc_01TESTRAWID"),
+        )
+        .await;
+        let row2 = runtimes
+            .find_by_runtime_id("s_login_test")
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(row2.account_login_handle, None);
+        assert_eq!(
+            row2.account_login_name.as_deref(),
+            Some("This computer's login")
+        );
+
+        // Real sign-in handle populates both handle and name.
+        crate::daemon::proxy_control::events::update_runtime_account_login_from_proxy(
+            &state,
+            "s_login_test",
+            Some("a_login_test"),
+            Some("work@example.test"),
+            Some("work@example.test"),
+        )
+        .await;
+        let row3 = runtimes
+            .find_by_runtime_id("s_login_test")
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(
+            row3.account_login_handle.as_deref(),
+            Some("work@example.test")
+        );
+        assert_eq!(
+            row3.account_login_name.as_deref(),
+            Some("work@example.test")
+        );
     }
 }

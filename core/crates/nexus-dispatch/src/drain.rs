@@ -94,6 +94,48 @@ impl InboxDrainer {
         }))
     }
 
+    /// Consume any pending away-summary recorded while the agent was offline and attach it
+    /// as a single synthetic notification entry at the front of `batch.dms`.
+    /// Returns `true` if a summary note was attached.
+    pub async fn attach_away_summary(
+        store: &nexus_store::Store,
+        session: &SessionId,
+        batch: &mut NexusBatch,
+    ) -> bool {
+        let agent_id = match nexus_store::repos::Sessions::new(store)
+            .find_by_session_id(session)
+            .await
+        {
+            Ok(Some(row)) => row.agent_id.unwrap_or_else(|| session.0.clone()),
+            _ => session.0.clone(),
+        };
+        let Ok(summary) = nexus_store::repos::DaemonState::new(store)
+            .take_away_summary(&agent_id, nexus_common::now())
+            .await
+        else {
+            return false;
+        };
+        let Some(body) = summary.format_summary() else {
+            return false;
+        };
+        let note = BatchMessage {
+            id: MessageId("".into()),
+            from: "nexus".into(),
+            kind: nexus_contracts::Kind::Notification,
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body,
+            truncated: false,
+            auto_reply: false,
+            relay: None,
+            via: None,
+            node: None,
+        };
+        batch.dms.insert(0, note);
+        true
+    }
+
     fn batch_from_timed_rows(
         rows: &[TimedMessage],
         lookahead: Option<TimedMessage>,
@@ -538,5 +580,58 @@ mod tests {
                 .total,
             0
         );
+    }
+
+    #[tokio::test]
+    async fn away_and_return_attaches_single_summary_once_and_preserves_direct_mail() {
+        let store = migrated().await;
+        let session = SessionId("s_away_return".into());
+        let msgs = Messages::new(&store);
+        let inbox = Inbox::new(&store);
+        let ds = nexus_store::repos::DaemonState::new(&store);
+
+        // Simulate agent away: 1 direct DM queued + 2 unaddressed channel items + 1 notice counted.
+        msgs.insert(&dm_at("m_direct", 10)).await.unwrap();
+        inbox
+            .enqueue(&MessageId("m_direct".into()), &session)
+            .await
+            .unwrap();
+        ds.record_away_direct_item(&session.0, "operator", "Please check build", None, 10)
+            .await
+            .unwrap();
+        ds.record_away_other_item(&session.0, Some("general"), false, 11)
+            .await
+            .unwrap();
+        ds.record_away_other_item(&session.0, Some("ops"), false, 12)
+            .await
+            .unwrap();
+        ds.record_away_other_item(&session.0, None, true, 13)
+            .await
+            .unwrap();
+
+        // Agent returns and drains: receives the single summary note at front + direct DM.
+        let mut batch = InboxDrainer::drain_once(&inbox, &session, "p_demo", 10, 800)
+            .await
+            .unwrap();
+        let attached = InboxDrainer::attach_away_summary(&store, &session, &mut batch).await;
+        assert!(attached);
+        assert_eq!(batch.dms.len(), 2);
+        assert_eq!(batch.dms[0].from, "nexus");
+        assert!(batch.dms[0].body.contains("While you were away:"));
+        assert!(batch.dms[0].body.contains("1 message for you"));
+        assert!(batch.dms[0].body.contains("2 others in 2 channels"));
+        assert!(batch.dms[0].body.contains("1 notice"));
+        assert_eq!(batch.dms[1].id, MessageId("m_direct".into()));
+        // Synthetic summary is never added to split-ack vectors.
+        assert_eq!(batch.dm_message_ids, vec![MessageId("m_direct".into())]);
+
+        // Second drain after summary was taken must not repeat the summary.
+        let mut second = InboxDrainer::drain_once(&inbox, &session, "p_demo", 10, 800)
+            .await
+            .unwrap();
+        let attached_again =
+            InboxDrainer::attach_away_summary(&store, &session, &mut second).await;
+        assert!(!attached_again);
+        assert_eq!(second.dms.len(), 1);
     }
 }

@@ -14,7 +14,7 @@ use nexus_contracts::SessionId;
 use nexus_pty::TerminalBackend;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
-use tokio::net::windows::named_pipe::{NamedPipeServer, PipeMode, ServerOptions};
+use tokio::net::windows::named_pipe::NamedPipeServer;
 #[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -442,10 +442,7 @@ fn spawn_terminal_socket(
     binding_active: watch::Receiver<bool>,
 ) -> std::io::Result<JoinHandle<()>> {
     let pipe_name = path.to_string_lossy().into_owned();
-    let first_server = ServerOptions::new()
-        .pipe_mode(PipeMode::Byte)
-        .first_pipe_instance(true)
-        .create(&pipe_name)?;
+    let first_server = crate::daemon::win_pipe_security::create_owner_only_pipe(&pipe_name, true)?;
     Ok(tokio::spawn(serve_terminal_pipe(
         pipe_name,
         session,
@@ -472,10 +469,8 @@ async fn serve_terminal_pipe(
             break;
         }
         let connected = server;
-        let next = match ServerOptions::new()
-            .pipe_mode(PipeMode::Byte)
-            .create(&pipe_name)
-        {
+        let next =
+            match crate::daemon::win_pipe_security::create_owner_only_pipe(&pipe_name, false) {
             Ok(next) => next,
             Err(_) => {
                 let session = session.clone();

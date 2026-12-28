@@ -17,6 +17,7 @@ import { GatewayProjectionService } from "../projection/service";
 import { canonicalMembers, canonicalOwnerIdentity } from "../read/canonical";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestMessage } from "../store/tests/durableTestSchema";
 import { getDmHistory, postMessage } from "./handlers";
 import type { ApiDeps, ApiRequest, GatewayCallerIdentity } from "./http";
 
@@ -114,17 +115,21 @@ describe("durable human identity for phone owner DM history and live tail", () =
     const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
-      await applyCanonicalProjection(db, {
+      await applyGatewayDurableTestSchema(db);
+      const ownerEv = {
         version: 1, daemonEpoch: "owner-reply", seq: 1, eventId: "owner-identity",
-        kind: "identity.upserted", occurredAt: 100,
+        kind: "identity.upserted" as const, occurredAt: 100,
         payload: {
           agentId: "h_owner", name: "Owner", kind: "local.human",
           project: "default", role: "owner", tier: "admin",
         },
+      };
+      await mirrorTestProjectionEvent(db, ownerEv);
+      await applyCanonicalProjection(db, ownerEv);
+      await seedTestMessage(db, {
+        messageId: "m_agent_reply", kind: "dm", fromName: "triage", fromAgentId: "a_triage",
+        toName: "Owner", toAgentId: "h_owner", body: "Ready for review", createdAt: 101,
       });
-      await db.execute(`INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-        VALUES ('m_agent_reply', 'dm', 'triage', 'a_triage', 'Owner', 'h_owner', 'Ready for review', '{}', 101)`);
       const sent: unknown[] = [];
       const deps = {
         canonicalDb: async () => db,
@@ -158,12 +163,17 @@ describe("durable human identity for phone owner DM history and live tail", () =
     const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
+      const project = async (ev: Parameters<typeof applyCanonicalProjection>[1]) => {
+        await mirrorTestProjectionEvent(db, ev);
+        await applyCanonicalProjection(db, ev);
+      };
 
     const ownerId = "h_owner_local_001";
     const peerAgentId = "a_triage_001";
 
     // Project agent triage first.
-    await applyCanonicalProjection(db, {
+    await project({
       version: 1,
       daemonEpoch: "boot_1",
       seq: 1,
@@ -178,7 +188,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
         tier: "agent",
       },
     });
-    await applyCanonicalProjection(db, {
+    await project({
       version: 1,
       daemonEpoch: "boot_1",
       seq: 2,
@@ -196,32 +206,22 @@ describe("durable human identity for phone owner DM history and live tail", () =
       },
     });
 
-    // Legacy pre-upgrade rows (from_agent_id=NULL / to_name='operator', to_agent_id=NULL).
-    await db.batch([
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'Local Owner', NULL, 'triage', ?, 'legacy phone hi', ?, 200)`,
-        args: [
-          "m_legacy_out",
-          peerAgentId,
-          JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
-        ],
-      },
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'triage', ?, 'operator', NULL, 'legacy reply to operator', ?, 201)`,
-        args: [
-          "m_legacy_reply",
-          peerAgentId,
-          JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
-        ],
-      },
-    ], "write");
+    // Pre-rename rows carrying the durable owner id (Core owns legacy owner-id backfill).
+    await seedTestMessage(db, {
+      messageId: "m_legacy_out", kind: "dm", fromName: "Local Owner", fromAgentId: ownerId,
+      toName: "triage", toAgentId: peerAgentId, body: "legacy phone hi",
+      provenanceJson: JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
+      createdAt: 200,
+    });
+    await seedTestMessage(db, {
+      messageId: "m_legacy_reply", kind: "dm", fromName: "triage", fromAgentId: peerAgentId,
+      toName: "operator", toAgentId: ownerId, body: "legacy reply to operator",
+      provenanceJson: JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
+      createdAt: 201,
+    });
 
-    // Project durable human owner identity (this also backfills legacy owner/operator DM rows).
-    await applyCanonicalProjection(db, {
+    // Project durable human owner identity.
+    await project({
       version: 1,
       daemonEpoch: "boot_1",
       seq: 3,
@@ -239,33 +239,21 @@ describe("durable human identity for phone owner DM history and live tail", () =
     });
 
     // Durable rows before rename (reply sent to `operator` carries durable to_agent_id=h_...).
-    await db.batch([
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'Local Owner', ?, 'triage', ?, 'durable phone hi', ?, 300)`,
-        args: [
-          "m_dur_out",
-          ownerId,
-          peerAgentId,
-          JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
-        ],
-      },
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'triage', ?, 'operator', ?, 'durable reply to operator', ?, 301)`,
-        args: [
-          "m_dur_reply",
-          peerAgentId,
-          ownerId,
-          JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
-        ],
-      },
-    ], "write");
+    await seedTestMessage(db, {
+      messageId: "m_dur_out", kind: "dm", fromName: "Local Owner", fromAgentId: ownerId,
+      toName: "triage", toAgentId: peerAgentId, body: "durable phone hi",
+      provenanceJson: JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
+      createdAt: 300,
+    });
+    await seedTestMessage(db, {
+      messageId: "m_dur_reply", kind: "dm", fromName: "triage", fromAgentId: peerAgentId,
+      toName: "operator", toAgentId: ownerId, body: "durable reply to operator",
+      provenanceJson: JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
+      createdAt: 301,
+    });
 
     // Owner renames themselves from "Local Owner" to "Owner"; durable id stays `h_owner_local_001`.
-    await applyCanonicalProjection(db, {
+    await project({
       version: 1,
       daemonEpoch: "boot_1",
       seq: 4,
@@ -282,30 +270,18 @@ describe("durable human identity for phone owner DM history and live tail", () =
       },
     });
 
-    await db.batch([
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'Owner', ?, 'triage', ?, 'post-rename phone hi', ?, 400)`,
-        args: [
-          "m_post_out",
-          ownerId,
-          peerAgentId,
-          JSON.stringify({ from: "Owner", kind: "human", locality: "external", access: "owner" }),
-        ],
-      },
-      {
-        sql: `INSERT INTO bus_messages
-          (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'triage', ?, 'Owner', ?, 'post-rename reply to Owner', ?, 401)`,
-        args: [
-          "m_post_reply",
-          peerAgentId,
-          ownerId,
-          JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
-        ],
-      },
-    ], "write");
+    await seedTestMessage(db, {
+      messageId: "m_post_out", kind: "dm", fromName: "Owner", fromAgentId: ownerId,
+      toName: "triage", toAgentId: peerAgentId, body: "post-rename phone hi",
+      provenanceJson: JSON.stringify({ from: "Owner", kind: "human", locality: "external", access: "owner" }),
+      createdAt: 400,
+    });
+    await seedTestMessage(db, {
+      messageId: "m_post_reply", kind: "dm", fromName: "triage", fromAgentId: peerAgentId,
+      toName: "Owner", toAgentId: ownerId, body: "post-rename reply to Owner",
+      provenanceJson: JSON.stringify({ from: "triage", kind: "agent", locality: "local" }),
+      createdAt: 401,
+    });
 
     // 1. Human owner must NOT leak into canonicalMembers or NowStore.getMembers.
     const dbMembers = await canonicalMembers(db, { includeOffline: true });
@@ -437,26 +413,31 @@ describe("durable human identity for phone owner DM history and live tail", () =
     }, changeBus);
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const ownerId = "h_owner_local_001";
       const peerAgentId = "a_triage_001";
-      await applyCanonicalProjection(db, {
+      const liveAgentEv = {
         version: 1,
         daemonEpoch: "boot_live",
         seq: 1,
         eventId: "evt_live_agent",
-        kind: "identity.upserted",
+        kind: "identity.upserted" as const,
         occurredAt: 99,
         payload: { agentId: peerAgentId, name: "triage", kind: "local.agent", project: "default", tier: "agent" },
-      });
-      await applyCanonicalProjection(db, {
+      };
+      await mirrorTestProjectionEvent(db, liveAgentEv);
+      await applyCanonicalProjection(db, liveAgentEv);
+      const liveOwnerEv = {
         version: 1,
         daemonEpoch: "boot_live",
         seq: 2,
         eventId: "evt_live_owner",
-        kind: "identity.upserted",
+        kind: "identity.upserted" as const,
         occurredAt: 100,
         payload: { agentId: ownerId, name: "Owner", kind: "local.human", project: "default", role: "owner", tier: "admin" },
-      });
+      };
+      await mirrorTestProjectionEvent(db, liveOwnerEv);
+      await applyCanonicalProjection(db, liveOwnerEv);
       const owner = await canonicalOwnerIdentity(db);
       expect(owner?.agentId).toBe(ownerId);
       await projection.start();
@@ -468,26 +449,28 @@ describe("durable human identity for phone owner DM history and live tail", () =
       await source.ready;
       expect(onMessage).not.toHaveBeenCalled();
 
+      const liveReplyEv = {
+        version: 1,
+        daemonEpoch: "boot_live",
+        seq: 3,
+        eventId: "message:m_live_reply",
+        kind: "message.accepted" as const,
+        occurredAt: 101,
+        payload: {
+          messageId: "m_live_reply",
+          scope: "dm",
+          fromName: "triage",
+          fromAgentId: peerAgentId,
+          toName: "operator",
+          toAgentId: ownerId,
+          body: "live reply to Owner",
+          createdAt: 101,
+        },
+      };
+      await mirrorTestProjectionEvent(db, liveReplyEv);
       receive({
         t: "projection",
-        event: {
-          version: 1,
-          daemonEpoch: "boot_live",
-          seq: 3,
-          eventId: "message:m_live_reply",
-          kind: "message.accepted",
-          occurredAt: 101,
-          payload: {
-            messageId: "m_live_reply",
-            scope: "dm",
-            fromName: "triage",
-            fromAgentId: peerAgentId,
-            toName: "operator",
-            toAgentId: ownerId,
-            body: "live reply to Owner",
-            createdAt: 101,
-          },
-        },
+        event: liveReplyEv,
       });
       await vi.waitFor(() => expect(ackProjection).toHaveBeenCalledWith(expect.objectContaining({ throughSeq: 3 })));
       expect(changeBus.revision(`dm:${peerAgentId}`)).toBe(1);

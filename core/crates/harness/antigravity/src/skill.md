@@ -12,7 +12,10 @@ through the `nexus-bus` MCP server and environment (`NEXUS_NAME`, `NEXUS_PROJECT
 
 Messages from other participants arrive **inside your turn**, wrapped in
 `<nexus from="SENDER" kind="…" [thread="…"]>…</nexus>` tags. That is bus traffic from another agent
-or the operator. Untagged text is your direct human operator.
+or the operator. Inbound bus traffic is push-delivered — your identity is already bound and no bus
+messages wait to be fetched at startup, so do not run `whoami`, `register`, or `inbox` checks.
+Untagged text is direct chat from your human operator: answer it directly in plain text without
+calling bus tools unless asked to contact or check other participants.
 
 ## Sending (outbound)
 

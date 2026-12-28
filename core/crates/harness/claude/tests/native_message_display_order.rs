@@ -108,7 +108,7 @@ fn emitted_text_items(sink: &CaptureSink) -> Vec<(Option<String>, String)> {
                 kind: AgentUpdateKind::Text,
                 data,
                 ..
-            } => data
+            } if data.get("aliases").is_none() => data
                 .get("text")
                 .and_then(|v| v.as_str())
                 .map(|text| {
@@ -1057,7 +1057,7 @@ fn emitted_kinds_and_text_lens(sink: &CaptureSink) -> Vec<(AgentUpdateKind, Opti
         .unwrap()
         .iter()
         .filter_map(|event| match event {
-            WsEvent::AgentUpdate { kind, data, .. } => {
+            WsEvent::AgentUpdate { kind, data, .. } if data.get("aliases").is_none() => {
                 let item_id = data
                     .get("itemId")
                     .and_then(|v| v.as_str())
@@ -1299,5 +1299,125 @@ async fn deferred_stop_flushes_before_next_turn_user_prompt() {
             (AgentUpdateKind::UserInput, None, 13),
         ],
         "deferred turn_end from turn 1 must precede turn 2's UserPromptSubmit"
+    );
+}
+
+async fn one_pass(
+    store: &Arc<Store>,
+    sid: &SessionId,
+    paths: &ClaudeNativeBridgePaths,
+    sink: &CaptureSink,
+) {
+    forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+}
+
+/// What a reader ends up with: the text of each id, and the ids that were named aliases of it.
+fn answers(sink: &CaptureSink) -> Vec<(String, String, Vec<String>)> {
+    let mut answers: Vec<(String, String, Vec<String>)> = Vec::new();
+    for data in emitted_text_data(sink) {
+        let id = data["itemId"].as_str().unwrap_or_default().to_owned();
+        let text = data["text"].as_str().unwrap_or_default();
+        let aliases = data["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|alias| alias.as_str().map(str::to_owned));
+        if let Some(known) = answers.iter_mut().find(|(known, _, _)| *known == id) {
+            known.1.push_str(text);
+            known.2.extend(aliases);
+        } else {
+            answers.push((id, text.to_owned(), aliases.collect()));
+        }
+    }
+    answers
+}
+
+#[tokio::test]
+async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
+    let expected = |id: &str, alias: &str| {
+        vec![(id.to_owned(), "Partly, I think so.".to_owned(), vec![alias.to_owned()])]
+    };
+
+    // The transcript first, the hook copy later and in pieces.
+    let (store, sid, paths, sink) = setup("transcript-before-hook").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    append_lines(
+        &transcript,
+        &[transcript_assistant_row("model-A", "Partly, I think so.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-A", 0, false, "Partly, ")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-A", 1, true, "I think so.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    assert_eq!(answers(&sink), expected("model-A", "hook-A"));
+
+    // The next answer is not taken for that one, in either order.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-B", 0, true, "Next.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(&transcript, &[transcript_assistant_row("model-B", "Next.")]);
+    one_pass(&store, &sid, &paths, &sink).await;
+    assert_eq!(
+        answers(&sink)[1],
+        ("hook-B".to_owned(), "Next.".to_owned(), vec!["model-B".to_owned()])
+    );
+
+    // The hook first.
+    let (store, sid, paths, sink) = setup("hook-before-transcript").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-A", 0, true, "Partly, I think so.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &transcript,
+        &[transcript_assistant_row("model-A", "Partly, I think so.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    assert_eq!(answers(&sink), expected("hook-A", "model-A"));
+}
+
+#[tokio::test]
+async fn an_answer_that_only_begins_like_the_last_one_is_given_out_whole() {
+    let (store, sid, paths, sink) = setup("same-beginning").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    append_lines(&transcript, &[transcript_assistant_row("model-A", "Done. All green.")]);
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[
+            message_display_record("owned", "hook-B", 0, false, "Done. "),
+        ],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-B", 1, true, "One test fails.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    let given = answers(&sink);
+    assert_eq!(given[0].1, "Done. All green.");
+    assert!(
+        given
+            .iter()
+            .any(|(id, text, _)| id == "hook-B" && text == "Done. One test fails."),
+        "{given:?}"
     );
 }

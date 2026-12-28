@@ -13,6 +13,37 @@ pub(crate) enum HarnessTeardownOutcome {
 }
 
 impl AppState {
+    /// Persist a structured termination mark before Nexus sends any key or signal to end an agent.
+    pub(super) async fn record_termination_mark_before_signal(
+        &self,
+        session_id: &SessionId,
+        agent_id: Option<&str>,
+        reason: nexus_store::repos::daemon_state::TerminationReason,
+        trace_id: Option<String>,
+    ) {
+        let mark = nexus_store::repos::daemon_state::TerminationMark {
+            agent_id: agent_id.map(str::to_string),
+            session_id: session_id.0.clone(),
+            reason,
+            source: "nexus".to_string(),
+            trace_id: trace_id.unwrap_or_else(nexus_common::new_trace_id),
+            recorded_at: now(),
+        };
+        if let Err(err) = nexus_store::repos::DaemonState::new(&self.store)
+            .record_termination_mark(&mark)
+            .await
+        {
+            tracing::warn!(
+                target: "nexus::lifecycle",
+                session = %session_id,
+                reason = mark.reason.as_str(),
+                trace_id = %mark.trace_id,
+                error = %err,
+                "failed to persist termination mark before signal"
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn issue_mcp_hub_launch_config(
         &self,
@@ -74,6 +105,95 @@ impl AppState {
                 cfg.suppressed_servers.extend(adopted_suppressed);
                 cfg.suppressed_servers = cfg.suppressed_servers_for_launch();
             }
+        }
+        if let Some(cfg) = hub_cfg.clone() {
+            // Never block agent launch or consume revive attempt timeout waiting on the MCP hub.
+            let ws = self.ws.clone();
+            let agent_id_bg = agent_id.to_string();
+            let session_id_bg = session_id.clone();
+            let name_bg = name.to_string();
+            let harness_bg = harness.to_string();
+            tokio::spawn(async move {
+                match nexus_common::preflight_warm_mcp_hub(
+                    &cfg,
+                    nexus_common::McpHubPreflightOptions::single_check(
+                        std::time::Duration::from_secs(6),
+                    ),
+                )
+                .await
+                {
+                    Ok(report) => {
+                        tracing::info!(
+                            agent_id = %agent_id_bg,
+                            session_id = %session_id_bg.0,
+                            harness = %harness_bg,
+                            tool_count = report.tool_count,
+                            attempts = report.attempts,
+                            elapsed_ms = report.elapsed_ms,
+                            "MCP hub background check succeeded"
+                        );
+                    }
+                    Err(err) => {
+                        let message = "Nexus could not reach this agent's tools; the agent may run without its Nexus tools.";
+                        tracing::warn!(
+                            agent_id = %agent_id_bg,
+                            session_id = %session_id_bg.0,
+                            harness = %harness_bg,
+                            attempts = err.attempts,
+                            elapsed_ms = err.elapsed_ms,
+                            reason = %err.message,
+                            "{message}"
+                        );
+                        let _ = ws
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session_id_bg,
+                                kind: nexus_contracts::AgentUpdateKind::DeliveryStatus,
+                                data: serde_json::json!({
+                                    "kind": "mcp_tools_unavailable",
+                                    "state": "warning",
+                                    "phase": "background_check",
+                                    "source": "nexus",
+                                    "agentId": agent_id_bg,
+                                    "agentName": name_bg,
+                                    "harness": harness_bg,
+                                    "message": message,
+                                    "reason": err.message,
+                                    "attempts": err.attempts,
+                                    "elapsedMs": err.elapsed_ms,
+                                    "ts": nexus_common::now(),
+                                }),
+                            })
+                            .await;
+                    }
+                }
+            });
+        } else {
+            let message = "Nexus MCP hub is not reachable; the agent will start without its Nexus tools.";
+            tracing::warn!(
+                agent_id = %agent_id,
+                session_id = %session_id.0,
+                harness = %harness,
+                "{message}"
+            );
+            let _ = self
+                .ws
+                .emit(WsEvent::AgentUpdate {
+                    session_id: session_id.clone(),
+                    kind: nexus_contracts::AgentUpdateKind::DeliveryStatus,
+                    data: serde_json::json!({
+                        "kind": "mcp_tools_unavailable",
+                        "state": "warning",
+                        "phase": "hub_unavailable",
+                        "source": "nexus",
+                        "agentId": agent_id,
+                        "agentName": name,
+                        "harness": harness,
+                        "message": message,
+                        "reason": "MCP hub is not running or unreachable",
+                        "ts": nexus_common::now(),
+                    }),
+                })
+                .await;
         }
         Ok(hub_cfg)
     }
@@ -629,6 +749,11 @@ impl AppState {
             ))
             .to_contract_error());
         }
+        self.cancel_pre_send_hooks_for_session(
+            &row.session_id.0,
+            row.agent_id.as_deref(),
+            row.name.as_deref(),
+        );
         let stop_started = std::time::Instant::now();
         let stop_agent = row.display_name();
         let stop_harness = row.agent.as_deref().unwrap_or("unknown").to_string();
@@ -734,6 +859,13 @@ impl AppState {
             operator_stop_agent_id,
         )
         .await?;
+        self.record_termination_mark_before_signal(
+            &row.session_id,
+            operator_stop_agent_id,
+            nexus_store::repos::daemon_state::TerminationReason::Stop,
+            None,
+        )
+        .await;
 
         if kill {
             if self.teardown_harness_row(&row).await == HarnessTeardownOutcome::Unconfirmed {
@@ -757,6 +889,22 @@ impl AppState {
             .mark_transport_offline(&row.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
+        if stop_only && !replaced_by_newer_runtime {
+            if let Some(aid) = purge_agent_id.as_deref() {
+                if let Err(error) = nexus_store::repos::DeliveryObligations::new(&self.store)
+                    .expire_pending_for_stopped_agent(aid, Some(&row.session_id.0))
+                    .await
+                {
+                    tracing::warn!(
+                        target: "nexus::lifecycle",
+                        session = %row.session_id,
+                        agent_id = aid,
+                        %error,
+                        "failed to expire pending inbox rows on stop"
+                    );
+                }
+            }
+        }
         // T-1333 Seam 2: auto-detach neutral session binding on session stop/exit.
         if let Err(error) = nexus_store::repos::SessionBindings::new(&self.store)
             .detach_by_session(&row.session_id.0, now())
@@ -882,6 +1030,13 @@ impl AppState {
                 target_agent_id.as_deref(),
             )
             .await?;
+            self.record_termination_mark_before_signal(
+                &r.session_id,
+                target_agent_id.as_deref(),
+                nexus_store::repos::daemon_state::TerminationReason::Stop,
+                None,
+            )
+            .await;
             if self.teardown_harness_row(&r).await == HarnessTeardownOutcome::Unconfirmed {
                 return Err(ContractError {
                     code: nexus_contracts::codes::CONFLICT,
@@ -1115,6 +1270,7 @@ impl AppState {
                 agent_id: agent.agent_id,
                 name: Some(name),
                 project: agent.project,
+                created_new_agent: false,
             },
             binding,
         }))

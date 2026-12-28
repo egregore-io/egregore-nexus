@@ -8,6 +8,7 @@ import { initSchema } from "../conversation/store";
 import { issueBearerToken } from "../identity/bearer";
 import { makeDispatch } from "../httpApi/v1/$";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import {
   AdminMemoryTracker,
   parseMemorySpecToBytes,
@@ -27,15 +28,11 @@ describe("GET /api/v1/admin/memory", () => {
 
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch(
-      [
-        "INSERT INTO identities VALUES ('a_timber','Timber',NULL,'agent','agent','{}',1)",
-        "INSERT INTO identities VALUES ('a_rover','Rover',NULL,'agent','agent','{}',1)",
-        "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('rt_t','a_timber','s_t','codex','headless','acp','/w',NULL,'busy',2)",
-        "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('rt_r','a_rover','s_r','claude','headless','acp','/w',NULL,'online',2)",
-      ],
-      "write",
-    );
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_timber", name: "Timber", role: "agent", tier: "agent" });
+    await seedTestIdentity(db, { agentId: "a_rover", name: "Rover", role: "agent", tier: "agent" });
+    await seedTestRuntime(db, { runtimeId: "rt_t", agentId: "a_timber", sessionId: "s_t", harness: "codex", mode: "headless", backend: "acp", cwd: "/w", status: "busy", updatedAt: 2 });
+    await seedTestRuntime(db, { runtimeId: "rt_r", agentId: "a_rover", sessionId: "s_r", harness: "claude", mode: "headless", backend: "acp", cwd: "/w", status: "online", updatedAt: 2 });
 
     const tracker = new AdminMemoryTracker();
     const nowMs = Date.UTC(2026, 11, 16, 10, 15, 0);
@@ -56,12 +53,12 @@ describe("GET /api/v1/admin/memory", () => {
         a_timber: 2 * 1024 ** 3,
         a_rover: 1024 ** 3,
       }),
-      daemonQuery: async () => ({
+      daemonQuery: (async () => ({
         defaults: { memoryMax: "3G" },
         global: { enabled: true, memoryMax: "4G" },
         harnesses: { codex: { memoryMax: "6G" } },
         agents: {},
-      }),
+      })) as ApiDeps["daemonQuery"],
     };
 
     const res = await handle(
@@ -191,12 +188,12 @@ describe("GET /api/v1/admin/memory", () => {
         a_local_codex: 1_500_000_000,
         a_remote_peer: 9_000_000_000,
       }),
-      daemonQuery: async () => ({
+      daemonQuery: (async () => ({
         defaults: { memoryMax: "3G" },
         global: { enabled: true, memoryMax: "4G" },
         harnesses: { codex: { memoryMax: "6G" } },
         agents: {},
-      }),
+      })) as ApiDeps["daemonQuery"],
     };
 
     const res = await handle(
@@ -248,6 +245,7 @@ describe("GET /api/v1/admin/memory", () => {
     await initSchema(db);
     const canonicalDb = createClient({ url: ":memory:" });
     await migrateGatewayStore(canonicalDb);
+    await applyGatewayDurableTestSchema(canonicalDb);
 
     let id = 0;
     const tokenDeps = {
@@ -263,7 +261,7 @@ describe("GET /api/v1/admin/memory", () => {
           project: "default",
           kind: Kind.Agent,
           locality: Locality.Local,
-          tier: Tier.Default,
+          tier: Tier.Agent,
           scopes: ["message:read"],
         },
         scopes: ["message:read"],

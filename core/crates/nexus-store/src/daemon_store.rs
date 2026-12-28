@@ -45,6 +45,8 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "command_intent_events",
     "command_intents",
     "command_queue_mutations",
+    "conversation_step_counters",
+    "conversation_steps",
     "core_thread_messages",
     "core_non_thread_messages",
     "core_delivery_receipts",
@@ -68,14 +70,20 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
 pub const VOLATILE_TRANSPORT_TABLES: &[&str] = &[
     "agent_group_members",
     "agent_groups",
+    "agent_session_messages",
+    "agent_session_stream_cursors",
+    "agent_session_turns",
     "developer_event_topics",
     "developer_events",
     "history_outbox",
     "history_outbox_quarantine",
+    "hook_notices",
+    "hook_notices_due",
     "in_flight",
     "inbox_subscription_batches",
     "inbox_subscriptions",
     "live_sessions",
+    "message_answers",
     "messages",
     "reply_contexts",
     "sessions",
@@ -89,9 +97,6 @@ pub const VOLATILE_TRANSPORT_TABLES: &[&str] = &[
 ];
 
 pub const GATEWAY_ONLY_PRODUCT_TABLES: &[&str] = &[
-    "agent_session_messages",
-    "agent_session_stream_cursors",
-    "agent_session_turns",
     "message_vectors",
     "messages_fts",
     "notifications",
@@ -204,6 +209,11 @@ SELECT
       THEN r.account_login_handle
     ELSE NULL
   END AS account_login_handle,
+  CASE
+    WHEN r.active = 1 AND r.stopped_at IS NULL AND lower(COALESCE(r.presence, 'online')) NOT IN ('stopped', 'offline', 'stale')
+      THEN r.account_login_name
+    ELSE NULL
+  END AS account_login_name,
   COALESCE(r.model_report_revision, 0) AS model_report_revision,
   COALESCE(r.supervision_revision, 0) AS supervision_revision,
   r.model_report_json AS model_report_json,
@@ -335,6 +345,8 @@ impl DaemonStore {
             .await?;
         ensure_column_if_missing(&identity, "agent_runtimes", "account_login_handle", "TEXT")
             .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT")
+            .await?;
         identity
             .conn
             .execute_batch(
@@ -357,6 +369,11 @@ impl DaemonStore {
         identity
             .conn
             .execute_batch(crate::repos::SESSION_MINT_CHECKPOINT_SCHEMA_SQL)
+            .await
+            .map_err(store_error)?;
+        identity
+            .conn
+            .execute_batch(crate::repos::CONVERSATION_STEPS_SCHEMA_SQL)
             .await
             .map_err(store_error)?;
         for col in [
@@ -405,6 +422,11 @@ impl DaemonStore {
         transport
             .conn
             .execute_batch(include_str!("../../../migrations/transport/0002_history_outbox.sql"))
+            .await
+            .map_err(store_error)?;
+        transport
+            .conn
+            .execute_batch(include_str!("../../../migrations/transport/0003_hook_notices.sql"))
             .await
             .map_err(store_error)?;
         ensure_column_if_missing(

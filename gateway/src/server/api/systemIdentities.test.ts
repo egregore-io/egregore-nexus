@@ -326,7 +326,7 @@ describe("POST /system-identities/:name/ensure issues the Gateway script credent
     const res = await handle(ensureReq(), deps);
     expect(res.status).toBe(409);
     expect(submit).not.toHaveBeenCalled();
-    const rows = await credentialDb.execute("SELECT COUNT(*) AS n FROM credentials");
+    const rows = await credentialDb.execute("SELECT COUNT(*) AS n FROM gateway_credentials");
     expect(Number(rows.rows[0]?.n)).toBe(0);
   });
 

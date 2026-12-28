@@ -7,10 +7,17 @@ export interface HookRuleContext {
   mcpTool?: string;
 }
 
+export declare const HOOK_DECISIONS_UNAVAILABLE: Readonly<{
+  status: 503;
+  error: Readonly<{ code: "hook_decisions_unavailable"; message: string }>;
+}>;
+
 export interface HookDecisionsSubscribeHandlers {
   onSnapshot?: (frame: Record<string, unknown>) => void;
   onOpen?: (frame: Record<string, unknown>) => void;
   onSettled?: (frame: Record<string, unknown>) => void;
+  /** The daemon service cannot be reached: the open requests are unknown, not empty. */
+  onUnavailable?: (frame: Record<string, unknown>) => void;
 }
 
 export interface HookDecisionsSubscribeDefaults {
@@ -21,9 +28,11 @@ export interface HookDecisionsSubscribeDefaults {
 
 export interface HookDecisionsClientOptions {
   nexusHome?: string;
+  endpointPath?: string;
   timeoutMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  onGlobalChange?: () => void;
 }
 
 export interface HookDecisionsClient {
@@ -33,6 +42,10 @@ export interface HookDecisionsClient {
     defaults?: HookDecisionsSubscribeDefaults,
   ): () => void;
   list(sessionId?: string): Promise<Record<string, unknown>[]>;
+  /** True while the live subscription holds the daemon's current open requests. */
+  isLive?(): boolean;
+  /** Open requests of the live subscription; only meaningful while {@link isLive} is true. */
+  listAllOpen?(): Record<string, unknown>[];
   respond(
     sessionId: string,
     requestId: string,

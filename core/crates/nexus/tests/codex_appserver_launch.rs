@@ -158,6 +158,8 @@ fn headed_codex_boot_precedes_saved_read_and_viewer() {
                 headless: false, backend: Some("pty".into()),
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             }, "default", "codex", None).await
         });
         if is_resume || case == "empty" {
@@ -727,6 +729,8 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                 backend: Some("pty".into()),
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "default",
             "codex",
@@ -865,6 +869,8 @@ fn fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule(
                     backend: Some("pty".into()),
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "default",
                 "codex",

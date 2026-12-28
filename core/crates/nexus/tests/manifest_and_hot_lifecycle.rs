@@ -164,6 +164,7 @@ fn base_manifest(id: &str, version: &str, prefix: &str) -> PluginManifest {
             consumes: vec![],
         }),
         provides: vec![],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec![],

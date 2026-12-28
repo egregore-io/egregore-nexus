@@ -122,8 +122,10 @@ fn nexus_identity_env_becomes_developer_instructions() {
 
     assert!(instructions.contains("You are milo (session s_milo)"));
     assert!(instructions.contains("project default"));
-    assert!(instructions.contains("Never sign messages as anyone else"));
-    assert!(instructions.contains("nexus whoami"));
+    assert!(instructions.contains("already bound"));
+    assert!(instructions.contains("never sign messages as anyone else"));
+    assert!(instructions.contains("do not run `nexus whoami`"));
+    assert!(!instructions.contains("If unsure, run `nexus whoami`"));
 }
 
 #[test]

@@ -110,6 +110,25 @@ impl<'a> AgentGroups<'a> {
         Ok(rows.next().await.map_err(store_err)?.is_some())
     }
 
+    /// Every group label, whatever its project: the same set [`Self::exists_any_project`] answers
+    /// from.
+    pub async fn list_any_project(&self) -> Result<Vec<String>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT DISTINCT group_name FROM agent_groups ORDER BY group_name",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(get_text(&row, 0)?);
+        }
+        Ok(out)
+    }
+
     /// Resolve a group label across project metadata into stable agent identities. One agent is
     /// returned once even if legacy rows assigned it under multiple project labels.
     pub async fn members_any_project(

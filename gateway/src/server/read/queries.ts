@@ -190,6 +190,8 @@ export interface AgentRuntimeRow {
   backgroundTasks?: number;
   /** Observed live harness account login handle for this active runtime (T-1927). */
   accountLoginHandle?: string | null;
+  /** Human-readable proven sign-in name for this active runtime. */
+  accountLoginName?: string | null;
   runtimeId: string;
   agentId: string;
   harness: string;
@@ -215,6 +217,8 @@ export interface AgentSummaryRow {
   autoReply?: import("@shared/types").AutoReplyMode;
   /** T-1234: the stored default approval mode, when the operator set one. */
   defaultMode?: import("@shared/types").ApprovalMode;
+  /** Durable per-agent local model proxy switch when explicitly set (`true` by default). */
+  proxyEnabled?: boolean;
   activeRuntime?: AgentRuntimeRow;
   remote?: boolean;
   node?: string;

@@ -86,6 +86,8 @@ mod admin {
             backend: None,
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["kind"], "codex");
@@ -137,6 +139,8 @@ mod admin {
             backend: None,
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["headless"], true);
@@ -160,6 +164,8 @@ mod admin {
             backend: Some("pty".into()),
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
 
         let json = serde_json::to_value(&req).unwrap();
@@ -415,6 +421,7 @@ mod agents {
             turn_active: None,
             background_tasks: None,
             account_login_handle: None,
+            account_login_name: None,
         }
     }
 
@@ -517,6 +524,7 @@ mod agents {
             active_runtime: Some(runtime()),
             auto_reply: None,
             default_mode: Some(nexus_contracts::ApprovalMode::AcceptEdits),
+            proxy_enabled: Some(false),
         };
         let list = AgentRuntimeListResponse {
             agent_id: AgentId("a_1".into()),
@@ -589,6 +597,8 @@ mod batch {
                 body: "migration plan ... [truncated]".into(),
                 truncated: true,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             dm_message_ids: vec![MessageId("m_01".into()), MessageId("m_02".into())],
@@ -2001,6 +2011,8 @@ mod prompt {
             held: Some(true),
             reason: Some("idle".into()),
             session_id: Some(nexus_contracts::SessionId("s_1".into())),
+            turn_id: None,
+            turn_origin: None,
         };
         let idle_json = serde_json::to_value(&idle).unwrap();
         assert_eq!(idle_json["interrupted"], false);
@@ -2016,6 +2028,8 @@ mod prompt {
             held: Some(true),
             reason: Some("repeat_cooldown".into()),
             session_id: None,
+            turn_id: None,
+            turn_origin: None,
         };
         let cooldown_json = serde_json::to_value(&cooldown).unwrap();
         assert_eq!(cooldown_json["held"], true);

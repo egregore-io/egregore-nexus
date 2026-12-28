@@ -181,6 +181,8 @@ async fn launch_headless(
                 backend: None,
                 auto_reply,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "default",
             None,
@@ -515,6 +517,7 @@ async fn defaults_metadata_and_headed_opt_out() {
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: acp_aid.clone(),
+                id_kind: None,
                 metadata: json!({"auto_reply": "invalid-mode"}),
                 expected_revision: None,
                 replace: None,
@@ -1159,6 +1162,7 @@ async fn before_auto_reply_hook_allow_veto_rewrite_and_bridge() {
         generation: "gen-ar".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
         active_events: None,
+        ..Default::default()
     });
     let port = GatewayMessageHookPort::new(
         Some(bridge.clone()),
@@ -3398,6 +3402,7 @@ async fn before_auto_reply_required_and_attempted_fail_closed() {
         generation: "gen-unsup".into(),
         events: vec!["before_send".into()],
         active_events: None,
+        ..Default::default()
     });
     assert_eq!(
         opt_port
@@ -3458,6 +3463,7 @@ async fn before_auto_reply_required_and_attempted_fail_closed() {
                 summary: None,
                 mention: Vec::new(),
                 metadata: Default::default(),
+                answers: Vec::new(),
             },
         })
         .await
@@ -3533,6 +3539,7 @@ async fn before_auto_reply_required_and_attempted_fail_closed() {
         generation: "gen-only-bs".into(),
         events: vec!["before_send".into()],
         active_events: None,
+        ..Default::default()
     });
     let hook_port = Arc::new(GatewayMessageHookPort::new(
         Some(bridge2.clone()),
@@ -3571,6 +3578,7 @@ async fn before_auto_reply_required_and_attempted_fail_closed() {
         generation: "gen-full".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
         active_events: None,
+        ..Default::default()
     });
     let responder = tokio::spawn(async move {
         let mut step = 0;
@@ -3670,6 +3678,8 @@ async fn pruned_local_explicit_send_suppresses_auto_reply() {
                     backend: None,
                     auto_reply,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
                 "default",
                 None,
@@ -4198,6 +4208,8 @@ async fn launch_with_harness_for_test(
                 backend: None,
                 auto_reply,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             "default",
             None,

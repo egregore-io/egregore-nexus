@@ -165,6 +165,124 @@ async fn owned_acp_transport_publication_never_overwrites_replacement_or_conflic
 }
 
 #[tokio::test]
+async fn legacy_pre_capsule_headless_acp_agent_backfills_identity_capsule_on_split_store() {
+    let path = TempStore::new();
+    let daemon = path.open().await;
+    let store = daemon.compatibility_store();
+    assert!(store.has_split_authority());
+    acp_publication_fixture(&store).await;
+    // Simulate an older headless ACP agent created before identity_sessions existed.
+    store
+        .identity_conn()
+        .execute_batch(
+            "DELETE FROM identity_sessions WHERE runtime_id='runtime';
+             UPDATE agent_runtimes SET transport='acp' WHERE runtime_id='runtime';",
+        )
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "UPDATE sessions SET transport='acp', harness_session_id='legacy-native-root' WHERE session_id='runtime';",
+        )
+        .await
+        .unwrap();
+
+    let repo = AgentRuntimes::new(&store);
+    let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+    let legacy = Sessions::new(&store)
+        .find_by_session_id(&SessionId("runtime".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(nexus_store::repos::IdentitySessions::new(&store)
+        .find("runtime")
+        .await
+        .unwrap()
+        .is_none());
+
+    let outcome = repo
+        .commit_owned_acp_identity_detailed(&captured, None, &legacy, "legacy-native-root", false)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        nexus_store::repos::AcpIdentityCommitOutcome::Committed
+    );
+    let backfilled = nexus_store::repos::IdentitySessions::new(&store)
+        .find("runtime")
+        .await
+        .unwrap()
+        .expect("identity_sessions capsule should be backfilled");
+    assert_eq!(
+        backfilled.native_resume_key.as_deref(),
+        Some("legacy-native-root")
+    );
+    assert_eq!(backfilled.mode, "headless");
+}
+
+#[tokio::test]
+async fn owned_acp_identity_commit_detailed_reports_plain_reason_on_mismatch_and_missing_capsule() {
+    let path = TempStore::new();
+    let daemon = path.open().await;
+    let store = daemon.compatibility_store();
+    acp_publication_fixture(&store).await;
+    store
+        .identity_conn()
+        .execute_batch(
+            "DELETE FROM identity_sessions WHERE runtime_id='runtime';
+             UPDATE agent_runtimes SET transport='acp' WHERE runtime_id='runtime';",
+        )
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "UPDATE sessions SET transport='acp', harness_session_id='old-root' WHERE session_id='runtime';",
+        )
+        .await
+        .unwrap();
+
+    let repo = AgentRuntimes::new(&store);
+    let captured = repo.find_by_runtime_id("runtime").await.unwrap().unwrap();
+    let legacy = Sessions::new(&store)
+        .find_by_session_id(&SessionId("runtime".into()))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mismatch = repo
+        .commit_owned_acp_identity_detailed(&captured, None, &legacy, "different-root", false)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            mismatch,
+            nexus_store::repos::AcpIdentityCommitOutcome::Refused {
+                reason: "native_root_mismatch",
+                ref detail,
+            } if detail.contains("different conversation ID")
+        ),
+        "unexpected outcome: {mismatch:?}"
+    );
+
+    let fresh_fallback = repo
+        .commit_owned_acp_identity_detailed(&captured, None, &legacy, "different-root", true)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            fresh_fallback,
+            nexus_store::repos::AcpIdentityCommitOutcome::Refused {
+                reason: "missing_capsule_fresh_fallback",
+                ref detail,
+            } if detail.contains("no saved identity capsule")
+        ),
+        "unexpected outcome: {fresh_fallback:?}"
+    );
+}
+
+#[tokio::test]
 async fn owned_acp_identity_accepts_explicit_no_hint_fallback_but_not_unexplained_root_change() {
     let path = TempStore::new();
     let daemon = path.open().await;
@@ -415,6 +533,71 @@ async fn selected_retention_preserves_predicate_and_never_expands_capture() {
     );
     assert_eq!(authority(&store, "versioned").await.2, 1);
     assert_eq!(selected_epochs(&store), epochs);
+}
+
+#[tokio::test]
+async fn retention_skips_stopped_runtime_while_session_exists() {
+    let path = TempStore::new();
+    let daemon = path.open().await;
+    let store = daemon.compatibility_store();
+    store
+        .identity_conn()
+        .execute_batch(
+            "INSERT INTO agent_runtimes(runtime_id,agent_id,harness,active,started_at,stopped_at,model_report_revision,model_report_json) VALUES
+             ('s_keep','agent-keep','agy',0,1,5,0,NULL),
+             ('s_orphan','agent-orphan','agy',0,1,5,0,NULL);",
+        )
+        .await
+        .unwrap();
+    // Only `s_keep` still has a session row in transport.db (`sessions`).
+    store
+        .conn
+        .execute(
+            "INSERT INTO sessions(session_id,name,agent,kind,tier,project,presence,created_at,agent_id)
+             VALUES('s_keep','neon','agy','agent','agent','default','offline',1,'agent-keep')",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let repo = AgentRuntimes::new(&store);
+    assert_eq!(
+        repo.retention_candidate_pairs(10).await.unwrap(),
+        vec![("s_orphan".into(), "agent-orphan".into())],
+        "retention candidates must exclude stopped runtimes whose session row still exists"
+    );
+
+    let reaped = repo
+        .reap_retention_selected(
+            10,
+            &[
+                ("s_keep".into(), "agent-keep".into()),
+                ("s_orphan".into(), "agent-orphan".into()),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reaped,
+        vec![("s_orphan".into(), "agent-orphan".into())],
+        "selected retention must not delete a runtime whose session row still exists"
+    );
+    assert!(
+        repo.find_by_runtime_id("s_keep").await.unwrap().is_some(),
+        "s_keep runtime row must remain while its session exists"
+    );
+    assert!(
+        repo.find_by_runtime_id("s_orphan").await.unwrap().is_none(),
+        "orphan runtime without a session row should be reaped"
+    );
+
+    // Unmanaged retention must obey the exact same rule.
+    assert_eq!(
+        repo.reap_retention_unmanaged(10).await.unwrap(),
+        0,
+        "unmanaged retention must leave s_keep alone while its session exists"
+    );
+    assert!(repo.find_by_runtime_id("s_keep").await.unwrap().is_some());
 }
 
 #[tokio::test]

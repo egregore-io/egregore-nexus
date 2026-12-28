@@ -18,7 +18,40 @@ use crate::state::{Store, WriteTxn};
 
 pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
 pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
+pub const QUOTA_EXHAUSTED_STATE_KEY: &str = "quota_exhausted_state";
+pub const QUOTA_EXHAUSTED_STATE_PREFIX: &str = "quota_exhausted_state:";
 pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
+
+pub fn quota_exhausted_state_key(session_id: &str) -> String {
+    format!("{QUOTA_EXHAUSTED_STATE_PREFIX}{session_id}")
+}
+
+/// Durable per-session quota exhaustion record stored in `daemon_state` so reset times survive
+/// daemon restarts and expired limits lift automatically on boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQuotaExhausted {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    pub source: String,
+    pub reason: String,
+    pub detected_at_ms: i64,
+}
 // Control v1 carries this daemon-incarnation ordinal as an exact JSON integer. This proxy-only
 // bound must not alter runtime binding epochs' established SQLite CAST or Stop behavior.
 const CORE_EPOCH_KEY: &str = "core_epoch";
@@ -1207,4 +1240,460 @@ pub(crate) async fn settle_unconfirmed_prompt_receipts(
         store.events().command_intent_completed().signal();
     }
     Ok(settled)
+}
+
+/// Durable key storing structured termination marks written before Nexus signals a process to exit.
+pub const TERMINATION_MARKS_KEY: &str = "termination_marks";
+
+/// Prefix for per-agent away summary counters stored in `daemon_state`.
+pub const AWAY_SUMMARY_KEY_PREFIX: &str = "away_summary:";
+
+/// Reason recorded before Nexus sends any key or signal to end an agent process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminationReason {
+    Stop,
+    Switch,
+    Restart,
+    Update,
+    OperatorExit,
+}
+
+impl TerminationReason {
+    /// Returns `true` only when the exit is an intentional stop that must not auto-restart.
+    pub fn is_stop_on_purpose(self) -> bool {
+        matches!(self, Self::Stop | Self::OperatorExit)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Switch => "switch",
+            Self::Restart => "restart",
+            Self::Update => "update",
+            Self::OperatorExit => "operator_exit",
+        }
+    }
+}
+
+/// Structured record persisted before Nexus terminates an agent session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminationMark {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub session_id: String,
+    pub reason: TerminationReason,
+    pub source: String,
+    pub trace_id: String,
+    pub recorded_at: i64,
+}
+
+/// Result of classifying a process exit against termination marks and shutdown state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitClassification {
+    /// Operator intentionally stopped or exited the agent; never treat as crash or auto-restart.
+    StoppedOnPurpose,
+    /// Nexus ended the process for a planned switch, restart, or update; bring back as planned.
+    PlannedReplacement,
+    /// Host or daemon shutdown caused the exit; never treat as a stop on purpose.
+    DaemonOrHostShutdown,
+    /// Unmarked exit; treat as a crash and auto-resume.
+    Crash,
+}
+
+/// Classify a process exit. Host/daemon shutdown is never a stop on purpose.
+pub fn classify_exit_outcome(
+    mark: Option<&TerminationMark>,
+    is_daemon_or_host_shutdown: bool,
+) -> ExitClassification {
+    if is_daemon_or_host_shutdown {
+        return ExitClassification::DaemonOrHostShutdown;
+    }
+    match mark {
+        Some(m) if m.reason.is_stop_on_purpose() => ExitClassification::StoppedOnPurpose,
+        Some(_) => ExitClassification::PlannedReplacement,
+        None => ExitClassification::Crash,
+    }
+}
+
+/// Compact description of a directly addressed message received while an agent was away.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwayDirectItem {
+    pub from: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+}
+
+/// Per-agent summary of activity accumulated while the agent was away (not stopped on purpose).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwaySummary {
+    #[serde(default)]
+    pub direct_items: Vec<AwayDirectItem>,
+    #[serde(default)]
+    pub other_channel_messages: u64,
+    #[serde(default)]
+    pub channels: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub notices: u64,
+}
+
+impl AwaySummary {
+    /// Returns `true` when nothing was missed while away.
+    pub fn is_empty(&self) -> bool {
+        self.direct_items.is_empty() && self.other_channel_messages == 0 && self.notices == 0
+    }
+
+    /// Summary alone must never wake an idle turn; only directly addressed items do.
+    pub fn should_wake_idle_turn(&self) -> bool {
+        !self.direct_items.is_empty()
+    }
+
+    /// Format one plain-words summary message, or `None` when nothing is waiting.
+    pub fn format_summary(&self) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let direct_count = self.direct_items.len();
+        if direct_count > 0 {
+            let word = if direct_count == 1 {
+                "message"
+            } else {
+                "messages"
+            };
+            parts.push(format!("{direct_count} {word} for you"));
+        }
+        if self.other_channel_messages > 0 {
+            let ch_count = self.channels.len().max(1);
+            let ch_word = if ch_count == 1 { "channel" } else { "channels" };
+            parts.push(format!(
+                "{} others in {ch_count} {ch_word}",
+                self.other_channel_messages
+            ));
+        }
+        if self.notices > 0 {
+            let word = if self.notices == 1 {
+                "notice"
+            } else {
+                "notices"
+            };
+            parts.push(format!("{} {word}", self.notices));
+        }
+        let mut out = format!("While you were away: {}.", parts.join(", "));
+        if !self.direct_items.is_empty() {
+            out.push('\n');
+            for item in self.direct_items.iter().take(10) {
+                let scope_note = item
+                    .channel
+                    .as_deref()
+                    .map(|c| format!(" (in {c})"))
+                    .unwrap_or_default();
+                out.push_str(&format!("- {}{scope_note}: {}\n", item.from, item.preview));
+            }
+            if self.direct_items.len() > 10 {
+                out.push_str(&format!(
+                    "- ...and {} more direct messages\n",
+                    self.direct_items.len() - 10
+                ));
+            }
+        }
+        if self.other_channel_messages > 0 || self.notices > 0 {
+            out.push_str("Use inbox or history to read the rest.");
+        }
+        Some(out.trim_end().to_string())
+    }
+}
+
+fn away_summary_key(agent_id: &str) -> String {
+    format!("{AWAY_SUMMARY_KEY_PREFIX}{agent_id}")
+}
+
+fn first_line_preview(body: &str) -> String {
+    let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let trimmed = first.trim();
+    if trimmed.chars().count() > 120 {
+        let mut s: String = trimmed.chars().take(117).collect();
+        s.push_str("...");
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl<'a> DaemonState<'a> {
+    async fn set_raw(&self, key: &str, value: &str, now_ms: i64) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("daemon_state_set_raw")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT INTO daemon_state (key, value, updated_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                 updated_at = excluded.updated_at",
+                params![key, value, now_ms],
+            )
+            .await;
+        match res {
+            Ok(_) => tx.commit().await,
+            Err(err) => {
+                let err = NexusError::from(err);
+                let _ = tx.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
+    /// Persist a structured termination mark before Nexus sends a key or signal to end a process.
+    pub async fn record_termination_mark(&self, mark: &TerminationMark) -> Result<(), NexusError> {
+        let mut marks: std::collections::BTreeMap<String, TerminationMark> = self
+            .get_raw(TERMINATION_MARKS_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        marks.insert(mark.session_id.clone(), mark.clone());
+        let json = serde_json::to_string(&marks)
+            .map_err(|e| NexusError::Store(format!("serialize termination marks: {e}")))?;
+        self.set_raw(TERMINATION_MARKS_KEY, &json, mark.recorded_at)
+            .await
+    }
+
+    /// Look up a termination mark by session id (falling back to most recent matching agent id).
+    pub async fn get_termination_mark(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<Option<TerminationMark>, NexusError> {
+        let Some(raw) = self.get_raw(TERMINATION_MARKS_KEY).await? else {
+            return Ok(None);
+        };
+        let marks: std::collections::BTreeMap<String, TerminationMark> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        if let Some(mark) = marks.get(session_id) {
+            return Ok(Some(mark.clone()));
+        }
+        if let Some(aid) = agent_id.filter(|a| !a.is_empty()) {
+            let found = marks
+                .values()
+                .filter(|m| m.agent_id.as_deref() == Some(aid))
+                .max_by_key(|m| m.recorded_at)
+                .cloned();
+            return Ok(found);
+        }
+        Ok(None)
+    }
+
+    /// Clear a termination mark after the exit has been classified or the agent restarted.
+    pub async fn clear_termination_mark(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let Some(raw) = self.get_raw(TERMINATION_MARKS_KEY).await? else {
+            return Ok(false);
+        };
+        let mut marks: std::collections::BTreeMap<String, TerminationMark> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        let before = marks.len();
+        marks.remove(session_id);
+        if let Some(aid) = agent_id.filter(|a| !a.is_empty()) {
+            marks.retain(|_, m| m.agent_id.as_deref() != Some(aid));
+        }
+        if marks.len() == before {
+            return Ok(false);
+        }
+        let json = serde_json::to_string(&marks)
+            .map_err(|e| NexusError::Store(format!("serialize termination marks: {e}")))?;
+        self.set_raw(TERMINATION_MARKS_KEY, &json, now_ms).await?;
+        Ok(true)
+    }
+
+    /// Record a directly addressed message in an away agent's summary.
+    pub async fn record_away_direct_item(
+        &self,
+        agent_id: &str,
+        from: &str,
+        body: &str,
+        channel: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        let mut summary = self.peek_away_summary(agent_id).await?;
+        summary.direct_items.push(AwayDirectItem {
+            from: from.to_string(),
+            preview: first_line_preview(body),
+            channel: channel.map(str::to_string),
+        });
+        let json = serde_json::to_string(&summary)
+            .map_err(|e| NexusError::Store(format!("serialize away summary: {e}")))?;
+        self.set_raw(&away_summary_key(agent_id), &json, now_ms)
+            .await
+    }
+
+    /// Record an unaddressed channel message or notice in an away agent's summary.
+    pub async fn record_away_other_item(
+        &self,
+        agent_id: &str,
+        channel: Option<&str>,
+        is_notice: bool,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        let mut summary = self.peek_away_summary(agent_id).await?;
+        if is_notice {
+            summary.notices = summary.notices.saturating_add(1);
+        } else {
+            summary.other_channel_messages = summary.other_channel_messages.saturating_add(1);
+            if let Some(ch) = channel.filter(|c| !c.trim().is_empty()) {
+                summary.channels.insert(ch.to_string());
+            }
+        }
+        let json = serde_json::to_string(&summary)
+            .map_err(|e| NexusError::Store(format!("serialize away summary: {e}")))?;
+        self.set_raw(&away_summary_key(agent_id), &json, now_ms)
+            .await
+    }
+
+    /// Read the current away summary without clearing it.
+    pub async fn peek_away_summary(&self, agent_id: &str) -> Result<AwaySummary, NexusError> {
+        let Some(raw) = self.get_raw(&away_summary_key(agent_id)).await? else {
+            return Ok(AwaySummary::default());
+        };
+        serde_json::from_str(&raw)
+            .map_err(|e| NexusError::Store(format!("parse away summary: {e}")))
+    }
+
+    /// Atomically return and clear an agent's away summary on return.
+    pub async fn take_away_summary(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<AwaySummary, NexusError> {
+        let summary = self.peek_away_summary(agent_id).await?;
+        if !summary.is_empty() {
+            self.set_raw(&away_summary_key(agent_id), "{}", now_ms)
+                .await?;
+        }
+        Ok(summary)
+    }
+
+    /// Persist or update a session's active quota exhaustion record (including absolute reset time
+    /// when known) in its own per-session `daemon_state` row inside an identity write transaction
+    /// so concurrent resets across sessions never read-modify-write or clobber one another.
+    pub async fn upsert_quota_exhausted(
+        &self,
+        record: &PersistedQuotaExhausted,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        let key = quota_exhausted_state_key(&record.session_id);
+        let json = serde_json::to_string(record)
+            .map_err(|e| NexusError::Store(format!("serialize quota exhausted state: {e}")))?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("upsert_quota_exhausted")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                 updated_at = excluded.updated_at",
+                params![key, json, now_ms],
+            )
+            .await;
+        match res {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = tx.rollback(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Return all persisted quota exhaustion records across sessions.
+    pub async fn list_quota_exhausted(&self) -> Result<Vec<PersistedQuotaExhausted>, NexusError> {
+        let mut by_session: std::collections::BTreeMap<String, PersistedQuotaExhausted> =
+            std::collections::BTreeMap::new();
+        if let Some(raw) = self.get_raw(QUOTA_EXHAUSTED_STATE_KEY).await? {
+            if let Ok(legacy) =
+                serde_json::from_str::<std::collections::BTreeMap<String, PersistedQuotaExhausted>>(
+                    &raw,
+                )
+            {
+                by_session.extend(legacy);
+            }
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT value FROM daemon_state \
+                 WHERE key >= 'quota_exhausted_state:' AND key < 'quota_exhausted_state;' \
+                 ORDER BY key ASC",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let raw = get_text(&row, 0)?;
+            if let Ok(rec) = serde_json::from_str::<PersistedQuotaExhausted>(&raw) {
+                by_session.insert(rec.session_id.clone(), rec);
+            }
+        }
+        Ok(by_session.into_values().collect())
+    }
+
+    /// Remove a session's persisted quota exhaustion record atomically inside an identity write
+    /// transaction without touching any other session's row.
+    pub async fn remove_quota_exhausted(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let key = quota_exhausted_state_key(session_id);
+        let tx = self
+            .store
+            .begin_identity_write_txn("remove_quota_exhausted")
+            .await?;
+        let res: Result<bool, NexusError> = async {
+            let deleted = tx
+                .execute("DELETE FROM daemon_state WHERE key = ?1", params![key])
+                .await?;
+            let mut removed = deleted > 0;
+            if let Some(raw) = get_raw_in_txn(&tx, QUOTA_EXHAUSTED_STATE_KEY).await? {
+                let mut legacy: std::collections::BTreeMap<String, PersistedQuotaExhausted> =
+                    serde_json::from_str(&raw).unwrap_or_default();
+                if legacy.remove(session_id).is_some() {
+                    removed = true;
+                    if legacy.is_empty() {
+                        tx.execute(
+                            "DELETE FROM daemon_state WHERE key = ?1",
+                            params![QUOTA_EXHAUSTED_STATE_KEY],
+                        )
+                        .await?;
+                    } else {
+                        write_json_in_txn(&tx, QUOTA_EXHAUSTED_STATE_KEY, &legacy, now_ms).await?;
+                    }
+                }
+            }
+            Ok(removed)
+        }
+        .await;
+        match res {
+            Ok(removed) => {
+                tx.commit().await?;
+                Ok(removed)
+            }
+            Err(error) => {
+                let _ = tx.rollback(&error).await;
+                Err(error)
+            }
+        }
+    }
 }

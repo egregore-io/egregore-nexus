@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer as createTcpServer, type Server as TcpServer, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -198,21 +198,14 @@ async function seedLocalAgent(
   input: { agentId: string; name: string; harness?: string },
 ): Promise<void> {
   const now = Date.now();
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'operator', 'agent', 'agent', ?, ?)`,
-    args: [
-      input.agentId,
-      input.name,
-      JSON.stringify({ kind: "local.agent", defaultHarness: input.harness ?? "codex" }),
-      now,
-    ],
+  await seedTestIdentity(db, {
+    agentId: input.agentId, name: input.name, owner: "operator", role: "agent", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", defaultHarness: input.harness ?? "codex" }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, ?, 'headless', 'acp', '/workspace', 'online', ?)`,
-    args: [`rt_${input.agentId}`, input.agentId, `s_${input.agentId}`, input.harness ?? "codex", now],
+  await seedTestRuntime(db, {
+    runtimeId: `rt_${input.agentId}`, agentId: input.agentId, sessionId: `s_${input.agentId}`,
+    harness: input.harness ?? "codex", mode: "headless", backend: "acp", cwd: "/workspace", status: "online", updatedAt: now,
   });
 }
 
@@ -466,7 +459,7 @@ describe("peer link resilience, heartbeat tuning, store-and-forward DMs, and Nex
     expect((linkDetailWhileDown.body as { link: { queuedDmCount: number } }).link.queuedDmCount).toBe(2);
 
     const msg1Before = await hostNode.db.execute({
-      sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT metadata_json FROM gateway_peer_messages WHERE message_id = ?",
       args: [(dm1.body as { messageId: string }).messageId],
     });
     expect(JSON.parse(String(msg1Before.rows[0]?.metadata_json ?? "{}"))).toMatchObject({
@@ -563,7 +556,7 @@ describe("peer link resilience, heartbeat tuning, store-and-forward DMs, and Nex
     expect((singleAfter.body as Record<string, unknown>).deliveryError).toBeUndefined();
 
     const msg1After = await hostNode.db.execute({
-      sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT metadata_json FROM gateway_peer_messages WHERE message_id = ?",
       args: [(dm1.body as { messageId: string }).messageId],
     });
     expect(JSON.parse(String(msg1After.rows[0]?.metadata_json ?? "{}"))).toMatchObject({
@@ -718,7 +711,7 @@ describe("peer link resilience, heartbeat tuning, store-and-forward DMs, and Nex
 
     // Provenance on bus_messages must no longer claim waiting_for_peer / peerQueued: true.
     const rawRow = await hostNode.db.execute({
-      sql: "SELECT provenance_json, metadata_json FROM bus_messages WHERE message_id = ?",
+      sql: "SELECT provenance_json, metadata_json FROM gateway_peer_messages WHERE message_id = ?",
       args: [queuedId],
     });
     const prov = JSON.parse(String(rawRow.rows[0]?.provenance_json ?? "{}")) as Record<string, unknown>;

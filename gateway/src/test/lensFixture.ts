@@ -20,7 +20,7 @@ export async function startLensFixture(db: Client, dir: string) {
     kind: "device", principalId: TEST_OWNER_DEVICE_ID, now, ttlMs: 60_000,
   });
   await db.execute({
-    sql: `INSERT INTO device_sessions
+    sql: `INSERT INTO gateway_device_sessions
             (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at,
              created_at, last_seen_at, last_activity_at)
           VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)`,

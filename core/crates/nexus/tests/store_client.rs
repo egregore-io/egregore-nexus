@@ -1345,6 +1345,8 @@ async fn default_harness_launch_wait_outlives_the_generic_ten_second_budget() {
                     backend: None,
                     auto_reply: None,
                     launch_config: None,
+                    model: None,
+                    effort: None,
                 },
             )
             .await

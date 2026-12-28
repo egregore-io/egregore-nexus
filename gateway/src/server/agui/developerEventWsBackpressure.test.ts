@@ -9,6 +9,8 @@ import { removeTempPath } from "../../test/removeTempPath";
 import { applyCanonicalProjection } from "../projection/apply";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+import { bindGatewayStreamDb, GatewayStreamDb } from "../store/streamDb";
 import { createGatewayDeveloperEventSource } from "./gatewayDeveloperEvents";
 import { handleWs } from "./ws.mjs";
 
@@ -67,16 +69,24 @@ function subscribe(socket: FakeSocket, topic: string, afterSeq: number) {
 describe("developer-event WebSocket backpressure", () => {
   let db: Client;
   let dbPath: string;
+  let streamPath: string;
+  let streamDb: GatewayStreamDb;
 
   beforeEach(async () => {
     dbPath = join(tmpdir(), `nexus-developer-ws-backpressure-${randomUUID()}.db`);
+    streamPath = join(tmpdir(), `nexus-developer-ws-backpressure-stream-${randomUUID()}.db`);
     db = createClient({ url: `file:${dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
+    streamDb = new GatewayStreamDb({ dbPath: streamPath });
+    bindGatewayStreamDb(db, streamDb);
   });
 
   afterEach(async () => {
+    streamDb.close();
     db.close();
     await removeTempPath(dbPath);
+    await removeTempPath(streamPath);
   });
 
   it("closes only the slow subscriber with its last accepted cursor and replays exactly once", async () => {

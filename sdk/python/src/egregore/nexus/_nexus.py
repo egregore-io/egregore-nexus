@@ -34,6 +34,7 @@ class Nexus:
         self._url, self._token = url, token
         self._client = None
         self._mcp = None
+        self._identity_calls = None
 
     def __repr__(self):
         return f'Nexus(url={self._url!r})' if self._url is not None else 'Nexus()'
@@ -80,6 +81,35 @@ class Nexus:
         """
         from .agents import Agents
         return Agents(lambda: self.client)
+
+    def _bound(self):
+        from .identities import bind_identities
+        from .messaging import Messaging
+        if self._identity_calls is None:
+            rest = Messaging(lambda: self.client)
+
+            async def request(method, path, *, query=None, body=None):
+                return await rest._request(method, path, params=query, body=body)
+
+            self._identity_calls = bind_identities(request)
+        return self._identity_calls
+
+    @property
+    def identities(self):
+        """Who exists, which identity a name means, who the caller and the operator are.
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        return self._bound().identities
+
+    async def send(self, route: dict, text: str, *, metadata: dict | None = None,
+                   idempotency_key: str | None = None) -> dict:
+        """Send to exactly the identity a route leads to. Returns the normal receipt."""
+        return await self._bound().send(route, text, metadata=metadata, idempotency_key=idempotency_key)
+
+    async def send_command(self, route: dict, *, for_agent: dict | None = None) -> dict:
+        """The command an agent runs later to send its own message to a route."""
+        return await self._bound().send_command(route, for_agent=for_agent)
 
     @property
     def mcp(self):

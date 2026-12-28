@@ -1,3 +1,5 @@
+import type { BoundIdentities, Identities } from './identities.mjs';
+export * from './identities.mjs';
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface RequestOptions { signal?: AbortSignal }
 export interface Binding { agentId: string; runtimeId: string; sessionId: string }
@@ -16,6 +18,13 @@ export class Client {
   /** Typed bus calls through `/api/v1`; `close()` aborts calls in flight. */
   readonly messaging: Messaging;
   readonly bus: Bus;
+  readonly jobs: Jobs;
+  /** Who exists, which identity a name means, who the caller and the operator are. */
+  readonly identities: Identities;
+  /** Send to exactly the identity a route leads to. */
+  readonly send: BoundIdentities['send'];
+  /** The command an agent runs later to send its own message to a route. */
+  readonly sendCommand: BoundIdentities['sendCommand'];
   /** MCP through the Gateway: call tools (/api/mcp) and provide tools (/api/v1/mcp/providers). */
   readonly mcp: Mcp;
   /** Fences synchronously, aborts HTTP waits, and joins owned duplex transports. Never rejects. */
@@ -466,4 +475,67 @@ export class ProxyHookClient {
   setTurnBoundary(params: { bindingId: string; runtimeId: string; incarnation: number; turnId: string; phase: 'start' | 'end' }): Promise<Record<string, unknown>>;
   queueTurnInjection(params: { editId: string; bindingId: string; turnId: string; content: string; scope?: 'turn' | 'once'; expiresAtMs?: number }): Promise<Record<string, unknown>>;
   getEditReceipt(params: { bindingId: string; turnId: string; editId: string }): Promise<Record<string, unknown>>;
+}
+
+export interface ScheduledJob {
+  readonly id: string;
+  readonly name: string;
+  readonly kind: 'reminder';
+  readonly target: string;
+  readonly delivery: 'wake' | 'quiet';
+  readonly message: string;
+  readonly scheduleKind: 'interval' | 'daily' | 'weekly' | 'once';
+  readonly intervalSecs?: number | null;
+  readonly clockHour?: number | null;
+  readonly clockMinute?: number | null;
+  readonly weekdays: readonly string[];
+  readonly runAtMs?: number | null;
+  readonly timeZone: string;
+  readonly misfirePolicy: 'skip' | 'run_once';
+  readonly ownerActorId: string;
+  readonly allowedActors: readonly string[];
+  readonly enabled: boolean;
+  readonly nextRunAtMs?: number | null;
+  readonly lastRunAtMs?: number | null;
+  readonly lastStatus?: string | null;
+  readonly lastError?: string | null;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+export interface ScheduledJobRun {
+  readonly id: string;
+  readonly jobId: string;
+  readonly scheduledForMs: number;
+  readonly startedAtMs: number;
+  readonly finishedAtMs: number;
+  readonly status: 'ok' | 'failed' | 'skipped';
+  readonly messageId?: string | null;
+  readonly error?: string | null;
+}
+export interface CreateScheduledJobInput {
+  name: string;
+  target: string;
+  message: string;
+  delivery?: 'wake' | 'quiet';
+  scheduleKind: 'interval' | 'daily' | 'weekly' | 'once';
+  intervalSecs?: number;
+  clockHour?: number;
+  clockMinute?: number;
+  weekdays?: string[];
+  runAtMs?: number;
+  timeZone?: string;
+  misfirePolicy?: 'skip' | 'run_once';
+  allowedActors?: string[];
+  enabled?: boolean;
+}
+export class Jobs {
+  list(options?: { signal?: AbortSignal }): Promise<ScheduledJob[]>;
+  get(id: string, options?: { signal?: AbortSignal }): Promise<ScheduledJob | null>;
+  create(input: CreateScheduledJobInput, options?: { signal?: AbortSignal }): Promise<ScheduledJob>;
+  update(id: string, patch: Partial<CreateScheduledJobInput>, options?: { signal?: AbortSignal }): Promise<ScheduledJob>;
+  delete(id: string, options?: { signal?: AbortSignal }): Promise<{ deleted: boolean; id: string }>;
+  pause(id: string, options?: { signal?: AbortSignal }): Promise<ScheduledJob>;
+  resume(id: string, options?: { signal?: AbortSignal }): Promise<ScheduledJob>;
+  runNow(id: string, options?: { signal?: AbortSignal }): Promise<{ id: string; status: string }>;
+  runs(id: string, options?: { limit?: number; signal?: AbortSignal }): Promise<ScheduledJobRun[]>;
 }

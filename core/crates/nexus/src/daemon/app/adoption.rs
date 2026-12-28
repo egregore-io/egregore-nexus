@@ -239,11 +239,32 @@ impl AppState {
                         .await;
                 }
             }
+            self.reconcile_adopted_turn_presence(&session).await;
             if let Some(w) = &self.loop_wiring {
                 w.spawn_loop(&session, &row.project).await;
                 w.ring(&session);
             }
             self.kick_setup_monitor();
+        }
+    }
+
+    /// Reconcile adopted runtime presence from the authoritative native turn state so a turn
+    /// that finished while the daemon was away clears stale pre-restart `busy`, and a turn still
+    /// running after adoption stays `busy`.
+    pub(crate) async fn reconcile_adopted_turn_presence(&self, session: &SessionId) {
+        match self.agent.observe_turn(session).state {
+            nexus_contracts::TurnState::VerifiedIdle => {
+                self.ws
+                    .confirm_foreground_turn_idle(session, Some("adopted_idle"))
+                    .await;
+            }
+            nexus_contracts::TurnState::NativeOpen => {
+                let _ = self
+                    .ws
+                    .sync_activity_presence(&self.store, session, nexus_contracts::Presence::Busy)
+                    .await;
+            }
+            nexus_contracts::TurnState::Unknown | nexus_contracts::TurnState::Unavailable => {}
         }
     }
 
@@ -255,6 +276,7 @@ impl AppState {
         session: &SessionId,
     ) -> bool {
         let home = self.nexus_home();
+        let agent_proxy_enabled = self.agent_proxy_enabled(agent_id).await;
         match harness {
             "claude"
                 if crate::daemon::proxy_control::claude_route::has_persisted_claude_proxy_route(
@@ -262,10 +284,11 @@ impl AppState {
                     &session.0,
                 ) =>
             {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "claude",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::claude_route::restore_proxy_route(
                             self,
@@ -300,10 +323,11 @@ impl AppState {
                     &session.0,
                 ) =>
             {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "agy",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
                             self,
@@ -338,10 +362,11 @@ impl AppState {
                     &session.0,
                 ) =>
             {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "codex",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
                             self,
@@ -376,10 +401,11 @@ impl AppState {
                     &session.0,
                 ) =>
             {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "hermes",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
                             self,
@@ -414,10 +440,11 @@ impl AppState {
                     &session.0,
                 ) =>
             {
-                match crate::daemon::proxy_control::policy::try_prepare_route(
+                match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "pi",
                     agent_id,
                     &session.0,
+                    agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
                             self,
@@ -1383,6 +1410,7 @@ impl AppState {
         for runtime in runtimes {
             let session = SessionId(runtime.runtime_id);
             self.spawn_claude_native_forwarder_if_needed(&session).await;
+            self.reconcile_adopted_turn_presence(&session).await;
         }
     }
 

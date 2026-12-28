@@ -255,6 +255,87 @@ impl<'a> RoutingThreads<'a> {
         }))
     }
 
+    /// Look up a durable thread strictly by public `name` (never falls back to `thread_id`).
+    pub async fn find_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<RoutingThreadRow>, NexusError> {
+        let key = name.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT thread_id, name, project, created_by, created_at, archived_at
+                 FROM routing_threads
+                 WHERE name = ?1
+                 LIMIT 2",
+                params![key],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(first) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        let out = RoutingThreadRow {
+            thread_id: ThreadId(get_text(&first, 0)?),
+            name: get_text(&first, 1)?,
+            project: get_text(&first, 2)?,
+            created_by: get_opt_text(&first, 3)?,
+            created_at: get_opt_int(&first, 4)?.unwrap_or(0),
+            archived_at: get_opt_int(&first, 5)?,
+        };
+        if rows.next().await.map_err(store_err)?.is_some() {
+            return Err(NexusError::Ambiguous(format!(
+                "thread name {key:?} matches multiple threads; pass threadId explicitly"
+            )));
+        }
+        Ok(Some(out))
+    }
+
+    /// Look up a durable thread by an untyped string, refusing ambiguous `thread_id`-vs-`name`
+    /// collisions instead of silently preferring one over the other.
+    pub async fn find_by_name_or_id_strict(
+        &self,
+        raw: &str,
+    ) -> Result<Option<RoutingThreadRow>, NexusError> {
+        let key = raw.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT thread_id, name, project, created_by, created_at, archived_at
+                 FROM routing_threads
+                 WHERE thread_id = ?1 OR name = ?1
+                 LIMIT 2",
+                params![key],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(first) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        let out = RoutingThreadRow {
+            thread_id: ThreadId(get_text(&first, 0)?),
+            name: get_text(&first, 1)?,
+            project: get_text(&first, 2)?,
+            created_by: get_opt_text(&first, 3)?,
+            created_at: get_opt_int(&first, 4)?.unwrap_or(0),
+            archived_at: get_opt_int(&first, 5)?,
+        };
+        if rows.next().await.map_err(store_err)?.is_some() {
+            return Err(NexusError::Ambiguous(format!(
+                "thread selector {key:?} is ambiguous; pass threadId or name explicitly"
+            )));
+        }
+        Ok(Some(out))
+    }
+
     /// Look up a durable thread by exact `thread_id` or global `name` in `routing_threads`.
     pub async fn find_by_name_or_id(
         &self,
@@ -271,6 +352,7 @@ impl<'a> RoutingThreads<'a> {
                 "SELECT thread_id, name, project, created_by, created_at, archived_at
                  FROM routing_threads
                  WHERE thread_id = ?1 OR name = ?1
+                 ORDER BY CASE WHEN thread_id = ?1 THEN 0 ELSE 1 END
                  LIMIT 1",
                 params![key],
             )

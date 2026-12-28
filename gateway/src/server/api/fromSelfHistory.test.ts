@@ -10,6 +10,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { historyRowsToPaneMessages as aguiHistoryToPane } from "../../modules/pane/aguiConversation";
 import { historyRowsToPaneMessages as messageHistoryToPane } from "../../modules/pane/messageHistory";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestMessage, seedTestThread } from "../store/tests/durableTestSchema";
 import { getDmHistory, getThreadHistory } from "./handlers";
 import type { ApiDeps, ApiRequest, GatewayCallerIdentity } from "./http";
 
@@ -68,55 +69,32 @@ async function seedHistoryDb() {
   const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
   openDbs.push(db);
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
 
   const ownerId = "h_owner_main";
   const peerAgentId = "a_triage";
   const collidingAgentId = "a_owner_bot";
   const threadId = "t_nexus_chan";
 
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, NULL, 'owner', 'admin', '{}', 1000)`,
-    args: [ownerId, "Local Owner"],
-  });
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, ?, NULL, 'agent', '{}', 1000)`,
-    args: [peerAgentId, "triage", "Local Owner"],
-  });
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-          VALUES (?, ?, ?, NULL, 'agent', '{}', 1000)`,
-    args: [collidingAgentId, "Owner", "Local Owner"],
-  });
-  await db.execute({
-    sql: `INSERT INTO threads (thread_id, name, created_at, updated_at)
-          VALUES (?, 'Nexus', 1000, 1000)`,
-    args: [threadId],
-  });
+  await seedTestIdentity(db, { agentId: ownerId, name: "Local Owner", role: "owner", tier: "admin", updatedAt: 1000 });
+  await seedTestIdentity(db, { agentId: peerAgentId, name: "triage", owner: "Local Owner", tier: "agent", updatedAt: 1000 });
+  await seedTestIdentity(db, { agentId: collidingAgentId, name: "Owner", owner: "Local Owner", tier: "agent", updatedAt: 1000 });
+  await seedTestThread(db, { threadId, name: "Nexus", createdAt: 1000, updatedAt: 1000 });
 
   // DM messages between owner (h_owner_main) and triage (a_triage)
-  await db.execute({
-    sql: `INSERT INTO bus_messages (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, thread_id, topic, summary, body, provenance_json, created_at, metadata_json, mention_json)
-          VALUES
-          ('m_dm_self', 'dm', 'operator', ?, 'triage', ?, NULL, NULL, NULL, 'my durable dm', '{"from":"operator","kind":"human","locality":"local"}', 1001, '{}', '[]'),
-          ('m_dm_agent', 'dm', 'triage', ?, 'operator', ?, NULL, NULL, NULL, 'agent reply', '{"from":"triage","kind":"agent","locality":"local"}', 1002, '{}', '[]'),
-          ('m_dm_legacy_human', 'dm', 'Owner', NULL, 'triage', ?, NULL, NULL, NULL, 'legacy human dm', '{"from":"Owner","kind":"human","locality":"local"}', 1003, '{}', '[]'),
-          ('m_dm_notif', 'dm', 'buildbox-watch', NULL, 'triage', ?, NULL, NULL, NULL, 'Build box alert', '{"from":"buildbox-watch","kind":"notification","locality":"local"}', 1004, '{}', '[]')`,
-    args: [ownerId, peerAgentId, peerAgentId, ownerId, peerAgentId, peerAgentId],
-  });
-
-  // Thread messages in #Nexus (including renamed owner post, agent with colliding name, notification, legacy human post)
-  await db.execute({
-    sql: `INSERT INTO bus_messages (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, thread_id, topic, summary, body, provenance_json, created_at, metadata_json, mention_json)
-          VALUES
-          ('m_th_self_renamed', 'thread', 'operator', ?, NULL, NULL, ?, NULL, NULL, 'my post before rename', '{"from":"operator","kind":"human","locality":"local","thread":"Nexus"}', 2001, '{}', '[]'),
-          ('m_th_triage', 'thread', 'triage', ?, NULL, NULL, ?, NULL, NULL, 'triage channel reply', '{"from":"triage","kind":"agent","locality":"local","thread":"Nexus"}', 2002, '{}', '[]'),
-          ('m_th_colliding_agent', 'thread', 'Owner', ?, NULL, NULL, ?, NULL, NULL, 'agent sharing owner name', '{"from":"Owner","kind":"agent","locality":"local","thread":"Nexus"}', 2003, '{}', '[]'),
-          ('m_th_notif_owner_id', 'thread', 'script-notify', ?, NULL, NULL, ?, NULL, NULL, 'Script OK: install.sh', '{"from":"script-notify","kind":"notification","locality":"local","thread":"Nexus"}', 2004, '{}', '[]'),
-          ('m_th_legacy_human', 'thread', 'Owner', NULL, NULL, NULL, ?, NULL, NULL, 'legacy thread post by Owner', '{"from":"Owner","kind":"human","locality":"local","thread":"Nexus"}', 2005, '{}', '[]')`,
-    args: [ownerId, threadId, peerAgentId, threadId, collidingAgentId, threadId, ownerId, threadId, threadId],
-  });
+  for (const row of [
+    { messageId: "m_dm_self", kind: "dm", fromName: "operator", fromAgentId: ownerId, toName: "triage", toAgentId: peerAgentId, body: "my durable dm", provenanceJson: '{"from":"operator","kind":"human","locality":"local"}', createdAt: 1001 },
+    { messageId: "m_dm_agent", kind: "dm", fromName: "triage", fromAgentId: peerAgentId, toName: "operator", toAgentId: ownerId, body: "agent reply", provenanceJson: '{"from":"triage","kind":"agent","locality":"local"}', createdAt: 1002 },
+    { messageId: "m_dm_legacy_human", kind: "dm", fromName: "Owner", fromAgentId: null, toName: "triage", toAgentId: peerAgentId, body: "legacy human dm", provenanceJson: '{"from":"Owner","kind":"human","locality":"local"}', createdAt: 1003 },
+    { messageId: "m_dm_notif", kind: "dm", fromName: "buildbox-watch", fromAgentId: null, toName: "triage", toAgentId: peerAgentId, body: "Build box alert", provenanceJson: '{"from":"buildbox-watch","kind":"notification","locality":"local"}', createdAt: 1004 },
+    { messageId: "m_th_self_renamed", kind: "thread", fromName: "operator", fromAgentId: ownerId, threadId, body: "my post before rename", provenanceJson: '{"from":"operator","kind":"human","locality":"local","thread":"Nexus"}', createdAt: 2001 },
+    { messageId: "m_th_triage", kind: "thread", fromName: "triage", fromAgentId: peerAgentId, threadId, body: "triage channel reply", provenanceJson: '{"from":"triage","kind":"agent","locality":"local","thread":"Nexus"}', createdAt: 2002 },
+    { messageId: "m_th_colliding_agent", kind: "thread", fromName: "Owner", fromAgentId: collidingAgentId, threadId, body: "agent sharing owner name", provenanceJson: '{"from":"Owner","kind":"agent","locality":"local","thread":"Nexus"}', createdAt: 2003 },
+    { messageId: "m_th_notif_owner_id", kind: "thread", fromName: "script-notify", fromAgentId: ownerId, threadId, body: "Script OK: install.sh", provenanceJson: '{"from":"script-notify","kind":"notification","locality":"local","thread":"Nexus"}', createdAt: 2004 },
+    { messageId: "m_th_legacy_human", kind: "thread", fromName: "Owner", fromAgentId: null, threadId, body: "legacy thread post by Owner", provenanceJson: '{"from":"Owner","kind":"human","locality":"local","thread":"Nexus"}', createdAt: 2005 },
+  ]) {
+    await seedTestMessage(db, row);
+  }
 
   const deps: ApiDeps = {
     db: async () => db as unknown as Awaited<ReturnType<ApiDeps["db"]>>,

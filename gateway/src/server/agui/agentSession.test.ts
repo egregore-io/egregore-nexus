@@ -636,4 +636,113 @@ describe("observeAgentSession (Lane B guardrail)", () => {
       ["normal", 30],
     ]);
   });
+
+  it("does not open an unclosed RUN_STARTED for out-of-band delivery_status, commands, compaction, or empty updates", async () => {
+    const relay = makeRelay();
+    const stream = observeAgentSession("ben", { createRelay: relay.factory });
+
+    // Emit out-of-band updates alone first and confirm zero RUN_STARTED frames are emitted.
+    const idleText = await driveAndRead(
+      stream,
+      () => {
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "delivery_status",
+          data: {
+            kind: "runtime_revived",
+            clearStaleTools: true,
+            clearNotResponding: true,
+            streamEventId: 100,
+          },
+        } as unknown as WsEvent);
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "commands",
+          data: { commands: [{ name: "help", description: "Show help" }], streamEventId: 101 },
+        } as unknown as WsEvent);
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "compaction",
+          data: { operationId: "c1", phase: "ended", streamEventId: 102 },
+        } as unknown as WsEvent);
+        relay.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "thinking",
+          data: { text: "", status: "compaction", phase: "completed", streamEventId: 103 },
+        } as unknown as WsEvent);
+      },
+      "nexus.compaction",
+    );
+
+    const beforeTurn = decodeSse(idleText);
+    expect(beforeTurn.filter((e) => e["type"] === EventType.RUN_STARTED)).toHaveLength(0);
+    expect(beforeTurn.filter((e) => e["type"] === EventType.RUN_FINISHED)).toHaveLength(0);
+    expect(beforeTurn.filter((e) => e["type"] === EventType.CUSTOM).map((e) => e["name"])).toEqual([
+      "nexus.delivery_status",
+      "nexus.commands",
+      "nexus.compaction",
+    ]);
+
+    // When a real turn follows leading non-turn updates, RUN_STARTED adopts the leading
+    // streamEventId (matching the daemon materializer's turn id) and closes on turn_end.
+    // A trailing pact_recorded delivery_status after turn_end must not open another RUN_STARTED.
+    const relay2 = makeRelay();
+    const stream2 = observeAgentSession("ben", { createRelay: relay2.factory });
+    const fullText = await driveAndRead(
+      stream2,
+      () => {
+        relay2.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "delivery_status",
+          data: { kind: "runtime_revived", streamEventId: 100 },
+        } as unknown as WsEvent);
+        relay2.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "text",
+          data: { text: "hello after revive", streamEventId: 104 },
+        });
+        relay2.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "turn_end",
+          data: { streamEventId: 105 },
+        });
+        relay2.emit({
+          type: "agent.update",
+          sessionId: "s_ben",
+          kind: "delivery_status",
+          data: { kind: "pact_recorded", tier: "pact", state: "in_context", streamEventId: 106 },
+        } as unknown as WsEvent);
+      },
+      "pact_recorded",
+    );
+
+    const afterTurn = decodeSse(fullText);
+    expect(afterTurn.filter((e) => e["type"] === EventType.RUN_STARTED)).toEqual([
+      {
+        type: EventType.RUN_STARTED,
+        threadId: "session:ben",
+        runId: "turn_s_ben_100",
+        streamEventId: 100,
+      },
+    ]);
+    expect(afterTurn.filter((e) => e["type"] === EventType.RUN_FINISHED)).toEqual([
+      {
+        type: EventType.RUN_FINISHED,
+        threadId: "session:ben",
+        runId: "turn_s_ben_100",
+        streamEventId: 105,
+      },
+    ]);
+    expect(afterTurn.filter((e) => e["type"] === EventType.CUSTOM).map((e) => e["name"])).toEqual([
+      "nexus.delivery_status",
+      "nexus.delivery_status",
+    ]);
+  });
 });

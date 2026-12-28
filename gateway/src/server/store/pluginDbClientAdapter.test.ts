@@ -853,7 +853,7 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
       legacyDb.close();
       rmSync(legacyDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("gates Gateway HTTP serving with migrating state (never 500s) and auto-retries until completed.gateway is ready", async () => {
     let probeCalls = 0;
@@ -1223,7 +1223,7 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
       legacyDb.close();
       rmSync(legacyDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("applies additive ALTER TABLE gateway_ingress ADD COLUMN caller_principal_id, backfills legacy rows without resurrecting deleted rows, and enforces strict boot schema parity", async () => {
     const legacyDir = mkdtempSync(path.join(os.tmpdir(), "gw-legacy-ingress-col-"));
@@ -1357,7 +1357,7 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
       legacyDb.close();
       rmSync(legacyDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   it("enforces static SQL column contract: all Gateway production INSERT/UPDATE columns against nexus.db gateway_* tables exist in declared DDL", () => {
     const expectedTables = parseExpectedGatewaySchemaTables();

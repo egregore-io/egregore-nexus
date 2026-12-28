@@ -323,7 +323,12 @@ export function createPluginDbClientAdapter(
     const bufferedWrites: PluginSqlStatement[] = [];
     const assertTxOpen = () => {
       assertOpen();
-      if (txClosed) throw new Error("PluginDbClientAdapter transaction is already closed");
+      if (txClosed) {
+        throw Object.assign(
+          new Error("PluginDbClientAdapter transaction is already closed"),
+          { code: "PLUGIN_DB_TX_CLOSED" },
+        );
+      }
     };
 
     const tx: Transaction = {
@@ -335,8 +340,11 @@ export function createPluginDbClientAdapter(
         const { sql, args } = normalizeStatement(stmt, positionalArgs);
         if (READ_ONLY_SQL_RE.test(sql)) {
           if (bufferedWrites.length > 0) {
-            throw new Error(
-              "PluginDbClientAdapter transaction cannot interleave SELECT after uncommitted writes; use atomic batch() or commit first",
+            throw Object.assign(
+              new Error(
+                "PluginDbClientAdapter transaction cannot interleave SELECT after uncommitted writes; use atomic batch() or commit first",
+              ),
+              { code: "PLUGIN_DB_TX_INTERLEAVED_READ" },
             );
           }
           const res = await pluginDb.query(sql, args, {
@@ -346,7 +354,10 @@ export function createPluginDbClientAdapter(
           return queryResultToResultSet(res);
         }
         if (mode === "read") {
-          throw new Error("PluginDbClientAdapter read transaction refuses write statement");
+          throw Object.assign(
+            new Error("PluginDbClientAdapter read transaction refuses write statement"),
+            { code: "PLUGIN_DB_TX_READONLY_WRITE" },
+          );
         }
         bufferedWrites.push({ sql, params: args });
         return executeResultToResultSet(1);

@@ -1,0 +1,762 @@
+//! Durable scheduled reminder jobs and run history in `nexus.db`.
+//!
+//! Node-owned, cross-platform (Linux, macOS, Windows), with zero Lens/project/ticket
+//! concepts: a job knows a schedule, a target (agent or thread), and a message.
+
+use nexus_common::error::NexusError;
+use serde::{Deserialize, Serialize};
+
+use crate::Store;
+
+pub const SCHEDULED_JOBS_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id                  TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    kind                TEXT NOT NULL DEFAULT 'reminder' CHECK (kind IN ('reminder')),
+    target              TEXT NOT NULL,
+    delivery            TEXT NOT NULL DEFAULT 'wake' CHECK (delivery IN ('wake', 'quiet')),
+    message             TEXT NOT NULL,
+    schedule_kind       TEXT NOT NULL CHECK (schedule_kind IN ('interval', 'daily', 'weekly', 'once')),
+    interval_secs       INTEGER,
+    clock_hour          INTEGER,
+    clock_minute        INTEGER,
+    weekdays_json       TEXT NOT NULL DEFAULT '[]',
+    run_at_ms           INTEGER,
+    time_zone           TEXT NOT NULL DEFAULT 'UTC',
+    misfire_policy      TEXT NOT NULL DEFAULT 'skip' CHECK (misfire_policy IN ('skip', 'run_once')),
+    owner_actor_id      TEXT NOT NULL,
+    allowed_actors_json TEXT NOT NULL DEFAULT '[]',
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    next_run_at_ms      INTEGER,
+    last_run_at_ms      INTEGER,
+    last_status         TEXT,
+    last_error          TEXT,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_due
+    ON scheduled_jobs(enabled, next_run_at_ms);
+
+CREATE TABLE IF NOT EXISTS scheduled_job_runs (
+    id               TEXT PRIMARY KEY,
+    job_id           TEXT NOT NULL,
+    scheduled_for_ms INTEGER NOT NULL,
+    started_at_ms    INTEGER NOT NULL,
+    finished_at_ms   INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('ok', 'failed', 'skipped')),
+    message_id       TEXT,
+    error            TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_job_runs_job_time
+    ON scheduled_job_runs(job_id, started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS live_command_outcomes (
+    call_id       TEXT PRIMARY KEY,
+    method        TEXT NOT NULL,
+    target_digest TEXT NOT NULL,
+    resource_id   TEXT,
+    outcome_json  TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledJobRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub target: String,
+    pub delivery: String,
+    pub message: String,
+    pub schedule_kind: String,
+    pub interval_secs: Option<i64>,
+    pub clock_hour: Option<i64>,
+    pub clock_minute: Option<i64>,
+    pub weekdays: Vec<String>,
+    pub run_at_ms: Option<i64>,
+    pub time_zone: String,
+    pub misfire_policy: String,
+    pub owner_actor_id: String,
+    pub allowed_actors: Vec<String>,
+    pub enabled: bool,
+    pub next_run_at_ms: Option<i64>,
+    pub last_run_at_ms: Option<i64>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewScheduledJob {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub delivery: String,
+    pub message: String,
+    pub schedule_kind: String,
+    pub interval_secs: Option<i64>,
+    pub clock_hour: Option<i64>,
+    pub clock_minute: Option<i64>,
+    pub weekdays: Vec<String>,
+    pub run_at_ms: Option<i64>,
+    pub time_zone: String,
+    pub misfire_policy: String,
+    pub owner_actor_id: String,
+    pub allowed_actors: Vec<String>,
+    pub enabled: bool,
+    pub next_run_at_ms: Option<i64>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledJobRunRow {
+    pub id: String,
+    pub job_id: String,
+    pub scheduled_for_ms: i64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub status: String,
+    pub message_id: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct NewScheduledJobRun {
+    pub id: String,
+    pub job_id: String,
+    pub scheduled_for_ms: i64,
+    pub started_at_ms: i64,
+    pub finished_at_ms: i64,
+    pub status: String,
+    pub message_id: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct ScheduledJobs<'a> {
+    store: &'a Store,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCommandOutcomeRow {
+    pub call_id: String,
+    pub method: String,
+    pub target_digest: String,
+    pub resource_id: Option<String>,
+    pub outcome_json: String,
+    pub created_at_ms: i64,
+}
+
+pub enum ScheduledJobIdempotentCreate {
+    Created(ScheduledJobRow),
+    ExistingOutcome {
+        target_digest: String,
+        outcome_json: String,
+    },
+}
+
+pub struct LiveCommandOutcomes<'a> {
+    store: &'a Store,
+}
+
+impl<'a> LiveCommandOutcomes<'a> {
+    pub fn new(store: &'a Store) -> Self {
+        Self { store }
+    }
+
+    pub async fn get(&self, call_id: &str) -> Result<Option<LiveCommandOutcomeRow>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT call_id, method, target_digest, resource_id, outcome_json, created_at_ms \
+                 FROM live_command_outcomes WHERE call_id = ?1",
+                libsql::params![call_id],
+            )
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(LiveCommandOutcomeRow {
+                call_id: row.get(0).map_err(store_err)?,
+                method: row.get(1).map_err(store_err)?,
+                target_digest: row.get(2).map_err(store_err)?,
+                resource_id: row.get(3).map_err(store_err)?,
+                outcome_json: row.get(4).map_err(store_err)?,
+                created_at_ms: row.get(5).map_err(store_err)?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn record_if_absent(&self, row: &LiveCommandOutcomeRow) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_write_txn("live_command_outcomes.record")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT OR IGNORE INTO live_command_outcomes (
+                    call_id, method, target_digest, resource_id, outcome_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                libsql::params![
+                    row.call_id.as_str(),
+                    row.method.as_str(),
+                    row.target_digest.as_str(),
+                    row.resource_id.as_deref(),
+                    row.outcome_json.as_str(),
+                    row.created_at_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await
+    }
+
+    pub async fn upsert(&self, row: &LiveCommandOutcomeRow) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_write_txn("live_command_outcomes.upsert")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT INTO live_command_outcomes (
+                    call_id, method, target_digest, resource_id, outcome_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(call_id) DO UPDATE SET
+                    outcome_json = excluded.outcome_json,
+                    resource_id = COALESCE(excluded.resource_id, live_command_outcomes.resource_id)",
+                libsql::params![
+                    row.call_id.as_str(),
+                    row.method.as_str(),
+                    row.target_digest.as_str(),
+                    row.resource_id.as_deref(),
+                    row.outcome_json.as_str(),
+                    row.created_at_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await
+    }
+
+    pub async fn delete(&self, call_id: &str) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_write_txn("live_command_outcomes.delete")
+            .await?;
+        let res = tx
+            .execute(
+                "DELETE FROM live_command_outcomes WHERE call_id = ?1",
+                libsql::params![call_id],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await
+    }
+
+    /// Reconcile whether an operator send with `idempotency_key` already committed a row in
+    /// `messages` (even if the daemon crashed before persisting its `live_command_outcomes` row).
+    pub async fn find_committed_operator_message_by_idempotency_key(
+        &self,
+        sender_session_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<String>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT message_id FROM messages \
+                 WHERE sender_session_id = ?1 AND idempotency_key = ?2 \
+                 ORDER BY created_at DESC LIMIT 1",
+                libsql::params![sender_session_id, idempotency_key],
+            )
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(row.get::<String>(0).map_err(store_err)?)),
+            None => Ok(None),
+        }
+    }
+}
+
+fn store_err(e: impl std::fmt::Display) -> NexusError {
+    NexusError::Store(e.to_string())
+}
+
+fn parse_string_vec(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn decode_job_row(row: &libsql::Row) -> Result<ScheduledJobRow, NexusError> {
+    let weekdays_raw: String = row.get(10).map_err(store_err)?;
+    let allowed_raw: String = row.get(15).map_err(store_err)?;
+    let enabled_int: i64 = row.get(16).map_err(store_err)?;
+    Ok(ScheduledJobRow {
+        id: row.get(0).map_err(store_err)?,
+        name: row.get(1).map_err(store_err)?,
+        kind: row.get(2).map_err(store_err)?,
+        target: row.get(3).map_err(store_err)?,
+        delivery: row.get(4).map_err(store_err)?,
+        message: row.get(5).map_err(store_err)?,
+        schedule_kind: row.get(6).map_err(store_err)?,
+        interval_secs: row.get(7).map_err(store_err)?,
+        clock_hour: row.get(8).map_err(store_err)?,
+        clock_minute: row.get(9).map_err(store_err)?,
+        weekdays: parse_string_vec(&weekdays_raw),
+        run_at_ms: row.get(11).map_err(store_err)?,
+        time_zone: row.get(12).map_err(store_err)?,
+        misfire_policy: row.get(13).map_err(store_err)?,
+        owner_actor_id: row.get(14).map_err(store_err)?,
+        allowed_actors: parse_string_vec(&allowed_raw),
+        enabled: enabled_int != 0,
+        next_run_at_ms: row.get(17).map_err(store_err)?,
+        last_run_at_ms: row.get(18).map_err(store_err)?,
+        last_status: row.get(19).map_err(store_err)?,
+        last_error: row.get(20).map_err(store_err)?,
+        created_at_ms: row.get(21).map_err(store_err)?,
+        updated_at_ms: row.get(22).map_err(store_err)?,
+    })
+}
+
+const JOB_SELECT_COLS: &str = "\
+    id, name, kind, target, delivery, message, \
+    schedule_kind, interval_secs, clock_hour, clock_minute, weekdays_json, \
+    run_at_ms, time_zone, misfire_policy, owner_actor_id, allowed_actors_json, \
+    enabled, next_run_at_ms, last_run_at_ms, last_status, last_error, \
+    created_at_ms, updated_at_ms";
+
+impl<'a> ScheduledJobs<'a> {
+    pub fn new(store: &'a Store) -> Self {
+        Self { store }
+    }
+
+    pub async fn create(&self, job: NewScheduledJob) -> Result<ScheduledJobRow, NexusError> {
+        let weekdays_json = serde_json::to_string(&job.weekdays).map_err(store_err)?;
+        let allowed_json = serde_json::to_string(&job.allowed_actors).map_err(store_err)?;
+        let tx = self.store.begin_write_txn("scheduled_jobs.create").await?;
+        let res = tx
+            .execute(
+                "INSERT INTO scheduled_jobs (
+                    id, name, kind, target, delivery, message,
+                    schedule_kind, interval_secs, clock_hour, clock_minute, weekdays_json,
+                    run_at_ms, time_zone, misfire_policy, owner_actor_id, allowed_actors_json,
+                    enabled, next_run_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, 'reminder', ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19
+                 )",
+                libsql::params![
+                    job.id.as_str(),
+                    job.name.as_str(),
+                    job.target.as_str(),
+                    job.delivery.as_str(),
+                    job.message.as_str(),
+                    job.schedule_kind.as_str(),
+                    job.interval_secs,
+                    job.clock_hour,
+                    job.clock_minute,
+                    weekdays_json.as_str(),
+                    job.run_at_ms,
+                    job.time_zone.as_str(),
+                    job.misfire_policy.as_str(),
+                    job.owner_actor_id.as_str(),
+                    allowed_json.as_str(),
+                    if job.enabled { 1i64 } else { 0i64 },
+                    job.next_run_at_ms,
+                    job.now_ms,
+                    job.now_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await?;
+        self.get(&job.id)
+            .await?
+            .ok_or_else(|| NexusError::Store("created scheduled job missing".into()))
+    }
+
+    /// Create a scheduled job and persist its `live.command` request identity (`call_id`,
+    /// `target_digest`, and serialized outcome envelope) atomically in the same SQLite write
+    /// transaction. If `call_id` already exists in `live_command_outcomes`, returns the stored
+    /// digest and outcome without inserting a second job.
+    pub async fn create_with_live_command_outcome(
+        &self,
+        job: NewScheduledJob,
+        call_id: &str,
+        target_digest: &str,
+    ) -> Result<ScheduledJobIdempotentCreate, NexusError> {
+        let weekdays_json = serde_json::to_string(&job.weekdays).map_err(store_err)?;
+        let allowed_json = serde_json::to_string(&job.allowed_actors).map_err(store_err)?;
+        let created_row = ScheduledJobRow {
+            id: job.id.clone(),
+            name: job.name.clone(),
+            kind: "reminder".into(),
+            target: job.target.clone(),
+            delivery: job.delivery.clone(),
+            message: job.message.clone(),
+            schedule_kind: job.schedule_kind.clone(),
+            interval_secs: job.interval_secs,
+            clock_hour: job.clock_hour,
+            clock_minute: job.clock_minute,
+            weekdays: job.weekdays.clone(),
+            run_at_ms: job.run_at_ms,
+            time_zone: job.time_zone.clone(),
+            misfire_policy: job.misfire_policy.clone(),
+            owner_actor_id: job.owner_actor_id.clone(),
+            allowed_actors: job.allowed_actors.clone(),
+            enabled: job.enabled,
+            next_run_at_ms: job.next_run_at_ms,
+            last_run_at_ms: None,
+            last_status: None,
+            last_error: None,
+            created_at_ms: job.now_ms,
+            updated_at_ms: job.now_ms,
+        };
+        let outcome_json = serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "callId": call_id,
+            "status": "done",
+            "result": { "job": &created_row },
+        }))
+        .map_err(store_err)?;
+
+        let tx = self
+            .store
+            .begin_write_txn("scheduled_jobs.create_idempotent")
+            .await?;
+
+        let existing = {
+            let mut rows = match tx
+                .query(
+                    "SELECT target_digest, outcome_json FROM live_command_outcomes WHERE call_id = ?1",
+                    libsql::params![call_id],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            };
+            match rows.next().await.map_err(store_err) {
+                Ok(Some(row)) => {
+                    let stored_digest: String = match row.get(0).map_err(store_err) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = tx.rollback(&err).await;
+                            return Err(err);
+                        }
+                    };
+                    let stored_outcome: String = match row.get(1).map_err(store_err) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            let _ = tx.rollback(&err).await;
+                            return Err(err);
+                        }
+                    };
+                    Some((stored_digest, stored_outcome))
+                }
+                Ok(None) => None,
+                Err(err) => {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+            }
+        };
+
+        if let Some((stored_digest, stored_outcome)) = existing {
+            tx.commit().await?;
+            return Ok(ScheduledJobIdempotentCreate::ExistingOutcome {
+                target_digest: stored_digest,
+                outcome_json: stored_outcome,
+            });
+        }
+
+        let insert_job = tx
+            .execute(
+                "INSERT INTO scheduled_jobs (
+                    id, name, kind, target, delivery, message,
+                    schedule_kind, interval_secs, clock_hour, clock_minute, weekdays_json,
+                    run_at_ms, time_zone, misfire_policy, owner_actor_id, allowed_actors_json,
+                    enabled, next_run_at_ms, created_at_ms, updated_at_ms
+                 ) VALUES (
+                    ?1, ?2, 'reminder', ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10,
+                    ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19
+                 )",
+                libsql::params![
+                    job.id.as_str(),
+                    job.name.as_str(),
+                    job.target.as_str(),
+                    job.delivery.as_str(),
+                    job.message.as_str(),
+                    job.schedule_kind.as_str(),
+                    job.interval_secs,
+                    job.clock_hour,
+                    job.clock_minute,
+                    weekdays_json.as_str(),
+                    job.run_at_ms,
+                    job.time_zone.as_str(),
+                    job.misfire_policy.as_str(),
+                    job.owner_actor_id.as_str(),
+                    allowed_json.as_str(),
+                    if job.enabled { 1i64 } else { 0i64 },
+                    job.next_run_at_ms,
+                    job.now_ms,
+                    job.now_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = insert_job {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+
+        let insert_outcome = tx
+            .execute(
+                "INSERT INTO live_command_outcomes (
+                    call_id, method, target_digest, resource_id, outcome_json, created_at_ms
+                 ) VALUES (?1, 'jobs.create', ?2, ?3, ?4, ?5)",
+                libsql::params![
+                    call_id,
+                    target_digest,
+                    job.id.as_str(),
+                    outcome_json.as_str(),
+                    job.now_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = insert_outcome {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+
+        tx.commit().await?;
+        Ok(ScheduledJobIdempotentCreate::Created(created_row))
+    }
+
+    pub async fn get(&self, id: &str) -> Result<Option<ScheduledJobRow>, NexusError> {
+        let sql = format!("SELECT {JOB_SELECT_COLS} FROM scheduled_jobs WHERE id = ?1");
+        let mut rows = self
+            .store
+            .conn
+            .query(&sql, libsql::params![id])
+            .await
+            .map_err(store_err)?;
+        match rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(decode_job_row(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn list(&self) -> Result<Vec<ScheduledJobRow>, NexusError> {
+        let sql = format!(
+            "SELECT {JOB_SELECT_COLS} FROM scheduled_jobs ORDER BY created_at_ms ASC, id ASC"
+        );
+        let mut rows = self.store.conn.query(&sql, ()).await.map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(decode_job_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn update(&self, job: &ScheduledJobRow) -> Result<ScheduledJobRow, NexusError> {
+        let weekdays_json = serde_json::to_string(&job.weekdays).map_err(store_err)?;
+        let allowed_json = serde_json::to_string(&job.allowed_actors).map_err(store_err)?;
+        let tx = self.store.begin_write_txn("scheduled_jobs.update").await?;
+        let res = tx
+            .execute(
+                "UPDATE scheduled_jobs SET
+                    name = ?2, target = ?3, delivery = ?4, message = ?5,
+                    schedule_kind = ?6, interval_secs = ?7, clock_hour = ?8, clock_minute = ?9,
+                    weekdays_json = ?10, run_at_ms = ?11, time_zone = ?12, misfire_policy = ?13,
+                    allowed_actors_json = ?14, enabled = ?15, next_run_at_ms = ?16, updated_at_ms = ?17
+                 WHERE id = ?1",
+                libsql::params![
+                    job.id.as_str(),
+                    job.name.as_str(),
+                    job.target.as_str(),
+                    job.delivery.as_str(),
+                    job.message.as_str(),
+                    job.schedule_kind.as_str(),
+                    job.interval_secs,
+                    job.clock_hour,
+                    job.clock_minute,
+                    weekdays_json.as_str(),
+                    job.run_at_ms,
+                    job.time_zone.as_str(),
+                    job.misfire_policy.as_str(),
+                    allowed_json.as_str(),
+                    if job.enabled { 1i64 } else { 0i64 },
+                    job.next_run_at_ms,
+                    job.updated_at_ms,
+                ],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await?;
+        self.get(&job.id)
+            .await?
+            .ok_or_else(|| NexusError::Store("updated scheduled job missing".into()))
+    }
+
+    pub async fn delete(&self, id: &str) -> Result<bool, NexusError> {
+        let tx = self.store.begin_write_txn("scheduled_jobs.delete").await?;
+        let affected = tx
+            .execute("DELETE FROM scheduled_jobs WHERE id = ?1", libsql::params![id])
+            .await;
+        match affected {
+            Ok(count) => {
+                tx.commit().await?;
+                Ok(count > 0)
+            }
+            Err(err) => {
+                let _ = tx.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
+    pub async fn earliest_due_ms(&self) -> Result<Option<i64>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT MIN(next_run_at_ms) FROM scheduled_jobs WHERE enabled = 1 AND next_run_at_ms IS NOT NULL",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            let val: Option<i64> = row.get(0).map_err(store_err)?;
+            return Ok(val);
+        }
+        Ok(None)
+    }
+
+    pub async fn list_due(&self, now_ms: i64, limit: i64) -> Result<Vec<ScheduledJobRow>, NexusError> {
+        let sql = format!(
+            "SELECT {JOB_SELECT_COLS} FROM scheduled_jobs
+             WHERE enabled = 1 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?1
+             ORDER BY next_run_at_ms ASC, id ASC
+             LIMIT ?2"
+        );
+        let mut rows = self
+            .store
+            .conn
+            .query(&sql, libsql::params![now_ms, limit])
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(decode_job_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn record_run_and_advance(
+        &self,
+        run: NewScheduledJobRun,
+        next_run_at_ms: Option<i64>,
+        disable_after: bool,
+    ) -> Result<(), NexusError> {
+        let tx = self.store.begin_write_txn("scheduled_jobs.record_run").await?;
+        let insert_run = tx
+            .execute(
+                "INSERT INTO scheduled_job_runs (
+                    id, job_id, scheduled_for_ms, started_at_ms, finished_at_ms, status, message_id, error
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                libsql::params![
+                    run.id.as_str(),
+                    run.job_id.as_str(),
+                    run.scheduled_for_ms,
+                    run.started_at_ms,
+                    run.finished_at_ms,
+                    run.status.as_str(),
+                    run.message_id.as_deref(),
+                    run.error.as_deref(),
+                ],
+            )
+            .await;
+        if let Err(err) = insert_run {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        let update_job = tx
+            .execute(
+                "UPDATE scheduled_jobs SET
+                    next_run_at_ms = ?2,
+                    last_run_at_ms = ?3,
+                    last_status = ?4,
+                    last_error = ?5,
+                    enabled = CASE WHEN ?6 != 0 THEN 0 ELSE enabled END,
+                    updated_at_ms = ?3
+                 WHERE id = ?1",
+                libsql::params![
+                    run.job_id.as_str(),
+                    next_run_at_ms,
+                    run.finished_at_ms,
+                    run.status.as_str(),
+                    run.error.as_deref(),
+                    if disable_after { 1i64 } else { 0i64 },
+                ],
+            )
+            .await;
+        if let Err(err) = update_job {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await
+    }
+
+    pub async fn list_runs(&self, job_id: &str, limit: i64) -> Result<Vec<ScheduledJobRunRow>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT id, job_id, scheduled_for_ms, started_at_ms, finished_at_ms, status, message_id, error
+                 FROM scheduled_job_runs
+                 WHERE job_id = ?1
+                 ORDER BY started_at_ms DESC, id DESC
+                 LIMIT ?2",
+                libsql::params![job_id, limit.clamp(1, 200)],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(ScheduledJobRunRow {
+                id: row.get(0).map_err(store_err)?,
+                job_id: row.get(1).map_err(store_err)?,
+                scheduled_for_ms: row.get(2).map_err(store_err)?,
+                started_at_ms: row.get(3).map_err(store_err)?,
+                finished_at_ms: row.get(4).map_err(store_err)?,
+                status: row.get(5).map_err(store_err)?,
+                message_id: row.get(6).map_err(store_err)?,
+                error: row.get(7).map_err(store_err)?,
+            });
+        }
+        Ok(out)
+    }
+}

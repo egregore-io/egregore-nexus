@@ -67,6 +67,7 @@
 pub mod ack;
 pub mod acp;
 pub mod acp_ports;
+pub mod actions;
 pub mod admin;
 pub mod agents;
 pub mod background_ops;
@@ -96,6 +97,7 @@ pub mod project;
 pub mod prompt;
 pub mod proxy;
 pub mod register;
+pub mod resolve;
 pub mod rpc;
 pub mod runtime_snapshot;
 pub mod search;
@@ -107,6 +109,11 @@ pub mod topics;
 
 // Flat re-export surface: downstream writes `nexus_contracts::SendRequest`.
 pub use ack::{AckRequest, AckResponse, AckThreadsRequest};
+pub use actions::{
+    extract_action_id_from_params, normalize_action_id, normalize_slash_command_name,
+    resolve_action_id, ActionOutcome, ActionOutcomeStatus, ClearActionRequest, ModelActionRequest,
+    NonMessageActionCode, SlashCommandActionRequest, MAX_ACTION_ID_LEN,
+};
 pub use acp_ports::{
     AcpAttachment, AcpBootstrapAttachment, AcpBootstrapPromotion, AcpBootstrapPromotionGuard,
     AcpCapabilityProfile, AcpContextDescriptor, AcpContextSeam, AcpDriverMessage, AcpInboundEvent,
@@ -163,7 +170,7 @@ pub use enums::{
 };
 pub use events::{
     AgentUpdateKind, ChildResolution, ChildStream, DeveloperEventEnvelope, DeveloperEventKind,
-    DeveloperToolCallPhase, ToolCallData, WsEvent,
+    DeveloperToolCallPhase, MessageCheckStatus, ToolCallData, WsEvent,
 };
 pub use gateway_projection::{
     GatewayProjectionAck, GatewayProjectionEffect, GatewayProjectionEvent, GatewayProjectionKind,
@@ -204,12 +211,12 @@ pub use notify::{
     RouteRule, NOTIFY_SIGNATURE_HEADER, NOTIFY_TIMESTAMP_HEADER,
 };
 pub use ports::{
-    AdminPort, AgentTurnExecutionPort, BusPort, BusTurnCompletionObserver, BusTurnOutcome,
+    AcceptedMessageListeners, AdminPort, AgentTurnExecutionPort, BusPort, BusTurnCompletionObserver, BusTurnOutcome,
     BusTurnToken, BusyInputBehavior, Caller, CommittedExplicitSend, CompletedBusTurn,
     ContractError, DispatchPort, EventSink, ExplicitSendObserver, ExplicitSendTarget, IdentityPort,
     InjectError, InjectResult, InputHealth, NotifyPort, OperatorAction, PortResult,
     PreparedBusSend, PromptReadiness, ProviderError, ProviderLimit, ProviderLimitReason,
-    RealtimePort, ResetHint, SearchPort,
+    RealtimePort, ResetHint, SearchPort, SendContext, MAX_ANSWERED_MESSAGES,
 };
 pub use project::{Project, RegisterProjectRequest, RegisterProjectResponse};
 pub use prompt::{
@@ -220,12 +227,16 @@ pub use prompt::{
     NativeQueueOverflowItem, NativeQueueSendNowEvent, NativeQueueSendNowTrigger,
     NativeQueueSettlement, NativeQueueState, NativeQueueTrayItem, OperatorPromptAdmission,
     PromptRequest, PromptResponse, SteerCapability, SteerDelivery, SteerRequest, SteerResponse,
-    TurnObservation, TurnObservationStamp, TurnState, WarmRequest, WarmResponse,
+    TurnObservation, TurnObservationStamp, TurnOrigin, TurnState, WarmRequest, WarmResponse,
 };
 pub use register::{
     HeartbeatRequest, HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary,
     RegisterRequest, RegisterResponse, RenameRequest, RenameResponse, StatusRequest,
     StatusResponse, StatusState, Whoami,
+};
+pub use resolve::{
+    IdentityList, LocalIdentityList, LocalIdentityListRequest, LocalNameMatch, LocalNameMatches, NameKind, NameNode, NameNotChecked,
+    NameNotCheckedReason, NameResolution, NameResolutionStatus, NameRoute, ResolveRequest, ResolveSubject,
 };
 pub use rpc::{codes, Notification, Request, RequestId, Response, RpcError, JSONRPC_VERSION};
 pub use runtime_snapshot::{

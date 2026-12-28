@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ fn capabilities(generation: &str) -> GatewayHookCapabilities {
         generation: generation.to_string(),
         events: vec!["before_send".to_string()],
         active_events: None,
+        ..Default::default()
     }
 }
 
@@ -39,6 +41,7 @@ fn request(evaluation_id: &str) -> HookEvaluationRequest {
             summary: None,
             mention: Vec::new(),
             metadata: Default::default(),
+            answers: Vec::new(),
         },
     })
 }
@@ -109,6 +112,7 @@ async fn unavailable_unsupported_timeout_and_disconnect_are_typed_and_bounded() 
         generation: "generation-a".to_string(),
         events: vec!["after_receipt".to_string()],
         active_events: None,
+        ..Default::default()
     });
     assert!(matches!(
         bridge
@@ -293,6 +297,118 @@ async fn connect_generation_advances_even_with_zero_subscribers() {
     );
     let late_sub = bridge.subscribe_connect_generation();
     assert_eq!(*late_sub.borrow(), 1);
+}
+
+#[tokio::test]
+async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpressure_in_optional_mode() {
+    let bridge = GatewayHookBridge::new(1);
+    let port = GatewayMessageHookPort::new(
+        Some(bridge.clone()),
+        HookGatewayMode::Optional,
+        Duration::from_millis(25),
+    );
+    let sample = |id: &str| match request(id) {
+        HookEvaluationRequest::BeforeSend(req) => req,
+        _ => unreachable!(),
+    };
+
+    let (provider, mut incoming) = bridge.connect(GatewayHookCapabilities {
+        protocol_version: 1,
+        generation: "gen-fail-closed".to_string(),
+        events: vec!["before_send".to_string()],
+        active_events: Some(vec!["before_send".to_string()]),
+        fail_closed_events: Some(vec!["before_send".to_string()]),
+        event_timeouts_ms: None,
+    });
+
+    // 1. Timeout fails closed instead of sending unchanged.
+    let err = port.before_send(sample("he_fc_timeout")).await.unwrap_err();
+    assert_eq!(err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
+    let _timed = incoming.recv().await.expect("timed request");
+
+    // 2. Backpressure fails closed instead of bypassing.
+    let first_task = tokio::spawn({
+        let port = GatewayMessageHookPort::new(
+            Some(bridge.clone()),
+            HookGatewayMode::Optional,
+            Duration::from_millis(100),
+        );
+        let req = sample("he_fc_fill");
+        async move { port.before_send(req).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while bridge.pending_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let bp_err = port.before_send(sample("he_fc_bp")).await.unwrap_err();
+    assert_eq!(bp_err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
+    let _ = first_task.await.unwrap();
+    while incoming.try_recv().is_ok() {}
+
+    // 3. Mid-evaluation disconnect fails closed even after provider is dropped.
+    let disc_task = tokio::spawn({
+        let port = GatewayMessageHookPort::new(
+            Some(bridge.clone()),
+            HookGatewayMode::Optional,
+            Duration::from_secs(2),
+        );
+        let req = sample("he_fc_disc");
+        async move { port.before_send(req).await }
+    });
+    let _disc_frame = incoming.recv().await.expect("disconnect request");
+    drop(provider);
+    let disc_err = disc_task.await.unwrap().unwrap_err();
+    assert_eq!(disc_err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn advertised_before_send_timeout_waits_past_optional_default_so_slow_rejection_applies() {
+    let bridge = GatewayHookBridge::new(4);
+    let (provider, mut incoming) = bridge.connect(GatewayHookCapabilities {
+        protocol_version: 1,
+        generation: "gen-slow-reject".to_string(),
+        events: vec!["before_send".to_string()],
+        active_events: Some(vec!["before_send".to_string()]),
+        fail_closed_events: Some(vec!["before_send".to_string()]),
+        event_timeouts_ms: Some(BTreeMap::from([("before_send".to_string(), 250)])),
+    });
+
+    let responder = tokio::spawn(async move {
+        let eval = incoming.recv().await.expect("slow reject request");
+        let HookEvaluationRequest::BeforeSend(req) = eval.request else {
+            panic!("expected before_send");
+        };
+        // Exceeds the 25ms base timeout, but finishes well within the 250ms advertised budget.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        provider.complete(
+            eval.correlation_id,
+            Ok(HookEvaluationResponse::BeforeSend(
+                nexus_contracts::HookBeforeSendResult {
+                    evaluation_id: req.evaluation_id,
+                    action: nexus_contracts::HookAction::Reject,
+                    message: req.message,
+                    timing: None,
+                    executed_by: Vec::new(),
+                },
+            )),
+        );
+    });
+
+    let port = GatewayMessageHookPort::new(
+        Some(bridge),
+        HookGatewayMode::Optional,
+        Duration::from_millis(25),
+    );
+    let req = match request("he_slow_reject") {
+        HookEvaluationRequest::BeforeSend(req) => req,
+        _ => unreachable!(),
+    };
+    let result = port.before_send(req).await.expect("slow rejection result");
+    assert_eq!(result.action, nexus_contracts::HookAction::Reject);
+    responder.await.unwrap();
 }
 
 async fn read_frame<R>(reader: &mut R) -> GatewayStreamFrame

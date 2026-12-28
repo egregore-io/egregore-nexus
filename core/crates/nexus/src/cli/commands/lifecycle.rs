@@ -447,6 +447,8 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         backend: Some(a.backend.clone()),
         auto_reply: a.auto_reply,
         launch_config,
+        model: None,
+        effort: None,
     };
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
@@ -471,6 +473,7 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
                 &nexus_contracts::MetadataSetRequest {
                     entity: nexus_contracts::MetadataEntityKind::Agent,
                     id: name.clone(),
+                    id_kind: None,
                     metadata,
                     expected_revision: None,
                     replace: None,
@@ -716,25 +719,43 @@ mod tests {
     }
 }
 
+/// `whoami` output plus the caller's proven durable ID, for people as well as agents.
+#[derive(serde::Serialize)]
+struct WhoamiWithId {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(flatten)]
+    whoami: Whoami,
+}
+
 /// `nexus whoami` — the caller's resolved bound identity (no args; identity is implicit).
 /// The implicit local-operator identity is labeled loudly so an escalated shell is visible at a
 /// glance (B21): it is the local zero-auth human default, not a registered agent.
 pub async fn whoami(client: &ReadClient, json: bool) -> ExitCode {
-    let res: Result<Whoami, _> = client.whoami().await;
-    finish_with(res, json, |w| {
+    let res = match client.whoami().await {
+        // The ID is extra information: a login without one still gets its answer.
+        Ok(whoami) => Ok(WhoamiWithId {
+            id: client.caller_identity().await.ok().map(|found| found.id),
+            whoami,
+        }),
+        Err(error) => Err(error),
+    };
+    finish_with(res, json, |found| {
+        let w = &found.whoami;
         let operator_label = if w.session_id.0 == "local-operator" {
             "\n  ^ LOCAL OPERATOR — implicit admin (local zero-auth shell), not a registered agent"
         } else {
             ""
         };
         format!(
-            "{}  agent={}  session={}  tier={:?}  project={}  presence={:?}{}",
+            "{}  agent={}  session={}  tier={:?}  project={}  presence={:?}  id={}{}",
             w.name.as_deref().unwrap_or("<unnamed>"),
             w.agent_id.as_ref().map(|id| id.0.as_str()).unwrap_or("-"),
             w.session_id.0,
             w.tier,
             w.project,
             w.presence,
+            found.id.as_deref().unwrap_or("-"),
             operator_label
         )
     })
@@ -940,6 +961,8 @@ pub fn build_spawn_request(
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 

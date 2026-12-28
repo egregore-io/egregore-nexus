@@ -8,7 +8,9 @@
 //
 // One fixture per producer lane (acp/codex shell call, claude Write, opencode bash).
 // When you add a harness, add its fixture here (docs/adding-a-harness.md).
-import { createClient } from "@libsql/client";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
 import { describe, expect, it } from "vitest";
@@ -20,6 +22,7 @@ import {
   type AguiBracket,
 } from "@server/agui/mapAgentUpdate";
 import { loadAgentSessionSnapshot } from "@server/agui/agentSessionProjection";
+import { GatewayStreamDb } from "@server/store/streamDb";
 
 interface ToolFixture {
   lane: string;
@@ -82,77 +85,48 @@ function liveEvents(fixture: ToolFixture, id: string): BaseEvent[] {
 }
 
 async function replayEvents(fixture: ToolFixture, id: string): Promise<BaseEvent[]> {
-  const db = createClient({ url: ":memory:" });
-  await db.batch([
-    `CREATE TABLE agent_session_turns (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      status TEXT NOT NULL,
-      first_stream_event_id INTEGER NOT NULL,
-      last_stream_event_id INTEGER NOT NULL,
-      started_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      finalized_at INTEGER
-    )`,
-    `CREATE TABLE agent_session_messages (
-      id TEXT PRIMARY KEY,
-      session_id TEXT NOT NULL,
-      turn_id TEXT NOT NULL,
-      ordinal INTEGER NOT NULL,
-      role TEXT NOT NULL,
-      author TEXT,
-      content_json TEXT NOT NULL,
-      status TEXT NOT NULL,
-      first_stream_event_id INTEGER NOT NULL,
-      last_stream_event_id INTEGER NOT NULL,
-      created_at INTEGER NOT NULL,
-      updated_at INTEGER NOT NULL,
-      finalized_at INTEGER
-    )`,
-  ]);
-  // The block shape the daemon materializer persists for this call (see
-  // agent_session_materializer.rs merge_tool_call + its integration test).
-  const block = {
-    type: "tool_call",
-    id,
-    tool: fixture.tool,
-    name: fixture.title,
-    status: "completed",
-    input: fixture.input,
-    argsJson: JSON.stringify(fixture.input, null, 2),
-    output: fixture.output,
-  };
-  await db.batch([
-    {
-      sql:
-        "INSERT INTO agent_session_turns (id, session_id, status, first_stream_event_id, " +
-        "last_stream_event_id, started_at, updated_at, finalized_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      args: ["turn_f", "s_fid", "final", 1, 3, 100, 119, 120],
-    },
-    {
-      sql:
-        "INSERT INTO agent_session_messages (id, session_id, turn_id, ordinal, role, author, " +
-        "content_json, status, first_stream_event_id, last_stream_event_id, created_at, updated_at, finalized_at) " +
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      args: [
-        "m_f",
-        "s_fid",
-        "turn_f",
-        0,
-        "assistant",
-        null,
-        JSON.stringify({ schema: 1, blocks: [block] }),
-        "final",
-        1,
-        3,
-        101,
-        119,
-        120,
-      ],
-    },
-  ]);
-  const snapshot = await loadAgentSessionSnapshot("s_fid", "fid", { client: db });
-  return snapshot.events;
+  const dir = mkdtempSync(join(tmpdir(), "nexus-stream-fidelity-"));
+  const streamDb = new GatewayStreamDb({ dbPath: join(dir, "stream.db") });
+  try {
+    // The block shape persisted in Gateway-owned stream.db snapshots.
+    const block = {
+      type: "tool_call",
+      id,
+      tool: fixture.tool,
+      name: fixture.title,
+      status: "completed",
+      input: fixture.input,
+      argsJson: JSON.stringify(fixture.input, null, 2),
+      output: fixture.output,
+    };
+    streamDb.enqueueSnapshot({
+      sessionId: "s_fid",
+      agentId: null,
+      daemonEpoch: "boot-fid",
+      lastSeq: 3,
+      snapshotJson: JSON.stringify({
+        rows: [{
+          id: "m_f",
+          sessionId: "s_fid",
+          turnId: "turn_f",
+          ordinal: 0,
+          role: "assistant",
+          contentJson: JSON.stringify({ schema: 1, blocks: [block] }),
+          firstStreamEventId: 1,
+          createdAt: 101,
+          turnFirstStreamEventId: 1,
+          turnLastStreamEventId: 3,
+        }],
+      }),
+      updatedAt: 120,
+    });
+    streamDb.flushNow();
+    const snapshot = await loadAgentSessionSnapshot("s_fid", "fid", { streamDb });
+    return snapshot.events;
+  } finally {
+    streamDb.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 function toolFacts(events: BaseEvent[]) {
@@ -188,63 +162,48 @@ describe("stream fidelity gate — live and replayed tool calls are equivalent",
   }
 
   it("a legacy argsJson-only block (pre-contract store) still replays parseable args", async () => {
-    const db = createClient({ url: ":memory:" });
-    await db.batch([
-      `CREATE TABLE agent_session_turns (
-        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, status TEXT NOT NULL,
-        first_stream_event_id INTEGER NOT NULL, last_stream_event_id INTEGER NOT NULL,
-        started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finalized_at INTEGER
-      )`,
-      `CREATE TABLE agent_session_messages (
-        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
-        ordinal INTEGER NOT NULL, role TEXT NOT NULL, author TEXT, content_json TEXT NOT NULL,
-        status TEXT NOT NULL, first_stream_event_id INTEGER NOT NULL,
-        last_stream_event_id INTEGER NOT NULL, created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL, finalized_at INTEGER
-      )`,
-    ]);
-    await db.batch([
-      {
-        sql:
-          "INSERT INTO agent_session_turns (id, session_id, status, first_stream_event_id, " +
-          "last_stream_event_id, started_at, updated_at, finalized_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        args: ["turn_l", "s_leg", "final", 1, 2, 100, 119, 120],
-      },
-      {
-        sql:
-          "INSERT INTO agent_session_messages (id, session_id, turn_id, ordinal, role, author, " +
-          "content_json, status, first_stream_event_id, last_stream_event_id, created_at, updated_at, finalized_at) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        args: [
-          "m_l",
-          "s_leg",
-          "turn_l",
-          0,
-          "assistant",
-          null,
-          JSON.stringify({
-            schema: 1,
-            blocks: [
-              {
-                type: "tool_call",
-                id: "tc_leg",
-                name: "write",
-                status: "completed",
-                argsJson: '{"file_path": "/tmp/a.md"}',
-              },
-            ],
-          }),
-          "final",
-          1,
-          2,
-          101,
-          119,
-          120,
-        ],
-      },
-    ]);
-    const snapshot = await loadAgentSessionSnapshot("s_leg", "leg", { client: db });
-    const facts = toolFacts(snapshot.events);
-    expect(facts.args).toEqual({ file_path: "/tmp/a.md" });
+    const dir = mkdtempSync(join(tmpdir(), "nexus-stream-fidelity-legacy-"));
+    const streamDb = new GatewayStreamDb({ dbPath: join(dir, "stream.db") });
+    try {
+      streamDb.enqueueSnapshot({
+        sessionId: "s_leg",
+        agentId: null,
+        daemonEpoch: "boot-leg",
+        lastSeq: 2,
+        snapshotJson: JSON.stringify({
+          rows: [{
+            id: "m_l",
+            sessionId: "s_leg",
+            turnId: "turn_l",
+            ordinal: 0,
+            role: "assistant",
+            contentJson: JSON.stringify({
+              schema: 1,
+              blocks: [
+                {
+                  type: "tool_call",
+                  id: "tc_leg",
+                  name: "write",
+                  status: "completed",
+                  argsJson: '{"file_path": "/tmp/a.md"}',
+                },
+              ],
+            }),
+            firstStreamEventId: 1,
+            createdAt: 101,
+            turnFirstStreamEventId: 1,
+            turnLastStreamEventId: 2,
+          }],
+        }),
+        updatedAt: 120,
+      });
+      streamDb.flushNow();
+      const snapshot = await loadAgentSessionSnapshot("s_leg", "leg", { streamDb });
+      const facts = toolFacts(snapshot.events);
+      expect(facts.args).toEqual({ file_path: "/tmp/a.md" });
+    } finally {
+      streamDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

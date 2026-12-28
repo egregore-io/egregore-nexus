@@ -2,6 +2,7 @@ import type { Client } from "@libsql/client";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { getGatewayStore } from "../store/client";
+import { gatewayChangeBus, type GatewayChangeBus } from "../store/changeBus";
 import { isTransientStorageError } from "../store/storageErrors";
 import { isLocalOperatorWebAuthMode, localOperatorCaller, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { currentBearer, issueBearerToken, revokeBearerToken } from "../identity/bearer";
@@ -22,6 +23,7 @@ export interface RecordingWorker {
 interface Credential { token: string; expiresAt: number; revoke(): Promise<void> }
 export interface RecordingManagerOptions {
   db?: () => Promise<Client> | Client;
+  changeBus?: GatewayChangeBus;
   env?: NodeJS.ProcessEnv;
   credential?: () => Promise<Credential>;
   createWorker?: (readOnly: boolean) => RecordingWorker;
@@ -56,16 +58,21 @@ export class RecordingManager implements RecordingReader {
   private starting?: Promise<void>;
   private stopping?: Promise<void>;
   private stopped = false;
-  private timer?: NodeJS.Timeout;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private unsubscribes: Array<() => void> = [];
   private chain: Promise<void> = Promise.resolve();
   private reconciling = false;
+  private reconcilePending = false;
   private release?: RecordingRootOwner;
   private failure: string | null = null;
   private readonly now: () => number;
   private readonly db: () => Promise<Client> | Client;
+  private readonly changeBus: GatewayChangeBus;
 
   constructor(private readonly config: RecordingConfig, readonly gateway: string, private readonly options: RecordingManagerOptions = {}) {
-    this.now = options.now ?? Date.now; this.db = options.db ?? getGatewayStore;
+    this.now = options.now ?? Date.now;
+    this.db = options.db ?? getGatewayStore;
+    this.changeBus = options.changeBus ?? gatewayChangeBus;
   }
 
   start(): Promise<void> {
@@ -77,13 +84,46 @@ export class RecordingManager implements RecordingReader {
       });
       if (this.stopped) return;
       this.release.assertHeld();
+      this.unsubscribes = [
+        this.changeBus.subscribe("runtimes", () => this.wake()),
+        this.changeBus.subscribe("runtime-snapshots", () => this.wake()),
+      ];
       await this.reconcile();
-      if (!this.stopped) this.timer = setInterval(() => { void this.reconcile(); }, this.options.intervalMs ?? 5_000);
     })();
   }
 
+  wake(): void {
+    if (this.stopped) return;
+    if (this.reconciling) {
+      this.reconcilePending = true;
+      return;
+    }
+    this.clearRetryTimer();
+    void this.reconcile();
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+
+  private scheduleRetry(delayMs: number): void {
+    if (this.stopped) return;
+    this.clearRetryTimer();
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      this.wake();
+    }, Math.max(1, delayMs));
+    this.retryTimer.unref?.();
+  }
+
   stop(): Promise<void> {
-    this.stopped = true; if (this.timer) clearInterval(this.timer);
+    this.stopped = true;
+    this.reconcilePending = false;
+    this.clearRetryTimer();
+    for (const unsubscribe of this.unsubscribes.splice(0)) unsubscribe();
     this.startupAbort.abort();
     if (this.stopping) return this.stopping;
     // Halt managed children immediately, even when an earlier start/status is
@@ -109,6 +149,12 @@ export class RecordingManager implements RecordingReader {
   private reconcile(): Promise<void> {
     if (this.reconciling) return this.chain;
     this.reconciling = true;
+    this.clearRetryTimer();
+    let nextDelayMs: number | undefined;
+    const noteNextDelay = (delayMs: number) => {
+      const bounded = Math.max(1, delayMs);
+      nextDelayMs = nextDelayMs === undefined ? bounded : Math.min(nextDelayMs, bounded);
+    };
     this.chain = this.chain.then(async () => {
       if (this.stopped) return;
       this.release?.assertHeld();
@@ -151,14 +197,37 @@ export class RecordingManager implements RecordingReader {
             this.acceptStatus(lane, lane.result);
             if (lane.terminal || lane.state === "backoff") await this.retire(lane);
           } catch (error) { await this.retire(lane); this.backoff(lane, fault(error)); }
+          if (lane.worker && lane.credential) {
+            noteNextDelay(lane.credential.expiresAt - 5 * 60_000 - this.now());
+          } else if (!lane.terminal && lane.retryAt > this.now()) {
+            noteNextDelay(lane.retryAt - this.now());
+          }
           continue;
         }
-        if (lane.terminal || lane.retryAt > this.now()) continue;
+        if (lane.terminal) continue;
+        if (lane.retryAt > this.now()) {
+          noteNextDelay(lane.retryAt - this.now());
+          continue;
+        }
         if ([...this.lanes.values()].filter(item => item.worker).length >= 32) { lane.state = "capacity"; lane.error = "recording_capacity_reached"; continue; }
         await this.launch(lane);
+        if (lane.worker && lane.credential) {
+          noteNextDelay(lane.credential.expiresAt - 5 * 60_000 - this.now());
+        } else if (!lane.terminal && lane.retryAt > this.now()) {
+          noteNextDelay(lane.retryAt - this.now());
+        }
       }
       if (!this.stopped) this.failure = null;
-    }).catch(error => { this.failure = fault(error); }).finally(() => { this.reconciling = false; });
+    }).catch(error => { this.failure = fault(error); }).finally(() => {
+      this.reconciling = false;
+      if (this.stopped) return;
+      if (this.reconcilePending) {
+        this.reconcilePending = false;
+        void this.reconcile();
+      } else if (nextDelayMs !== undefined) {
+        this.scheduleRetry(nextDelayMs);
+      }
+    });
     return this.chain;
   }
 

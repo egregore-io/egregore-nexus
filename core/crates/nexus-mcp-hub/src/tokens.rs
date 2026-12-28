@@ -649,6 +649,8 @@ mod tests {
                 client_key: Some(
                     "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
                 ),
+                tier: None,
+                tier_version: None,
             })
             .expect_err("stored sha256 digest must be rejected on tokens.issue");
         assert!(

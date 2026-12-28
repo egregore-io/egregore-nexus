@@ -461,7 +461,7 @@ fn plugin_init(
     instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
 ) -> String {
     let base_hint = format!(
-        "You are {} (session {}). Never sign messages as anyone else. If unsure, use the launch-pinned Nexus CLI to run `nexus whoami`. You are connected to the local Nexus bus. Plain final responses are observation-only and are never delivered to the sender. When an inbound <nexus-batch> explicitly requests a reply, use the Nexus bus skill exactly once to reply, DM, or post to the supplied destination, then finish locally. Do not send anything for traffic that does not request a response.",
+        "You are {} (session {}). Your identity is already bound; never sign messages as anyone else and do not run `nexus whoami`, `nexus register`, or inbox checks at startup. You are connected to the local Nexus bus. Plain final responses are observation-only and are never delivered to the sender. When an inbound <nexus-batch> explicitly requests a reply, use the Nexus bus skill exactly once to reply, DM, or post to the supplied destination, then finish locally. Do not send anything for traffic that does not request a response.",
         profile.nexus_name, profile.session_id.0
     );
     let hint = nexus_common::merge_standing_instructions_text(Some(&base_hint), instructions)

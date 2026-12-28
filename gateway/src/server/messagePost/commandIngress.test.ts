@@ -1,57 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { createClient, type Client } from "@libsql/client";
 
 import { sendViaCommandIngress } from "./commandIngress";
 import type { GatewayCallerIdentity } from "@server/api/http";
+import { DaemonIpcError } from "@server/daemon/ipc";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
-
-const DDL = `
-CREATE TABLE IF NOT EXISTS command_intents (
-  command_id        TEXT PRIMARY KEY,
-  kind              TEXT NOT NULL,
-  status            TEXT NOT NULL,
-  project           TEXT NOT NULL,
-  caller_name       TEXT NOT NULL,
-  caller_session_id TEXT,
-  caller_agent_id   TEXT,
-  caller_runtime_id TEXT,
-  caller_client_key TEXT,
-  caller_principal_id TEXT,
-  caller_kind       TEXT,
-  caller_tier       TEXT,
-  idempotency_key   TEXT,
-  request_json      TEXT NOT NULL,
-  result_json       TEXT,
-  error_json        TEXT,
-  attempts          INTEGER NOT NULL DEFAULT 0,
-  revision          INTEGER NOT NULL DEFAULT 1,
-  created_at        INTEGER NOT NULL,
-  claimed_at        INTEGER,
-  started_at        INTEGER,
-  lease_until       INTEGER,
-  completed_at      INTEGER
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_command_intents_idempotency_scope
-  ON command_intents(project, kind, COALESCE(caller_client_key, caller_session_id, caller_name), idempotency_key)
-  WHERE idempotency_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS command_intent_events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  project TEXT NOT NULL,
-  session_id TEXT,
-  command_id TEXT NOT NULL,
-  client_message_id TEXT,
-  state TEXT NOT NULL,
-  mode TEXT NOT NULL,
-  revision INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
-);
-`;
-
-async function makeDb(): Promise<Client> {
-  const db = createClient({ url: ":memory:" });
-  await db.executeMultiple(DDL);
-  return db;
-}
 
 const caller: GatewayCallerIdentity = {
   name: "Alex",
@@ -67,82 +19,72 @@ const req: SendRequest = {
   mention: ["bianca"],
 };
 
-async function complete(db: Client, commandId: string, result: unknown): Promise<void> {
-  await db.execute({
-    sql:
-      "UPDATE command_intents SET status = 'done', result_json = ?, completed_at = ? " +
-      "WHERE command_id = ?",
-    args: [JSON.stringify(result), 2_000, commandId],
-  });
-}
-
 describe("sendViaCommandIngress", () => {
-  it("inserts a message.post.send command intent and returns the daemon-written Ack", async () => {
-    const db = await makeDb();
+  it("submits a message.post.send command over daemon IPC and returns the daemon-written Ack", async () => {
+    const calls: Array<{ kind: string; request: unknown; caller: unknown; options: unknown }> = [];
 
     const ack = await sendViaCommandIngress(req, caller, {
-      db,
       genCommandId: () => "cmd_test_1",
       now: () => 1_000,
-      sleep: async () => {
-        await complete(db, "cmd_test_1", { messageId: "m_done", fanout: 2 });
+      daemonCommand: async (kind, request, ipcCaller, options) => {
+        calls.push({ kind, request, caller: ipcCaller, options });
+        return { messageId: "m_done", fanout: 2 };
       },
     });
 
     expect(ack).toEqual({ messageId: "m_done" });
 
-    const rows = await db.execute("SELECT * FROM command_intents");
-    expect(rows.rows).toHaveLength(1);
-    const row = rows.rows[0]!;
-    expect(row).toMatchObject({
-      command_id: "cmd_test_1",
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
       kind: "message.post.send",
-      status: "done",
-      project: "default",
-      caller_name: "Alex",
-      caller_session_id: "s_human",
-      caller_agent_id: null,
-      caller_runtime_id: "s_human",
-      caller_client_key: "ck_human",
-      caller_kind: "local.human",
-      caller_tier: "admin",
-      attempts: 0,
-      created_at: 1_000,
+      request: req,
+      caller: {
+        project: "default",
+        name: "Alex",
+        sessionId: "s_human",
+        runtimeId: "s_human",
+        clientKey: "ck_human",
+        kind: "human",
+        locality: "local",
+        tier: "admin",
+      },
+      options: {
+        commandId: "cmd_test_1",
+      },
     });
-    expect(JSON.parse(String(row.request_json))).toEqual(req);
+    expect(calls[0]?.caller).not.toHaveProperty("agentId");
   });
 
-  it("persists caller-provided idempotency keys on message post intents", async () => {
-    const db = await makeDb();
+  it("forwards caller-provided idempotency keys on message post intents", async () => {
+    const seen: Array<{ commandId?: string; idempotencyKey?: string }> = [];
 
     const ack = await sendViaCommandIngress(
       req,
       caller,
       {
-        db,
         genCommandId: () => "cmd_idempotent",
         now: () => 1_000,
-        sleep: async () => {
-          await complete(db, "cmd_idempotent", { messageId: "m_done", fanout: 1 });
+        daemonCommand: async (_kind, _request, _caller, options) => {
+          seen.push({ commandId: options.commandId, idempotencyKey: options.idempotencyKey });
+          return { messageId: "m_done", fanout: 1 };
         },
       },
       { idempotencyKey: "web:post:design:client-1" },
     );
 
     expect(ack).toEqual({ messageId: "m_done" });
-    const rows = await db.execute("SELECT * FROM command_intents");
-    expect(rows.rows[0]).toMatchObject({
-      command_id: "cmd_idempotent",
-      idempotency_key: "web:post:design:client-1",
-    });
+    expect(seen).toEqual([{
+      commandId: "cmd_idempotent",
+      idempotencyKey: "web:post:design:client-1",
+    }]);
   });
 
-  it("rejects whitespace-only message bodies before inserting command intents", async () => {
-    const db = await makeDb();
+  it("rejects whitespace-only message bodies before submitting command intents", async () => {
+    const daemonCommand = vi.fn();
 
     await expect(
       sendViaCommandIngress({ ...req, body: " \n\t " }, caller, {
-        db,
+        daemonCommand,
         genCommandId: () => "cmd_empty",
       }),
     ).rejects.toMatchObject({
@@ -150,60 +92,41 @@ describe("sendViaCommandIngress", () => {
       message: expect.stringContaining("body"),
     });
 
-    const rows = await db.execute("SELECT COUNT(*) AS count FROM command_intents");
-    expect(Number(rows.rows[0]!.count)).toBe(0);
+    expect(daemonCommand).not.toHaveBeenCalled();
   });
 
-  it("maps daemon error_json to GatewayError", async () => {
-    const db = await makeDb();
-
+  it("maps daemon IPC errors to GatewayError", async () => {
     await expect(
       sendViaCommandIngress(req, caller, {
-        db,
         genCommandId: () => "cmd_error",
         now: () => 1_000,
-        sleep: async () => {
-          await db.execute({
-            sql:
-              "UPDATE command_intents SET status = 'error', error_json = ? " +
-              "WHERE command_id = ?",
-            args: [
-              JSON.stringify({ code: -32602, message: "invalid target" }),
-              "cmd_error",
-            ],
-          });
+        daemonCommand: async () => {
+          throw new DaemonIpcError("invalid target", -32602);
         },
       }),
     ).rejects.toMatchObject({
-      code: -32602,
+      code: 400,
       message: "invalid target",
     });
   });
 
-  it("times out with a bounded poll loop", async () => {
-    const db = await makeDb();
-    let time = 0;
-
+  it("maps unavailable daemon IPC to 503 GatewayError", async () => {
     await expect(
       sendViaCommandIngress(req, caller, {
-        db,
-        genCommandId: () => "cmd_timeout",
-        timeoutMs: 50,
-        now: () => {
-          time += 100;
-          return time;
+        genCommandId: () => "cmd_unavailable",
+        daemonCommand: async () => {
+          throw new DaemonIpcError("Nexus daemon IPC endpoint is unavailable");
         },
-        sleep: vi.fn(async () => {}),
       }),
     ).rejects.toMatchObject({
-      code: 504,
-      message: expect.stringContaining("timed out"),
+      code: 503,
+      message: expect.stringContaining("unavailable"),
     });
   });
 
   it("requires durable human identity fields", async () => {
     await expect(
-      sendViaCommandIngress(req, { name: "Alex", project: "default" }, { db: await makeDb() }),
+      sendViaCommandIngress(req, { name: "Alex", project: "default" }, { daemonCommand: vi.fn() }),
     ).rejects.toMatchObject({
       code: 401,
       message: expect.stringContaining("logged-in human"),
@@ -215,7 +138,7 @@ describe("sendViaCommandIngress", () => {
       sendViaCommandIngress(
         req,
         { name: "Alex", project: "default", sessionId: "s_human" },
-        { db: await makeDb() },
+        { daemonCommand: vi.fn() },
       ),
     ).rejects.toMatchObject({
       code: 401,
@@ -224,7 +147,7 @@ describe("sendViaCommandIngress", () => {
   });
 
   it("accepts a gateway-bound external human principal without a native client key", async () => {
-    const db = await makeDb();
+    const calls: Array<{ caller: unknown }> = [];
     const external: GatewayCallerIdentity = {
       name: "outside-user",
       project: "default",
@@ -238,24 +161,21 @@ describe("sendViaCommandIngress", () => {
     };
 
     await expect(sendViaCommandIngress(req, external, {
-      db,
       genCommandId: () => "cmd_external_transport",
       now: () => 1_000,
-      sleep: async () => {
-        await complete(db, "cmd_external_transport", { messageId: "m_external", fanout: 1 });
+      daemonCommand: async (_kind, _request, ipcCaller) => {
+        calls.push({ caller: ipcCaller });
+        return { messageId: "m_external", fanout: 1 };
       },
     })).resolves.toEqual({ messageId: "m_external" });
 
-    const row = (await db.execute(
-      "SELECT caller_session_id, caller_client_key, caller_principal_id, caller_kind " +
-      "FROM command_intents WHERE command_id = 'cmd_external_transport'",
-    )).rows[0];
-    expect(row).toMatchObject({
-      caller_session_id: "transport:telegram",
-      caller_client_key: null,
-      caller_principal_id: "x_outside",
-      caller_kind: "external.human",
+    expect(calls[0]?.caller).toMatchObject({
+      sessionId: "transport:telegram",
+      principalId: "x_outside",
+      kind: "human",
+      locality: "external",
     });
+    expect(calls[0]?.caller).not.toHaveProperty("clientKey");
   });
 
   it.each([
@@ -270,7 +190,7 @@ describe("sendViaCommandIngress", () => {
     ["wrong tier", { tier: Tier.Admin }],
     ["mismatched runtime", { runtimeId: "transport:other" }],
   ])("rejects a client-key-less %s before command mutation", async (_label, changed) => {
-    const db = await makeDb();
+    const daemonCommand = vi.fn();
     const external: GatewayCallerIdentity = {
       name: "outside-user",
       project: "default",
@@ -284,8 +204,7 @@ describe("sendViaCommandIngress", () => {
       ...changed,
     };
 
-    await expect(sendViaCommandIngress(req, external, { db })).rejects.toMatchObject({ code: 401 });
-    const rows = await db.execute("SELECT COUNT(*) AS count FROM command_intents");
-    expect(Number(rows.rows[0]!.count)).toBe(0);
+    await expect(sendViaCommandIngress(req, external, { daemonCommand })).rejects.toMatchObject({ code: 401 });
+    expect(daemonCommand).not.toHaveBeenCalled();
   });
 });

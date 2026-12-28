@@ -44,9 +44,17 @@ export function handleSessionEvents(
   const legacyAfterId = url.searchParams.has("afterId")
     ? (url.searchParams.get("afterId") ?? "")
     : undefined;
+  const previewParam = url.searchParams.get("preview");
+  const liveTextPreview =
+    view === "agui"
+    && replay !== "retained"
+    && (previewParam === "1" || previewParam === "true");
+  const requestedAgentId = url.searchParams.get("agentId")?.trim() || undefined;
   const fanout = deps.fanout ?? sessionFanout;
   const text = new TextEncoder();
-  const agui = view === "agui" ? new AguiSessionView(sessionId) : undefined;
+  const agui = view === "agui"
+    ? new AguiSessionView(sessionId, { liveTextPreview, agentId: requestedAgentId })
+    : undefined;
   const encoder = view === "agui" ? new EventEncoder() : undefined;
   const heartbeatIntervalMs = Math.max(1, deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS);
   let subscription: { close(): void; pause?(): void; resume?(): void } | undefined;
@@ -84,6 +92,7 @@ export function handleSessionEvents(
         view,
         after,
         legacyAfterId,
+        liveTextPreview,
         onFrame(frame: SessionFanoutFrame) {
           if (closed) return false;
           if (view === "nexus") {
@@ -101,6 +110,10 @@ export function handleSessionEvents(
                 epoch: projected!.epoch,
               })
             ));
+            for (const ephemeral of projected?.ephemeralEvents ?? []) {
+              // Strictly ephemeral preview events carry ZERO cursor, epoch, or streamEventId.
+              encoded.push(encoder!.encodeSSE(ephemeral));
+            }
             // Preserve one stream chunk per semantic fanout cursor. The WebSocket relay can then
             // accept or reject the complete projection group without advancing partway through it.
             if (encoded.length > 0) enqueue(text.encode(encoded.join("")));

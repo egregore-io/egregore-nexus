@@ -44,6 +44,7 @@ import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "./
 import { startGatewayHookService, stopGatewayHookService } from "../hooks/service";
 import { getGatewayHotCache, stopGatewayHotCache } from "../recording/hotCacheRuntime";
 import { closeGatewayStore, getGatewayStore } from "../store/client";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { sessionFanout, type SessionFanoutFrame } from "../stream/sessionFanout";
 
 const dispatchers: HeadlessGatewayDispatchers = {
@@ -77,10 +78,9 @@ describe("actual headless production outbound-policy startup", () => {
       acl: { agents: ["a_bootstrap"], eventKinds: ["text"] },
     }] }));
     const db = await getGatewayStore();
-    await db.execute("INSERT INTO identities VALUES ('a_bootstrap','bootstrap',NULL,'agent','agent','{}',1)");
-    await db.execute(`INSERT INTO runtime_descriptors
-      (runtime_id,agent_id,session_id,harness,mode,backend,status,updated_at)
-      VALUES ('r_bootstrap','a_bootstrap','s_bootstrap','codex','pty','native','online',1)`);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_bootstrap", name: "bootstrap", role: "agent", tier: "agent" });
+    await seedTestRuntime(db, { runtimeId: "r_bootstrap", agentId: "a_bootstrap", sessionId: "s_bootstrap", harness: "codex", mode: "pty", backend: "native", status: "online" });
     const server = await createHeadlessGatewayServer(dispatchers);
     const frames: SessionFanoutFrame[] = [];
     const sub = sessionFanout.subscribe("s_bootstrap", { view: "nexus", onFrame(frame) { frames.push(frame); } });
@@ -99,7 +99,7 @@ describe("actual headless production outbound-policy startup", () => {
       expect(frames).toHaveLength(1);
       expect(frames[0]).toMatchObject({ lane: "agent", epoch: "bootstrap-boot", id: 1, event: { sessionId: "s_bootstrap", kind: "hook_blocked" } });
       expect(JSON.stringify(frames)).not.toContain("bootstrap-secret");
-      const audit = await db.execute("SELECT hook_id, verdict, lane_key FROM hook_verdicts");
+      const audit = await db.execute("SELECT hook_id, verdict, lane_key FROM gateway_hook_verdicts");
       expect(audit.rows).toHaveLength(1);
       expect(audit.rows[0]).toMatchObject({ hook_id: "bootstrap-dlp", verdict: "block", lane_key: 'gate:["a_bootstrap","s_bootstrap"]' });
       expect((await (await startGatewayHookService()).audit(10, false)).verdicts).toHaveLength(1);

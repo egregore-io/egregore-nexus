@@ -1,8 +1,8 @@
 [
   { "name": "pact-recorder", "repo": "egregore-io/nexus-pact-recorder", "package": "@egregore/nexus-pact-recorder", "distribution": "optional", "commit": "b0e77be73d637599fd9bbb31b6380dbe76bd8ed0" },
-  { "name": "accounts", "repo": "egregore-io/nexus-accounts", "package": "@egregore/nexus-accounts", "distribution": "optional", "commit": null },
-  { "name": "identities", "repo": "egregore-io/agent-identities", "package": "@egregore/nexus-identities", "distribution": "bundled", "commit": null },
+  { "name": "accounts", "repo": "egregore-io/nexus-accounts", "package": "@egregore/nexus-accounts", "distribution": "optional", "commit": "6ee5460ec7e5c6ca1215cc472bc0f38a4861f072" },
+  { "name": "identities", "repo": "egregore-io/agent-identities", "package": "@egregore/nexus-identities", "distribution": "bundled", "commit": "c93fa536f8784b82ba9bedd88cf5dfd05cc2a420" },
   { "name": "mcp-hub", "repo": "egregore-io/nexus-mcp-hub", "package": "@egregore/nexus-mcp-hub", "distribution": "bundled", "commit": null },
-  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": null },
+  { "name": "proxy", "repo": "egregore-io/nexus-proxy", "package": "@egregore/nexus-proxy", "distribution": "bundled", "commit": "8bf52bbd61399da1c75ee8c4ce0b9a43f1e19d40" },
   { "name": "pact-memory", "repo": "egregore-io/pact-vector-search", "package": "pact-memory-mcp", "distribution": "optional", "commit": null }
 ]

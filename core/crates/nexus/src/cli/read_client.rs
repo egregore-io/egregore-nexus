@@ -18,7 +18,8 @@ use nexus_contracts::{
     AgentShowRequest, AgentShowResponse, AgentSummary, Caller, ContractError, DaemonIpcCall,
     DaemonIpcCaller, DaemonIpcRequest, HarnessId, HeartbeatResponse, HistoryRequest,
     HistoryResponse, IdentityPort, Kind, Locality, MemberListRequest, MemberListResponse,
-    MemberSummary, Message, MessageId, Presence, RegisterRequest, RegisterResponse, SearchPort,
+    LocalNameMatch, LocalNameMatches, MemberSummary, NameKind, NameResolution, ResolveRequest,
+    ResolveSubject, Message, MessageId, Presence, RegisterRequest, RegisterResponse, SearchPort,
     SearchRequest, SearchResponse, SessionId, Source, SourceListResponse, SourceRef, SpawnRequest,
     StatusRequest, StatusResponse, ThreadListResponse, ThreadMembersRequest, ThreadSummary, Tier,
     TopicListResponse, TopicSummary, Whoami, DAEMON_IPC_PROTOCOL_VERSION,
@@ -251,10 +252,11 @@ impl ReadClient {
         &self,
         req: nexus_contracts::ProxyStatusRequest,
     ) -> Result<nexus_contracts::ProxyPluginStatus, ContractError> {
-        if req.plugin_id != "egregore.proxy" {
+        if req.plugin_id != "egregore.proxy" && req.plugin_id != "egregore.proxy.generic" {
             return Err(ContractError {
                 code: codes::INVALID_PARAMS,
-                message: "unsupported plugin id; expected egregore.proxy".into(),
+                message: "unsupported plugin id; expected egregore.proxy or egregore.proxy.generic"
+                    .into(),
             });
         }
         let ReadClientBackend::Daemon(home) = &self.backend else {
@@ -324,6 +326,40 @@ impl ReadClient {
                 message: format!("caller not registered: {}", self.caller.name),
             }),
         }
+    }
+
+    /// The caller's durable identity as the daemon has verified it.
+    pub async fn caller_identity(&self) -> Result<LocalNameMatch, ContractError> {
+        if !matches!(self.backend, ReadClientBackend::Daemon(_)) {
+            return Err(name_resolution_unavailable());
+        }
+        let request = ResolveRequest {
+            subject: Some(ResolveSubject::Caller),
+            ..Default::default()
+        };
+        let found: LocalNameMatches = self.daemon_query("identities.resolve", &request).await?;
+        found.matches.into_iter().next().ok_or_else(|| ContractError {
+            code: codes::NOT_FOUND,
+            message: "the caller has no durable identity".into(),
+        })
+    }
+
+    /// Resolve a name on this and on linked computers through the running Gateway.
+    pub async fn resolve_name(
+        &self,
+        name: &str,
+        kind: Option<NameKind>,
+    ) -> Result<NameResolution, ContractError> {
+        let ReadClientBackend::Daemon(home) = &self.backend else {
+            return Err(name_resolution_unavailable());
+        };
+        let auth = self.gateway_local_auth_for().ok_or_else(|| ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "resolve requires a registered agent or the local operator".into(),
+        })?;
+        GatewayReadClient::discover(home)?
+            .resolve_name(&auth, name, kind)
+            .await
     }
 
     /// List the global member directory, optionally filtered by project metadata, using the same
@@ -754,6 +790,8 @@ impl ReadClient {
             backend,
             auto_reply: None,
             launch_config: None,
+            model: None,
+            effort: None,
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,
@@ -840,9 +878,11 @@ impl ReadClient {
     /// Search scoped to the resolved caller.
     pub async fn search(&self, req: SearchRequest) -> Result<SearchResponse, ContractError> {
         if let ReadClientBackend::Daemon(home) = &self.backend {
-            return GatewayReadClient::discover(home)?
-                .search(&self.caller.name, req)
-                .await;
+            let gateway = GatewayReadClient::discover(home)?;
+            if let Some(auth) = self.gateway_auth_for_read(&gateway) {
+                return gateway.search_as(&auth, req).await;
+            }
+            return gateway.search(&self.caller.name, req).await;
         }
         let caller = self.caller().await?;
         nexus_search::Search::new(self.store().clone(), Arc::new(NoIdentity))
@@ -853,9 +893,11 @@ impl ReadClient {
     /// Chronological history scoped to the resolved caller.
     pub async fn history(&self, req: HistoryRequest) -> Result<HistoryResponse, ContractError> {
         if let ReadClientBackend::Daemon(home) = &self.backend {
-            return GatewayReadClient::discover(home)?
-                .history(&self.caller.name, req)
-                .await;
+            let gateway = GatewayReadClient::discover(home)?;
+            if let Some(auth) = self.gateway_auth_for_read(&gateway) {
+                return gateway.history_as(&auth, req).await;
+            }
+            return gateway.history(&self.caller.name, req).await;
         }
         let caller = self.caller().await?;
         nexus_search::Search::new(self.store().clone(), Arc::new(NoIdentity))
@@ -869,9 +911,11 @@ impl ReadClient {
     /// messages. It intentionally mirrors the gateway REST `GET /api/v1/messages/:id` read view.
     pub async fn message(&self, id: &str) -> Result<Message, ContractError> {
         if let ReadClientBackend::Daemon(home) = &self.backend {
-            return GatewayReadClient::discover(home)?
-                .message(&self.caller.name, id)
-                .await;
+            let gateway = GatewayReadClient::discover(home)?;
+            if let Some(auth) = self.gateway_auth_for_read(&gateway) {
+                return gateway.message_as(&auth, id).await;
+            }
+            return gateway.message(&self.caller.name, id).await;
         }
         let caller = self.caller().await?;
         Messages::new(self.store())
@@ -882,6 +926,14 @@ impl ReadClient {
                 code: codes::NOT_FOUND,
                 message: format!("message:{id}"),
             })
+    }
+
+    fn gateway_auth_for_read(&self, gateway: &GatewayReadClient) -> Option<GatewayLocalAuth> {
+        let auth = self.gateway_local_auth_for()?;
+        if matches!(auth, GatewayLocalAuth::LocalOperator) && gateway.has_bearer_token() {
+            return None;
+        }
+        Some(auth)
     }
 
     fn gateway_local_auth_for(&self) -> Option<GatewayLocalAuth> {
@@ -1548,6 +1600,13 @@ pub(crate) fn ambient_daemon_ipc_caller() -> Result<DaemonIpcCaller, ContractErr
     Ok(ReadCaller::from_env()?.to_ipc())
 }
 
+fn name_resolution_unavailable() -> ContractError {
+    ContractError {
+        code: codes::INVALID_PARAMS,
+        message: "name resolution requires the running Nexus".into(),
+    }
+}
+
 fn tier_from_store(value: &str) -> Tier {
     Tier::from_stored(value)
 }
@@ -1580,14 +1639,21 @@ fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>
         disabled: row.disabled_at.is_some(),
         auto_reply,
         default_mode: nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref()),
+        proxy_enabled: nexus_store::repos::parse_agent_proxy_enabled(row.metadata_json.as_deref()),
         active_runtime: active_runtime.map(runtime_summary_from_row),
     }
 }
 
 fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
     let presence = runtime_presence(row.presence.as_deref(), row.active);
-    let account_login_handle = if row.active && row.stopped_at.is_none() && presence != Presence::Offline {
+    let login_allowed = row.active && row.stopped_at.is_none() && presence != Presence::Offline;
+    let account_login_handle = if login_allowed {
         row.account_login_handle
+    } else {
+        None
+    };
+    let account_login_name = if login_allowed {
+        row.account_login_name.or_else(|| account_login_handle.clone())
     } else {
         None
     };
@@ -1608,6 +1674,7 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         turn_active: None,
         background_tasks: None,
         account_login_handle,
+        account_login_name,
     }
 }
 

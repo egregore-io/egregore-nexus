@@ -27,7 +27,7 @@ fn env_lock() -> &'static Mutex<()> {
 
 fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "nexus-t1865-{label}-{}",
+        "nexus-codex-home-{label}-{}",
         uuid::Uuid::new_v4().simple()
     ));
     std::fs::create_dir_all(&dir).expect("create temp dir");
@@ -570,7 +570,7 @@ async fn boot_migration_is_idempotent_preserves_old_dirs_and_null_re_resolves() 
     assert_eq!(migrated_second, 0);
 
     // A NULL row (row_b) re-resolves cleanly to the exact same single home across launches.
-    let r1 = resolve_and_prepare_single_codex_home(
+    let first_home = resolve_and_prepare_single_codex_home(
         &nexus_home,
         Some("s_mig_b"),
         row_b.codex_home.as_deref(),
@@ -578,19 +578,19 @@ async fn boot_migration_is_idempotent_preserves_old_dirs_and_null_re_resolves() 
         &[],
     )
     .unwrap();
-    let r2 = resolve_and_prepare_single_codex_home(
+    let second_home = resolve_and_prepare_single_codex_home(
         &nexus_home,
         Some("s_mig_b"),
-        Some(&r1.codex_home),
+        Some(&first_home.codex_home),
         Some(&host_codex),
         &[],
     )
     .unwrap();
     assert_eq!(
-        r1.codex_home,
+        first_home.codex_home,
         nexus_home.join("codex-sessions/s_mig_b/codex-home")
     );
-    assert_eq!(r2.codex_home, r1.codex_home);
+    assert_eq!(second_home.codex_home, first_home.codex_home);
 
     let _ = std::fs::remove_dir_all(&root);
 }

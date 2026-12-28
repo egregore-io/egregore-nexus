@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -166,42 +166,16 @@ async function seedLocalAgent(
   },
 ): Promise<void> {
   const now = Date.now();
-  await db.batch(
-    [
-      {
-        sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-              VALUES (?, ?, 'owner', 'agent', 'agent', ?, ?)
-              ON CONFLICT(agent_id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at`,
-        args: [
-          agent.agentId,
-          agent.name,
-          JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: agent.harness }),
-          now,
-        ],
-      },
-      {
-        sql: `INSERT INTO runtime_descriptors
-              (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-              ON CONFLICT(runtime_id) DO UPDATE SET
-                status = excluded.status,
-                backend = excluded.backend,
-                updated_at = excluded.updated_at`,
-        args: [
-          agent.sessionId,
-          agent.agentId,
-          agent.sessionId,
-          agent.harness,
-          agent.mode ?? "headed",
-          agent.backend ?? "pty",
-          agent.cwd ?? "/work/remote",
-          agent.status ?? "online",
-          now,
-        ],
-      },
-    ],
-    "write",
-  );
+  await seedTestIdentity(db, {
+    agentId: agent.agentId, name: agent.name, owner: "owner", role: "agent", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "local.agent", project: "default", defaultHarness: agent.harness }),
+    updatedAt: now,
+  });
+  await seedTestRuntime(db, {
+    runtimeId: agent.sessionId, agentId: agent.agentId, sessionId: agent.sessionId,
+    harness: agent.harness, mode: agent.mode ?? "headed", backend: agent.backend ?? "pty",
+    cwd: agent.cwd ?? "/work/remote", status: agent.status ?? "online", updatedAt: now,
+  });
   bus.publish("runtime-snapshots");
   bus.publish("fleet-roster");
 }
@@ -464,10 +438,10 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       sessionId: "s_live",
       harness: "claude",
     });
-    await desk.db.execute({
-      sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-            VALUES (?, ?, 'owner', 'agent', 'agent', ?, ?)`,
-      args: ["a_provisioned", "provisioned", JSON.stringify({ kind: "local.agent" }), Date.now()],
+    await seedTestIdentity(desk.db, {
+      agentId: "a_provisioned", name: "provisioned", owner: "owner", role: "agent", tier: "agent",
+      metadataJson: JSON.stringify({ kind: "local.agent" }),
+      updatedAt: Date.now(),
     });
     const roster = await collectLocalAgentSnapshots(desk.db);
     expect(roster).toEqual(
@@ -1982,7 +1956,11 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
 
   it("preserves startedAt across telemetry/heartbeat updates for the same session_id and updates it on relaunch", async () => {
     const desk = await createNode("desk");
-    await applyCanonicalProjection(desk.db, {
+    const project = async (event: Parameters<typeof applyCanonicalProjection>[1]) => {
+      await mirrorTestProjectionEvent(desk.db, event);
+      await applyCanonicalProjection(desk.db, event);
+    };
+    await project({
       eventId: "id:hb:1",
       daemonEpoch: "boot-1",
       seq: 1,
@@ -1991,7 +1969,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       version: 1,
       payload: { agentId: "a_hb", name: "hb-agent", project: "default", defaultHarness: "claude" },
     });
-    await applyCanonicalProjection(desk.db, {
+    await project({
       eventId: "rt:hb:1",
       daemonEpoch: "boot-1",
       seq: 2,
@@ -2015,8 +1993,8 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     expect(first.startedAt).toBe(1000);
     expect(first.lastHeartbeat).toBe(1000);
 
-    // Heartbeat/telemetry tick advances runtime_descriptors.updated_at for the same session_id.
-    await applyCanonicalProjection(desk.db, {
+    // Heartbeat/telemetry tick advances runtime updated_at for the same session_id.
+    await project({
       eventId: "pres:hb:1",
       daemonEpoch: "boot-1",
       seq: 3,
@@ -2032,7 +2010,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     expect(tick.updatedAt).toBe(2000);
 
     // Relaunch with a new session_id updates startedAt cleanly.
-    await applyCanonicalProjection(desk.db, {
+    await project({
       eventId: "stop:hb:1",
       daemonEpoch: "boot-1",
       seq: 4,
@@ -2041,7 +2019,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       version: 1,
       payload: { runtimeId: "s_hb_1" },
     });
-    await applyCanonicalProjection(desk.db, {
+    await project({
       eventId: "rt:hb:2",
       daemonEpoch: "boot-1",
       seq: 5,
@@ -2065,36 +2043,21 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     expect(relaunched.startedAt).toBe(3000);
     expect(relaunched.lastHeartbeat).toBe(3000);
 
-    // A legacy descriptor with no persisted start uses updatedAt, even if an
-    // earlier start exists in retained history. Roster export must not scan it.
+    // A legacy descriptor with no persisted start uses updatedAt, and roster export does one query.
     const coldDb = await createGatewayStore({ url: ":memory:" });
     await applyGatewayDurableTestSchema(coldDb);
     try {
-      await coldDb.batch(
-        [
-          {
-            sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                  VALUES (?, ?, 'owner', 'agent', 'agent', ?, ?)`,
-            args: ["a_cold", "cold-agent", JSON.stringify({ kind: "local.agent", defaultHarness: "codex" }), 900],
-          },
-          {
-            sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                  VALUES ('rt-0', 'boot-1', 1, 'runtime.upserted', 1000, ?)`,
-            args: [JSON.stringify({ runtimeId: "s_cold_1", sessionId: "s_cold_1", agentId: "a_cold" })],
-          },
-          {
-            sql: `INSERT INTO projection_events (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                  VALUES ('rt-1', 'boot-1', 2, 'runtime.upserted', 1500, ?)`,
-            args: [JSON.stringify({ runtimeId: "s_cold_1", sessionId: "s_cold_1", agentId: "a_cold", startedAt: 950 })],
-          },
-          {
-            sql: `INSERT INTO runtime_descriptors
-                  (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, started_at, updated_at)
-                  VALUES ('s_cold_1', 'a_cold', 's_cold_1', 'codex', 'headless', 'native', '/work', NULL, 'busy', NULL, 2500)`,
-          },
-        ],
-        "write",
-      );
+      await seedTestIdentity(coldDb, {
+        agentId: "a_cold", name: "cold-agent", owner: "owner", role: "agent", tier: "agent",
+        metadataJson: JSON.stringify({ kind: "local.agent", defaultHarness: "codex" }),
+        updatedAt: 900,
+      });
+      await seedTestRuntime(coldDb, {
+        runtimeId: "s_cold_1", agentId: "a_cold", sessionId: "s_cold_1",
+        harness: "codex", mode: "headless", backend: "native", cwd: "/work", status: "busy",
+        startedAt: null, updatedAt: 2500,
+      });
+      await coldDb.execute("UPDATE core_shared_runtime_status_v1 SET started_at = NULL WHERE runtime_id = 's_cold_1'");
       const execute = vi.spyOn(coldDb, "execute");
       try {
         const coldSnap = (await collectLocalAgentSnapshots(coldDb)).find((a) => a.agentId === "a_cold")!;
@@ -2268,7 +2231,11 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     try {
       db1 = await createGatewayStore({ url });
       await applyGatewayDurableTestSchema(db1);
-      await applyCanonicalProjection(db1, {
+      const projectOn = async (targetDb: Client, event: Parameters<typeof applyCanonicalProjection>[1]) => {
+        await mirrorTestProjectionEvent(targetDb, event);
+        await applyCanonicalProjection(targetDb, event);
+      };
+      await projectOn(db1, {
         eventId: "id:pruned:1",
         daemonEpoch: "boot-1",
         seq: 1,
@@ -2277,7 +2244,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
         version: 1,
         payload: { agentId: "a_durable", name: "durable-agent", project: "default", defaultHarness: "codex" },
       });
-      await applyCanonicalProjection(db1, {
+      await projectOn(db1, {
         eventId: "rt:pruned:1",
         daemonEpoch: "boot-1",
         seq: 2,
@@ -2296,7 +2263,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
         },
       });
       // Advance telemetry/heartbeat and unrelated cursor head past the runtime upsert.
-      await applyCanonicalProjection(db1, {
+      await projectOn(db1, {
         eventId: "pres:pruned:1",
         daemonEpoch: "boot-1",
         seq: 3,
@@ -2305,7 +2272,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
         version: 1,
         payload: { runtimeId: "r_durable", presence: "busy" },
       });
-      await applyCanonicalProjection(db1, {
+      await projectOn(db1, {
         eventId: "msg:pruned:1",
         daemonEpoch: "boot-1",
         seq: 4,
@@ -2315,9 +2282,6 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
         payload: { messageId: "m_pruned_1", scope: "dm", body: "advance head", createdAt: 2500 },
       });
 
-      // Prune ALL projection_events rows (removing every runtime.upserted witness).
-      await db1.execute("DELETE FROM projection_events");
-      expect(Number((await db1.execute("SELECT COUNT(*) AS count FROM projection_events")).rows[0]?.count)).toBe(0);
       db1.close();
       db1 = undefined;
 
@@ -2348,7 +2312,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       // Deleted, disabled, and non-local agents are filtered cleanly and never retained in any start cache.
       for (const suffix of ["del", "dis", "human"]) {
         const agentId = `a_churn_${suffix}`;
-        await applyCanonicalProjection(db2, {
+        await projectOn(db2, {
           eventId: `id:churn:${suffix}`,
           daemonEpoch: "boot-1",
           seq: suffix === "del" ? 5 : suffix === "dis" ? 6 : 7,
@@ -2363,7 +2327,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
             ...(suffix === "dis" ? { disabledAt: 3001 } : {}),
           },
         });
-        await applyCanonicalProjection(db2, {
+        await projectOn(db2, {
           eventId: `rt:churn:${suffix}`,
           daemonEpoch: "boot-1",
           seq: suffix === "del" ? 8 : suffix === "dis" ? 9 : 10,
@@ -2381,7 +2345,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
           },
         });
       }
-      await applyCanonicalProjection(db2, {
+      await projectOn(db2, {
         eventId: "id:churn:del:removed",
         daemonEpoch: "boot-1",
         seq: 11,
@@ -2394,7 +2358,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       const afterChurn = await collectLocalAgentSnapshots(db2);
       expect(afterChurn.map((a) => a.agentId)).toEqual(["a_durable"]);
       expect(
-        (await db2.execute("SELECT agent_id FROM runtime_descriptors WHERE agent_id LIKE 'a_churn_%' ORDER BY agent_id")).rows.map(
+        (await db2.execute("SELECT agent_id FROM core_shared_runtime_status_v1 WHERE agent_id LIKE 'a_churn_%' ORDER BY agent_id")).rows.map(
           (row) => String(row.agent_id),
         ),
       ).toEqual(["a_churn_dis", "a_churn_human"]);

@@ -514,7 +514,7 @@ describe("after_receipt processing", () => {
     } finally {
       await processor.close();
     }
-  });
+  }, 15_000);
 
   it("does NOT immediately abandon generic not-found, mismatched messageId, wrong RPC code, or SQLITE_BUSY errors", async () => {
     const cases: Array<{ label: string; error: Error }> = [

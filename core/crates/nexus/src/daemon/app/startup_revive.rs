@@ -1291,6 +1291,29 @@ impl AppState {
             .and_then(|p| p.candidates.into_iter().find(|c| c.runtime_id == rid))
     }
 
+    /// Returns true when the persisted startup-revive candidate for `row` is in `Failed`,
+    /// `Backoff`, or `Capped` state so an explicit direct message can trigger a fresh wake.
+    pub(super) async fn is_startup_revive_failed_or_backoff(&self, row: &SessionRow) -> bool {
+        let Some(state) = self.ds().startup_revive_state().await.ok().flatten() else {
+            return false;
+        };
+        let Some(cand) = state
+            .candidates
+            .into_iter()
+            .find(|c| c.runtime_id == row.session_id.0)
+        else {
+            return false;
+        };
+        cand.state == CState::Failed
+            || cand.supervision.as_ref().is_some_and(|s| {
+                matches!(
+                    s.report.state,
+                    nexus_contracts::RuntimeSupervisionState::Backoff
+                        | nexus_contracts::RuntimeSupervisionState::Capped
+                ) || s.report.next_retry_at_ms.is_some()
+            })
+    }
+
     async fn run_one_revive_attempt(
         &self,
         epoch: &str,
@@ -1537,22 +1560,51 @@ impl AppState {
         };
         self.project_supervision(rid, aid, report).await;
 
+        let agent_name = row.display_name();
+        let max_attempts = self.startup_revive.max_attempts;
+        let attempt_started = std::time::Instant::now();
+        tracing::info!(
+            target: nexus_common::STRUCTURED_EVENT_TARGET,
+            event = "agent.resume.start",
+            agent = %agent_name,
+            agent_id = %aid,
+            session_id = %rid,
+            trigger = "startup",
+            attempt = attempts,
+            max_attempts = max_attempts,
+            "agent resume attempt started"
+        );
+
         let mut plan = plan;
+        let tools_started = std::time::Instant::now();
         let pre_issued_token = match self.prepare_revive_mcp_hub(&mut plan).await {
             Ok(tok) => tok,
             Err(error) => {
+                let tools_check_ms = tools_started.elapsed().as_millis() as u64;
                 self.startup_revive.mark_failed(rid, attempt_id);
                 tracing::warn!(
-                    target: "nexus::revive",
-                    runtime_id = %rid,
-                    attempts,
-                    error = %error,
-                    "startup_revive MCP hub token issuance failed"
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.resume.failed",
+                    agent = %agent_name,
+                    agent_id = %aid,
+                    session_id = %rid,
+                    trigger = "startup",
+                    attempt = attempts,
+                    max_attempts = max_attempts,
+                    tools_check_ms = tools_check_ms,
+                    program_start_ms = 0_u64,
+                    chat_load_ms = 0_u64,
+                    total_ms = attempt_started.elapsed().as_millis() as u64,
+                    reason = "mcp_hub_issue_failed",
+                    detail = %error,
+                    "agent resume attempt failed during MCP hub token issuance"
                 );
                 return AttemptStep::Retry(attempts, "mcp_hub_issue_failed", cancel);
             }
         };
+        let tools_check_ms = tools_started.elapsed().as_millis() as u64;
         let to = self.revive_attempt_timeout_for_plan(&plan);
+        let spawn_started = std::time::Instant::now();
         let unpublished = match tokio::select! {
             biased;
             _ = sd.cancelled() => {
@@ -1619,21 +1671,51 @@ impl AppState {
             }
             Ok(Err(super::revive_headed::SpawnRuntimeError::Other(err))) => {
                 self.startup_revive.mark_failed(rid, attempt_id);
+                let spawn_ms = spawn_started.elapsed().as_millis() as u64;
                 tracing::warn!(
-                    target: "nexus::revive",
-                    runtime_id = %rid,
-                    attempts,
-                    error = %err,
-                    "startup_revive spawn_unpublished_runtime failed"
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.resume.failed",
+                    agent = %agent_name,
+                    agent_id = %aid,
+                    session_id = %rid,
+                    trigger = "startup",
+                    attempt = attempts,
+                    max_attempts = max_attempts,
+                    tools_check_ms = tools_check_ms,
+                    program_start_ms = spawn_ms,
+                    chat_load_ms = spawn_ms,
+                    total_ms = attempt_started.elapsed().as_millis() as u64,
+                    reason = "spawn_failed",
+                    detail = %err,
+                    "agent resume attempt failed"
                 );
                 return AttemptStep::Retry(attempts, "spawn_failed", cancel);
             }
             Err(_) => {
                 self.revoke_mcp_hub_token(pre_issued_token.as_deref()).await;
                 self.startup_revive.mark_failed(rid, attempt_id);
+                let spawn_ms = spawn_started.elapsed().as_millis() as u64;
+                tracing::warn!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.resume.failed",
+                    agent = %agent_name,
+                    agent_id = %aid,
+                    session_id = %rid,
+                    trigger = "startup",
+                    attempt = attempts,
+                    max_attempts = max_attempts,
+                    tools_check_ms = tools_check_ms,
+                    program_start_ms = spawn_ms,
+                    chat_load_ms = spawn_ms,
+                    total_ms = attempt_started.elapsed().as_millis() as u64,
+                    timeout_ms = to.as_millis() as u64,
+                    reason = "attempt_timeout",
+                    "agent resume attempt timed out"
+                );
                 return AttemptStep::Retry(attempts, "attempt_timeout", cancel);
             }
         };
+        let chat_load_ms = spawn_started.elapsed().as_millis() as u64;
         let Some(lease) = self.lock_cand(aid, rid).await else {
             unpublished.dispose_loser().await;
             return AttemptStep::Done;
@@ -1683,6 +1765,21 @@ impl AppState {
                     return AttemptStep::Retry(attempts, "bind_failed", cancel);
                 }
                 drop(lease);
+                tracing::info!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.resume.ok",
+                    agent = %agent_name,
+                    agent_id = %aid,
+                    session_id = %rid,
+                    trigger = "startup",
+                    attempt = attempts,
+                    max_attempts = max_attempts,
+                    tools_check_ms = tools_check_ms,
+                    program_start_ms = chat_load_ms,
+                    chat_load_ms = chat_load_ms,
+                    total_ms = attempt_started.elapsed().as_millis() as u64,
+                    "agent resume attempt succeeded"
+                );
                 (fallback_reason, witness)
             }
             Err(BindFailure::Loser(loser, loss)) => {
@@ -2228,6 +2325,23 @@ impl AppState {
             Some(reason),
         )
         .await;
+        let next_retry_at_ms = self
+            .load_cand(epoch, rid)
+            .await
+            .and_then(|c| c.supervision.and_then(|s| s.report.next_retry_at_ms));
+        tracing::warn!(
+            target: nexus_common::STRUCTURED_EVENT_TARGET,
+            event = "agent.resume.failed",
+            agent_id = %aid,
+            session_id = %rid,
+            trigger = "startup",
+            attempt = attempts,
+            max_attempts = self.startup_revive.max_attempts,
+            reason = %reason,
+            exhausted = exhausted,
+            next_retry_at_ms = ?next_retry_at_ms,
+            "agent resume retry state updated"
+        );
         drop(lease);
         if exhausted {
             return false;
@@ -5792,5 +5906,310 @@ mod supervision_backoff_tests {
         drop(state);
         drop(store);
         drop(db);
+    }
+
+    #[tokio::test]
+    async fn dm_wake_recognizes_failed_backoff_capped_and_preserves_mail_on_wake_error() {
+        use nexus_contracts::agents::{
+            RuntimeSupervisionReason as Reason, RuntimeSupervisionReport,
+            RuntimeSupervisionState as Health,
+        };
+        use nexus_contracts::{AgentId, MessageId, Scope, SessionId};
+        use nexus_store::repos::{
+            DaemonState, HarnessDesiredState, HarnessSupervision, Inbox, Messages, NewSession,
+            Sessions, StartupReviveCandidate, StartupReviveCandidateState as CState,
+            StartupReviveNoticeStatus, StartupReviveState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("dm_wake_failed_backoff.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let cfg = Config {
+            revive_on_startup: false,
+            ..Config::default()
+        };
+        let state = AppState::wire_pty(store.clone(), &cfg);
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let ts = now();
+        let cases = [
+            ("s_dm_failed", "a_dm_failed", "failed-agent"),
+            ("s_dm_backoff", "a_dm_backoff", "backoff-agent"),
+            ("s_dm_capped", "a_dm_capped", "capped-agent"),
+            ("s_dm_stalled", "a_dm_stalled", "stalled-agent"),
+        ];
+        for (sid, aid, name) in cases {
+            Sessions::new(&store)
+                .create(NewSession {
+                    session_id: SessionId(sid.into()),
+                    kind: "agent".into(),
+                    name: Some(name.into()),
+                    project: "proj".into(),
+                    client_key: Some(format!("ck_{sid}")),
+                    agent: Some("antigravity".into()),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: Some(format!("native_{sid}")),
+                    cwd: Some(dir.path().to_string_lossy().into_owned()),
+                    transport: Some("acp".into()),
+                })
+                .await
+                .unwrap();
+            Sessions::new(&store)
+                .set_agent_id(&SessionId(sid.into()), aid)
+                .await
+                .unwrap();
+            Sessions::new(&store)
+                .set_presence(
+                    &SessionId(sid.into()),
+                    nexus_contracts::enums::Presence::NotResponding,
+                )
+                .await
+                .unwrap();
+        }
+
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_dm_wake", ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_dm_wake".into(),
+                    candidates: vec![
+                        StartupReviveCandidate {
+                            runtime_id: "s_dm_failed".into(),
+                            agent_id: "a_dm_failed".into(),
+                            session_id: "s_dm_failed".into(),
+                            harness: "antigravity".into(),
+                            transport: "acp".into(),
+                            state: CState::Failed,
+                            attempts: 3,
+                            notice_status: StartupReviveNoticeStatus::Sent,
+                            reason_code: Some("attempt_timeout".into()),
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 3,
+                                    state: Health::Capped,
+                                    restart_attempts: 3,
+                                    attempt_limit: 3,
+                                    reason: Some(Reason::RetryLimit),
+                                    next_retry_at_ms: None,
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                        StartupReviveCandidate {
+                            runtime_id: "s_dm_backoff".into(),
+                            agent_id: "a_dm_backoff".into(),
+                            session_id: "s_dm_backoff".into(),
+                            harness: "antigravity".into(),
+                            transport: "acp".into(),
+                            state: CState::Pending,
+                            attempts: 1,
+                            notice_status: StartupReviveNoticeStatus::None,
+                            reason_code: Some("attempt_timeout".into()),
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 2,
+                                    state: Health::Backoff,
+                                    restart_attempts: 1,
+                                    attempt_limit: 3,
+                                    reason: Some(Reason::ReviveFailed),
+                                    next_retry_at_ms: Some(ts + 30_000),
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                        StartupReviveCandidate {
+                            runtime_id: "s_dm_capped".into(),
+                            agent_id: "a_dm_capped".into(),
+                            session_id: "s_dm_capped".into(),
+                            harness: "antigravity".into(),
+                            transport: "acp".into(),
+                            state: CState::Pending,
+                            attempts: 3,
+                            notice_status: StartupReviveNoticeStatus::Sent,
+                            reason_code: Some("attempt_timeout".into()),
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 4,
+                                    state: Health::Capped,
+                                    restart_attempts: 3,
+                                    attempt_limit: 3,
+                                    reason: Some(Reason::RetryLimit),
+                                    next_retry_at_ms: None,
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                        StartupReviveCandidate {
+                            runtime_id: "s_dm_stalled".into(),
+                            agent_id: "a_dm_stalled".into(),
+                            session_id: "s_dm_stalled".into(),
+                            harness: "antigravity".into(),
+                            transport: "acp".into(),
+                            state: CState::Adopted,
+                            attempts: 0,
+                            notice_status: StartupReviveNoticeStatus::None,
+                            reason_code: None,
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 1,
+                                    state: Health::Watching,
+                                    restart_attempts: 0,
+                                    attempt_limit: 3,
+                                    reason: None,
+                                    next_retry_at_ms: None,
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                    ],
+                });
+            })
+            .await
+            .unwrap();
+
+        let failed_row = Sessions::new(&store)
+            .find_by_session_id(&SessionId("s_dm_failed".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let backoff_row = Sessions::new(&store)
+            .find_by_session_id(&SessionId("s_dm_backoff".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let capped_row = Sessions::new(&store)
+            .find_by_session_id(&SessionId("s_dm_capped".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let stalled_row = Sessions::new(&store)
+            .find_by_session_id(&SessionId("s_dm_stalled".into()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            state.is_startup_revive_failed_or_backoff(&failed_row).await,
+            "Failed candidate must be eligible for DM wake"
+        );
+        assert!(
+            state.is_startup_revive_failed_or_backoff(&backoff_row).await,
+            "Backoff candidate must be eligible for DM wake"
+        );
+        assert!(
+            state.is_startup_revive_failed_or_backoff(&capped_row).await,
+            "Capped candidate must be eligible for DM wake"
+        );
+        assert!(
+            !state.is_startup_revive_failed_or_backoff(&stalled_row).await,
+            "live-stalled Watching candidate must stay held by supervision"
+        );
+        assert!(
+            state.handle_supervision_owned_wake(&stalled_row).await,
+            "live-stalled not_responding session must remain held"
+        );
+
+        // Enqueue a pending DM for the Failed agent and trigger wake_dm_agent.
+        // Without a real harness binary the wake attempt fails, yet pending mail must stay
+        // preserved (never tombstoned or dead-lettered).
+        let msg_id = MessageId("m_dm_wake_failed_1".into());
+        Messages::new(&store)
+            .insert(&nexus_contracts::Message {
+                id: msg_id.clone(),
+                project: nexus_contracts::ProjectId("proj".into()),
+                from: "operator".into(),
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                body: "hello failed agent".into(),
+                summary: Some("wake up".into()),
+                provenance: nexus_contracts::Provenance {
+                    from: "operator".into(),
+                    kind: nexus_contracts::Kind::Human,
+                    locality: nexus_contracts::Locality::default(),
+                    access: None,
+                    via: None,
+                    node: None,
+                    thread: None,
+                    topic: None,
+                    stamp: None,
+                },
+                created_at: ts,
+                auto_reply: false,
+                relay: None,
+            })
+            .await
+            .unwrap();
+        Inbox::new(&store)
+            .enqueue(&msg_id, &SessionId("s_dm_failed".into()))
+            .await
+            .unwrap();
+
+        state.wake_dm_agent(
+            None,
+            Some(AgentId("a_dm_failed".into())),
+            "proj".into(),
+            msg_id.clone(),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM in_flight WHERE message_id = ?1 AND recipient_session = ?2",
+                libsql::params![msg_id.0.clone(), "s_dm_failed"],
+            )
+            .await
+            .unwrap();
+        let state_str: String = rows
+            .next()
+            .await
+            .unwrap()
+            .expect("pending in_flight row must still exist")
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            state_str, "pending",
+            "failed DM wake of a Failed/Backoff agent must preserve pending mail without tombstoning"
+        );
+
+        drop(state);
+        drop(store);
+        drop(db);
+    }
+
+    #[test]
+    fn acp_revive_attempt_timeout_extends_production_budget_and_preserves_short_override() {
+        let default_base = Duration::from_millis(Config::default().revive_attempt_timeout_ms);
+        assert_eq!(
+            AppState::acp_revive_attempt_timeout(default_base),
+            Duration::from_secs(120),
+            "default 30s config must expand to 120s for headless ACP revive"
+        );
+        assert_eq!(
+            AppState::acp_revive_attempt_timeout(Duration::from_secs(10)),
+            Duration::from_secs(120),
+            "production budgets >= 10s must expand to at least 120s"
+        );
+        assert_eq!(
+            AppState::acp_revive_attempt_timeout(Duration::from_secs(150)),
+            Duration::from_secs(150),
+            "larger explicit budgets must not be reduced"
+        );
+        assert_eq!(
+            AppState::acp_revive_attempt_timeout(Duration::from_secs(5)),
+            Duration::from_secs(5),
+            "short (< 10s) test overrides must be preserved verbatim"
+        );
     }
 }

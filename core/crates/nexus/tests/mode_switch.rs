@@ -3015,3 +3015,250 @@ async fn privileged_agent_restarts_live_runtime_keeping_its_session() {
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn returning_agent_recreates_missing_runtime_row_headed_and_headless() {
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let (log_f, fail_f, busy_f) = (log.clone(), fail_resume.clone(), busy_turn.clone());
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    // 1. Headless agent comes back via resume when its agent_runtimes row was purged.
+    let headless_sid = register_split_agy_runtime(
+        &state,
+        "s_recovery_headless",
+        "a_recovery_headless",
+        "recovery-headless",
+        "/tmp",
+        "acp",
+        "headless",
+        "acp",
+        Some("22250001-1111-2222-3333-444444444444"),
+    )
+    .await;
+    store
+        .identity_conn()
+        .execute(
+            "DELETE FROM agent_runtimes WHERE runtime_id = ?1",
+            libsql::params![headless_sid.0.as_str()],
+        )
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_presence(&headless_sid, Presence::Offline)
+        .await
+        .unwrap();
+    assert!(AgentRuntimes::new(&store)
+        .find_by_runtime_id(&headless_sid.0)
+        .await
+        .unwrap()
+        .is_none());
+
+    let resumed = invoke_method(
+        &state,
+        Some(operator()),
+        "revive",
+        json!({ "sessionId": headless_sid.0 }),
+    )
+    .await;
+    assert!(
+        resumed.error.is_none(),
+        "headless resume must recreate missing runtime row: {:?}",
+        resumed.error
+    );
+    let restored_headless = AgentRuntimes::new(&store)
+        .find_by_runtime_id(&headless_sid.0)
+        .await
+        .unwrap()
+        .expect("headless resume must recreate missing agent_runtimes row from sessions");
+    assert!(restored_headless.active);
+    assert_eq!(restored_headless.agent_id, "a_recovery_headless");
+    assert_eq!(restored_headless.harness, "agy");
+    assert_eq!(restored_headless.transport.as_deref(), Some("acp"));
+    assert_eq!(restored_headless.presence.as_deref(), Some("online"));
+
+    // 2. Headed agent comes back (and activity/resume on already-live agent) recreates missing row.
+    let headed_sid = register_split_agy_runtime(
+        &state,
+        "s_recovery_headed",
+        "a_recovery_headed",
+        "recovery-headed",
+        "/tmp",
+        "pty",
+        "headed",
+        "mux",
+        Some("22250002-1111-2222-3333-444444444444"),
+    )
+    .await;
+    store
+        .identity_conn()
+        .execute(
+            "DELETE FROM agent_runtimes WHERE runtime_id = ?1",
+            libsql::params![headed_sid.0.as_str()],
+        )
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_presence(&headed_sid, Presence::Offline)
+        .await
+        .unwrap();
+
+    // Activity on a returning headed agent (exact `command_worker.rs` -> `presence.rs:1007` path) recreates row.
+    state
+        .restore_online_on_activity(&headed_sid)
+        .await
+        .expect("headed activity recovery must succeed");
+    let restored_headed = AgentRuntimes::new(&store)
+        .find_by_runtime_id(&headed_sid.0)
+        .await
+        .unwrap()
+        .expect("headed activity recovery must recreate missing agent_runtimes row from sessions");
+    assert!(restored_headed.active);
+    assert_eq!(restored_headed.agent_id, "a_recovery_headed");
+    assert_eq!(restored_headed.harness, "agy");
+    assert_eq!(restored_headed.transport.as_deref(), Some("pty"));
+    assert_eq!(restored_headed.presence.as_deref(), Some("online"));
+
+    state.teardown_owned_transports_for_shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_fails_and_failed_switch_leaves_running_program_alone_when_runtime_recovery_fails()
+{
+    let root = tempfile::tempdir().unwrap();
+    let nexus_home = root.path().join("nexus-home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let args_log = root.path().join("fake-agy-args.log");
+    let fake_agy = write_fake_agy_script(root.path(), &args_log);
+    let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
+
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
+    let fail_resume = Arc::new(AtomicBool::new(false));
+    let busy_turn = Arc::new(AtomicBool::new(false));
+    let (log_f, fail_f, busy_f) = (log.clone(), fail_resume.clone(), busy_turn.clone());
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &hid("agy"),
+        Arc::new(move |_| {
+            Arc::new(RecordingAgyAcpAdapter::new(
+                log_f.clone(),
+                fail_f.clone(),
+                busy_f.clone(),
+            ))
+        }),
+        AntigravityAdapter::model_reporting_profile(),
+    );
+    let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry)
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state.skip_revive_readiness_for_test();
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let key = "22250003-1111-2222-3333-444444444444";
+    let sid = register_split_agy_runtime(
+        &state,
+        "s_recovery_live",
+        "a_recovery_live",
+        "recovery-live",
+        "/tmp",
+        "acp",
+        "headless",
+        "acp",
+        Some(key),
+    )
+    .await;
+    // Bring the headless ACP agent live first.
+    let live = invoke_method(
+        &state,
+        Some(operator()),
+        "revive",
+        json!({ "sessionId": sid.0 }),
+    )
+    .await;
+    assert!(live.error.is_none(), "initial resume failed: {:?}", live.error);
+    assert_eq!(
+        state.agent.is_harness_alive(&sid),
+        Some(true),
+        "agent must be live before fault injection"
+    );
+
+    // Simulate purged runtime row whose recreation fails (retired_model_runtime_ids blocks reuse).
+    store
+        .identity_conn()
+        .execute_batch(&format!(
+            "DELETE FROM agent_runtimes WHERE runtime_id = '{}';
+             INSERT INTO retired_model_runtime_ids(runtime_id) VALUES('{}');",
+            sid.0, sid.0
+        ))
+        .await
+        .unwrap();
+
+    // 1. `resume` on the running agent MUST report failure instead of silently returning "resumed".
+    let resumed = invoke_method(
+        &state,
+        Some(operator()),
+        "revive",
+        json!({ "sessionId": sid.0 }),
+    )
+    .await;
+    assert!(
+        resumed.error.is_some(),
+        "resume must return an error when restoring the missing agent_runtimes row fails (got Ok: {:?})",
+        resumed.result
+    );
+
+    // 2. `switchMode` to headed MUST fail BEFORE stopping the running headless program.
+    let kills_before = log.lock().unwrap().kills;
+    let switched = invoke_switch(
+        &state,
+        Some(operator()),
+        json!({ "sessionId": sid.0, "headless": false }),
+    )
+    .await;
+    assert!(
+        switched.error.is_some(),
+        "switchMode must fail when runtime row cannot be restored/converted"
+    );
+    assert_eq!(
+        log.lock().unwrap().kills,
+        kills_before,
+        "failed switchMode must NOT stop the running program"
+    );
+    assert_eq!(
+        state.agent.is_harness_alive(&sid),
+        Some(true),
+        "running program must remain live after failed switchMode"
+    );
+
+    state.teardown_owned_transports_for_shutdown().await;
+}

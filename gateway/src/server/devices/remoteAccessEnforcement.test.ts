@@ -26,7 +26,8 @@ import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { PEER_WS_PATH } from "../peer/protocol";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
+import { seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import { QUEUE_MODEL_SWITCH } from "../acp/session";
 import type { DeviceAuthoritySync } from "./coreSync";
@@ -76,22 +77,16 @@ function generateEd25519Key() {
 }
 
 async function seedTestAgent(db: Client) {
+  await seedTestIdentity(db, { agentId: "a_triage", name: "triage", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+  await seedTestIdentity(db, { agentId: "a_other", name: "other", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+  await seedTestRuntime(db, { runtimeId: "r_triage", agentId: "a_triage", sessionId: "s_triage", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
+  await seedTestRuntime(db, { runtimeId: "r_other", agentId: "a_other", sessionId: "s_other", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
   await db.batch(
     [
-      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-       VALUES ('a_triage', 'triage', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-       VALUES ('a_other', 'other', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-      `INSERT INTO runtime_descriptors
-         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-       VALUES ('r_triage', 'a_triage', 's_triage', 'codex', 'headless', 'online', 100)`,
-      `INSERT INTO runtime_descriptors
-         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-       VALUES ('r_other', 'a_other', 's_other', 'codex', 'headless', 'online', 100)`,
-      `INSERT INTO threads (thread_id, name, created_at, updated_at)
-       VALUES ('t_design', 'design', 100, 100)`,
-      `INSERT INTO threads (thread_id, name, created_at, updated_at)
-       VALUES ('t_private', 'private-sec', 100, 100)`,
+      `INSERT INTO core_shared_threads_v1 (thread_id, name, project, created_at, updated_at)
+       VALUES ('t_design', 'design', 'default', 100, 100)`,
+      `INSERT INTO core_shared_threads_v1 (thread_id, name, project, created_at, updated_at)
+       VALUES ('t_private', 'private-sec', 'default', 100, 100)`,
     ],
     "write",
   );
@@ -103,7 +98,7 @@ async function setupNode() {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
   await seedSignedUpOwner(db);
   await seedTestAgent(db);
 
@@ -296,7 +291,8 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     expect(getSettings.status).toBe(200);
     expect(await getSettings.json()).toMatchObject({
       enabled: false,
-      carrierMode: "direct",
+      carrierMode: "relay",
+      chosenAt: null,
       nodeId: env.signing.nodeId,
     });
 
@@ -672,7 +668,7 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     const peerDb = createClient({ url: pathToFileURL(join(peerFolder, "peer.db")).href });
     cleanups.push(() => peerDb.close());
     await migrateGatewayStore(peerDb);
-    await applyDomain2DurableTestSchema(peerDb);
+    await applyGatewayDurableTestSchema(peerDb);
 
     const deskManager = new PeerLinkManager({
       db: () => env.db,
@@ -1621,7 +1617,7 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     const peerDb = createClient({ url: pathToFileURL(join(peerFolder, "peer.db")).href });
     cleanups.push(() => peerDb.close());
     await migrateGatewayStore(peerDb);
-    await applyDomain2DurableTestSchema(peerDb);
+    await applyGatewayDurableTestSchema(peerDb);
 
     const deskManager = new PeerLinkManager({
       db: () => env.db,

@@ -131,6 +131,7 @@ export function makeAcpSessionRegistry(deps: AcpSessionRegistryDeps) {
         };
         const existing = await tx.execute(lookup);
         let record: AcpContextRecord;
+        let verifyInserted: { alias: string; createdAt: number } | undefined;
         if (existing.rows.length === 1) {
           record = recordFromRow(existing.rows[0]!);
           if (!sameOwner(record.owner, owner) || !sameDescriptor(record.descriptor, descriptor)) throw new AcpContextRegistryError();
@@ -142,12 +143,17 @@ export function makeAcpSessionRegistry(deps: AcpSessionRegistryDeps) {
                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
             args: [alias, owner.namespace, owner.id, owner.project, descriptor.agentId, descriptor.backendId, descriptor.runtimeId, descriptor.sessionId, descriptor.nativeOwnerGeneration, descriptor.nativeContextId, descriptor.provenance, createdAt],
           });
-          const stored = await tx.execute(lookup);
-          if (inserted.rowsAffected !== 1 || stored.rows.length !== 1) throw new AcpContextRegistryError();
-          record = recordFromRow(stored.rows[0]!);
-          if (record.alias !== alias || record.createdAt !== createdAt || !sameOwner(record.owner, owner) || !sameDescriptor(record.descriptor, descriptor)) throw new AcpContextRegistryError();
+          if (inserted.rowsAffected !== 1) throw new AcpContextRegistryError();
+          verifyInserted = { alias, createdAt };
+          record = Object.freeze({ alias, owner, descriptor, createdAt });
         }
         await tx.commit();
+        if (verifyInserted) {
+          const stored = await db.execute(lookup);
+          if (stored.rows.length !== 1) throw new AcpContextRegistryError();
+          record = recordFromRow(stored.rows[0]!);
+          if (record.alias !== verifyInserted.alias || record.createdAt !== verifyInserted.createdAt || !sameOwner(record.owner, owner) || !sameDescriptor(record.descriptor, descriptor)) throw new AcpContextRegistryError();
+        }
         // No current-authority callback runs under the store transaction gate.
         await finish(target, "register", owner);
         return record.alias;

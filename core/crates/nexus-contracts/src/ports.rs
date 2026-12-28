@@ -178,13 +178,19 @@ impl From<InjectError> for ContractError {
     fn from(error: InjectError) -> Self {
         match error {
             InjectError::Contract(error) => error,
-            InjectError::ProviderLimit(limit) => ContractError {
-                code: crate::codes::INTERNAL_ERROR,
-                message: format!(
+            InjectError::ProviderLimit(limit) => {
+                let mut message = format!(
                     "{:?} provider limit for {} ({:?})",
                     limit.harness, limit.session, limit.reason
-                ),
-            },
+                );
+                if let Some(reset) = limit.reset_hint {
+                    message.push_str(&format!("; reset_at_ms={}", reset.unix_ms));
+                }
+                ContractError {
+                    code: crate::codes::INTERNAL_ERROR,
+                    message,
+                }
+            }
             InjectError::ProviderError(error) => ContractError {
                 code: crate::codes::INTERNAL_ERROR,
                 message: format!(
@@ -223,11 +229,21 @@ impl std::fmt::Display for InjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             InjectError::Contract(error) => write!(f, "{error}"),
-            InjectError::ProviderLimit(limit) => write!(
-                f,
-                "{:?} provider limit for {} ({:?})",
-                limit.harness, limit.session, limit.reason
-            ),
+            InjectError::ProviderLimit(limit) => {
+                if let Some(ref reset) = limit.reset_hint {
+                    write!(
+                        f,
+                        "{:?} provider limit for {} ({:?}); reset_at_ms={}",
+                        limit.harness, limit.session, limit.reason, reset.unix_ms
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{:?} provider limit for {} ({:?})",
+                        limit.harness, limit.session, limit.reason
+                    )
+                }
+            }
             InjectError::ProviderError(error) => write!(
                 f,
                 "{:?} provider error for {} ({})",
@@ -581,6 +597,22 @@ pub trait BusPort: Send + Sync {
         self.send_with_expected_thread_id_and_kind(caller, req, expected_thread_id, provenance.kind)
             .await
     }
+    /// Send with everything the daemon knows about the message beyond the request itself. The
+    /// default drops the answered messages, for buses that do not keep them.
+    async fn send_in_context(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        context: SendContext,
+    ) -> PortResult<Ack> {
+        self.send_with_expected_thread_id_and_provenance(
+            caller,
+            req,
+            context.expected_thread_id,
+            context.provenance,
+        )
+        .await
+    }
     /// Trusted internal-origin variant used by notification transports whose synthetic caller has
     /// no durable session row. Ordinary client sends must use [`Self::send`]; the default keeps
     /// test doubles and non-overriding ports source-compatible.
@@ -861,6 +893,28 @@ pub struct CommittedExplicitSend {
     pub created_at_ms: i64,
 }
 
+/// How many messages one reply can answer. Of more, the newest count. The Gateway has the same limit
+/// (`sendSchema`).
+pub const MAX_ANSWERED_MESSAGES: usize = 1024;
+
+/// What is known about a message being sent beyond its [`SendRequest`].
+#[derive(Debug, Clone, Default)]
+pub struct SendContext {
+    pub expected_thread_id: Option<String>,
+    pub provenance: crate::message::VerifiedMessageProvenance,
+    /// The messages it is said to answer. The bus keeps only those that belong to the same
+    /// conversation of the same sender.
+    pub answers: Vec<MessageId>,
+}
+
+/// Who wants to be told of accepted messages. Asked for every message, so it must not wait.
+pub trait AcceptedMessageListeners: Send + Sync {
+    /// The IDs of the plugins that listen.
+    fn listeners(&self) -> Vec<String>;
+    /// A message has been noted for them.
+    fn noted(&self);
+}
+
 /// Synchronous observer notified right after a non-auto-reply local DM or thread message commits
 /// in `Bus` (`T-954`).
 pub trait ExplicitSendObserver: Send + Sync {
@@ -1105,6 +1159,23 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         })
     }
 
+    /// Trigger native context compaction with optional instructions/focus note.
+    /// Transports that do not support compact instructions keep existing `compact` behavior when
+    /// `instructions` is absent and fail loudly when instructions are supplied.
+    async fn compact_with_instructions(
+        &self,
+        recipient: &SessionId,
+        instructions: Option<&str>,
+    ) -> PortResult<()> {
+        if instructions.is_some_and(|s| !s.trim().is_empty()) {
+            return Err(ContractError {
+                code: -32601,
+                message: "compact instructions are not supported on this transport".into(),
+            });
+        }
+        self.compact(recipient).await
+    }
+
     /// Send `recipient`'s natively queued input now (e.g., a headed harness's Ctrl+Enter "send
     /// now" control). `Ok(false)` when no native queue entry is visible, so nothing was written.
     /// Default: unsupported.
@@ -1335,5 +1406,16 @@ pub trait EventSink: Send + Sync {
     /// projection ignore it.
     async fn resync_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
         self.project_runtime_binding(session, agent).await;
+    }
+
+    /// Bind an opaque producer turn key to the turn matching `client_message_id` (in either order:
+    /// already-emitted active/sealed turn, or pending future acceptance) without emitting a piece
+    /// or advancing piece numbering.
+    async fn bind_producer_turn_id_for_client_message(
+        &self,
+        _session: &SessionId,
+        _client_message_id: &str,
+        _producer_turn_id: &str,
+    ) {
     }
 }

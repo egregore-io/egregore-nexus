@@ -165,9 +165,10 @@ function readRegistrationDirEntries(dirPath: string): AndroidAppLinkEntry[] {
     return [];
   }
   if (!dirStat.isDirectory() || canonicalDir !== dirPath) return [];
-  if (uid !== undefined && dirStat.uid !== uid) return [];
+  const posix = process.platform !== "win32";
+  if (posix && uid !== undefined && dirStat.uid !== uid) return [];
   // Require owner-only permissions (no group/other access) on the registration directory.
-  if ((dirStat.mode & 0o077) !== 0) return [];
+  if (posix && (dirStat.mode & 0o077) !== 0) return [];
 
   let names: string[];
   try {
@@ -191,8 +192,8 @@ function readRegistrationDirEntries(dirPath: string): AndroidAppLinkEntry[] {
       continue;
     }
     if (!fileStat.isFile() || canonicalFile !== filePath) continue;
-    if (uid !== undefined && fileStat.uid !== uid) continue;
-    if ((fileStat.mode & 0o077) !== 0) continue;
+    if (posix && uid !== undefined && fileStat.uid !== uid) continue;
+    if (posix && (fileStat.mode & 0o077) !== 0) continue;
     if (fileStat.size <= 0 || fileStat.size > MAX_REGISTRATION_FILE_BYTES) continue;
 
     try {

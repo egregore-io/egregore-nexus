@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
@@ -55,7 +55,7 @@ async function createRoutesTestEnv() {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   openDbs.push(db);
   await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
 
   let clock = 1_700_000_000_000;
   const signing = loadOrCreateNodeSigningIdentity({
@@ -550,7 +550,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
     openDbs.push(db);
     await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
     await seedSignedUpOwner(db);
 
     let clock = 1_700_000_000_000;
@@ -787,7 +787,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
     const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
     openDbs.push(db);
     await migrateGatewayStore(db);
-  await applyDomain2DurableTestSchema(db);
+  await applyGatewayDurableTestSchema(db);
 
     let clock = 1_700_000_000_000;
     const signing = loadOrCreateNodeSigningIdentity({

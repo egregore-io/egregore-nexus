@@ -179,6 +179,40 @@ fenced. Live slots are not reused while a handler remains pending. This is not a
 that foreign code or native work was cancelled/joined. `closed` and `close()` resolve
 without rejection, so ignored close results cannot create unhandled rejections.
 
+## Identities and routes
+
+```js
+const found = await client.identities.resolve('review');   // or 'review@desk', or {id, node}
+if (found.status === 'found') await client.send(found.route, 'hello', { idempotencyKey: 'k1' });
+if (found.status === 'ambiguous') choose(found.choices); // never guessed
+
+const operator = await client.identities.operator();     // the owner of this computer
+const me = await client.identities.whoAmI();             // as Nexus has verified it
+for await (const route of client.identities) show(route); // or list({ kind, node })
+
+const { argv } = await client.sendCommand(operator, { forAgent: review });
+```
+
+A route is plain JSON: `id`, `kind`, `name` and `node` are for display. Store it whole and pass it
+back; `send` goes by ID and looks no name up again. `resolve` and `list` also search what linked
+computers share, and `notChecked` names the ones that could not answer. `operator()` and `whoAmI()`
+throw `IdentityError` with a `code` when there is no single identity.
+
+`sendCommand` gives the command an agent runs later to send its own message to the route, with the
+text on stdin. It carries no sender and no credential, and no argument needs quoting in sh, cmd or
+PowerShell. For an agent on a linked computer it throws `IdentityError` with the code `unsupported`.
+
+An application with its own Gateway connection needs no `Client`:
+
+```js
+import { bindIdentities } from '@egregore/nexus-sdk/identities';
+const { identities, send, sendCommand } = bindIdentities(request);
+```
+
+`request(method, path, {query, body, signal})` sends one authenticated request to
+`<gateway>/api/v1<path>` and resolves to parsed JSON. For an error answer it rejects with an error
+whose `code` is the Gateway's `error.code`.
+
 ## Messaging
 
 `client.messaging` makes typed bus calls through the Gateway's `/api/v1` REST routes, the
@@ -386,3 +420,12 @@ implementations are never closed.
 Run `npm test` in this directory. Tests use disposable local HTTP/WebSocket servers
 without provider credentials or a running Nexus installation. Shared raw vectors live
 in `../fixtures/acp-duplex.json`; they are synthetic transport evidence only.
+
+### Lens storage
+
+A registered Lens host calls `program.lensStoreQuery(method, params)` on the
+identity returned by `connectProgram`. The four supported methods are
+`lens.store.read`, `lens.store.batch`, `lens.store.receipt` and
+`lens.store.changes`. The daemon checks delegation. The SDK keeps numeric
+RPC codes and structured error data for guarded writes. It never repeats a
+write. Resolve a missing acknowledgement using the original mutation ID.

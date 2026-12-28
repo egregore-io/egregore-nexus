@@ -158,6 +158,16 @@ impl<'a> Agents<'a> {
         .await
     }
 
+    /// Every active durable human owner identity. More than one means the owner is ambiguous.
+    pub async fn list_human_owners(&self) -> Result<Vec<AgentRow>, NexusError> {
+        self.query_all(
+            "WHERE substr(agent_id, 1, 2) = 'h_' AND role = 'owner' AND disabled_at IS NULL \
+             ORDER BY created_at ASC, agent_id ASC",
+            (),
+        )
+        .await
+    }
+
     /// Find a durable identity by its globally unique public name.
     pub async fn find_by_name(&self, name: &str) -> Result<Option<AgentRow>, NexusError> {
         self.query_one("WHERE name = ?1", params![name]).await

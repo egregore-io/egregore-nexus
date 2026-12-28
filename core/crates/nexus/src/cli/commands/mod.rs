@@ -30,6 +30,7 @@ pub mod plugin;
 pub mod presence;
 pub mod pty_attach;
 pub mod remote_access;
+pub mod resolve;
 pub mod resume;
 pub mod send;
 pub mod source;
@@ -102,6 +103,15 @@ pub mod parse {
     pub fn auto_reply(s: &str) -> Result<AutoReplyMode, String> {
         AutoReplyMode::parse(s)
             .ok_or_else(|| format!("unknown auto-reply mode '{s}' (off|humans|all)"))
+    }
+
+    /// Parse a boolean toggle token (`on`|`off`|`true`|`false`).
+    pub fn on_off_bool(s: &str) -> Result<bool, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => Ok(true),
+            "off" | "false" | "0" => Ok(false),
+            other => Err(format!("unknown toggle value '{other}' (on|off)")),
+        }
     }
 
     /// Parse a channel op token (`create`|`delete`|`set-route`/`setRoute`).

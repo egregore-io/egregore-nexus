@@ -82,7 +82,7 @@ impl AppState {
         &self,
         req: nexus_contracts::SwitchModeRequest,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
-        self.switch_runtime_mode_inner(req, false).await
+        Box::pin(self.switch_runtime_mode_inner(req, false)).await
     }
 
     /// Operator restart (`harness.restart`): the mode-switch path targeting the runtime's current
@@ -131,7 +131,7 @@ impl AppState {
             session_id: session.clone(),
             headless: effective_transport.as_deref() == Some("acp"),
         };
-        let resp = self.switch_runtime_mode_inner(req, true).await?;
+        let resp = Box::pin(self.switch_runtime_mode_inner(req, true)).await?;
         if let Some(ref mut guard) = launch_cfg_guard {
             guard.commit();
         }
@@ -655,13 +655,65 @@ impl AppState {
                 "invalid Antigravity conversation id {native_key:?}"
             )));
         }
-        let runtime_os_pid = AgentRuntimes::new(&self.store)
+        let existing_runtime = AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&session.0)
             .await
-            .map_err(|error| error.to_contract_error())?
+            .map_err(|error| error.to_contract_error())?;
+        let runtime_os_pid = existing_runtime
+            .as_ref()
             .and_then(|rt| rt.os_pid)
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|pid| *pid > 0);
+
+        // Verify or restore the durable `agent_runtimes` entry BEFORE any destructive teardown of
+        // the live running program so a missing or mismatched row never stops a running agent and
+        // then fails conversion.
+        if currently_headless != req.headless {
+            if self.store.has_split_authority() && capsule.is_none() {
+                return Err(conflict(
+                    "runtime durable identity capsule is missing; live runtime left untouched",
+                ));
+            }
+            match existing_runtime.as_ref() {
+                Some(rt)
+                    if rt.agent_id != initial_agent_id || rt.harness != harness.as_str() =>
+                {
+                    return Err(conflict(
+                        "runtime durable identity changed before transport conversion could commit",
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    if currently_live {
+                        self.presence
+                            .materialize_online_for_resume(session)
+                            .await
+                            .map_err(|error| {
+                                conflict(&format!(
+                                    "failed to restore missing runtime entry before mode switch ({error}); live runtime left untouched"
+                                ))
+                            })?;
+                    } else {
+                        AgentRuntimes::new(&self.store)
+                            .create(nexus_store::repos::NewAgentRuntime {
+                                runtime_id: session.0.clone(),
+                                agent_id: initial_agent_id.clone(),
+                                harness: harness.as_str().to_owned(),
+                                cwd: fresh_row.cwd.clone(),
+                                transport: fresh_row.transport.clone(),
+                                presence: fresh_row.presence.clone(),
+                                active: false,
+                            })
+                            .await
+                            .map_err(|error| {
+                                conflict(&format!(
+                                    "failed to restore missing runtime entry before mode switch ({error})"
+                                ))
+                            })?;
+                    }
+                }
+            }
+        }
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
         if currently_headless == req.headless && currently_live && !force_cycle {
@@ -794,6 +846,13 @@ impl AppState {
 
         // Tear down the current live runtime cleanly while holding `teardown_guard`, without
         // setting an operator_stopped tombstone or altering agent identity / bus memberships.
+        self.record_termination_mark_before_signal(
+            &fresh_row.session_id,
+            fresh_row.agent_id.as_deref(),
+            nexus_store::repos::daemon_state::TerminationReason::Switch,
+            None,
+        )
+        .await;
         let teardown_outcome = self.teardown_harness_row(&fresh_row).await;
         drop(teardown_guard);
         if teardown_outcome == super::teardown::HarnessTeardownOutcome::Unconfirmed {
@@ -1093,14 +1152,13 @@ impl AppState {
         let revocation_epoch = lease.revocation_epoch();
         drop(lease);
 
-        let revive_result = self
-            .ensure_via_two_stage_holding_spawn(
-                switched_row,
-                Some(&native_key),
-                EnsureAuthority::ExplicitOperatorResume,
-                revocation_epoch,
-            )
-            .await;
+        let revive_result = Box::pin(self.ensure_via_two_stage_holding_spawn(
+            switched_row,
+            Some(&native_key),
+            EnsureAuthority::ExplicitOperatorResume,
+            revocation_epoch,
+        ))
+        .await;
 
         match revive_result {
             Ok((resumed_sid, _)) => {
@@ -1698,8 +1756,19 @@ impl AppState {
             .await?;
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
-            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
-                let _ = self.presence.recover_online(&sid).await;
+            let missing_runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .is_none();
+            if missing_runtime
+                || (durable_was_not_responding
+                    && authority == EnsureAuthority::ExplicitOperatorResume)
+            {
+                self.presence
+                    .recover_online(&sid)
+                    .await
+                    .map_err(|error| error.to_contract_error())?;
             }
             if !self.model_reporting.has_live_observer(&sid) {
                 let _ = self.presence.materialize_online(&sid).await;
@@ -1773,8 +1842,16 @@ impl AppState {
             .await?;
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
-            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
-                let _ = self.mark_rebound_agent_live(&sid).await;
+            let missing_runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&sid.0)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .is_none();
+            if missing_runtime
+                || (durable_was_not_responding
+                    && authority == EnsureAuthority::ExplicitOperatorResume)
+            {
+                self.mark_rebound_agent_live(&sid).await?;
             }
             let _ = self
                 .attach_opencode_plugin_session_machinery(&sid, &project)
@@ -1841,17 +1918,23 @@ impl AppState {
                     .pty
                     .as_ref()
                     .and_then(|p| p.transport().harness_for(&sid).ok());
-                if durable_was_not_responding
-                    && authority == EnsureAuthority::ExplicitOperatorResume
+                let missing_runtime = AgentRuntimes::new(&self.store)
+                    .find_by_runtime_id(&sid.0)
+                    .await
+                    .map_err(|error| error.to_contract_error())?
+                    .is_none();
+                if missing_runtime
+                    || (durable_was_not_responding
+                        && authority == EnsureAuthority::ExplicitOperatorResume)
                 {
-                    let _ = self.mark_rebound_agent_live(&sid).await;
+                    self.mark_rebound_agent_live(&sid).await?;
                 }
+                self.repair_already_live_pty_offline_hold(&sid, ensured_binding.as_ref())
+                    .await;
                 if !self.model_reporting.has_live_observer(&sid) {
                     let _ = self.mark_rebound_agent_live(&sid).await;
                     self.ensure_live_headed_model_observer(&sid).await;
                 }
-                self.repair_already_live_pty_offline_hold(&sid, ensured_binding.as_ref())
-                    .await;
             }
         }
         Ok(sid)
@@ -2231,11 +2314,28 @@ impl AppState {
         self.spawn_raw_stream_writer_for_terminal(session).await;
         self.spawn_opencode_native_forwarder_if_needed(session)
             .await;
+        if let Some(bridge) = self
+            .pty
+            .as_ref()
+            .and_then(|sup| sup.opencode_plugin_bridge(session))
+        {
+            if let Ok(Some(state)) = OpenCodeRuntimeStateRepo::new(&self.store)
+                .find_by_runtime_id(session)
+                .await
+            {
+                if let Some(oc_sid) = state.opencode_session_id.as_deref() {
+                    let _ = bridge
+                        .seed_adopted_turn_state_from_db(&state.opencode_db_path, oc_sid)
+                        .await;
+                }
+            }
+        }
         if let Some(w) = &self.loop_wiring {
             w.spawn_loop(session, project).await;
             w.ring(session);
         }
         self.mark_rebound_agent_live(session).await?;
+        self.reconcile_adopted_turn_presence(session).await;
         let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
             .await;

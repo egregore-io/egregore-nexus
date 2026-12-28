@@ -479,6 +479,29 @@ impl Agent {
             let resolved_memory = self.resolve_agent_memory(&env, None);
             let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
             crate::service::ensure_session_id_env(&mut env, &session);
+            let launch_config = if let Some(nexus_home) = env_value(&env, "NEXUS_HOME") {
+                let loaded = nexus_common::load_launch_config_snapshot(
+                    std::path::Path::new(&nexus_home),
+                    &session,
+                )
+                .map_err(|e| ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: format!("load launch config snapshot for {session}: {e}"),
+                })?;
+                if let Some(cfg) = loaded.as_ref() {
+                    let suppressed: &[String] = mcp_hub
+                        .as_ref()
+                        .map(|h| h.suppressed_servers.as_slice())
+                        .unwrap_or(&[]);
+                    cfg.validate(suppressed).map_err(|msg| ContractError {
+                        code: nexus_contracts::codes::INVALID_PARAMS,
+                        message: msg,
+                    })?;
+                }
+                loaded
+            } else {
+                None
+            };
             let ctx = LaunchCtx {
                 cwd,
                 native_authentication: policy,
@@ -491,6 +514,7 @@ impl Agent {
                 hook_context: host.map(|host| host.hooks),
                 memory_limits: resolved_memory.scope_limits(),
                 env_remove: resolved_memory.unset_env,
+                launch_config,
                 mcp_hub,
                 initial_session_mode,
                 ..Default::default()

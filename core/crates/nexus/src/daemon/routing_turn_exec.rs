@@ -218,11 +218,14 @@ impl RoutingTurnExec {
 #[async_trait]
 impl AgentTurnExecutionPort for RoutingTurnExec {
     /// Every transport holds input while the session has an open question or permission request
-    /// (the hook-decision broker also carries headless ACP permission requests).
+    /// (the hook-decision broker also carries headless ACP permission requests) or while a fresh
+    /// headless ACP launch is handing over its initial prompt.
     fn bus_delivery_held(&self, recipient: &SessionId) -> bool {
-        self.supervisor
-            .as_ref()
-            .is_some_and(|supervisor| supervisor.bus_delivery_waiting_on_question(recipient))
+        self.acp.bus_delivery_held(recipient)
+            || self
+                .supervisor
+                .as_ref()
+                .is_some_and(|supervisor| supervisor.bus_delivery_waiting_on_question(recipient))
     }
 
     async fn acp_state(&self, recipient: &SessionId) -> PortResult<serde_json::Value> {
@@ -731,13 +734,59 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
     }
 
     async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
+        if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            match acp_turn_dispatch::stop_active_turn(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                nexus_contracts::ports::StopMode::InterruptOnly,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(
+                    acp_turn_dispatch::AcpDispatchError::Unsupported
+                    | acp_turn_dispatch::AcpDispatchError::Port(
+                        nexus_contracts::AcpPortError::Unsupported
+                        | nexus_contracts::AcpPortError::UnsupportedMethod,
+                    ),
+                ) => {}
+                Err(err) => return Err(err.into_contract_error()),
+            }
+        }
         self.observation_backend(recipient)
             .interrupt_active_turn(recipient)
             .await
     }
 
     async fn compact(&self, recipient: &SessionId) -> PortResult<()> {
-        self.turn_backend(recipient).compact(recipient).await
+        self.compact_with_instructions(recipient, None).await
+    }
+
+    async fn compact_with_instructions(
+        &self,
+        recipient: &SessionId,
+        instructions: Option<&str>,
+    ) -> PortResult<()> {
+        if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            match acp_turn_dispatch::compact(port.as_ref(), recipient, agent_id, instructions).await
+            {
+                Ok(_) => return Ok(()),
+                Err(
+                    acp_turn_dispatch::AcpDispatchError::Unsupported
+                    | acp_turn_dispatch::AcpDispatchError::Port(
+                        nexus_contracts::AcpPortError::Unsupported
+                        | nexus_contracts::AcpPortError::UnsupportedMethod,
+                    ),
+                ) => {}
+                Err(err) => return Err(err.into_contract_error()),
+            }
+        }
+        self.turn_backend(recipient)
+            .compact_with_instructions(recipient, instructions)
+            .await
     }
 
     async fn stop_active_turn(
@@ -745,6 +794,22 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         recipient: &SessionId,
         mode: nexus_contracts::ports::StopMode,
     ) -> PortResult<()> {
+        if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            match acp_turn_dispatch::stop_active_turn(port.as_ref(), recipient, agent_id, mode)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(
+                    acp_turn_dispatch::AcpDispatchError::Unsupported
+                    | acp_turn_dispatch::AcpDispatchError::Port(
+                        nexus_contracts::AcpPortError::Unsupported
+                        | nexus_contracts::AcpPortError::UnsupportedMethod,
+                    ),
+                ) => {}
+                Err(err) => return Err(err.into_contract_error()),
+            }
+        }
         self.turn_backend(recipient)
             .stop_active_turn(recipient, mode)
             .await
@@ -1410,6 +1475,8 @@ mod tests {
                 backend: None,
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             })
             .await
             .unwrap_err();

@@ -58,6 +58,7 @@ import {
   REMOTE_ACCESS_CARRIER_MODES,
   REQUIRE_SIGNUP_BEFORE_PAIRING,
   resolveDefaultRemoteRelayUrl,
+  tryResolveDefaultRemoteRelayUrl,
   resolveActiveDeviceSession,
   revokeAllOwnerPasskeys,
   revokeDevice,
@@ -344,10 +345,11 @@ async function dispatchRemoteAccessSettings(
   const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
   const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
-  const defaultRelayUrl = resolveDefaultRemoteRelayUrl();
+  const defaultRelayUrl = tryResolveDefaultRemoteRelayUrl(process.env, { nexusHome: deps.nexusHome });
+  const policyReadOptions = deps.nexusHome ? { nexusHome: deps.nexusHome } : undefined;
 
   if (method === "GET") {
-    const policy = await readRemoteAccessPolicy(db);
+    const policy = await readRemoteAccessPolicy(db, policyReadOptions);
     const tunnelStatus = resolveTunnelStatusSnapshot(policy, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(policy, tunnelStatus, signing.nodeId);
     const pairing = resolveRemoteAccessPairing(policy, tunnelStatus);
@@ -383,6 +385,7 @@ async function dispatchRemoteAccessSettings(
       relayUrl: body.relayUrl,
       relayConsentAccepted: body.relayConsentAccepted,
       actorId,
+      nexusHome: deps.nexusHome,
       now,
       sync: deps.syncDeviceAuthority,
       onLocalCommit: (committed) => {
@@ -427,13 +430,14 @@ async function dispatchLocalDeviceAdmin(
   const signing = (deps.nodeSigningIdentity ?? (() => loadOrCreateNodeSigningIdentity()))();
   const hub = deps.deviceSessionHub ?? sharedDeviceSessionHub;
   const tunnelClient = (deps.tunnelClient ?? gatewayTunnelClient)();
-  const defaultRelayUrl = resolveDefaultRemoteRelayUrl();
+  const defaultRelayUrl = tryResolveDefaultRemoteRelayUrl(process.env, { nexusHome: deps.nexusHome });
+  const policyReadOptions = deps.nexusHome ? { nexusHome: deps.nexusHome } : undefined;
 
   if (path === "/api/v1/devices" && method === "GET") {
     const [devices, enrollments, remoteAccess, ownerSummary] = await Promise.all([
       listOwnerDevices(db),
       listDeviceEnrollments(db),
-      readRemoteAccessPolicy(db),
+      readRemoteAccessPolicy(db, policyReadOptions),
       getOwnerEnrollmentSummary(db),
     ]);
     const tunnelStatus = resolveTunnelStatusSnapshot(remoteAccess, tunnelClient);
@@ -1153,7 +1157,7 @@ function resolveLocalWebConsoleRequestRpId(
   request: Request,
   policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
   deps: Pick<DeviceRoutesDeps, "nexusHome" | "isProcessAlive">,
-  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
+  defaultRelayUrl: string | null = tryResolveDefaultRemoteRelayUrl(),
 ): string | null {
   if (hasForwardedProxyHeaders(request.headers)) return null;
   let reqUrl: URL;
@@ -1253,7 +1257,7 @@ function isRegistrableDomainHost(host: string): boolean {
 
 export function resolveSharedPasskeyDomain(
   policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
-  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
+  defaultRelayUrl: string | null = tryResolveDefaultRemoteRelayUrl(),
 ): string | null {
   if (policy.carrierMode !== "relay") return null;
   const rawRelay = policy.relayUrl?.trim() || defaultRelayUrl;
@@ -1271,7 +1275,7 @@ export function resolveSharedPasskeyDomain(
 export function resolveWebAuthnRpId(
   origin: string,
   policy: Pick<RemoteAccessPolicyState, "carrierMode" | "relayUrl">,
-  defaultRelayUrl: string | null = resolveDefaultRemoteRelayUrl(),
+  defaultRelayUrl: string | null = tryResolveDefaultRemoteRelayUrl(),
 ): string | null {
   let host: string;
   try {

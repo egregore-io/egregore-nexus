@@ -29,6 +29,9 @@ pub struct NotifyArgs {
     /// Read the complete notification body from stdin.
     #[arg(long)]
     pub stdin: bool,
+    /// Do not wake an away agent; count the notice in its away summary instead.
+    #[arg(long)]
+    pub quiet: bool,
 }
 
 pub fn parse_target(raw: &str) -> Result<NotifyTarget, ContractError> {
@@ -99,6 +102,7 @@ pub fn build_request_with_reader(
         source: args.source.map(|source| source.trim().to_string()),
         body,
         idempotency_key: args.idempotency_key,
+        quiet: args.quiet,
     })
 }
 

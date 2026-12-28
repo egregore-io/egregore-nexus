@@ -243,6 +243,7 @@ async fn pending_initial_prompt_blocks_prompt_steer_compact_and_warm_until_accep
             agent_id: None,
             name: "Alpha".into(),
             client_message_id: None,
+            instructions: None,
         })
         .unwrap(),
         12,
@@ -362,6 +363,7 @@ async fn pending_initial_prompt_blocks_agent_id_targeted_commands_with_stale_nam
             agent_id: Some(sender_agent_agent_id.clone()),
             name: "stale-name".into(),
             client_message_id: None,
+            instructions: None,
         })
         .unwrap(),
         11,

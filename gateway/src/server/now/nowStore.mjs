@@ -446,6 +446,12 @@ export function createGatewayNowStore(options = {}) {
       && rt.accountLoginHandle.trim().length > 0
       ? rt.accountLoginHandle.trim()
       : undefined;
+    const accountLoginName = active
+      && String(rt.presence ?? "").toLowerCase() !== "stale"
+      ? (typeof rt.accountLoginName === "string" && rt.accountLoginName.trim().length > 0
+        ? rt.accountLoginName.trim()
+        : accountLoginHandle)
+      : undefined;
     return {
       runtimeId: rt.runtimeId,
       agentId: rt.agentId,
@@ -455,6 +461,7 @@ export function createGatewayNowStore(options = {}) {
       ...(turnActive !== undefined ? { turnActive } : {}),
       ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
       ...(accountLoginHandle ? { accountLoginHandle } : {}),
+      ...(accountLoginName ? { accountLoginName } : {}),
       ...(identity?.name ? { name: identity.name } : {}),
       harness: rt.harness ?? "unknown",
       ...(rt.cwd ? { cwd: rt.cwd } : {}),
@@ -663,6 +670,16 @@ export function createGatewayNowStore(options = {}) {
       : hasExplicitAccountLogin
         ? str(payload.accountLoginHandle ?? payload.account_login_handle)
         : (previous?.agentId === agentId ? previous.accountLoginHandle : undefined);
+    const hasExplicitAccountLoginName =
+      Object.prototype.hasOwnProperty.call(payload, "accountLoginName")
+      || Object.prototype.hasOwnProperty.call(payload, "account_login_name");
+    const accountLoginName = !active || presence.toLowerCase() === "stale"
+      ? undefined
+      : hasExplicitAccountLoginName
+        ? (str(payload.accountLoginName ?? payload.account_login_name) ?? accountLoginHandle)
+        : hasExplicitAccountLogin
+          ? accountLoginHandle
+          : (previous?.agentId === agentId ? (previous.accountLoginName ?? previous.accountLoginHandle) : undefined);
     const record = {
       runtimeId,
       agentId,
@@ -678,6 +695,7 @@ export function createGatewayNowStore(options = {}) {
       paused,
       ...(active && typeof turnActive === "boolean" ? { turnActive } : {}),
       ...(accountLoginHandle ? { accountLoginHandle } : {}),
+      ...(accountLoginName ? { accountLoginName } : {}),
       ...(currentWork ? { currentWork } : {}),
       startedAt,
       stoppedAt: active ? undefined : (posNum(payload.stoppedAt ?? payload.stopped_at) ?? ts),
@@ -713,6 +731,7 @@ export function createGatewayNowStore(options = {}) {
       subagents: undefined,
       turnActive: undefined,
       accountLoginHandle: undefined,
+      accountLoginName: undefined,
     };
     runtimes.set(runtimeId, updated);
     if (emitDelta) {
@@ -739,7 +758,7 @@ export function createGatewayNowStore(options = {}) {
       ...previous,
       presence,
       active,
-      ...(!active || presence.toLowerCase() === "stale" ? { accountLoginHandle: undefined } : {}),
+      ...(!active || presence.toLowerCase() === "stale" ? { accountLoginHandle: undefined, accountLoginName: undefined } : {}),
       ...(typeof payload?.paused === "boolean" ? { paused: payload.paused } : {}),
       ...(active && incomingTurnActive !== undefined ? { turnActive: incomingTurnActive } : {}),
       ...(active ? { lastHeartbeat: ts } : { stoppedAt: ts, subagents: undefined, turnActive: undefined }),
@@ -1336,6 +1355,8 @@ export function createGatewayNowStore(options = {}) {
       const rawMode = identity.metadata?.default_mode ?? identity.metadata?.defaultMode;
       const modeToken = typeof rawMode === "string" ? rawMode.trim().toLowerCase().replace(/_/g, "-") : undefined;
       const defaultMode = ["auto", "accept-edits", "ask", "skip-all"].includes(modeToken) ? modeToken : undefined;
+      const rawProxyEnabled = identity.metadata?.proxyEnabled ?? identity.metadata?.proxy_enabled;
+      const proxyEnabled = typeof rawProxyEnabled === "boolean" ? rawProxyEnabled : undefined;
       return {
         agent: {
           agentId: identity.agentId,
@@ -1345,6 +1366,7 @@ export function createGatewayNowStore(options = {}) {
           disabled: identity.metadata?.disabledAt !== undefined && identity.metadata?.disabledAt !== null,
           autoReply,
           ...(defaultMode ? { defaultMode } : {}),
+          ...(proxyEnabled !== undefined ? { proxyEnabled } : {}),
           activeRuntime,
         },
         runtimes: list,
@@ -1860,16 +1882,27 @@ export function createGatewayNowStore(options = {}) {
 export const gatewayNowStore = createGatewayNowStore();
 
 const durableEventListeners = new Set();
+const durableTopicGenerations = new Map();
+
+export function getDurableTopicGeneration(topic) {
+  return durableTopicGenerations.get(topic) ?? 0;
+}
 
 export function subscribeDurableEventsCommitted(listener) {
   durableEventListeners.add(listener);
   return () => durableEventListeners.delete(listener);
 }
 
-export function notifyDurableEventCommitted(committed) {
+export function notifyDurableEventCommitted(notice) {
+  if (notice?.topic) {
+    durableTopicGenerations.set(
+      notice.topic,
+      (durableTopicGenerations.get(notice.topic) ?? 0) + 1,
+    );
+  }
   for (const listener of [...durableEventListeners]) {
     try {
-      listener(committed);
+      listener(notice);
     } catch {
       // Isolate subscriber errors.
     }

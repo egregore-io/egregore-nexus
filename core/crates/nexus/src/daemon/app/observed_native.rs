@@ -689,20 +689,54 @@ impl AppState {
         &self,
         row: &SessionRow,
     ) -> Result<String, ContractError> {
-        let runtime = AgentRuntimes::new(&self.store)
+        let runtime_agent_id = match AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&row.session_id.0)
             .await
             .map_err(|e| e.to_contract_error())?
-            .ok_or_else(|| invalid("observed native resume requires its exact durable runtime"))?;
+        {
+            Some(runtime) => runtime.agent_id,
+            None => {
+                let agent_id = row
+                    .agent_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or_else(|| {
+                        invalid("observed native resume requires its exact durable runtime")
+                    })?;
+                if nexus_store::repos::Agents::new(&self.store)
+                    .find_by_id(agent_id)
+                    .await
+                    .map_err(|e| e.to_contract_error())?
+                    .is_none()
+                {
+                    return Err(invalid(
+                        "observed native resume requires its exact durable runtime",
+                    ));
+                }
+                AgentRuntimes::new(&self.store)
+                    .create(nexus_store::repos::NewAgentRuntime {
+                        runtime_id: row.session_id.0.clone(),
+                        agent_id: agent_id.to_owned(),
+                        harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
+                        cwd: row.cwd.clone(),
+                        transport: row.transport.clone(),
+                        presence: Some("offline".into()),
+                        active: false,
+                    })
+                    .await
+                    .map_err(|e| e.to_contract_error())?;
+                agent_id.to_owned()
+            }
+        };
         if row
             .agent_id
             .as_ref()
-            .is_some_and(|id| *id != runtime.agent_id)
+            .is_some_and(|id| *id != runtime_agent_id)
         {
             return Err(invalid(
                 "captured session and runtime agent bindings disagree",
             ));
         }
-        Ok(runtime.agent_id)
+        Ok(runtime_agent_id)
     }
 }

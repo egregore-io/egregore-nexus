@@ -21,16 +21,22 @@ export interface GatewayHookBridgeOptions {
   engine: HookEngine;
   generation: () => string;
   activeEvents?: () => string[];
+  failClosedEvents?: () => string[];
+  eventTimeoutsMs?: () => Record<string, number>;
 }
 
 export function registerGatewayHookBridge(options: GatewayHookBridgeOptions): () => void {
   const activeEvents = options.activeEvents?.();
+  const failClosedEvents = options.failClosedEvents?.();
+  const eventTimeoutsMs = options.eventTimeoutsMs?.();
   return options.connection.registerHooks(
     {
       protocolVersion: 1,
       generation: options.generation(),
       events: ["before_send", "before_auto_reply"],
       ...(activeEvents !== undefined ? { activeEvents } : {}),
+      ...(failClosedEvents !== undefined ? { failClosedEvents } : {}),
+      ...(eventTimeoutsMs !== undefined ? { eventTimeoutsMs } : {}),
     },
     async (request) => evaluate(options.engine, request),
   );

@@ -201,7 +201,7 @@ pub(crate) fn resolve_builtin_harness_executable_with_roots(
     }
 }
 
-fn daemon_launch_base_env() -> Vec<(String, String)> {
+pub(crate) fn daemon_launch_base_env() -> Vec<(String, String)> {
     let nexus_bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(String::from))
@@ -224,6 +224,28 @@ fn probe_harness_headed_launchable_for(kind: &str, installed: bool, is_windows: 
     if is_windows && matches!(kind, "claude" | "agy") {
         // Headed Claude and Antigravity rely on Unix shell hooks not yet ported to Windows.
         return false;
+    }
+    true
+}
+
+fn probe_harness_headed_launchable_with_roots(
+    kind: &str,
+    installed: bool,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+    is_windows: bool,
+) -> bool {
+    if !probe_harness_headed_launchable_for(kind, installed, is_windows) {
+        return false;
+    }
+    if kind == "opencode" {
+        if let Ok(bin) =
+            resolve_builtin_harness_executable_with_roots(kind, None, env, host_roots)
+        {
+            if nexus_harness_opencode::opencode_requires_headless_mode(&bin) {
+                return false;
+            }
+        }
     }
     true
 }
@@ -271,7 +293,13 @@ pub async fn compute_harness_availability_with_env_and_roots(
         .iter()
         .map(|&kind| {
             let installed = probe_harness_installed_with_roots(kind, env, host_roots);
-            let headed = probe_harness_headed_launchable_for(kind, installed, cfg!(windows));
+            let headed = probe_harness_headed_launchable_with_roots(
+                kind,
+                installed,
+                env,
+                host_roots,
+                cfg!(windows),
+            );
             let headless = probe_harness_headless_launchable(kind, installed, env);
             let signed_in_state = if installed && known_signed_in.contains(kind) {
                 HarnessSignedInState::SignedIn
@@ -324,6 +352,13 @@ impl AppState {
                     response: response.clone(),
                     expires_at_ms: now_ms.saturating_add(AVAILABILITY_CACHE_TTL_MS),
                 },
+            );
+        }
+        if let Some(opencode_entry) = response.harnesses.iter().find(|h| h.kind == "opencode") {
+            super::harness_models::prewarm_opencode_models_if_cold(
+                self.nexus_home_path(),
+                opencode_entry,
+                launch_env,
             );
         }
         Ok(response)
@@ -588,6 +623,35 @@ mod tests {
         assert!(!probe_harness_headed_launchable_for("codex", false, false));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn newer_opencode_reports_headed_false_and_headless_true() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let oc = bin_dir.join("opencode");
+        std::fs::write(&oc, "#!/bin/sh\necho 'opencode v2.6.7'\n").unwrap();
+        let mut perms = std::fs::metadata(&oc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&oc, perms).unwrap();
+        let env = vec![("PATH".to_string(), bin_dir.to_string_lossy().into_owned())];
+        let roots = HostUserRoots {
+            home: Some(dir.path().to_path_buf()),
+            ..HostUserRoots::default()
+        };
+        assert!(!probe_harness_headed_launchable_with_roots(
+            "opencode", true, &env, &roots, false
+        ));
+        assert!(!probe_harness_headed_launchable_with_roots(
+            "opencode", true, &env, &roots, true
+        ));
+        std::fs::write(&oc, "#!/bin/sh\necho '1.14.3'\n").unwrap();
+        assert!(probe_harness_headed_launchable_with_roots(
+            "opencode", true, &env, &roots, false
+        ));
+    }
+
     #[test]
     fn dir_mtime_marker_changes_when_user_bin_dir_is_created_and_populated() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,8 +701,7 @@ mod tests {
         let host_roots = HostUserRoots {
             home: Some(host_home.clone()),
             user_profile: Some(host_home.clone()),
-            app_data: None,
-            local_app_data: None,
+            ..HostUserRoots::empty()
         };
 
         // 1. Before installation: availability and launch resolver both report missing for all 5.

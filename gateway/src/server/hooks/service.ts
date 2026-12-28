@@ -46,6 +46,8 @@ import {
 } from "./signing";
 import {
   HookAuditStore,
+  type HookEvaluationRecord,
+  type HookExecutionInput,
   type HookExecutionRecord,
   type HookReceiptRecord,
 } from "./store";
@@ -78,6 +80,10 @@ import {
 } from "../store/legacyConsumerFence";
 
 const SUPPORTED_EVENTS = new Set<string>(HOOK_EVENTS);
+
+function isCoreOwnedHooks(): boolean {
+  return process.env.NEXUS_HOOKS_OWNER?.trim().toLowerCase() === "core";
+}
 
 export interface GatewayHookConnection extends BridgeConnection {
   ready: Promise<void>;
@@ -345,13 +351,15 @@ export class GatewayHookService {
   }
 
   #registerBridge(): void {
-    if (!this.connection) return;
+    if (!this.connection || isCoreOwnedHooks()) return;
     const previous = this.#closeBridge;
     const next = registerGatewayHookBridge({
       connection: this.connection,
       engine: this.engine,
       generation: () => this.generation(),
       activeEvents: () => this.#activeBridgeEvents(),
+      failClosedEvents: () => this.#failClosedBridgeEvents(),
+      eventTimeoutsMs: () => this.#bridgeEventTimeoutsMs(),
     });
     this.#closeBridge = next;
     previous?.();
@@ -365,6 +373,34 @@ export class GatewayHookService {
       }
     }
     return [...active].sort();
+  }
+
+  #failClosedBridgeEvents(): string[] {
+    const failClosed = new Set<string>();
+    for (const hook of this.registry.snapshot().hooks) {
+      if (
+        hook.enabled &&
+        hook.onFailure === "reject" &&
+        (hook.event === "before_send" || hook.event === "before_auto_reply")
+      ) {
+        failClosed.add(hook.event);
+      }
+    }
+    return [...failClosed].sort();
+  }
+
+  #bridgeEventTimeoutsMs(): Record<string, number> {
+    const totals: Record<string, number> = {};
+    for (const hook of this.registry.snapshot().hooks) {
+      if (!hook.enabled) continue;
+      if (hook.event !== "before_send" && hook.event !== "before_auto_reply") continue;
+      totals[hook.event] = (totals[hook.event] ?? 0) + hook.timeoutMs;
+    }
+    const budgets: Record<string, number> = {};
+    for (const [event, totalMs] of Object.entries(totals)) {
+      budgets[event] = totalMs + 1_000;
+    }
+    return budgets;
   }
 
   #syncToolCallsAgentHook(): void {
@@ -556,7 +592,12 @@ class AttestedHookRunner implements HookRunner {
   ) {}
 
   async run(hook: HookManifest, invocation: Parameters<HookRunner["run"]>[1]): Promise<unknown> {
-    const existing = await this.store.execution(invocation.invocationId);
+    let existing: HookExecutionRecord | undefined;
+    try {
+      existing = await this.store.execution(invocation.invocationId);
+    } catch (error) {
+      warnHookAuditFailure("lookup execution", invocation.invocationId, error);
+    }
     if (existing) {
       requireInvocationMatch(existing, hook, invocation);
       if (existing.outcome === "completed") {
@@ -586,7 +627,7 @@ class AttestedHookRunner implements HookRunner {
         completedAt,
         outcome: failureOutcome(hook),
       });
-      await this.store.recordExecution({
+      await recordExecutionBestEffort(this.store, {
         invocationId: invocation.invocationId,
         evaluationId: evaluationId(invocation),
         hookId: hook.id,
@@ -600,14 +641,19 @@ class AttestedHookRunner implements HookRunner {
       throw new HookRunnerFailure(errorMessage(error), executedBy, error);
     }
 
-    await this.store.startExecution({
-      invocationId: invocation.invocationId,
-      evaluationId: evaluationId(invocation),
-      hookId: hook.id,
-      event: invocation.event,
-      artifactDigest,
-      startedAt,
-    });
+    try {
+      await this.store.startExecution({
+        invocationId: invocation.invocationId,
+        evaluationId: evaluationId(invocation),
+        hookId: hook.id,
+        event: invocation.event,
+        artifactDigest,
+        startedAt,
+      });
+    } catch (error) {
+      if (isHookAuditIntegrityError(error)) throw error;
+      warnHookAuditFailure("start execution", invocation.invocationId, error);
+    }
 
     let output: unknown;
     try {
@@ -623,7 +669,7 @@ class AttestedHookRunner implements HookRunner {
         completedAt,
         outcome: failureOutcome(hook),
       });
-      await this.store.recordExecution({
+      await recordExecutionBestEffort(this.store, {
         invocationId: invocation.invocationId,
         evaluationId: evaluationId(invocation),
         hookId: hook.id,
@@ -647,7 +693,7 @@ class AttestedHookRunner implements HookRunner {
       completedAt,
       outcome: "completed",
     });
-    await this.store.recordExecution({
+    await recordExecutionBestEffort(this.store, {
       invocationId: invocation.invocationId,
       evaluationId: evaluationId(invocation),
       hookId: hook.id,
@@ -666,14 +712,21 @@ class AttestedHookRunner implements HookRunner {
 function auditObserver(store: HookAuditStore): HookPipelineObserver {
   return {
     async begin(input) {
-      const record = await store.beginEvaluation({
-        evaluationId: input.context.evaluationId,
-        messageId: input.context.messageId,
-        event: input.event,
-        registryGeneration: input.generation,
-        originalMessage: input.originalMessage,
-        startedAt: input.startedAt,
-      });
+      let record: HookEvaluationRecord;
+      try {
+        record = await store.beginEvaluation({
+          evaluationId: input.context.evaluationId,
+          messageId: input.context.messageId,
+          event: input.event,
+          registryGeneration: input.generation,
+          originalMessage: input.originalMessage,
+          startedAt: input.startedAt,
+        });
+      } catch (error) {
+        if (isHookAuditIntegrityError(error)) throw error;
+        warnHookAuditFailure("begin evaluation", input.context.evaluationId, error);
+        return undefined;
+      }
       const checkpoint = {
         context: {
           evaluationId: record.evaluationId,
@@ -687,10 +740,48 @@ function auditObserver(store: HookAuditStore): HookPipelineObserver {
       }
       return { ...checkpoint, completedOutput: record.completedResult };
     },
-    complete: (context, completedAt, output) =>
-      store.completeEvaluation(context.evaluationId, completedAt, output),
-    fail: (context, completedAt) => store.failEvaluation(context.evaluationId, completedAt),
+    async complete(context, completedAt, output) {
+      try {
+        await store.completeEvaluation(context.evaluationId, completedAt, output);
+      } catch (error) {
+        warnHookAuditFailure("complete evaluation", context.evaluationId, error);
+      }
+    },
+    async fail(context, completedAt) {
+      try {
+        await store.failEvaluation(context.evaluationId, completedAt);
+      } catch (error) {
+        warnHookAuditFailure("fail evaluation", context.evaluationId, error);
+      }
+    },
   };
+}
+
+async function recordExecutionBestEffort(
+  store: HookAuditStore,
+  input: HookExecutionInput,
+): Promise<void> {
+  try {
+    await store.recordExecution(input);
+  } catch (error) {
+    if (isHookAuditIntegrityError(error)) throw error;
+    warnHookAuditFailure("record execution", input.invocationId, error);
+  }
+}
+
+function isHookAuditIntegrityError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return (
+    error.message.startsWith("hook evaluation ID collision for ") ||
+    error.message.startsWith("hook invocation ID collision for ") ||
+    /^hook invocation .+ is already /.test(error.message)
+  );
+}
+
+function warnHookAuditFailure(operation: string, id: string, error: unknown): void {
+  process.stderr.write(
+    `[gateway:hooks] audit ${operation} failed for ${id}: ${errorMessage(error)}\n`,
+  );
 }
 
 function executeAfterReceipt(engine: HookEngine, request: HookAfterReceiptRequest) {

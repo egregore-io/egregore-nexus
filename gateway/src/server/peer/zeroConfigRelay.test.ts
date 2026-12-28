@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { randomBytes } from "node:crypto";
-import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, listTestLocalMessages, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -192,6 +192,7 @@ async function createZeroConfigNode(
       kind,
       payload,
     };
+    await mirrorTestProjectionEvent(db, ev);
     const applied = await applyCanonicalProjection(db, ev);
     if (applied === "applied" && kind === "message.accepted" && active?.bridge) {
       await active.bridge.onLocalMessageAccepted(ev);
@@ -209,7 +210,7 @@ async function createZeroConfigNode(
         if (sendReq.to.verb === "dm") {
           const byId = sendReq.to.agentId
             ? await db.execute({
-                sql: "SELECT agent_id, name FROM identities WHERE agent_id = ? LIMIT 1",
+                sql: "SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
                 args: [sendReq.to.agentId],
               })
             : { rows: [] };
@@ -324,16 +325,14 @@ async function createZeroConfigNode(
 
 async function seedAgent(db: Client, bus: GatewayChangeBus, agentId: string, name: string) {
   const now = Date.now();
-  await db.execute({
-    sql: `INSERT INTO identities (agent_id, name, owner, tier, metadata_json, updated_at)
-          VALUES (?, ?, 'owner', 'agent', ?, ?)`,
-    args: [agentId, name, JSON.stringify({ kind: "agent", defaultHarness: "claude" }), now],
+  await seedTestIdentity(db, {
+    agentId, name, owner: "owner", tier: "agent",
+    metadataJson: JSON.stringify({ kind: "agent", defaultHarness: "claude" }),
+    updatedAt: now,
   });
-  await db.execute({
-    sql: `INSERT INTO runtime_descriptors
-          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
-          VALUES (?, ?, ?, 'claude', 'headless', 'acp', '/tmp', 'online', ?)`,
-    args: [`s_${agentId}`, agentId, `s_${agentId}`, now],
+  await seedTestRuntime(db, {
+    runtimeId: `s_${agentId}`, agentId, sessionId: `s_${agentId}`,
+    harness: "claude", mode: "headless", backend: "acp", cwd: "/tmp", status: "online", updatedAt: now,
   });
   bus.publish("runtime-snapshots");
   bus.publish("fleet-roster");
@@ -437,8 +436,7 @@ describe("zero-config peer linking & data-driven node-identity relay", () => {
     });
     expect(dmRes.status).toBe(201);
     await waitFor(async () => {
-      const rows = await hostNode.db.execute("SELECT body FROM bus_messages WHERE kind = 'dm'");
-      return rows.rows.some((r) => String(r.body) === secretMsg);
+      return listTestLocalMessages(hostNode.db).some((r) => r.kind === "dm" && r.body === secretMsg);
     });
     const relayWireText = Buffer.concat(relay.capturedFrames).toString("utf8");
     expect(relayWireText).not.toContain(secretMsg);

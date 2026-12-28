@@ -61,6 +61,14 @@ const HELD_RESTORE_PARK_MAX: std::time::Duration = std::time::Duration::from_sec
 
 /// Default recheck backoff when a headed TUI prompt is not rendered yet (startup / modal).
 const PROMPT_NOT_READY_RECHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+/// Fallback recheck backoff when a headed harness is on a quota/usage-limit screen without a
+/// parseable reset time; when a reset timer is armed (`quota_exhausted_timed`), delivery parks
+/// completely (zero polling) until the one-shot reset timer rings the lane.
+const QUOTA_EXHAUSTED_FALLBACK_RECHECK_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(300);
+/// Upper bound on repeated `input prompt never rendered` retry backoff so a wedged screen
+/// never hammers every 35s for hours.
+const PROMPT_NOT_READY_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Default recheck backoff when a headed harness is blocked on an interactive operator-action
 /// screen (e.g. sign-in required) so held mail auto-delivers once sign-in completes.
@@ -374,12 +382,38 @@ async fn run(session: SessionId, deps: LoopDeps) {
             )
             .await
             {
-                Ok(Some(batch)) => batch,
+                Ok(Some(mut batch)) => {
+                    let _ =
+                        InboxDrainer::attach_away_summary(&deps.store, &session, &mut batch.batch)
+                            .await;
+                    batch
+                }
                 Ok(None) => {
-                    operator_action_hold.storage_retry.clear();
-                    claim_failure_backoff.clear();
-                    deferred_loop.clear();
-                    break;
+                    let mut summary_batch = NexusBatch {
+                        counts: nexus_contracts::BatchCounts {
+                            dms: 0,
+                            thread: 0,
+                            total: 0,
+                        },
+                        dms: Vec::new(),
+                        threads: Vec::new(),
+                        dm_message_ids: Vec::new(),
+                        thread_message_ids: Vec::new(),
+                        message_ids: Vec::new(),
+                    };
+                    if InboxDrainer::attach_away_summary(&deps.store, &session, &mut summary_batch)
+                        .await
+                    {
+                        crate::drain::TimedNexusBatch {
+                            timing: nexus_contracts::DeliveryTiming::YieldTurn,
+                            batch: summary_batch,
+                        }
+                    } else {
+                        operator_action_hold.storage_retry.clear();
+                        claim_failure_backoff.clear();
+                        deferred_loop.clear();
+                        break;
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, session = %session, "drain failed");
@@ -403,7 +437,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
             );
             let timing = timed_batch.timing;
             let batch = timed_batch.batch;
-            if batch.counts.total == 0 {
+            if batch.counts.total == 0 && batch.dms.is_empty() {
                 operator_action_hold.storage_retry.clear();
                 claim_failure_backoff.clear();
                 break;
@@ -502,7 +536,9 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     AgentState::Busy,
                                 );
                             }
-                            boundary_recheck_at = Some(tokio::time::Instant::now() + delay);
+                            boundary_recheck_at = deferred_loop
+                                .recheck_delay(delay, &reason)
+                                .map(|d| tokio::time::Instant::now() + d);
                             break;
                         }
                         QueueBatchOutcome::OperatorActionHold {
@@ -1064,6 +1100,31 @@ impl DeferredLoopTracker {
         self.head_message_id = None;
         self.consecutive_deferrals = 0;
         self.last_warned_at = None;
+    }
+
+    fn recheck_delay(
+        &self,
+        base: std::time::Duration,
+        reason: &str,
+    ) -> Option<std::time::Duration> {
+        let lower = reason.to_ascii_lowercase();
+        if lower.contains("quota_exhausted_timed") {
+            return None;
+        }
+        if lower.contains("quota_exhausted") {
+            return Some(base.max(QUOTA_EXHAUSTED_FALLBACK_RECHECK_DELAY));
+        }
+        if lower.contains("input prompt never rendered")
+            || lower.contains("terminal did not become ready")
+        {
+            return Some(match self.consecutive_deferrals {
+                0..=3 => base,
+                4 => base.max(std::time::Duration::from_secs(15)),
+                5 => base.max(std::time::Duration::from_secs(60)),
+                _ => base.max(PROMPT_NOT_READY_BACKOFF_MAX),
+            });
+        }
+        Some(base)
     }
 
     async fn record_and_warn(
@@ -1680,7 +1741,9 @@ fn parse_pre_entry_deferred_contract(error: &nexus_contracts::ContractError) -> 
 
 fn pre_entry_deferred_contract_delay(reason: &str) -> std::time::Duration {
     let lower = reason.to_ascii_lowercase();
-    if lower.contains("input prompt never rendered")
+    if lower.contains("quota_exhausted") {
+        QUOTA_EXHAUSTED_FALLBACK_RECHECK_DELAY
+    } else if lower.contains("input prompt never rendered")
         || lower.contains("terminal did not become ready")
     {
         PROMPT_NOT_READY_RECHECK_DELAY
@@ -2463,5 +2526,48 @@ fn bus_user_input_event(session: &SessionId, batch: &NexusBatch) -> WsEvent {
                 "total": batch.counts.total,
             },
         }),
+    }
+}
+
+#[cfg(test)]
+mod quota_and_backoff_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn deferred_loop_backs_off_prompt_not_rendered_and_parks_timed_quota() {
+        let mut tracker = DeferredLoopTracker::default();
+        let base = PROMPT_NOT_READY_RECHECK_DELAY;
+        let prompt_err = "headed raw PTY input prompt never rendered within 30s (Antigravity, agy_unknown_footer)";
+
+        tracker.consecutive_deferrals = 1;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(5)));
+        tracker.consecutive_deferrals = 3;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(5)));
+        tracker.consecutive_deferrals = 4;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(15)));
+        tracker.consecutive_deferrals = 5;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(60)));
+        tracker.consecutive_deferrals = 6;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(300)));
+        tracker.consecutive_deferrals = 54;
+        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(300)));
+
+        // Timed quota_exhausted parks completely (None) so zero polling occurs before reset time.
+        assert_eq!(
+            tracker.recheck_delay(
+                QUOTA_EXHAUSTED_FALLBACK_RECHECK_DELAY,
+                "quota_exhausted_timed: Limit reached, back at 5:09 AM; messages wait"
+            ),
+            None
+        );
+        // Untimed quota_exhausted uses quiet 5-minute fallback.
+        assert_eq!(
+            tracker.recheck_delay(
+                QUOTA_EXHAUSTED_FALLBACK_RECHECK_DELAY,
+                "quota_exhausted: Limit reached; messages wait"
+            ),
+            Some(Duration::from_secs(300))
+        );
     }
 }

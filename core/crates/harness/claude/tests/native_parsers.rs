@@ -242,6 +242,7 @@ fn transcript_parser_accepts_pretty_wrapped_hook_object_stream() {
         Some(TurnBoundary::Stop {
             reason: Some("end_turn".into()),
             last_assistant_message: None,
+            producer_turn_id: None,
         })
     );
 }
@@ -286,6 +287,7 @@ fn transcript_records_recover_session_id_and_assistant_text() {
         Some(TurnBoundary::Stop {
             reason: Some("end_turn".into()),
             last_assistant_message: None,
+            producer_turn_id: None,
         })
     );
 }
@@ -369,6 +371,7 @@ fn stop_hook_records_recover_turn_boundary() {
         Some(TurnBoundary::Stop {
             reason: None,
             last_assistant_message: Some("done".into()),
+            producer_turn_id: None,
         })
     );
 }
@@ -387,6 +390,7 @@ fn stop_failure_hook_records_recover_failed_boundary() {
             error: Some("rate_limit".into()),
             error_details: Some(r#"{"retry_after_ms":1000}"#.into()),
             last_assistant_message: Some("partial".into()),
+            producer_turn_id: None,
         })
     );
 }

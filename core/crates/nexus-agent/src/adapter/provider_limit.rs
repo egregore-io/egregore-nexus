@@ -14,18 +14,204 @@ use super::{
     AdapterInjectError, AdapterOperatorAction, AdapterProviderError, AdapterProviderLimit,
 };
 
+/// Clear, unmistakable provider authentication failure reason that can be shown directly to the
+/// operator (for example "Your OpenCode key has expired") instead of a generic sign-in prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearAuthReason {
+    Expired,
+    NoCredit,
+    InvalidKey,
+}
+
+impl ClearAuthReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::NoCredit => "no_credit",
+            Self::InvalidKey => "invalid_key",
+        }
+    }
+
+    pub fn user_message(self, harness: &HarnessId) -> String {
+        let display = harness_display_name(harness.as_str());
+        match self {
+            Self::Expired => format!("Your {display} key has expired"),
+            Self::NoCredit => format!("Your {display} account has no credit"),
+            Self::InvalidKey => format!("Your {display} key is invalid"),
+        }
+    }
+
+    pub fn format_operator_action_reason(self, harness: &HarnessId) -> String {
+        format!("{}; auth_reason={}", self.user_message(harness), self.code())
+    }
+}
+
+fn harness_display_name(harness: &str) -> &str {
+    let trimmed = harness.trim();
+    if trimmed.eq_ignore_ascii_case("opencode") {
+        "OpenCode"
+    } else if trimmed.eq_ignore_ascii_case("claude") || trimmed.eq_ignore_ascii_case("claude-code")
+    {
+        "Claude"
+    } else if trimmed.eq_ignore_ascii_case("codex") {
+        "Codex"
+    } else if trimmed.eq_ignore_ascii_case("agy") || trimmed.eq_ignore_ascii_case("antigravity") {
+        "Antigravity"
+    } else if trimmed.eq_ignore_ascii_case("hermes") {
+        "Hermes"
+    } else if trimmed.eq_ignore_ascii_case("pi") {
+        "Pi"
+    } else {
+        trimmed
+    }
+}
+
+/// Strictly classify clear, unmistakable provider authentication failure reasons from structured
+/// error text or scrubbed harness error output. Ambiguous messages return `None` so callers keep
+/// the generic sign-in message.
+pub fn classify_clear_auth_reason(text: &str) -> Option<ClearAuthReason> {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "auth_reason=expired",
+        "api key has expired",
+        "api key expired",
+        "key has expired",
+        "key expired",
+        "expired_api_key",
+        "expired api key",
+        "token has expired",
+        "token expired",
+        "expired_token",
+        "credentials have expired",
+        "credential expired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(ClearAuthReason::Expired);
+    }
+    if [
+        "auth_reason=no_credit",
+        "insufficient_balance",
+        "insufficient balance",
+        "insufficient_credit",
+        "insufficient credit",
+        "insufficient credits",
+        "out of credit",
+        "out of credits",
+        "no credit",
+        "no credits",
+        "credit balance is too low",
+        "credit balance too low",
+        "billing_disabled",
+        "billing_required",
+        "payment_required",
+        "payment required",
+        "add credits",
+        "purchase credits",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(ClearAuthReason::NoCredit);
+    }
+    if [
+        "auth_reason=invalid_key",
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "api key not valid",
+        "api_key_invalid",
+        "invalid x-api-key",
+        "invalid authentication credentials",
+        "malformed api key",
+        "revoked api key",
+        "api key has been revoked",
+        "api key revoked",
+        "key is invalid",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return Some(ClearAuthReason::InvalidKey);
+    }
+    None
+}
+
+fn find_clear_auth_reason_in_value(value: &Value) -> Option<ClearAuthReason> {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let norm = normalize_key(key);
+                if matches!(
+                    norm.as_str(),
+                    "status"
+                        | "status_code"
+                        | "statuscode"
+                        | "http_status"
+                        | "httpstatus"
+                        | "http_status_code"
+                        | "httpstatuscode"
+                ) && child.as_i64() == Some(402)
+                {
+                    return Some(ClearAuthReason::NoCredit);
+                }
+                if let Some(reason) = find_clear_auth_reason_in_value(child) {
+                    return Some(reason);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_clear_auth_reason_in_value),
+        Value::String(text) => classify_clear_auth_reason(text),
+        _ => None,
+    }
+}
+
 /// Classify an ACP prompt error before the adapter collapses it to a string.
 ///
-/// Only structured `error.data` (plus ACP's structured auth code) participates. The human-facing
-/// error message is intentionally ignored.
+/// Only structured `error.data` (plus ACP's structured auth code) determines the error category;
+/// once classified as an operator-action auth failure, clear provider reasons (`expired`,
+/// `no_credit`, `invalid_key`) are extracted from `error.data`, `error.message`, or scrubbed
+/// error stderr without exposing raw traces or credentials.
 pub fn classify_acp_prompt_error(
     harness: HarnessId,
     error: &Error,
     source: &str,
 ) -> Option<AdapterInjectError> {
+    classify_acp_prompt_error_with_context(harness, error, source, None)
+}
+
+/// Like [`classify_acp_prompt_error`], with optional scrubbed recent error stderr captured from
+/// the harness subprocess for the current prompt turn.
+pub fn classify_acp_prompt_error_with_context(
+    harness: HarnessId,
+    error: &Error,
+    source: &str,
+    recent_stderr: Option<&str>,
+) -> Option<AdapterInjectError> {
+    let code: i32 = error.code.into();
+    let clear_reason = || {
+        error
+            .data
+            .as_ref()
+            .and_then(find_clear_auth_reason_in_value)
+            .or_else(|| classify_clear_auth_reason(&error.message))
+            .or_else(|| recent_stderr.and_then(classify_clear_auth_reason))
+            .or_else(|| (code == 402).then_some(ClearAuthReason::NoCredit))
+    };
+
     if let Some(data) = error.data.as_ref() {
         if let Some(classified) = classify_structured_payload(harness.clone(), data, source) {
-            return Some(classified);
+            return Some(match classified {
+                AdapterInjectError::OperatorAction(mut action) => {
+                    if let Some(clear) = clear_reason() {
+                        action.reason = clear.format_operator_action_reason(&action.harness);
+                    }
+                    AdapterInjectError::OperatorAction(action)
+                }
+                other => other,
+            });
         }
         if let Some(reason) = retryable_provider_reason(data) {
             return Some(AdapterInjectError::ProviderError(AdapterProviderError {
@@ -39,12 +225,14 @@ pub fn classify_acp_prompt_error(
         }
     }
 
-    let code: i32 = error.code.into();
     match code {
         -32000 | 401 | 402 | 403 => {
+            let reason = clear_reason()
+                .map(|clear| clear.format_operator_action_reason(&harness))
+                .unwrap_or_else(|| format!("acp error code {code} requires operator action"));
             Some(AdapterInjectError::OperatorAction(AdapterOperatorAction {
                 harness,
-                reason: format!("acp error code {code} requires operator action"),
+                reason,
                 provider: None,
                 model: None,
                 source: source.to_string(),
@@ -143,9 +331,13 @@ fn classify_structured_payload(
     let reset_hint = find_reset_hint(value);
 
     if observed.operator_action {
-        let reason = observed
-            .operator_token
-            .unwrap_or_else(|| "operator_action".to_string());
+        let reason = find_clear_auth_reason_in_value(value)
+            .map(|clear| clear.format_operator_action_reason(&harness))
+            .unwrap_or_else(|| {
+                observed
+                    .operator_token
+                    .unwrap_or_else(|| "operator_action".to_string())
+            });
         return Some(AdapterInjectError::OperatorAction(AdapterOperatorAction {
             harness,
             reason,
@@ -357,6 +549,14 @@ fn find_reset_hint(value: &Value) -> Option<ResetHint> {
                     };
                     return Some(ResetHint { unix_ms });
                 }
+                if matches!(
+                    key.as_str(),
+                    "resets_at" | "resetsat" | "reset_at" | "resetat" | "reset_time" | "resettime"
+                ) {
+                    if let Some(unix_ms) = child.as_str().and_then(parse_rfc3339_unix_ms) {
+                        return Some(ResetHint { unix_ms });
+                    }
+                }
                 if let Some(found) = find_reset_hint(child) {
                     return Some(found);
                 }
@@ -366,6 +566,80 @@ fn find_reset_hint(value: &Value) -> Option<ResetHint> {
         Value::Array(items) => items.iter().find_map(find_reset_hint),
         _ => None,
     }
+}
+
+fn parse_rfc3339_unix_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u32 = s[11..13].parse().ok()?;
+    let minute: u32 = s[14..16].parse().ok()?;
+    let second: u32 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if frac_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..frac_len];
+        let mut padded = [b'0'; 3];
+        for (i, b) in frac.bytes().take(3).enumerate() {
+            padded[i] = b;
+        }
+        millis = std::str::from_utf8(&padded).ok()?.parse().ok()?;
+        rest = &after_dot[frac_len..];
+    }
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
+        let sign = if rest.as_bytes()[0] == b'-' { -1 } else { 1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let d = day as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
+        .checked_sub(tz_offset_secs)?;
+    secs.checked_mul(1000)?.checked_add(millis)
 }
 
 fn parse_number_or_string(value: &Value) -> Option<i64> {

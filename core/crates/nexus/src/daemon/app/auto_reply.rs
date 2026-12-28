@@ -51,6 +51,7 @@ impl AppState {
         if let Some(pty) = &self.pty {
             pty.attach_plugin_runtime(self.plugin_runtime.clone());
         }
+        self.start_plugin_hooks();
         self
     }
 

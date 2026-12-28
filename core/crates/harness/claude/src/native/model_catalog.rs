@@ -226,6 +226,8 @@ pub async fn discover_with_timeout(
         .kill_on_drop(false);
     #[cfg(unix)]
     command.process_group(0);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     if let Some(cwd) = ctx.cwd.as_deref().filter(|path| path.is_dir()) {
         command.current_dir(cwd);
     }
@@ -609,7 +611,10 @@ pub(crate) fn is_valid_token(value: &str) -> bool {
 pub enum SlashCommandStep {
     Stage,
     Submit,
+    /// Take the staged command back out of the composer while it holds nothing else.
+    Retract,
     Confirm,
+    CancelConfirmation,
     CancelPicker,
 }
 
@@ -644,6 +649,7 @@ impl SlashCommandStep {
         hints: &[String],
         write: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<bool, String> {
+        let inspected_draft = inspected_draft.map(without_prompt_gutter);
         let composer = || {
             !has_switch_dialog(screen)
                 && !has_model_picker(screen)
@@ -653,7 +659,9 @@ impl SlashCommandStep {
         let bytes = match self {
             Self::Stage if composer() && inspected_draft == Some("") => command.as_bytes(),
             Self::Submit if composer() && inspected_draft == Some(command) => b"\r",
+            Self::Retract if composer() && inspected_draft == Some(command) => b"\x15",
             Self::Confirm if confirmation_matches(screen, command, hints) => b"\r",
+            Self::CancelConfirmation if confirmation_dialog_present(screen) => b"\x1b",
             Self::CancelPicker
                 if command
                     .strip_prefix("/model ")
@@ -667,6 +675,98 @@ impl SlashCommandStep {
         write(bytes)?;
         Ok(true)
     }
+}
+
+/// Claude separates its `❯` from the draft with a no-break space. Draft inspection keeps that
+/// cell because operator drafts are restored verbatim, but it is not part of a typed command.
+fn without_prompt_gutter(draft: &str) -> &str {
+    draft.strip_prefix('\u{a0}').unwrap_or(draft)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmationDialogKind {
+    Model,
+    Effort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParsedConfirmationDialog<'a> {
+    kind: ConfirmationDialogKind,
+    displayed: &'a str,
+    yes_selected: bool,
+}
+
+fn confirmation_dialog_present(screen: &str) -> bool {
+    parse_confirmation_dialog(screen).is_some()
+}
+
+fn strip_option_selector(line: &str) -> (bool, &str) {
+    if let Some(rest) = line.strip_prefix('❯').or_else(|| line.strip_prefix('>')) {
+        (true, rest.trim_start())
+    } else {
+        (false, line)
+    }
+}
+
+fn parse_confirmation_dialog(screen: &str) -> Option<ParsedConfirmationDialog<'_>> {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let title_idx = lines
+        .iter()
+        .rposition(|line| matches!(*line, "Switch model?" | "Change effort level?"))?;
+    let kind = match lines[title_idx] {
+        "Switch model?" => ConfirmationDialogKind::Model,
+        "Change effort level?" => ConfirmationDialogKind::Effort,
+        _ => return None,
+    };
+    let tail = &lines[title_idx + 1..];
+    // Must be near the bottom of the screen so old scrollback cannot match.
+    if tail.len() < 2 || tail.len() > 14 {
+        return None;
+    }
+
+    // Recognise by title plus the two options, tolerating border, body-wrapping, and footer
+    // changes while refusing unrelated dialogs or trailing prompts.
+    let (yes_idx, yes_selected, displayed) =
+        tail.iter().enumerate().take(9).find_map(|(idx, line)| {
+            let (selected, stripped) = strip_option_selector(line);
+            let displayed = stripped.strip_prefix("1. Yes, switch to ")?.trim();
+            if displayed.is_empty() || displayed.chars().any(char::is_control) {
+                return None;
+            }
+            Some((idx, selected, displayed))
+        })?;
+
+    let no_idx = ((yes_idx + 1)..=(yes_idx + 2).min(tail.len() - 1)).find(|&idx| {
+        let (_, stripped) = strip_option_selector(tail[idx]);
+        stripped == "2. No, go back"
+    })?;
+
+    let after_no = &tail[no_idx + 1..];
+    if after_no.len() > 3 {
+        return None;
+    }
+    if after_no.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        line.ends_with('?')
+            || line.starts_with('❯')
+            || line.starts_with("> ")
+            || line.starts_with("────────")
+            || lower.contains("enter to approve")
+            || lower.contains("permission")
+            || lower.contains("sign in to claude")
+    }) {
+        return None;
+    }
+
+    Some(ParsedConfirmationDialog {
+        kind,
+        displayed,
+        yes_selected,
+    })
 }
 
 fn confirmation_matches(screen: &str, command: &str, hints: &[String]) -> bool {
@@ -683,74 +783,27 @@ fn model_confirmation_matches(screen: &str, model_id: &str, hints: &[String]) ->
     if !is_valid_token(model_id) {
         return false;
     }
-    let lines: Vec<_> = screen
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let Some(top) = lines
-        .iter()
-        .rposition(|line| line.starts_with("▔▔▔▔▔▔▔▔") && line.chars().all(|ch| ch == '▔'))
-    else {
+    let Some(dialog) = parse_confirmation_dialog(screen) else {
         return false;
     };
-    let ["Switch model?", "Your next response will be slower and use more tokens", body @ .., yes, "2. No, go back", footer] =
-        &lines[top + 1..]
-    else {
-        return false;
-    };
-    if !is_confirm_dialog_footer_hint(footer) {
-        return false;
-    }
-    let Some(displayed) = yes.strip_prefix("❯ 1. Yes, switch to ") else {
-        return false;
-    };
-    if displayed.is_empty() || displayed.chars().any(char::is_control) {
-        return false;
-    }
-    let body_matches = body.join(" ")
-        == format!(
-            "This conversation is cached for the current model. Switching to {displayed} means the full history gets re-read."
-        );
-    body_matches
-        && (displayed_matches_label(displayed, model_id)
+    dialog.kind == ConfirmationDialogKind::Model
+        && dialog.yes_selected
+        && (displayed_matches_label(dialog.displayed, model_id)
             || hints
                 .iter()
-                .any(|hint| displayed_matches_label(displayed, hint)))
+                .any(|hint| displayed_matches_label(dialog.displayed, hint)))
 }
 
 fn effort_confirmation_matches(screen: &str, effort: &str) -> bool {
     if !is_valid_token(effort) {
         return false;
     }
-    let lines: Vec<_> = screen
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let Some(top) = lines
-        .iter()
-        .rposition(|line| line.starts_with("▔▔▔▔▔▔▔▔") && line.chars().all(|ch| ch == '▔'))
-    else {
+    let Some(dialog) = parse_confirmation_dialog(screen) else {
         return false;
     };
-    let ["Change effort level?", body @ .., yes, "2. No, go back", footer] =
-        &lines[top + 1..]
-    else {
-        return false;
-    };
-    if !is_confirm_dialog_footer_hint(footer) {
-        return false;
-    }
-    let Some(displayed) = yes.strip_prefix("❯ 1. Yes, switch to ") else {
-        return false;
-    };
-    if !displayed.eq_ignore_ascii_case(effort) || body.is_empty() {
-        return false;
-    }
-    let body_lower = body.join(" ").to_ascii_lowercase();
-    body_lower.contains("re-read")
-        && body_lower.contains(&format!("switching to {}", displayed.to_ascii_lowercase()))
+    dialog.kind == ConfirmationDialogKind::Effort
+        && dialog.yes_selected
+        && dialog.displayed.eq_ignore_ascii_case(effort)
 }
 
 fn displayed_matches_label(displayed: &str, label: &str) -> bool {
@@ -814,11 +867,6 @@ fn has_switch_dialog(screen: &str) -> bool {
         .filter(|line| !line.trim().is_empty())
         .take(12)
         .any(|line| matches!(line.trim(), "Switch model?" | "Change effort level?"))
-}
-
-fn is_confirm_dialog_footer_hint(hint: &str) -> bool {
-    let lower = hint.to_ascii_lowercase();
-    lower.contains("enter to confirm") && lower.contains("esc to cancel")
 }
 
 fn is_model_picker_footer_hint(hint: &str) -> bool {
@@ -889,7 +937,7 @@ pub fn command_surface_with_draft(screen: &str, inspected_draft: Option<&str>) -
         CommandSurface::Confirmation
     } else if has_model_picker(screen) {
         CommandSurface::ModelPicker
-    } else if inspected_draft == Some("")
+    } else if inspected_draft.map(without_prompt_gutter) == Some("")
         && crate::native::input_recovery::blocking_dialog(screen).is_none()
         && !has_dialog_hint_at_or_below_bottom_border(screen)
     {

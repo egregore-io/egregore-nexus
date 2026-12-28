@@ -7,7 +7,7 @@ export interface NexusViewFrame {
 }
 
 export function nexusView(frame: SessionFanoutFrame): NexusViewFrame | null {
-  if (frame.lane === "terminal") return null;
+  if (frame.lane === "terminal" || frame.lane === "preview") return null;
   if (frame.lane === "gap") {
     return { cursor: frame.cursor, epoch: frame.epoch, event: { type: "resync", reason: frame.reason } };
   }

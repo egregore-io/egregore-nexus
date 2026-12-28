@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { initSchema } from "@server/conversation/store";
 import { issueBearerToken } from "@server/identity/bearer";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { Kind, Tier } from "@shared/types";
 import type { CommandIntentSender } from "@server/api/http";
 import type { DaemonPushConnection } from "@server/agui/daemonPushRelay.mjs";
@@ -20,11 +21,9 @@ async function source() {
   const canonical = createClient({ url: ":memory:" });
   await initSchema(db);
   await migrateGatewayStore(canonical);
-  await canonical.batch([
-    `INSERT INTO identities VALUES ('a_fixture','fixture','fixture-project','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
-    `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at)
-     VALUES ('r_fixture','a_fixture','s_fixture','claude','headed','online',1)`,
-  ], "write");
+  await applyGatewayDurableTestSchema(canonical);
+  await seedTestIdentity(canonical, { agentId: "a_fixture", name: "fixture", owner: "fixture-project", role: "agent", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+  await seedTestRuntime(canonical, { runtimeId: "r_fixture", agentId: "a_fixture", sessionId: "s_fixture", harness: "claude", mode: "headed", status: "online" });
   let sequence = 0;
   async function token(owner: string) {
     return (await issueBearerToken({ actor: {

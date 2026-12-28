@@ -608,6 +608,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "chrono-tz"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
+dependencies = [
+ "chrono",
+ "phf",
+]
+
+[[package]]
 name = "cipher"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -905,6 +915,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "displaydoc"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ac70aa55017e108007fbaf5aa0f54b021c98f92ff8af59d42eda9da96e3dd4f"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "downcast-rs"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -942,12 +963,14 @@ dependencies = [
 
 [[package]]
 name = "egregore-nexus"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
  "axum",
  "base64",
+ "chrono",
+ "chrono-tz",
  "clap",
  "ed25519-dalek",
  "egregore-nexus",
@@ -980,6 +1003,7 @@ dependencies = [
  "nexus-store",
  "nexus-transcript",
  "portable-pty",
+ "regex",
  "rustix 1.1.4",
  "semver",
  "serde",
@@ -993,6 +1017,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "url",
  "uuid",
  "vt100",
  "windows-sys 0.61.2",
@@ -1000,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "egregore-nexus-common"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "figment",
  "hex",
@@ -1022,7 +1047,7 @@ dependencies = [
 
 [[package]]
 name = "egregore-nexus-notify"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "egregore-nexus-common",
@@ -1580,10 +1605,113 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_collections"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2984d1cd16c883d7935b9e07e44071dca8d917fd52ecc02c04d5fa0b5a3f191c"
+dependencies = [
+ "displaydoc",
+ "potential_utf",
+ "utf8_iter",
+ "yoke",
+ "zerofrom",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_locale_core"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92219b62b3e2b4d88ac5119f8904c10f8f61bf7e95b640d25ba3075e6cac2c29"
+dependencies = [
+ "displaydoc",
+ "litemap",
+ "tinystr",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_normalizer"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c56e5ee99d6e3d33bd91c5d85458b6005a22140021cc324cea84dd0e72cff3b4"
+dependencies = [
+ "icu_collections",
+ "icu_normalizer_data",
+ "icu_properties",
+ "icu_provider",
+ "smallvec",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_normalizer_data"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da3be0ae77ea334f4da67c12f149704f19f81d1adf7c51cf482943e84a2bad38"
+
+[[package]]
+name = "icu_properties"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bee3b67d0ea5c2cca5003417989af8996f8604e34fb9ddf96208a033901e70de"
+dependencies = [
+ "icu_collections",
+ "icu_locale_core",
+ "icu_properties_data",
+ "icu_provider",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_properties_data"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e2bbb201e0c04f7b4b3e14382af113e17ba4f63e2c9d2ee626b720cbce54a14"
+
+[[package]]
+name = "icu_provider"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "139c4cf31c8b5f33d7e199446eff9c1e02decfc2f0eec2c8d71f65befa45b421"
+dependencies = [
+ "displaydoc",
+ "icu_locale_core",
+ "writeable",
+ "yoke",
+ "zerofrom",
+ "zerotrie",
+ "zerovec",
+]
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "idna"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
+dependencies = [
+ "idna_adapter",
+ "smallvec",
+ "utf8_iter",
+]
+
+[[package]]
+name = "idna_adapter"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
+dependencies = [
+ "icu_normalizer",
+ "icu_properties",
+]
 
 [[package]]
 name = "indexmap"
@@ -1850,6 +1978,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "litemap"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92daf443525c4cce67b150400bc2316076100ce0b3686209eb8cf3c31612e6f0"
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1934,7 +2068,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-acceptance"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "egregore-nexus",
@@ -1955,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-acp-stream"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "nexus-contracts",
@@ -1967,7 +2101,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-admin"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "egregore-nexus-common",
@@ -1979,7 +2113,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-agent"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2003,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-bus"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "base64",
@@ -2022,7 +2156,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-contracts"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "jsonschema",
@@ -2035,7 +2169,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-dispatch"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "egregore-nexus-common",
@@ -2048,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-antigravity"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2074,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-claude"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2100,7 +2234,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-codex"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -2129,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-core"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "nexus-contracts",
@@ -2141,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-hermes"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "egregore-nexus-common",
  "libsql",
@@ -2156,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-opencode"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "egregore-nexus-common",
  "libsql",
@@ -2171,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-harness-telemetry"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "nexus-contracts",
  "serde_json",
@@ -2179,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-identity"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "egregore-nexus-common",
@@ -2194,7 +2328,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mux"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "alacritty_terminal",
  "egregore-nexus-common",
@@ -2213,7 +2347,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-pty"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "libc",
@@ -2231,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-search"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "egregore-nexus-common",
@@ -2245,7 +2379,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-store"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -2264,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-transcript"
-version = "0.3.0"
+version = "0.3.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2491,6 +2625,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
+name = "phf"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
+dependencies = [
+ "phf_shared",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher",
+]
+
+[[package]]
 name = "pin-project"
 version = "1.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2574,6 +2726,15 @@ dependencies = [
  "shell-words",
  "winapi",
  "winreg",
+]
+
+[[package]]
+name = "potential_utf"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0103b1cef7ec0cf76490e969665504990193874ea05c85ff9bab8b911d0a0564"
+dependencies = [
+ "zerovec",
 ]
 
 [[package]]
@@ -3184,6 +3345,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphasher"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3214,6 +3381,12 @@ dependencies = [
  "base64ct",
  "der",
 ]
+
+[[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "static_assertions"
@@ -3304,6 +3477,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
 
 [[package]]
+name = "synstructure"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728a70f3dbaf5bab7f0c4b1ac8d7ae5ea60a4b5549c8a5914361c99147a709d2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3373,6 +3557,16 @@ checksum = "71c652a3727a9cbb9a02f707f530b618ce00d0ccd762009c8c23bd191df3c17d"
 dependencies = [
  "num-conv",
  "time-core",
+]
+
+[[package]]
+name = "tinystr"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8323304221c2a851516f22236c5722a72eaa19749016521d6dff0824447d96d"
+dependencies = [
+ "displaydoc",
+ "zerovec",
 ]
 
 [[package]]
@@ -3721,10 +3915,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
+name = "url"
+version = "2.5.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+dependencies = [
+ "form_urlencoded",
+ "idna",
+ "percent-encoding",
+ "serde",
+]
+
+[[package]]
 name = "utf-8"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09cc8ee72d2a9becf2f2febe0205bbed8fc6615b7cb429ad062dc7b7ddd036a9"
+
+[[package]]
+name = "utf8_iter"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "utf8parse"
@@ -4188,6 +4400,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "writeable"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ffae5123b2d3fc086436f8834ae3ab053a283cfac8fe0a0b8eaae044768a4c4"
+
+[[package]]
 name = "xdg-home"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4202,6 +4420,29 @@ name = "yansi"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
+
+[[package]]
+name = "yoke"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abe8c5fda708d9ca3df187cae8bfb9ceda00dd96231bed36e445a1a48e66f9ca"
+dependencies = [
+ "stable_deref_trait",
+ "yoke-derive",
+ "zerofrom",
+]
+
+[[package]]
+name = "yoke-derive"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de844c262c8848816172cef550288e7dc6c7b7814b4ee56b3e1553f275f1858e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+ "synstructure",
+]
 
 [[package]]
 name = "zbus"
@@ -4308,6 +4549,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "zerofrom"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ec05a11813ea801ff6d75110ad09cd0824ddba17dfe17128ea0d5f68e6c5272"
+dependencies = [
+ "zerofrom-derive",
+]
+
+[[package]]
+name = "zerofrom-derive"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11532158c46691caf0f2593ea8358fed6bbf68a0315e80aae9bd41fbade684a1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+ "synstructure",
+]
+
+[[package]]
 name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4321,6 +4583,39 @@ name = "zeroize_derive"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
+name = "zerotrie"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f9152d31db0792fa83f70fb2f83148effb5c1f5b8c7686c3459e361d9bc20bf"
+dependencies = [
+ "displaydoc",
+ "yoke",
+ "zerofrom",
+]
+
+[[package]]
+name = "zerovec"
+version = "0.11.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90f911cbc359ab6af17377d242225f4d75119aec87ea711a880987b18cd7b239"
+dependencies = [
+ "yoke",
+ "zerofrom",
+ "zerovec-derive",
+]
+
+[[package]]
+name = "zerovec-derive"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "625dc425cab0dca6dc3c3319506e6593dcb08a9f387ea3b284dbd52a92c40555"
 dependencies = [
  "proc-macro2",
  "quote",

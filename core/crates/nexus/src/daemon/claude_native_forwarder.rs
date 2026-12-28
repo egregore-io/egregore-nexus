@@ -14,7 +14,10 @@ use nexus_harness_claude::native::model_switch::{
     ModelStageGuard, ModelSwitchNotConfirmed, PostModelSwitchObserved, SwitchControl, MANUAL,
     QUEUED,
 };
-use nexus_pty::{HarnessInput, PendingAutomatedWrite, PtyError, SlashCommandStep};
+use nexus_pty::{
+    HarnessInput, PendingAutomatedWrite, PtyError, ScreenModelBackend, SlashCommandStep,
+    TuiSubmitStrategy,
+};
 use serde_json::{json, Value};
 
 use std::collections::{HashSet, VecDeque};
@@ -57,7 +60,9 @@ use nexus_pty::TurnAcceptanceObserver;
 use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
-use super::adopted_idle::{AdoptedIdleProof, Boundary};
+use super::adopted_idle::{
+    claude_transcript_confirms_prompt_ended, AdoptedIdleProof, AdoptedTurnTail, Boundary,
+};
 
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
 use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
@@ -210,6 +215,8 @@ pub struct ClaudeTurnCompletion {
     pub(super) model_catalog: tokio::sync::Mutex<ModelCatalogCache>,
     /// Synchronized snapshot of cached catalog so sync observers can publish live model state.
     pub(super) cached_catalog_snapshot: Mutex<Option<ModelCatalog>>,
+    /// Deduplicates asynchronous background model catalog probes started by read-only `acp_state`.
+    pub(super) catalog_discovery_in_flight: AtomicBool,
     /// Shared daemon-wide version- and account-keyed Claude model catalog cache.
     pub(super) shared_catalog_cache:
         Mutex<Option<Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>>>,
@@ -225,6 +232,8 @@ pub struct ClaudeTurnCompletion {
     pub(super) model_state_publisher: Mutex<Option<Arc<dyn Fn(Value) + Send + Sync>>>,
     pub(super) last_published_model_state: Mutex<Option<Value>>,
     pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
+    /// The one delivery confirmation, asked before anything is typed or submitted again.
+    pub(super) typed_inputs: crate::daemon::delivery_confirmation::TypedInputs,
 }
 
 #[derive(Clone)]
@@ -303,11 +312,31 @@ pub(super) struct ClaudeActivity {
     transcript_read_incomplete: bool,
     ambiguous: bool,
     pub(super) open: Option<ClaudeHookRecord>,
+    open_turn_id: Option<String>,
+    open_turn_origin: Option<nexus_contracts::TurnOrigin>,
     /// Bounded recent closed `prompt_id`s for the current native session so a queued
     /// `UserPromptSubmit` reusing a prior turn's `prompt_id` closes cleanly on its fresh `Stop`,
     /// while a stale/duplicate `Stop` for an already-closed `prompt_id` never closes a newer turn.
     closed_prompt_ids: VecDeque<String>,
+    /// Bounded recent prompt ids named by a main `UserPromptSubmit` of the current native session.
+    /// Claude may give the turn a new id after its submit hook ran; its `Stop` then names an id
+    /// no submit ever carried.
+    submitted_prompt_ids: VecDeque<String>,
     open_reused_closed_prompt_id: bool,
+    /// Monotonic generation bumped on hook log rotation/truncation or native session switch so
+    /// reused byte `end_offset` values never match decisions from an earlier file generation.
+    hook_generation: u64,
+    /// Bounded recent `UserPromptSubmit` opaque turn keys keyed by `(hook_generation, end_offset)`.
+    hook_submit_turn_keys: VecDeque<(u64, u64, String)>,
+    /// Bounded recent `Stop`/`StopFailure` owner decisions keyed by `(hook_generation, end_offset)`.
+    hook_stop_decisions: VecDeque<(
+        u64,
+        u64,
+        nexus_harness_claude::native::forwarder::ClaudeStopHookDecision,
+    )>,
+    /// Bounded recent `(prompt_id, turn_key)` pairs for closed/superseded turns so delayed
+    /// transcript `Interrupted` rows can be attributed or suppressed accurately.
+    closed_prompt_turn_keys: VecDeque<(String, String)>,
     /// Set by a manual `PreCompact` (an operator `/compact`, which Claude only runs between
     /// turns) and consumed by its `SessionStart(source=compact)`. Fences both the open hook
     /// submit offset and native root input state at `PreCompact`: if any newer hook submit or
@@ -331,7 +360,22 @@ pub(super) struct ClaudeActivity {
     model_source_state: ModelSourceState,
     statusline_active: Option<StatuslineActiveModel>,
     last_persisted_switch_id: Option<u64>,
+    compaction_seq: u64,
+    last_compaction_signal: Option<ClaudeCompactionSignal>,
     pub(super) interrupted: InterruptedPromptTracker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelSensitiveCaller {
+    Operator,
+    Bus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClaudeCompactionSignal {
+    Started,
+    Ended,
+    Refused(String),
 }
 
 pub(crate) struct ClaudeModelSourceGuard<'a> {
@@ -729,8 +773,15 @@ impl ClaudeTurnCompletion {
                 transcript_read_incomplete: false,
                 ambiguous: false,
                 open: None,
+                open_turn_id: None,
+                open_turn_origin: None,
                 closed_prompt_ids: VecDeque::new(),
+                submitted_prompt_ids: VecDeque::new(),
                 open_reused_closed_prompt_id: false,
+                hook_generation: 0,
+                hook_submit_turn_keys: VecDeque::new(),
+                hook_stop_decisions: VecDeque::new(),
+                closed_prompt_turn_keys: VecDeque::new(),
                 manual_compact_pending: None,
                 transcript_turn: ClaudeTurnAncestry::default(),
                 pending_transcript_turn: ClaudeTurnAncestry::default(),
@@ -744,6 +795,8 @@ impl ClaudeTurnCompletion {
                 model_source_state: ModelSourceState::Legacy,
                 statusline_active: None,
                 last_persisted_switch_id: None,
+                compaction_seq: 0,
+                last_compaction_signal: None,
                 interrupted: InterruptedPromptTracker::new(),
             })),
             generation: AtomicU64::new(0),
@@ -766,6 +819,7 @@ impl ClaudeTurnCompletion {
             subagents: Mutex::new(None),
             model_catalog: tokio::sync::Mutex::new(ModelCatalogCache::default()),
             cached_catalog_snapshot: Mutex::new(None),
+            catalog_discovery_in_flight: AtomicBool::new(false),
             shared_catalog_cache: Mutex::new(None),
             catalog_account_key: Mutex::new(
                 nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY.to_owned(),
@@ -776,6 +830,7 @@ impl ClaudeTurnCompletion {
             model_state_publisher: Mutex::new(None),
             last_published_model_state: Mutex::new(None),
             unsubmitted_paste: Mutex::new(UnsubmittedPasteTracker::default()),
+            typed_inputs: Default::default(),
         }
     }
 
@@ -1744,10 +1799,16 @@ impl ClaudeTurnCompletion {
     pub fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         use nexus_contracts::{TurnObservation, TurnObservationStamp, TurnState};
         let state = self.activity.lock().unwrap();
+        let adopted_proof_stale = state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(|proof| !proof.is_current());
+        let has_open =
+            state.valid_owner && !state.unknown && !adopted_proof_stale && state.open.is_some();
         TurnObservation {
             state: if !state.valid_owner {
                 TurnState::Unavailable
-            } else if state.unknown {
+            } else if state.unknown || adopted_proof_stale {
                 TurnState::Unknown
             } else if state.open.is_some() {
                 TurnState::NativeOpen
@@ -1758,6 +1819,16 @@ impl ClaudeTurnCompletion {
                 owner: self.owner.to_string(),
                 revision: state.revision,
             }),
+            turn_id: if has_open {
+                state.open_turn_id.clone()
+            } else {
+                None
+            },
+            turn_origin: if has_open {
+                state.open_turn_origin
+            } else {
+                None
+            },
             ..Default::default()
         }
     }
@@ -1773,6 +1844,92 @@ impl ClaudeTurnCompletion {
     pub fn has_open_turn(&self) -> bool {
         let state = self.activity.lock().unwrap();
         state.valid_owner && state.open.is_some()
+    }
+
+    /// Wait for Claude's own hooks/transcript to confirm the turn is idle, waking directly on
+    /// `self.notify` with no polling loop.
+    pub(crate) async fn wait_for_stop_idle(&self, window: Duration) -> Result<bool, String> {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return Err("native binding was replaced".into());
+                }
+                if !state.unknown
+                    && state.open.is_none()
+                    && state
+                        .adopted_idle
+                        .as_ref()
+                        .is_none_or(AdoptedIdleProof::is_current)
+                {
+                    return Ok(true);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return Err("native binding was replaced".into());
+                }
+                return Ok(!state.unknown
+                    && state.open.is_none()
+                    && state
+                        .adopted_idle
+                        .as_ref()
+                        .is_none_or(AdoptedIdleProof::is_current));
+            }
+        }
+    }
+
+    pub(crate) fn compaction_seq(&self) -> u64 {
+        self.activity.lock().unwrap().compaction_seq
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_model_switch_at(&self, now: std::time::Instant) -> bool {
+        let mut state = self.activity.lock().unwrap();
+        let expired = state.model_switch.expire_holding_state_if_due(now);
+        if expired {
+            state.revision += 1;
+        }
+        expired
+    }
+
+    /// Wait for Claude's own compaction hook or transcript refusal after `after_seq`, waking
+    /// directly on `self.notify` with no polling loop.
+    pub(crate) async fn wait_for_compaction_sign(
+        &self,
+        after_seq: u64,
+        window: Duration,
+    ) -> Result<Option<ClaudeCompactionSignal>, String> {
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return Err("native binding was replaced".into());
+                }
+                if state.compaction_seq > after_seq {
+                    return Ok(state.last_compaction_signal.clone());
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let state = self.activity.lock().unwrap();
+                if !state.valid_owner {
+                    return Err("native binding was replaced".into());
+                }
+                if state.compaction_seq > after_seq {
+                    return Ok(state.last_compaction_signal.clone());
+                }
+                return Ok(None);
+            }
+        }
     }
     pub(crate) fn open_turn_snapshot_for_stop(&self) -> Option<ClaudeOpenTurnStopSnapshot> {
         let state = self.activity.lock().unwrap();
@@ -1845,6 +2002,8 @@ impl ClaudeTurnCompletion {
         let Some(open) = state.open.take() else {
             return false;
         };
+        state.open_turn_id = None;
+        state.open_turn_origin = None;
         state.unknown = false;
         state.ambiguous = false;
         state.transcript_turn = ClaudeTurnAncestry::default();
@@ -1932,26 +2091,111 @@ impl ClaudeTurnCompletion {
                 observed_len.unwrap_or(state.offset),
             )
         };
-        let Some(proof) =
-            AdoptedIdleProof::capture(path, len, |event| classify_adopted_hook(event, &root))
+        let Some(tail) =
+            AdoptedTurnTail::capture(path, len, |event| classify_adopted_hook(event, &root))
         else {
             return;
         };
-        let mut state = self.activity.lock().unwrap();
-        if state.valid_owner
-            && state.revision == revision
-            && self.hook_log.lock().unwrap().as_deref() == Some(path)
-            && proof.is_current()
-        {
-            state.adopted_idle = Some(proof);
+        match tail {
+            AdoptedTurnTail::Idle(proof) => {
+                let mut state = self.activity.lock().unwrap();
+                if state.valid_owner
+                    && state.revision == revision
+                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                    && proof.is_current()
+                {
+                    state.adopted_idle = Some(proof);
+                    state.open = None;
+                    state.open_turn_id = None;
+                    state.open_turn_origin = None;
+                    state.unknown = false;
+                    state.ambiguous = false;
+                }
+            }
+            AdoptedTurnTail::ForegroundIdle(_) => {}
+            AdoptedTurnTail::Open {
+                record,
+                end_offset,
+                proof,
+            } => {
+                let parsed = nexus_harness_claude::native::transcript::parse_hook_record(
+                    &record, end_offset,
+                );
+                if !parsed.valid
+                    || parsed.kind.as_deref() != Some("UserPromptSubmit")
+                    || parsed.session_id.as_deref() != Some(root.as_str())
+                {
+                    return;
+                }
+                let transcript_path = record
+                    .pointer("/payload/transcript_path")
+                    .or_else(|| record.get("transcript_path"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        self.transcript_source
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|(p, _, _)| p.clone())
+                    });
+                let confirmed_ended_in_transcript = transcript_path.as_deref().is_some_and(|tp| {
+                    claude_transcript_confirms_prompt_ended(tp, &root, parsed.prompt_id.as_deref())
+                });
+                let mut state = self.activity.lock().unwrap();
+                if !state.valid_owner
+                    || state.revision != revision
+                    || self.hook_log.lock().unwrap().as_deref() != Some(path)
+                    || !proof.is_current()
+                {
+                    return;
+                }
+                if confirmed_ended_in_transcript {
+                    state.adopted_idle = Some(proof);
+                    state.open = None;
+                    state.open_turn_id = None;
+                    state.open_turn_origin = None;
+                    state.unknown = false;
+                    state.ambiguous = false;
+                } else {
+                    let is_task_notification = parsed
+                        .prompt
+                        .as_deref()
+                        .is_some_and(is_task_notification_prompt);
+                    record_closed_prompt_id(
+                        &mut state.submitted_prompt_ids,
+                        parsed.prompt_id.as_deref(),
+                    );
+                    state.adopted_idle = None;
+                    state.open = Some(parsed);
+                    state.open_turn_id = Some(if is_task_notification {
+                        format!("turn-self-{}", uuid::Uuid::new_v4())
+                    } else {
+                        format!("turn-{}", uuid::Uuid::new_v4())
+                    });
+                    state.open_turn_origin = Some(if is_task_notification {
+                        nexus_contracts::TurnOrigin::ByItself
+                    } else {
+                        nexus_contracts::TurnOrigin::Prompt
+                    });
+                    state.unknown = false;
+                    state.ambiguous = false;
+                }
+            }
         }
     }
 
     pub(super) fn bus_idle(&self) -> bool {
         let state = self.activity.lock().unwrap();
+        let adopted_proof_stale = state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(|proof| !proof.is_current());
         state.valid_owner
             && state.open.is_none()
             && !state.ambiguous
+            && !adopted_proof_stale
             && (!state.unknown
                 || state
                     .adopted_idle
@@ -1973,6 +2217,9 @@ impl ClaudeTurnCompletion {
             state.offset =
                 std::fs::metadata(&path).map_or(state.offset, |m| m.len().max(state.offset));
             state.hook_source_floor = state.offset;
+            state.hook_generation = state.hook_generation.wrapping_add(1);
+            state.hook_submit_turn_keys.clear();
+            state.hook_stop_decisions.clear();
             state.unknown = true;
             *source = Some(path);
         }
@@ -2305,14 +2552,23 @@ impl ClaudeTurnCompletion {
     }
 
     pub async fn accept_native_user_input(&self, record: &ClaudeHookRecord) -> bool {
+        self.accept_native_user_input_with_client_message_id(record)
+            .await
+            .is_some()
+    }
+
+    pub async fn accept_native_user_input_with_client_message_id(
+        &self,
+        record: &ClaudeHookRecord,
+    ) -> Option<Option<String>> {
         // Hooks confirm turn lifecycle and suppress duplicate UserInput display echoes, but never
         // confirm prompt delivery; only the session `.jsonl` entry confirms delivery.
         let state = self.activity.lock().unwrap();
         if !state.valid_owner {
-            return false;
+            return None;
         }
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        let mut any = false;
+        let mut matched_cmsg_id: Option<Option<String>> = None;
         let mut index = 0;
         while index < inputs.len() {
             let pending = &mut inputs[index];
@@ -2321,7 +2577,12 @@ impl ClaudeTurnCompletion {
                 && !pending.hook_absorbed
             {
                 pending.hook_absorbed = true;
-                any = true;
+                let cmsg_id = pending.observer.client_message_id();
+                match &mut matched_cmsg_id {
+                    None => matched_cmsg_id = Some(cmsg_id),
+                    Some(existing) if existing.is_none() => *existing = cmsg_id,
+                    _ => {}
+                }
                 if pending.transcript_credited
                     && (pending.retained_after_queue_admission || pending.registration_dropped)
                 {
@@ -2331,7 +2592,7 @@ impl ClaudeTurnCompletion {
             }
             index += 1;
         }
-        any
+        matched_cmsg_id
     }
 
     /// Confirm registered inputs ONLY from Claude's session `.jsonl` (`user` and `queued_command`
@@ -2558,6 +2819,9 @@ pub(super) fn prune_transcript_accepted(inputs: &mut VecDeque<PendingAcceptedInp
 
 #[async_trait]
 impl ClaudeHookObservationSink for ClaudeTurnCompletion {
+    fn typed_message_id(&self, prompt: &str) -> Option<String> {
+        self.typed_inputs.claim_native_row(prompt)
+    }
     fn model_byte_floor(&self, path: &std::path::Path) -> Option<u64> {
         let state = self.activity.lock().unwrap();
         if !state.valid_owner {
@@ -2791,6 +3055,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     resume_seed_unconfirmed: state.resume_seed_unconfirmed,
                     native_session: root.as_deref(),
                     open: &mut state.open,
+                    open_turn_origin: state.open_turn_origin,
                     unknown: &mut state.unknown,
                     ambiguous: &mut state.ambiguous,
                     revision: &mut state.revision,
@@ -2804,6 +3069,25 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 self.owner,
             );
             if !ended.is_empty() {
+                let ended_key = if state.open.is_none() {
+                    state.open_turn_origin = None;
+                    state.open_turn_id.take()
+                } else {
+                    None
+                };
+                for open in &ended {
+                    record_closed_prompt_id(&mut state.closed_prompt_ids, open.prompt_id.as_deref());
+                    if let (Some(pid), Some(key)) =
+                        (open.prompt_id.as_deref(), ended_key.as_deref())
+                    {
+                        state
+                            .closed_prompt_turn_keys
+                            .push_back((pid.to_string(), key.to_string()));
+                        while state.closed_prompt_turn_keys.len() > 64 {
+                            state.closed_prompt_turn_keys.pop_front();
+                        }
+                    }
+                }
                 let inputs = self.accepted_inputs.lock().unwrap();
                 for pending in inputs.iter() {
                     if pending.receipt.as_ref().is_some_and(|receipt| {
@@ -2839,6 +3123,80 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         self.notify_model_state();
     }
 
+    fn submit_turn_key(&self, end_offset: u64) -> Option<String> {
+        let state = self.activity.lock().unwrap();
+        let gen = state.hook_generation;
+        state
+            .hook_submit_turn_keys
+            .iter()
+            .rev()
+            .find(|(g, off, _)| *g == gen && *off == end_offset)
+            .map(|(_, _, key)| key.clone())
+    }
+
+    fn stop_hook_decision(
+        &self,
+        end_offset: u64,
+    ) -> nexus_harness_claude::native::forwarder::ClaudeStopHookDecision {
+        let state = self.activity.lock().unwrap();
+        let gen = state.hook_generation;
+        state
+            .hook_stop_decisions
+            .iter()
+            .rev()
+            .find(|(g, off, _)| *g == gen && *off == end_offset)
+            .map(|(_, _, d)| d.clone())
+            .unwrap_or(nexus_harness_claude::native::forwarder::ClaudeStopHookDecision::PassThrough)
+    }
+
+    fn interrupted_turn_decision(
+        &self,
+        prompt_id: Option<&str>,
+    ) -> nexus_harness_claude::native::forwarder::ClaudeStopHookDecision {
+        use nexus_harness_claude::native::forwarder::ClaudeStopHookDecision;
+        let state = self.activity.lock().unwrap();
+        if let Some(pid) = prompt_id {
+            if let Some(open) = state.open.as_ref() {
+                if open.prompt_id.as_deref() == Some(pid) {
+                    return state
+                        .open_turn_id
+                        .clone()
+                        .map(|turn_key| ClaudeStopHookDecision::EndsTurn { turn_key })
+                        .unwrap_or(ClaudeStopHookDecision::PassThrough);
+                }
+            }
+            if let Some((_, turn_key)) = state
+                .closed_prompt_turn_keys
+                .iter()
+                .rev()
+                .find(|(p, _)| p == pid)
+            {
+                return ClaudeStopHookDecision::EndsTurn {
+                    turn_key: turn_key.clone(),
+                };
+            }
+            if let Some(open) = state.open.as_ref() {
+                if state.closed_prompt_ids.iter().any(|old| old == pid)
+                    || open
+                        .prompt_id
+                        .as_deref()
+                        .is_some_and(|open_pid| open_pid != pid)
+                {
+                    return ClaudeStopHookDecision::SuppressStale;
+                }
+            }
+            return ClaudeStopHookDecision::PassThrough;
+        }
+        if !state.ambiguous && state.open.is_some() {
+            return state
+                .open_turn_id
+                .clone()
+                .map(|turn_key| ClaudeStopHookDecision::EndsTurn { turn_key })
+                .unwrap_or(ClaudeStopHookDecision::PassThrough);
+        }
+        ClaudeStopHookDecision::PassThrough
+    }
+
     fn observe_hooks(&self, records: &[ClaudeHookRecord], file_len: Option<u64>, complete: bool) {
         let hook_key_mark = self.current_key_seq();
         let mut state = self.activity.lock().unwrap();
@@ -2850,6 +3208,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if file_len.is_none_or(|len| len < state.offset) {
             state.revision +=
                 u64::from(!state.unknown || (!state.ambiguous && state.open.is_some()));
+            state.hook_generation = state.hook_generation.wrapping_add(1);
+            state.hook_submit_turn_keys.clear();
+            state.hook_stop_decisions.clear();
             state.unknown = true;
             state.ambiguous |= state.open.is_some();
             drop(state);
@@ -2898,8 +3259,16 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.resume_seed_unconfirmed = false;
                     state.statusline_active = None;
                     state.last_persisted_switch_id = None;
+                    state.last_compaction_signal = None;
                     state.open = None;
+                    state.open_turn_id = None;
+                    state.open_turn_origin = None;
                     state.closed_prompt_ids.clear();
+                    state.closed_prompt_turn_keys.clear();
+                    state.hook_generation = state.hook_generation.wrapping_add(1);
+                    state.hook_submit_turn_keys.clear();
+                    state.hook_stop_decisions.clear();
+                    state.submitted_prompt_ids.clear();
                     state.open_reused_closed_prompt_id = false;
                     state.manual_compact_pending = None;
                     state.ambiguous = false;
@@ -2934,8 +3303,18 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 continue;
             }
             state.model_switch.observe_hook(record);
+            // A helper's hooks carry its `agent_id`. They never open, hold or end the main turn.
+            let from_helper = record
+                .agent_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty());
             match record.kind.as_deref() {
+                Some("UserPromptSubmit" | "Stop" | "StopFailure") if from_helper => {}
                 Some("UserPromptSubmit") => {
+                    record_closed_prompt_id(
+                        &mut state.submitted_prompt_ids,
+                        record.prompt_id.as_deref(),
+                    );
                     // Ancestry can be empty precisely because a malformed native gap poisoned
                     // it. Only a genuinely new hook prompt, not a duplicate of the current hook,
                     // may replace that poisoned turn with a fresh admission context.
@@ -2957,18 +3336,99 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             state.pending_transcript_turn = ClaudeTurnAncestry::default();
                         }
                     }
-                    let reused_closed_prompt_id = !state.ambiguous
-                        && state.open.is_none()
-                        && record.prompt_id.as_deref().is_some_and(|id| {
-                            state.closed_prompt_ids.iter().any(|old| old == id)
-                        });
-                    state.ambiguous |= state.open.is_some();
-                    state.open = Some(record.clone());
+                    let reused_closed_prompt_id = record.prompt_id.as_deref().is_some_and(|id| {
+                        state.closed_prompt_ids.iter().any(|old| old == id)
+                    });
+                    let is_task_notification = record
+                        .prompt
+                        .as_deref()
+                        .is_some_and(is_task_notification_prompt);
+                    if let Some(task_id) = record
+                        .prompt
+                        .as_deref()
+                        .and_then(completed_task_notification_id)
+                    {
+                        subagent_actions
+                            .push(SubagentHookAction::Remove(format!("claude-bg-{task_id}")));
+                        subagent_actions.push(SubagentHookAction::Remove(format!(
+                            "claude-subagent-{task_id}"
+                        )));
+                    }
+                    let replacing_self_started = state.open_turn_origin
+                        == Some(nexus_contracts::TurnOrigin::ByItself)
+                        && state
+                            .open
+                            .as_ref()
+                            .is_some_and(|open| open.kind.as_deref() != Some("UserPromptSubmit"));
+                    let is_mid_turn_steer = state.open.is_some()
+                        && !replacing_self_started
+                        && record.prompt_id.is_some()
+                        && state
+                            .open
+                            .as_ref()
+                            .and_then(|open| open.prompt_id.as_deref())
+                            == record.prompt_id.as_deref();
+                    if is_mid_turn_steer {
+                        let existing_key = state
+                            .open_turn_id
+                            .clone()
+                            .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4()));
+                        state.open_turn_id = Some(existing_key.clone());
+                        let hook_gen = state.hook_generation;
+                        state
+                            .hook_submit_turn_keys
+                            .push_back((hook_gen, record.end_offset, existing_key));
+                        while state.hook_submit_turn_keys.len() > 128 {
+                            state.hook_submit_turn_keys.pop_front();
+                        }
+                    } else {
+                        if let Some(prev_open) = state.open.take() {
+                            let prev_key = state.open_turn_id.take();
+                            if let (Some(prev_pid), Some(prev_key)) =
+                                (prev_open.prompt_id.as_deref(), prev_key)
+                            {
+                                state
+                                    .closed_prompt_turn_keys
+                                    .push_back((prev_pid.to_string(), prev_key));
+                                while state.closed_prompt_turn_keys.len() > 64 {
+                                    state.closed_prompt_turn_keys.pop_front();
+                                }
+                            }
+                            record_closed_prompt_id(
+                                &mut state.closed_prompt_ids,
+                                prev_open.prompt_id.as_deref(),
+                            );
+                            if !replacing_self_started {
+                                state.ambiguous = true;
+                            }
+                        }
+                        state.open = Some(record.clone());
+                        let turn_key = if is_task_notification {
+                            state.open_turn_origin = Some(nexus_contracts::TurnOrigin::ByItself);
+                            format!("turn-self-{}", uuid::Uuid::new_v4())
+                        } else {
+                            state.open_turn_origin = Some(nexus_contracts::TurnOrigin::Prompt);
+                            format!("turn-{}", uuid::Uuid::new_v4())
+                        };
+                        state.open_turn_id = Some(turn_key.clone());
+                        let hook_gen = state.hook_generation;
+                        state
+                            .hook_submit_turn_keys
+                            .push_back((hook_gen, record.end_offset, turn_key));
+                        while state.hook_submit_turn_keys.len() > 128 {
+                            state.hook_submit_turn_keys.pop_front();
+                        }
+                    }
                     state.manual_compact_pending = None;
-                    state.open_reused_closed_prompt_id = reused_closed_prompt_id;
+                    if !is_mid_turn_steer {
+                        state.open_reused_closed_prompt_id = reused_closed_prompt_id;
+                    }
                     state.unknown = state.ambiguous;
                     self.signal_submission();
-                    if let Some(prompt) = record.prompt.as_deref() {
+                    if is_task_notification {
+                        // Internal `<task-notification>` submits never confirm a pending operator
+                        // or bus prompt receipt.
+                    } else if let Some(prompt) = record.prompt.as_deref() {
                         let ids = record_ids(prompt);
                         'match_hook: for pass in RECEIPT_PASSES {
                             for pending in inputs.iter_mut().filter(|pending| {
@@ -3039,9 +3499,25 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 }
                 Some("Stop" | "StopFailure") => {
                     let is_failure = record.kind.as_deref() == Some("StopFailure");
+                    // Claude runs one main turn at a time. A `Stop` recorded after the open submit
+                    // and naming an id that no submit and no earlier `Stop` carried is therefore
+                    // the end of that turn, whose id Claude changed after its submit hook.
+                    let ends_renamed_turn = state.open.as_ref().is_some_and(|open| {
+                        open.end_offset < record.end_offset
+                            && open.session_id == record.session_id
+                            && matches!((open.hook_at_ms, record.hook_at_ms),
+                                (Some(submit_at), Some(stop_at)) if stop_at >= submit_at)
+                            && record.prompt_id.as_ref().is_some_and(|id| {
+                                !state.submitted_prompt_ids.contains(id)
+                                    && !state.closed_prompt_ids.contains(id)
+                            })
+                    });
+                    let open_prompt_id =
+                        state.open.as_ref().and_then(|open| open.prompt_id.clone());
                     let stop_prompt_id = record
                         .prompt_id
                         .clone()
+                        .filter(|_| !(ends_renamed_turn && open_prompt_id.is_some()))
                         .or_else(|| state.open.as_ref().and_then(|open| open.prompt_id.clone()));
                     let singleton = (!state.ambiguous)
                         .then(|| state.open.as_ref().map(|open| open.end_offset))
@@ -3054,25 +3530,40 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         matches!((submit.hook_at_ms, record.hook_at_ms),
                             (Some(submit_at), Some(stop_at)) if stop_at >= submit_at)
                     };
+                    let ends_self_started_turn = state.open_turn_origin
+                        == Some(nexus_contracts::TurnOrigin::ByItself)
+                        && state.open.as_ref().is_some_and(|open| {
+                            open.kind.as_deref() != Some("UserPromptSubmit")
+                                && open.end_offset <= record.end_offset
+                                && open.session_id == record.session_id
+                                && !record.prompt_id.as_ref().is_some_and(|id| {
+                                    state.closed_prompt_ids.contains(id)
+                                        && matches!((open.hook_at_ms, record.hook_at_ms),
+                                            (Some(open_at), Some(stop_at)) if stop_at < open_at)
+                                })
+                        });
                     let matches = |submit: &ClaudeHookRecord| {
-                        submit.end_offset < record.end_offset
-                            && submit.session_id == record.session_id
-                            && match (&submit.prompt_id, &record.prompt_id) {
-                                (Some(submit_id), Some(stop_id))
-                                    if reused_open && singleton == Some(submit.end_offset) =>
-                                {
-                                    stop_after_submit(submit)
-                                        && (submit_id == stop_id
-                                            || !state
-                                                .closed_prompt_ids
-                                                .iter()
-                                                .any(|old| old == stop_id))
-                                }
-                                (Some(submit_id), Some(stop_id)) => submit_id == stop_id,
-                                // Existing hooks may omit either id. Append order can match only
-                                // the sole observed, nonconflicting open submit; never an overlap.
-                                _ => singleton == Some(submit.end_offset),
-                            }
+                        (ends_self_started_turn
+                            && submit.end_offset <= record.end_offset
+                            && submit.session_id == record.session_id)
+                            || (submit.end_offset < record.end_offset
+                                && submit.session_id == record.session_id
+                                && (ends_renamed_turn && submit.prompt_id == open_prompt_id
+                                    || match (&submit.prompt_id, &record.prompt_id) {
+                                        (Some(submit_id), Some(stop_id)) if reused_open => {
+                                            stop_after_submit(submit)
+                                                && (submit_id == stop_id
+                                                    || (singleton == Some(submit.end_offset)
+                                                        && !state
+                                                            .closed_prompt_ids
+                                                            .iter()
+                                                            .any(|old| old == stop_id)))
+                                        }
+                                        (Some(submit_id), Some(stop_id)) => submit_id == stop_id,
+                                        // Existing hooks may omit either id. Append order can match only
+                                        // the sole observed, nonconflicting open submit; never an overlap.
+                                        _ => singleton == Some(submit.end_offset),
+                                    }))
                     };
                     for pending in inputs.iter_mut() {
                         if pending.receipt.as_ref().is_some_and(matches) {
@@ -3080,12 +3571,46 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         }
                     }
                     if state.open.as_ref().is_some_and(matches) {
-                        if let Some(closed) = state.open.take() {
+                        let closed_prompt_id = if let Some(closed) = state.open.take() {
                             record_closed_prompt_id(
                                 &mut state.closed_prompt_ids,
                                 closed.prompt_id.as_deref(),
                             );
+                            closed.prompt_id
+                        } else {
+                            None
+                        };
+                        let turn_key = state
+                            .open_turn_id
+                            .take()
+                            .unwrap_or_else(|| format!("turn-{}", uuid::Uuid::new_v4()));
+                        if let Some(pid) = closed_prompt_id.as_deref() {
+                            state
+                                .closed_prompt_turn_keys
+                                .push_back((pid.to_string(), turn_key.clone()));
                         }
+                        if let Some(pid) = record.prompt_id.as_deref() {
+                            if closed_prompt_id.as_deref() != Some(pid) {
+                                state
+                                    .closed_prompt_turn_keys
+                                    .push_back((pid.to_string(), turn_key.clone()));
+                            }
+                        }
+                        while state.closed_prompt_turn_keys.len() > 64 {
+                            state.closed_prompt_turn_keys.pop_front();
+                        }
+                        let decision =
+                            nexus_harness_claude::native::forwarder::ClaudeStopHookDecision::EndsTurn {
+                                turn_key,
+                            };
+                        let hook_gen = state.hook_generation;
+                        state
+                            .hook_stop_decisions
+                            .push_back((hook_gen, record.end_offset, decision));
+                        while state.hook_stop_decisions.len() > 128 {
+                            state.hook_stop_decisions.pop_front();
+                        }
+                        state.open_turn_origin = None;
                         record_closed_prompt_id(
                             &mut state.closed_prompt_ids,
                             record.prompt_id.as_deref(),
@@ -3094,24 +3619,55 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.unknown = false;
                         state.ambiguous = false;
                         self.signal();
-                    } else if state.open.as_ref().is_some_and(|open| {
-                        // A delayed duplicate Stop of an already-retired turn, recorded before the
-                        // current submit, is provably not about the current turn: ignore it rather
-                        // than poisoning the current turn as ambiguous.
-                        record.session_id == open.session_id
-                            && record.prompt_id.as_deref().is_some_and(|id| {
-                                state.closed_prompt_ids.iter().any(|old| old == id)
-                            })
-                            && matches!((open.hook_at_ms, record.hook_at_ms),
-                                (Some(submit_at), Some(stop_at)) if stop_at < submit_at)
-                    }) {
-                        // Skip the rest of Stop handling too: its prompt id equals the reused id,
-                        // so applying it would mark the current turn's prompt as stopped.
-                        continue;
                     } else {
-                        state.unknown = true;
-                        state.ambiguous |= state.open.is_some();
+                        let provably_stale = record
+                            .prompt_id
+                            .as_deref()
+                            .is_some_and(|id| state.closed_prompt_ids.iter().any(|old| old == id))
+                            || state.open.as_ref().is_some_and(|open| {
+                                matches!(
+                                    (open.hook_at_ms, record.hook_at_ms),
+                                    (Some(submit_at), Some(stop_at)) if stop_at < submit_at
+                                ) || matches!(
+                                    (open.prompt_id.as_deref(), record.prompt_id.as_deref()),
+                                    (Some(open_pid), Some(stop_pid)) if open_pid != stop_pid
+                                )
+                            });
+                        if provably_stale {
+                            // A Stop/StopFailure that is provably stale (retired prompt_id,
+                            // timestamp earlier than the open submit, or explicit prompt_id
+                            // mismatch against the open turn): suppress it so it never reaches
+                            // WsSink. Unproven keyless Stops stay PassThrough.
+                            let hook_gen = state.hook_generation;
+                            state.hook_stop_decisions.push_back((
+                                hook_gen,
+                                record.end_offset,
+                                nexus_harness_claude::native::forwarder::ClaudeStopHookDecision::SuppressStale,
+                            ));
+                            while state.hook_stop_decisions.len() > 128 {
+                                state.hook_stop_decisions.pop_front();
+                            }
+                        }
+                        if state.open.as_ref().is_some_and(|open| {
+                            // A delayed duplicate Stop of an already-retired turn, recorded before
+                            // the current submit, is provably not about the current turn: ignore it
+                            // rather than poisoning the current turn as ambiguous.
+                            record.session_id == open.session_id
+                                && record.prompt_id.as_deref().is_some_and(|id| {
+                                    state.closed_prompt_ids.iter().any(|old| old == id)
+                                })
+                                && matches!((open.hook_at_ms, record.hook_at_ms),
+                                    (Some(submit_at), Some(stop_at)) if stop_at < submit_at)
+                        }) {
+                            // Skip the rest of Stop handling too: its prompt id equals the reused
+                            // id, so applying it would mark the current turn's prompt as stopped.
+                            continue;
+                        } else {
+                            state.unknown = true;
+                            state.ambiguous |= state.open.is_some();
+                        }
                     }
+                    hook_activity_events.push(if is_failure { "StopFailure" } else { "Stop" });
                     saw_stop_interrupt = true;
                     let session = state.native_session.clone();
                     if is_failure {
@@ -3186,6 +3742,8 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             && state.transcript_input_at_ms == fence.transcript_input_at_ms
                     }) {
                         if let Some(open) = state.open.take() {
+                            state.open_turn_id = None;
+                            state.open_turn_origin = None;
                             record_closed_prompt_id(
                                 &mut state.closed_prompt_ids,
                                 open.prompt_id.as_deref(),
@@ -3208,6 +3766,8 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.pending_transcript_turn = ClaudeTurnAncestry::default();
                     }
                     saw_compact_end = state.open.is_none();
+                    state.compaction_seq = state.compaction_seq.saturating_add(1);
+                    state.last_compaction_signal = Some(ClaudeCompactionSignal::Ended);
                     saw_session_start = true;
                 }
                 Some("SessionStart") if state.open.is_some() => {
@@ -3221,6 +3781,8 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     saw_session_start = true;
                 }
                 Some("PreCompact") => {
+                    state.compaction_seq = state.compaction_seq.saturating_add(1);
+                    state.last_compaction_signal = Some(ClaudeCompactionSignal::Started);
                     let manual = record.trigger.as_deref() == Some("manual");
                     state.manual_compact_pending = manual.then_some(ManualCompactFence {
                         open_end_offset: state.open.as_ref().map(|o| o.end_offset),
@@ -3254,8 +3816,12 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         break;
                     }
                 }
-                Some("PostCompact") if state.open.is_none() => {
-                    saw_compact_end = true;
+                Some("PostCompact") => {
+                    state.compaction_seq = state.compaction_seq.saturating_add(1);
+                    state.last_compaction_signal = Some(ClaudeCompactionSignal::Ended);
+                    if state.open.is_none() {
+                        saw_compact_end = true;
+                    }
                 }
                 Some(
                     ev @ ("PreToolUse"
@@ -3268,6 +3834,36 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         "PostToolUse" => hook_activity_events.push("PostToolUse"),
                         "PostToolUseFailure" => hook_activity_events.push("PostToolUseFailure"),
                         _ => hook_activity_events.push("PermissionRequest"),
+                    }
+                    if from_helper {
+                        continue;
+                    }
+                    // A main-agent tool-start hook (`PreToolUse` / `PermissionRequest`) with no
+                    // open submit means Claude started a turn by itself (for example after a
+                    // background command or helper finished). Never open on `PostToolUse` or
+                    // `PostToolUseFailure`, which can land asynchronously after `Stop` or
+                    // `Interrupted` has already closed the turn.
+                    // Fail closed when resume_seed_unconfirmed or unknown: in doubt, do not open.
+                    if matches!(ev, "PreToolUse" | "PermissionRequest")
+                        && state.open.is_none()
+                        && !state.ambiguous
+                        && !state.resume_seed_unconfirmed
+                        && !state.unknown
+                        && state.valid_owner
+                    {
+                        let mut self_open = record.clone();
+                        if self_open.session_id.is_none() {
+                            self_open.session_id = state.native_session.clone();
+                        }
+                        if self_open.hook_at_ms.is_none() {
+                            self_open.hook_at_ms = u64::try_from(nexus_common::now()).ok();
+                        }
+                        state.open = Some(self_open);
+                        state.open_turn_id = Some(format!("turn-self-{}", uuid::Uuid::new_v4()));
+                        state.open_turn_origin = Some(nexus_contracts::TurnOrigin::ByItself);
+                        state.manual_compact_pending = None;
+                        state.open_reused_closed_prompt_id = false;
+                        state.revision = state.revision.saturating_add(1);
                     }
                     let pid = record
                         .prompt_id
@@ -3407,6 +4003,13 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
     }
     async fn accept_input(&self, record: &ClaudeHookRecord) -> bool {
         self.accept_native_user_input(record).await
+    }
+    async fn accept_input_client_message_id(
+        &self,
+        record: &ClaudeHookRecord,
+    ) -> Option<Option<String>> {
+        self.accept_native_user_input_with_client_message_id(record)
+            .await
     }
     fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
         *self.transcript_source.lock().unwrap() =
@@ -3603,6 +4206,12 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                 wake = true;
                 persist = Self::take_confirmed_for_persist(&mut state);
             }
+            if is_claude_compaction_refusal(output) {
+                state.compaction_seq = state.compaction_seq.saturating_add(1);
+                state.last_compaction_signal =
+                    Some(ClaudeCompactionSignal::Refused(output.trim().to_owned()));
+                wake = true;
+            }
         }
         if let Some((model, effort)) = persist {
             self.notify_model_effort_persisted(model, effort);
@@ -3612,6 +4221,43 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         }
         self.notify_model_state();
     }
+
+    fn observe_compaction_event(&self, phase: &str, detail: Option<&str>) {
+        let signal = match phase {
+            "started" => Some(ClaudeCompactionSignal::Started),
+            "ended" => Some(ClaudeCompactionSignal::Ended),
+            "cleared" => detail
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(|d| ClaudeCompactionSignal::Refused(d.to_owned())),
+            _ => None,
+        };
+        let Some(signal) = signal else {
+            return;
+        };
+        let wake = {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                false
+            } else {
+                state.compaction_seq = state.compaction_seq.saturating_add(1);
+                state.last_compaction_signal = Some(signal);
+                true
+            }
+        };
+        if wake {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+fn is_claude_compaction_refusal(output: &str) -> bool {
+    let lower = output.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && (lower.contains("not enough messages to compact")
+            || lower.contains("nothing to compact")
+            || lower.contains("error during compaction")
+            || lower.contains("failed to compact"))
 }
 
 /// Resolve the bridge paths for a runtime from Claude-owned sidecar state, falling back to the
@@ -3790,6 +4436,34 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                         owner.observe_forwarder_stats(&stats);
                         owner.reconcile_interrupted_operator_settlements();
                     }
+                    if stats.non_compact_session_start_idle {
+                        let open_after_start = completion
+                            .as_ref()
+                            .is_some_and(|owner| owner.activity.lock().unwrap().open.is_some());
+                        if !open_after_start {
+                            let store_is_busy = nexus_store::repos::Sessions::new(&store)
+                                .find_by_session_id(&session)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| row.presence.as_deref() == Some("busy"));
+                            let replayed_open_turn_without_stop =
+                                stats.text_events + stats.tool_call_events > 0
+                                    && stats.turn_end_events == 0;
+                            if store_is_busy || replayed_open_turn_without_stop {
+                                events
+                                    .emit(nexus_contracts::events::WsEvent::AgentUpdate {
+                                        session_id: session.clone(),
+                                        kind: nexus_contracts::AgentUpdateKind::TurnEnd,
+                                        data: serde_json::json!({
+                                            "status": "interrupted",
+                                            "reason": "session_restart",
+                                        }),
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
                     spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
                     if should_ring_delivery_for_stats(stats) {
                         bell.ring(&session);
@@ -3942,6 +4616,47 @@ enum SubagentHookAction {
         task: Option<String>,
         model: Option<String>,
     },
+}
+
+fn is_task_notification_prompt(prompt: &str) -> bool {
+    prompt.trim_start().starts_with("<task-notification>")
+}
+
+fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    let val = rest[..end].trim();
+    (!val.is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)).then_some(val)
+}
+
+/// Extract the finished background task id when a `<task-notification>` prompt reports a terminal
+/// status so `claude_bg` does not remain busy if the resulting self-started turn ends by interrupt
+/// without a `Stop` hook.
+fn completed_task_notification_id(prompt: &str) -> Option<String> {
+    if !is_task_notification_prompt(prompt) {
+        return None;
+    }
+    let task_id = extract_xml_tag_value(prompt, "task-id")?;
+    if task_id.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let status = extract_xml_tag_value(prompt, "status")?.to_ascii_lowercase();
+    matches!(
+        status.as_str(),
+        "completed"
+            | "failed"
+            | "error"
+            | "killed"
+            | "stopped"
+            | "cancelled"
+            | "canceled"
+            | "timed_out"
+            | "timeout"
+    )
+    .then(|| task_id.to_string())
 }
 
 fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<SubagentHookAction>) {
@@ -4376,9 +5091,16 @@ impl ClaudeTurnCompletion {
                         if state.valid_owner && state.model_switch.blocked_by_old_command() {
                             Self::observe_model_dialog(&mut state, &*input);
                         }
+                        let now = std::time::Instant::now();
+                        state.model_switch.expire_late_dialog_watch_if_due(now);
+                        let has_late_watch = state.valid_owner
+                            && !state.model_switch.blocked_by_old_command()
+                            && state.model_switch.has_active_late_dialog_watch(now);
                         let stop = !state.valid_owner
-                            || (!state.model_switch.blocked_by_old_command()
-                                && state.model_switch.queued_command().is_none());
+                            || (!state.model_switch.has_staged_draft()
+                                && !state.model_switch.blocked_by_old_command()
+                                && state.model_switch.queued_command().is_none()
+                                && !has_late_watch);
                         if stop {
                             state.model_switch_worker = false;
                         }
@@ -4421,69 +5143,277 @@ impl ClaudeTurnCompletion {
     }
 
     async fn confirm_model_dialog(&self, input: &dyn HarnessInput) {
-        let pending = {
+        enum ConfirmAction {
+            Active(PendingAutomatedWrite, SlashCommandStep),
+            Late(PendingAutomatedWrite, SlashCommandStep),
+        }
+
+        let action = {
             // Binding retirement and attached interrupts acquire this lane first.
             let _write = self.raw_write_lane.lock().unwrap();
             let mut state = self.activity.lock().unwrap();
-            if !state.valid_owner || !state.model_switch.blocked_by_old_command() {
+            if !state.valid_owner {
                 return;
             }
             let Some(terminal) = input.operator_prompt_screen() else {
                 return;
             };
-            let Some(root) = state.native_session.as_deref() else {
+            let Some(root) = state.native_session.clone() else {
                 return;
             };
-            let Some((command, generation)) = state.model_switch.confirmation_command(root) else {
-                return;
-            };
-            if state.open.is_some()
-                || state.ambiguous
-                || state.model_switch.hook_len.is_none()
-                || self.hook_length(&state) != state.model_switch.hook_len
-                || terminal.daemon_keys_quiet_remaining().is_some()
-                || !terminal.input_screen_available()
-            {
-                return;
-            }
-            let surface = input.slash_command_surface();
-            let step = match surface {
-                nexus_pty::CommandSurface::Confirmation => SlashCommandStep::Confirm,
-                nexus_pty::CommandSurface::ModelPicker => SlashCommandStep::CancelPicker,
-                _ => return,
-            };
-            let hints = state.model_switch.confirmation_hints();
-            let expected_mux_viewer_seq = terminal.human_input_snapshot().mux_viewer_seq;
-            let enqueued = input.begin_checked_slash_command_step_with_hints(
-                &command,
-                &hints,
-                step,
-                Some(generation),
-                expected_mux_viewer_seq,
-                &mut || {
-                    let allowed = state.model_switch.claim_confirmation();
-                    state.revision += 1;
-                    if allowed {
-                        // Record the dialog before the key can remove its last visible frame.
-                        state.model_switch.terminal_surface(surface);
-                        Ok(())
-                    } else {
-                        Err("model switch authority check failed".into())
+            let now = std::time::Instant::now();
+            state.model_switch.expire_late_dialog_watch_if_due(now);
+
+            if state.model_switch.blocked_by_old_command() {
+                let Some((command, submitted_key_seq)) =
+                    state.model_switch.confirmation_command(&root)
+                else {
+                    return;
+                };
+                if state.open.is_some()
+                    || state.ambiguous
+                    || state.model_switch.hook_len.is_none()
+                    || self.hook_length(&state) != state.model_switch.hook_len
+                    || terminal.daemon_keys_quiet_remaining().is_some()
+                    || !terminal.input_screen_available()
+                {
+                    return;
+                }
+                let surface = input.slash_command_surface();
+                let hints = state.model_switch.confirmation_hints();
+                // Claude queries the terminal while it opens the dialog, and an attached one
+                // answers by itself. Only a real keystroke hands the dialog to the operator.
+                let snapshot = terminal.human_input_snapshot();
+                if terminal.key_seq() != submitted_key_seq {
+                    return;
+                }
+                let generation = snapshot.seq;
+                let expected_mux_viewer_seq = snapshot.mux_viewer_seq;
+                match surface {
+                    nexus_pty::CommandSurface::Confirmation => {
+                        let confirm_res = input.begin_checked_slash_command_step_with_hints(
+                            &command,
+                            &hints,
+                            SlashCommandStep::Confirm,
+                            Some(generation),
+                            expected_mux_viewer_seq,
+                            &mut || {
+                                let allowed = state.model_switch.claim_confirmation();
+                                state.revision += 1;
+                                if allowed {
+                                    // Record the dialog before the key can remove its last visible frame.
+                                    state.model_switch.terminal_surface(surface);
+                                    Ok(())
+                                } else {
+                                    Err("model switch authority check failed".into())
+                                }
+                            },
+                        );
+                        match confirm_res {
+                            Ok(Some(pending)) => {
+                                Some(ConfirmAction::Active(pending, SlashCommandStep::Confirm))
+                            }
+                            Ok(None) => {
+                                // A Switch model? / Change effort level? dialog is open, but it
+                                // does not match the requested model/effort (or option 1 is not
+                                // selected): press Esc so the dialog is never left open.
+                                let cancel_res = input.begin_checked_slash_command_step_with_hints(
+                                    &command,
+                                    &hints,
+                                    SlashCommandStep::CancelConfirmation,
+                                    Some(generation),
+                                    expected_mux_viewer_seq,
+                                    &mut || {
+                                        let allowed = state.model_switch.claim_confirmation();
+                                        state.revision += 1;
+                                        if allowed {
+                                            state.model_switch.terminal_surface(surface);
+                                            Ok(())
+                                        } else {
+                                            Err("model switch authority check failed".into())
+                                        }
+                                    },
+                                );
+                                match cancel_res {
+                                    Ok(Some(pending)) => Some(ConfirmAction::Active(
+                                        pending,
+                                        SlashCommandStep::CancelConfirmation,
+                                    )),
+                                    _ => None,
+                                }
+                            }
+                            Err(_) => None,
+                        }
                     }
-                },
-            );
-            let Ok(Some(pending)) = enqueued else {
-                return;
-            };
-            (pending, step)
+                    nexus_pty::CommandSurface::ModelPicker => {
+                        let cancel_res = input.begin_checked_slash_command_step_with_hints(
+                            &command,
+                            &hints,
+                            SlashCommandStep::CancelPicker,
+                            Some(generation),
+                            expected_mux_viewer_seq,
+                            &mut || {
+                                let allowed = state.model_switch.claim_confirmation();
+                                state.revision += 1;
+                                if allowed {
+                                    state.model_switch.terminal_surface(surface);
+                                    Ok(())
+                                } else {
+                                    Err("model switch authority check failed".into())
+                                }
+                            },
+                        );
+                        match cancel_res {
+                            Ok(Some(pending)) => Some(ConfirmAction::Active(
+                                pending,
+                                SlashCommandStep::CancelPicker,
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else if let Some((command, hints, submitted_key_seq, authorized)) =
+                state.model_switch.late_dialog_command(&root, now)
+            {
+                // Post-timeout non-blocking cleanup for a dialog Nexus itself caused (e.g.
+                // sent mid-turn so the dialog appeared after HOLD_TIMEOUT).
+                if state.open.is_some()
+                    || state.ambiguous
+                    || terminal.daemon_keys_quiet_remaining().is_some()
+                    || !terminal.input_screen_available()
+                {
+                    return;
+                }
+                let surface = input.slash_command_surface();
+                let snapshot = terminal.human_input_snapshot();
+                if submitted_key_seq.is_some_and(|submitted| terminal.key_seq() != submitted) {
+                    return;
+                }
+                let generation = Some(snapshot.seq);
+                let expected_mux_viewer_seq = snapshot.mux_viewer_seq;
+                match surface {
+                    nexus_pty::CommandSurface::Confirmation => {
+                        let confirmed = if authorized {
+                            input
+                                .begin_checked_slash_command_step_with_hints(
+                                    &command,
+                                    &hints,
+                                    SlashCommandStep::Confirm,
+                                    generation,
+                                    expected_mux_viewer_seq,
+                                    &mut || {
+                                        if state.model_switch.claim_late_dialog_cleanup() {
+                                            state.revision += 1;
+                                            Ok(())
+                                        } else {
+                                            Err("late dialog cleanup already claimed".into())
+                                        }
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                        } else {
+                            None
+                        };
+                        if let Some(pending) = confirmed {
+                            Some(ConfirmAction::Late(pending, SlashCommandStep::Confirm))
+                        } else {
+                            let cancel_res = input.begin_checked_slash_command_step_with_hints(
+                                &command,
+                                &hints,
+                                SlashCommandStep::CancelConfirmation,
+                                generation,
+                                expected_mux_viewer_seq,
+                                &mut || {
+                                    if state.model_switch.claim_late_dialog_cleanup() {
+                                        state.revision += 1;
+                                        Ok(())
+                                    } else {
+                                        Err("late dialog cleanup already claimed".into())
+                                    }
+                                },
+                            );
+                            match cancel_res {
+                                Ok(Some(pending)) => Some(ConfirmAction::Late(
+                                    pending,
+                                    SlashCommandStep::CancelConfirmation,
+                                )),
+                                _ => None,
+                            }
+                        }
+                    }
+                    nexus_pty::CommandSurface::ModelPicker => {
+                        let cancel_res = input.begin_checked_slash_command_step_with_hints(
+                            &command,
+                            &hints,
+                            SlashCommandStep::CancelPicker,
+                            generation,
+                            expected_mux_viewer_seq,
+                            &mut || {
+                                if state.model_switch.claim_late_dialog_cleanup() {
+                                    state.revision += 1;
+                                    Ok(())
+                                } else {
+                                    Err("late dialog cleanup already claimed".into())
+                                }
+                            },
+                        );
+                        match cancel_res {
+                            Ok(Some(pending)) => Some(ConfirmAction::Late(
+                                pending,
+                                SlashCommandStep::CancelPicker,
+                            )),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
         };
-        let (pending, step) = pending;
-        if pending.wait().await.is_ok() && step == SlashCommandStep::CancelPicker {
-            let mut state = self.activity.lock().unwrap();
-            if state.valid_owner {
-                state.model_switch.mark_picker_cancelled();
+
+        let Some(action) = action else {
+            return;
+        };
+        match action {
+            ConfirmAction::Active(pending, step) => {
+                if pending.wait().await.is_ok() {
+                    let mut state = self.activity.lock().unwrap();
+                    if state.valid_owner {
+                        match step {
+                            SlashCommandStep::CancelPicker => {
+                                state.model_switch.mark_picker_cancelled();
+                            }
+                            SlashCommandStep::CancelConfirmation => {
+                                state.model_switch.mark_confirmation_canceled();
+                                state.revision += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            ConfirmAction::Late(pending, step) => {
+                Self::finish_late_dialog_action(&self.owner, pending, step).await;
             }
         }
+    }
+
+    async fn finish_late_dialog_action(
+        owner: impl std::fmt::Display,
+        pending: PendingAutomatedWrite,
+        step: SlashCommandStep,
+    ) {
+        let outcome = pending.wait().await;
+        tracing::info!(
+            target: "nexus::model_switch",
+            observation_owner = %owner,
+            step = ?step,
+            ok = outcome.is_ok(),
+            "resolved late confirmation dialog after hold timeout"
+        );
     }
 
     // Screen capture can block. Both terminal backends invoke this check after
@@ -4558,6 +5488,13 @@ impl ClaudeTurnCompletion {
             return Err(ModelStageGuard::HookAdvanced);
         }
         let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
+        if state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(|proof| !proof.is_current())
+        {
+            return Err(ModelStageGuard::TurnUnknown);
+        }
         let adopted_idle = state
             .adopted_idle
             .as_ref()
@@ -4568,10 +5505,72 @@ impl ClaudeTurnCompletion {
         Ok(current)
     }
 
+    /// Called with the input lane held. Take a command this binding typed but never submitted
+    /// back out of the composer, so neither the operator nor the next action finds it there.
+    async fn retract_staged_command(&self, input: &dyn HarnessInput) {
+        let pending = {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return;
+            }
+            let terminal = input.operator_prompt_screen();
+            let Some(command) = state.model_switch.staged_draft(
+                terminal.map(ScreenModelBackend::key_seq),
+                tokio::time::Instant::now().into_std(),
+            ) else {
+                return;
+            };
+            if terminal.is_some_and(|screen| screen.daemon_keys_quiet_remaining().is_some()) {
+                return;
+            }
+            let snapshot = terminal.map(ScreenModelBackend::human_input_snapshot);
+            // Removing our own text needs no model authority, which may just have been revoked.
+            input.begin_checked_slash_command_step(
+                &command,
+                SlashCommandStep::Retract,
+                snapshot.map(|s| s.seq),
+                snapshot.map_or(0, |s| s.mux_viewer_seq),
+                &mut || Ok(()),
+            )
+        };
+        let Ok(Some(pending)) = pending else {
+            return;
+        };
+        if let Err(error) = pending.wait().await {
+            tracing::info!(
+                target: "nexus::model_switch",
+                observation_owner = %self.owner,
+                %error,
+                "typed model command could not be taken back yet"
+            );
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if state.valid_owner {
+            state.model_switch.draft_retracted();
+            state.revision += 1;
+            tracing::info!(
+                target: "nexus::model_switch",
+                observation_owner = %self.owner,
+                reason = state.model_switch.reason().unwrap_or("settled"),
+                "unsubmitted model command taken back out of the composer"
+            );
+        }
+    }
+
     /// Called with the input lane held. True means to keep waiting for a native boundary.
     pub(crate) async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
+        // Left over from an earlier attempt: a canceled lane owner, or a composer that did not
+        // show the command yet.
+        self.retract_staged_command(input).await;
+        let waiting = self.stage_and_submit_model(input).await;
+        self.retract_staged_command(input).await;
+        waiting
+    }
+
+    async fn stage_and_submit_model(&self, input: &dyn HarnessInput) -> bool {
         let transcript_source = self.transcript_source_snapshot();
-        let (command, generation, pending_stage) = {
+        let (command, generation, key_seq, pending_stage) = {
             let mut state = self.activity.lock().unwrap();
             let Some(command) = state.model_switch.queued_command() else {
                 return false;
@@ -4597,6 +5596,19 @@ impl ClaudeTurnCompletion {
             // a native boundary, even if its open-turn record is missing.
             let hook_len = match self.model_native_stage_boundary(&state) {
                 Ok(hook_len) => hook_len,
+                Err(ModelStageGuard::TurnAmbiguous)
+                    if state.open.is_some()
+                        && input
+                            .operator_prompt_screen()
+                            .and_then(ScreenModelBackend::contents_for_input)
+                            .is_some_and(|screen| {
+                                TuiSubmitStrategy::Claude
+                                    .claude_footer_shows_interrupt_hint(&screen)
+                                    == Some(true)
+                            }) =>
+                {
+                    return self.wait_for_model_stage(&mut state, ModelStageGuard::TurnJoined);
+                }
                 Err(guard) => return self.wait_for_model_stage(&mut state, guard),
             };
             let floor = hook_len.max(state.offset);
@@ -4612,6 +5624,7 @@ impl ClaudeTurnCompletion {
             {
                 return self.wait_for_model_stage(&mut state, ModelStageGuard::WriteFenceChanged);
             }
+            let key_seq = terminal.map(ScreenModelBackend::key_seq);
             let snapshot = terminal.map(|screen| screen.human_input_snapshot());
             let generation = snapshot.map(|s| s.seq);
             let expected_mux_viewer_seq = snapshot.map_or(0, |s| s.mux_viewer_seq);
@@ -4653,7 +5666,8 @@ impl ClaudeTurnCompletion {
                 }
                 Ok(Some(pending)) => {
                     state.model_switch.stage_write_enqueued();
-                    (command, generation, pending)
+                    state.model_switch.draft_staged(&command, key_seq);
+                    (command, generation, key_seq, pending)
                 }
             }
         };
@@ -4690,6 +5704,7 @@ impl ClaudeTurnCompletion {
         // editable line. The following prompt stays blocked until a matching native hook.
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(50)).await;
+            let transcript_source = self.transcript_source_snapshot();
             let pending_submit = {
                 let mut state = self.activity.lock().unwrap();
                 let fresh = state.model_switch.hook_len.is_some()
@@ -4713,6 +5728,9 @@ impl ClaudeTurnCompletion {
                     }
                 }
                 let expected_mux_viewer_seq = snapshot.map_or(0, |s| s.mux_viewer_seq);
+                let before_enter = nexus_common::now();
+                let transcript_floor =
+                    Self::transcript_floor_with_source(&state, transcript_source.as_ref());
                 let result = Self::begin_model_step(
                     &mut state,
                     input,
@@ -4730,55 +5748,93 @@ impl ClaudeTurnCompletion {
                         }
                         continue;
                     }
-                    Ok(Some(pending)) => (pending, floor),
+                    Ok(Some(pending)) => {
+                        state.model_switch.submit_enqueued();
+                        (pending, floor, before_enter, transcript_floor)
+                    }
                     Err(_) => return false,
                 }
             };
-            let (pending, floor) = pending_submit;
-            if pending.wait().await.is_ok() {
-                let transcript_source = self.transcript_source_snapshot();
+            let (pending, floor, before_enter, transcript_floor) = pending_submit;
+            let submitted = pending.wait().await;
+            if submitted.is_ok() {
                 let mut state = self.activity.lock().unwrap();
                 if state.valid_owner {
-                    let transcript_floor =
-                        Self::transcript_floor_with_source(&state, transcript_source.as_ref());
                     state
                         .model_switch
                         .observation_floor(floor, transcript_floor);
                     state.model_switch.sent_once(floor);
-                    state.model_switch.record_submission_generation(generation);
+                    state.model_switch.submitted_at(before_enter);
+                    state.model_switch.record_submission_key_seq(key_seq);
                     state.next_model_screen_check = None;
                     state.revision += 1;
                 }
+            } else if matches!(submitted, Err(PtyError::HumanInputInterrupted { .. })) {
+                self.activity
+                    .lock()
+                    .unwrap()
+                    .model_switch
+                    .submit_rejected_before_bytes();
             }
             return false;
         }
+        self.activity.lock().unwrap().model_switch.submit_exhausted();
         false
     }
 
     /// Caller holds the prompt lane. Decline this prompt before acceptance ONLY while
     /// `/model` is actively being staged/submitted or awaiting terminal confirmation.
     /// A switch that is merely queued (`waiting_for_idle`, zero bytes written to the PTY)
-    /// must NOT hold bus or user prompt delivery mid-turn.
+    /// Caller holds the prompt lane.
+    /// - Bus messages from other agents may pass a waiting (`QUEUED`) switch mid-turn so
+    ///   inter-agent traffic is never wedged; only active staging/confirmation holds them.
+    /// - The person's own next message must not silently run on the old model: if a switch is
+    ///   queued or actively running, hold until it settles; if the switch failed/timed out,
+    ///   surface a clear error once so Lens knows it did not apply.
     pub(crate) async fn before_model_sensitive_input(
         &self,
         input: &dyn HarnessInput,
     ) -> Result<(), String> {
+        self.before_model_sensitive_input_for(input, ModelSensitiveCaller::Bus)
+            .await
+    }
+
+    pub(crate) async fn before_model_sensitive_input_for(
+        &self,
+        input: &dyn HarnessInput,
+        caller: ModelSensitiveCaller,
+    ) -> Result<(), String> {
+        let is_operator = matches!(caller, ModelSensitiveCaller::Operator);
         if self.dispatch_model(input).await {
             let state = self.activity.lock().unwrap();
             let reason = state.model_switch.reason().unwrap_or("waiting_for_idle");
             if reason == MANUAL {
                 return Err(model_confirmation_hold());
             }
-            // Nothing was written to the PTY: the switch stays queued for the next idle
-            // boundary while bus/user messages continue delivering normally mid-turn.
-            return Ok(());
+            if !is_operator {
+                // Bus messages from other agents may pass a waiting switch mid-turn.
+                return Ok(());
+            }
+            let reason_owned = reason.to_owned();
+            drop(state);
+            self.notify_model_state();
+            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
+                "model switch pending ({reason_owned}); holding your message so it does not run on the old model"
+            )));
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut resolve_late_dialog = false;
         loop {
             let changed = self.notify.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            {
+            enum LoopDecision {
+                ReturnOk,
+                ReturnErr(String),
+                Break,
+                Wait,
+            }
+            let decision = {
                 let mut state = self.activity.lock().unwrap();
                 if !state.valid_owner {
                     return Err("native binding was replaced".into());
@@ -4790,39 +5846,98 @@ impl ClaudeTurnCompletion {
                     state.revision += 1;
                 }
                 let active_switch_hold = state.model_switch.blocks_prompt()
-                    && state.model_switch.reason() != Some(QUEUED);
+                    && (is_operator || state.model_switch.reason() != Some(QUEUED));
                 if !active_switch_hold && !state.model_switch.check_composer {
+                    if is_operator {
+                        if let Some(failure) = state.model_switch.take_unreported_operator_failure()
+                        {
+                            LoopDecision::ReturnErr(nexus_pty::headed_not_sent_error(failure))
+                        } else {
+                            resolve_late_dialog = state
+                                .model_switch
+                                .has_active_late_dialog_watch(std::time::Instant::now());
+                            LoopDecision::ReturnOk
+                        }
+                    } else {
+                        resolve_late_dialog = state
+                            .model_switch
+                            .has_active_late_dialog_watch(std::time::Instant::now());
+                        LoopDecision::ReturnOk
+                    }
+                } else {
+                    let surface = input.slash_command_surface();
+                    if state.model_switch.terminal_surface(surface) {
+                        state.revision += 1;
+                    }
+                    let active_switch_hold = state.model_switch.blocks_prompt()
+                        && (is_operator || state.model_switch.reason() != Some(QUEUED));
+                    if !active_switch_hold && !state.model_switch.check_composer {
+                        if is_operator {
+                            if let Some(failure) =
+                                state.model_switch.take_unreported_operator_failure()
+                            {
+                                LoopDecision::ReturnErr(nexus_pty::headed_not_sent_error(failure))
+                            } else {
+                                resolve_late_dialog = state
+                                    .model_switch
+                                    .has_active_late_dialog_watch(std::time::Instant::now());
+                                LoopDecision::ReturnOk
+                            }
+                        } else {
+                            resolve_late_dialog = state
+                                .model_switch
+                                .has_active_late_dialog_watch(std::time::Instant::now());
+                            LoopDecision::ReturnOk
+                        }
+                    } else if matches!(
+                        surface,
+                        nexus_pty::CommandSurface::Confirmation
+                            | nexus_pty::CommandSurface::ModelPicker
+                    ) || !state.model_switch.sent()
+                    {
+                        LoopDecision::Break
+                    } else {
+                        LoopDecision::Wait
+                    }
+                }
+            };
+            match decision {
+                LoopDecision::ReturnOk => {
+                    if resolve_late_dialog {
+                        self.confirm_model_dialog(input).await;
+                    }
                     return Ok(());
                 }
-                let surface = input.slash_command_surface();
-                if state.model_switch.terminal_surface(surface) {
-                    state.revision += 1;
+                LoopDecision::ReturnErr(failure) => {
+                    self.notify_model_state();
+                    return Err(failure);
                 }
-                let active_switch_hold = state.model_switch.blocks_prompt()
-                    && state.model_switch.reason() != Some(QUEUED);
-                if !active_switch_hold && !state.model_switch.check_composer {
-                    return Ok(());
-                }
-                if matches!(
-                    surface,
-                    nexus_pty::CommandSurface::Confirmation
-                        | nexus_pty::CommandSurface::ModelPicker
-                ) || !state.model_switch.sent()
-                {
-                    break;
-                }
+                LoopDecision::Break => break,
+                LoopDecision::Wait => {}
             }
             if tokio::time::timeout_at(deadline, changed).await.is_err() {
                 break;
             }
         }
-        let state = self.activity.lock().unwrap();
+        let mut state = self.activity.lock().unwrap();
         if state.model_switch.reason() == Some(MANUAL) {
             drop(state);
             self.notify_model_state();
             return Err(model_confirmation_hold());
         }
-        if state.model_switch.reason() == Some(QUEUED) && !state.model_switch.check_composer {
+        if !is_operator
+            && state.model_switch.reason() == Some(QUEUED)
+            && !state.model_switch.check_composer
+        {
+            return Ok(());
+        }
+        if is_operator && !state.model_switch.blocks_prompt() && !state.model_switch.check_composer
+        {
+            if let Some(failure) = state.model_switch.take_unreported_operator_failure() {
+                drop(state);
+                self.notify_model_state();
+                return Err(nexus_pty::headed_not_sent_error(failure));
+            }
             return Ok(());
         }
         let reason = state

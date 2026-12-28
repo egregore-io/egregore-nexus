@@ -295,6 +295,11 @@ impl CodexAdapter {
                     std::env::var_os("HOME")
                         .filter(|v| !v.is_empty())
                         .map(|h| std::path::PathBuf::from(h).join(".codex"))
+                })
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| std::path::PathBuf::from(h).join(".codex"))
                 });
             let extra_refs: Vec<&Path> = extra_skill_dirs.iter().map(Path::new).collect();
             if let Ok(resolved) = skill::resolve_and_prepare_single_codex_home(
@@ -1047,6 +1052,16 @@ impl Adapter for CodexAdapter {
 
     fn settles_bus_at_first_model_event(&self) -> bool {
         true
+    }
+
+    fn install_unsolicited_relay(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>> {
+        Some(self.engine.install_unsolicited_relay())
+    }
+
+    fn clear_unsolicited_relay(&self) {
+        self.engine.clear_unsolicited_relay();
     }
 
     async fn inject_with_owned_live_relay(

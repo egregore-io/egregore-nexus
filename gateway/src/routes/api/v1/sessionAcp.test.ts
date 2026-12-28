@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { issueBearerToken } from "@server/identity/bearer";
 import { Kind, Tier } from "@shared/types";
 import { DaemonIpcError } from "@server/daemon/ipc";
@@ -23,11 +24,11 @@ const databases: Client[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 async function fixture() {
-  const db = createClient({ url: ":memory:" }); databases.push(db); await migrateGatewayStore(db);
-  await db.batch([
-    `INSERT INTO identities (agent_id,name,owner,role,tier,metadata_json,updated_at) VALUES ('a_target','target',NULL,'default','agent','{"ownerAgentId":"a_owner"}',1)`,
-    `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_target','a_target','s_target','claude','headless','online',1)`,
-  ], "write");
+  const db = createClient({ url: ":memory:" }); databases.push(db);
+  await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
+  await seedTestIdentity(db, { agentId: "a_target", name: "target", role: "default", tier: "agent", metadataJson: '{"ownerAgentId":"a_owner"}' });
+  await seedTestRuntime(db, { runtimeId: "r_target", agentId: "a_target", sessionId: "s_target", harness: "claude", mode: "headless", status: "online" });
   const read = vi.fn(async (): Promise<unknown> => structuredClone(state));
   const call = vi.fn(async (): Promise<Record<string, unknown>> => ({ configOptions: [{ ...options[0], currentValue: "m/b" }, { ...options[1], options: [], currentValue: "none" }] }));
   const submit = vi.fn();
@@ -110,13 +111,13 @@ describe("exact session ACP configuration", () => {
     const report = { backend, observerActive: true, reportRevision: 4, configured: unknown,
       turnSelected: unknown, responseReported: unknown, [kind]: { status: "observed", capability: "supported", observation } };
     expect((await (await f.request("models")).json()).reportedActive).toBeNull();
-    await f.db.execute({ sql: "UPDATE runtime_descriptors SET model_report_revision=4, model_report_json=? WHERE runtime_id='r_target'",
+    await f.db.execute({ sql: "UPDATE core_shared_runtime_status_v1 SET model_report_revision=4, model_report_json=? WHERE runtime_id='r_target'",
       args: [JSON.stringify(report)] });
     expect((await (await f.request("models")).json()).reportedActive).toEqual({ kind, ...observation });
     f.read.mockResolvedValue({ ...state, backend: "headed", nativeSessionId: "other-root", session: null });
     expect((await (await f.request("models")).json()).reportedActive).toBeNull();
     f.read.mockResolvedValue({ ...state, backend: "headed", nativeSessionId: "root", session: null });
-    await f.db.execute({ sql: "UPDATE runtime_descriptors SET model_report_json=? WHERE runtime_id='r_target'",
+    await f.db.execute({ sql: "UPDATE core_shared_runtime_status_v1 SET model_report_json=? WHERE runtime_id='r_target'",
       args: [JSON.stringify({ ...report, observerActive: false })] });
     expect((await (await f.request("models")).json()).reportedActive).toBeNull();
     f.read.mockResolvedValue({ ...state, backend: "headed", binding: { ...state.binding, runtimeId: "r_other" } });
@@ -161,7 +162,7 @@ describe("exact session ACP configuration", () => {
       }],
     };
     f.read.mockResolvedValue({ ...state, backend: "headed", session: null, modelCatalog, methods });
-    await f.db.execute("UPDATE runtime_descriptors SET model_report_revision=1, model_report_json='{'");
+    await f.db.execute("UPDATE core_shared_runtime_status_v1 SET model_report_revision=1, model_report_json='{'");
     const response = await f.request("models");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ availability: "available", effortAvailability: "available", modelCatalog, methods,
@@ -196,7 +197,7 @@ describe("exact session ACP configuration", () => {
     expect((await f.request("acp", body, await f.token(["agent:read"]))).status).toBe(403);
     const foreign = await f.token(["agent:configure"], "a_foreign");
     expect((await f.request("acp", body, foreign)).status).toBe(403);
-    await f.db.execute("UPDATE identities SET metadata_json='{}'");
+    await f.db.execute("UPDATE identities_metadata_v1 SET metadata_json='{}'");
     expect((await f.request("acp", body, foreign)).status).toBe(403);
     expect(f.call).not.toHaveBeenCalled();
   });
@@ -301,7 +302,7 @@ describe("exact session ACP configuration", () => {
   });
   it("viewer delegation can read but cannot select a model", async () => {
     const f = await fixture();
-    await f.db.execute(`UPDATE identities SET metadata_json = '{"ownerAgentId":"a_owner","accessGrants":[{"principalAgentId":"a_viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}' WHERE agent_id='a_target'`);
+    await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json = '{"ownerAgentId":"a_owner","accessGrants":[{"principalAgentId":"a_viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}' WHERE agent_id='a_target'`);
     const access = await f.token(["agent:read", "agent:configure"], "a_viewer");
     expect((await f.request("config", undefined, access)).status).toBe(200);
     const change = await f.request("acp", { jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_target", configId: "provider-model", value: "m/b" } }, access);
@@ -369,7 +370,7 @@ describe("exact session ACP configuration", () => {
     }
 
     // Viewer delegation can call read-only _nexus/session/background_tasks/list
-    await f.db.execute(`UPDATE identities SET metadata_json = '{"ownerAgentId":"a_owner","accessGrants":[{"principalAgentId":"a_viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}' WHERE agent_id='a_target'`);
+    await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json = '{"ownerAgentId":"a_owner","accessGrants":[{"principalAgentId":"a_viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}' WHERE agent_id='a_target'`);
     const viewerToken = await f.token(["agent:read"], "a_viewer");
     f.call.mockResolvedValueOnce({ tasks: [{ id: "bg-1", who: "Bash", kind: "background_process", startedAt: 1000, live: true }], capabilities: bgCaps });
     const listRes = await f.request("acp", {

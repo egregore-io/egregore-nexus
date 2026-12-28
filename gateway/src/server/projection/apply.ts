@@ -23,6 +23,7 @@ import {
   notifyTransportOutbox,
 } from "../transport/outbox";
 import { recordDeveloperMessageEvents } from "../agui/gatewayDeveloperEvents";
+import { durableTopicForKind } from "../store/repos/durableEvents";
 import { agentRoleChangeAuditStatement } from "../mcp/acl";
 import { getBoundGatewayStreamDb, type GatewayStreamDb } from "../store/streamDb";
 
@@ -450,6 +451,27 @@ export async function applyCanonicalProjection(
     ...pendingEffects.batchStatements,
     ...buildDurableCursorWriteStatements(source, previous, event, now),
   ];
+  const durableTopic = durableTopicForKind(event.kind);
+  if (durableTopic) {
+    const payloadJson = JSON.stringify(event.payload ?? {});
+    writeStmts.push({
+      sql: `INSERT INTO gateway_durable_events (
+              event_id, daemon_epoch, daemon_seq, topic, kind,
+              occurred_at, payload_json, payload_bytes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_id) DO NOTHING`,
+      args: [
+        event.eventId,
+        event.daemonEpoch,
+        event.seq,
+        durableTopic,
+        event.kind,
+        event.occurredAt,
+        payloadJson,
+        Buffer.byteLength(payloadJson, "utf8"),
+      ],
+    });
+  }
   if (options?.recordAfterCommitObligation && event.kind === "message.accepted") {
     const payload = objectPayload(event.payload);
     const messageId = optionalString(payload.messageId) ?? null;

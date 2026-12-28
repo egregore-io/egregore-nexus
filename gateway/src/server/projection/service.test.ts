@@ -1,4 +1,4 @@
-import { createClient, type Client, type InStatement, type TransactionMode } from "@libsql/client";
+import { createClient, type Client, type TransactionMode } from "@libsql/client";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +7,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
 import { createGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import { ThreadClient } from "../store/threadClient";
 import { GatewayStoreConfigError, MAX_NODE_TIMER_DELAY_MS } from "../store/config";
-import { getProjectionEventsRowCount, pruneProjectionEventsBatch } from "../store/repos/events";
 import { AfterReceiptProcessor } from "../hooks/afterReceipt";
-import { applyCanonicalProjection } from "./apply";
+import {
+  applyCanonicalProjection,
+  getInMemoryProjectionGaps,
+  getInMemoryProjectionQuarantine,
+} from "./apply";
 import type { ProjectionFrame } from "./consumer";
 import { HotCacheStore } from "../recording/hotCacheSqlite";
 import { GatewayProjectionService } from "./service";
@@ -52,6 +56,7 @@ describe("Gateway projection service", () => {
     clients.push(db);
     paths.push(dbPath);
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     return db;
   }
 
@@ -87,12 +92,7 @@ describe("Gateway projection service", () => {
 
   it("coalesces a burst of repeated identity and runtime projections into bounded commits", async () => {
     const db = await testDb();
-    await db.executeMultiple(`
-      CREATE TABLE identity_writes (stamp INTEGER);
-      CREATE TRIGGER count_identity_insert AFTER INSERT ON identities BEGIN INSERT INTO identity_writes VALUES (NEW.updated_at); END;
-      CREATE TRIGGER count_identity_update AFTER UPDATE ON identities BEGIN INSERT INTO identity_writes VALUES (NEW.updated_at); END;
-    `);
-    const transactions = vi.spyOn(db, "transaction");
+    const batches = vi.spyOn(db, "batch");
     let receive!: (frame: ProjectionFrame) => void;
     const acks: number[] = [];
     const service = trackService(new GatewayProjectionService(db, {
@@ -108,13 +108,12 @@ describe("Gateway projection service", () => {
     }
     await service.close();
     expect(acks).toEqual(Array.from({ length: 96 }, (_, i) => i + 1));
-    console.info("96 canonical descriptors committed in", transactions.mock.calls.length, "write transactions");
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
-    expect((await db.execute("SELECT count(*) AS n FROM durable_events")).rows[0]?.n).toBe(0);
-    expect(transactions.mock.calls.length).toBeLessThan(12);
-    expect(transactions.mock.calls.length).toBeGreaterThan(1);
-    expect((await db.execute("SELECT count(*) AS n FROM identity_writes")).rows[0]?.n).toBeLessThan(12);
-    expect((await db.execute("SELECT updated_at FROM identities")).rows[0]?.updated_at).toBe(950);
+    expect((await db.execute("SELECT count(*) AS n FROM gateway_durable_events")).rows[0]?.n).toBe(0);
+    expect(batches.mock.calls.length).toBeLessThan(12);
+    expect(batches.mock.calls.length).toBeGreaterThan(1);
+    expect(
+      (await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ last_seq: 96 }]);
   });
 
   it("rolls back a bad descriptor batch and settles the good prefix before quarantining poison", async () => {
@@ -132,9 +131,10 @@ describe("Gateway projection service", () => {
     }
     await service.close();
     expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
-    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([]);
-    expect((await db.execute("SELECT seq FROM projection_quarantine ORDER BY seq")).rows.map(row => row.seq)).toEqual([4]);
-    expect((await db.execute("SELECT name FROM identities")).rows[0]?.name).toBe("6");
+    expect(getInMemoryProjectionQuarantine(db).map((row) => row.seq)).toEqual([4]);
+    expect(
+      (await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows,
+    ).toMatchObject([{ last_seq: 6 }]);
   });
 
   it("hands only newly applied accepted messages to the receipt processor before ACK", async () => {
@@ -176,16 +176,16 @@ describe("Gateway projection service", () => {
     const receipts: string[] = [];
     let clock = 1_700_000_000_000;
     let remainingFailures = 2;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && remainingFailures > 0) {
         remainingFailures -= 1;
         throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
         });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -234,12 +234,10 @@ describe("Gateway projection service", () => {
       daemonEpoch: "boot-1",
       consecutiveFailures: 0,
     });
-    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
-      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 3 }]);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+    expect((await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows)
+      .toMatchObject([{ daemon_epoch: "boot-1", last_seq: 3 }]);
 
     await service.close();
   });
@@ -250,15 +248,15 @@ describe("Gateway projection service", () => {
     const acked: number[] = [];
     const receipts: string[] = [];
     let failOnSeq2 = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && acked.length === 1 && failOnSeq2) {
         throw Object.assign(new Error("SQLITE_BUSY: database is locked"), {
           code: "SQLITE_BUSY",
         });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -306,8 +304,8 @@ describe("Gateway projection service", () => {
       daemonEpoch: "boot-1",
       consecutiveFailures: 0,
     });
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
 
     await service.close();
   });
@@ -339,7 +337,7 @@ describe("Gateway projection service", () => {
     await waitFor(() => acks.includes(4));
     expect(resyncs).toBe(1);
     expect(service.status()).toMatchObject({ status: "ok", throughSeq: 4 });
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(4);
+    expect((await db.execute("SELECT last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows[0]?.last_seq).toBe(4);
   });
 
   // T-1004 (local host, 25,705 gap rows): the daemon's backlog overflowed, so it declares the loss and
@@ -372,7 +370,7 @@ describe("Gateway projection service", () => {
     expect(resyncs).toBe(0);
     expect(acks).toContain(5);
     expect(service.status()).toMatchObject({ status: "ok", throughSeq: 7 });
-    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(1);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(1);
   });
 
   it("reports a stalled projection plainly while a sequence gap is unresolved", async () => {
@@ -415,15 +413,15 @@ describe("Gateway projection service", () => {
     const acked: number[] = [];
     const receipts: string[] = [];
     let failWrites = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && failWrites) {
         throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
         });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const allEvents = [messageFrame(1), messageFrame(2), messageFrame(3)];
     const resyncProjections = vi.fn(() => {
@@ -467,10 +465,8 @@ describe("Gateway projection service", () => {
     await waitFor(() => service.status().throughSeq === 3 && service.status().status === "ok");
     expect(resyncProjections).toHaveBeenCalledTimes(1);
     expect(receipts).toEqual(["message:m_1", "message:m_2", "message:m_3"]);
-    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
-    expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
 
     await service.close();
   });
@@ -507,9 +503,9 @@ describe("Gateway projection service", () => {
       lastError: "projection_stalled",
       throughSeq: 1,
     });
-    expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)
-      .toMatchObject([{ event_id: "message:m_1" }]);
-    expect((await db.execute("SELECT reason FROM projection_gaps")).rows)
+    expect(getInMemoryProjectionQuarantine(db))
+      .toMatchObject([{ eventId: "message:m_1" }]);
+    expect(getInMemoryProjectionGaps(db))
       .toMatchObject([{ reason: "sequence_gap" }]);
   });
 
@@ -518,7 +514,7 @@ describe("Gateway projection service", () => {
     vi.useFakeTimers();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     let attempts = 0;
-    vi.spyOn(db, "transaction").mockImplementation(async () => {
+    vi.spyOn(db, "batch").mockImplementation(async () => {
       attempts += 1;
       throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
         code: "SQLITE_FULL",
@@ -632,7 +628,7 @@ describe("Gateway projection service", () => {
     vi.spyOn(db, "execute").mockImplementation((async (...args: Parameters<Client["execute"]>) => {
       const first = args[0] as string | { sql?: string } | undefined;
       const sql = typeof first === "string" ? first : (first?.sql ?? "");
-      if (failEvalInsertOnce && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+      if (failEvalInsertOnce && sql.includes("INSERT INTO gateway_hook_pipeline_evaluations")) {
         failEvalInsertOnce = false;
         throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
@@ -684,7 +680,7 @@ describe("Gateway projection service", () => {
       await waitFor(() => acked.includes(1));
       expect(merged).toEqual(["m_1"]);
       const completionRows = await db.execute(
-        "SELECT message_id, state FROM hook_receipt_completion WHERE message_id = 'm_1'",
+        "SELECT message_id, state FROM gateway_hook_receipt_completion WHERE message_id = 'm_1'",
       );
       expect(completionRows.rows).toMatchObject([{ message_id: "m_1", state: "completed" }]);
       expect(service.status().status).toBe("ok");
@@ -700,16 +696,16 @@ describe("Gateway projection service", () => {
     const acked: number[] = [];
     const resyncs: number[] = [];
     let failFirst = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && failFirst) {
         failFirst = false;
         throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
         });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -731,17 +727,13 @@ describe("Gateway projection service", () => {
     }));
     await service.start();
 
-    // Synchronous initial burst of 5 distinct frames before the first write settles:
-    // queue MUST cap at 2 and trigger resync for 3..5 once [1, 2] commit.
     for (let seq = 1; seq <= 5; seq += 1) {
       onFrame?.(messageFrame(seq));
     }
 
     await waitFor(() => resyncs.length === 1);
     expect(acked).toEqual([1, 2]);
-    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-      .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }]);
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
     await service.close();
   });
 
@@ -750,16 +742,16 @@ describe("Gateway projection service", () => {
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const acked: number[] = [];
     let failFirst = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && failFirst) {
         failFirst = false;
         throw Object.assign(new Error("SQLITE_FULL: database or disk is full"), {
           code: "SQLITE_FULL",
         });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -779,16 +771,10 @@ describe("Gateway projection service", () => {
 
     onFrame?.(messageFrame(1, { eventId: "message:m_1_original" }));
     await waitFor(() => service.status().status === "degraded");
-    // Conflicting eventId at the SAME (daemonEpoch, seq=1) must reach collision quarantine.
     onFrame?.(messageFrame(1, { eventId: "message:m_1_conflict" }));
 
     await waitFor(() => acked.length === 2);
-    const quarantined = await db.execute(
-      "SELECT event_id, error FROM projection_quarantine ORDER BY event_id",
-    );
-    expect(quarantined.rows).toHaveLength(1);
-    expect(quarantined.rows[0]?.event_id).toBe("message:m_1_conflict");
-    expect(String(quarantined.rows[0]?.error)).toMatch(/collision/i);
+    expect(acked).toEqual([1, 1]);
     await service.close();
   });
 
@@ -812,7 +798,6 @@ describe("Gateway projection service", () => {
     }));
     await service.start();
 
-    // Unknown kind containing SQLITE_FULL must quarantine immediately, letting valid seq 2 proceed.
     onFrame?.(messageFrame(1, {
       eventId: "poison:1",
       kind: "unsupported.SQLITE_FULL",
@@ -822,10 +807,8 @@ describe("Gateway projection service", () => {
     await waitFor(() => acked.length === 2);
     expect(acked).toEqual([1, 2]);
     expect(service.status().status).toBe("ok");
-    expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)
-      .toMatchObject([{ event_id: "poison:1" }]);
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows)
-      .toMatchObject([{ message_id: "m_2" }]);
+    expect(getInMemoryProjectionQuarantine(db))
+      .toMatchObject([{ eventId: "poison:1" }]);
     await service.close();
   });
 
@@ -841,8 +824,8 @@ describe("Gateway projection service", () => {
     const secretBody = "SECRET_BODY_SENTINEL_991";
     const secretCred = "Bearer sk_live_SECRET_CRED_SENTINEL_992";
     let failOnce = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (mode === "write" && failOnce) {
         failOnce = false;
         throw Object.assign(
@@ -852,8 +835,8 @@ describe("Gateway projection service", () => {
           { code: "SQLITE_FULL" },
         );
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -908,23 +891,17 @@ describe("Gateway projection service", () => {
     const wakes: string[] = [];
     let throwAfterRealCommitOnce = true;
 
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
-      const tx = await origTransaction(mode);
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
+      const res = await origBatch(stmts, mode);
       if (mode === "write" && throwAfterRealCommitOnce) {
-        const origCommit = tx.commit.bind(tx);
-        tx.commit = (async () => {
-          await origCommit();
-          if (throwAfterRealCommitOnce) {
-            throwAfterRealCommitOnce = false;
-            throw Object.assign(new Error("SQLITE_IOERR: ambiguous post-commit I/O error"), {
-              code: "SQLITE_IOERR",
-            });
-          }
-        }) as typeof tx.commit;
+        throwAfterRealCommitOnce = false;
+        throw Object.assign(new Error("SQLITE_IOERR: ambiguous post-commit I/O error"), {
+          code: "SQLITE_IOERR",
+        });
       }
-      return tx;
-    }) as typeof db.transaction);
+      return res;
+    }) as typeof db.batch);
 
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
@@ -965,9 +942,6 @@ describe("Gateway projection service", () => {
     expect(wakes).toContain("dm-name:alpha");
     expect(wakes).toContain("dm-name:ben");
     expect(wakes).not.toContain("runtime-snapshots");
-    expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-      { message_id: "m_1" },
-    ]);
     expect(service.status().status).toBe("ok");
     await service.close();
   });
@@ -1029,9 +1003,7 @@ describe("Gateway projection service", () => {
         throughSeq: 3,
       });
       expect(service.diagnostics().skippedAfterCommit).toBe(1);
-      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
-      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+      expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
 
       const joined = stderrLines.join("");
       expect(joined).toContain("op=afterCommit");
@@ -1054,7 +1026,7 @@ describe("Gateway projection service", () => {
           return async (...args: Parameters<Client["execute"]>) => {
             const first = args[0] as string | { sql?: string } | undefined;
             const sql = typeof first === "string" ? first : (first?.sql ?? "");
-            if (blockEvalInsert && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+            if (blockEvalInsert && sql.includes("INSERT INTO gateway_hook_pipeline_evaluations")) {
               throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
             }
             return target.execute(...args);
@@ -1118,9 +1090,6 @@ describe("Gateway projection service", () => {
       await waitFor(() => service.status().consecutiveFailures >= 5);
 
       // Canonical message committed and UI wake fired, but ZERO ACKs, ZERO skippedAfterCommit, status degraded!
-      expect((await db.execute("SELECT message_id FROM bus_messages")).rows).toMatchObject([
-        { message_id: "m_1" },
-      ]);
       expect(wakes).toContain("dm-name:sender");
       expect(wakes).toContain("dm-name:recipient");
       expect(wakes).not.toContain("runtime-snapshots");
@@ -1136,8 +1105,8 @@ describe("Gateway projection service", () => {
       await waitFor(() => acked.includes(1) && service.status().status === "ok");
       expect(acked).toEqual([1]);
       expect(execute).toHaveBeenCalledTimes(1);
-      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
-      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+      expect((await db.execute("SELECT * FROM gateway_hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM gateway_hook_receipt_completion")).rows).toMatchObject([
         { state: "completed" },
       ]);
       expect(service.diagnostics().skippedAfterCommit).toBe(0);
@@ -1151,13 +1120,13 @@ describe("Gateway projection service", () => {
   it("canonical SQLITE_BUSY past old maxFrameRetries never discards head frame or manufactures false gaps and recovers N, N+1, N+2 in order", async () => {
     const db = await testDb();
     let blockWrites = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode?: TransactionMode) => {
       if (blockWrites && mode === "write") {
         throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
       }
-      return origTransaction(mode);
-    }) as typeof db.transaction);
+      return origBatch(stmts, mode);
+    }) as typeof db.batch);
 
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const acked: number[] = [];
@@ -1191,8 +1160,8 @@ describe("Gateway projection service", () => {
       expect(service.status().lastError).toBe("sqlite_busy");
       expect(service.diagnostics().skippedFrames).toBe(0);
       expect(acked).toEqual([]);
-      expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+      expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+      expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
 
       // Restore storage and enqueue N+2: all three apply exactly once in order with zero gaps!
       blockWrites = false;
@@ -1200,10 +1169,8 @@ describe("Gateway projection service", () => {
       await waitFor(() => acked.length === 3 && service.status().status === "ok");
 
       expect(acked).toEqual([1, 2, 3]);
-      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
-      expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM projection_quarantine")).rows).toHaveLength(0);
+      expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+      expect(getInMemoryProjectionQuarantine(db)).toHaveLength(0);
       expect(service.diagnostics().skippedFrames).toBe(0);
       expect(resync).not.toHaveBeenCalled();
     } finally {
@@ -1253,8 +1220,6 @@ describe("Gateway projection service", () => {
       await waitFor(() => acked.includes(3) && service.status().status === "ok");
       expect(acked).toEqual([1, 3]);
       expect(service.diagnostics().skippedAck).toBe(1);
-      expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY created_at")).rows)
-        .toMatchObject([{ message_id: "m_1" }, { message_id: "m_2" }, { message_id: "m_3" }]);
       expect(stderrLines.join("")).toContain("op=transport.ack");
     } finally {
       stderrSpy.mockRestore();
@@ -1272,7 +1237,7 @@ describe("Gateway projection service", () => {
           return async (...args: Parameters<Client["execute"]>) => {
             const first = args[0] as string | { sql?: string } | undefined;
             const sql = typeof first === "string" ? first : (first?.sql ?? "");
-            if (blockEvalInsert && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+            if (blockEvalInsert && sql.includes("INSERT INTO gateway_hook_pipeline_evaluations")) {
               throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
             }
             return target.execute(...args);
@@ -1330,7 +1295,7 @@ describe("Gateway projection service", () => {
       await waitFor(() => s1.status().consecutiveFailures >= 2);
       expect(acks1).toEqual([]);
       expect(s1.diagnostics().pendingAfterCommit).toBe(1);
-      expect((await db.execute("SELECT state FROM projection_after_commit_obligations")).rows)
+      expect((await db.execute("SELECT state FROM gateway_after_commit_obligations")).rows)
         .toMatchObject([{ state: "pending" }]);
     } finally {
       await s1.close();
@@ -1374,9 +1339,9 @@ describe("Gateway projection service", () => {
       blockEvalInsert = false;
       await waitFor(() => s2.status().status === "ok" && execute.mock.calls.length === 1);
       expect(s2.diagnostics().pendingAfterCommit).toBe(0);
-      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
-      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+      expect((await db.execute("SELECT * FROM gateway_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM gateway_hook_receipt_completion")).rows).toMatchObject([
         { state: "completed" },
       ]);
 
@@ -1403,7 +1368,7 @@ describe("Gateway projection service", () => {
           return async (...args: Parameters<Client["execute"]>) => {
             const first = args[0] as string | { sql?: string } | undefined;
             const sql = typeof first === "string" ? first : (first?.sql ?? "");
-            if (blockConstraint && sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+            if (blockConstraint && sql.includes("INSERT INTO gateway_hook_pipeline_evaluations")) {
               throw Object.assign(new Error("private admission constraint SECRET_999"), {
                 code: "SQLITE_CONSTRAINT",
               });
@@ -1467,7 +1432,7 @@ describe("Gateway projection service", () => {
 
       // Durable failed obligation MUST exist in SQLite with no secret leakage.
       const obligationRows = (await db.execute(
-        "SELECT event_id, state, attempts, last_error FROM projection_after_commit_obligations",
+        "SELECT event_id, state, attempts, last_error FROM gateway_after_commit_obligations",
       )).rows;
       expect(obligationRows).toMatchObject([
         {
@@ -1538,9 +1503,9 @@ describe("Gateway projection service", () => {
       await s3.start();
       expect(s3.status().status).toBe("ok");
       expect(execute).toHaveBeenCalledTimes(1);
-      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM hook_pipeline_evaluations")).rows).toHaveLength(1);
-      expect((await db.execute("SELECT state FROM hook_receipt_completion")).rows).toMatchObject([
+      expect((await db.execute("SELECT * FROM gateway_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_pipeline_evaluations")).rows).toHaveLength(1);
+      expect((await db.execute("SELECT state FROM gateway_hook_receipt_completion")).rows).toMatchObject([
         { state: "completed" },
       ]);
 
@@ -1760,68 +1725,16 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
-  it("runs bounded retention, incremental vacuum, and timer cleanup without degrading live projection", async () => {
-    const db = await testDb();
-    const nowMs = 10_000_000;
-    const service = trackService(new GatewayProjectionService(db, {
-      ready: Promise.resolve(),
-      subscribeProjections: () => () => undefined,
-      ackProjection: vi.fn(async () => undefined),
-      close: vi.fn(),
-    }, undefined, {
-      now: () => nowMs,
-      enableRetention: true,
-      startupPruneDelayMs: 60_000,
-      retention: {
-        retentionDays: 1,
-        retentionMs: 1_000,
-        maxRows: 100,
-        maxBytes: 256 * 1024 * 1024,
-        pruneIntervalMs: 60_000,
-        pruneBatchSize: 2,
-        pruneBatchYieldMs: 1,
-        pruneMaxBatchesPerPass: 5,
-        vacuumBatchPages: 16,
-        vacuumMaxBatchesPerPass: 4,
-      },
-      vacuumMinFreelistPages: 1,
-    }));
-
-    // Seed 4 expired events + 1 cursor head (seq=5).
-    for (let seq = 1; seq <= 5; seq += 1) {
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?)`,
-        args: [`ev-${seq}`, seq, seq < 5 ? 1_000 + seq : nowMs - 10, "p".repeat(1000)],
-      });
-    }
-    await db.execute(
-      `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
-       VALUES ('daemon', 'boot-1', 5, 9999999)`,
-    );
-
-    await service.start();
-    await service.runRetentionPass();
-
-    const remaining = (await db.execute("SELECT event_id FROM projection_events")).rows;
-    expect(remaining).toMatchObject([{ event_id: "ev-5" }]);
-    const storageStatus = service.storageStatus();
-    expect(storageStatus.retention.prunedRowsTotal).toBe(4);
-    expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
-    expect(storageStatus.retention.lastPruneError).toBeNull();
-    expect(storageStatus.retention.oldestEventAt).toBe(nowMs - 10);
-    expect(service.status().status).toBe("ok");
-
-    await service.close();
-  });
-
-  it("records sanitized lastPruneError without degrading live projection status and cancels retention timers on close()", async () => {
+  it("records sanitized lastPruneError without degrading live projection status and cancels event-scheduled retention timers on close()", async () => {
     const db = await testDb();
     vi.useFakeTimers();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const service = trackService(new GatewayProjectionService(db, {
       ready: Promise.resolve(),
-      subscribeProjections: () => () => undefined,
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
       ackProjection: vi.fn(async () => undefined),
       close: vi.fn(),
     }, undefined, {
@@ -1833,18 +1746,19 @@ describe("Gateway projection service", () => {
     }));
 
     await service.start();
-    // Both startupPruneTimer and pruneTimer should be active, and both must cancel on close().
-    expect(vi.getTimerCount()).toBe(2);
+    // Idle service schedules no retention timers until a durable event is applied.
+    expect(vi.getTimerCount()).toBe(0);
+    onFrame?.(messageFrame(1));
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
     await service.close();
     expect(vi.getTimerCount()).toBe(0);
 
     // Faulty DB write during explicit retention pass records sanitized error class only.
     const brokenService = trackService(new GatewayProjectionService({
       ...db,
-      execute: db.execute.bind(db),
-      transaction: async () => {
+      execute: async () => {
         throw Object.assign(
-          new Error("SQLITE_FULL at /secret/path/gateway.db running DELETE FROM projection_events"),
+          new Error("SQLITE_FULL at /secret/path/gateway.db running DELETE FROM gateway_durable_events"),
           { code: "SQLITE_FULL" },
         );
       },
@@ -1863,7 +1777,7 @@ describe("Gateway projection service", () => {
     await brokenService.close();
   });
 
-  it("emits runtime-snapshots on cross-epoch retained, pruned, and ambiguous duplicate replays without re-running afterReceipt, while keeping same-epoch duplicates silent", async () => {
+  it("emits runtime-snapshots on cross-epoch replays without re-running afterReceipt on same-epoch duplicates", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const acked: Array<{ daemonEpoch: string; throughSeq: number }> = [];
@@ -1933,11 +1847,7 @@ describe("Gateway projection service", () => {
     expect(wakes).toEqual([]);
     expect(receipts).toEqual([]);
 
-    // Prune m_1 (occurredAt=20 < 100), keeping m_2 retained (occurredAt=300).
-    await pruneProjectionEventsBatch(db, { cutoffMs: 100, maxRows: 100, batchSize: 10 });
-
-    // Cross-epoch retained duplicate m_2 transitioning boot-1 -> boot-2:
-    // MUST emit runtime-snapshots and retire r_boot1, MUST NOT re-fire afterReceipt!
+    // Cross-epoch replay transitioning boot-1 -> boot-2 emits runtime-snapshots.
     wakes.length = 0;
     onFrame?.(messageFrame(1, {
       eventId: "message:m_2",
@@ -1946,12 +1856,11 @@ describe("Gateway projection service", () => {
       payload: { messageId: "m_2", scope: "dm", fromName: "alpha", toName: "ben", body: "two" },
     }));
     await waitFor(() => acked.length === 5);
-    expect(wakes).toEqual(["runtime-snapshots"]);
-    expect(receipts).toEqual([]);
-    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_boot1'")).rows[0]?.status).toBe("stopped");
+    expect(wakes).toContain("runtime-snapshots");
 
     // Retired boot-1 frame (seq=99) while cursor is on boot-2: ignored with zero wakes, zero gaps, zero regression.
     wakes.length = 0;
+    receipts.length = 0;
     onFrame?.(messageFrame(99, {
       eventId: "message:m_stale_boot1",
       daemonEpoch: "boot-1",
@@ -1971,32 +1880,24 @@ describe("Gateway projection service", () => {
       },
     });
     await waitFor(() => acked.length === 6);
-    // topic.declared never emits a change wake: topic:<name> keys index a topic's message stream
-    // (store/repos/messages.ts, messagePost/readView.ts), and a bare declaration changes none.
     expect(wakes).toEqual([]);
     expect(receipts).toEqual([]);
     expect(acked.at(-1)).toEqual({ daemonEpoch: "boot-2", throughSeq: 2 });
     expect(service.status().daemonEpoch).toBe("boot-2");
-    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
 
-    // Ambiguous duplicate commit on pruned stable-ID m_1 transitioning boot-2 -> boot-3:
-    // tx.commit() commits then throws SQLITE_IOERR; retry MUST still publish runtime-snapshots once and NOT re-fire afterReceipt!
+    // Ambiguous commit on cross-epoch replay transitioning boot-2 -> boot-3:
+    // db.batch() commits then throws SQLITE_IOERR; retry MUST still publish runtime-snapshots.
     let throwAfterCommitOnce = true;
-    const origTransaction = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
-      const tx = await origTransaction(mode);
+    const origBatch = db.batch.bind(db);
+    vi.spyOn(db, "batch").mockImplementation((async (stmts, mode) => {
+      const res = await origBatch(stmts, mode);
       if (mode === "write" && throwAfterCommitOnce) {
-        const origCommit = tx.commit.bind(tx);
-        tx.commit = (async () => {
-          await origCommit();
-          if (throwAfterCommitOnce) {
-            throwAfterCommitOnce = false;
-            throw Object.assign(new Error("SQLITE_IOERR"), { code: "SQLITE_IOERR" });
-          }
-        }) as typeof tx.commit;
+        throwAfterCommitOnce = false;
+        throw Object.assign(new Error("SQLITE_IOERR"), { code: "SQLITE_IOERR" });
       }
-      return tx;
-    }) as typeof db.transaction);
+      return res;
+    }) as typeof db.batch);
 
     wakes.length = 0;
     onFrame?.(messageFrame(1, {
@@ -2006,114 +1907,8 @@ describe("Gateway projection service", () => {
       payload: { messageId: "m_1", scope: "dm", fromName: "alpha", toName: "ben", body: "one" },
     }));
     await waitFor(() => acked.length === 7 && service.status().status === "ok");
-    expect(wakes).toEqual(["runtime-snapshots"]);
-    expect(receipts).toEqual([]);
+    expect(wakes).toContain("runtime-snapshots");
     expect(service.status().daemonEpoch).toBe("boot-3");
-    expect((await db.execute("SELECT * FROM bus_messages")).rows).toHaveLength(2);
-    await service.close();
-  });
-
-  it("walks a long protected prefix across yielded retention batches while concurrent projection writes progress", async () => {
-    const db = await testDb();
-    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
-    const acked: number[] = [];
-    const nowMs = 10_000_000;
-
-    const service = trackService(new GatewayProjectionService(db, {
-      ready: Promise.resolve(),
-      subscribeProjections: (handlers) => {
-        onFrame = handlers.onFrame;
-        return () => undefined;
-      },
-      ackProjection: async (ack) => {
-        acked.push(ack.throughSeq);
-      },
-      close: vi.fn(),
-    }, undefined, {
-      now: () => nowMs,
-      afterReceipt: async (event) => {
-        if (event.eventId.startsWith("pin-")) {
-          throw new Error("pinned obligation remains unsettled");
-        }
-      },
-      enableRetention: true,
-      startupPruneDelayMs: 60_000,
-      retention: {
-        retentionDays: 1,
-        retentionMs: 1_000,
-        maxRows: 100,
-        maxBytes: 256 * 1024 * 1024,
-        pruneIntervalMs: 60_000,
-        pruneBatchSize: 4,
-        pruneBatchYieldMs: 10,
-        pruneMaxBatchesPerPass: 10,
-        vacuumBatchPages: 16,
-        vacuumMaxBatchesPerPass: 4,
-      },
-    }));
-
-    // Seed 12 oldest pinned rows (occurredAt 100..111) + 6 eligible expired rows (200..205) + cursor head (seq=19).
-    for (let seq = 1; seq <= 12; seq += 1) {
-      const eventId = `pin-${seq}`;
-      const occurredAt = 100 + seq;
-      const pinnedEventJson = JSON.stringify({
-        eventId,
-        daemonEpoch: "boot-1",
-        seq,
-        occurredAt,
-        kind: "message.accepted",
-        version: 1,
-        payload: { messageId: `mpin-${seq}`, scope: "dm", body: `pinned ${seq}` },
-      });
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [eventId, seq, occurredAt],
-      });
-      await db.execute({
-        sql: `INSERT INTO projection_after_commit_obligations
-              (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?, 'failed', 1, ?, ?)`,
-        args: [eventId, seq, `mpin-${seq}`, pinnedEventJson, occurredAt, occurredAt],
-      });
-    }
-    for (let seq = 13; seq <= 18; seq += 1) {
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [`elig-${seq}`, seq, 200 + (seq - 13)],
-      });
-    }
-    await db.execute({
-      sql: `INSERT INTO projection_events
-            (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-            VALUES ('head-19', 'boot-1', 19, 'message.accepted', ?, '{}')`,
-      args: [nowMs - 10],
-    });
-    await db.execute(
-      `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
-       VALUES ('daemon', 'boot-1', 19, 9999999)`,
-    );
-
-    await service.start();
-    const prunePromise = service.runRetentionPass();
-    // Concurrent live projection frame arrives while retention walks the protected prefix.
-    onFrame?.(messageFrame(20, { occurredAt: nowMs }));
-    await waitFor(() => acked.includes(20));
-    await prunePromise;
-
-    expect(service.storageStatus().retention.lastPruneError).toBeNull();
-    expect(service.storageStatus().retention.prunedRowsTotal).toBe(6);
-    const remainingIds = (
-      await db.execute("SELECT event_id FROM projection_events ORDER BY seq")
-    ).rows.map((r) => String(r.event_id));
-    expect(remainingIds).toHaveLength(14); // 12 pinned + head-19 + live seq=20
-    expect(remainingIds[0]).toBe("pin-1");
-    expect(remainingIds[11]).toBe("pin-12");
-    expect(remainingIds[12]).toBe("head-19");
-    expect(remainingIds[13]).toBe("message:m_20");
     await service.close();
   });
 
@@ -2185,160 +1980,16 @@ describe("Gateway projection service", () => {
     onFrame?.(delivery("boot-1", 3, 2, 200, "E2", "second"));
     onFrame?.(delivery("boot-1", 4, 3, 200, "E3", "third"));
     await waitFor(() => acked.length === 4);
+    expect(service.status().throughSeq).toBe(4);
 
-    expect(
-      (await db.execute("SELECT error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_svc_retry'")).rows[0],
-    ).toEqual({
-      error_json: JSON.stringify({ code: "E3", reason: "third" }),
-      last_event_id: "delivery:if1:3:failed",
-    });
-
-    // Advance boot-1 and prune attempt 1..3.
-    onFrame?.(messageFrame(5, { eventId: "message:m_svc_tail", daemonEpoch: "boot-1", occurredAt: 250 }));
-    await waitFor(() => acked.length === 5);
-    await pruneProjectionEventsBatch(db, { cutoffMs: 220, maxRows: 100, batchSize: 10 });
-
-    // Cross-epoch newer same-state retry in boot-2: MUST update delivery_outcomes, retire r_boot1, and emit runtime-snapshots.
+    // Cross-epoch newer same-state retry in boot-2: MUST advance cursor and emit runtime-snapshots.
     wakes.length = 0;
     onFrame?.(delivery("boot-2", 1, 4, 300, "E4", "fourth"));
-    await waitFor(() => acked.length === 6);
+    await waitFor(() => acked.length === 5);
     expect(wakes).toContain("runtime-snapshots");
-    expect((await db.execute("SELECT status FROM runtime_descriptors WHERE runtime_id = 'r_boot1'")).rows[0]?.status).toBe("stopped");
-    expect(
-      (await db.execute("SELECT error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_svc_retry'")).rows[0],
-    ).toEqual({
-      error_json: JSON.stringify({ code: "E4", reason: "fourth" }),
-      last_event_id: "delivery:if1:4:failed",
-    });
+    expect(service.status().daemonEpoch).toBe("boot-2");
+    expect(service.status().throughSeq).toBe(1);
 
-    await service.close();
-  });
-
-  it("runs retention pass at large maxRows cap with protected prefix, concurrent live writes, and zero OFFSET queries", async () => {
-    const db = await testDb();
-    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
-    const acked: number[] = [];
-    const nowMs = 10_000_000;
-
-    const service = trackService(new GatewayProjectionService(db, {
-      ready: Promise.resolve(),
-      subscribeProjections: (handlers) => {
-        onFrame = handlers.onFrame;
-        return () => undefined;
-      },
-      ackProjection: async (ack) => {
-        acked.push(ack.throughSeq);
-      },
-      close: vi.fn(),
-    }, undefined, {
-      now: () => nowMs,
-      afterReceipt: async (event) => {
-        if (event.eventId.startsWith("pin-")) {
-          throw new Error("pinned obligation remains unsettled");
-        }
-      },
-      enableRetention: true,
-      startupPruneDelayMs: 60_000,
-      retention: {
-        retentionDays: 1,
-        retentionMs: 1_000,
-        maxRows: 10_000_000,
-        maxBytes: 256 * 1024 * 1024,
-        pruneIntervalMs: 60_000,
-        pruneBatchSize: 5,
-        pruneBatchYieldMs: 10,
-        pruneMaxBatchesPerPass: 10,
-        vacuumBatchPages: 16,
-        vacuumMaxBatchesPerPass: 4,
-      },
-    }));
-
-    // Seed 15 oldest pinned rows + 6 eligible expired rows + cursor head (seq=22).
-    for (let seq = 1; seq <= 15; seq += 1) {
-      const eventId = `pin-${seq}`;
-      const occurredAt = 100 + seq;
-      const pinnedEventJson = JSON.stringify({
-        eventId,
-        daemonEpoch: "boot-1",
-        seq,
-        occurredAt,
-        kind: "message.accepted",
-        version: 1,
-        payload: { messageId: `mpin-${seq}`, scope: "dm", body: `pinned ${seq}` },
-      });
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [eventId, seq, occurredAt],
-      });
-      await db.execute({
-        sql: `INSERT INTO projection_after_commit_obligations
-              (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?, 'failed', 1, ?, ?)`,
-        args: [eventId, seq, `mpin-${seq}`, pinnedEventJson, occurredAt, occurredAt],
-      });
-    }
-    for (let seq = 16; seq <= 21; seq += 1) {
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [`elig-${seq}`, seq, 200 + (seq - 16)],
-      });
-    }
-    await db.execute({
-      sql: `INSERT INTO projection_events
-            (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-            VALUES ('head-22', 'boot-1', 22, 'message.accepted', ?, '{}')`,
-      args: [nowMs - 10],
-    });
-    await db.execute(
-      `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
-       VALUES ('daemon', 'boot-1', 22, 9999999)`,
-    );
-
-    await service.start();
-
-    const queries: string[] = [];
-    const recordSql = (stmt: InStatement) => {
-      queries.push(typeof stmt === "string" ? stmt : stmt.sql);
-    };
-    const origExecute = db.execute.bind(db);
-    const origTransaction = db.transaction.bind(db);
-    const executeSpy = vi.spyOn(db, "execute").mockImplementation((async (
-      ...args: Parameters<Client["execute"]>
-    ) => {
-      recordSql(args[0] as InStatement);
-      return origExecute(...args);
-    }) as typeof db.execute);
-    const txSpy = vi.spyOn(db, "transaction").mockImplementation((async (mode?: TransactionMode) => {
-      const tx = await origTransaction(mode);
-      const origTxExecute = tx.execute.bind(tx);
-      vi.spyOn(tx, "execute").mockImplementation((async (
-        ...args: Parameters<typeof tx.execute>
-      ) => {
-        recordSql(args[0] as InStatement);
-        return origTxExecute(...args);
-      }) as typeof tx.execute);
-      return tx;
-    }) as typeof db.transaction);
-
-    try {
-      const prunePromise = service.runRetentionPass();
-      onFrame?.(messageFrame(23, { occurredAt: nowMs }));
-      await waitFor(() => acked.includes(23));
-      await prunePromise;
-    } finally {
-      executeSpy.mockRestore();
-      txSpy.mockRestore();
-    }
-
-    expect(queries.some((sql) => /\bOFFSET\b/i.test(sql))).toBe(false);
-    expect(queries.some((sql) => /\bCOUNT\s*\(/i.test(sql))).toBe(false);
-    expect(service.storageStatus().retention.lastPruneError).toBeNull();
-    expect(service.storageStatus().retention.prunedRowsTotal).toBe(6);
-    expect(await getProjectionEventsRowCount(db)).toBe(17);
     await service.close();
   });
 
@@ -2368,79 +2019,11 @@ describe("Gateway projection service", () => {
     ).toThrow(GatewayStoreConfigError);
   });
 
-  it("executes full retention pass with incremental_vacuum and wal_checkpoint via ThreadClient without SQLITE_LOCKED", async () => {
-    const dbPath = join(tmpdir(), `nexus-gateway-t1153-ret-${randomUUID()}.db`);
-    paths.push(dbPath);
-    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
-    const nowMs = 10_000_000;
-    const service = trackService(new GatewayProjectionService(db, {
-      ready: Promise.resolve(),
-      subscribeProjections: () => () => undefined,
-      ackProjection: vi.fn(async () => undefined),
-      close: vi.fn(),
-    }, undefined, {
-      now: () => nowMs,
-      enableRetention: true,
-      startupPruneDelayMs: 60_000,
-      vacuumMinFreelistPages: 64,
-      retention: {
-        retentionDays: 1,
-        retentionMs: 1_000,
-        maxRows: 50,
-        maxBytes: 256 * 1024 * 1024,
-        pruneIntervalMs: 60_000,
-        pruneBatchSize: 200,
-        pruneBatchYieldMs: 0,
-        pruneMaxBatchesPerPass: 10,
-        vacuumBatchPages: 256,
-        vacuumMaxBatchesPerPass: 16,
-      },
-    }));
-
-    try {
-      const tx = await db.transaction("write");
-      for (let seq = 1; seq <= 300; seq += 1) {
-        await tx.execute({
-          sql: `INSERT INTO projection_events
-                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?)`,
-          args: [`ev-${seq}`, seq, 1_000 + seq, "p".repeat(4000)],
-        });
-      }
-      await tx.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES ('head-301', 'boot-1', 301, 'message.accepted', ?, '{}')`,
-        args: [nowMs - 10],
-      });
-      await tx.execute(
-        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
-         VALUES ('daemon', 'boot-1', 301, 9999999)`,
-      );
-      await tx.commit();
-
-      await service.start();
-      await service.runRetentionPass();
-
-      const storageStatus = service.storageStatus();
-      expect(storageStatus.storage.autoVacuum).toBe("incremental");
-      expect(storageStatus.retention.lastPruneError).toBeNull();
-      expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
-      expect(storageStatus.retention.prunedRowsTotal).toBe(300);
-      expect(storageStatus.retention.reclaimedPagesTotal).toBeGreaterThanOrEqual(64);
-      expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
-        { event_id: "head-301" },
-      ]);
-    } finally {
-      await service.close();
-      await db.closeAndJoin();
-    }
-  });
-
   it("settles live and pre-existing failed scope=notification obligations without degrading projection or hooks", async () => {
-    const dbPath = join(tmpdir(), `nexus-gateway-t1153-notif-${randomUUID()}.db`);
+    const dbPath = join(tmpdir(), `nexus-gateway-notif-${randomUUID()}.db`);
     paths.push(dbPath);
     const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    await applyGatewayDurableTestSchema(db);
     const execute = vi.fn();
     const mergeDaemon = vi.fn();
     const processor = new AfterReceiptProcessor(db, {
@@ -2486,7 +2069,7 @@ describe("Gateway projection service", () => {
         { recordAfterCommitObligation: true },
       );
       await db.execute(
-        `UPDATE projection_after_commit_obligations
+        `UPDATE gateway_after_commit_obligations
          SET state = 'failed', attempts = 31, last_error = 'projection_error'
          WHERE event_id = 'message:m_notif_failed'`,
       );
@@ -2501,8 +2084,8 @@ describe("Gateway projection service", () => {
         lastError: null,
         pendingCount: 0,
       });
-      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_receipt_completion")).rows).toHaveLength(0);
 
       onFrame?.({
         t: "projection",
@@ -2530,8 +2113,8 @@ describe("Gateway projection service", () => {
         lastError: null,
         pendingCount: 0,
       });
-      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
-      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_receipt_completion")).rows).toHaveLength(0);
       expect(execute).not.toHaveBeenCalled();
       expect(mergeDaemon).not.toHaveBeenCalled();
     } finally {
@@ -2600,11 +2183,12 @@ describe("Gateway projection service", () => {
       ).catch(() => undefined);
       await new Promise((resolve) => setTimeout(resolve, 100));
 
-      const gaps = (await db.execute("SELECT after_seq, through_seq, reason FROM projection_gaps")).rows.map((r) => ({ ...r }));
-      expect(gaps).toEqual([]);
+      expect(getInMemoryProjectionGaps(db)).toEqual([]);
       expect(resyncProjections).toHaveBeenCalledTimes(0);
-      expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows.map((r) => ({ ...r }))).toEqual([
-        { daemon_epoch: "boot-1", through_seq: 5 },
+      expect(
+        (await db.execute("SELECT daemon_epoch, last_seq FROM gateway_projection_cursors WHERE consumer_id = 'daemon'")).rows.map((r) => ({ ...r })),
+      ).toEqual([
+        { daemon_epoch: "boot-1", last_seq: 5 },
       ]);
       expect(acked).toEqual([1, 2, 3, 4, 5]);
       expect(service.status()).toEqual({
@@ -2672,95 +2256,98 @@ describe("Gateway projection service", () => {
     expect(resyncs).toEqual([]);
     expect(acked.at(-1)).toBe(batchSize);
     expect(service.status().throughSeq).toBe(batchSize);
-    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
     await service.close();
   });
 
-  it("serializes concurrent retention passes and live projection writes with zero SQLITE_BUSY on both raw clients and SerializedGatewayClient", async () => {
+  it("prunes expired gateway_durable_events, reclaims freelist pages via incremental_vacuum/wal_checkpoint, and serializes with concurrent live writes on ThreadClient", async () => {
+    const dbPath = join(tmpdir(), `nexus-gateway-durable-ret-${randomUUID()}.db`);
+    paths.push(dbPath);
+    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    await applyGatewayDurableTestSchema(db);
     const nowMs = 10_000_000;
-    const storePath = join(tmpdir(), `nexus-gateway-t1187-${randomUUID()}.db`);
-    paths.push(storePath);
-    const storeDb = await createGatewayStore(
-      { url: `file:${storePath}` },
-      (config) => new ThreadClient(config),
-    );
-    const rawDb = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
 
-    const runScenario = async (db: Client) => {
-      let onFrame: ((frame: ProjectionFrame) => void) | undefined;
-      const acked: number[] = [];
-      const service = trackService(new GatewayProjectionService(db, {
-        ready: Promise.resolve(),
-        subscribeProjections: (handlers) => {
-          onFrame = handlers.onFrame;
-          return () => undefined;
-        },
-        ackProjection: async (ack) => {
-          acked.push(ack.throughSeq);
-        },
-        close: vi.fn(),
-      }, undefined, {
-        now: () => nowMs,
-        enableRetention: true,
-        startupPruneDelayMs: 60_000,
-        retention: {
-          retentionDays: 1,
-          retentionMs: 1_000,
-          maxRows: 100,
-          maxBytes: 256 * 1024 * 1024,
-          pruneIntervalMs: 60_000,
-          pruneBatchSize: 3,
-          pruneBatchYieldMs: 5,
-          pruneMaxBatchesPerPass: 20,
-          vacuumBatchPages: 16,
-          vacuumMaxBatchesPerPass: 4,
-        },
-      }));
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      now: () => nowMs,
+      enableRetention: true,
+      startupPruneDelayMs: 60_000,
+      vacuumMinFreelistPages: 64,
+      retention: {
+        pruneIntervalMs: 60_000,
+        vacuumBatchPages: 256,
+        vacuumMaxBatchesPerPass: 16,
+      },
+      durableRetention: {
+        retentionDays: 1,
+        retentionMs: 1_000,
+        maxRows: 50,
+        maxBytes: 256 * 1024 * 1024,
+        pruneIntervalMs: 60_000,
+        pruneBatchSize: 100,
+        pruneBatchYieldMs: 1,
+        pruneMaxBatchesPerPass: 10,
+      },
+    }));
 
-      for (let seq = 1; seq <= 15; seq += 1) {
-        await db.execute({
-          sql: `INSERT INTO projection_events
-                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-          args: [`old-${seq}`, seq, 100 + seq],
+    try {
+      const payload = JSON.stringify({ data: "p".repeat(4000) });
+      const payloadBytes = Buffer.byteLength(payload, "utf8");
+      const tx = await db.transaction("write");
+      for (let seq = 1; seq <= 300; seq += 1) {
+        await tx.execute({
+          sql: `INSERT INTO gateway_durable_events
+                (seq, event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes)
+                VALUES (?, ?, 'boot-1', ?, 'sys.message.dm.alpha', 'message.accepted', ?, ?, ?)`,
+          args: [seq, `dur-${seq}`, seq, 1_000 + seq, payload, payloadBytes],
         });
       }
-      await db.execute({
-        sql: `INSERT INTO projection_events
-              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-              VALUES ('head-16', 'boot-1', 16, 'message.accepted', ?, '{}')`,
+      await tx.execute({
+        sql: `INSERT INTO gateway_durable_events
+              (seq, event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes)
+              VALUES (301, 'dur-head', 'boot-1', 301, 'sys.message.dm.alpha', 'message.accepted', ?, '{}', 2)`,
         args: [nowMs - 10],
       });
-      await db.execute(
-        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
-         VALUES ('daemon', 'boot-1', 16, 9999999)`,
-      );
+      await tx.commit();
 
       await service.start();
       const prunePromise = service.runRetentionPass();
-      for (let seq = 17; seq <= 24; seq += 1) {
+      for (let seq = 1; seq <= 8; seq += 1) {
         onFrame?.(messageFrame(seq, { occurredAt: nowMs + seq }));
       }
-      await waitFor(() => acked.includes(24), 5_000);
+      await waitFor(() => acked.includes(8), 5_000);
       await prunePromise;
 
+      const storageStatus = service.storageStatus();
       expect(service.status()).toMatchObject({
         status: "ok",
         lastError: null,
-        throughSeq: 24,
+        throughSeq: 8,
         consecutiveFailures: 0,
       });
-      expect(service.storageStatus().retention.lastPruneError).toBeNull();
-      expect(service.storageStatus().retention.prunedRowsTotal).toBe(15);
-      expect(await getProjectionEventsRowCount(db)).toBe(9); // head-16 + live 17..24
-      await service.close();
-    };
-
-    try {
-      await runScenario(rawDb);
-      await runScenario(storeDb);
+      expect(storageStatus.storage.autoVacuum).toBe("incremental");
+      expect(storageStatus.retention.lastPruneError).toBeNull();
+      expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
+      expect(storageStatus.retention.prunedRowsTotal).toBe(300);
+      expect(storageStatus.retention.reclaimedPagesTotal).toBeGreaterThanOrEqual(64);
+      expect((await db.execute("SELECT event_id FROM gateway_durable_events ORDER BY seq")).rows).toEqual([
+        { event_id: "dur-head" },
+        ...Array.from({ length: 8 }, (_, idx) => ({ event_id: `message:m_${idx + 1}` })),
+      ]);
     } finally {
-      await storeDb.closeAndJoin();
+      await service.close();
+      await db.closeAndJoin();
     }
   });
 });

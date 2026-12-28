@@ -109,6 +109,7 @@ fn package_mock_gateway_plugin(root: &Path) -> PathBuf {
             consumes: vec![],
         }),
         provides: vec![],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks::default(),
         capabilities: vec!["gateway.remote".into()],
@@ -279,6 +280,7 @@ if "--plugin-worker" in sys.argv:
             fail_mode: PluginFailMode::Open,
             tool_prefix: None,
         }],
+        hooks: vec![],
         lifecycle_states: vec![],
         lifecycle: PluginLifecycleHooks {
             on_enable: vec!["on-enable".into()],

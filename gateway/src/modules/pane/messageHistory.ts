@@ -98,13 +98,33 @@ export function parseNexusBatch(body: string): SystemItem[] | null {
 }
 
 const FAILURE_SENDER = /delivery[._-]?fail/i;
+const HUMAN_TURN_ORIGINS = new Set(["prompt", "user", "human", "operator", "typed"]);
+
+export type RowOriginMarks = {
+  turnOrigin?: string | null;
+  isMeta?: boolean | null;
+  wakeupSource?: string | null;
+};
+
+function hasNonHumanOriginMarks(row: RowOriginMarks): boolean {
+  if (row.isMeta === true) return true;
+  if (typeof row.wakeupSource === "string" && row.wakeupSource.trim().length > 0) return true;
+  if (typeof row.turnOrigin === "string") {
+    const normalized = row.turnOrigin.trim().toLowerCase();
+    if (normalized.length > 0 && !HUMAN_TURN_ORIGINS.has(normalized)) return true;
+  }
+  return false;
+}
 
 /**
  * The system row for a message, if it is one: a delivered `<nexus-batch>` envelope (whoever
- * recorded it) or a Gateway notification. Shared by Message Post history and the agent-session
- * stream so both lanes render the same row.
+ * recorded it), a Gateway notification, or a row marked by Claude as non-operator (`turnOrigin`,
+ * `isMeta`, `wakeupSource`). Shared by Message Post history and the agent-session stream so both
+ * lanes render the same row.
  */
-export function systemRowFor(row: Pick<GatewayHistoryRow, "from" | "fromKind" | "body">): SystemRow | undefined {
+export function systemRowFor(
+  row: Pick<GatewayHistoryRow, "from" | "fromKind" | "body"> & RowOriginMarks,
+): SystemRow | undefined {
   const batch = parseNexusBatch(row.body);
   if (batch) {
     const n = batch.length;
@@ -112,6 +132,19 @@ export function systemRowFor(row: Pick<GatewayHistoryRow, "from" | "fromKind" | 
       kind: "batch",
       label: n === 1 ? "1 message delivered together" : `${n} messages delivered together`,
       items: batch,
+    };
+  }
+  if (hasNonHumanOriginMarks(row)) {
+    const sender =
+      (typeof row.wakeupSource === "string" && row.wakeupSource.trim()) ||
+      (typeof row.turnOrigin === "string" && row.turnOrigin.trim()) ||
+      row.from ||
+      "system";
+    const firstLine = row.body.split("\n").find((line) => line.trim())?.trim() ?? row.body;
+    return {
+      kind: "notification",
+      label: `${sender} · ${firstLine}`,
+      items: [{ who: sender, glyph: (sender.trim()[0] ?? "?").toUpperCase(), body: row.body }],
     };
   }
   if (row.fromKind !== "notification" && row.fromKind !== "system") return undefined;

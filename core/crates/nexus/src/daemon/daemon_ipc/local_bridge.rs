@@ -371,6 +371,7 @@ async fn handle_messages_page(
             .map(|ts| (ts, req.after_message_id.clone())),
         ascending,
         limit,
+        ..Default::default()
     };
 
     let repo = Messages::new(&state.store);

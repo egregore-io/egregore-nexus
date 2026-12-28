@@ -73,6 +73,12 @@ pub fn identity_from_env() -> Option<RegisterRequest> {
 
 /// Read an ambient identity and fail loudly on partial agent identity markers.
 pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractError> {
+    identity_from_env_result_with_probe(&crate::operator_provenance::OsProcessProvenanceProbe)
+}
+
+pub(crate) fn identity_from_env_result_with_probe(
+    probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+) -> Result<Option<RegisterRequest>, ContractError> {
     let name = std::env::var("NEXUS_NAME").ok().filter(|s| !s.is_empty());
     let agent_id = std::env::var("NEXUS_AGENT_ID")
         .ok()
@@ -91,8 +97,10 @@ pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractErr
                 ),
             });
         }
-        if let Err(denial) = crate::operator_provenance::check_current_process_operator_eligibility()
-        {
+        if let Err(denial) = crate::operator_provenance::verify_operator_provenance_with_probe(
+            &crate::operator_provenance::PeerProvenance::CurrentProcess,
+            probe,
+        ) {
             return Err(ContractError {
                 code: codes::UNAUTHORIZED,
                 message: denial.message(),

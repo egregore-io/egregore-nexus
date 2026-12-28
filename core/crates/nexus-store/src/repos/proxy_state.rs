@@ -11,6 +11,10 @@ pub const PROXY_GRANTS_STATE_KEY: &str = "proxy_grants_state";
 pub const MAX_PROXY_INSTALLATION_FILES: usize = 512;
 const MAX_PROXY_GRANTS: usize = 64;
 const MAX_REGISTRY_BYTES: usize = 4 * 1024 * 1024;
+
+fn is_supported_proxy_plugin_id(plugin_id: &str) -> bool {
+    matches!(plugin_id, "egregore.proxy" | "egregore.proxy.generic")
+}
 /// Lifecycle status of an operator-granted proxy manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -178,7 +182,7 @@ impl<'a> ProxyState<'a> {
     ) -> Result<u64, NexusError> {
         self.check_registration_in_txn(tx, expected).await?;
         let mut registry = self.registry_in_txn(tx).await?;
-        if grant.plugin_id != "egregore.proxy"
+        if !is_supported_proxy_plugin_id(&grant.plugin_id)
             || grant.installation.is_none()
             || !matches!(grant.status, ProxyGrantStatus::Active {})
             || registry
@@ -212,7 +216,7 @@ impl<'a> ProxyState<'a> {
         if registry.revision >= 9_007_199_254_740_990 {
             return Err(NexusError::Invalid("proxy registry exhausted".into()));
         }
-        if grant.plugin_id != "egregore.proxy"
+        if !is_supported_proxy_plugin_id(&grant.plugin_id)
             || grant.installation.is_none()
             || !matches!(grant.status, ProxyGrantStatus::Active {})
             || registry
@@ -226,7 +230,7 @@ impl<'a> ProxyState<'a> {
         }
         let now_ms = nexus_common::now();
         for existing in &mut registry.grants {
-            if existing.plugin_id == "egregore.proxy"
+            if existing.plugin_id == grant.plugin_id
                 && matches!(existing.status, ProxyGrantStatus::Active {})
             {
                 if replace_grant_id == Some(existing.grant_id.as_str()) {
@@ -282,7 +286,7 @@ impl<'a> ProxyState<'a> {
             .grants
             .iter_mut()
             .find(|g| {
-                g.plugin_id == "egregore.proxy"
+                is_supported_proxy_plugin_id(&g.plugin_id)
                     && g.grant_id == grant_id
                     && matches!(g.status, ProxyGrantStatus::Active {})
             })

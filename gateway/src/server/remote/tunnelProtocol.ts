@@ -1,5 +1,6 @@
 import type { IncomingMessage } from "node:http";
 import { canonicalApiPath } from "../api/canonicalPath";
+import { LENS_STORE_OPEN } from "../api/lensStoreOpen";
 
 export const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
 export const RELAY_BUS_WS_PATH = "/api/v1/relay/bus";
@@ -327,6 +328,15 @@ export function isValidTunnelPathAndQuery(pathAndQuery: unknown): pathAndQuery i
   return !hasRawPathTraversal(pathAndQuery);
 }
 
+// The Lens store handlers enforce the paired device's scopes for these routes.
+export function isDeviceLensStoreRoute(method: string, path: string): boolean {
+  return (
+    LENS_STORE_OPEN &&
+    ((method === "POST" && (path === "/api/v1/lens/store/read" || path === "/api/v1/lens/store/batch")) ||
+      (method === "GET" && path === "/api/v1/lens/store/changes"))
+  );
+}
+
 /**
  * Shared fail-closed `/api/v1/*` route allowlist for `devicePrincipal` callers.
  */
@@ -335,6 +345,7 @@ export function isDevicePrincipalAllowedApiRoute(
   canonicalPath: string,
 ): boolean {
   const upper = method.toUpperCase();
+  if (isDeviceLensStoreRoute(upper, canonicalPath)) return true;
   if (upper === "GET") {
     return (
       DEVICE_ALLOWED_GET_PATHS.has(canonicalPath) ||

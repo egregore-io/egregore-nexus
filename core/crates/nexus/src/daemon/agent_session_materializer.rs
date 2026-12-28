@@ -116,73 +116,171 @@ pub async fn materialize_ws_event(
 /// durable lane, advances the cursor, and evicts the volatile rows. The fold is protected by a
 /// pinned `WriteTxn`; its cancellation-safe cleanup cannot strand the daemon writer in an open
 /// transaction.
+/// Materialize a single `agent.update` onto `agent_session_turns` / `agent_session_messages`.
+///
+/// Live deltas are skipped (already buffered in volatile `mem.stream_events`). At `TurnEnd`,
+/// folds all buffered events since this boot's stream cursor into an atomic write transaction.
 pub async fn materialize_agent_update(
     store: &Store,
     session_id: &SessionId,
     stream_event_id: i64,
     kind: AgentUpdateKind,
-    _data: &Value,
+    data: &Value,
 ) -> Result<(), NexusError> {
+    materialize_agent_update_with_receipt(store, session_id, stream_event_id, kind, data)
+        .await
+        .map(|_| ())
+}
+
+async fn boot_stream_cursor(store: &Store, session_id: &SessionId) -> Result<i64, NexusError> {
+    let conn = store.stream_conn();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS mem.materializer_boot_cursors (\
+         session_id TEXT PRIMARY KEY, \
+         last_stream_event_id INTEGER NOT NULL)",
+        (),
+    )
+    .await
+    .map_err(store_err)?;
+    let mut rows = conn
+        .query(
+            "SELECT last_stream_event_id FROM mem.materializer_boot_cursors WHERE session_id = ?1",
+            params![session_id.0.clone()],
+        )
+        .await
+        .map_err(store_err)?;
+    if let Some(row) = rows.next().await.map_err(store_err)? {
+        let id: i64 = row.get(0).map_err(store_err)?;
+        return Ok(id);
+    }
+    Ok(0)
+}
+
+async fn set_boot_stream_cursor(
+    store: &Store,
+    session_id: &SessionId,
+    last_stream_event_id: i64,
+) -> Result<(), NexusError> {
+    let conn = store.stream_conn();
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS mem.materializer_boot_cursors (\
+         session_id TEXT PRIMARY KEY, \
+         last_stream_event_id INTEGER NOT NULL)",
+        (),
+    )
+    .await
+    .map_err(store_err)?;
+    conn.execute(
+        "INSERT INTO mem.materializer_boot_cursors (session_id, last_stream_event_id) \
+         VALUES (?1, ?2) \
+         ON CONFLICT(session_id) DO UPDATE SET \
+           last_stream_event_id = MAX(mem.materializer_boot_cursors.last_stream_event_id, excluded.last_stream_event_id)",
+        params![session_id.0.clone(), last_stream_event_id],
+    )
+    .await
+    .map_err(store_err)?;
+    Ok(())
+}
+
+/// Like [`materialize_agent_update`], returning `Ok(true)` strictly when a turn was committed
+/// to durable `agent_session_turns` (and `Ok(false)` on non-terminal updates or already-folded
+/// no-ops) so callers only emit `turn_recorded` after a real save.
+pub async fn materialize_agent_update_with_receipt(
+    store: &Store,
+    session_id: &SessionId,
+    stream_event_id: i64,
+    kind: AgentUpdateKind,
+    _data: &Value,
+) -> Result<bool, NexusError> {
     // Live deltas are already buffered in the local volatile stream database. Reading the durable
     // cursor for every token/tool delta turns one model turn into hundreds of durable reads and
     // can starve command ingress and delivery settlement. Only a terminal boundary folds or
     // evicts the accumulated stream page, so keep non-terminal traffic off the durable store.
     if kind != AgentUpdateKind::TurnEnd {
-        return Ok(());
+        return Ok(false);
     }
 
     let repo = AgentSessionMessages::new(store);
     let streams = StreamEvents::new(store);
-    let cursor = repo.cursor_for_session(session_id).await?.unwrap_or(0);
+    // Read this boot's volatile stream cursor (lives in `mem`, resets to 0 on daemon restart
+    // along with `mem.stream_events` AUTOINCREMENT IDs so resumed turns never vanish behind a
+    // stale cursor from an earlier boot).
+    let cursor = boot_stream_cursor(store, session_id).await?;
     if stream_event_id <= cursor {
-        streams
-            .evict_session_through(session_id, stream_event_id)
-            .await?;
-        return Ok(());
+        if !store.has_split_authority() {
+            streams
+                .evict_session_through(session_id, stream_event_id)
+                .await?;
+        }
+        return Ok(false);
     }
 
     let (events, evicted_through) = streams.since_with_eviction(session_id, cursor).await?;
     if let Some(evicted_id) = evicted_through.filter(|&evicted_id| evicted_id > cursor) {
-        return Err(NexusError::Store(format!(
-            "cannot materialize truncated turn for session {}: stream_events evicted through {} past cursor {}",
-            session_id.0, evicted_id, cursor
-        )));
+        if !store.has_split_authority() {
+            return Err(NexusError::Store(format!(
+                "cannot materialize truncated turn for session {}: stream_events evicted through {} past cursor {}",
+                session_id.0, evicted_id, cursor
+            )));
+        }
+        tracing::warn!(
+            target: "nexus::agent_session_materializer",
+            session = %session_id,
+            cursor,
+            evicted_through = evicted_id,
+            surviving_events = events.len(),
+            "volatile stream_events evicted early deltas on split store; materializing surviving turn tail and advancing cursor"
+        );
     }
+    let advance_through = evicted_through.unwrap_or(0).max(stream_event_id);
     let Some(first_event_id) = events.first().map(|row| row.id) else {
-        repo.set_cursor(session_id, stream_event_id).await?;
-        return Ok(());
+        repo.set_cursor(session_id, advance_through).await?;
+        set_boot_stream_cursor(store, session_id, advance_through).await?;
+        return Ok(false);
     };
     let last_event_id = events
         .last()
         .map(|row| row.id)
         .unwrap_or(stream_event_id)
-        .max(stream_event_id);
+        .max(advance_through);
     let mut user = MaterializedLane::new();
     let mut assistant = MaterializedLane::new();
+    let mut turn_interrupted = false;
     for row in &events {
-        replay_stream_event(row, &mut user, &mut assistant)?;
+        if replay_stream_event(row, &mut user, &mut assistant)? {
+            turn_interrupted = true;
+        }
     }
 
     let ts = now();
+    let turn_status = if turn_interrupted {
+        "interrupted"
+    } else {
+        "final"
+    };
     commit_turn_end_fold(
         store,
         session_id,
         first_event_id,
         last_event_id,
         ts,
+        turn_status,
         user,
         assistant,
     )
     .await?;
-    Ok(())
+    set_boot_stream_cursor(store, session_id, last_event_id).await?;
+    Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_turn_end_fold(
     store: &Store,
     session_id: &SessionId,
     first_event_id: i64,
     last_event_id: i64,
     ts: i64,
+    turn_status: &str,
     user: MaterializedLane,
     assistant: MaterializedLane,
 ) -> Result<(), NexusError> {
@@ -232,7 +330,8 @@ async fn commit_turn_end_fold(
             .await?;
         }
 
-        finalize_turn_in_write_txn(&txn, session_id, &turn_id, last_event_id, ts).await?;
+        finalize_turn_in_write_txn(&txn, session_id, &turn_id, last_event_id, ts, turn_status)
+            .await?;
         set_cursor_in_write_txn(&txn, session_id, last_event_id, ts).await?;
         Ok::<(), NexusError>(())
     }
@@ -241,10 +340,13 @@ async fn commit_turn_end_fold(
     match result {
         Ok(()) => {
             txn.commit().await?;
-            // Evict AFTER commit: in server mode the volatile lane lives on a separate local
-            // connection, so it cannot join the durable transaction. The delete is idempotent
-            // (`id <= through_id`); a crash between commit and evict just re-evicts next pass.
-            evict_stream_events(store, session_id, last_event_id).await?;
+            // On unified stores, evict volatile stream_events after durable commit.
+            // On split-authority stores, preserve mem.stream_events intact (already bounded by
+            // StreamEventsBounds::default()) so Gateway reconnect replay at after_id=0 never
+            // loses raw rows or sees unexplained emptiness.
+            if !store.has_split_authority() {
+                evict_stream_events(store, session_id, last_event_id).await?;
+            }
             Ok(())
         }
         Err(err) => {
@@ -282,7 +384,12 @@ async fn begin_or_get_open_turn_in_write_txn(
     }
     drop(rows);
 
-    let id = format!("turn_{}_{}", session_id.0, event_id);
+    let id = format!(
+        "turn_{}_{}_{}",
+        session_id.0,
+        event_id,
+        uuid::Uuid::new_v4().simple()
+    );
     txn.execute(
         "INSERT OR IGNORE INTO agent_session_turns (id, session_id, status, \
              first_stream_event_id, last_stream_event_id, started_at, updated_at, finalized_at) \
@@ -341,12 +448,13 @@ async fn finalize_turn_in_write_txn(
     turn_id: &str,
     event_id: i64,
     ts: i64,
+    turn_status: &str,
 ) -> Result<(), NexusError> {
     txn.execute(
-        "UPDATE agent_session_turns SET status = 'final', last_stream_event_id = \
+        "UPDATE agent_session_turns SET status = ?5, last_stream_event_id = \
              MAX(last_stream_event_id, ?3), updated_at = ?4, finalized_at = ?4 \
              WHERE id = ?1 AND session_id = ?2",
-        params![turn_id, session_id.0.clone(), event_id, ts],
+        params![turn_id, session_id.0.clone(), event_id, ts, turn_status],
     )
     .await?;
     txn.execute(
@@ -392,11 +500,27 @@ fn store_err(err: libsql::Error) -> NexusError {
     NexusError::Store(err.to_string())
 }
 
+fn turn_end_is_interrupted(data: &Value) -> bool {
+    let matches_stopped = |value: Option<&str>| {
+        matches!(
+            value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+            Some("interrupted" | "cancelled" | "canceled" | "aborted" | "stopped")
+        )
+    };
+    if matches_stopped(data.get("status").and_then(Value::as_str))
+        || matches_stopped(data.get("reason").and_then(Value::as_str))
+        || matches_stopped(data.get("outcome").and_then(Value::as_str))
+    {
+        return true;
+    }
+    false
+}
+
 fn replay_stream_event(
     row: &StreamEventRow,
     user: &mut MaterializedLane,
     assistant: &mut MaterializedLane,
-) -> Result<(), NexusError> {
+) -> Result<bool, NexusError> {
     let kind: AgentUpdateKind = serde_json::from_value(Value::String(row.kind.clone()))
         .map_err(|e| NexusError::Store(format!("invalid stream event kind {}: {e}", row.kind)))?;
     if kind == AgentUpdateKind::Commands {
@@ -406,14 +530,16 @@ fn replay_stream_event(
                 assistant.mark(row.id, (row.created_at > 0).then_some(row.created_at));
             }
         }
-        return Ok(());
+        return Ok(false);
     }
     if kind == AgentUpdateKind::Compaction {
-        return Ok(());
+        return Ok(false);
     }
     if kind == AgentUpdateKind::TurnEnd {
+        let mut interrupted = false;
         match serde_json::from_str::<Value>(&row.data) {
             Ok(data) => {
+                interrupted = turn_end_is_interrupted(&data);
                 if data.get("outcome").and_then(Value::as_str) == Some("error") {
                     push_turn_error_block(&mut assistant.content, &data, row.id);
                     assistant.mark(row.id, (row.created_at > 0).then_some(row.created_at));
@@ -427,7 +553,7 @@ fn replay_stream_event(
                 );
             }
         }
-        return Ok(());
+        return Ok(interrupted);
     }
     let data: Value = serde_json::from_str(&row.data)
         .map_err(|e| NexusError::Store(format!("invalid stream event data: {e}")))?;
@@ -437,7 +563,7 @@ fn replay_stream_event(
         let text = text_field(&data);
         user.mark(row.id, event_created_at);
         push_user_input_block(&mut user.content, &data, text, event_created_at);
-        return Ok(());
+        return Ok(false);
     }
 
     match kind {
@@ -447,6 +573,7 @@ fn replay_stream_event(
             text_field(&data),
             native_item_id(&data),
             event_created_at,
+            &data,
         ),
         AgentUpdateKind::Thinking => push_text_block(
             &mut assistant.content,
@@ -454,6 +581,7 @@ fn replay_stream_event(
             text_field(&data),
             native_item_id(&data),
             event_created_at,
+            &data,
         ),
         AgentUpdateKind::ToolCall => {
             merge_tool_call(&mut assistant.content, &data, row.id, event_created_at)
@@ -466,7 +594,7 @@ fn replay_stream_event(
         | AgentUpdateKind::DeliveryStatus => {}
     }
     assistant.mark(row.id, event_created_at);
-    Ok(())
+    Ok(false)
 }
 
 /// Abort-finalize open `/agent` turns whose session/runtime is now offline.
@@ -637,7 +765,51 @@ fn push_turn_error_block(content: &mut MaterializedContent, data: &Value, stream
         .unwrap_or("Agent turn failed");
     block.insert("message".into(), Value::String(message.to_string()));
     block.insert("streamEventId".into(), Value::from(stream_event_id));
-    content.blocks.push(Value::Object(block));
+    let mut block_val = Value::Object(block);
+    stamp_step_fields(&mut block_val, data);
+    content.blocks.push(block_val);
+}
+
+fn stamp_step_fields(block: &mut Value, data: &Value) {
+    if block.get("stepNumber").is_none() {
+        if let Some(num) = data
+            .get("stepNumber")
+            .or_else(|| data.get("step_number"))
+            .and_then(Value::as_u64)
+        {
+            block["stepNumber"] = Value::Number(num.into());
+        }
+    }
+    if block.get("stepId").is_none() {
+        if let Some(sid) = data
+            .get("stepId")
+            .or_else(|| data.get("step_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            block["stepId"] = Value::String(sid.to_string());
+        }
+    }
+    if block.get("helperId").is_none() {
+        if let Some(hid) = data
+            .get("helperId")
+            .or_else(|| data.get("helper_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            block["helperId"] = Value::String(hid.to_string());
+        }
+    }
+    if block.get("turnId").is_none() {
+        if let Some(tid) = data
+            .get("turnId")
+            .or_else(|| data.get("turn_id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            block["turnId"] = Value::String(tid.to_string());
+        }
+    }
 }
 
 fn native_item_id(data: &Value) -> Option<&str> {
@@ -653,13 +825,24 @@ fn push_text_block(
     text: String,
     item_id: Option<&str>,
     created_at: Option<i64>,
+    data: &Value,
 ) {
-    let matching_index = match item_id {
-        Some(item_id) => content.blocks.iter().position(|block| {
+    let incoming_step_id = data
+        .get("stepId")
+        .or_else(|| data.get("step_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let matching_index = match (item_id, incoming_step_id) {
+        (Some(item_id), _) => content.blocks.iter().position(|block| {
             block.get("type").and_then(Value::as_str) == Some(block_type)
                 && block.get("itemId").and_then(Value::as_str) == Some(item_id)
         }),
-        None => content.blocks.len().checked_sub(1).filter(|index| {
+        (None, Some(step_id)) => content.blocks.iter().position(|block| {
+            block.get("type").and_then(Value::as_str) == Some(block_type)
+                && block.get("itemId").is_none()
+                && block.get("stepId").and_then(Value::as_str) == Some(step_id)
+        }),
+        (None, None) => content.blocks.len().checked_sub(1).filter(|index| {
             let block = &content.blocks[*index];
             block.get("type").and_then(Value::as_str) == Some(block_type)
                 && block.get("itemId").is_none()
@@ -674,6 +857,7 @@ fn push_text_block(
                     last["createdAt"] = Value::Number(ts.into());
                 }
             }
+            stamp_step_fields(last, data);
             return;
         }
     }
@@ -684,6 +868,7 @@ fn push_text_block(
     if let Some(ts) = created_at.filter(|&v| v > 0) {
         block["createdAt"] = Value::Number(ts.into());
     }
+    stamp_step_fields(&mut block, data);
     content.blocks.push(block);
 }
 
@@ -773,6 +958,7 @@ fn push_user_input_block(
 }
 
 fn copy_user_input_metadata(block: &mut Value, data: &Value) {
+    stamp_step_fields(block, data);
     copy_string_field(block, data, "source", "source");
     copy_string_field(block, data, "name", "name");
     copy_string_field(block, data, "kind", "kind");
@@ -780,6 +966,18 @@ fn copy_user_input_metadata(block: &mut Value, data: &Value) {
     copy_string_field(block, data, "parentUuid", "parentUuid");
     if !copy_string_field(block, data, "runtimeId", "runtimeId") {
         copy_string_field(block, data, "runtime_id", "runtimeId");
+    }
+    if !copy_string_field(block, data, "turnOrigin", "turnOrigin") {
+        copy_string_field(block, data, "turn_origin", "turnOrigin");
+    }
+    if !copy_string_field(block, data, "wakeupSource", "wakeupSource") {
+        copy_string_field(block, data, "wakeup_source", "wakeupSource");
+    }
+    if (data.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || data.get("is_meta").and_then(Value::as_bool) == Some(true))
+        && block.get("isMeta").and_then(Value::as_bool) != Some(true)
+    {
+        block["isMeta"] = Value::Bool(true);
     }
 }
 
@@ -798,15 +996,13 @@ fn copy_string_field(block: &mut Value, data: &Value, from: &str, to: &str) -> b
 }
 
 fn push_plan_block(content: &mut MaterializedContent, data: &Value) {
-    if let Some(entries) = data.get("entries") {
-        content
-            .blocks
-            .push(json!({ "type": "plan", "entries": entries }));
+    let mut block = if let Some(entries) = data.get("entries") {
+        json!({ "type": "plan", "entries": entries })
     } else {
-        content
-            .blocks
-            .push(json!({ "type": "plan", "text": text_field(data) }));
-    }
+        json!({ "type": "plan", "text": text_field(data) })
+    };
+    stamp_step_fields(&mut block, data);
+    content.blocks.push(block);
 }
 
 fn merge_tool_call(
@@ -816,14 +1012,16 @@ fn merge_tool_call(
     created_at: Option<i64>,
 ) {
     let id = data
-        .get("id")
+        .get("callId")
+        .or_else(|| data.get("id"))
         .or_else(|| data.get("toolCallId"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("tool_{stream_event_id}"));
     let index = content.blocks.iter().position(|block| {
         block.get("type").and_then(Value::as_str) == Some("tool_call")
-            && block.get("id").and_then(Value::as_str) == Some(id.as_str())
+            && (block.get("id").and_then(Value::as_str) == Some(id.as_str())
+                || block.get("callId").and_then(Value::as_str) == Some(id.as_str()))
     });
 
     let block = match index {
@@ -838,6 +1036,7 @@ fn merge_tool_call(
             let mut created = json!({
                 "type": "tool_call",
                 "id": id,
+                "callId": id,
                 "name": name,
             });
             if let Some(ts) = created_at.filter(|&v| v > 0) {
@@ -847,6 +1046,10 @@ fn merge_tool_call(
             content.blocks.last_mut().expect("tool block inserted")
         }
     };
+    if block.get("callId").is_none() {
+        block["callId"] = Value::String(id.clone());
+    }
+    stamp_step_fields(block, data);
     if block.get("createdAt").is_none() {
         if let Some(ts) = created_at.filter(|&v| v > 0) {
             block["createdAt"] = Value::Number(ts.into());
@@ -874,9 +1077,14 @@ fn merge_tool_call(
         block["input"] = input.clone();
         block["argsJson"] = Value::String(display_json(input));
     }
-    if let Some(output) = data.get("content").or_else(|| data.get("output")) {
+    if let Some(output) = data
+        .get("content")
+        .or_else(|| data.get("output"))
+        .or_else(|| data.get("result"))
+    {
         let output = display_json(output);
         let should_append = data.get("content").is_none()
+            && data.get("result").is_none()
             && data.get("status").and_then(Value::as_str) == Some("in_progress");
         if should_append {
             let current = block

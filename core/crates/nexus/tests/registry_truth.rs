@@ -749,6 +749,8 @@ async fn real_routing_codex_pid_only_acp_same_mode_resume_and_worker_agent_unrec
                 backend: Some("acp".into()),
                 auto_reply: None,
                 launch_config: None,
+                model: None,
+                effort: None,
             },
             PROJECT,
             Some(&operator),

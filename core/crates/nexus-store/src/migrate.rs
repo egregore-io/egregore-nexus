@@ -383,6 +383,18 @@ impl Store {
                     .await
                     .map_err(|e| NexusError::Store(e.to_string()))?;
             }
+            if !self
+                .column_exists("agent_runtimes", "account_login_name")
+                .await?
+            {
+                self.conn
+                    .execute(
+                        "ALTER TABLE agent_runtimes ADD COLUMN account_login_name TEXT",
+                        (),
+                    )
+                    .await
+                    .map_err(|e| NexusError::Store(e.to_string()))?;
+            }
         }
         if self.object_exists("table", "agents").await? {
             self.ensure_agent_metadata_revision_column().await?;
@@ -392,6 +404,8 @@ impl Store {
         }
         if self.schema_marker().await?.as_deref() != Some(TRANSPORT_SCHEMA_NAME) {
             self.ensure_remote_device_authority_schema().await?;
+        } else {
+            self.ensure_scheduled_jobs_schema().await?;
         }
         self.normalize_legacy_harness_token().await?;
         self.hash_plaintext_client_keys().await?;
@@ -515,6 +529,17 @@ impl Store {
         Ok(())
     }
 
+    async fn ensure_scheduled_jobs_schema(&self) -> Result<(), NexusError> {
+        let tx = self.begin_write_txn("scheduled_jobs_schema").await?;
+        let res = tx
+            .execute_batch(crate::repos::scheduled_jobs::SCHEDULED_JOBS_SCHEMA_SQL)
+            .await;
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(error) => rollback_error(tx, error).await,
+        }
+    }
+
     async fn ensure_remote_device_authority_schema(&self) -> Result<(), NexusError> {
         let has_command_intents = self.object_exists("table", "command_intents").await?;
         let needs_device_auth_col = has_command_intents
@@ -619,6 +644,10 @@ impl Store {
             tx.execute_batch(crate::repos::SESSION_MINT_SCHEMA_SQL)
                 .await?;
             tx.execute_batch(crate::repos::SESSION_MINT_CHECKPOINT_SCHEMA_SQL)
+                .await?;
+            tx.execute_batch(crate::repos::scheduled_jobs::SCHEDULED_JOBS_SCHEMA_SQL)
+                .await?;
+            tx.execute_batch(crate::repos::CONVERSATION_STEPS_SCHEMA_SQL)
                 .await?;
             if needs_device_auth_col {
                 tx.execute(

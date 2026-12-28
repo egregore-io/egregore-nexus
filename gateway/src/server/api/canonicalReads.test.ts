@@ -4,25 +4,24 @@ import { describe, expect, it, vi } from "vitest";
 import { Kind, Locality, RuntimeSubagentKind, Tier } from "@shared/types";
 import { handle } from "./router";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestMessage, seedTestRuntime, seedTestThread, seedTestThreadMember } from "../store/tests/durableTestSchema";
 
 describe("public canonical Gateway reads", () => {
   it("serves migrated REST resources without constructing the daemon read view", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_alpha", name: "alpha", role: "agent", tier: "agent" });
+    await seedTestIdentity(db, { agentId: "a_operator", name: "operator", role: "human", tier: "admin", metadataJson: '{"project":"default","kind":"human"}' });
+    await seedTestRuntime(db, { runtimeId: "r_alpha", agentId: "a_alpha", sessionId: "s_alpha", harness: "codex", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: 2 });
+    await seedTestThread(db, { threadId: "t_design", name: "design", createdAt: 1, updatedAt: 1 });
+    await seedTestThreadMember(db, { threadId: "t_design", agentId: "a_alpha", sessionName: "alpha", joinedAt: 1 });
+    await seedTestMessage(db, { messageId: "m_thread", kind: "thread", fromName: "alpha", fromAgentId: "a_alpha", toName: "design", threadId: "t_design", body: "thread row", createdAt: 10 });
+    await seedTestMessage(db, { messageId: "m_dm", kind: "dm", fromName: "alpha", fromAgentId: "a_alpha", toName: "operator", toAgentId: "a_operator", body: "dm row", createdAt: 11 });
     await db.batch([
-      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_operator','operator',NULL,'human','admin','{\"project\":\"default\",\"kind\":\"human\"}',1)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_alpha','a_alpha','s_alpha','codex','headless','acp','/work',NULL,'online',2)",
-      "INSERT INTO threads VALUES ('t_design','design',NULL,1,1)",
-      "INSERT INTO thread_members VALUES ('t_design','a_alpha',1,NULL)",
-      "INSERT INTO topics VALUES ('builds',1,1)",
-      "INSERT INTO topic_subscriptions VALUES ('builds','a_alpha',NULL,'0',1,1)",
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-         thread_id, topic, summary, body, provenance_json, created_at) VALUES
-        ('m_thread','thread','alpha','a_alpha','design',NULL,'t_design',NULL,NULL,'thread row','{}',10),
-        ('m_dm','dm','alpha','a_alpha','operator','a_operator',NULL,NULL,NULL,'dm row','{}',11)`,
-      "INSERT INTO notifications VALUES ('n_1','m_dm','build','{\"topic\":\"builds\"}',NULL,'done',12)",
+      "INSERT INTO core_shared_topics_v1 (topic, project, owner, created_at, updated_at) VALUES ('builds','default',NULL,1,1)",
+      "INSERT INTO core_shared_topic_subscriptions_v1 (topic, agent_id, group_name, cursor, created_at, updated_at) VALUES ('builds','a_alpha',NULL,'0',1,1)",
+      "INSERT INTO gateway_notifications VALUES ('n_1','m_dm','build','{\"topic\":\"builds\"}',NULL,'done',12)",
     ], "write");
     const legacyDb = vi.fn(() => { throw new Error("daemon read view must stay unopened"); });
     const deps = { db: legacyDb, canonicalDb: () => db };
@@ -71,16 +70,13 @@ describe("public canonical Gateway reads", () => {
   it("scopes DM history to the authenticated human and exact agent", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_agent_one','Agent One',NULL,'agent','agent','{}',1),
-        ('a_agent_two','Agent Two',NULL,'agent','agent','{}',1)`,
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-         body, provenance_json, created_at) VALUES
-        ('m_agent_only','dm','Agent Two','a_agent_two','Agent One','a_agent_one',
-         'private agent traffic','{}',10)`,
-    ], "write");
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_agent_one", name: "Agent One", role: "agent", tier: "agent" });
+    await seedTestIdentity(db, { agentId: "a_agent_two", name: "Agent Two", role: "agent", tier: "agent" });
+    await seedTestMessage(db, {
+      messageId: "m_agent_only", kind: "dm", fromName: "Agent Two", fromAgentId: "a_agent_two",
+      toName: "Agent One", toAgentId: "a_agent_one", body: "private agent traffic", createdAt: 10,
+    });
     const deps = { db: vi.fn(), canonicalDb: () => db };
     const caller = {
       name: "Human Example",
@@ -99,11 +95,10 @@ describe("public canonical Gateway reads", () => {
     expect(empty.status).toBe(200);
     expect(empty.body).toEqual([]);
 
-    await db.execute(`INSERT INTO bus_messages
-      (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-       body, provenance_json, created_at) VALUES
-      ('m_human_pair','dm','Agent One','a_agent_one','Human Example',NULL,
-       'reply to the signed-in human','{}',11)`);
+    await seedTestMessage(db, {
+      messageId: "m_human_pair", kind: "dm", fromName: "Agent One", fromAgentId: "a_agent_one",
+      toName: "Human Example", toAgentId: null, body: "reply to the signed-in human", createdAt: 11,
+    });
 
     const paired = await handle({
       method: "GET",
@@ -127,11 +122,11 @@ describe("public canonical Gateway reads", () => {
   it("serves a projected thread message even when the Gateway missed the earlier thread registry event", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.execute(`INSERT INTO bus_messages
-      (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-       thread_id, topic, summary, body, provenance_json, created_at) VALUES
-      ('m_late','thread','alpha','a_alpha','late-thread',NULL,'t_late',NULL,NULL,
-       'arrived after Gateway boot','{}',10)`);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestMessage(db, {
+      messageId: "m_late", kind: "thread", fromName: "alpha", fromAgentId: "a_alpha",
+      toName: "late-thread", threadId: "t_late", body: "arrived after Gateway boot", createdAt: 10,
+    });
 
     const response = await handle({
       method: "GET",
@@ -151,10 +146,9 @@ describe("public canonical Gateway reads", () => {
   it("resolves stable agent targets globally while keeping project as an explicit fleet filter", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_cross','cross',NULL,'agent','agent','{\"project\":\"ops\"}',1)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_cross','a_cross','s_cross','codex','headless','acp','/work',NULL,'online',2)",
-    ], "write");
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_cross", name: "cross", role: "agent", tier: "agent", metadataJson: '{"project":"ops"}' });
+    await seedTestRuntime(db, { runtimeId: "r_cross", agentId: "a_cross", sessionId: "s_cross", harness: "codex", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: 2 });
     const deps = { db: vi.fn(), canonicalDb: () => db };
     const caller = { name: "operator", project: "default", sessionId: "s_operator" };
 
@@ -199,17 +193,22 @@ describe("public canonical Gateway reads", () => {
   it("keeps canonical search and message reads caller-scoped without the daemon read view", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-         thread_id, topic, summary, body, provenance_json, created_at) VALUES
-        ('m_public','thread','alpha','a_alpha','design',NULL,'t_design',NULL,NULL,
-         'shared architecture note','{"project":"default","from":"alpha","kind":"agent","thread":"design"}',10),
-        ('m_private','dm','alpha','a_alpha','operator','a_operator',NULL,NULL,NULL,
-         'private architecture note','{"project":"default","from":"alpha","kind":"agent"}',11),
-        ('m_hidden','dm','alpha','a_alpha','blake','a_blake',NULL,NULL,NULL,
-         'hidden architecture note','{"project":"default","from":"alpha","kind":"agent"}',12)`,
-    ], "write");
+    await applyGatewayDurableTestSchema(db);
+    await seedTestMessage(db, {
+      messageId: "m_public", kind: "thread", fromName: "alpha", fromAgentId: "a_alpha",
+      toName: "design", threadId: "t_design", body: "shared architecture note",
+      provenanceJson: '{"project":"default","from":"alpha","kind":"agent","thread":"design"}', createdAt: 10,
+    });
+    await seedTestMessage(db, {
+      messageId: "m_private", kind: "dm", fromName: "alpha", fromAgentId: "a_alpha",
+      toName: "operator", toAgentId: "a_operator", body: "private architecture note",
+      provenanceJson: '{"project":"default","from":"alpha","kind":"agent"}', createdAt: 11,
+    });
+    await seedTestMessage(db, {
+      messageId: "m_hidden", kind: "dm", fromName: "alpha", fromAgentId: "a_alpha",
+      toName: "blake", toAgentId: "a_blake", body: "hidden architecture note",
+      provenanceJson: '{"project":"default","from":"alpha","kind":"agent"}', createdAt: 12,
+    });
     const legacyDb = vi.fn(() => { throw new Error("daemon read view must stay unopened"); });
     const deps = { db: legacyDb, canonicalDb: () => db };
     const caller = { name: "operator", project: "default", sessionId: "s_operator" };
@@ -258,11 +257,12 @@ describe("public canonical Gateway reads", () => {
   it("accepts the local CLI me projection when no authenticated HTTP caller is attached", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.execute(`INSERT INTO bus_messages
-      (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-       thread_id, topic, summary, body, provenance_json, created_at) VALUES
-      ('m_cli','dm','alpha','a_alpha','cli-agent','a_cli',NULL,NULL,NULL,
-       'CLI-visible message','{"project":"default","from":"alpha","kind":"agent"}',11)`);
+    await applyGatewayDurableTestSchema(db);
+    await seedTestMessage(db, {
+      messageId: "m_cli", kind: "dm", fromName: "alpha", fromAgentId: "a_alpha",
+      toName: "cli-agent", toAgentId: "a_cli", body: "CLI-visible message",
+      provenanceJson: '{"project":"default","from":"alpha","kind":"agent"}', createdAt: 11,
+    });
     const deps = { db: vi.fn(), canonicalDb: () => db };
     const localOperator = {
       name: "operator", project: "default", sessionId: "s_operator",
@@ -327,11 +327,10 @@ describe("public canonical Gateway reads", () => {
   it("attaches live daemon subagents to canonical runtime endpoints and fails open on error", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_live','a_alpha','s_live','codex','pty','native',NULL,NULL,'online',2)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_stopped','a_alpha','s_stopped','claude','pty','native',NULL,NULL,'stopped',1)",
-    ], "write");
+    await applyGatewayDurableTestSchema(db);
+    await seedTestIdentity(db, { agentId: "a_alpha", name: "alpha", role: "agent", tier: "agent" });
+    await seedTestRuntime(db, { runtimeId: "r_live", agentId: "a_alpha", sessionId: "s_live", harness: "codex", mode: "pty", backend: "native", status: "online", updatedAt: 2 });
+    await seedTestRuntime(db, { runtimeId: "r_stopped", agentId: "a_alpha", sessionId: "s_stopped", harness: "claude", mode: "pty", backend: "native", status: "stopped", updatedAt: 1 });
     const subagent = {
       id: "codex-exec-42-99",
       who: "codex exec",

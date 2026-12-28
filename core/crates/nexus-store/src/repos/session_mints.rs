@@ -769,6 +769,95 @@ impl<'a> SessionMints<'a> {
         }
     }
 
+    /// Retire every active (non-retired) session mint belonging to `agent_id`.
+    pub async fn retire_active_for_agent(
+        &self,
+        agent_id: &str,
+        retired_at_ms: i64,
+        reason: &str,
+    ) -> Result<u64, NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_mints.retire_active_for_agent")
+            .await?;
+        let res = tx
+            .execute(
+                "UPDATE session_mints \
+                 SET retired_at_ms = COALESCE(retired_at_ms, ?2), \
+                     retired_reason = COALESCE(retired_reason, ?3) \
+                 WHERE agent_id = ?1 AND retired_at_ms IS NULL",
+                params![agent_id, retired_at_ms, reason],
+            )
+            .await;
+        match res {
+            Ok(updated) => {
+                tx.commit().await?;
+                Ok(updated)
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Retire every active (non-retired) session mint for the listed `agent_ids`.
+    pub async fn retire_active_for_agents(
+        &self,
+        agent_ids: &[String],
+        retired_at_ms: i64,
+        reason: &str,
+    ) -> Result<u64, NexusError> {
+        if agent_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_mints.retire_active_for_agents")
+            .await?;
+        let mut total: u64 = 0;
+        for agent_id in agent_ids {
+            match tx
+                .execute(
+                    "UPDATE session_mints \
+                     SET retired_at_ms = COALESCE(retired_at_ms, ?2), \
+                         retired_reason = COALESCE(retired_reason, ?3) \
+                     WHERE agent_id = ?1 AND retired_at_ms IS NULL",
+                    params![agent_id.as_str(), retired_at_ms, reason],
+                )
+                .await
+            {
+                Ok(updated) => total = total.saturating_add(updated),
+                Err(err) => {
+                    tx.rollback(&err).await?;
+                    return Err(err);
+                }
+            }
+        }
+        tx.commit().await?;
+        Ok(total)
+    }
+
+    /// Return the newest active (non-retired) session mint for `agent_id`, if any.
+    pub async fn find_latest_active_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<SessionMintRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let sql = format!(
+            "{SELECT_MINT_COLS} WHERE agent_id = ?1 AND retired_at_ms IS NULL \
+             ORDER BY minted_at_ms DESC, mint_id DESC LIMIT 1"
+        );
+        let mut rows = conn
+            .query(&sql, params![agent_id])
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(row_to_mint(&row)?))
+    }
+
     /// Read-only aggregate summary across the session mint ledger (T-1917 Slice 5).
     pub async fn ledger_summary(&self) -> Result<MintLedgerSummary, NexusError> {
         let conn = self.store.identity_conn();

@@ -936,3 +936,87 @@ async fn ready_session_can_respawn_after_external_process_death() {
     agent.detach_session(&session(), true).await;
     assert!(agent.can_respawn(&session()));
 }
+
+#[tokio::test]
+async fn initial_launch_loads_saved_launch_config_instructions_for_fresh_headless_session() {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_path = std::env::temp_dir().join(format!(
+        "nexus-agent-init-cfg-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_path).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_path.clone());
+    let sid = session();
+    let instructions_text = "x".repeat(65_536);
+    let saved = LaunchConfig {
+        instructions: Some(LaunchStandingInstructions {
+            text: instructions_text.clone(),
+            sha256: None,
+            role_id: Some("builder".into()),
+            project_id: Some("default".into()),
+            version_tag: None,
+        }),
+        ..LaunchConfig::default()
+    };
+    nexus_common::save_launch_config_snapshot(&tmp_path, &sid, &saved).unwrap();
+
+    let captured_instructions: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap = captured_instructions.clone();
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &HarnessId::new("opencode").unwrap(),
+        Arc::new(move |ctx: LaunchCtx| {
+            let text = ctx
+                .launch_config
+                .as_ref()
+                .and_then(|c| c.instructions.as_ref())
+                .map(|i| i.text.clone());
+            *cap.lock().unwrap() = text;
+            Arc::new(OpenCodeAdapter::with_command_and_context(
+                fixture_command(),
+                ctx,
+            )) as Arc<dyn Adapter>
+        }),
+        profile(),
+    );
+    let agent = Agent::new(registry, Arc::new(Identity), Arc::new(Events))
+        .with_native_authentication_policy(AcpNativeAuthPolicy::AgentMethods);
+    let prepared = agent
+        .prepare_adapter(&HarnessId::new("opencode").unwrap())
+        .unwrap();
+    let life = Arc::new(Life::default());
+    agent
+        .open_initial_session_for(
+            sid,
+            "fixture",
+            "default",
+            prepared,
+            Some(tmp_path.to_string_lossy().into_owned()),
+            vec![(
+                "NEXUS_HOME".into(),
+                tmp_path.to_string_lossy().into_owned(),
+            )],
+            None,
+            false,
+            Arc::new(Lifecycle(life)),
+        )
+        .await
+        .unwrap();
+
+    let got = captured_instructions
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("fresh headless launch must load saved launch_config instructions");
+    assert_eq!(got.len(), 65_536);
+    assert_eq!(got, instructions_text);
+}

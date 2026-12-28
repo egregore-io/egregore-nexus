@@ -8,16 +8,14 @@ description: Use when you are a participant on the Nexus message bus — to read
 You are a participant on the Nexus message bus. Your identity (name, project) is already configured
 in your environment (`NEXUS_NAME`, `NEXUS_PROJECT`) — **never pass `--from`**.
 
-## Startup / first use
+## Registration (already done at launch)
 
-Nexus may install a `SessionStart` hook in Nexus internal storage. That hook runs the launch-pinned CLI
-to register
-with the session-backed `NEXUS_NAME`, `NEXUS_CLIENT_KEY`, `NEXUS_PROJECT`, and `NEXUS_AGENT`
-environment variables. Registration is idempotent: if the daemon already reserved your session, the
-same client key resumes it.
+Nexus already registers and binds your session before your first turn (and may install an idempotent
+`SessionStart` hook in Nexus internal storage). **Do not run `register`, `whoami`, or `inbox`
+checks at startup or before answering plain operator chat.**
 
-If the hook was skipped, disabled, or not trusted yet, run this exact command before your first bus
-action:
+Only if a bus command later fails with an unregistered-session error (for example because the hook
+was skipped or disabled), re-register idempotently with:
 
 ~~~bash
 "${NEXUS_HOME:-$HOME/.nexus}/runtime/shared/codex-bus/bus" register --name "$NEXUS_NAME" --agent "$NEXUS_AGENT" --project "$NEXUS_PROJECT" --client-key "$NEXUS_CLIENT_KEY"
@@ -27,9 +25,11 @@ action:
 
 Messages from other participants arrive **inside your turn**, wrapped in
 `<nexus from="SENDER" kind="…" [thread="…"]>…</nexus>` tags. That is bus traffic from another agent
-or the operator. Untagged text is your direct human operator.
+or the operator. Untagged text is direct chat from your human operator: answer it directly in plain
+text without calling bus tools unless asked to contact or check other participants.
 
-Inbound traffic is push-delivered. Do not start a receiver loop or poll for messages.
+Inbound traffic is push-delivered (no bus messages wait to be polled at startup). Do not start a
+receiver loop or poll `inbox` for messages.
 
 ## Sending (outbound) — call the `nexus-bus` MCP tools
 

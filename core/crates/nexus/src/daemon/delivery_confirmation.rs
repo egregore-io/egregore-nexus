@@ -632,6 +632,8 @@ struct TranscriptLineCountCacheEntry {
 }
 
 mod correlation;
+mod typed;
+pub(crate) use typed::{SharedTracker, TypedInputs};
 pub(crate) use correlation::Correlation;
 
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
@@ -641,7 +643,10 @@ pub(crate) use correlation::Correlation;
 pub struct DeliveryConfirmationTracker {
     proxy_routed: Mutex<HashMap<String, bool>>,
     transcript_paths: Mutex<HashMap<String, PathBuf>>,
-    confirmed_keys: Mutex<HashSet<String>>,
+    confirmed_keys: Mutex<HashMap<String, DeliveryConfirmationSource>>,
+    typed: Mutex<std::collections::VecDeque<typed::TypedInput>>,
+    typed_serial: std::sync::atomic::AtomicU64,
+    sightings: Mutex<HashMap<String, typed::Sighting>>,
     pact_recorded_keys: Mutex<HashSet<String>>,
     accepting: Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>,
     dispatches: Mutex<std::collections::VecDeque<correlation::Dispatch>>,
@@ -852,19 +857,24 @@ impl DeliveryConfirmationTracker {
 
     /// Record a confirmation dedupe key `(session_id, client_message_id)`. Returns `false` if
     /// already confirmed (except when `client_message_id` is absent, which is never suppressed).
-    fn mark_confirmed_once(&self, session_id: &str, client_message_id: Option<&str>) -> bool {
+    fn mark_confirmed_once(
+        &self,
+        session_id: &str,
+        client_message_id: Option<&str>,
+        source: DeliveryConfirmationSource,
+    ) -> bool {
         let Some(cid) = client_message_id.filter(|s| !s.is_empty()) else {
             return true;
         };
         let key = format!("{session_id}\0{cid}");
         if let Ok(mut set) = self.confirmed_keys.lock() {
-            if set.contains(&key) {
+            if set.contains_key(&key) {
                 return false;
             }
             if set.len() >= MAX_CONFIRMED_DEDUPE {
                 set.clear();
             }
-            set.insert(key);
+            set.insert(key, source);
         }
         true
     }
@@ -895,12 +905,22 @@ impl DeliveryConfirmationTracker {
         if cid.is_empty() {
             return false;
         }
-        if self.was_confirmed(session_id, cid) {
-            return true;
-        }
+        self.was_confirmed(session_id, cid) || self.was_recorded(session_id, cid)
+    }
+
+    /// The recording holds this message.
+    fn was_recorded(&self, session_id: &str, id: &str) -> bool {
         self.pact_recorded_keys
             .lock()
-            .is_ok_and(|set| set.contains(&format!("{session_id}\0{cid}")))
+            .is_ok_and(|set| set.contains(&format!("{session_id}\0{id}")))
+    }
+
+    fn confirmed_source(&self, session_id: &str, id: &str) -> Option<DeliveryConfirmationSource> {
+        self.confirmed_keys
+            .lock()
+            .ok()?
+            .get(&format!("{session_id}\0{id}"))
+            .copied()
     }
 
     /// Evaluate the single shared confirmation rule and emit the canonical `DeliveryStatus`
@@ -921,7 +941,11 @@ impl DeliveryConfirmationTracker {
     ) -> Option<DeliveryConfirmation> {
         let provider = harness_order_provider(input.harness);
         let decision = provider.resolve_order_key(input)?;
-        if !self.mark_confirmed_once(input.session_id, input.client_message_id) {
+        if !self.mark_confirmed_once(
+            input.session_id,
+            input.client_message_id,
+            decision.confirmed_by,
+        ) {
             return Some(decision);
         }
         let mut trace_id = trace.filter(|id| !id.is_empty()).map(str::to_owned);
@@ -1040,7 +1064,7 @@ impl DeliveryConfirmationTracker {
                         .confirmed_keys
                         .lock()
                         .ok()
-                        .is_some_and(|set| set.contains(&key))
+                        .is_some_and(|set| set.contains_key(&key))
                     {
                         return;
                     }

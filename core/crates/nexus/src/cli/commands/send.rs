@@ -344,6 +344,57 @@ pub async fn send_with_reader(
     .await
 }
 
+/// `nexus msg send-to --kind agent --id a_123 [--node <computer id>]` with the body on stdin: send to
+/// an exact ID. Programs build this command, so every argument needs no shell quoting; an ID with
+/// other characters travels as `--id-hex`.
+#[derive(Args, Debug)]
+pub struct SendToArgs {
+    #[arg(long, value_enum)]
+    pub kind: super::resolve::KindArg,
+    #[arg(long, required_unless_present = "id_hex", conflicts_with = "id_hex")]
+    pub id: Option<String>,
+    /// The ID as hexadecimal UTF-8.
+    #[arg(long = "id-hex")]
+    pub id_hex: Option<String>,
+    /// The ID (not the name) of the computer it lives on. Omit for this computer.
+    #[arg(long)]
+    pub node: Option<String>,
+    /// Stable retry key scoped to the invoking identity.
+    #[arg(long = "idempotency-key")]
+    pub idempotency_key: Option<String>,
+}
+
+impl SendToArgs {
+    fn exact_id(&self) -> Result<String, ContractError> {
+        if let Some(id) = &self.id {
+            return Ok(id.clone());
+        }
+        let hex = self.id_hex.as_deref().unwrap_or_default();
+        hex::decode(hex)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "--id-hex must be hexadecimal UTF-8".into(),
+            })
+    }
+}
+
+/// Send to an exact ID as the invoking identity. No name is looked up.
+pub async fn send_to(client: &StoreClient, a: SendToArgs, json: bool) -> ExitCode {
+    let sent = async {
+        let id = a.exact_id()?;
+        let idempotency_key = normalize_idempotency_key(a.idempotency_key.clone())?;
+        let body = read_body_from_reader(None, true, std::io::stdin())?;
+        client
+            .send_to_id(a.kind.into(), &id, a.node.as_deref(), &body, idempotency_key)
+            .await
+    }
+    .await;
+    finish_with(sent, json, |ack: &Ack| ack.message_id.0.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

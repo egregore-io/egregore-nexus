@@ -8,8 +8,12 @@ import { Messaging, DEADLINE_MS, readGatewayJson } from './messaging.mjs';
 export { Messaging } from './messaging.mjs';
 import { Bus } from './bus.mjs';
 export { Bus } from './bus.mjs';
+import { Jobs } from './jobs.mjs';
+export { Jobs } from './jobs.mjs';
 import { Agents } from './agents.mjs';
 export { Agents, AUTO_REPLY_MODES } from './agents.mjs';
+import { bindIdentities } from './identities.mjs';
+export { bindIdentities, Identities, IdentityError, IDENTITY_KINDS } from './identities.mjs';
 import { Mcp } from './mcp.mjs';
 export { AcpChannel, AcpChannelError, AcpRemoteError } from './acp-channel.mjs';
 export { NEXUS_SESSION_METHODS, nexusExtensions, nexusSessionEvent } from './acp-extensions.mjs';
@@ -137,7 +141,11 @@ export class Client {
       provider: Object.freeze({ request: (method, path, options) => this.#providerRequest(method, path, options), own: () => this.#own() }) });
     // Typed bus calls; the request closure keeps the token private to this Client.
     this.messaging = new Messaging((method, path, options) => this.#request(method, path, options));
+    // Which identity a name means, and sending to exactly that one.
+    const { identities, send, sendCommand } = bindIdentities((method, path, options) => this.#request(method, path, options));
+    this.identities = identities; this.send = send; this.sendCommand = sendCommand;
     this.bus = new Bus((method, path, options) => this.#request(method, path, options));
+    this.jobs = new Jobs((method, path, options) => this.#request(method, path, options));
   }
   /** One `/api/v1` request for Messaging and Agents: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
   async #request(method, path, { query, body, headers, signal } = {}) {
@@ -305,3 +313,16 @@ export class SessionAcp {
   async setMode(modeId, options) { return this.#call('session/set_mode', { sessionId: this.#sessionId, modeId: identifier(modeId, 'modeId') }, options); }
   async cancel(options = {}) { await this.#call('session/cancel', { sessionId: this.#sessionId }, { ...options, notification: true }); }
 }
+
+export {
+  OperatorSessionLockedError,
+  ProgramIdentity,
+  ProgramIdentityError,
+  canonicalTargetDigest,
+  clearProgramCache,
+  connectProgram,
+  discoverOperatorSignerSocket,
+  encodeOperatorProof,
+  signOperatorAction,
+  signOperatorActionProof,
+} from './program.mjs';

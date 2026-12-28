@@ -21,7 +21,9 @@ pub use client::{
     MuxOwnerProbe, MuxStreamEvent,
 };
 pub use error::MuxError;
-pub use host::{run_mux_host, run_mux_host_from_args, MuxHostConfig};
+pub use host::{
+    filter_viewer_ctrl_c, run_mux_host, run_mux_host_from_args, MuxHostConfig, ViewerCtrlCRule,
+};
 pub use manifest::{
     list_manifests, manifest_path, mux_socket_path, read_manifest, remove_manifest,
     safe_session_id, write_manifest, MuxManifest,

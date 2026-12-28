@@ -52,6 +52,14 @@ export const sendTargetSchema = z
     }
   });
 
+/** An SDK route: exact kind, ID and computer. Translated once in the Gateway, never by name. */
+export const routeTargetSchema = z.object({
+  verb: z.literal("route"),
+  kind: z.enum(["person", "agent", "thread", "group", "topic"]),
+  id: z.string().min(1).max(256),
+  nodeId: z.string().uuid().optional(),
+}).strict();
+
 // ── writes / ops (POST/DELETE bodies -> daemon command params) ────────────────
 
 /** POST /notify → notify */
@@ -128,6 +136,9 @@ export const sendMetadataSchema = z
     }
   });
 
+/** How many messages one reply can answer, as in Nexus (`MAX_ANSWERED_MESSAGES`). */
+const MAX_ANSWERED_MESSAGES = 1024;
+
 /** POST /messages → send */
 export const sendSchema = z.object({
   to: sendTargetSchema,
@@ -139,7 +150,15 @@ export const sendSchema = z.object({
   clientMessageId: z.string().refine(isClientMessageId, "invalid clientMessageId").optional(),
   autoReply: z.boolean().optional(),
   expectedThreadId: z.string().min(1).optional(),
+  /** The messages this one answers; Nexus keeps those of the same conversation. Of too many, the
+   * newest count: the reply itself is never refused for it. */
+  answers: z.array(z.string().min(1)).transform((ids) => ids.slice(-MAX_ANSWERED_MESSAGES)).optional(),
+  /** Given out by Nexus; shows it which plugin the message comes from. */
+  originProof: z.string().min(1).max(100).optional(),
 });
+
+/** POST /messages to a route: the same request with the route as its target. */
+export const routeSendSchema = sendSchema.extend({ to: routeTargetSchema });
 
 /** PATCH /{entity}/:id/metadata -> metadata.set. */
 export const metadataSchema = z.object({
@@ -308,6 +327,8 @@ export const spawnSchema = z.object({
   initialPrompt: z.string().optional(),
   autoReply: z.nativeEnum(AutoReplyMode).optional(),
   launchConfig: launchConfigSchema.optional(),
+  model: z.string().min(1).optional(),
+  effort: z.string().min(1).optional(),
 }).strict();
 
 /** Exact opaque lifecycle identifier: no surrounding space, separators or control characters. */
@@ -1094,6 +1115,7 @@ export const peerInviteAcceptSchema = z
     url: z.string().trim().min(1).optional(),
     token: z.string().trim().min(16).optional(),
     mode: z.enum(["owner", "talk"]).optional(),
+    visibility: z.string().max(16_384).optional(),
   })
   .strict()
   .superRefine((data, ctx) => {

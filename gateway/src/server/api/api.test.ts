@@ -14,6 +14,7 @@ import { createHmac } from "node:crypto";
 import { createClient } from "@libsql/client";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestThread } from "@server/store/tests/durableTestSchema";
 
 import {
   handle,
@@ -37,6 +38,7 @@ import {
   type HumanReadDeliveryMarker,
 } from "@server/delivery/humanRead";
 import { Kind, Locality, Tier } from "@shared/types";
+import { GatewayPluginDbError } from "@server/store/pluginDbClient";
 
 const API_KEY = "test-secret-key";
 const NOTIFY_HMAC_SECRET = "notify-test-secret";
@@ -675,6 +677,13 @@ describe("public API — reads go to the read-view (NOT the daemon)", () => {
   });
 
   it("GET /api/v1/messages/:id/metadata → returns the projected metadata bag", async () => {
+    await db.$client.execute(
+      `CREATE VIEW IF NOT EXISTS core_shared_thread_messages_v1 AS
+       SELECT message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+              thread_id, topic, summary, body, provenance AS provenance_json, created_at,
+              metadata_json, '[]' AS mention_json, project
+       FROM messages`,
+    );
     await db.$client.execute({
       sql: "UPDATE messages SET metadata_json = ? WHERE message_id = ?",
       args: [JSON.stringify({ source: "qa", flags: ["reviewed"] }), "m_seed_1"],
@@ -1693,6 +1702,67 @@ describe("public API — cross-cutting: auth, validation, errors", () => {
     );
     expect(res.status).toBe(200);
     expect(res.body).toMatchObject({ status: "ok" });
+  });
+
+  it("GET /api/v1/health reports store 'busy' (not 'unreachable') on rate_limited or timeout, and 'unreachable' on daemon transport error", async () => {
+    const rateLimitedRes = await handle(
+      { method: "GET", path: "/api/v1/health", query: {}, headers: {}, body: undefined },
+      {
+        ...deps(),
+        canonicalDb: async () =>
+          ({
+            execute: async () => {
+              throw new GatewayPluginDbError(
+                "rate_limited",
+                "plugin 'gateway' concurrent read limit exceeded (max 16)",
+              );
+            },
+          }) as never,
+      },
+    );
+    expect(rateLimitedRes.status).toBe(503);
+    expect(rateLimitedRes.body).toEqual({
+      status: "degraded",
+      store: "busy",
+      detail: "backpressure",
+    });
+
+    const timeoutRes = await handle(
+      { method: "GET", path: "/api/v1/health", query: {}, headers: {}, body: undefined },
+      {
+        ...deps(),
+        canonicalDb: async () =>
+          ({
+            execute: async () => {
+              throw new GatewayPluginDbError("timeout", "read query exceeded 1000 ms deadline");
+            },
+          }) as never,
+      },
+    );
+    expect(timeoutRes.status).toBe(503);
+    expect(timeoutRes.body).toEqual({
+      status: "degraded",
+      store: "busy",
+      detail: "backpressure",
+    });
+
+    const transportRes = await handle(
+      { method: "GET", path: "/api/v1/health", query: {}, headers: {}, body: undefined },
+      {
+        ...deps(),
+        canonicalDb: async () =>
+          ({
+            execute: async () => {
+              throw new GatewayPluginDbError("transport", "daemon socket closed");
+            },
+          }) as never,
+      },
+    );
+    expect(transportRes.status).toBe(503);
+    expect(transportRes.body).toMatchObject({
+      status: "degraded",
+      store: "unreachable",
+    });
   });
 
   it("a command-ingress GatewayError maps to an HTTP status (not a 500/stack leak)", async () => {
@@ -2997,13 +3067,9 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
     const canonicalDb = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(canonicalDb);
-      await canonicalDb.batch([
-        `INSERT INTO identities VALUES
-          ('a_one', 'duplicate', NULL, 'agent', 'agent', '{}', 1),
-          ('a_two', 'duplicate', NULL, 'agent', 'agent', '{}', 1)`,
-        `INSERT INTO agent_metadata VALUES
-          ('a_one', '{"role":"worker"}', 1, 1), ('a_two', '{}', 1, 1)`,
-      ], "write");
+      await applyGatewayDurableTestSchema(canonicalDb);
+      await seedTestIdentity(canonicalDb, { agentId: "a_one", name: "duplicate", tier: "agent", metadataJson: '{"role":"worker"}', revision: 1 });
+      await seedTestIdentity(canonicalDb, { agentId: "a_two", name: "duplicate", tier: "agent", metadataJson: "{}", revision: 1 });
       const daemonQuery = vi.fn();
       const testDeps: ApiDeps = { ...deps(), canonicalDb: () => canonicalDb, daemonQuery };
       const ambiguous = await handle(req({ path: "/api/v1/agents/duplicate/metadata" }), testDeps);
@@ -3022,6 +3088,7 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
     const canonicalDb = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(canonicalDb);
+      await applyGatewayDurableTestSchema(canonicalDb);
       const upstreamStatusCases = [
         [503, 503],
         [-32000, 502],
@@ -3049,7 +3116,7 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
       });
       expect(unavailable.status).toBe(503);
 
-      await canonicalDb.execute("INSERT INTO identities VALUES ('a_cached', 'cached', NULL, 'agent', 'agent', '{}', 1)");
+      await seedTestIdentity(canonicalDb, { agentId: "a_cached", name: "cached", tier: "agent" });
       const cached = await handle(req({ path: "/api/v1/agents/a_cached/metadata" }), {
         ...deps(), canonicalDb: () => canonicalDb,
         daemonQuery: async () => { throw new Error("temporarily offline"); },
@@ -3080,10 +3147,8 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
   it("reads canonical agent_metadata (never identities.metadata_json), backfills cold rows, and enforces ETag/If-Match", async () => {
     const canonicalDb = createClient({ url: ":memory:" });
     await migrateGatewayStore(canonicalDb);
-    await canonicalDb.execute({
-      sql: "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      args: ["a_alpha", "alpha", null, "agent", "agent", JSON.stringify({ kind: "local.agent", project: "secret-envelope" }), 1],
-    });
+    await applyGatewayDurableTestSchema(canonicalDb);
+    await seedTestIdentity(canonicalDb, { agentId: "a_alpha", name: "alpha", tier: "agent" });
 
     const daemonState = {
       agentId: "a_alpha",
@@ -3111,6 +3176,14 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
         }
         daemonState.metadata = jsonMergePatch(daemonState.metadata, body.metadata);
         daemonState.revision += 1;
+        // Mirror daemon-side commit into canonical identities_metadata_v1 (Gateway is read-only on it).
+        await seedTestIdentity(canonicalDb, {
+          agentId: daemonState.agentId,
+          name: "alpha",
+          tier: "agent",
+          metadataJson: JSON.stringify(daemonState.metadata),
+          revision: daemonState.revision,
+        });
         return {
           entity: "agent",
           id: body.id,
@@ -3158,7 +3231,14 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
     expect(coldGet.body).not.toHaveProperty("hasAuthoritativeRow");
     expect(daemonQuery).toHaveBeenCalledTimes(1);
 
-    // 2. Warm GET reads directly from canonical agent_metadata without hitting daemon again.
+    // 2. Warm GET reads directly from canonical identities_metadata_v1 once projected without hitting daemon again.
+    await seedTestIdentity(canonicalDb, {
+      agentId: "a_alpha",
+      name: "alpha",
+      tier: "agent",
+      metadataJson: JSON.stringify(daemonState.metadata),
+      revision: daemonState.revision,
+    });
     const warmGet = await handle(req({ method: "GET", path: "/api/v1/agents/a_alpha/metadata" }), testDeps);
     expect(warmGet.status).toBe(200);
     expect(warmGet.headers).toEqual({ ETag: '"1"' });
@@ -3270,10 +3350,8 @@ describe("agent metadata canonical read, merge patch, and ETag/If-Match optimist
   it("POST /api/v1/messages pins expectedThreadId against canonicalDb projection and forwards it on matching active threads", async () => {
     const canonicalDb = createClient({ url: ":memory:" });
     await migrateGatewayStore(canonicalDb);
-    await canonicalDb.execute({
-      sql: "INSERT INTO threads (thread_id, name, created_at, updated_at) VALUES (?, ?, 1, 1)",
-      args: ["th_new_2", "ops"],
-    });
+    await applyGatewayDurableTestSchema(canonicalDb);
+    await seedTestThread(canonicalDb, { threadId: "th_new_2", name: "ops", createdAt: 1, updatedAt: 1 });
     const sent: Array<Record<string, unknown>> = [];
     const testDeps: ApiDeps = {
       ...deps(),

@@ -76,31 +76,27 @@ describe("durable peer protocol floor and visibility", () => {
 
   it("additively retains old links for renewal and refuses credentials before and after expiry", async () => {
     const store = await fixture();
-    // Reproduce an installed database predating both additive policy columns.
-    for (const table of ["peer_links", "peer_invites"]) {
-      await store.db.execute(`ALTER TABLE ${table} DROP COLUMN protocol_version`);
-      await store.db.execute(`ALTER TABLE ${table} DROP COLUMN visibility_json`);
-    }
+    // Seed legacy rows predating protocol v2 (NULL protocol_version and visibility_json).
     const token = "nxlink_legacy-store-test-secret";
     const inviteToken = "nxinv_legacy-store-test-secret";
     await store.db.execute({
       sql: `INSERT INTO gateway_peer_links
             (node_name, link_id, direction, mode, approval_state, generation, token_hash,
-             status, roster_synced, roster_revision, created_at, updated_at)
+             status, roster_synced, roster_revision, protocol_version, visibility_json, created_at, updated_at)
             VALUES ('legacy', 'lnk_retained', 'inbound', 'talk', 'pending', 7, ?,
-                    'connected', 1, 9, 10, 10)`,
+                    'connected', 1, 9, NULL, NULL, 10, 10)`,
       args: [hashPeerToken(token)],
     });
     await store.db.execute({
       sql: `INSERT INTO gateway_peer_invites
-            (invite_id, node_name, mode, token_hash, expires_at, created_at)
-            VALUES ('inv_retained', '*', 'talk', ?, 100000, 10)`,
+            (invite_id, node_name, mode, token_hash, protocol_version, visibility_json, expires_at, created_at)
+            VALUES ('inv_retained', '*', 'talk', ?, NULL, NULL, 100000, 10)`,
       args: [hashPeerToken(inviteToken)],
     });
     await store.db.execute({
       sql: `INSERT INTO gateway_peer_invites
-            (invite_id, node_name, mode, token_hash, expires_at, consumed_at, created_at)
-            VALUES ('inv_consumed', 'legacy', 'talk', ?, 100000, 10, 9)`,
+            (invite_id, node_name, mode, token_hash, protocol_version, visibility_json, expires_at, consumed_at, created_at)
+            VALUES ('inv_consumed', 'legacy', 'talk', ?, NULL, NULL, 100000, 10, 9)`,
       args: [hashPeerToken(token)],
     });
     const db = await store.reopen();

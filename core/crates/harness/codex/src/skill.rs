@@ -40,16 +40,230 @@ pub fn shared_bootstrap_script_path() -> PathBuf {
     shared_codex_bus_dir().join("bootstrap-register.sh")
 }
 
-/// Build a real `skills/` directory inside `synthetic_codex_home` merging:
-/// 1. User skills from `real_codex_home/skills/*` (if present, read-only symlinks),
-/// 2. Nexus's shared `codex-bus/.codex/skills/*` (`nexus-bus`), and
-/// 3. Any per-session `extra_skill_dirs` (e.g. materialized `launchConfig.skills`).
-///
-/// Idempotent and symlink-safe: never mutates `real_codex_home` or user workspace `cwd`.
-pub fn merge_codex_home_skills(
+const MERGED_SKILLS_MANIFEST: &str = ".nexus-merged-skills.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ManagedSkillEntry {
+    /// Unix symlink whose exact target path must still match before pruning.
+    Link { target: String },
+    /// Copied directory or file whose relative-path SHA-256 map must still match before pruning.
+    Copy {
+        files: std::collections::BTreeMap<String, String>,
+    },
+}
+
+fn is_safe_skill_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name != MERGED_SKILLS_MANIFEST
+        && name != ".nexus-launch-skills.json"
+        && !name.contains('/')
+        && !name.contains('\\')
+}
+
+fn read_merged_skills_manifest(
+    path: &Path,
+) -> std::collections::BTreeMap<String, ManagedSkillEntry> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return std::collections::BTreeMap::new();
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return std::collections::BTreeMap::new();
+    };
+    // Unknown or legacy name-only manifests fail safe by preserving existing entries.
+    serde_json::from_str::<std::collections::BTreeMap<String, ManagedSkillEntry>>(&raw)
+        .unwrap_or_default()
+}
+
+fn remove_entry_no_follow(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        let _ = std::fs::remove_file(path);
+    } else if meta.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+fn digest_dir_no_symlink(
+    root: &Path,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "symlink found inside copied skill directory",
+            ));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if meta.is_dir() {
+            digest_dir_no_symlink(&path, &rel, out)?;
+        } else if meta.is_file() {
+            let bytes = std::fs::read(&path)?;
+            out.insert(rel, nexus_common::sha256_hex(&bytes));
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "non-regular entry found inside copied skill directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn digest_entry_no_symlink(
+    path: &Path,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut files = std::collections::BTreeMap::new();
+    if meta.is_file() {
+        let bytes = std::fs::read(path).ok()?;
+        files.insert(String::new(), nexus_common::sha256_hex(&bytes));
+        return Some(files);
+    }
+    if meta.is_dir() {
+        digest_dir_no_symlink(path, "", &mut files).ok()?;
+        return Some(files);
+    }
+    None
+}
+
+/// Remove a previously managed entry only when it is still the exact unchanged copy or link.
+fn managed_entry_still_matches(dst: &Path, recorded: &ManagedSkillEntry) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dst) else {
+        return false;
+    };
+    match recorded {
+        ManagedSkillEntry::Link { target } => {
+            meta.file_type().is_symlink()
+                && std::fs::read_link(dst)
+                    .is_ok_and(|cur| cur.to_string_lossy().as_ref() == target.as_str())
+        }
+        ManagedSkillEntry::Copy { files } => {
+            !meta.file_type().is_symlink()
+                && digest_entry_no_symlink(dst).is_some_and(|cur| &cur == files)
+        }
+    }
+}
+
+fn prune_unchanged_managed_entries(
+    skills_dst: &Path,
+    previous: std::collections::BTreeMap<String, ManagedSkillEntry>,
+) {
+    for (old, recorded) in previous {
+        if !is_safe_skill_entry_name(&old) {
+            continue;
+        }
+        let dst = skills_dst.join(&old);
+        if managed_entry_still_matches(&dst, &recorded) {
+            remove_entry_no_follow(&dst);
+        }
+    }
+}
+
+fn write_merged_skills_manifest(
+    manifest_path: &Path,
+    managed: &std::collections::BTreeMap<String, ManagedSkillEntry>,
+) -> std::io::Result<()> {
+    if managed.is_empty() {
+        remove_entry_no_follow(manifest_path);
+    } else {
+        let body = serde_json::to_string(managed)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        nexus_common::write_private_file_atomic(manifest_path, &body)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn copy_dir_no_symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if meta.is_dir() {
+            copy_dir_no_symlink(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            let _ = std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MergeMode {
+    Copy,
+    #[cfg(unix)]
+    Link,
+}
+
+fn install_skill_entry(
+    src_path: &Path,
+    dst: &Path,
+    mode: MergeMode,
+) -> Option<ManagedSkillEntry> {
+    let meta = std::fs::symlink_metadata(src_path).ok()?;
+    match mode {
+        MergeMode::Copy => {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let ok = if meta.is_dir() {
+                copy_dir_no_symlink(src_path, dst).is_ok()
+            } else if meta.is_file() {
+                std::fs::copy(src_path, dst).is_ok()
+            } else {
+                false
+            };
+            if !ok {
+                return None;
+            }
+            digest_entry_no_symlink(dst).map(|files| ManagedSkillEntry::Copy { files })
+        }
+        #[cfg(unix)]
+        MergeMode::Link => {
+            std::os::unix::fs::symlink(src_path, dst).ok()?;
+            Some(ManagedSkillEntry::Link {
+                target: src_path.to_string_lossy().into_owned(),
+            })
+        }
+    }
+}
+
+/// Single skill-merge engine used for user, shared (`nexus-bus`), and extra sources in both
+/// copy and link modes. There is no overwrite flag: an entry in `skills/` is removed only when
+/// `.nexus-merged-skills.json` records that we created it AND its current link target or complete
+/// file-tree SHA-256 map still matches verbatim. Any other colliding entry stays untouched and
+/// our colliding skill is skipped with one warning log line.
+fn merge_codex_home_skills_impl(
     synthetic_codex_home: &Path,
     real_codex_home: Option<&Path>,
     extra_skill_dirs: &[&Path],
+    mode: MergeMode,
 ) -> std::io::Result<()> {
     let skills_dst = synthetic_codex_home.join("skills");
     if let Ok(meta) = std::fs::symlink_metadata(&skills_dst) {
@@ -59,47 +273,83 @@ pub fn merge_codex_home_skills(
     }
     std::fs::create_dir_all(&skills_dst)?;
 
-    #[cfg(unix)]
-    let link_children = |src_root: &Path, overwrite: bool| -> std::io::Result<()> {
+    let manifest_path = skills_dst.join(MERGED_SKILLS_MANIFEST);
+    let previous = read_merged_skills_manifest(&manifest_path);
+    prune_unchanged_managed_entries(&skills_dst, previous);
+
+    let shared = shared_skills_dir();
+    let user_skills = real_codex_home.map(|h| h.join("skills"));
+    let mut sources: Vec<(&str, &Path)> = Vec::with_capacity(2 + extra_skill_dirs.len());
+    if let Some(ref user_dir) = user_skills {
+        sources.push(("user", user_dir.as_path()));
+    }
+    sources.push(("shared", shared.as_path()));
+    for extra in extra_skill_dirs {
+        sources.push(("extra", *extra));
+    }
+
+    let mut managed = std::collections::BTreeMap::new();
+    for (source_kind, src_root) in sources {
         if !src_root.is_dir() {
-            return Ok(());
+            continue;
         }
-        for entry in std::fs::read_dir(src_root)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let dst = skills_dst.join(&name);
-            if let Ok(meta) = std::fs::symlink_metadata(&dst) {
-                if !overwrite {
-                    continue;
-                }
-                if meta.file_type().is_symlink() || meta.is_file() {
-                    let _ = std::fs::remove_file(&dst);
-                } else if meta.is_dir() {
-                    let _ = std::fs::remove_dir_all(&dst);
-                }
+        let Ok(entries) = std::fs::read_dir(src_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if !is_safe_skill_entry_name(name) {
+                continue;
             }
-            let _ = std::os::unix::fs::symlink(entry.path(), &dst);
-        }
-        Ok(())
-    };
-
-    #[cfg(unix)]
-    {
-        if let Some(real_home) = real_codex_home {
-            let _ = link_children(&real_home.join("skills"), false);
-        }
-        let shared = shared_skills_dir();
-        let _ = link_children(&shared, true);
-        for extra in extra_skill_dirs {
-            let _ = link_children(extra, true);
+            let dst = skills_dst.join(&name_os);
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                tracing::warn!(
+                    skill = %name,
+                    source = %source_kind,
+                    path = %dst.display(),
+                    "skipping Codex skill because an existing entry occupies that path"
+                );
+                continue;
+            }
+            if let Some(recorded) = install_skill_entry(&entry.path(), &dst, mode) {
+                managed.insert(name.to_string(), recorded);
+            }
         }
     }
+
+    write_merged_skills_manifest(&manifest_path, &managed)
+}
+
+/// Copy-based skill merge used on Windows (and directly unit-tested on all platforms).
+#[cfg_attr(unix, allow(dead_code))]
+pub fn merge_codex_home_skills_copy(
+    synthetic_codex_home: &Path,
+    real_codex_home: Option<&Path>,
+    extra_skill_dirs: &[&Path],
+) -> std::io::Result<()> {
+    merge_codex_home_skills_impl(
+        synthetic_codex_home,
+        real_codex_home,
+        extra_skill_dirs,
+        MergeMode::Copy,
+    )
+}
+
+/// Build a real `skills/` directory inside `synthetic_codex_home` merging user, shared
+/// (`nexus-bus`), and per-session `extra_skill_dirs` with exact fingerprint protection.
+pub fn merge_codex_home_skills(
+    synthetic_codex_home: &Path,
+    real_codex_home: Option<&Path>,
+    extra_skill_dirs: &[&Path],
+) -> std::io::Result<()> {
     #[cfg(not(unix))]
-    {
-        let _ = (real_codex_home, extra_skill_dirs);
-    }
-
-    Ok(())
+    let mode = MergeMode::Copy;
+    #[cfg(unix)]
+    let mode = MergeMode::Link;
+    merge_codex_home_skills_impl(synthetic_codex_home, real_codex_home, extra_skill_dirs, mode)
 }
 
 /// Prepare an idempotent synthetic `CODEX_HOME` directory linking non-skill state (`sessions`,

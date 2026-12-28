@@ -218,6 +218,23 @@ impl<'a> Topics<'a> {
         Ok(rows.next().await.map_err(store_err)?.is_some())
     }
 
+    /// Every topic, whatever its project label: the same set [`Self::exists`] answers from.
+    pub async fn list_all(&self) -> Result<Vec<String>, NexusError> {
+        let rows = if self.store.has_split_authority() {
+            let sql = "SELECT channel FROM bus_channels WHERE kind='normal' ORDER BY channel";
+            self.store.identity_conn().query(sql, ()).await
+        } else {
+            let sql = "SELECT topic FROM topics ORDER BY topic";
+            self.store.conn.query(sql, ()).await
+        };
+        let mut rows = rows.map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(get_text(&row, 0)?);
+        }
+        Ok(out)
+    }
+
     /// Subscribe a session to a topic (idempotent on `(topic, subscriber_session)`); returns the
     /// subscriber's current cursor.
     pub async fn subscribe(

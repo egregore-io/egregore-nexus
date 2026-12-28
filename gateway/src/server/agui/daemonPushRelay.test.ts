@@ -15,7 +15,7 @@ import {
   createStoreBackedAgentSessionRelay,
   type StreamStoreDoorbell,
 } from "@server/agui/streamStoreRelay";
-import { createClient } from "@libsql/client";
+import { GatewayStreamDb } from "@server/store/streamDb";
 import { removeTempPath } from "../../test/removeTempPath";
 import { SessionFanoutHub, type SessionFanoutFrame } from "@server/stream/sessionFanout";
 
@@ -93,21 +93,6 @@ function fixtureSocketPath(dir: string, label: string): string {
   return join(dir, `${label}.sock`);
 }
 
-async function initStreamStore(path: string) {
-  const client = createClient({ url: `file:${path}` });
-  await client.batch([
-    `CREATE TABLE stream_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      data TEXT NOT NULL,
-      created_at INTEGER NOT NULL
-    )`,
-    "CREATE INDEX idx_stream_events_session_id ON stream_events(session_id, id)",
-  ]);
-  return client;
-}
-
 describe("daemon push relay", () => {
   it("stamps fanout cursors with the daemon boot id from the ready handshake", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-fanout-boot-"));
@@ -155,8 +140,11 @@ describe("daemon push relay", () => {
       await subscription.ready;
       await waitFor(() => frames.length === 1, 1_000);
 
-      const payload = JSON.parse(Buffer.from(frames[0]!.cursor, "base64url").toString("utf8"));
-      expect(frames[0]).toMatchObject({ epoch: "boot-exact", id: 7 });
+      const firstFrame = frames[0];
+      expect(firstFrame?.lane).toBe("agent");
+      if (!firstFrame || firstFrame.lane !== "agent") throw new Error("expected agent frame");
+      const payload = JSON.parse(Buffer.from(firstFrame.cursor, "base64url").toString("utf8"));
+      expect(firstFrame).toMatchObject({ epoch: "boot-exact", id: 7 });
       expect(payload).toEqual({ v: 1, daemonBootId: "boot-exact", id: 7 });
       subscription.close();
     } finally {
@@ -484,8 +472,8 @@ describe("daemon push relay", () => {
 
   it("keeps the store fallback path live after a daemon push gap", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-daemon-push-"));
-    const path = join(dir, "nexus-stream.db");
-    const db = await initStreamStore(path);
+    const path = join(dir, "stream.db");
+    const streamDb = new GatewayStreamDb({ dbPath: path });
     const doorbell = manualDoorbell();
     let onFrame: ((frame: unknown) => void) | undefined;
     const connector: DaemonPushConnector = () => ({
@@ -501,6 +489,7 @@ describe("daemon push relay", () => {
 
     const relay = createStoreBackedAgentSessionRelay("s_alpha", {
       storePath: path,
+      streamDb,
       doorbell,
       streamHeartbeatMs: 10_000,
       fallbackPollMs: 10_000,
@@ -515,12 +504,15 @@ describe("daemon push relay", () => {
     });
     await relay.ready;
 
-    await db.execute({
-      sql:
-        "INSERT INTO stream_events (session_id, kind, data, created_at) " +
-        "VALUES (?, ?, ?, ?)",
-      args: ["s_alpha", "text", JSON.stringify({ text: "from store" }), Date.now()],
+    streamDb.enqueueSnapshot({
+      sessionId: "s_alpha",
+      agentId: null,
+      daemonEpoch: "boot-gap",
+      lastSeq: 1,
+      snapshotJson: JSON.stringify({ text: "from store" }),
+      updatedAt: Date.now(),
     });
+    streamDb.flushNow();
 
     onFrame?.({
       t: "gap",
@@ -540,14 +532,14 @@ describe("daemon push relay", () => {
       data: { text: "from store", streamEventId: 1 },
     });
     relay.close();
-    db.close();
+    streamDb.close();
     await removeTempPath(dir, { recursive: true });
   });
 
   it("falls back to the store path when a stale daemon push endpoint fails to open", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-daemon-push-"));
-    const path = join(dir, "nexus-stream.db");
-    const db = await initStreamStore(path);
+    const path = join(dir, "stream.db");
+    const streamDb = new GatewayStreamDb({ dbPath: path });
     const doorbell = manualDoorbell();
     const connector: DaemonPushConnector = () => ({
       ready: Promise.reject(new Error("stale gateway stream endpoint")),
@@ -559,14 +551,18 @@ describe("daemon push relay", () => {
     const events: Array<Record<string, unknown>> = [];
     const errors: unknown[] = [];
 
-    await db.execute({
-      sql:
-        "INSERT INTO stream_events (session_id, kind, data, created_at) " +
-        "VALUES (?, ?, ?, ?)",
-      args: ["s_alpha", "text", JSON.stringify({ text: "from stale fallback" }), Date.now()],
+    streamDb.enqueueSnapshot({
+      sessionId: "s_alpha",
+      agentId: null,
+      daemonEpoch: "boot-stale",
+      lastSeq: 1,
+      snapshotJson: JSON.stringify({ text: "from stale fallback" }),
+      updatedAt: Date.now(),
     });
+    streamDb.flushNow();
     const relay = createStoreBackedAgentSessionRelay("s_alpha", {
       storePath: path,
+      streamDb,
       doorbell,
       streamHeartbeatMs: 10_000,
       fallbackPollMs: 10_000,
@@ -591,7 +587,7 @@ describe("daemon push relay", () => {
       data: { text: "from stale fallback", streamEventId: 1 },
     });
     relay.close();
-    db.close();
+    streamDb.close();
     await removeTempPath(dir, { recursive: true });
   });
 
@@ -827,6 +823,9 @@ describe("daemon push relay", () => {
           protocolVersion: 1,
           generation: "sha256:pre-ready",
           events: ["before_send"],
+          activeEvents: ["before_send"],
+          failClosedEvents: ["before_send"],
+          eventTimeoutsMs: { before_send: 6000 },
         },
         async (request) => {
           if (request.event !== "before_send") throw new Error("unsupported event");
@@ -853,6 +852,9 @@ describe("daemon push relay", () => {
           protocolVersion: 1,
           generation: "sha256:pre-ready",
           events: expect.arrayContaining(["before_send", "agent.output"]),
+          activeEvents: ["before_send"],
+          failClosedEvents: ["before_send"],
+          eventTimeoutsMs: { before_send: 6000 },
         },
       });
     } finally {

@@ -188,3 +188,44 @@ async fn tracked_prompt_future_never_repolls_after_completion() {
     pending.settle_if_pending(Duration::from_millis(50)).await;
     assert!(!pending.is_pending());
 }
+
+#[test]
+fn acp_startup_and_session_open_timeouts_exceed_slow_70s_boot() {
+    assert!(
+        INIT_TIMEOUT > Duration::from_secs(70),
+        "INIT_TIMEOUT ({INIT_TIMEOUT:?}) must exceed 70s slow startup"
+    );
+    assert!(
+        SESSION_OPEN_TIMEOUT > Duration::from_secs(70),
+        "SESSION_OPEN_TIMEOUT ({SESSION_OPEN_TIMEOUT:?}) must exceed 70s slow startup"
+    );
+    assert!(
+        INIT_TIMEOUT < Duration::from_secs(120) && SESSION_OPEN_TIMEOUT < Duration::from_secs(120),
+        "ACP open timeouts must stay below the 120s outer launch deadline"
+    );
+    assert!(
+        INIT_IDLE_TIMEOUT < INIT_TIMEOUT && INIT_IDLE_TIMEOUT > Duration::from_secs(25),
+        "INIT_IDLE_TIMEOUT ({INIT_IDLE_TIMEOUT:?}) must fail hung init faster than 90s while allowing 25s slow init"
+    );
+    assert!(
+        SESSION_OPEN_IDLE_TIMEOUT < SESSION_OPEN_TIMEOUT
+            && SESSION_OPEN_IDLE_TIMEOUT > Duration::from_secs(45),
+        "SESSION_OPEN_IDLE_TIMEOUT ({SESSION_OPEN_IDLE_TIMEOUT:?}) must fail hung open faster than 90s while allowing 45s slow open"
+    );
+}
+
+#[tokio::test]
+async fn liveness_timeout_fails_hung_idle_process_at_idle_bound() {
+    let started = std::time::Instant::now();
+    let kind = wait_for_hang_or_hard_timeout(
+        None,
+        Duration::from_secs(10),
+        Duration::from_millis(120),
+    )
+    .await;
+    assert_eq!(kind, LivenessTimeoutKind::HungIdle(Duration::from_millis(120)));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle hang must fail near idle_timeout, not hard_timeout"
+    );
+}

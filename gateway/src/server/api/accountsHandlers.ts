@@ -19,14 +19,27 @@ import {
 import { authorize, isHumanOperator, isPrivilegedAgent } from "@server/permissions/authorize";
 import { principalHasScope } from "@server/auth/principal";
 import { isOwnerPasskeyCaller } from "@server/devices/auth";
-import { createPluginAccountsProvider, type AccountsProviderPort } from "@server/accounts/provider";
+import {
+  createPluginAccountsProvider,
+  type AccountsProviderPort,
+  type IdentityAttachResult,
+  type RemovalAgentView,
+  type RemovalErrorAgent,
+} from "@server/accounts/provider";
 import {
   discoverRegisteredLoginHarnesses,
   getDefaultAccountLoginManager,
   validateProxyUrl,
   type AccountLoginManager,
 } from "@server/accounts/loginManager";
-import { enrichAccountsWithObservedQuota } from "@server/accounts/quotaMerge";
+import {
+  getDefaultOpenCodeKeyManager,
+  type OpenCodeKeyManager,
+} from "@server/accounts/opencodeKeys";
+import {
+  enrichAccountsWithObservedQuota,
+  normalizeAccountHarness,
+} from "@server/accounts/quotaMerge";
 import { emitGatewayLog } from "@server/logging/nexusLogsDb";
 import { gatewayChangeBus } from "@server/store/changeBus";
 
@@ -54,9 +67,20 @@ const RenameLabelBodySchema = z.object({
     .max(64, "label must be 1..=64 characters"),
 });
 
-const AttachAccountBodySchema = z.object({
-  accountId: SafeIdSchema,
-  replace: z.boolean().optional().default(false),
+const AttachAccountBodySchema = z.union([
+  z.object({
+    accountId: SafeIdSchema,
+    replace: z.boolean().optional().default(false),
+  }),
+  z.object({
+    own: z.literal(true),
+    harness: HarnessSchema.optional(),
+    replace: z.boolean().optional().default(false),
+  }),
+]);
+
+const RemoveAccountBodySchema = z.object({
+  revision: z.string().trim().min(1, "revision is required").max(256),
 });
 
 const LoginIdSchema = z
@@ -83,8 +107,28 @@ const SetProxyBodySchema = z.object({
   proxyUrl: z.string().max(512).nullable(),
 });
 
+const CheckOpenCodeKeyBodySchema = z.object({
+  providerId: z.string().trim().min(1).max(64),
+  apiKey: z.string().min(1).max(4096),
+});
+
+const SaveOpenCodeKeyBodySchema = z.object({
+  apiKey: z.string().min(1).max(4096),
+});
+
+const RemoveOpenCodeKeyBodySchema = z
+  .object({
+    credentialId: z.string().trim().min(1).max(128).optional(),
+    includeOAuth: z.boolean().optional(),
+  })
+  .optional();
+
 function getLoginManager(ctx: HandlerCtx): AccountLoginManager {
   return ctx.deps.accountLoginManager ?? getDefaultAccountLoginManager();
+}
+
+function getOpenCodeKeyManager(ctx: HandlerCtx): OpenCodeKeyManager {
+  return ctx.deps.openCodeKeyManager ?? getDefaultOpenCodeKeyManager();
 }
 
 function normalizeOptionalProxyBody(raw: string | null): string | null {
@@ -157,15 +201,253 @@ export const listAccounts: Handler = async (ctx) => {
   requireAccountsRead(ctx);
   const provider = getProvider(ctx);
   const result = await provider.listAccounts();
+  // Account removal stays disabled on Windows until junction/hard-link-safe cleanup is verified.
+  const canRemove = process.platform === "win32" ? false : Boolean(result.canRemove);
   if (result.accounts.length > 0 && ctx.deps.canonicalDb) {
     const accounts = await enrichAccountsWithObservedQuota(result.accounts, {
       canonicalDb: ctx.deps.canonicalDb,
       provider,
     });
-    return ok({ ...result, accounts });
+    return ok({ ...result, accounts, canRemove });
   }
-  return ok(result);
+  return ok({ ...result, canRemove });
 };
+
+function isRunningStatus(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && normalized !== "stopped" && normalized !== "offline";
+}
+
+async function enrichRemovalAgents(
+  ctx: HandlerCtx,
+  agents: RemovalAgentView[],
+): Promise<RemovalAgentView[]> {
+  if (agents.length === 0 || !ctx.deps.canonicalDb) return agents;
+  const needsLookup = agents.some((a) => !a.name || a.name === a.agentId || !a.running);
+  if (!needsLookup) return agents;
+
+  let db;
+  try {
+    db = await ctx.deps.canonicalDb();
+  } catch {
+    return agents;
+  }
+
+  const ids = [...new Set(agents.map((a) => a.agentId))];
+  const placeholders = ids.map(() => "?").join(", ");
+  const namesById = new Map<string, string>();
+  const runningById = new Map<string, boolean>();
+
+  for (const sql of [
+    `SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id IN (${placeholders})`,
+    `SELECT agent_id, name FROM agents WHERE agent_id IN (${placeholders})`,
+  ]) {
+    try {
+      const rs = await db.execute({ sql, args: ids });
+      for (const row of rs.rows) {
+        const agentId = typeof row.agent_id === "string" ? row.agent_id : "";
+        const name = typeof row.name === "string" ? row.name.trim() : "";
+        if (agentId && name && !namesById.has(agentId)) {
+          namesById.set(agentId, name);
+        }
+      }
+    } catch {
+      // Optional table/view may be absent in this store layout.
+    }
+  }
+
+  try {
+    const rs = await db.execute({
+      sql: `SELECT agent_id, status FROM core_shared_runtime_status_v1 WHERE agent_id IN (${placeholders})`,
+      args: ids,
+    });
+    for (const row of rs.rows) {
+      const agentId = typeof row.agent_id === "string" ? row.agent_id : "";
+      if (!agentId) continue;
+      if (isRunningStatus(row.status)) {
+        runningById.set(agentId, true);
+      } else if (!runningById.has(agentId)) {
+        runningById.set(agentId, false);
+      }
+    }
+  } catch {
+    // Optional view may be absent in minimal test setups.
+  }
+
+  return agents.map((agent) => {
+    const resolvedName =
+      !agent.name || agent.name === agent.agentId ? namesById.get(agent.agentId) : undefined;
+    const resolvedRunning = runningById.get(agent.agentId);
+    return {
+      agentId: agent.agentId,
+      name: resolvedName ?? agent.name,
+      running: agent.running || resolvedRunning === true,
+    };
+  });
+}
+
+async function enrichRemovalErrorAgents(
+  ctx: HandlerCtx,
+  agents: RemovalErrorAgent[],
+): Promise<RemovalErrorAgent[]> {
+  if (agents.length === 0 || !ctx.deps.canonicalDb) return agents;
+  const enriched = await enrichRemovalAgents(
+    ctx,
+    agents.map((a) => ({ agentId: a.agentId, name: a.name, running: a.running ?? false })),
+  );
+  return agents.map((orig, idx) => {
+    const resolved = enriched[idx]!;
+    return orig.running === undefined
+      ? { agentId: resolved.agentId, name: resolved.name }
+      : { agentId: resolved.agentId, name: resolved.name, running: resolved.running };
+  });
+}
+
+async function inferAgentHarness(
+  provider: AccountsProviderPort,
+  ctx: HandlerCtx,
+  agentId: string,
+): Promise<string | null> {
+  try {
+    const listed = await provider.listAccounts();
+    const harnesses = new Set<string>();
+    for (const acc of listed.accounts) {
+      if (acc.attachedIdentities.some((i) => i.agentId === agentId)) {
+        harnesses.add(normalizeAccountHarness(acc.harness));
+      }
+    }
+    if (harnesses.size === 1) {
+      return [...harnesses][0]!;
+    }
+  } catch {
+    // Best-effort lookup from attached accounts.
+  }
+
+  if (ctx.deps.canonicalDb) {
+    try {
+      const db = await ctx.deps.canonicalDb();
+      const harnesses = new Set<string>();
+      for (const sql of [
+        "SELECT DISTINCT harness FROM core_shared_runtime_status_v1 WHERE agent_id = ? AND harness IS NOT NULL AND harness != ''",
+        "SELECT default_harness AS harness FROM agents WHERE agent_id = ? AND default_harness IS NOT NULL AND default_harness != ''",
+      ]) {
+        try {
+          const rs = await db.execute({ sql, args: [agentId] });
+          for (const row of rs.rows) {
+            const raw = typeof row.harness === "string" ? row.harness : "";
+            const normalized = normalizeAccountHarness(raw);
+            if (normalized) harnesses.add(normalized);
+          }
+        } catch {
+          // Optional table/view may be absent in this store layout.
+        }
+      }
+      if (harnesses.size === 1) {
+        return [...harnesses][0]!;
+      }
+    } catch {
+      // Best-effort lookup from canonical DB.
+    }
+  }
+
+  return null;
+}
+
+export const getAccountRemoval: Handler = async (ctx) => {
+  requireAccountsRead(ctx);
+  if (process.platform === "win32") {
+    throw new GatewayError(503, "account removal is disabled on Windows");
+  }
+  const id = parseParam(ctx.params.id, SafeIdSchema, "account id");
+  const provider = getProvider(ctx);
+  if (!provider.getAccountRemoval) {
+    throw new GatewayError(503, "installed accounts provider does not support account removal");
+  }
+  const signingIn = getLoginManager(ctx).isSigningIn(id);
+  const plan = await provider.getAccountRemoval(id, { signingIn });
+  const agents = await enrichRemovalAgents(ctx, plan.agents);
+  return ok({ ...plan, agents });
+};
+
+export const removeAccount: Handler = async (ctx) => {
+  requireHumanOperatorMutation(ctx);
+  if (process.platform === "win32") {
+    throw new GatewayError(503, "account removal is disabled on Windows");
+  }
+  const startedAt = Date.now();
+  const id = parseParam(ctx.params.id, SafeIdSchema, "account id");
+  const body = RemoveAccountBodySchema.safeParse(ctx.req.body);
+  if (!body.success) {
+    throw new ValidationError(body.error.issues[0]?.message ?? "invalid remove request");
+  }
+  const provider = getProvider(ctx);
+  if (!provider.removeAccount) {
+    throw new GatewayError(503, "installed accounts provider does not support account removal");
+  }
+  const signingIn = getLoginManager(ctx).isSigningIn(id);
+  try {
+    const result = await provider.removeAccount(id, body.data.revision, { signingIn });
+    emitGatewayLog({
+      level: "info",
+      component: "gateway",
+      event: "account.remove",
+      summary: `removed account ${id}`,
+      outcome: "ok",
+      duration_ms: Date.now() - startedAt,
+      data: {
+        account_id: id,
+        folder_removed: result.folderRemoved,
+      },
+    });
+    publishAccountsChanged();
+    return ok(result);
+  } catch (err) {
+    emitGatewayLog({
+      level: "warn",
+      component: "gateway",
+      event: "account.remove",
+      summary: `failed to remove account ${id}`,
+      outcome: "fail",
+      duration_ms: Date.now() - startedAt,
+      error: {
+        kind: err instanceof Error ? err.name : "Error",
+        message: err instanceof Error ? err.message : String(err),
+      },
+      data: {
+        account_id: id,
+      },
+    });
+    if (
+      err instanceof GatewayError &&
+      err.code === 409 &&
+      err.details &&
+      typeof err.details === "object" &&
+      !Array.isArray(err.details)
+    ) {
+      const details = err.details as { errorCode?: string; agents?: RemovalErrorAgent[] };
+      if (
+        (details.errorCode === "agents_attached" || details.errorCode === "agents_running") &&
+        Array.isArray(details.agents)
+      ) {
+        const enrichedAgents = await enrichRemovalErrorAgents(ctx, details.agents);
+        throw new GatewayError(err.code, err.message, {
+          ...details,
+          agents: enrichedAgents,
+        });
+      }
+    }
+    throw err;
+  }
+};
+
+function isUnsupportedOwnLoginMethod(err: unknown): boolean {
+  return (
+    err instanceof GatewayError &&
+    err.code === 400 &&
+    /unsupported accountsV1 method/i.test(err.message)
+  );
+}
 
 export const getAccount: Handler = async (ctx) => {
   requireAccountsRead(ctx);
@@ -226,13 +508,102 @@ export const attachIdentityAccount: Handler = async (ctx) => {
   if (!body.success) {
     throw new ValidationError(body.error.issues[0]?.message ?? "invalid attach request");
   }
+  const provider = getProvider(ctx);
+  if ("own" in body.data) {
+    const harness = body.data.harness
+      ? normalizeAccountHarness(body.data.harness)
+      : await inferAgentHarness(provider, ctx, agentId);
+    if (!harness) {
+      throw new ValidationError("harness is required when selecting this computer's own login");
+    }
+    try {
+      let attachments: IdentityAttachResult;
+      try {
+        attachments = await provider.detachIdentityAccount(agentId, harness);
+      } catch (err) {
+        if (
+          err instanceof GatewayError &&
+          (err.code === 404 || /not attached|no attachment/i.test(err.message))
+        ) {
+          attachments = { agentId, byHarness: {}, version: 0 };
+        } else {
+          throw err;
+        }
+      }
+      if (provider.setIdentityOwnLogin) {
+        try {
+          await provider.setIdentityOwnLogin(agentId, harness, true);
+        } catch (err) {
+          if (isUnsupportedOwnLoginMethod(err)) {
+            throw new GatewayError(
+              503,
+              "installed accounts provider does not support selecting this computer's own login",
+            );
+          }
+          throw err;
+        }
+      }
+      emitGatewayLog({
+        level: "info",
+        component: "gateway",
+        event: "account.own_login",
+        summary: `selected host login for ${harness} on ${agentId}`,
+        outcome: "ok",
+        agent: agentId,
+        duration_ms: Date.now() - startedAt,
+        data: {
+          agent_id: agentId,
+          harness,
+          own: true,
+        },
+      });
+      publishAccountsChanged();
+      return ok({ attachments, own: true, harness });
+    } catch (err) {
+      emitGatewayLog({
+        level: "warn",
+        component: "gateway",
+        event: "account.own_login",
+        summary: `failed to select host login for ${harness} on ${agentId}`,
+        outcome: "fail",
+        agent: agentId,
+        duration_ms: Date.now() - startedAt,
+        error: {
+          kind: err instanceof Error ? err.name : "Error",
+          message: err instanceof Error ? err.message : String(err),
+        },
+        data: {
+          agent_id: agentId,
+          harness,
+          own: true,
+        },
+      });
+      throw err;
+    }
+  }
   const eventName = body.data.replace ? "account.switch" : "account.attach";
+  const requestedAccountId = body.data.accountId;
   try {
-    const attachments = await getProvider(ctx).attachIdentityAccount(
+    const attachments = await provider.attachIdentityAccount(
       agentId,
-      body.data.accountId,
+      requestedAccountId,
       body.data.replace,
     );
+    if (provider.setIdentityOwnLogin) {
+      const matchedEntry = Object.entries(attachments.byHarness).find(
+        ([, accId]) => accId === requestedAccountId,
+      );
+      const matchedHarness = matchedEntry ? normalizeAccountHarness(matchedEntry[0]) : null;
+      if (matchedHarness) {
+        try {
+          await provider.setIdentityOwnLogin(agentId, matchedHarness, false);
+        } catch (err) {
+          if (!isUnsupportedOwnLoginMethod(err)) {
+            throw err;
+          }
+        }
+      }
+    }
     emitGatewayLog({
       level: "info",
       component: "gateway",
@@ -245,7 +616,7 @@ export const attachIdentityAccount: Handler = async (ctx) => {
         agent_id: agentId,
         account_id: body.data.accountId,
         replace: Boolean(body.data.replace),
-        attachment_count: attachments.length,
+        attachment_count: Object.keys(attachments.byHarness).length,
       },
     });
     publishAccountsChanged();
@@ -278,20 +649,31 @@ export const detachIdentityAccount: Handler = async (ctx) => {
   const startedAt = Date.now();
   const agentId = parseParam(ctx.params.agentId, SafeIdSchema, "agentId");
   const harness = parseParam(ctx.params.harness, HarnessSchema, "harness");
+  const canonicalHarness = normalizeAccountHarness(harness);
+  const provider = getProvider(ctx);
   try {
-    const attachments = await getProvider(ctx).detachIdentityAccount(agentId, harness);
+    const attachments = await provider.detachIdentityAccount(agentId, harness);
+    if (provider.setIdentityOwnLogin) {
+      try {
+        await provider.setIdentityOwnLogin(agentId, canonicalHarness, true);
+      } catch (err) {
+        if (!isUnsupportedOwnLoginMethod(err)) {
+          throw err;
+        }
+      }
+    }
     emitGatewayLog({
       level: "info",
       component: "gateway",
       event: "account.detach",
-      summary: `detached ${harness} account from ${agentId}`,
+      summary: `detached ${canonicalHarness} account from ${agentId}`,
       outcome: "ok",
       agent: agentId,
       duration_ms: Date.now() - startedAt,
       data: {
         agent_id: agentId,
-        harness,
-        attachment_count: attachments.length,
+        harness: canonicalHarness,
+        attachment_count: Object.keys(attachments.byHarness).length,
       },
     });
     publishAccountsChanged();
@@ -301,7 +683,7 @@ export const detachIdentityAccount: Handler = async (ctx) => {
       level: "warn",
       component: "gateway",
       event: "account.detach",
-      summary: `failed to detach ${harness} account from ${agentId}`,
+      summary: `failed to detach ${canonicalHarness} account from ${agentId}`,
       outcome: "fail",
       agent: agentId,
       duration_ms: Date.now() - startedAt,
@@ -311,7 +693,7 @@ export const detachIdentityAccount: Handler = async (ctx) => {
       },
       data: {
         agent_id: agentId,
-        harness,
+        harness: canonicalHarness,
       },
     });
     throw err;
@@ -444,4 +826,123 @@ export const setIdentityProxy: Handler = async (ctx) => {
     effectiveProxyUrl,
     inheritedFromAccountId: savedProxy ? null : inherited.accountId,
   });
+};
+
+export const listOpenCodeKeys: Handler = async (ctx) => {
+  requireAccountsRead(ctx);
+  if (ctx.req.caller?.devicePrincipal) {
+    throw new GatewayError(403, "paired devices cannot inspect local OpenCode API key configuration");
+  }
+  const result = await getOpenCodeKeyManager(ctx).listKeys();
+  return ok(result);
+};
+
+export const checkOpenCodeKey: Handler = async (ctx) => {
+  requireHumanOperatorMutation(ctx);
+  const body = CheckOpenCodeKeyBodySchema.safeParse(ctx.req.body);
+  if (!body.success) {
+    throw new ValidationError(body.error.issues[0]?.message ?? "invalid API key check request");
+  }
+  const result = await getOpenCodeKeyManager(ctx).checkKey(
+    body.data.providerId,
+    body.data.apiKey,
+  );
+  return ok(result);
+};
+
+export const saveOpenCodeKey: Handler = async (ctx) => {
+  requireHumanOperatorMutation(ctx);
+  const startedAt = Date.now();
+  const providerId = ctx.params.providerId;
+  if (!providerId) {
+    throw new ValidationError("missing providerId");
+  }
+  const body = SaveOpenCodeKeyBodySchema.safeParse(ctx.req.body);
+  if (!body.success) {
+    throw new ValidationError(body.error.issues[0]?.message ?? "invalid API key payload");
+  }
+  const result = await getOpenCodeKeyManager(ctx).saveKey(providerId, body.data.apiKey);
+  if (!result.saved) {
+    emitGatewayLog({
+      level: "info",
+      component: "gateway",
+      event: "opencode.key.check_rejected",
+      summary: `rejected OpenCode API key for ${result.check.providerId} (${result.check.verdict})`,
+      outcome: "fail",
+      duration_ms: Date.now() - startedAt,
+      data: {
+        provider_id: result.check.providerId,
+        verdict: result.check.verdict,
+      },
+    });
+    return {
+      status: 422,
+      body: {
+        saved: false,
+        check: result.check,
+        error: {
+          code: "key_check_failed",
+          message: result.check.message,
+          verdict: result.check.verdict,
+        },
+      },
+    };
+  }
+  emitGatewayLog({
+    level: "info",
+    component: "gateway",
+    event: "opencode.key.saved",
+    summary: `saved verified OpenCode API key for ${result.check.providerId}`,
+    outcome: "ok",
+    duration_ms: Date.now() - startedAt,
+    data: {
+      provider_id: result.check.providerId,
+      credential_id: result.credentialId ?? null,
+    },
+  });
+  publishAccountsChanged();
+  return ok(result);
+};
+
+export const removeOpenCodeKey: Handler = async (ctx) => {
+  requireHumanOperatorMutation(ctx);
+  const startedAt = Date.now();
+  const providerId = ctx.params.providerId;
+  if (!providerId) {
+    throw new ValidationError("missing providerId");
+  }
+  const parsedBody =
+    ctx.req.body && typeof ctx.req.body === "object"
+      ? RemoveOpenCodeKeyBodySchema.safeParse(ctx.req.body)
+      : { success: true as const, data: undefined };
+  if (!parsedBody.success) {
+    throw new ValidationError(parsedBody.error.issues[0]?.message ?? "invalid remove request");
+  }
+  const queryCredId = ctx.req.query?.credentialId;
+  const queryIncludeOAuth = ctx.req.query?.includeOAuth;
+  const credentialId = parsedBody.data?.credentialId ?? (queryCredId || undefined);
+  const includeOAuth =
+    parsedBody.data?.includeOAuth ??
+    (queryIncludeOAuth === "1" || queryIncludeOAuth === "true");
+
+  const result = await getOpenCodeKeyManager(ctx).removeKey(providerId, {
+    credentialId,
+    includeOAuth,
+  });
+  if (result.removed) {
+    emitGatewayLog({
+      level: "info",
+      component: "gateway",
+      event: "opencode.key.removed",
+      summary: `removed OpenCode credential(s) for ${providerId}`,
+      outcome: "ok",
+      duration_ms: Date.now() - startedAt,
+      data: {
+        provider_id: providerId,
+        removed_count: result.removedIds.length,
+      },
+    });
+    publishAccountsChanged();
+  }
+  return ok(result);
 };

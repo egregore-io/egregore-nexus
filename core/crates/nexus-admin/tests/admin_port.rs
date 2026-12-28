@@ -184,6 +184,8 @@ fn spawn_req() -> SpawnRequest {
         backend: None,
         auto_reply: None,
         launch_config: None,
+        model: None,
+        effort: None,
     }
 }
 

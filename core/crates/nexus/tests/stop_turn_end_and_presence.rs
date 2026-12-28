@@ -80,6 +80,7 @@ impl AgentTurnExecutionPort for ControllableStopExec {
                     revision: next_rev,
                 }),
                 steer_capability: SteerCapability::None,
+                ..Default::default()
             };
         }
         Ok(())
@@ -164,6 +165,7 @@ async fn stop_emits_turn_end_and_flips_busy_to_online_without_harness_stop_hook(
             revision: 10,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     };
     let exec = Arc::new(ControllableStopExec::new(
         initial,
@@ -277,6 +279,7 @@ async fn stop_preserves_busy_presence_when_background_work_is_live() {
                 revision: 1,
             }),
             steer_capability: SteerCapability::None,
+            ..Default::default()
         },
         None,
         2,
@@ -365,6 +368,7 @@ async fn stop_when_already_verified_idle_reconciles_stale_busy_and_publishes_idl
                 revision: 5,
             }),
             steer_capability: SteerCapability::None,
+            ..Default::default()
         },
         None,
         6,
@@ -439,6 +443,7 @@ async fn late_cancel_beyond_2s_still_settles_within_extended_window() {
             revision: 1,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     };
     let exec = Arc::new(ControllableStopExec::new(initial, None, 2));
     let publisher = GatewayStreamPublisher::new(16);
@@ -485,6 +490,7 @@ async fn late_cancel_beyond_2s_still_settles_within_extended_window() {
             revision: 2,
         }),
         steer_capability: SteerCapability::None,
+        ..Default::default()
     };
     tokio::time::advance(Duration::from_millis(120)).await;
     tokio::task::yield_now().await;
@@ -605,6 +611,7 @@ async fn cancel_error_followed_by_turn_end_settles_stopped_across_harnesses() {
                 revision: 4,
             }),
             steer_capability: SteerCapability::NativeSteer,
+            ..Default::default()
         }));
         let stop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let exec = Arc::new(Exec {
@@ -714,6 +721,7 @@ async fn cancel_error_followed_by_turn_end_settles_stopped_across_harnesses() {
                 revision: 1,
             }),
             steer_capability: SteerCapability::NativeSteer,
+            ..Default::default()
         })),
         stop_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         stop_error: Some(nexus_contracts::ContractError {
@@ -767,6 +775,7 @@ async fn retry_while_cancel_pending_is_idempotent() {
             revision: 7,
         }),
         steer_capability: SteerCapability::NativeSteer,
+        ..Default::default()
     }));
     let stop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let exec = Arc::new(Exec {
@@ -883,6 +892,7 @@ async fn steer_active_turn_required_clears_stale_busy_and_publishes_verified_idl
                 revision: 5,
             }),
             steer_capability: SteerCapability::NativeSteer,
+            ..Default::default()
         })),
         stop_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         stop_error: None,

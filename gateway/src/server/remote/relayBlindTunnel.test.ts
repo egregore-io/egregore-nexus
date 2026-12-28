@@ -28,7 +28,7 @@ import { makeGetLoginHandler, makeLoginHandler } from "../httpApi/login";
 import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "../gateway/headless";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
-import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+import { applyGatewayDurableTestSchema, seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -324,16 +324,8 @@ async function startBlindTunnelHarness(options: {
   const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-blind-node-");
   const tlsStorageDir = join(nodeDir, "remote-tls");
 
-  await nodeDb.batch(
-    [
-      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-       VALUES ('a_triage', 'triage', 'owner', 'agent', 'agent', '{"ownerSessionId":"local-operator"}', 100)`,
-      `INSERT INTO runtime_descriptors
-         (runtime_id, agent_id, session_id, harness, mode, status, updated_at)
-       VALUES ('r_triage', 'a_triage', 's_triage', 'codex', 'headless', 'online', 100)`,
-    ],
-    "write",
-  );
+  await seedTestIdentity(nodeDb, { agentId: "a_triage", name: "triage", tier: "agent", metadataJson: '{"ownerSessionId":"local-operator"}', updatedAt: 100 });
+  await seedTestRuntime(nodeDb, { runtimeId: "r_triage", agentId: "a_triage", sessionId: "s_triage", harness: "codex", mode: "headless", status: "online", updatedAt: 100 });
 
   const signing = loadOrCreateNodeSigningIdentity({
     nexusHome: nodeDir,
@@ -938,13 +930,16 @@ describe("Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", () => {
       readMachineId: () => `downgrade-machine-${nodeDir}`,
     });
     await nodeDb.execute({
-      sql: `UPDATE remote_access_policy
-            SET enabled = 1,
-                carrier_mode = 'relay',
-                relay_url = 'https://node.egregorelabs.io',
-                relay_consent_at = 1,
-                relay_consent_host = 'node.egregorelabs.io'
-            WHERE id = 1`,
+      sql: `INSERT INTO gateway_remote_access_policy
+            (id, enabled, carrier_mode, relay_url, relay_consent_at, relay_consent_host, updated_at)
+            VALUES (1, 1, 'relay', 'https://node.egregorelabs.io', 1, 'node.egregorelabs.io', 1)
+            ON CONFLICT(id) DO UPDATE SET
+              enabled = excluded.enabled,
+              carrier_mode = excluded.carrier_mode,
+              relay_url = excluded.relay_url,
+              relay_consent_at = excluded.relay_consent_at,
+              relay_consent_host = excluded.relay_consent_host,
+              updated_at = excluded.updated_at`,
       args: [],
     });
 
@@ -1328,13 +1323,16 @@ describe("Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", () => {
       readMachineId: () => `r2-machine-${nodeDir}`,
     });
     await nodeDb.execute({
-      sql: `UPDATE remote_access_policy
-            SET enabled = 1,
-                carrier_mode = 'relay',
-                relay_url = 'https://node.egregorelabs.io',
-                relay_consent_at = 1,
-                relay_consent_host = 'node.egregorelabs.io'
-            WHERE id = 1`,
+      sql: `INSERT INTO gateway_remote_access_policy
+            (id, enabled, carrier_mode, relay_url, relay_consent_at, relay_consent_host, updated_at)
+            VALUES (1, 1, 'relay', 'https://node.egregorelabs.io', 1, 'node.egregorelabs.io', 1)
+            ON CONFLICT(id) DO UPDATE SET
+              enabled = excluded.enabled,
+              carrier_mode = excluded.carrier_mode,
+              relay_url = excluded.relay_url,
+              relay_consent_at = excluded.relay_consent_at,
+              relay_consent_host = excluded.relay_consent_host,
+              updated_at = excluded.updated_at`,
       args: [],
     });
 

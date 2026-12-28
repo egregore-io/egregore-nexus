@@ -125,6 +125,10 @@ pub struct HostUserRoots {
     pub user_profile: Option<PathBuf>,
     pub app_data: Option<PathBuf>,
     pub local_app_data: Option<PathBuf>,
+    pub scoop: Option<PathBuf>,
+    pub scoop_global: Option<PathBuf>,
+    pub chocolatey_install: Option<PathBuf>,
+    pub program_data: Option<PathBuf>,
 }
 
 impl HostUserRoots {
@@ -146,11 +150,18 @@ impl HostUserRoots {
             drive.push(path);
             Some(PathBuf::from(drive))
         });
+        let program_data = non_empty("ProgramData")
+            .or_else(|| non_empty("ALLUSERSPROFILE"))
+            .or_else(|| cfg!(windows).then(|| PathBuf::from(r"C:\ProgramData")));
         Self {
             home: non_empty("HOME"),
             user_profile,
             app_data: non_empty("APPDATA"),
             local_app_data: non_empty("LOCALAPPDATA"),
+            scoop: non_empty("SCOOP"),
+            scoop_global: non_empty("SCOOP_GLOBAL"),
+            chocolatey_install: non_empty("ChocolateyInstall"),
+            program_data,
         }
     }
 
@@ -175,11 +186,16 @@ impl HostUserRoots {
             drive.push(path);
             Some(PathBuf::from(drive))
         });
+        let program_data = lookup("ProgramData").or_else(|| lookup("ALLUSERSPROFILE"));
         Self {
             home: lookup("HOME"),
             user_profile,
             app_data: lookup("APPDATA"),
             local_app_data: lookup("LOCALAPPDATA"),
+            scoop: lookup("SCOOP"),
+            scoop_global: lookup("SCOOP_GLOBAL"),
+            chocolatey_install: lookup("ChocolateyInstall"),
+            program_data,
         }
     }
 }
@@ -187,6 +203,29 @@ impl HostUserRoots {
 fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     if !dirs.contains(&dir) {
         dirs.push(dir);
+    }
+}
+
+fn push_windows_package_manager_bin_dirs(
+    roots: &HostUserRoots,
+    homes: &[PathBuf],
+    dirs: &mut Vec<PathBuf>,
+) {
+    if let Some(scoop) = roots.scoop.as_ref() {
+        push_unique_dir(dirs, scoop.join("shims"));
+    }
+    for home in homes {
+        push_unique_dir(dirs, home.join("scoop").join("shims"));
+    }
+    if let Some(scoop_global) = roots.scoop_global.as_ref() {
+        push_unique_dir(dirs, scoop_global.join("shims"));
+    }
+    if let Some(choco) = roots.chocolatey_install.as_ref() {
+        push_unique_dir(dirs, choco.join("bin"));
+    }
+    if let Some(program_data) = roots.program_data.as_ref() {
+        push_unique_dir(dirs, program_data.join("chocolatey").join("bin"));
+        push_unique_dir(dirs, program_data.join("scoop").join("shims"));
     }
 }
 
@@ -220,6 +259,7 @@ fn push_user_harness_bin_dirs(
                 if let Some(local_app_data) = roots.local_app_data.as_ref() {
                     push_unique_dir(dirs, local_app_data.join("Programs").join("opencode"));
                 }
+                push_windows_package_manager_bin_dirs(roots, &homes, dirs);
             }
         }
         "claude" | "claude-code" => {
@@ -233,6 +273,7 @@ fn push_user_harness_bin_dirs(
                 if let Some(local_app_data) = roots.local_app_data.as_ref() {
                     push_unique_dir(dirs, local_app_data.join("Programs").join("claude-code"));
                 }
+                push_windows_package_manager_bin_dirs(roots, &homes, dirs);
             }
         }
         "codex" => {
@@ -247,6 +288,7 @@ fn push_user_harness_bin_dirs(
                 if let Some(local_app_data) = roots.local_app_data.as_ref() {
                     push_unique_dir(dirs, local_app_data.join("Programs").join("codex"));
                 }
+                push_windows_package_manager_bin_dirs(roots, &homes, dirs);
             }
         }
         "agy" | "antigravity" => {
@@ -261,6 +303,7 @@ fn push_user_harness_bin_dirs(
                     push_unique_dir(dirs, local_app_data.join("agy").join("bin"));
                     push_unique_dir(dirs, local_app_data.join("Programs").join("Antigravity"));
                 }
+                push_windows_package_manager_bin_dirs(roots, &homes, dirs);
             }
         }
         "hermes" => {
@@ -272,6 +315,7 @@ fn push_user_harness_bin_dirs(
                 if let Some(app_data) = roots.app_data.as_ref() {
                     push_unique_dir(dirs, app_data.join("npm"));
                 }
+                push_windows_package_manager_bin_dirs(roots, &homes, dirs);
             }
         }
         _ => {}
@@ -1456,8 +1500,7 @@ mod windows_cmd_tests {
         let host_roots = HostUserRoots {
             home: Some(host_home.clone()),
             user_profile: Some(host_home.clone()),
-            app_data: None,
-            local_app_data: None,
+            ..HostUserRoots::empty()
         };
         // Mirrors real daemon launches where `with_nexus_cli_path` supplies `PATH` without `HOME`.
         let path_only_env = vec![("PATH".to_string(), fake_path.to_string_lossy().into_owned())];
@@ -1570,6 +1613,10 @@ mod windows_cmd_tests {
             user_profile: Some(PathBuf::from(r"C:\Users\user")),
             app_data: Some(PathBuf::from(r"C:\Users\user\AppData\Roaming")),
             local_app_data: Some(PathBuf::from(r"C:\Users\user\AppData\Local")),
+            scoop: Some(PathBuf::from(r"D:\Scoop")),
+            scoop_global: Some(PathBuf::from(r"D:\GlobalScoop")),
+            chocolatey_install: Some(PathBuf::from(r"D:\Chocolatey")),
+            program_data: Some(PathBuf::from(r"C:\ProgramData")),
         };
         let isolated_env = vec![
             ("PATH".to_string(), r"C:\Windows\System32".to_string()),
@@ -1588,11 +1635,38 @@ mod windows_cmd_tests {
                 .join("Programs")
                 .join("opencode")
         ));
+        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user").join("scoop").join("shims")));
+        assert!(opencode_dirs.contains(&PathBuf::from(r"D:\Scoop").join("shims")));
+        assert!(opencode_dirs.contains(&PathBuf::from(r"D:\GlobalScoop").join("shims")));
+        assert!(opencode_dirs.contains(&PathBuf::from(r"D:\Chocolatey").join("bin")));
+        assert!(opencode_dirs.contains(
+            &PathBuf::from(r"C:\ProgramData")
+                .join("chocolatey")
+                .join("bin")
+        ));
+        assert!(opencode_dirs.contains(
+            &PathBuf::from(r"C:\ProgramData")
+                .join("scoop")
+                .join("shims")
+        ));
         assert!(opencode_dirs.contains(
             &PathBuf::from(r"C:\Users\user\.nexus\accounts\acc_1")
                 .join(".opencode")
                 .join("bin")
         ));
+
+        // Unix hosts must not include Windows Scoop/Chocolatey directories.
+        let unix_dirs =
+            standard_user_harness_bin_dirs_with_roots("opencode", &isolated_env, &host_roots, false);
+        assert!(!unix_dirs.iter().any(|dir| {
+            let text = dir.to_string_lossy();
+            text.contains("scoop") || text.contains("chocolatey") || text.contains("Chocolatey")
+        }));
+
+        // Empty host roots stay completely isolated when launch env sets no package-manager dirs.
+        let empty_dirs =
+            standard_user_harness_bin_dirs_with_roots("opencode", &[], &HostUserRoots::empty(), true);
+        assert!(empty_dirs.is_empty());
 
         let agy_dirs =
             standard_user_harness_bin_dirs_with_roots("agy", &isolated_env, &host_roots, true);
@@ -1603,10 +1677,22 @@ mod windows_cmd_tests {
                 .join("Antigravity")
         ));
         assert!(agy_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
+        assert!(agy_dirs.contains(&PathBuf::from(r"C:\Users\user").join("scoop").join("shims")));
+        assert!(agy_dirs.contains(
+            &PathBuf::from(r"C:\ProgramData")
+                .join("chocolatey")
+                .join("bin")
+        ));
 
         let codex_dirs =
             standard_user_harness_bin_dirs_with_roots("codex", &isolated_env, &host_roots, true);
         assert!(codex_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
         assert!(codex_dirs.contains(&PathBuf::from(r"C:\Users\user").join(".cargo").join("bin")));
+        assert!(codex_dirs.contains(&PathBuf::from(r"C:\Users\user").join("scoop").join("shims")));
+        assert!(codex_dirs.contains(
+            &PathBuf::from(r"C:\ProgramData")
+                .join("chocolatey")
+                .join("bin")
+        ));
     }
 }

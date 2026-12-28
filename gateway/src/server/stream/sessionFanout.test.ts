@@ -145,6 +145,7 @@ describe("agent-session fanout", () => {
     expect(received).toHaveBeenCalledTimes(1);
     const gap = received.mock.calls[0]![0] as SessionFanoutFrame;
     expect(gap).toMatchObject({ lane: "gap", epoch: "boot-a", reason: expected });
+    if (gap.lane !== "gap") throw new Error("expected gap frame");
     expect(cursorPayload(gap.cursor)).toEqual({ v: 1, daemonBootId: "boot-a", id: gap.id });
     subscription.close();
   });

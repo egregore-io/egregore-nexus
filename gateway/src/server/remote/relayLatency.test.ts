@@ -203,7 +203,7 @@ describe("Phone-to-relay latency & shared-WS bufferbloat regression", () => {
       enabled: true,
       relayBaseHost: "relay.test",
     });
-    cleanups.push(() => relay.close());
+    cleanups.push(() => relay.stop());
 
     const carrier = new ThrottledCarrier(512 * 1024); // 512 KB/s throttled relay->desktop link
     cleanups.push(() => carrier.close());

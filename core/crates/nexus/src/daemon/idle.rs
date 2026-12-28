@@ -7,7 +7,10 @@
 //!   Antigravity `Stop(fullyIdle=false)` work, Codex running thread/exec/command, OpenCode child
 //!   session, or pending in-flight tool call.
 //! - Fully idle: foreground turn idle AND zero live background work. Reused consistently by Nexus
-//!   presence, mode switch, restart/stop, compact, Lens status, and idle reminders.
+//!   presence, mode switch, restart/stop, Lens status, and idle reminders.
+//! - Compaction needs only foreground turn idle: harnesses compact their context while background
+//!   shells and subagents keep running, so Nexus passes compaction through and leaves any refusal
+//!   to the harness itself. During a foreground turn the request is held and sent when it ends.
 
 use nexus_contracts::{Presence, RuntimeSubagentSummary};
 
@@ -34,6 +37,23 @@ pub fn split_live_background_work(entries: &[RuntimeSubagentSummary]) -> (usize,
         }
     }
     (subagents, background_processes)
+}
+
+/// Prefix of the error that holds a harness action until the current foreground turn ends.
+/// Nothing reached the harness, so the command worker keeps the command and sends it after the turn.
+pub const FOREGROUND_TURN_HOLD_PREFIX: &str = "foreground_turn_hold:";
+
+/// Plain words for a compaction held behind the current foreground turn.
+pub const COMPACT_HELD_FOR_TURN: &str = "Compaction will start when the current turn ends.";
+
+/// Format a foreground-turn hold error carrying a plain `reason` for the operator.
+pub fn foreground_turn_hold_error(reason: &str) -> String {
+    format!("{FOREGROUND_TURN_HOLD_PREFIX} {reason}")
+}
+
+/// Extract the plain reason if `error` is a foreground-turn hold.
+pub fn parse_foreground_turn_hold(error: &str) -> Option<&str> {
+    error.strip_prefix(FOREGROUND_TURN_HOLD_PREFIX).map(str::trim)
 }
 
 /// Optional `backgroundTasks` count for wire summaries (`None` when zero).
@@ -77,7 +97,7 @@ pub const fn effective_presence_for_activity(
 }
 
 /// Authoritative shared idleness rule for idle-gated actions (mode switch, restart/stop,
-/// compact, Lens idle status, idle reminders) (T-1184).
+/// Lens idle status, idle reminders) (T-1184).
 pub const fn is_fully_idle(foreground_turn_idle: bool, has_background_work: bool) -> bool {
     foreground_turn_idle && !has_background_work
 }

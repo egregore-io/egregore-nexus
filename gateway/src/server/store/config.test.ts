@@ -24,19 +24,19 @@ describe("ACP context alias flag", () => {
 describe("Gateway canonical store configuration", () => {
   it("defaults to a local Gateway-owned database", () => {
     expect(gatewayStoreConfig({}, "/home/test")).toEqual({
-      url: `file:${join("/home/test", ".nexus", "gateway.db")}`,
+      url: `file:${join("/home/test", ".nexus", "stream.db")}`,
     });
   });
 
-  it("derives gateway.db from NEXUS_HOME when explicit DB variables are unset", () => {
+  it("derives stream.db from NEXUS_HOME when explicit DB variables are unset", () => {
     expect(gatewayStoreConfig({ NEXUS_HOME: "/tmp/isolated-nexus" }, "/home/test")).toEqual({
-      url: `file:${join("/tmp/isolated-nexus", "gateway.db")}`,
+      url: `file:${join("/tmp/isolated-nexus", "stream.db")}`,
     });
     expect(gatewayStoreConfig({ NEXUS_HOME: "~/alt-nexus" }, "/home/test")).toEqual({
-      url: `file:${join("/home/test", "alt-nexus", "gateway.db")}`,
+      url: `file:${join("/home/test", "alt-nexus", "stream.db")}`,
     });
     expect(gatewayStoreConfig({ NEXUS_HOME: "   " }, "/home/test")).toEqual({
-      url: `file:${join("/home/test", ".nexus", "gateway.db")}`,
+      url: `file:${join("/home/test", ".nexus", "stream.db")}`,
     });
   });
 
@@ -83,7 +83,7 @@ describe("Gateway canonical store configuration", () => {
         },
         "/home/test",
       ),
-    ).toEqual({ url: `file:${join("/home/test", ".nexus", "gateway.db")}` });
+    ).toEqual({ url: `file:${join("/home/test", ".nexus", "stream.db")}` });
   });
 
   it("parses local file URLs with single-pass percent decoding matching libSQL", () => {

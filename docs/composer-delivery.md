@@ -310,6 +310,15 @@ boot-scoped transport database. This does not enable automatic delivery:
   queued status. Older untagged prompts and explicit steer use
   `DELIVERY_UNCERTAIN` (`-32011`). The agent may still receive the message.
   The command's terminal state prevents automatic retry.
+- When the harness proves that nothing was written and that waiting would not help, as after a
+  model change that could not be made, the command ends with the harness's own reason. It is not
+  retried and is not reported as uncertain.
+- A terminal program can stop reading and painting for many seconds and then work through every
+  key it was sent. Before a second Enter, before clearing and before typing a message again, the
+  terminal driver therefore asks the one delivery confirmation (proxy, the program's own file,
+  recording) and requires that the program has painted since the last key. Without either, the
+  outcome is `DELIVERY_UNCERTAIN` and nothing more is typed. Every second Enter or taken-back
+  text is logged as `delivery.typed_again`, every refused repetition as `delivery.retype.refused`.
 - Uncertainty receipts remain as unresolved delivery obligations and are excluded
   from ordinary terminal-result retention. Known outcomes retain normal bounded
   retention. This does not promise deduplication after a known receipt expires.

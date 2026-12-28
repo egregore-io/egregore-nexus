@@ -123,7 +123,7 @@ fn opencode_command_defaults_to_opencode_acp() {
         )
         .unwrap()
     );
-    assert_eq!(cmd.args, vec!["acp".to_string()]);
+    assert_eq!(cmd.args, vec!["acp".to_string(), "--print-logs".to_string()]);
 }
 
 #[test]

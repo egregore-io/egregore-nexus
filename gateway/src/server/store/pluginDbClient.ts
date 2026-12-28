@@ -642,15 +642,18 @@ export class GatewayPluginDbClient {
     };
   }
 
-  /** Execute one read-only SQL query via `plugin.db.query` with bounded retry on transient backpressure. */
+  /** Execute one read-only SQL query via `plugin.db.query` with bounded jittered retry on backpressure. */
   async query(
     sql: string,
     params?: readonly PluginSqlParam[],
-    opts?: DaemonIpcCallOptions & { maxRows?: number },
+    opts?: DaemonIpcCallOptions & { maxRows?: number; noRetry?: boolean },
   ): Promise<PluginQueryResult> {
     const checkedSql = assertPortablePluginSql(sql);
     const encodedParams = encodeSqlParams(params);
-    const maxAttempts = 4;
+    const isReadinessProbe =
+      encodedParams.length === 0
+      && checkedSql.trim().replace(/;+$/, "").trim().toUpperCase() === "SELECT 1";
+    const maxAttempts = opts?.noRetry || isReadinessProbe ? 1 : 3;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         return await this.runWithTokenRefresh(async (token) => {
@@ -676,15 +679,17 @@ export class GatewayPluginDbClient {
         });
       } catch (err) {
         const mapped = mapDaemonError(err);
+        // Never retry on timeout: the query already spent its deadline, and retrying multiplies
+        // queue pressure under slow disk or antivirus scans.
         const retryable =
           mapped.kind === "rate_limited"
-          || mapped.kind === "timeout"
           || mapped.kind === "transport";
         if (!retryable || attempt + 1 >= maxAttempts || opts?.signal?.aborted) {
           throw mapped;
         }
-        const delayMs = 25 * Math.pow(2, attempt);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        const baseMs = Math.min(75 * Math.pow(2, attempt), 500);
+        const delayMs = Math.max(40, Math.round(baseMs * (0.5 + Math.random())));
+        await sleepWithAbort(delayMs, opts?.signal);
       }
     }
     throw new GatewayPluginDbError("store", "plugin.db.query retry loop exhausted");
@@ -834,4 +839,23 @@ export class GatewayPluginDbClient {
 export function hasGatewayPluginDbToken(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = (env.NEXUS_PLUGIN_DB_TOKEN ?? "").trim();
   return raw.startsWith(PLUGIN_CREDENTIAL_PREFIX) && raw.length > PLUGIN_CREDENTIAL_PREFIX.length;
+}
+
+function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      new GatewayPluginDbError("timeout", "plugin.db.query retry aborted"),
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new GatewayPluginDbError("timeout", "plugin.db.query retry aborted"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }

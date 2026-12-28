@@ -16,6 +16,7 @@ pub mod daemon_store;
 pub mod delivery_retention;
 mod error;
 pub mod events;
+pub mod lens_store;
 pub mod logs_db;
 pub mod migrate;
 pub mod peer_caller;
@@ -29,6 +30,15 @@ pub mod types;
 pub use daemon_store::{
     derive_transport_path, DaemonStore, TransportReconcileReport, CORE_SHARED_READ_VIEWS,
 };
+pub use lens_store::{
+    validate_lens_ident, LensBatchRequest, LensBatchResult, LensChangeEvent, LensChangeSignal,
+    LensChangeVisibility, LensChangesPage, LensExpectChanges, LensFilter, LensFilterOp,
+    LensMutationReceipt, LensOrderBy, LensOrderDir, LensReadRequest, LensReadResult,
+    LensStoreBackend, LensStoreError, LensWriteOp, LensWriteOpKind, SqliteLensStore,
+    DEFAULT_LENS_CHANGE_LOG_RETENTION, DEFAULT_LENS_READ_ROWS, DEFAULT_LENS_RECEIPT_RETENTION,
+    MAX_LENS_BATCH_OPS, MAX_LENS_CHANGES_LIMIT, MAX_LENS_MUTATION_ID_BYTES, MAX_LENS_READ_ROWS,
+    MAX_LENS_SUBJECT_BYTES,
+};
 pub use logs_db::{
     append_emergency_spool, nexus_logs_db_path, nexus_logs_dir, retention_failure_log_record,
     retention_log_record, spawn_logs_db_writer, spawn_logs_db_writer_with_config, ArchiveStats,
@@ -41,7 +51,8 @@ pub use plugin_db::{
     read_legacy_sqlite_table_digest_sync, read_legacy_sqlite_table_page_sync,
     validate_table_prefix, validate_table_prefix_for_tier, AuthorizerDenial, LegacyTablePage,
     PluginBatchMode, PluginBatchResult, PluginDbEngine, PluginDbError, PluginDbPolicy,
-    PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget, SqlParam,
+    PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget,
+    PublishedDataWatch, SqlParam,
     SqlStatement, TableDigestSummary, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
     RESERVED_PLUGIN_PREFIXES,
 };

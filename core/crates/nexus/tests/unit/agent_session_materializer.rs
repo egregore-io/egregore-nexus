@@ -541,4 +541,52 @@ mod hermes_tool_output_contract {
             "eda1b5db-b290-4327-97e7-999e7d43bab2"
         );
     }
+
+    #[tokio::test]
+    async fn interrupted_turn_end_persists_interrupted_turn_status() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let streams = StreamEvents::new(&store);
+        let session = SessionId("s_interrupted_turn".into());
+
+        let events = [
+            (
+                AgentUpdateKind::UserInput,
+                json!({ "text": "hold this", "clientMessageId": "cmsg_hold" }),
+            ),
+            (
+                AgentUpdateKind::Text,
+                json!({ "text": "starting work", "itemId": "msg_hold" }),
+            ),
+            (
+                AgentUpdateKind::ToolCall,
+                json!({ "id": "toolu_hold", "tool": "Bash", "status": "failed", "content": "User rejected tool use" }),
+            ),
+            (
+                AgentUpdateKind::TurnEnd,
+                json!({ "status": "interrupted", "reason": "interrupted" }),
+            ),
+        ];
+        for (kind, data) in events {
+            let kind_str = serde_json::to_value(kind)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_string();
+            let id = streams
+                .append(&session, &kind_str, &data.to_string())
+                .await
+                .unwrap();
+            materialize_agent_update(&store, &session, id, kind, &data)
+                .await
+                .unwrap();
+        }
+        let (turns, _) = nexus_store::repos::AgentSessionMessages::new(&store)
+            .turns_page_for_session(&session, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, "interrupted");
+        assert!(turns[0].finalized_at.is_some());
+    }
 }

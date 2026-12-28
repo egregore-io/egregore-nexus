@@ -217,6 +217,124 @@ export async function verifyDaemonOperatorToken(
   }
 }
 
+/** Verified system program Gateway bootstrap token payload returned by daemon IPC. */
+export interface VerifiedDaemonProgramToken {
+  valid: true;
+  agentId: string;
+  name: string;
+  kind: "system";
+  tier: "system";
+  sessionId: string;
+  mintId: string;
+  delegationScope: string | null;
+  daemonBootId: string;
+  operatorSessionUnlocked: boolean;
+  operatorLoginEpoch: string | null;
+  enforceOperatorLoginProof?: boolean;
+  contentChanged: boolean;
+  registrationMode: "manual" | "auto";
+  origin?: string | null;
+  expiresAt: number;
+  childNames: string[];
+}
+
+export interface VerifiedDaemonSystemSessionStatus {
+  active: boolean;
+  delegationScope: string | null;
+  operatorSessionUnlocked: boolean;
+  operatorLoginEpoch: string | null;
+  enforceOperatorLoginProof?: boolean;
+  contentChanged: boolean;
+  registrationMode: "manual" | "auto";
+  childNames: string[];
+}
+
+/** Query live active/delegation status for a `Kind.System` caller via `local.system.sessionStatus`. */
+export async function queryDaemonSystemSessionStatus(
+  agentId: string,
+  sessionId: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<VerifiedDaemonSystemSessionStatus | null> {
+  try {
+    const res = await callDaemonQuery<Record<string, unknown>>(
+      "local.system.sessionStatus",
+      { agentId, sessionId },
+      GATEWAY_SERVICE_IPC_CALLER,
+      options,
+    );
+    if (!res || typeof res.active !== "boolean") return null;
+    if (!res.active) {
+      return {
+        active: false,
+        delegationScope: null,
+        operatorSessionUnlocked: false,
+        operatorLoginEpoch: null,
+        contentChanged: false,
+        registrationMode: "auto",
+        childNames: [],
+      };
+    }
+    return {
+      active: true,
+      delegationScope: typeof res.delegationScope === "string" ? res.delegationScope : null,
+      operatorSessionUnlocked: res.operatorSessionUnlocked === true,
+      operatorLoginEpoch: typeof res.operatorLoginEpoch === "string" ? res.operatorLoginEpoch : null,
+      enforceOperatorLoginProof: res.enforceOperatorLoginProof === true,
+      contentChanged: res.contentChanged === true,
+      registrationMode: res.registrationMode === "auto" ? "auto" : "manual",
+      childNames: Array.isArray(res.childNames)
+        ? res.childNames.filter((x): x is string => typeof x === "string")
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Verify a `nx_sys_...` program bootstrap bearer live against `local.system.verifyGatewayToken`. */
+export async function verifyDaemonProgramToken(
+  presentedToken: string,
+  origin?: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<VerifiedDaemonProgramToken | null> {
+  const clean = presentedToken.trim();
+  if (!clean.startsWith("nx_sys_")) return null;
+  try {
+    const res = await callDaemonQuery<Record<string, unknown>>(
+      "local.system.verifyGatewayToken",
+      { token: clean, ...(origin ? { origin } : {}) },
+      GATEWAY_SERVICE_IPC_CALLER,
+      options,
+    );
+    if (!res || res.valid !== true || typeof res.agentId !== "string" || typeof res.name !== "string") {
+      return null;
+    }
+    return {
+      valid: true,
+      agentId: res.agentId,
+      name: res.name,
+      kind: "system",
+      tier: "system",
+      sessionId: typeof res.sessionId === "string" ? res.sessionId : "",
+      mintId: typeof res.mintId === "string" ? res.mintId : "",
+      delegationScope: typeof res.delegationScope === "string" ? res.delegationScope : null,
+      daemonBootId: typeof res.daemonBootId === "string" ? res.daemonBootId : "",
+      operatorSessionUnlocked: res.operatorSessionUnlocked === true,
+      operatorLoginEpoch: typeof res.operatorLoginEpoch === "string" ? res.operatorLoginEpoch : null,
+      enforceOperatorLoginProof: res.enforceOperatorLoginProof === true,
+      contentChanged: res.contentChanged === true,
+      registrationMode: res.registrationMode === "auto" ? "auto" : "manual",
+      origin: typeof res.origin === "string" ? res.origin : null,
+      expiresAt: typeof res.expiresAt === "number" ? res.expiresAt : 0,
+      childNames: Array.isArray(res.childNames)
+        ? res.childNames.filter((x): x is string => typeof x === "string")
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 /** Resolve a local agent's registered `clientKey` authoritatively via the daemon. */
 export async function resolveLocalCallerByClientKey(
   clientKey: string,

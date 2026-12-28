@@ -4,8 +4,13 @@
 //! Paste, then press Enter as soon as the composer shows the paste (inline, or as the TUI's
 //! collapsed `[Pasted text #N ...]` placeholder for it). There is no wait for idle, no
 //! whole-screen redraw fingerprint and no wait for a paste hint to clear. While our paste is
-//! still sitting in the composer and no receipt confirms it, Enter is pressed again every
-//! `enter_retry`, at most `max_enter_retries` more times; the text itself is never written twice.
+//! still sitting in the composer and no receipt confirms it, Enter is pressed once more; the
+//! text itself is never written twice.
+//!
+//! A harness can stop reading and painting for many seconds and then work through every key it
+//! was sent. A picture from before our last key therefore proves nothing: no second Enter, no
+//! clearing key and no conclusion from an empty composer until the harness has painted after
+//! that key (`shows_our_last_key`), and never once any sign says that it has the message.
 //!
 //! The caller's `accepted` probe checks the native submit hook or transcript. Claude can also
 //! report queue admission from a fresh row above the composer while the caller waits for delivery.
@@ -237,7 +242,8 @@ pub(super) struct DeliveryTiming {
     pub paste_settle: Duration,
     pub paste_visible: Duration,
     pub enter_retry: Duration,
-    pub max_enter_retries: usize,
+    /// How long after our key a repaint counts as the harness's answer to it.
+    pub answer_after: Duration,
     pub receipt_wait: Duration,
     pub restore_empty: Duration,
     /// Elapsed time in an unreadable-composer hold (`enters == 0`, no genuine dialog/question)
@@ -257,7 +263,7 @@ impl Default for DeliveryTiming {
             paste_settle: Duration::from_millis(50),
             paste_visible: Duration::from_secs(5),
             enter_retry: Duration::from_millis(1500),
-            max_enter_retries: 3,
+            answer_after: Duration::from_millis(250),
             // Claude can show "running UserPromptSubmit hook" for several seconds.
             receipt_wait: Duration::from_secs(15),
             restore_empty: Duration::from_secs(3),
@@ -330,6 +336,58 @@ fn operator_action_open(target: &DeliveryTarget<'_>) -> Option<&'static str> {
 fn dialog_open(target: &DeliveryTarget<'_>) -> Option<&'static str> {
     let (full, _) = target.terminal.draft_panes_for(target.strategy);
     target.strategy.blocking_dialog(&full)
+}
+
+/// Whether the screen shows what the harness made of our key written at `written_at`. Asks it to
+/// repaint once (`nudged`) when it has nothing to paint by itself. `false` means unknown: it may
+/// not have read the key yet.
+async fn shows_our_last_key(
+    target: &DeliveryTarget<'_>,
+    timing: DeliveryTiming,
+    written_at: Instant,
+    nudged: &mut bool,
+) -> bool {
+    let answer_from = written_at + timing.answer_after;
+    if target.terminal.painted_since(answer_from) {
+        return true;
+    }
+    if Instant::now() < answer_from {
+        return false;
+    }
+    if !std::mem::replace(nudged, true) {
+        if let Err(error) = target.terminal.nudge_composer_redraw().await {
+            tracing::debug!(label = target.label, %error, "could not ask the terminal to repaint");
+        }
+    }
+    false
+}
+
+/// Wait until the harness has painted after the daemon's last write, so the composer on the
+/// screen is the composer it has.
+async fn composer_is_current(target: &DeliveryTarget<'_>, timing: DeliveryTiming) -> bool {
+    let deadline = Instant::now() + timing.paste_visible;
+    let mut nudged = false;
+    while let Some(written_at) = target.terminal.unpainted_daemon_write() {
+        if Instant::now() >= deadline || !target.owner.is_current() || !target.input.is_alive() {
+            return false;
+        }
+        if written_at.elapsed() >= timing.answer_after && !std::mem::replace(&mut nudged, true) {
+            let _ = target.terminal.nudge_composer_redraw().await;
+        }
+        tokio::time::sleep(timing.poll).await;
+    }
+    true
+}
+
+fn log_second_write(target: &DeliveryTarget<'_>, typed: Option<u64>, what: &'static str) {
+    tracing::warn!(
+        target: "nexus::delivery",
+        event = "delivery.typed_again",
+        what,
+        label = target.label,
+        typed_input = ?typed,
+        "the harness has read our key and shows our text still unsent"
+    );
 }
 
 fn queued_entries(target: &DeliveryTarget<'_>, evidence: &DeliveryEvidence<'_>) -> Vec<String> {
@@ -552,6 +610,17 @@ async fn deliver_headed_prompt_inner(
         }
     }
     check_write_fence_unlocked()?;
+    let typed = target.owner.begin_typed(text);
+    if let Some(sign) = typed.and_then(|serial| target.owner.typed_seen(serial)) {
+        tracing::warn!(
+            target: "nexus::delivery",
+            event = "delivery.retype.refused",
+            sign,
+            label = target.label,
+            "the harness already has this message; it is not typed again"
+        );
+        return Ok(Delivered::Accepted);
+    }
     let payload = if target.append_trailing_newline {
         format!("{text}\n")
     } else {
@@ -740,6 +809,15 @@ async fn deliver_headed_prompt_inner(
         }
     };
 
+    if !composer_is_current(target, timing).await {
+        if let Some(draft) = draft.as_deref() {
+            target.terminal.save_draft_for_operator(draft);
+        }
+        return Err(headed_pre_entry_deferred_error(format!(
+            "{} has not painted since the last key; its composer is not proven empty, nothing was typed",
+            target.label
+        )));
+    }
     let queued_before = queued_entries(target, evidence);
     // Never directly after an interrupt key (see `owned_fenced_write`).
     super::wait_daemon_keys_quiet(target.terminal).await;
@@ -923,6 +1001,7 @@ async fn deliver_headed_prompt_inner(
         &queued_before,
         pre_enter_gate,
         draft.as_deref(),
+        typed,
     )
     .await;
     if !draft_handled {
@@ -1195,6 +1274,7 @@ async fn writable_composer(
         limit.min(Instant::now() + timing.prompt_ready)
     });
     let mut attempted_agy_refocus = false;
+    let mut attempted_quota_dismiss = false;
     let trace = crate::daemon::delivery_timeline::current_delivery_trace();
     let mut last_gate: Option<(String, Option<String>)> = None;
     let mut note_gate = |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
@@ -1302,6 +1382,52 @@ async fn writable_composer(
                     "operator action required: {action}"
                 )));
                 return Err(headed_operator_action_deferred_error(action));
+            }
+            if let Some(quota_hit) = target.strategy.detect_quota_exhausted(&full) {
+                let expired = trace.as_ref().is_some_and(|tr| {
+                    crate::daemon::quota_exhausted::is_expired_reset_screen(
+                        &nexus_contracts::SessionId(tr.session_id.clone()),
+                        quota_hit.reset_at.as_deref(),
+                    )
+                });
+                if expired && !attempted_quota_dismiss {
+                    attempted_quota_dismiss = true;
+                    let pending_esc = {
+                        let _lane = target.owner.raw_write_lane().lock().unwrap();
+                        let _keys = target.terminal.lock_key_fence();
+                        target
+                            .terminal
+                            .begin_automated_fenced_write(b"\x1b", expected_mux_viewer_seq)
+                    };
+                    let _ = pending_esc.wait().await;
+                    tokio::time::sleep(timing.poll).await;
+                    continue;
+                }
+                if !expired {
+                    let notice = crate::daemon::quota_exhausted::format_quota_waiting_message(
+                        quota_hit.reset_at.as_deref(),
+                    );
+                    note_gate(
+                        "held",
+                        "quota_exhausted",
+                        quota_hit.reset_at.as_deref(),
+                        Some(&full),
+                    );
+                    target.terminal.set_waiting_delivery_notice(Some(notice.clone()));
+                    let has_timer = trace.as_ref().is_some_and(|tr| {
+                        crate::daemon::quota_exhausted::has_reset_timer(
+                            &nexus_contracts::SessionId(tr.session_id.clone()),
+                        )
+                    });
+                    let prefix = if has_timer {
+                        "quota_exhausted_timed"
+                    } else {
+                        "quota_exhausted"
+                    };
+                    return Err(headed_pre_entry_deferred_error(format!(
+                        "{prefix}: {notice}"
+                    )));
+                }
             }
             if let Some(dialog) = target.strategy.blocking_dialog(&full) {
                 // A question the broker may not track: never key into it, never read its
@@ -1658,9 +1784,14 @@ async fn submit_paste(
     queued_before: &[String],
     mut pre_enter_gate: Option<nexus_pty::PreEnterPasteGuard>,
     displaced_draft: Option<&str>,
+    typed: Option<u64>,
 ) -> (Result<Delivered, String>, Option<Instant>, u64, bool) {
     let mut key_mark = key_mark;
     let mut enters = 0usize;
+    // Our last Enter, whether we asked for a repaint since, and since when the screen answers it.
+    let mut entered_at = Instant::now();
+    let mut nudged = false;
+    let mut answered = false;
     let mut next_enter = Instant::now() + timing.paste_settle;
     // Before the first Enter: until the paste must show. After one: until a receipt is due.
     // Restarted when a hold ends.
@@ -1777,7 +1908,10 @@ async fn submit_paste(
                 );
             }
         }
-        let accepted = (evidence.accepted)();
+        // The harness's own record of this input, or any sign of the shared confirmation.
+        let accepted = (evidence.accepted)()
+            || (enters > 0
+                && typed.is_some_and(|serial| target.owner.typed_seen(serial).is_some()));
         if enters > 0 && !accepted {
             if can_settle_queued(target, evidence, ink, written, queued_before) {
                 if composer_state(target) == ComposerDraftState::Empty {
@@ -1875,9 +2009,28 @@ async fn submit_paste(
                         held = false;
                         next_enter = now + timing.paste_settle;
                     }
-                    if now >= next_enter {
-                        if enters > timing.max_enter_retries {
+                    if now >= next_enter && enters > 0 && !answered {
+                        // The text on the screen may be older than our Enter. Look again once
+                        // the harness has painted; until then nothing more is written.
+                        if shows_our_last_key(target, timing, entered_at, &mut nudged).await {
+                            answered = true;
+                        } else if now >= deadline {
                             drop(pre_enter_gate);
+                            return (
+                                Err(headed_delivery_uncertain_error(format!(
+                                    "{} has not answered since Enter; it is not known whether the \
+                                     message arrived, and it is not typed again",
+                                    target.label
+                                ))),
+                                key_mark,
+                                expected_mux_viewer_seq,
+                                false,
+                            );
+                        }
+                    } else if now >= next_enter {
+                        if enters > 1 {
+                            drop(pre_enter_gate);
+                            log_second_write(target, typed, "taken back to be typed later");
                             // The composer proves the Enters were not taken.
                             let error = if remove_own_paste(
                                 target,
@@ -1887,6 +2040,10 @@ async fn submit_paste(
                                 written,
                             )
                             .await
+                                && !(evidence.accepted)()
+                                && !typed.is_some_and(|serial| {
+                                    target.owner.typed_seen(serial).is_some()
+                                })
                             {
                                 headed_pre_entry_deferred_error(format!(
                                     "{} composer kept the paste through {enters} Enter \
@@ -1902,6 +2059,9 @@ async fn submit_paste(
                             return (Err(error), key_mark, expected_mux_viewer_seq, false);
                         }
                         let first = enters == 0;
+                        if !first {
+                            log_second_write(target, typed, "enter");
+                        }
                         let sent = owned_fenced_write(
                             target,
                             key_mark,
@@ -1947,7 +2107,10 @@ async fn submit_paste(
                                         enters,
                                     );
                                 }
-                                next_enter = Instant::now() + timing.enter_retry;
+                                entered_at = Instant::now();
+                                nudged = false;
+                                answered = false;
+                                next_enter = entered_at + timing.enter_retry;
                                 deadline = Instant::now() + timing.receipt_wait;
                             }
                             Some(Ok(false)) => {}
@@ -2899,8 +3062,32 @@ async fn clear_composer_attempt_fenced(
         }
     };
     for _ in 0..max_steps {
+        // Keys sent to a harness that is not reading pile up and later take apart whatever
+        // stands in the composer then. Never more than one step ahead of the screen.
+        while let Some(written_at) = target.terminal.unpainted_daemon_write() {
+            if Instant::now() >= stall_deadline {
+                return (ClearComposerOutcome::failed(write_attempted), fence_error);
+            }
+            if written_at.elapsed() >= timing.answer_after {
+                break;
+            }
+            tokio::time::sleep(timing.poll).await;
+        }
+        if target
+            .terminal
+            .unpainted_daemon_write()
+            .is_some_and(|written_at| written_at.elapsed() >= timing.answer_after)
+            && !composer_is_current(target, timing).await
+        {
+            return (ClearComposerOutcome::failed(write_attempted), fence_error);
+        }
         if composer_cleared_and_empty(target, owned_paste) {
             return (ClearComposerOutcome::Cleared, None);
+        }
+        if owned_paste.is_some() {
+            target
+                .owner
+                .mark_unsubmitted_paste_clearing(target.terminal.key_seq());
         }
         if !key(&[0x01]).await {
             return (ClearComposerOutcome::failed(write_attempted), fence_error);

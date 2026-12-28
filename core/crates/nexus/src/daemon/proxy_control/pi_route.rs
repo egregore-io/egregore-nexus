@@ -22,7 +22,8 @@ use serde_json::{json, Map, Value};
 use tokio::task::JoinHandle;
 
 use super::client::{system_clock_ms, ControlClient, ControlClientError};
-use super::discovery::resolve_ready_control;
+use super::discovery::{resolve_ready_control_for, SharedReadyProxyControl};
+use super::lifecycle::ProxySlot;
 use crate::daemon::AppState;
 
 const ROUTE_LEASE_MS: u64 = 60_000;
@@ -261,6 +262,8 @@ struct PersistedPiProxyRoute {
     launch_generation: u64,
     #[serde(default)]
     account_ref: Option<String>,
+    #[serde(default)]
+    proxy_slot: ProxySlot,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -646,7 +649,9 @@ pub async fn prepare_pi_proxy_route(
 ) -> Result<PiProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let agent_dir = pi_agent_dir_path(state.nexus_home(), session_id)?;
-    let ready = resolve_ready_control(state)
+    let proxy_slot =
+        crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, agent_id).await;
+    let ready = resolve_ready_control_for(state, proxy_slot)
         .await
         .map_err(|err| refusal(err.code.as_str(), &err.message))?;
     if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
@@ -703,6 +708,7 @@ pub async fn prepare_pi_proxy_route(
             let _ = std::fs::remove_dir_all(&agent_dir);
             refusal("proxy_unavailable", &format!("proxy launch failed: {err}"))
         })?;
+    super::raw_stream::register_route_binding_from_payload(state, &launch_payload);
 
     client
         .renew(
@@ -730,6 +736,7 @@ pub async fn prepare_pi_proxy_route(
         incarnation: 1,
         launch_generation: 1,
         account_ref,
+        proxy_slot,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -739,6 +746,7 @@ pub async fn prepare_pi_proxy_route(
         agent_dir: agent_dir.clone(),
     };
     save_route_record(&record_path, &record)?;
+    state.record_session_proxy_slot(&nexus_contracts::SessionId(session_id.to_owned()), proxy_slot);
 
     let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
 
@@ -774,7 +782,7 @@ pub async fn restore_pi_proxy_route(
     session_id: &str,
     runtime_id: &str,
 ) -> Result<PiProxyRoute, ContractError> {
-    rebind_pi_route_inner(state, Some((agent_id, runtime_id)), session_id).await
+    rebind_pi_route_inner(state, Some((agent_id, runtime_id)), session_id, None).await
 }
 
 /// Rebind an active Pi proxy route after a supervised `nexus-proxy` child restart.
@@ -782,13 +790,23 @@ pub async fn rebind_pi_proxy_route_on_restart(
     state: &AppState,
     session_id: &str,
 ) -> Result<PiProxyRoute, ContractError> {
-    rebind_pi_route_inner(state, None, session_id).await
+    rebind_pi_route_inner(state, None, session_id, None).await
+}
+
+/// Rebind an active Pi proxy route using an already-verified [`SharedReadyProxyControl`].
+pub async fn rebind_pi_proxy_route_with_ready(
+    state: &AppState,
+    session_id: &str,
+    ready: &SharedReadyProxyControl,
+) -> Result<PiProxyRoute, ContractError> {
+    rebind_pi_route_inner(state, None, session_id, Some(ready)).await
 }
 
 async fn rebind_pi_route_inner(
     state: &AppState,
     expected_owner: Option<(&str, &str)>,
     session_id: &str,
+    preverified_ready: Option<&SharedReadyProxyControl>,
 ) -> Result<PiProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let mut record = load_route_record(&record_path)?;
@@ -802,9 +820,17 @@ async fn rebind_pi_route_inner(
         ));
     }
 
-    let ready = resolve_ready_control(state)
-        .await
-        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    let ready: SharedReadyProxyControl = match preverified_ready {
+        Some(existing) => existing.clone(),
+        None => resolve_ready_control_for(state, record.proxy_slot)
+            .await
+            .map_err(|err| refusal(err.code.as_str(), &err.message))?
+            .into(),
+    };
+    state.record_session_proxy_slot(
+        &nexus_contracts::SessionId(session_id.to_owned()),
+        record.proxy_slot,
+    );
     if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
         return Err(refusal(
             "proxy_unavailable",
@@ -822,7 +848,7 @@ async fn rebind_pi_route_inner(
         ));
     }
 
-    let client = Arc::new(ready.client);
+    let client = ready.client;
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 

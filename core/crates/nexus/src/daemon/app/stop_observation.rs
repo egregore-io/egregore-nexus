@@ -25,10 +25,23 @@ pub(crate) struct StopDiagnostic {
 }
 impl StopDiagnostic {
     pub(crate) fn new(session: &SessionId, key: &str) -> Self {
-        use sha2::{Digest, Sha256};
-        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+        Self::with_action_id(session, None, key)
+    }
+
+    /// Preserve a valid caller-supplied action/trace ID directly so Gateway, daemon, logs, and
+    /// stop observation events share one ID. Only fall back to a hashed digest when absent.
+    pub(crate) fn with_action_id(
+        session: &SessionId,
+        action_id: Option<&str>,
+        fallback_key: &str,
+    ) -> Self {
+        let stop_id = nexus_contracts::normalize_action_id(action_id).unwrap_or_else(|| {
+            use sha2::{Digest, Sha256};
+            let digest = format!("{:x}", Sha256::digest(fallback_key.as_bytes()));
+            digest[..16].into()
+        });
         Self {
-            stop_id: digest[..16].into(),
+            stop_id,
             session_id: session.0.clone(),
         }
     }
@@ -151,6 +164,8 @@ impl AppState {
         let store = self.store.clone();
         let wiring = self.loop_wiring.clone();
         let ws = self.ws.clone();
+        let expected_turn_id = ws.active_foreground_turn_id(&session);
+        ws.mark_foreground_stop_requested(&session, expected_turn_id.as_deref());
         let diagnostic = diagnostic.clone();
         let queue_wake: StopQueueWake = Arc::new(move |session| {
             // Wake the existing authoritative queues; never copy or re-enqueue input.
@@ -171,6 +186,7 @@ impl AppState {
                     Some(diagnostic),
                     Some(queue_wake),
                     Some(ws),
+                    expected_turn_id,
                 )
                 .await;
             })),
@@ -199,6 +215,7 @@ pub(crate) async fn watch_stop_observation(
         diagnostic,
         queue_wake,
         None,
+        None,
     )
     .await;
 }
@@ -213,6 +230,7 @@ pub(crate) async fn watch_stop_observation_with_sink(
     diagnostic: Option<StopDiagnostic>,
     queue_wake: Option<StopQueueWake>,
     ws: Option<WsSink>,
+    expected_turn_id: Option<String>,
 ) {
     let Some(expected) = before.stamp else {
         return;
@@ -245,10 +263,14 @@ pub(crate) async fn watch_stop_observation_with_sink(
                 diagnostic.record("stop.native_idle_observed");
             }
             if let Some(ws) = &ws {
-                // Guarantee a definite TurnEnd (if none was emitted yet) and immediate
-                // Presence::Busy -> Presence::Online sync (preserving T-1184 background work).
-                ws.confirm_foreground_turn_idle(&session, Some("interrupted"))
-                    .await;
+                // Guarantee a definite TurnEnd scoped strictly to the stopped turn (never touching
+                // a newer turn B) and immediate Presence::Busy -> Presence::Online sync.
+                ws.confirm_foreground_turn_idle_for_turn(
+                    &session,
+                    expected_turn_id.as_deref(),
+                    Some("interrupted"),
+                )
+                .await;
             }
             if let Some(publisher) = &publisher {
                 publisher.publish_turn_observation_with_stop_id(
@@ -281,5 +303,25 @@ pub(crate) async fn watch_stop_observation_with_sink(
             },
             _ = tokio::time::sleep(poll_interval) => {},
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_diagnostic_preserves_caller_action_id_without_rehashing() {
+        let session = SessionId("s_test".into());
+        let diag = StopDiagnostic::with_action_id(&session, Some("tr_caller_action_1"), "fallback");
+        assert_eq!(diag.stop_id, "tr_caller_action_1");
+
+        let fallback = StopDiagnostic::with_action_id(&session, None, "fallback_key");
+        assert_eq!(fallback.stop_id.len(), 16);
+        assert!(fallback.stop_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(fallback.stop_id, "fallback_key");
+
+        let invalid = StopDiagnostic::with_action_id(&session, Some("bad id!"), "fallback_key");
+        assert_eq!(invalid.stop_id, fallback.stop_id);
     }
 }

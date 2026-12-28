@@ -24,6 +24,54 @@ const MAX_DIAGNOSTICS = 64 * 1024;
 export type WorkerCloseMode = "cancel" | "finalize";
 const FINALIZER_TIMEOUT_MS = 5_000;
 
+const WIN32_OS_ENV_KEYS = [
+  "SystemRoot",
+  "SYSTEMROOT",
+  "ComSpec",
+  "COMSPEC",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "LOCALAPPDATA",
+] as const;
+
+function buildRunnerEnv(optionsEnv?: Readonly<Record<string, string>>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...optionsEnv };
+  if (process.platform === "win32") {
+    const seen = new Set(Object.keys(env).map(k => k.toUpperCase()));
+    for (const key of WIN32_OS_ENV_KEYS) {
+      const upper = key.toUpperCase();
+      if (seen.has(upper)) continue;
+      const val = process.env[key];
+      if (typeof val === "string" && val.length > 0) {
+        env[key] = val;
+        seen.add(upper);
+      }
+    }
+  }
+  return env;
+}
+
+function killWindowsProcessTree(child: ChildProcessWithoutNullStreams): void {
+  if (child.pid) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        detached: false,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      killer.on("error", () => {
+        try { child.kill(); } catch { /* ignore */ }
+      });
+      killer.unref();
+      return;
+    } catch {
+      // fall back to direct kill below
+    }
+  }
+  try { child.kill(); } catch { /* ignore */ }
+}
+
 function signalWorkerGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
   try { return process.kill(-pid, signal); }
   catch (error) {
@@ -145,7 +193,7 @@ export class PersistentProcessRunner {
 
   constructor(options: PersistentProcessRunnerOptions) {
     const timeout = options.timeoutMs ?? 30_000;
-    if (process.platform === "win32" || !options.command.length || !isAbsolute(options.command[0]!)
+    if (!options.command.length || !isAbsolute(options.command[0]!)
       || options.command.some(argument => typeof argument !== "string" || argument.includes("\0"))
       || typeof options.generation !== "string" || !options.generation.trim()
       || Buffer.byteLength(options.generation) > 4096 || /[\u0000-\u001f\u007f-\u009f]/u.test(options.generation)
@@ -157,7 +205,11 @@ export class PersistentProcessRunner {
     this.commandName = options.command[0]!;
     this.closed = new Promise(resolve => { this.join = resolve; });
     this.child = spawn(options.command[0]!, options.command.slice(1), {
-      shell: false, detached: true, env: { ...options.env }, stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      env: buildRunnerEnv(options.env),
+      stdio: ["pipe", "pipe", "pipe"],
     });
     emitGatewayLog({
       level: "info",
@@ -361,7 +413,7 @@ export class PersistentProcessRunner {
       clearTimeout(deadline);
       // A successful leader and closed pipes do not prove its process group exited.
       const pid = this.child.pid;
-      if (pid && signalWorkerGroup(pid, "SIGKILL")) {
+      if (process.platform !== "win32" && pid && signalWorkerGroup(pid, "SIGKILL")) {
         const until = performance.now() + 1_000;
         while (signalWorkerGroup(pid, 0)) {
           if (performance.now() >= until) throw new ProcessingAdapterError("unavailable", "timeout");
@@ -393,7 +445,9 @@ export class PersistentProcessRunner {
       else this.failures.push({ call, code, reason: classified });
     }
     // SIGKILL bounds shutdown even for callbacks that ignore termination or hold stdin.
-    if (this.child.pid) {
+    if (process.platform === "win32") {
+      killWindowsProcessTree(this.child);
+    } else if (this.child.pid) {
       try { process.kill(-this.child.pid, "SIGKILL"); }
       catch { this.child.kill("SIGKILL"); }
     } else this.child.kill("SIGKILL");
