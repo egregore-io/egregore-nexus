@@ -13,6 +13,10 @@ description = "Local-first transport daemon and CLI for routing messages into su
 name = "nexus"
 path = "src/main.rs"
 
+[[bin]]
+name = "nexus-tray"
+path = "src/bin/nexus_tray.rs"
+
 [lib]
 name = "nexus"
 path = "src/lib.rs"
@@ -73,11 +77,13 @@ url = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["event", "process"] }
+zbus = "4.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Wdk_System_Threading",
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
@@ -85,8 +91,13 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
   "Win32_System_Kernel",
+  "Win32_System_LibraryLoader",
   "Win32_System_Pipes",
+  "Win32_System_Registry",
   "Win32_System_Threading",
+  "Win32_UI_Controls",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [[bin]]
@@ -100,7 +111,7 @@ path = "../../crates/harness/codex/src/bin/fake_codex_app_server.rs"
 test-support = ["nexus-harness-codex/test-support"]
 
 [dev-dependencies]
-egregore-nexus = { version = "=0.3.7", path = ".", features = ["test-support"] }
+egregore-nexus = { version = "=0.3.8", path = ".", features = ["test-support"] }
 nexus-harness-codex = { workspace = true, features = ["test-stream"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

@@ -273,6 +273,22 @@ impl Store {
         self.migrate().await
     }
 
+    /// Returns `Some(existing_schema_marker)` only when an existing database requires a schema
+    /// upgrade before reaching the current schema; returns `None` for brand-new stores and stores
+    /// already at the current schema.
+    pub(crate) async fn schema_upgrade_needed(&self) -> Result<Option<String>, NexusError> {
+        let Some(marker) = self.schema_marker().await? else {
+            return Ok(None);
+        };
+        if marker == CURRENT_SCHEMA_NAME
+            || marker == IDENTITY_MODEL_REPORT_SCHEMA_NAME
+            || marker == TRANSPORT_SCHEMA_NAME
+        {
+            return Ok(None);
+        }
+        Ok(Some(marker))
+    }
+
     /// Bootstrap, upgrade, or validate a supported public schema.
     ///
     /// Pre-release and unknown databases are intentionally unsupported. Known public upgrades run

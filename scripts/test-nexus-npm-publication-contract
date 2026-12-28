@@ -143,8 +143,8 @@ for (const target of nativeTargets) {
     throw new Error(`${target}: platform identity/selectors drifted`);
   }
   if (manifest.scripts || manifest.dependencies || manifest.optionalDependencies
-      || JSON.stringify(manifest.files) !== JSON.stringify(["bin", "acp", "share", "integrity.json"])) {
-    throw new Error(`${target}: platform package must contain only bin, ACP adapters, runtime subsystems share, and integrity metadata`);
+      || JSON.stringify(manifest.files) !== JSON.stringify(["bin", "acp", "plugins", "share", "integrity.json"])) {
+    throw new Error(`${target}: platform package must contain only bin, ACP adapters, bundled plugins, runtime subsystems share, and integrity metadata`);
   }
 }
 

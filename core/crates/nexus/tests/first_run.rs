@@ -56,19 +56,18 @@ fn pty(home: &Path, args: &str, input: &[u8], agent: bool) -> Output {
 }
 
 #[test]
-fn interactive_bare_cli_prompts_once_and_remembers_decline() {
+fn bare_cli_shows_status_without_prompting_or_mutating_state() {
     let home = tempfile::tempdir().unwrap();
-    let output = pty(home.path(), "", b"n\n", false);
+    let output = pty(home.path(), "", b"", false);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{text}");
-    assert!(text.contains("background now and at login?"), "{text}");
-    assert!(text.contains("Webconsole:"), "{text}");
-    let choice: serde_json::Value =
-        serde_json::from_slice(&fs::read(home.path().join("nexus/first-run.json")).unwrap())
-            .unwrap();
-    assert_eq!(choice["background"], false);
-    let again = pty(home.path(), "", b"", false);
-    assert!(!String::from_utf8_lossy(&again.stdout).contains("background now and at login?"));
+    assert!(text.contains("Nexus status:"), "{text}");
+    assert!(text.contains("Daemon:"), "{text}");
+    assert!(text.contains("Gateway:"), "{text}");
+    assert!(!text.contains("background now and at login?"), "{text}");
+    assert!(!text.contains("npm install -g"), "{text}");
+    assert!(!home.path().join("nexus/first-run.json").exists());
+    assert!(!home.path().join("nexus/first-run.lock").exists());
 }
 
 #[test]
@@ -99,7 +98,7 @@ fn scripts_help_version_and_agent_terminals_do_not_prompt_or_save_choices() {
 }
 
 #[test]
-fn actual_service_failure_after_yes_does_not_remember_success() {
+fn bare_cli_never_runs_service_manager_install_even_when_stdin_has_yes() {
     let home = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join("bin")).unwrap();
     let manager = home.path().join("bin/systemctl");
@@ -111,12 +110,9 @@ fn actual_service_failure_after_yes_does_not_remember_success() {
     fs::set_permissions(&manager, fs::Permissions::from_mode(0o755)).unwrap();
     let output = pty(home.path(), "", b"yes\n", false);
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(!output.status.success());
-    assert_ne!(output.status.code(), Some(124), "{text}");
-    assert!(text.contains("background setup incomplete"), "{text}");
-    assert!(fs::read_to_string(home.path().join("service-calls"))
-        .unwrap()
-        .contains("daemon-reload"));
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Nexus status:"), "{text}");
+    assert!(!home.path().join("service-calls").exists());
     assert!(!home.path().join("nexus/first-run.json").exists());
 }
 

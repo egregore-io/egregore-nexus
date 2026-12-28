@@ -1,6 +1,8 @@
 use std::process::Command;
 
-use nexus::daemon::lifecycle::{launchd_service_plist, windows_task_registration_script};
+use nexus::daemon::lifecycle::{
+    launchd_service_plist, resolve_windows_launcher_binary, windows_task_xml,
+};
 
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -126,28 +128,39 @@ fn daemon_install_and_uninstall_are_the_canonical_service_commands() {
 }
 
 #[test]
-fn windows_install_plan_is_user_scoped_and_restarts_failures() {
-    let script = windows_task_registration_script(
-        std::path::Path::new(r"C:\Users\nexus-user\AppData\Roaming\npm\nexus.exe"),
+fn windows_install_plan_is_user_scoped_console_free_and_restarts_failures() {
+    let launcher = resolve_windows_launcher_binary(std::path::Path::new(
+        r"C:\Users\nexus-user\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus.exe",
+    ));
+    assert_eq!(
+        launcher,
+        std::path::PathBuf::from(
+            r"C:\Users\nexus-user\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe"
+        )
+    );
+    let xml = windows_task_xml(
+        &launcher,
         std::path::Path::new(r"C:\Users\nexus-user\.nexus"),
+        Some(r"DESKTOP\nexus-user"),
     );
 
-    assert!(script.contains("New-ScheduledTaskAction"));
-    assert!(script.contains(r"C:\Users\nexus-user\AppData\Roaming\npm\nexus.exe"));
-    assert!(script.contains("daemon run"));
-    assert!(script.contains("2>&1 | Out-File -LiteralPath"));
-    assert!(script.contains("daemon.log"));
-    assert!(script.contains("-Append -Encoding utf8"));
-    assert!(script.contains("exit $LASTEXITCODE"));
-    assert!(script.contains(r"C:\Users\nexus-user\.nexus"));
-    assert!(script.contains("New-ScheduledTaskTrigger -AtLogOn"));
-    assert!(script.contains("-RestartCount 999"));
+    assert!(xml.contains("<LogonTrigger>"));
+    assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+    assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+    assert!(xml.contains("<Hidden>true</Hidden>"));
+    assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
     // Task Scheduler rejects sub-minute RestartOnFailure intervals at registration.
-    assert!(script.contains("-RestartInterval (New-TimeSpan -Minutes 1)"));
-    assert!(script.contains("-RunLevel Limited"));
-    assert!(script.contains("Register-ScheduledTask"));
-    assert!(!script.contains("RunLevel Highest"));
-    assert!(!script.contains("sc.exe"));
+    assert!(xml.contains("<Interval>PT1M</Interval>"));
+    assert!(xml.contains("<Count>999</Count>"));
+    assert!(xml.contains(
+        r"<Command>C:\Users\nexus-user\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe</Command>"
+    ));
+    assert!(xml.contains(r#"--nexus-home &quot;C:\Users\nexus-user\.nexus&quot;"#));
+    assert!(!xml.contains("HighestAvailable"));
+    assert!(!xml.to_ascii_lowercase().contains("powershell"));
+    assert!(!xml.to_ascii_lowercase().contains(".vbs"));
+    assert!(!xml.contains("daemon-task.ps1"));
+    assert!(!xml.contains("sc.exe"));
 }
 
 #[test]

@@ -1511,18 +1511,41 @@ impl Supervisor for WindowsTaskSupervisor {
     }
 
     fn install(&self) -> Result<(), LifecycleError> {
-        CommandSpec::new_owned(
-            "powershell.exe",
+        let launcher = resolve_windows_launcher_binary(&self.binary);
+        if !launcher.is_file() {
+            return Err(LifecycleError::Command(format!(
+                "missing console-free Windows service launcher at {}",
+                launcher.display()
+            )));
+        }
+        ensure_nexus_home_dir(&self.paths.home)?;
+        let xml_path = self
+            .paths
+            .home
+            .join(format!("daemon-task.{}.xml", std::process::id()));
+        let xml = windows_task_xml(
+            &launcher,
+            &self.paths.home,
+            current_windows_user().as_deref(),
+        );
+        fs::write(&xml_path, encode_utf16le_with_bom(&xml))?;
+        let install_res = CommandSpec::new_owned(
+            "schtasks.exe",
             vec![
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-ExecutionPolicy".into(),
-                "Bypass".into(),
-                "-Command".into(),
-                windows_task_registration_script(&self.binary, &self.paths.home),
+                "/Create".into(),
+                "/TN".into(),
+                WINDOWS_TASK_NAME.into(),
+                "/XML".into(),
+                xml_path.display().to_string(),
+                "/F".into(),
             ],
         )
-        .run_checked_with_timeout(WINDOWS_TASK_INSTALL_TIMEOUT)
+        .run_checked_with_timeout(WINDOWS_TASK_INSTALL_TIMEOUT);
+        let _ = fs::remove_file(&xml_path);
+        install_res?;
+        // Clean up obsolete PowerShell wrapper left by earlier releases.
+        let _ = fs::remove_file(self.paths.home.join("daemon-task.ps1"));
+        Ok(())
     }
 
     fn uninstall(&self) -> Result<(), LifecycleError> {
@@ -2728,49 +2751,140 @@ fn service_path_fallbacks(platform: ServicePathPlatform) -> Vec<PathBuf> {
     entries
 }
 
-/// Build the per-user Windows Task Scheduler registration script.
-///
-/// The task owns a small PowerShell wrapper so a non-default `NEXUS_HOME` survives logon and the
-/// scheduler can observe the foreground daemon's exit status for restart-on-failure.
+/// Resolve the sibling console-free `nexus-tray.exe` next to `nexus.exe`.
 #[doc(hidden)]
-pub fn windows_task_registration_script(binary: &Path, nexus_home: &Path) -> String {
-    let service_path = service_execution_path(binary, ServicePathPlatform::Windows);
-    windows_task_registration_script_with_path(binary, nexus_home, &service_path)
+pub fn resolve_windows_launcher_binary(binary: &Path) -> PathBuf {
+    // Handle Windows-style backslash paths cleanly even when tested on Linux.
+    let raw = binary.to_string_lossy();
+    if let Some(idx) = raw.rfind(['\\', '/']) {
+        let sep = &raw[idx..=idx];
+        return PathBuf::from(format!("{}{}nexus-tray.exe", &raw[..idx], sep));
+    }
+    PathBuf::from("nexus-tray.exe")
 }
 
-fn windows_task_registration_script_with_path(
-    binary: &Path,
+/// Build the per-user Windows Task Scheduler XML definition targeting `nexus-tray.exe`.
+///
+/// Uses a native `windows_subsystem = "windows"` launcher rather than PowerShell or VBS so logon
+/// never flashes a console window, requires no administrator rights (`LeastPrivilege`), and keeps
+/// non-default `NEXUS_HOME` pinned in `--nexus-home`.
+#[doc(hidden)]
+pub fn windows_task_xml(
+    launcher_binary: &Path,
     nexus_home: &Path,
-    service_path: &str,
+    user_id: Option<&str>,
 ) -> String {
-    let wrapper_path =
-        powershell_single_quote(&nexus_home.join("daemon-task.ps1").display().to_string());
-    let log_path = powershell_single_quote(&nexus_home.join("daemon.log").display().to_string());
-    let binary = powershell_single_quote(&binary.display().to_string());
-    let nexus_home = powershell_single_quote(&nexus_home.display().to_string());
-    let service_path = powershell_single_quote(service_path);
+    let command = escape_xml_text(&launcher_binary.display().to_string());
+    let home_arg = windows_task_quote_arg(&nexus_home.display().to_string());
+    let arguments = escape_xml_text(&format!("--nexus-home {home_arg}"));
+    let working_dir = launcher_binary
+        .to_string_lossy()
+        .rfind(['\\', '/'])
+        .map(|idx| escape_xml_text(&launcher_binary.to_string_lossy()[..idx]));
+    let user_xml = user_id
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("      <UserId>{}</UserId>\n", escape_xml_text(v)))
+        .unwrap_or_default();
+    let working_dir_xml = working_dir
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("      <WorkingDirectory>{v}</WorkingDirectory>\n"))
+        .unwrap_or_default();
+
     format!(
-        "$ErrorActionPreference = 'Stop'\n\
-$wrapperPath = '{wrapper_path}'\n\
-$wrapper = @'\n\
-$env:NEXUS_HOME = '{nexus_home}'\n\
-$env:Path = '{service_path}'\n\
-& '{binary}' daemon run 2>&1 | Out-File -LiteralPath '{log_path}' -Append -Encoding utf8\n\
-exit $LASTEXITCODE\n\
-'@\n\
-Set-Content -LiteralPath $wrapperPath -Value $wrapper -Encoding UTF8\n\
-$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name\n\
-$actionArgs = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $wrapperPath + '\"'\n\
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $actionArgs\n\
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity\n\
-$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)\n\
-$principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited\n\
-Register-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>Egregore Nexus per-user background service</Description>\r\n\
+  </RegistrationInfo>\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+{user_xml}\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+{user_xml}\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <IdleSettings>\r\n\
+      <StopOnIdleEnd>false</StopOnIdleEnd>\r\n\
+      <RestartOnIdle>false</RestartOnIdle>\r\n\
+    </IdleSettings>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>true</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>7</Priority>\r\n\
+    <RestartOnFailure>\r\n\
+      <Interval>PT1M</Interval>\r\n\
+      <Count>999</Count>\r\n\
+    </RestartOnFailure>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{command}</Command>\r\n\
+      <Arguments>{arguments}</Arguments>\r\n\
+{working_dir_xml}\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
     )
 }
 
-fn powershell_single_quote(value: &str) -> String {
-    value.replace('\'', "''")
+fn windows_task_quote_arg(value: &str) -> String {
+    let trimmed = value.trim_end_matches('\\');
+    format!("\"{}\"", trimmed.replace('"', "\\\""))
+}
+
+#[cfg(target_os = "windows")]
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn current_windows_user() -> Option<String> {
+    if let Ok(out) = CommandSpec::new("whoami.exe", std::iter::empty::<&str>()).run_capture() {
+        if out.success {
+            let trimmed = out.stdout.lines().next().unwrap_or("").trim().to_string();
+            if !trimmed.is_empty() && !trimmed.to_ascii_uppercase().starts_with("WORKGROUP\\") {
+                return Some(trimmed);
+            }
+        }
+    }
+    let user = env::var("USERNAME").ok()?.trim().to_string();
+    if user.is_empty() {
+        return None;
+    }
+    if let Ok(domain) = env::var("USERDOMAIN") {
+        let domain = domain.trim();
+        if !domain.is_empty() && !domain.eq_ignore_ascii_case("WORKGROUP") {
+            return Some(format!("{domain}\\{user}"));
+        }
+    }
+    match env::var("COMPUTERNAME") {
+        Ok(computer) if !computer.trim().is_empty() => {
+            Some(format!("{}\\{}", computer.trim(), user))
+        }
+        _ => Some(user),
+    }
 }
 
 #[cfg(target_os = "linux")]

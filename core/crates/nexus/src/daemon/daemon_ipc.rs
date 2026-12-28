@@ -3170,6 +3170,14 @@ async fn handle_query(
     if method == "local.daemon.storeStatus" {
         return handle_local_daemon_status_query(state, request_id, caller).await;
     }
+    if method == "local.daemon.gatewayStatus" {
+        let snapshot = state
+            .gateway_supervisor_status
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        return DaemonIpcResponse::success(request_id, serde_json::json!(snapshot));
+    }
     if matches!(
         method.as_str(),
         "local.gateway.deliveryMode.show" | "local.gateway.deliveryMode.set"
@@ -6857,6 +6865,7 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "jobs.runs"
             | "daemon.memory"
             | "local.daemon.storeStatus"
+            | "local.daemon.gatewayStatus"
             | "local.settings.agentMemory.getAgent"
             | "history"
             | "read"

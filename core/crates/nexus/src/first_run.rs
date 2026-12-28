@@ -2,31 +2,10 @@
 
 use async_trait::async_trait;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::{
-    daemon::lifecycle, gateway_lifecycle, gateway_service, pact_memory_service,
-    webconsole_lifecycle, webconsole_service,
-};
-
-fn mcp_hub_plugin_status_installed() -> bool {
-    let home = lifecycle::nexus_home();
-    let Some(bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
-        &home,
-        crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
-    ) else {
-        return false;
-    };
-    std::process::Command::new(bin)
-        .args(["--json", "status"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
-        .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
-        .unwrap_or(false)
-}
+use crate::{daemon::lifecycle, gateway_lifecycle};
 
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)]
@@ -100,39 +79,80 @@ pub fn should_prompt(args: &[String], terminal: bool, operator: bool, ci: bool) 
             ))
 }
 
-/// Offer setup only for an eligible, interactive operator. No package installation occurs here.
+/// Plain `nexus` with no arguments never prompts to install background services; it prints the
+/// current daemon and Gateway state and exits cleanly.
 pub async fn maybe_setup(args: &[String]) -> Result<bool, String> {
-    let terminal =
-        io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal();
-    if !should_prompt(
-        args,
-        terminal,
-        lifecycle::ensure_operator_supervision().is_ok(),
-        setup_disabled(),
-    ) {
-        return Ok(false);
-    }
-    #[cfg(target_os = "linux")]
-    if !linux_user_services_available().await {
+    if !args.is_empty() {
         return Ok(false);
     }
     let home = lifecycle::nexus_home();
-    if !lifecycle::is_default_nexus_home(&home) {
-        return Ok(false);
-    }
-    let Some(decision) = Decision::acquire(&home)? else {
-        return Ok(false);
+    let daemon_running = probe_daemon_running(&home).await;
+    let service_registered = lifecycle::service_installed();
+    let gateway_label = match gateway_lifecycle::gateway_status() {
+        Ok(report) => match report.runtime {
+            gateway_lifecycle::GatewayRuntimeStatus::Live { pid, ref url } => {
+                format!("running (pid {pid}, {url})")
+            }
+            gateway_lifecycle::GatewayRuntimeStatus::Degraded { ref reason } => {
+                format!("degraded ({reason})")
+            }
+            gateway_lifecycle::GatewayRuntimeStatus::Stale { .. } => "not running (stale)".into(),
+            gateway_lifecycle::GatewayRuntimeStatus::Down => "not running".into(),
+        },
+        Err(_) => "not running".into(),
     };
-    if decision.remembered()? {
-        return Ok(false);
-    }
-    let mut backend = SystemSetup { decision };
-    run_setup(&mut backend).await.map_err(|cause| format!(
-        "background setup incomplete: {cause}. Earlier services may already be running; no completed choice was saved."
-    ))?;
+
+    println!("Nexus status:");
+    println!(
+        "  Daemon: {} (service registered: {})",
+        if daemon_running {
+            "running"
+        } else {
+            "not running"
+        },
+        if service_registered { "yes" } else { "no" }
+    );
+    println!("  Gateway: {gateway_label}");
+    println!("  Home: {}", home.display());
+    println!("Run `nexus --help` for commands.");
     Ok(true)
 }
 
+async fn probe_daemon_running(home: &Path) -> bool {
+    let endpoint = home.join("daemon-ipc-endpoint.json");
+    if !endpoint.is_file() {
+        return false;
+    }
+    let req = nexus_contracts::DaemonIpcRequest {
+        version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+        token: String::new(),
+        request_id: format!("status-{}", uuid::Uuid::new_v4()),
+        caller: Some(nexus_contracts::DaemonIpcCaller {
+            name: Some("operator".into()),
+            project: "default".into(),
+            session_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+            runtime_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
+            agent_id: None,
+            client_key: None,
+            kind: nexus_contracts::Kind::Human,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: nexus_contracts::Tier::Admin,
+            device_authority: None,
+        }),
+        call: nexus_contracts::DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: serde_json::json!({}),
+        },
+    };
+    crate::daemon::daemon_ipc::call_daemon_ipc(home, req, std::time::Duration::from_millis(800))
+        .await
+        .map(|resp| resp.error.is_none())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
 fn setup_disabled() -> bool {
     ["CI", "NEXUS_NO_SETUP", "NEXUS_NO_AUTOSTART"]
         .iter()
@@ -278,164 +298,5 @@ impl Decision {
             let _ = fs::remove_file(&path);
         }
         result.map_err(|e| e.to_string())
-    }
-}
-
-struct SystemSetup {
-    decision: Decision,
-}
-
-#[async_trait(?Send)]
-impl SetupBackend for SystemSetup {
-    fn components(&mut self) -> Components {
-        let nexus_home = lifecycle::nexus_home();
-        let memory_plugin_ready =
-            crate::cli::plugin_registry::is_memory_mcp_plugin_enabled_and_migrated(&nexus_home);
-        Components {
-            mcp_hub: true,
-            pact_memory: !memory_plugin_ready
-                && pact_memory_service::resolve_binary(None).is_some(),
-            gateway: gateway_lifecycle::resolve_installed_gateway().is_ok(),
-            webconsole: webconsole_lifecycle::resolve_installed_webconsole().is_ok(),
-        }
-    }
-
-    fn ask(&mut self, components: Components) -> Result<bool, String> {
-        eprintln!("Nexus first run — installed components:");
-        eprintln!(
-            "  Daemon: installed; service registered: {}",
-            lifecycle::service_installed()
-        );
-        eprintln!(
-            "  MCP Hub: installed; service registered: {}",
-            mcp_hub_plugin_status_installed()
-        );
-        eprintln!(
-            "  PACT Memory: {}; service registered: {}",
-            if components.pact_memory {
-                "installed"
-            } else {
-                "not found"
-            },
-            pact_memory_service::installed()
-        );
-        eprintln!(
-            "  Gateway: {}; service registered: {}",
-            if components.gateway {
-                "installed"
-            } else {
-                "not found"
-            },
-            gateway_service::gateway_service_status()
-                .map(|s| s.installed)
-                .unwrap_or(false)
-        );
-        eprintln!(
-            "  Webconsole: {}; service registered: {}",
-            if components.webconsole {
-                "installed"
-            } else {
-                "not found"
-            },
-            webconsole_service::installed()
-        );
-        if !components.gateway || !components.webconsole {
-            eprintln!("For the complete stack: npm install -g @egregore/nexus (nothing will be downloaded by setup).");
-        }
-        eprintln!("This enables per-user services at login. Existing services may restart; no browser tab will open.");
-        eprint!("Run installed Nexus components in the background now and at login? [y/N] ");
-        io::stderr().flush().map_err(|e| e.to_string())?;
-        let mut answer = String::new();
-        if io::stdin()
-            .read_line(&mut answer)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            return Err("input closed before a choice was made".into());
-        }
-        Ok(matches!(
-            answer.trim().to_ascii_lowercase().as_str(),
-            "y" | "yes"
-        ))
-    }
-
-    async fn daemon(&mut self) -> Result<(), String> {
-        lifecycle::install_service_only()
-            .await
-            .map_err(|e| e.to_string())
-    }
-    async fn mcp_hub(&mut self) -> Result<(), String> {
-        let home = lifecycle::nexus_home();
-        let Some(bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
-            &home,
-            crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
-        ) else {
-            return Ok(());
-        };
-        let status_out = tokio::process::Command::new(&bin)
-            .args(["--json", "status"])
-            .output()
-            .await
-            .map_err(|e| format!("failed checking MCP hub plugin status: {e}"))?;
-        if status_out.status.success() {
-            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&status_out.stdout) {
-                if doc.get("installed").and_then(|v| v.as_bool()) == Some(true)
-                    && doc.get("ready").and_then(|v| v.as_bool()) == Some(true)
-                {
-                    return Ok(());
-                }
-            }
-        }
-        let install_out = tokio::process::Command::new(&bin)
-            .arg("install")
-            .output()
-            .await
-            .map_err(|e| format!("failed installing MCP hub plugin service: {e}"))?;
-        if !install_out.status.success() {
-            return Err(format!(
-                "MCP hub plugin service install failed: {}",
-                String::from_utf8_lossy(&install_out.stderr).trim()
-            ));
-        }
-        Ok(())
-    }
-    async fn pact_memory(&mut self) -> Result<(), String> {
-        let nexus_home = lifecycle::nexus_home();
-        if crate::cli::plugin_registry::is_memory_mcp_plugin_enabled_and_migrated(&nexus_home) {
-            if pact_memory_service::installed_for_home(&nexus_home) {
-                pact_memory_service::retire_for_home(&nexus_home)?;
-            }
-            return Ok(());
-        }
-        pact_memory_service::install(pact_memory_service::PactMemoryServiceInstallOptions::default())
-            .await
-            .map(|_| ())
-    }
-    async fn gateway(&mut self) -> Result<(), String> {
-        if !gateway_service::gateway_service_status()
-            .map(|s| s.installed)
-            .unwrap_or(false)
-        {
-            gateway_lifecycle::stop_gateway(false).map_err(|e| e.to_string())?;
-        }
-        gateway_service::install_gateway_service()
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    async fn webconsole(&mut self) -> Result<(), String> {
-        webconsole_service::install().await
-    }
-    fn remember(&mut self, accepted: bool) -> Result<(), String> {
-        self.decision.remember(accepted)?;
-        eprintln!(
-            "{}",
-            if accepted {
-                "Nexus background services enabled and running."
-            } else {
-                "Background startup declined. You can enable services later with nexus daemon/gateway/webconsole install."
-            }
-        );
-        Ok(())
     }
 }

@@ -294,6 +294,23 @@ impl DaemonStore {
         let identity = Arc::new(
             Store::open_with_profile(identity_path, None, StoreOpenProfile::Persistent).await?,
         );
+        if let crate::StoreLocation::LocalPath(ref file_path) =
+            crate::StoreLocation::parse(identity_path)
+        {
+            if let Ok(Some(old_marker)) = identity.schema_upgrade_needed().await {
+                if let Err(err) =
+                    crate::backup::backup_database_before_migration(Path::new(file_path), &old_marker)
+                {
+                    tracing::warn!(
+                        target: "nexus_store::backup",
+                        path = %file_path,
+                        from_schema = %old_marker,
+                        error = %err,
+                        "pre-migration database backup failed; proceeding with migration"
+                    );
+                }
+            }
+        }
         identity.migrate().await?;
         // Replace destructive unknown-table pruning with explicit core-authority cleanup:
         // drop only known misplaced transport/gateway tables, NEVER plugin-prefixed tables!

@@ -574,6 +574,10 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
         }
     };
     let (proxy_supervisor, ()) = tokio::join!(proxy_boot_fut, plugin_reconcile_fut);
+    let gateway_supervisor = nexus::daemon::gateway_supervisor::spawn_gateway_supervisor(
+        lifecycle_paths.home.clone(),
+        state.gateway_supervisor_status.clone(),
+    );
     // T-1923 Slice 3: trigger idempotent one-time MCP Hub grant migration (`AllowLocal -> explicit
     // local * Allow + DenyAll in Log-Only mode`) asynchronously without blocking daemon startup.
     {
@@ -666,6 +670,12 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
         transports,
         "nexus daemon transport teardown attempts complete"
     );
+    if let Some(gateway_supervisor) = gateway_supervisor {
+        let gw_budget = remaining_until(shutdown_deadline)
+            .saturating_sub(Duration::from_millis(450))
+            .min(Duration::from_millis(500));
+        gateway_supervisor.shutdown_with_budget(gw_budget).await;
+    }
     if let Some(proxy_supervisor) = proxy_supervisor {
         let proxy_budget = remaining_until(shutdown_deadline)
             .saturating_sub(Duration::from_millis(450))

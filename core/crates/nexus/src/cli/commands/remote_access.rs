@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use clap::{Args, Subcommand};
 use nexus_common::resolve_nexus_home;
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::cli::commands::device::{
     discover_local_admin_gateway, render_result, str_or, LocalAdminCliError,
@@ -73,9 +74,6 @@ pub(crate) async fn run_with(
         RemoteAccessCmd::Enable(args) => {
             let mut body = serde_json::Map::new();
             body.insert("enabled".into(), Value::Bool(true));
-            if let Some(mode) = args.carrier_mode {
-                body.insert("carrierMode".into(), Value::String(mode));
-            }
             if let Some(url) = args.public_url.as_deref().map(str::trim) {
                 if url.is_empty() {
                     return Err(LocalAdminCliError::Usage(
@@ -84,14 +82,78 @@ pub(crate) async fn run_with(
                 }
                 body.insert("publicUrl".into(), Value::String(url.to_string()));
             }
-            if let Some(url) = args.relay_url.as_deref().map(str::trim) {
-                if url.is_empty() {
+            let explicit_relay_url = match args.relay_url.as_deref().map(str::trim) {
+                Some("") => {
                     return Err(LocalAdminCliError::Usage(
                         "--relay-url cannot be empty".into(),
                     ));
                 }
-                body.insert("relayUrl".into(), Value::String(url.to_string()));
+                Some(url) => Some(url.to_string()),
+                None => None,
+            };
+
+            let current = if args.carrier_mode.is_none()
+                || (args.carrier_mode.as_deref() == Some("relay") && explicit_relay_url.is_none())
+            {
+                Some(
+                    client
+                        .get_local_admin_json(REMOTE_ACCESS_SETTINGS_PATH)
+                        .await
+                        .map_err(LocalAdminCliError::Http)?,
+                )
+            } else {
+                None
+            };
+            let effective_mode = args
+                .carrier_mode
+                .as_deref()
+                .or_else(|| {
+                    current
+                        .as_ref()
+                        .and_then(|v| v.get("carrierMode"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("none");
+            let use_relay = effective_mode == "relay";
+            if use_relay {
+                let raw_relay_url = explicit_relay_url
+                    .as_deref()
+                    .or_else(|| {
+                        current
+                            .as_ref()
+                            .and_then(|v| v.get("relayUrl"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        current
+                            .as_ref()
+                            .and_then(|v| v.get("defaultRelayUrl"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .ok_or_else(|| {
+                        LocalAdminCliError::Usage(
+                            "relayUrl is required when carrierMode is relay".into(),
+                        )
+                    })?;
+                let (validated_url, display_host) = validate_relay_url(raw_relay_url)?;
+                eprintln!("{}", relay_traffic_notice(&display_host));
+                body.insert("carrierMode".into(), Value::String("relay".into()));
+                body.insert("relayUrl".into(), Value::String(validated_url));
+                body.insert("relayConsentAccepted".into(), Value::Bool(true));
+            } else {
+                if let Some(mode) = args.carrier_mode {
+                    body.insert("carrierMode".into(), Value::String(mode));
+                }
+                if let Some(url) = explicit_relay_url {
+                    let (validated_url, _) = validate_relay_url(&url)?;
+                    body.insert("relayUrl".into(), Value::String(validated_url));
+                }
             }
+
             let data = client
                 .put_local_admin_json(REMOTE_ACCESS_SETTINGS_PATH, &Value::Object(body))
                 .await
@@ -111,6 +173,52 @@ pub(crate) async fn run_with(
             Ok((data, human))
         }
     }
+}
+
+fn validate_relay_url(raw: &str) -> Result<(String, String), LocalAdminCliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(LocalAdminCliError::Usage("relay URL cannot be empty".into()));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(LocalAdminCliError::Usage(
+            "relay URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| LocalAdminCliError::Usage("invalid relay URL".into()))?;
+    match parsed.scheme() {
+        "http" | "https" | "ws" | "wss" => {}
+        _ => {
+            return Err(LocalAdminCliError::Usage(
+                "relay URL scheme must be http, https, ws, or wss".into(),
+            ));
+        }
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(LocalAdminCliError::Usage(
+            "relay URL must not include credentials".into(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(LocalAdminCliError::Usage(
+            "relay URL must include a host".into(),
+        ));
+    };
+    let display_host = match parsed.port_or_known_default() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    Ok((trimmed.to_string(), display_host))
+}
+
+fn relay_traffic_notice(display_host: &str) -> String {
+    format!(
+        "Notice: remote device traffic passes through the relay ({display_host}). \
+         In blind TLS mode the relay forwards encrypted TLS without decrypting content; \
+         traffic totals are counted, not stored. \
+         Switch it off anytime with `nexus remote-access disable`."
+    )
 }
 
 fn format_remote_access_state(res: &Value, banner: Option<&str>) -> String {
@@ -175,6 +283,7 @@ mod tests {
         carrier_mode: String,
         public_url: Option<String>,
         relay_url: Option<String>,
+        default_relay_url: Option<String>,
         policy_revision: i64,
         requests: Vec<(String, String, Option<Value>, bool)>,
         next_error: Option<(StatusCode, &'static str, &'static str)>,
@@ -210,6 +319,7 @@ mod tests {
                             "carrierMode": guard.carrier_mode,
                             "publicUrl": guard.public_url,
                             "relayUrl": guard.relay_url,
+                            "defaultRelayUrl": guard.default_relay_url,
                             "policyRevision": guard.policy_revision,
                             "updatedAt": 1765110511000i64,
                             "nodeId": "node_aaaaaaaa",
@@ -378,5 +488,169 @@ mod tests {
         );
         assert_eq!(reqs[2].0, "PUT");
         assert_eq!(reqs[2].2, Some(json!({ "enabled": false })));
+    }
+
+    #[tokio::test]
+    async fn remote_access_enable_in_relay_mode_resolves_binds_and_validates_target() {
+        let (normalized, host) =
+            validate_relay_url("https://relay.example.test:8443/path?x=1").unwrap();
+        assert_eq!(normalized, "https://relay.example.test:8443/path?x=1");
+        assert_eq!(host, "relay.example.test:8443");
+        assert_eq!(
+            validate_relay_url("https://relay.example.test").unwrap().1,
+            "relay.example.test:443"
+        );
+        assert_eq!(
+            validate_relay_url("https://relay.example.test:443").unwrap().1,
+            "relay.example.test:443"
+        );
+        assert_eq!(
+            validate_relay_url("http://relay.example.test").unwrap().1,
+            "relay.example.test:80"
+        );
+        assert_eq!(
+            validate_relay_url("wss://relay.example.test").unwrap().1,
+            "relay.example.test:443"
+        );
+        assert_eq!(
+            validate_relay_url("ws://relay.example.test").unwrap().1,
+            "relay.example.test:80"
+        );
+        assert!(validate_relay_url("ftp://relay.example.test").is_err());
+        assert!(validate_relay_url("https://user:pass@relay.example.test").is_err());
+        assert!(validate_relay_url("https://relay.example.test/\nInjected").is_err());
+
+        let notice = relay_traffic_notice(&host);
+        assert!(notice.contains("relay.example.test:8443"));
+        assert!(!notice.contains("/path"));
+        assert!(!notice.contains("?x=1"));
+        assert!(notice.contains("blind TLS"));
+        assert!(notice.contains("nexus remote-access disable"));
+
+        let dir = TempDir::new().unwrap();
+        let (url, state, _server) = spawn_mock_remote_access_gateway().await;
+        {
+            let mut guard = state.lock().unwrap();
+            guard.carrier_mode = "relay".into();
+            guard.relay_url = None;
+            guard.default_relay_url = Some("https://default-relay.example.test".into());
+        }
+        std::fs::write(
+            dir.path().join("gateway.json"),
+            serde_json::to_string(&json!({ "url": url })).unwrap(),
+        )
+        .unwrap();
+
+        // Inherited enable with relayUrl=null resolves defaultRelayUrl and binds PUT explicitly.
+        let (data, _) = run_with(
+            dir.path(),
+            RemoteAccessCmd::Enable(RemoteAccessEnableArgs {
+                carrier_mode: None,
+                public_url: None,
+                relay_url: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(data.get("enabled").and_then(Value::as_bool), Some(true));
+
+        // Direct -> explicit relay resolves defaultRelayUrl when relayUrl is null and binds PUT.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.enabled = false;
+            guard.carrier_mode = "direct".into();
+            guard.relay_url = None;
+            guard.default_relay_url = Some("https://default-relay.example.test".into());
+        }
+        let _ = run_with(
+            dir.path(),
+            RemoteAccessCmd::Enable(RemoteAccessEnableArgs {
+                carrier_mode: Some("relay".into()),
+                public_url: None,
+                relay_url: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Explicit --relay-url overrides saved/default relay settings and binds PUT to that URL.
+        let _ = run_with(
+            dir.path(),
+            RemoteAccessCmd::Enable(RemoteAccessEnableArgs {
+                carrier_mode: Some("relay".into()),
+                public_url: None,
+                relay_url: Some("https://other-relay.example.test".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Invalid explicit --relay-url fails closed without issuing a PUT.
+        let before = state.lock().unwrap().requests.len();
+        assert!(run_with(
+            dir.path(),
+            RemoteAccessCmd::Enable(RemoteAccessEnableArgs {
+                carrier_mode: Some("relay".into()),
+                public_url: None,
+                relay_url: Some("https://user:secret@bad.example.test".into()),
+            }),
+        )
+        .await
+        .is_err());
+        assert_eq!(state.lock().unwrap().requests.len(), before);
+
+        // Missing both relayUrl and defaultRelayUrl fails closed without issuing a PUT.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.carrier_mode = "relay".into();
+            guard.relay_url = None;
+            guard.default_relay_url = None;
+        }
+        let before_missing = state.lock().unwrap().requests.len();
+        assert!(run_with(
+            dir.path(),
+            RemoteAccessCmd::Enable(RemoteAccessEnableArgs {
+                carrier_mode: None,
+                public_url: None,
+                relay_url: None,
+            }),
+        )
+        .await
+        .is_err());
+        assert_eq!(state.lock().unwrap().requests.len(), before_missing + 1); // GET only, no PUT
+
+        let reqs = state.lock().unwrap().requests.clone();
+        assert_eq!(reqs[0].0, "GET");
+        assert_eq!(reqs[1].0, "PUT");
+        assert_eq!(
+            reqs[1].2,
+            Some(json!({
+                "enabled": true,
+                "carrierMode": "relay",
+                "relayUrl": "https://default-relay.example.test",
+                "relayConsentAccepted": true
+            }))
+        );
+        assert_eq!(reqs[2].0, "GET");
+        assert_eq!(reqs[3].0, "PUT");
+        assert_eq!(
+            reqs[3].2,
+            Some(json!({
+                "enabled": true,
+                "carrierMode": "relay",
+                "relayUrl": "https://default-relay.example.test",
+                "relayConsentAccepted": true
+            }))
+        );
+        assert_eq!(reqs[4].0, "PUT");
+        assert_eq!(
+            reqs[4].2,
+            Some(json!({
+                "enabled": true,
+                "carrierMode": "relay",
+                "relayUrl": "https://other-relay.example.test",
+                "relayConsentAccepted": true
+            }))
+        );
     }
 }

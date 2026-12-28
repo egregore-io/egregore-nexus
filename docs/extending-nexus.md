@@ -63,7 +63,7 @@ the coordination lives in an agent — the shape the no-orchestrator design want
 
 The wake policy is absolute about pause: **`Paused → Hold`, unconditionally** — even a
 human's message holds ("a human resumes, they do not punch through"). Held mail stays
-`pending` and re-drives on resume only while the delivery TTL (30 minutes by default) has not
+`pending` and re-drives on resume only while the delivery TTL (24 hours by default, `DELIVERY_TIMEOUT_TTL_MS` in `core/crates/nexus-store/src/repos/inbox.rs`) has not
 expired; expired mail settles to a terminal error and needs an explicit requeue.
 
 1. The target sits `paused` by default (`nexus status paused` — pause/resume is the
@@ -90,7 +90,7 @@ signatures are rejected.
 ### Recipe 4 — custom monitor / dashboard
 
 Subscribe the events lane with `afterSeq` cursors per topic. Message topics (`sys.thread.*`,
-`sys.dm.*`) resume from persisted rows. Tool-call topics use a ring of 256 by default;
+`sys.dm.*`) resume from persisted rows. Tool-call topics use a ring of 256 by default (`DEFAULT_TOOL_CALL_EVENT_RING_CAP` in `core/crates/nexus/src/daemon/services/tool_call_events.rs`);
 `subscribe.gap` means your cursor predates that ring. For current presence, subscribe
 to `sys.agent.status` from cursor zero. This is latest-value state, not a history of
 transitions. Older clients subscribing to `sys.fleet.status` receive a compatibility

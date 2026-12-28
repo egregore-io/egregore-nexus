@@ -153,7 +153,7 @@ for target in native_targets:
         failures.append(f"{relative}: native package cannot depend on install hooks or npm dependencies")
     if manifest.get("private") or manifest.get("publishConfig", {}).get("access") != "public":
         failures.append(f"{relative}: platform package must be explicitly public")
-    if manifest.get("license") != "Apache-2.0" or manifest.get("files") != ["bin/nexus.exe" if platform == "win32" else "bin/nexus", "acp", "integrity.json"]:
+    if manifest.get("license") != "Apache-2.0" or manifest.get("files") != ["bin", "acp", "plugins", "share", "integrity.json"]:
         failures.append(f"{relative}: platform package file/license contract drift")
 
 gateway_manifest = json.loads((root / "gateway/package.json").read_text(encoding="utf-8"))

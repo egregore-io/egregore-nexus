@@ -271,16 +271,17 @@ fn launchd_plist_pins_and_xml_escapes_the_service_path() {
 }
 
 #[test]
-fn windows_wrapper_pins_and_powershell_escapes_the_service_path() {
-    let script = windows_task_registration_script_with_path(
-        Path::new(r"C:\Tools\nexus.exe"),
-        Path::new(r"C:\Users\e\.nexus"),
-        r"C:\Users\e\AppData\Roaming\npm;C:\Program Files\Tool's Bin",
+fn windows_task_xml_escapes_special_characters_and_omits_shell_wrappers() {
+    let xml = windows_task_xml(
+        Path::new(r"C:\Users\A&B\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe"),
+        Path::new(r"C:\Users\A&B\.nexus"),
+        Some(r"DOM\A&B"),
     );
 
-    assert!(script.contains(
-        "$env:Path = 'C:\\Users\\e\\AppData\\Roaming\\npm;C:\\Program Files\\Tool''s Bin'"
-    ));
+    assert!(xml.contains("A&amp;B"));
+    assert!(xml.contains("nexus-tray.exe"));
+    assert!(!xml.to_ascii_lowercase().contains("powershell"));
+    assert!(!xml.to_ascii_lowercase().contains("wscript"));
 }
 
 #[cfg(target_os = "linux")]

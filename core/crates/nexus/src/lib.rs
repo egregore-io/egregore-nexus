@@ -21,12 +21,15 @@ pub mod gateway_service;
 pub mod harness_registry;
 pub mod initial_prompt;
 pub(crate) mod lifecycle_process;
+#[cfg(target_os = "linux")]
+pub mod linux_tray;
 pub(crate) mod local_operator;
 pub mod names;
 pub mod operator_provenance;
 pub mod pact_memory_service;
 pub mod spawn_spec;
 pub mod service_upgrade;
+pub mod tray_model;
 pub mod update;
 pub mod webconsole_lifecycle;
 pub mod webconsole_service;

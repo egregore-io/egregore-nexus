@@ -559,6 +559,9 @@ pub struct AppState {
     message_listeners: Arc<crate::daemon::plugin_hooks::MessageListeners>,
     /// Single core event hub feeding unified `live.subscribe` streams beside the Gateway.
     pub core_events: Arc<crate::daemon::core_events::CoreEventHub>,
+    /// Live status snapshot of the daemon-supervised Gateway child (when enabled).
+    pub gateway_supervisor_status:
+        Arc<std::sync::RwLock<crate::daemon::gateway_supervisor::GatewaySupervisorSnapshot>>,
     /// The plugins notified when a message delivery settles.
     settled_listeners: Arc<crate::daemon::plugin_hooks::MessageListeners>,
     /// Per-boot local-operator Ed25519 proof service for `bridge.connect` and `live.command`.
@@ -840,6 +843,9 @@ impl AppState {
             pre_send_hooks: None,
             message_listeners: Arc::default(),
             core_events,
+            gateway_supervisor_status: Arc::new(std::sync::RwLock::new(
+                crate::daemon::gateway_supervisor::GatewaySupervisorSnapshot::default(),
+            )),
             settled_listeners: Arc::default(),
             operator_proofs,
             account_logins,

@@ -35,6 +35,7 @@ pub mod gateway_hook_bridge;
 pub mod handle_binding;
 pub mod gateway_projection_backlog;
 pub mod gateway_stream_socket;
+pub mod gateway_supervisor;
 pub mod projection_state_resync;
 pub mod harness_launch;
 pub mod headed_acp;
