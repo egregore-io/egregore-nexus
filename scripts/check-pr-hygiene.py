@@ -22,7 +22,7 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Sequence
 
 # Generic placeholder usernames allowed in documentation/test examples.
@@ -86,6 +86,28 @@ _PRIVATE_ADDRESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _CO_AUTHORED_RE = re.compile(r"(?im)^\s*co-authored-by\s*:")
 _HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_TRACKER_REF_RE = re.compile(r"\bT-(\d{2,5})\b")
+_TRACKER_SLUG_RE = re.compile(r"(?<![A-Za-z0-9])t-?\d{3,5}(?![A-Za-z0-9])", re.IGNORECASE)
+_TEST_FILE_NAME_RE = re.compile(
+    r"(?:^test_|\.(?:test|spec)\.[A-Za-z0-9]+$|_test\.[A-Za-z0-9]+$)",
+    re.IGNORECASE,
+)
+_TEST_DIR_SEGMENTS = frozenset({"tests", "__tests__"})
+
+
+def is_test_path(path_str: str) -> bool:
+    if not path_str:
+        return False
+    parts = PurePosixPath(path_str.replace("\\", "/")).parts
+    if not parts:
+        return False
+    if any(seg.lower() in _TEST_DIR_SEGMENTS for seg in parts[:-1]):
+        return True
+    return bool(_TEST_FILE_NAME_RE.search(parts[-1]))
+
+
+def _is_small_synthetic_ref(digits: str) -> bool:
+    return not digits.startswith("0") and 1 <= int(digits) <= 99
 
 
 @dataclass(frozen=True)
@@ -241,6 +263,9 @@ def scan_text(
     local_rules: Sequence[LocalRule] = (),
     check_co_authored: bool = False,
     split_tokens: bool = False,
+    check_tracker_refs: bool = True,
+    check_tracker_slug: bool = False,
+    allow_small_test_refs: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     if not text:
@@ -290,6 +315,30 @@ def scan_text(
                 category="trailer:co-authored-by",
                 location=location,
                 detail="Co-Authored-By trailer is not allowed",
+            )
+        )
+
+    matched_tracker_ref = False
+    if check_tracker_refs:
+        for m in _TRACKER_REF_RE.finditer(text):
+            if allow_small_test_refs and _is_small_synthetic_ref(m.group(1)):
+                continue
+            findings.append(
+                Finding(
+                    category="tracker-ref",
+                    location=location,
+                    detail="internal tracker reference is not allowed (<REDACTED>)",
+                )
+            )
+            matched_tracker_ref = True
+            break
+
+    if check_tracker_slug and not matched_tracker_ref and _TRACKER_SLUG_RE.search(text):
+        findings.append(
+            Finding(
+                category="tracker-slug",
+                location=location,
+                detail="internal tracker slug is not allowed in branch or file name (<REDACTED>)",
             )
         )
 
@@ -450,6 +499,7 @@ def scan_commit(
             f"commit {short} <REDACTED path>",
             local_rules=local_rules,
             split_tokens=True,
+            check_tracker_slug=True,
         )
         if path_hits:
             redacted_paths.add(dest_path)
@@ -463,6 +513,7 @@ def scan_commit(
             f"commit {short} <REDACTED path>",
             local_rules=local_rules,
             split_tokens=True,
+            check_tracker_slug=True,
         ):
             redacted_paths.add(path_str)
             return "<REDACTED path>"
@@ -485,6 +536,7 @@ def scan_commit(
         ],
     )
     hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    current_dest = ""
     current_label = "<unknown>"
     file_line = 0
     old_rem = 0
@@ -504,6 +556,7 @@ def scan_commit(
                         added_text,
                         loc,
                         local_rules=local_rules,
+                        allow_small_test_refs=is_test_path(current_dest),
                     )
                 )
                 if file_line:
@@ -521,6 +574,7 @@ def scan_commit(
             continue
 
         if line.startswith("diff --git "):
+            current_dest = ""
             current_label = "<unknown>"
             file_line = 0
             old_rem = 0
@@ -529,7 +583,12 @@ def scan_commit(
         if line.startswith("+++ "):
             raw_path = line[4:]
             dest = _unquote_diff_path(raw_path)
-            current_label = "<unknown>" if dest == "/dev/null" else safe_path_label(dest)
+            if dest == "/dev/null":
+                current_dest = ""
+                current_label = "<unknown>"
+            else:
+                current_dest = dest
+                current_label = safe_path_label(dest)
             continue
         m = hunk_re.match(line)
         if m:
@@ -543,7 +602,8 @@ def scan_commit(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Check commits, diffs, branch names, and PR metadata for secrets and private data."
+        description="Check commits, diffs, branch names, and PR metadata for secrets and private data.",
+        allow_abbrev=False,
     )
     parser.add_argument("--repo", default=".", help="Git repository path (default: .)")
     parser.add_argument("--base", help="Base ref/SHA for commit range (base..head)")
@@ -593,6 +653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "branch name",
                 local_rules=local_rules,
                 split_tokens=True,
+                check_tracker_slug=True,
             )
         )
 
