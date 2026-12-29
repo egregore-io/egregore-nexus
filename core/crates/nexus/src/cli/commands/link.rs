@@ -149,9 +149,28 @@ impl LinkError {
             Self::Http(err) => {
                 if matches!(
                     err.code.as_deref(),
-                    Some("relay_not_configured" | "relay_unavailable" | "relay_env_override")
+                    Some(
+                        "relay_not_configured"
+                            | "relay_unavailable"
+                            | "relay_env_override"
+                            | "local_operator_token_timeout"
+                    )
                 ) {
                     return err.message.clone();
+                }
+                if err.code.as_deref() == Some("node_id_conflict") {
+                    let reason = err
+                        .body
+                        .as_ref()
+                        .and_then(|b| b.get("error"))
+                        .and_then(|e| e.get("reason"))
+                        .and_then(Value::as_str);
+                    if reason == Some("local_node") {
+                        return "You cannot accept an invitation from this same computer.".into();
+                    }
+                    if err.message.contains("already pinned to link") {
+                        return "This invitation cannot be used because this computer is already linked to that node. Use the existing link, or remove it first.".into();
+                    }
                 }
                 let mut msg = match (err.status, err.code.as_deref()) {
                     (Some(status), Some(code)) => {
