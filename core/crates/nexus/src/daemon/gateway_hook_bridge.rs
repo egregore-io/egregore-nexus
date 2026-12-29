@@ -62,6 +62,22 @@ struct Pending {
     result: oneshot::Sender<Result<HookEvaluationResponse, GatewayHookBridgeError>>,
 }
 
+// The outer hook chain can cancel an evaluation before the bridge deadline.
+struct PendingGuard<'a> {
+    bridge: &'a GatewayHookBridge,
+    correlation_id: &'a str,
+    provider_id: u64,
+    completed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.bridge.remove_pending(self.correlation_id, self.provider_id);
+        }
+    }
+}
+
 pub struct GatewayHookProvider {
     bridge: GatewayHookBridge,
     provider_id: u64,
@@ -251,12 +267,17 @@ impl GatewayHookBridge {
             (provider_id, requests, fail_closed, deadline)
         };
 
+        let mut pending = PendingGuard {
+            bridge: self,
+            correlation_id: &correlation_id,
+            provider_id,
+            completed: false,
+        };
         let evaluation = GatewayHookEvaluation {
             correlation_id: correlation_id.clone(),
             request,
         };
         if let Err(error) = requests.try_send(evaluation) {
-            self.remove_pending(&correlation_id, provider_id);
             let err = match error {
                 mpsc::error::TrySendError::Full(_) => GatewayHookBridgeError::Backpressure,
                 mpsc::error::TrySendError::Closed(_) => GatewayHookBridgeError::Disconnected,
@@ -265,15 +286,13 @@ impl GatewayHookBridge {
         }
 
         let result = match tokio::time::timeout(deadline, result_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => {
-                self.remove_pending(&correlation_id, provider_id);
-                Err(GatewayHookBridgeError::Disconnected)
+            Ok(Ok(result)) => {
+                // The provider removed this entry before sending the result.
+                pending.completed = true;
+                result
             }
-            Err(_) => {
-                self.remove_pending(&correlation_id, provider_id);
-                Err(GatewayHookBridgeError::TimedOut)
-            }
+            Ok(Err(_)) => Err(GatewayHookBridgeError::Disconnected),
+            Err(_) => Err(GatewayHookBridgeError::TimedOut),
         };
         (result, fail_closed)
     }
