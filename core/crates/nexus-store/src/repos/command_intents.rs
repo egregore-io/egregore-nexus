@@ -841,13 +841,14 @@ impl<'a> CommandIntents<'a> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
         if let Some(existing) = self.get(&command_id).await? {
-            return matching_existing_command_with_validation(
+            matching_existing_command_with_validation(
                 &existing,
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
                 caller_device_authority_json,
-            );
+            )?;
+            return self.requeue_failed_notification(&existing, &row).await;
         }
         if row.idempotency_key.is_some() {
             return self
@@ -869,13 +870,16 @@ impl<'a> CommandIntents<'a> {
         {
             Ok(()) => Ok(command_id),
             Err(err) if is_unique_constraint(&err) => match self.get(&command_id).await? {
-                Some(existing) => matching_existing_command_with_validation(
-                    &existing,
-                    &row,
-                    "command id",
-                    caller_validated_boot_epoch.is_some(),
-                    caller_device_authority_json,
-                ),
+                Some(existing) => {
+                    matching_existing_command_with_validation(
+                        &existing,
+                        &row,
+                        "command id",
+                        caller_validated_boot_epoch.is_some(),
+                        caller_device_authority_json,
+                    )?;
+                    self.requeue_failed_notification(&existing, &row).await
+                }
                 None => Err(err),
             },
             Err(err) => Err(err),
@@ -1006,6 +1010,42 @@ impl<'a> CommandIntents<'a> {
             .await
     }
 
+    async fn requeue_failed_notification(
+        &self,
+        existing: &CommandIntentRow,
+        requested: &NewCommandIntent,
+    ) -> Result<String, NexusError> {
+        if existing.kind != crate::command_kinds::notification::SEND
+            || existing.status != "error"
+            || is_delivery_uncertain_error(existing.error_json.as_deref())
+        {
+            return Ok(existing.command_id.clone());
+        }
+        // Keep `attempts` intact so retries remain observable; only a definite non-uncertain
+        // failure is requeued, while `done` successes are always returned verbatim.
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE command_intents \
+                 SET status = 'pending', error_json = NULL, result_json = NULL, \
+                     completed_at = NULL, claimed_at = NULL, started_at = NULL, \
+                     lease_until = NULL, created_at = ?2, revision = revision + 1 \
+                 WHERE command_id = ?1 AND kind = ?3 AND status = 'error'",
+                params![
+                    existing.command_id.as_str(),
+                    requested.created_at,
+                    crate::command_kinds::notification::SEND
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated == 1 {
+            self.store.events().command_intent_inserted().signal();
+        }
+        Ok(existing.command_id.clone())
+    }
+
     async fn requeue_failed_prompt(
         &self,
         existing: &CommandIntentRow,
@@ -1118,13 +1158,14 @@ impl<'a> CommandIntents<'a> {
                 let existing = self.get(&existing_id).await?.ok_or_else(|| {
                     store_msg(format!("idempotent command disappeared: {existing_id}"))
                 })?;
-                return matching_existing_command_with_validation(
+                matching_existing_command_with_validation(
                     &existing,
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
                     caller_device_authority_json,
-                );
+                )?;
+                return self.requeue_failed_notification(&existing, &row).await;
             }
         }
         match self
@@ -1161,7 +1202,8 @@ impl<'a> CommandIntents<'a> {
             "idempotency key",
             caller_validated_boot_epoch.is_some(),
             caller_device_authority_json,
-        )
+        )?;
+        self.requeue_failed_notification(&existing, &row).await
     }
 
     async fn find_idempotent_command(
