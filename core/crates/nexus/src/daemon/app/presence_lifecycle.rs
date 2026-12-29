@@ -1721,12 +1721,19 @@ impl AppState {
                             None,
                         )
                         .await;
-                    let agent_id = Sessions::new(&self.store)
+                    let session_row = Sessions::new(&self.store)
                         .find_by_session_id(&session)
                         .await
                         .ok()
-                        .flatten()
-                        .and_then(|r| r.agent_id);
+                        .flatten();
+                    let agent_id = session_row.as_ref().and_then(|r| r.agent_id.clone());
+                    let detected_at_ms = nexus_common::now();
+                    let turn_interrupted = session_row
+                        .as_ref()
+                        .is_some_and(|r| r.presence.as_deref() == Some("busy"))
+                        || self
+                            .activity_liveness
+                            .has_recent_progress(&session.0, detected_at_ms);
                     let reason = match &hit.reset_at {
                         Some(reset) => format!("{} (resets {})", hit.reason, reset),
                         None => hit.reason.to_string(),
@@ -1745,7 +1752,8 @@ impl AppState {
                             retry_after_ms: None,
                             source: "tui_screen".to_string(),
                             reason,
-                            detected_at_ms: nexus_common::now(),
+                            turn_interrupted,
+                            detected_at_ms,
                         },
                     )
                     .await;

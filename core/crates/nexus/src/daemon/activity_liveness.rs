@@ -319,6 +319,21 @@ impl ActivityLivenessTracker {
             .is_some_and(|ts| now_ms.saturating_sub(ts) <= DEFAULT_PROGRESS_WINDOW_MS)
     }
 
+    /// True when an upstream proxy request or tool call is currently in flight for `session_id`.
+    /// Used before recording `proxy_error` completion to distinguish interrupted turns from idle
+    /// or already-finished requests.
+    pub fn has_in_flight_turn(&self, session_id: &str) -> bool {
+        let map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id).is_some_and(|rec| {
+            rec.proxy_request_started_ms.is_some()
+                || !rec.active_tool_calls.is_empty()
+                || rec.unnamed_tool_call_depth > 0
+        })
+    }
+
     /// Build an [`ActivitySnapshot`] for `session_id` at `now_ms`.
     pub fn snapshot_for_session(
         &self,

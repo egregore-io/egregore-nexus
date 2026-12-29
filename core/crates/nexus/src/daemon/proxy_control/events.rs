@@ -1139,6 +1139,14 @@ pub async fn ingest_proxy_event(
         _ => "failed",
     };
 
+    // Capture whether a turn/request was genuinely in flight BEFORE recording proxy_error
+    // completion (which updates `last_progress_ms` and clears `proxy_request_started_ms`).
+    let had_in_flight_turn = kind == "proxy_error"
+        && (event.mid_stream.unwrap_or(false)
+            || state
+                .activity_liveness
+                .has_in_flight_turn(&resolved_session_id));
+
     if kind == "rate_limit_wait" {
         state
             .activity_liveness
@@ -1304,6 +1312,7 @@ pub async fn ingest_proxy_event(
                 reason: reason
                     .clone()
                     .unwrap_or_else(|| "provider quota or rate limit exhausted".to_string()),
+                turn_interrupted: had_in_flight_turn,
                 detected_at_ms: ts,
             });
         } else {

@@ -201,6 +201,7 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
             retry_after_ms: Some(60_000),
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: nexus_common::now(),
         },
     )
@@ -277,6 +278,7 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
             retry_after_ms: Some(60_000),
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: nexus_common::now(),
         },
     )
@@ -341,6 +343,7 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
             retry_after_ms: Some(60_000),
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: nexus_common::now(),
         },
     )
@@ -423,6 +426,7 @@ async fn sync_response_read_failure_rolls_back_so_retry_clears_quota() {
             retry_after_ms: Some(60_000),
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: nexus_common::now(),
         },
     )

@@ -2057,6 +2057,7 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
             retry_after_ms: Some(250),
             source: "tui_screen".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: now_ms,
         },
     )
@@ -2088,6 +2089,7 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
             retry_after_ms: Some(1_200),
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: now_ms,
         },
     )
@@ -2119,6 +2121,7 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
             retry_after_ms: None,
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: now_ms - 30_000,
         },
     )

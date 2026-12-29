@@ -1047,6 +1047,8 @@ async fn concurrent_quota_exhausted_upserts_and_removals_lose_no_resets_across_r
         reset_at_ms: Some(reset_ms),
         source: "proxy_error".to_string(),
         reason: "quota_exhausted".to_string(),
+        turn_interrupted: false,
+        external_recovery: false,
         detected_at_ms: reset_ms - 60_000,
     };
 
