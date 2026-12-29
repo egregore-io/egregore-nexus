@@ -209,6 +209,14 @@ export const peerAgentSnapshotSchema = z.object({
 
 export type PeerAgentSnapshot = z.infer<typeof peerAgentSnapshotSchema>;
 
+export function selectSharedOwnerEmail(
+  profile: { email?: string | null; shareEmailWithPeers?: boolean } | null | undefined,
+): string | undefined {
+  if (!profile?.shareEmailWithPeers) return undefined;
+  const trimmed = profile.email?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 const peerHelloFrameSchema = z.object({
   t: z.literal("peer.hello"),
   version: z.literal(PEER_PROTOCOL_VERSION),
@@ -216,6 +224,7 @@ const peerHelloFrameSchema = z.object({
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
+  ownerEmail: z.string().trim().min(1).max(254).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
   nexusVersion: z.string().trim().min(1).max(64).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).default([]),
@@ -228,6 +237,7 @@ const peerWelcomeFrameSchema = z.object({
   node: z.string().regex(PEER_NODE_NAME_REGEX),
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
+  ownerEmail: z.string().trim().min(1).max(254).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
   nexusVersion: z.string().trim().min(1).max(64).optional(),
   approvalState: z.enum(["approved", "pending", "refused"]).optional(),
@@ -238,6 +248,7 @@ const peerApprovalFrameSchema = z.object({
   t: z.literal("peer.approval"),
   state: z.enum(["approved", "pending", "refused"]),
   ownerName: z.string().trim().min(1).max(128).optional(),
+  ownerEmail: z.string().trim().min(1).max(254).optional(),
 });
 
 const peerPingFrameSchema = z.object({

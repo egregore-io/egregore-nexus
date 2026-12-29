@@ -105,6 +105,52 @@ impl SessionKeyProofRegistry {
         Ok(key_path)
     }
 
+    /// Mint a fresh mode-0600 session key file bound to the stored `client_key` handle
+    /// (`sha256:<hex>` or legacy plaintext) without double-hashing `sha256:<hex>`.
+    pub fn mint_session_key_from_stored_handle(
+        &self,
+        nexus_home: &Path,
+        session_id: &str,
+        stored_client_key: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        let Some(client_key_sha256) = parse_stored_client_key_sha256(stored_client_key) else {
+            return Ok(None);
+        };
+        let safe_id = sanitize_session_filename(session_id)?;
+        let keys_dir = nexus_home.join("run").join("session-keys");
+        std::fs::create_dir_all(&keys_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&keys_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let mut seed = [0u8; 32];
+        fill_csprng_bytes(&mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
+        let verifying_key = signing_key.verifying_key();
+        let mut hex_seed = hex_encode_bytes(&seed);
+        seed.fill(0);
+
+        let key_path = keys_dir.join(format!("{safe_id}.key"));
+        let _ = std::fs::remove_file(&key_path);
+        let write_result = write_private_key_file(&key_path, &hex_seed);
+        hex_seed.fill(0);
+        write_result?;
+
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            session_id.to_string(),
+            SessionKeyRecord {
+                verifying_key,
+                client_key_sha256,
+                key_file_path: Some(key_path.clone()),
+                seen_request_ids: VecDeque::new(),
+            },
+        );
+        Ok(Some(key_path))
+    }
+
     /// Register an already-known public key (for unit and integration tests).
     pub fn register_verifying_key(
         &self,
@@ -170,6 +216,12 @@ impl SessionKeyProofRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         guard.get(session_id).cloned().unwrap_or_default()
+    }
+
+    /// Look up the recorded root OS process (`pid` + `start_ticks`) for `session_id`.
+    pub fn root_process(&self, session_id: &str) -> Option<(u32, Option<u64>)> {
+        let guard = self.root_processes.read().unwrap_or_else(|e| e.into_inner());
+        guard.get(session_id).copied()
     }
 
     /// Look up the recorded kernel start ticks for `(session_id, root_pid)`.

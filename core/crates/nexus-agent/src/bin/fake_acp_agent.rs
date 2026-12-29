@@ -306,6 +306,7 @@ async fn main() -> Result<()> {
     );
     let busy_turn_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let busy_prompt_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pending_tool_turn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     Agent
         .builder()
@@ -709,6 +710,131 @@ async fn main() -> Result<()> {
                             }
                         }),
                     ));
+                }
+
+                if let Some(exit_after_ms) = std::env::var("FAKE_ACP_HERMES_QUEUE_EXIT_MS")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                {
+                    let _ = cx.send_notification(message_chunk(
+                        session_id.clone(),
+                        "Queued for the next turn. (1 queued)",
+                    ));
+                    let result = responder.respond(end_turn_response());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(exit_after_ms)).await;
+                        std::process::exit(1);
+                    });
+                    return result;
+                }
+
+                if let Some(exit_after_ms) = std::env::var("FAKE_ACP_PENDING_TOOL_EXIT_MS")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                {
+                    let _ = cx.send_notification(tool_call_update(session_id.clone()));
+                    tokio::spawn(async move {
+                        let _keep_responder = responder;
+                        tokio::time::sleep(std::time::Duration::from_millis(exit_after_ms)).await;
+                        std::process::exit(1);
+                    });
+                    return Ok(());
+                }
+
+                if std::env::var("FAKE_ACP_PENDING_TOOL_FIRST_THEN_SILENT").as_deref() == Ok("1") {
+                    let turn_num = pending_tool_turn_count
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if turn_num == 0 {
+                        let _ = cx.send_notification(tool_call_update(session_id.clone()));
+                    } else if turn_num == 1
+                        && std::env::var("FAKE_ACP_SEND_LATE_UPDATE_ON_SILENT").as_deref()
+                            == Ok("1")
+                    {
+                        // Repeatedly emit late InProgress ToolCallUpdate for Turn 0's tool ID
+                        // (`tc_fake_1`) every 50 ms for 1 s during silent Turn 1 to verify turn
+                        // isolation excludes stale updates from progress, quiescence, and output.
+                        let sid = session_id.clone();
+                        let cx_bg = cx.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..20 {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                let _ = cx_bg.send_notification(SessionNotification::new(
+                                    sid.clone(),
+                                    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                        "tc_fake_1",
+                                        ToolCallUpdateFields::new()
+                                            .status(ToolCallStatus::InProgress),
+                                    )),
+                                ));
+                            }
+                        });
+                    } else if turn_num == 2
+                        && std::env::var("FAKE_ACP_SEND_LATE_UPDATE_ON_SILENT").as_deref()
+                            == Ok("1")
+                    {
+                        // Turn 2 opens a genuinely new tool call ID, stays silent past timeout,
+                        // then completes and replies.
+                        let _ = cx.send_notification(SessionNotification::new(
+                            session_id.clone(),
+                            SessionUpdate::ToolCall(
+                                ToolCall::new("tc_fake_new_b", "Build package")
+                                    .status(ToolCallStatus::InProgress),
+                            ),
+                        ));
+                        let sid = session_id.clone();
+                        let cx_bg = cx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+                            let _ = cx_bg.send_notification(SessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                    "tc_fake_new_b",
+                                    ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                                )),
+                            ));
+                            let _ = cx_bg
+                                .send_notification(message_chunk(sid, "completed new tool"));
+                            let _ = responder.respond(end_turn_response());
+                        });
+                        return Ok(());
+                    }
+                    // Park the responder without ever sending a terminal tool update or response.
+                    tokio::spawn(async move {
+                        let _keep_responder = responder;
+                        std::future::pending::<()>().await;
+                    });
+                    return Ok(());
+                }
+
+                if let Some(hold_ms) = std::env::var("FAKE_ACP_IMMEDIATE_PENDING_TOOL_HOLD_MS")
+                    .ok()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                {
+                    // Emit InProgress ToolCall immediately upon prompt receipt (zero delay) to
+                    // verify observed submission armed tool tracking before prompt write commit.
+                    let _ = cx.send_notification(SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCall(
+                            ToolCall::new("tc_immediate_obs", "Long tool")
+                                .status(ToolCallStatus::InProgress),
+                        ),
+                    ));
+                    let sid = session_id.clone();
+                    let cx_bg = cx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                        let _ = cx_bg.send_notification(SessionNotification::new(
+                            sid.clone(),
+                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                "tc_immediate_obs",
+                                ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+                            )),
+                        ));
+                        let _ = cx_bg
+                            .send_notification(message_chunk(sid, "immediate tool finished"));
+                        let _ = responder.respond(end_turn_response());
+                    });
+                    return Ok(());
                 }
 
                 if let Some(promote_after_ms) = std::env::var("FAKE_ACP_HERMES_QUEUE_PROMOTE_MS")

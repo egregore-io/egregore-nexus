@@ -1,5 +1,7 @@
 use super::*;
-use agent_client_protocol::schema::v1::{ContentChunk, TextContent, ToolCall, UsageUpdate};
+use agent_client_protocol::schema::v1::{
+    ContentChunk, TextContent, ToolCall, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+};
 use nexus_contracts::AgentUpdateKind;
 
 include!("acp_configured_lock_order.rs");
@@ -227,5 +229,279 @@ async fn liveness_timeout_fails_hung_idle_process_at_idle_bound() {
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "idle hang must fail near idle_timeout, not hard_timeout"
+    );
+}
+
+#[tokio::test]
+async fn silent_pending_tool_call_outlives_inactivity_timeout_and_resumes_after_completion() {
+    let activity = Arc::new(TurnActivity::new());
+    let tc = ToolCall::new("tc_long_build", "cargo build").status(ToolCallStatus::InProgress);
+    activity.ingest(&SessionUpdate::ToolCall(tc));
+    assert!(activity.has_pending_tool_calls());
+
+    let activity_bg = Arc::clone(&activity);
+    let watchdog = tokio::spawn(async move {
+        wait_for_inactivity_timeout(&activity_bg, Duration::from_millis(80)).await;
+    });
+
+    // Silence for >3x the inactivity timeout while the tool call is still pending: turn must live.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert!(
+        !watchdog.is_finished(),
+        "inactivity watchdog must stay suspended while a tool call is pending"
+    );
+
+    // Completing the tool call resumes the inactivity timeout for subsequent model silence.
+    let mut fields = ToolCallUpdateFields::new();
+    fields.status = Some(ToolCallStatus::Completed);
+    activity.ingest(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "tc_long_build",
+        fields,
+    )));
+    assert!(!activity.has_pending_tool_calls());
+
+    tokio::time::timeout(Duration::from_millis(400), watchdog)
+        .await
+        .expect("watchdog should fire after tool call finishes and model remains silent")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn silence_without_pending_tool_call_still_times_out_at_limit() {
+    let activity = TurnActivity::new();
+    assert!(!activity.has_pending_tool_calls());
+    let started = std::time::Instant::now();
+    wait_for_inactivity_timeout(&activity, Duration::from_millis(80)).await;
+    assert!(started.elapsed() >= Duration::from_millis(60));
+    assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn clearing_pending_tool_calls_on_disconnect_unblocks_watchdog_and_ends_turn() {
+    let activity = Arc::new(TurnActivity::new());
+    let tc = ToolCall::new("tc_gone_proc", "sleep 3600").status(ToolCallStatus::InProgress);
+    activity.ingest(&SessionUpdate::ToolCall(tc));
+    assert!(activity.has_pending_tool_calls());
+
+    // Simulate the program behind the call exiting (prompt future settles with disconnect error).
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<Result<(), &'static str>>();
+    let activity_bg = Arc::clone(&activity);
+    let race = tokio::spawn(async move {
+        tokio::select! {
+            res = disconnect_rx => res.unwrap_or(Err("channel_closed")),
+            () = wait_for_inactivity_timeout(&activity_bg, Duration::from_millis(80)) => Err("timeout"),
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!race.is_finished(), "pending tool call keeps turn alive");
+
+    // Process behind the call dies -> disconnect error ends the turn immediately.
+    let _ = disconnect_tx.send(Err("disconnected"));
+    let outcome = tokio::time::timeout(Duration::from_millis(200), race)
+        .await
+        .expect("turn must end immediately when underlying program exits")
+        .unwrap();
+    assert_eq!(outcome, Err("disconnected"));
+
+    // Clearing pending tool calls (e.g. on live teardown) also unblocks any standalone watchdog.
+    activity.clear_pending_tool_calls();
+    assert!(!activity.has_pending_tool_calls());
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        wait_for_inactivity_timeout(&activity, Duration::from_millis(60)),
+    )
+    .await
+    .expect("clearing pending tool calls must unblock watchdog");
+}
+
+#[tokio::test]
+async fn pending_tool_call_guards_quiescence_and_disconnect_ends_promotion_and_quiescence_waits() {
+    let activity = Arc::new(TurnActivity::new());
+    activity.begin_connection("conn-a");
+    let _turn = activity.begin_turn_scope(Some("conn-a"));
+
+    // Emit model text + an InProgress tool call; quiescence must NOT fire while tool is pending.
+    activity.ingest_for_connection(Some("conn-a"), &text_chunk("starting build"));
+    let tc = ToolCall::new("tc_hermes_build", "cargo test").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-a"), &SessionUpdate::ToolCall(tc));
+    assert!(activity.has_pending_tool_calls());
+
+    let activity_q = Arc::clone(&activity);
+    let quiescence_task = tokio::spawn(async move {
+        wait_for_model_quiescence(&activity_q, 0, Duration::from_millis(60), Some("conn-a")).await
+    });
+
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(
+        !quiescence_task.is_finished(),
+        "model quiescence must stay suspended while a tool call is pending"
+    );
+
+    // Completing the tool call lets quiescence settle cleanly after the quiet window.
+    let mut done_fields = ToolCallUpdateFields::new();
+    done_fields.status = Some(ToolCallStatus::Completed);
+    activity.ingest_for_connection(
+        Some("conn-a"),
+        &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("tc_hermes_build", done_fields)),
+    );
+    let settled = tokio::time::timeout(Duration::from_millis(300), quiescence_task)
+        .await
+        .expect("quiescence should complete once tool call ends")
+        .unwrap();
+    assert!(settled);
+
+    // Disconnect must immediately unblock both prompt-promotion wait and quiescence wait.
+    let activity_p = Arc::clone(&activity);
+    let promo_task = tokio::spawn(async move {
+        wait_for_prompt_promotion(&activity_p, "queued prompt", Some("conn-a")).await
+    });
+    let activity_q2 = Arc::clone(&activity);
+    let q2_task = tokio::spawn(async move {
+        wait_for_model_quiescence(
+            &activity_q2,
+            activity_q2.model_events(),
+            Duration::from_secs(5),
+            Some("conn-a"),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    activity.disconnect_connection("conn-a");
+
+    let promo_res = tokio::time::timeout(Duration::from_millis(200), promo_task)
+        .await
+        .expect("disconnect must unblock prompt promotion wait")
+        .unwrap();
+    assert_eq!(promo_res, None);
+
+    let q2_res = tokio::time::timeout(Duration::from_millis(200), q2_task)
+        .await
+        .expect("disconnect must unblock quiescence wait")
+        .unwrap();
+    assert!(!q2_res);
+}
+
+#[test]
+fn pending_tool_state_is_scoped_to_turn_and_connection_and_cleared_by_reset_buffer() {
+    let activity = Arc::new(TurnActivity::new());
+    activity.begin_connection("conn-1");
+
+    // Outside an active turn, InProgress tool calls must not accumulate.
+    let late_tc = ToolCall::new("tc_stray", "echo stray").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-1"), &SessionUpdate::ToolCall(late_tc));
+    assert!(!activity.has_pending_tool_calls());
+
+    // Inside a turn on conn-1, updates from conn-2 are ignored; updates from conn-1 are tracked.
+    let guard = activity.begin_turn_scope(Some("conn-1"));
+    let foreign_tc = ToolCall::new("tc_other", "echo other").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-2"), &SessionUpdate::ToolCall(foreign_tc));
+    assert!(!activity.has_pending_tool_calls());
+
+    let owned_tc = ToolCall::new("tc_owned", "cargo build").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-1"), &SessionUpdate::ToolCall(owned_tc));
+    assert!(activity.has_pending_tool_calls());
+
+    // reset_buffer must also clear pending tool calls.
+    activity.reset_buffer();
+    assert!(!activity.has_pending_tool_calls());
+
+    // Dropping the turn scope clears pending tool calls too.
+    let owned_tc2 = ToolCall::new("tc_owned2", "cargo test").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-1"), &SessionUpdate::ToolCall(owned_tc2));
+    assert!(activity.has_pending_tool_calls());
+    drop(guard);
+    assert!(!activity.has_pending_tool_calls());
+}
+
+#[test]
+fn late_tool_update_from_prior_turn_is_rejected_and_stale_guard_drop_cannot_clear_newer_turn() {
+    let activity = Arc::new(TurnActivity::new());
+    activity.begin_connection("conn-a");
+
+    // Turn A opens tool `tc_prior_x` and is cancelled without a terminal update.
+    let guard_a = activity.begin_turn_scope(Some("conn-a"));
+    let tc_a = ToolCall::new("tc_prior_x", "cargo check").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-a"), &SessionUpdate::ToolCall(tc_a));
+    assert!(activity.has_pending_tool_calls());
+
+    // Turn B begins before Turn A's stale guard drops; Turn A's ID is retired immediately.
+    let guard_b = activity.begin_turn_scope(Some("conn-a"));
+    activity.reset_buffer();
+    let mut live_rx_b = activity.install_live();
+    assert!(!activity.has_pending_tool_calls());
+
+    let model_events_before = activity.model_events();
+    let progress_before = activity.turn_progress();
+    let activity_before = activity.activity();
+    let buffered_before = activity.buffered_len();
+
+    // A late ToolCallUpdate(InProgress) for Turn A's ID must be completely excluded from
+    // Turn B's pending tracking, progress, quiescence, model_events, buffer, and live relay.
+    let mut late_fields = ToolCallUpdateFields::new();
+    late_fields.status = Some(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(
+        Some("conn-a"),
+        &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("tc_prior_x", late_fields)),
+    );
+    assert!(
+        !activity.has_pending_tool_calls(),
+        "late ToolCallUpdate for prior turn ID must not suspend Turn B"
+    );
+    assert_eq!(
+        activity.model_events(),
+        model_events_before,
+        "stale prior-turn tool update must not increment Turn B model_events"
+    );
+    assert_eq!(
+        activity.turn_progress(),
+        progress_before,
+        "stale prior-turn tool update must not advance Turn B turn_progress"
+    );
+    assert_eq!(
+        activity.activity(),
+        activity_before,
+        "stale prior-turn tool update must not reset Turn B quiescence activity"
+    );
+    assert_eq!(
+        activity.buffered_len(),
+        buffered_before,
+        "stale prior-turn tool update must not leak into Turn B buffer"
+    );
+    assert!(
+        live_rx_b.try_recv().is_err(),
+        "stale prior-turn tool update must not leak into Turn B live relay"
+    );
+
+    // Genuinely new tool in Turn B is still tracked and relayed normally.
+    let tc_b = ToolCall::new("tc_fresh_b", "npm test").status(ToolCallStatus::InProgress);
+    activity.ingest_for_connection(Some("conn-a"), &SessionUpdate::ToolCall(tc_b));
+    assert!(activity.has_pending_tool_calls());
+    assert!(activity.turn_progress() > progress_before);
+    assert!(live_rx_b.try_recv().is_ok());
+
+    // Dropping Turn A's stale guard must NOT clear Turn B's active scope or pending tool.
+    drop(guard_a);
+    assert!(
+        activity.has_pending_tool_calls(),
+        "stale guard drop from Turn A must not clear Turn B's pending tool"
+    );
+
+    // Dropping Turn B's owning guard clears Turn B cleanly; inter-turn unsolicited lifecycle
+    // updates remain observable once no turn is active.
+    activity.clear_live();
+    drop(guard_b);
+    assert!(!activity.has_pending_tool_calls());
+
+    let mut unsolicited_rx = activity.install_unsolicited_relay();
+    let mut done_fields = ToolCallUpdateFields::new();
+    done_fields.status = Some(ToolCallStatus::Completed);
+    activity.ingest_for_connection(
+        Some("conn-a"),
+        &SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("tc_prior_x", done_fields)),
+    );
+    assert!(
+        unsolicited_rx.try_recv().is_ok(),
+        "inter-turn unsolicited lifecycle update should still reach unsolicited relay"
     );
 }

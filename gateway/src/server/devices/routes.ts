@@ -28,6 +28,7 @@ import { broadcastOwnerCredentialsToOwnerPeers } from "../peer/sessionProxy";
 import { gatewayTunnelClient } from "../remote/registry";
 import type { TunnelClient, TunnelStatusSnapshot } from "../remote/tunnelClient";
 import { buildTunnelPublicUrl } from "../remote/tunnelProtocol";
+import { resolveLocalOwnerAgentId } from "../store/ownerIdBackfill";
 import type { DeviceAuthoritySync } from "./coreSync";
 import {
   ALLOWED_DEVICE_OPERATE_ACTIONS,
@@ -518,6 +519,7 @@ async function dispatchLocalDeviceAdmin(
     const allowedRpIds = resolveAllowedWebAuthnRpIds(allowedOrigins, policy);
     const result = await registerOwnerPasskey(db, {
       challengeId: body.challengeId,
+      ownerAgentId: (await resolveLocalOwnerAgentId(db)) ?? undefined,
       ownerName: body.ownerName,
       label: body.label ?? `${body.ownerName.trim()}'s passkey`,
       deviceKind: body.deviceKind,
@@ -650,6 +652,7 @@ async function dispatchLocalDeviceAdmin(
       confirmationCode: body.confirmationCode,
       keyEpoch: signing.keyEpoch,
       role: body.role,
+      ownerAgentId: body.role === "owner" ? ((await resolveLocalOwnerAgentId(db)) ?? undefined) : undefined,
       ownerName: body.ownerName,
       actorId,
       now,

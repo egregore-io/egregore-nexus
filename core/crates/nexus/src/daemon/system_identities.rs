@@ -934,25 +934,27 @@ async fn find_owned_by_unit_and_path(
                             .as_ref()
                             .is_some_and(|p| p.path == path)
                 });
+                let unit_only_fallback_ok =
+                    observed_path.is_none() || record.fingerprint.path.starts_with("/systemd/");
                 if record.parent_name.is_none() {
                     if path_matches {
                         return Ok(Some((row, record)));
                     }
-                    if parent_unit_fallback.is_none() {
+                    if unit_only_fallback_ok && parent_unit_fallback.is_none() {
                         parent_unit_fallback = Some((row, record));
                     }
                 } else if path_matches {
                     if child_exact.is_none() {
                         child_exact = Some((row, record));
                     }
-                } else if child_unit_fallback.is_none() {
+                } else if unit_only_fallback_ok && child_unit_fallback.is_none() {
                     child_unit_fallback = Some((row, record));
                 }
             }
         }
     }
-    Ok(parent_unit_fallback
-        .or(child_exact)
+    Ok(child_exact
+        .or(parent_unit_fallback)
         .or(child_unit_fallback))
 }
 
@@ -1233,16 +1235,8 @@ async fn resolve_detected_script_identity_locked(
     let agents = Agents::new(store);
 
     let matched = if let Some(unit) = systemd_unit {
-        match find_owned_by_unit_and_path(store, unit, Some(script_path)).await? {
-            Some(found) => Some(found),
-            None => match find_owned_by_script_path(store, script_path).await? {
-                Some(found) => Some(found),
-                None => match agents.find_by_name(&key).await? {
-                    Some(row) => owned_record(&row)?.map(|rec| (row, rec)),
-                    None => None,
-                },
-            },
-        }
+        // When a systemd unit is known, never collapse two distinct units sharing a script/binary.
+        find_owned_by_unit_and_path(store, unit, Some(script_path)).await?
     } else {
         match find_owned_by_script_path(store, script_path).await? {
             Some(found) => Some(found),
@@ -1336,9 +1330,13 @@ async fn resolve_detected_script_identity_locked(
     let clean_key = storage_name(clean_display_name)
         .map_err(|e| NexusError::Invalid(e.message))?;
 
-    // Guard against collision with an existing non-system agent name by appending a deterministic suffix.
+    // Guard against collision with an existing agent name (including two units sharing one script).
     let final_key = if agents.find_by_name(&clean_key).await?.is_some() {
-        let digest = Sha256::digest(script_path.as_bytes());
+        let mut hasher = Sha256::new();
+        hasher.update(systemd_unit.unwrap_or("").as_bytes());
+        hasher.update(b"\0");
+        hasher.update(script_path.as_bytes());
+        let digest = hasher.finalize();
         let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
         format!("script-{hex}")
     } else {
@@ -1388,6 +1386,41 @@ async fn resolve_detected_script_identity_locked(
         agent_id,
         name: record.name,
     })
+}
+
+/// Return `true` when `unit` identifies an owner user service/timer eligible for automatic
+/// unit+fingerprint registration (excluding core daemon/gateway/hub infrastructure).
+pub(crate) fn is_auto_registrable_owner_service_unit(unit: &str) -> bool {
+    let u = unit.trim();
+    if u.is_empty() {
+        return false;
+    }
+    !matches!(
+        u,
+        "nexus-daemon.service" | "nexus-gateway.service" | "nexus-mcp-hub.service"
+    ) && (u.ends_with(".service") || u.ends_with(".timer"))
+}
+
+/// Compact read-only service identity listing for health / `local.auth.identity_audit`.
+pub(crate) async fn list_service_health_entries(store: &Store) -> Result<Vec<Value>, NexusError> {
+    let mints = SessionMints::new(store);
+    let mut out = Vec::new();
+    for row in Agents::new(store).list(None, true).await? {
+        if let Some(record) = owned_record(&row)? {
+            let has_signed_mint = mints.get_head(&row.agent_id).await?.is_some();
+            out.push(json!({
+                "agentId": row.agent_id,
+                "name": record.name,
+                "systemdUnit": record.systemd_unit,
+                "registrationMode": record.registration_mode,
+                "state": record.state,
+                "contentChanged": record.content_changed,
+                "scriptPath": record.fingerprint.path,
+                "hasSignedMint": has_signed_mint,
+            }));
+        }
+    }
+    Ok(out)
 }
 
 async fn list(store: &Store) -> Result<Value, NexusError> {

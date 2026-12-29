@@ -68,7 +68,84 @@ CREATE TABLE IF NOT EXISTS identity_heads (
   head_mint_hash  TEXT NOT NULL,
   updated_at_ms   INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS session_mint_ticket_rotations (
+  rotation_id        TEXT PRIMARY KEY,
+  session_id         TEXT NOT NULL,
+  agent_id           TEXT NOT NULL,
+  mint_id            TEXT NOT NULL,
+  prev_ticket_sha256 TEXT,
+  new_ticket_sha256  TEXT NOT NULL,
+  reason             TEXT NOT NULL,
+  rotated_at_ms      INTEGER NOT NULL,
+  rotation_hash      TEXT NOT NULL UNIQUE,
+  identity_pubkey    TEXT NOT NULL,
+  identity_sig       TEXT NOT NULL,
+  retired_at_ms      INTEGER,
+  retired_reason     TEXT
+);
+CREATE TABLE IF NOT EXISTS identity_owner_state (
+  singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+  storage_mode  TEXT NOT NULL,
+  owner_pubkey  TEXT,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_mint_pending (
+  session_id        TEXT PRIMARY KEY,
+  agent_id          TEXT NOT NULL,
+  harness           TEXT NOT NULL,
+  root_pid          INTEGER NOT NULL,
+  root_start_ticks  INTEGER,
+  prior_mint_id     TEXT NOT NULL,
+  client_key_sha256 TEXT,
+  queued_at_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_mint_rotations_session
+  ON session_mint_ticket_rotations(session_id, rotated_at_ms ASC, rotation_id ASC);
 ";
+
+/// Durable record of the machine's persistent owner key storage mode and public key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityOwnerStateRow {
+    pub storage_mode: String,
+    pub owner_pubkey: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Previously-signed resumed session awaiting owner-key unlock to complete mint/rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSessionMintRow {
+    pub session_id: String,
+    pub agent_id: String,
+    pub harness: String,
+    pub root_pid: u32,
+    pub root_start_ticks: Option<u64>,
+    pub prior_mint_id: String,
+    pub client_key_sha256: Option<String>,
+    pub queued_at_ms: i64,
+}
+
+/// Signed chained rotation of a session's client-key ticket while keeping `session_id` stable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMintTicketRotationRow {
+    pub rotation_id: String,
+    pub session_id: String,
+    pub agent_id: String,
+    pub mint_id: String,
+    pub prev_ticket_sha256: Option<String>,
+    pub new_ticket_sha256: String,
+    pub reason: String,
+    pub rotated_at_ms: i64,
+    pub rotation_hash: String,
+    pub identity_pubkey: String,
+    pub identity_sig: String,
+    pub retired_at_ms: Option<i64>,
+    pub retired_reason: Option<String>,
+}
 
 /// Reason a session was minted (T-1917).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +392,69 @@ impl<'a> SessionMints<'a> {
         match rows.next().await.map_err(store_err)? {
             Some(row) => Ok(Some(row_to_key(&row)?)),
             None => Ok(None),
+        }
+    }
+
+    /// List all identity mint keys (used during owner-key handover).
+    pub async fn list_identity_keys(&self) -> Result<Vec<IdentityMintKeyRow>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT agent_id, identity_pubkey, attested_by_pubkey, attestation_sig, \
+                 attested_at_ms, operator_session_attestation_json \
+                 FROM identity_mint_keys ORDER BY agent_id ASC",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(row_to_key(&row)?);
+        }
+        Ok(out)
+    }
+
+    /// Update an identity key's attestation to the persistent owner key while preserving the
+    /// previous attestation inside `operator_session_attestation_json`.
+    pub async fn record_identity_key_handover(
+        &self,
+        agent_id: &str,
+        expected_prev_attested_by_pubkey: &str,
+        new_attested_by_pubkey: &str,
+        new_attestation_sig: &str,
+        attested_at_ms: i64,
+        handover_json: &str,
+    ) -> Result<bool, NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_mints.record_identity_key_handover")
+            .await?;
+        let res = tx
+            .execute(
+                "UPDATE identity_mint_keys \
+                 SET attested_by_pubkey = ?1, attestation_sig = ?2, attested_at_ms = ?3, \
+                     operator_session_attestation_json = ?4 \
+                 WHERE agent_id = ?5 AND attested_by_pubkey = ?6",
+                params![
+                    new_attested_by_pubkey,
+                    new_attestation_sig,
+                    attested_at_ms,
+                    handover_json,
+                    agent_id,
+                    expected_prev_attested_by_pubkey,
+                ],
+            )
+            .await;
+        match res {
+            Ok(affected) => {
+                tx.commit().await?;
+                Ok(affected > 0)
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
         }
     }
 
@@ -856,6 +996,402 @@ impl<'a> SessionMints<'a> {
             return Ok(None);
         };
         Ok(Some(row_to_mint(&row)?))
+    }
+
+    /// Atomically record a signed ticket rotation for an existing `(session_id, mint_id)`,
+    /// retiring all prior active rotations on that session inside the same write transaction.
+    pub async fn record_ticket_rotation(
+        &self,
+        row: &SessionMintTicketRotationRow,
+        retire_reason: &str,
+    ) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("record_ticket_rotation")
+            .await?;
+        let res: Result<(), NexusError> = async {
+            let mut latest_rows = tx
+                .query(
+                    "SELECT new_ticket_sha256 FROM session_mint_ticket_rotations \
+                     WHERE session_id = ?1 AND retired_at_ms IS NULL \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![row.session_id.as_str()],
+                )
+                .await?;
+            let current_ticket = match latest_rows.next().await.map_err(store_err)? {
+                Some(r) => get_opt_text(&r, 0)?,
+                None => {
+                    drop(latest_rows);
+                    let mut mint_rows = tx
+                        .query(
+                            "SELECT ticket_sha256 FROM session_mints WHERE session_id = ?1 LIMIT 1",
+                            params![row.session_id.as_str()],
+                        )
+                        .await?;
+                    match mint_rows.next().await.map_err(store_err)? {
+                        Some(r) => get_opt_text(&r, 0)?,
+                        None => {
+                            return Err(NexusError::NotFound(format!(
+                                "session mint not found for '{}'",
+                                row.session_id
+                            )));
+                        }
+                    }
+                }
+            };
+            if current_ticket != row.prev_ticket_sha256 {
+                return Err(NexusError::Conflict(format!(
+                    "concurrent ticket rotation conflict for session '{}'",
+                    row.session_id
+                )));
+            }
+            tx.execute(
+                "UPDATE session_mint_ticket_rotations \
+                 SET retired_at_ms = ?1, retired_reason = ?2 \
+                 WHERE session_id = ?3 AND retired_at_ms IS NULL",
+                params![row.rotated_at_ms, retire_reason, row.session_id.as_str()],
+            )
+            .await?;
+            tx.execute(
+                "INSERT INTO session_mint_ticket_rotations (\
+                   rotation_id, session_id, agent_id, mint_id, prev_ticket_sha256, \
+                   new_ticket_sha256, reason, rotated_at_ms, rotation_hash, identity_pubkey, \
+                   identity_sig, retired_at_ms, retired_reason\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![
+                    row.rotation_id.as_str(),
+                    row.session_id.as_str(),
+                    row.agent_id.as_str(),
+                    row.mint_id.as_str(),
+                    row.prev_ticket_sha256.as_deref(),
+                    row.new_ticket_sha256.as_str(),
+                    row.reason.as_str(),
+                    row.rotated_at_ms,
+                    row.rotation_hash.as_str(),
+                    row.identity_pubkey.as_str(),
+                    row.identity_sig.as_str(),
+                    row.retired_at_ms,
+                    row.retired_reason.as_deref(),
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// List all ticket rotations for `session_id`, ordered oldest-first.
+    pub async fn list_ticket_rotations(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<SessionMintTicketRotationRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT rotation_id, session_id, agent_id, mint_id, prev_ticket_sha256, \
+                        new_ticket_sha256, reason, rotated_at_ms, rotation_hash, \
+                        identity_pubkey, identity_sig, retired_at_ms, retired_reason \
+                 FROM session_mint_ticket_rotations \
+                 WHERE session_id = ?1 \
+                 ORDER BY rowid ASC",
+                params![session_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(SessionMintTicketRotationRow {
+                rotation_id: get_text(&row, 0)?,
+                session_id: get_text(&row, 1)?,
+                agent_id: get_text(&row, 2)?,
+                mint_id: get_text(&row, 3)?,
+                prev_ticket_sha256: get_opt_text(&row, 4)?,
+                new_ticket_sha256: get_text(&row, 5)?,
+                reason: get_text(&row, 6)?,
+                rotated_at_ms: get_i64(&row, 7)?,
+                rotation_hash: get_text(&row, 8)?,
+                identity_pubkey: get_text(&row, 9)?,
+                identity_sig: get_text(&row, 10)?,
+                retired_at_ms: get_opt_int(&row, 11)?,
+                retired_reason: get_opt_text(&row, 12)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Load the machine's durable owner-key state row, if recorded.
+    pub async fn get_owner_state(&self) -> Result<Option<IdentityOwnerStateRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT storage_mode, owner_pubkey, created_at_ms, updated_at_ms \
+                 FROM identity_owner_state WHERE singleton = 1",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(IdentityOwnerStateRow {
+            storage_mode: get_text(&row, 0)?,
+            owner_pubkey: get_opt_text(&row, 1)?,
+            created_at_ms: get_i64(&row, 2)?,
+            updated_at_ms: get_i64(&row, 3)?,
+        }))
+    }
+
+    /// Persist the machine's durable owner-key storage mode and public key.
+    pub async fn set_owner_state(
+        &self,
+        storage_mode: &str,
+        owner_pubkey: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        let tx = self.store.begin_identity_write_txn("set_owner_state").await?;
+        let res = tx
+            .execute(
+                "INSERT INTO identity_owner_state (singleton, storage_mode, owner_pubkey, created_at_ms, updated_at_ms) \
+                 VALUES (1, ?1, ?2, ?3, ?3) \
+                 ON CONFLICT(singleton) DO UPDATE SET \
+                   storage_mode = excluded.storage_mode, \
+                   owner_pubkey = COALESCE(excluded.owner_pubkey, identity_owner_state.owner_pubkey), \
+                   updated_at_ms = excluded.updated_at_ms",
+                params![storage_mode, owner_pubkey, now_ms],
+            )
+            .await;
+        match res {
+            Ok(_) => tx.commit().await,
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Record a resumed previously-signed session waiting on login-keyring unlock.
+    pub async fn upsert_pending_signature(
+        &self,
+        row: &PendingSessionMintRow,
+    ) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("upsert_pending_signature")
+            .await?;
+        let root_pid_i64 = i64::from(row.root_pid);
+        let root_ticks_i64 = row.root_start_ticks.map(|v| v as i64);
+        let res = tx
+            .execute(
+                "INSERT INTO session_mint_pending (\
+                   session_id, agent_id, harness, root_pid, root_start_ticks, \
+                   prior_mint_id, client_key_sha256, queued_at_ms\
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                 ON CONFLICT(session_id) DO UPDATE SET \
+                   root_pid = excluded.root_pid, \
+                   root_start_ticks = excluded.root_start_ticks, \
+                   prior_mint_id = excluded.prior_mint_id, \
+                   client_key_sha256 = excluded.client_key_sha256, \
+                   queued_at_ms = excluded.queued_at_ms",
+                params![
+                    row.session_id.as_str(),
+                    row.agent_id.as_str(),
+                    row.harness.as_str(),
+                    root_pid_i64,
+                    root_ticks_i64,
+                    row.prior_mint_id.as_str(),
+                    row.client_key_sha256.as_deref(),
+                    row.queued_at_ms,
+                ],
+            )
+            .await;
+        match res {
+            Ok(_) => tx.commit().await,
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Look up one session awaiting signature completion after keyring unlock.
+    pub async fn find_pending_signature(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<PendingSessionMintRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT session_id, agent_id, harness, root_pid, root_start_ticks, \
+                        prior_mint_id, client_key_sha256, queued_at_ms \
+                 FROM session_mint_pending WHERE session_id = ?1 LIMIT 1",
+                params![session_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(PendingSessionMintRow {
+            session_id: get_text(&row, 0)?,
+            agent_id: get_text(&row, 1)?,
+            harness: get_text(&row, 2)?,
+            root_pid: get_i64(&row, 3)?.max(0) as u32,
+            root_start_ticks: get_opt_int(&row, 4)?.map(|v| v.max(0) as u64),
+            prior_mint_id: get_text(&row, 5)?,
+            client_key_sha256: get_opt_text(&row, 6)?,
+            queued_at_ms: get_i64(&row, 7)?,
+        }))
+    }
+
+    /// Count sessions currently waiting in `session_mint_pending`.
+    pub async fn count_pending_signatures(&self) -> Result<u64, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query("SELECT COUNT(*) FROM session_mint_pending", ())
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(0);
+        };
+        Ok(get_i64(&row, 0)?.max(0) as u64)
+    }
+
+    /// Look up a mint by `mint_id` in hot `session_mints` or `session_mints_archive`.
+    pub async fn find_mint_by_id(
+        &self,
+        mint_id: &str,
+    ) -> Result<Option<SessionMintRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT mint_id, session_id, agent_id, harness, reason, continuity_kind, \
+                        continuity_point, prev_mint_hash, forked_from_agent_id, \
+                        forked_from_session_id, forked_at_point, ticket_sha256, minted_at_ms, \
+                        mint_hash, identity_pubkey, identity_sig, retired_at_ms, retired_reason, \
+                        operator_override_pubkey, operator_override_sig, operator_override_reason \
+                 FROM session_mints WHERE mint_id = ?1 LIMIT 1",
+                params![mint_id],
+            )
+            .await
+            .map_err(store_err)?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            return Ok(Some(row_to_mint(&row)?));
+        }
+        drop(rows);
+        let mut arch_rows = conn
+            .query(
+                "SELECT mint_id, session_id, agent_id, harness, reason, continuity_kind, \
+                        continuity_point, prev_mint_hash, forked_from_agent_id, \
+                        forked_from_session_id, forked_at_point, ticket_sha256, minted_at_ms, \
+                        mint_hash, identity_pubkey, identity_sig, retired_at_ms, retired_reason, \
+                        operator_override_pubkey, operator_override_sig, operator_override_reason \
+                 FROM session_mints_archive WHERE mint_id = ?1 LIMIT 1",
+                params![mint_id],
+            )
+            .await
+            .map_err(store_err)?;
+        match arch_rows.next().await.map_err(store_err)? {
+            Some(row) => Ok(Some(row_to_mint(&row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// List all sessions awaiting signature completion after keyring unlock.
+    pub async fn list_pending_signatures(&self) -> Result<Vec<PendingSessionMintRow>, NexusError> {
+        let conn = self.store.identity_conn();
+        let mut rows = conn
+            .query(
+                "SELECT session_id, agent_id, harness, root_pid, root_start_ticks, \
+                        prior_mint_id, client_key_sha256, queued_at_ms \
+                 FROM session_mint_pending ORDER BY queued_at_ms ASC",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(PendingSessionMintRow {
+                session_id: get_text(&row, 0)?,
+                agent_id: get_text(&row, 1)?,
+                harness: get_text(&row, 2)?,
+                root_pid: get_i64(&row, 3)?.max(0) as u32,
+                root_start_ticks: get_opt_int(&row, 4)?.map(|v| v.max(0) as u64),
+                prior_mint_id: get_text(&row, 5)?,
+                client_key_sha256: get_opt_text(&row, 6)?,
+                queued_at_ms: get_i64(&row, 7)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Remove a pending signature row only if it still matches the exact queued version.
+    pub async fn remove_pending_signature_if_matches(
+        &self,
+        expected: &PendingSessionMintRow,
+    ) -> Result<bool, NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("remove_pending_signature_if_matches")
+            .await?;
+        let root_pid_i64 = i64::from(expected.root_pid);
+        let root_ticks_i64 = expected.root_start_ticks.map(|v| v as i64);
+        let res = tx
+            .execute(
+                "DELETE FROM session_mint_pending \
+                 WHERE session_id = ?1 \
+                   AND queued_at_ms = ?2 \
+                   AND prior_mint_id = ?3 \
+                   AND root_pid = ?4 \
+                   AND root_start_ticks IS ?5 \
+                   AND client_key_sha256 IS ?6",
+                params![
+                    expected.session_id.as_str(),
+                    expected.queued_at_ms,
+                    expected.prior_mint_id.as_str(),
+                    root_pid_i64,
+                    root_ticks_i64,
+                    expected.client_key_sha256.as_deref(),
+                ],
+            )
+            .await;
+        match res {
+            Ok(affected) => {
+                tx.commit().await?;
+                Ok(affected > 0)
+            }
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Remove a session from `session_mint_pending` once signed.
+    pub async fn remove_pending_signature(&self, session_id: &str) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("remove_pending_signature")
+            .await?;
+        let res = tx
+            .execute(
+                "DELETE FROM session_mint_pending WHERE session_id = ?1",
+                params![session_id],
+            )
+            .await;
+        match res {
+            Ok(_) => tx.commit().await,
+            Err(err) => {
+                tx.rollback(&err).await?;
+                Err(err)
+            }
+        }
     }
 
     /// Read-only aggregate summary across the session mint ledger (T-1917 Slice 5).

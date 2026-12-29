@@ -14,6 +14,7 @@ import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
 import { EntityKindError, parseEntityKind } from "@server/identity/entityKind";
 import { readStoredModelReport } from "@server/projection/modelReport";
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
+import { resolveLocalOwnerAgentId } from "@server/store/ownerIdBackfill";
 import {
   E2E_CLOSE_BUFFER_OVERFLOW,
   E2E_HANDSHAKE_TIMEOUT_MS,
@@ -63,6 +64,7 @@ import {
   resolvePeerTransportTarget,
   resolveRelayControlWsUrl,
   sanitizeNodeName,
+  selectSharedOwnerEmail,
   type PeerActiveSessionPresence,
   type PeerAgentSnapshot,
   type PeerFrame,
@@ -202,6 +204,11 @@ export interface PeerLinkManagerOptions {
   machineIdReader?: () => string;
   nexusHome?: string;
   localOwnerName?: () => string;
+  localOwnerProfile?: () =>
+    | { email?: string | null; shareEmailWithPeers?: boolean }
+    | null
+    | undefined
+    | Promise<{ email?: string | null; shareEmailWithPeers?: boolean } | null | undefined>;
   publicUrl?: string;
   relayUrl?: string;
   relayToken?: string;
@@ -372,6 +379,11 @@ export class PeerLinkManager {
   private readonly nodeSigningIdentityFn?: () => NodeSigningIdentity;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly localOwnerNameFn: () => string;
+  private readonly localOwnerProfileFn?: () =>
+    | { email?: string | null; shareEmailWithPeers?: boolean }
+    | null
+    | undefined
+    | Promise<{ email?: string | null; shareEmailWithPeers?: boolean } | null | undefined>;
   private readonly publicUrl?: string;
   private relayUrl?: string;
   private relaySource: "env" | "toml" | "catalog" | "user" | "disabled" | "unset" = "unset";
@@ -471,6 +483,7 @@ export class PeerLinkManager {
         deriveLocalNodeId(machineIdReader ? { readMachineId: machineIdReader } : undefined);
     }
     this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
+    this.localOwnerProfileFn = options.localOwnerProfile;
     this.localFingerprint = computePeerFingerprint(this.localNodeName);
     this.localNexusVersion =
       options.localNexusVersion?.trim().slice(0, 64) || resolveLocalNexusVersion();
@@ -622,6 +635,15 @@ export class PeerLinkManager {
 
   get localOwnerName(): string {
     return this.localOwnerNameFn();
+  }
+
+  private async sharedOwnerEmail(): Promise<string | undefined> {
+    if (!this.localOwnerProfileFn) return undefined;
+    try {
+      return selectSharedOwnerEmail(await this.localOwnerProfileFn());
+    } catch {
+      return undefined;
+    }
   }
 
   private assertModeAllowed(mode: PeerLinkMode): void {
@@ -1271,6 +1293,7 @@ export class PeerLinkManager {
         direction: "inbound",
         mode,
         approvalState: "approved",
+        ownerAgentId: (await resolveLocalOwnerAgentId(db)) ?? undefined,
         token,
         now: this.now(),
         localNodeName: this.localNodeName,
@@ -1464,6 +1487,7 @@ export class PeerLinkManager {
         direction: "outbound",
         mode,
         approvalState: options.approvalState ?? "approved",
+        ownerAgentId: (await resolveLocalOwnerAgentId(db)) ?? undefined,
         ownerName: options.ownerName,
         fingerprint: options.fingerprint,
         remoteNodeId: expectedRemoteNodeId,
@@ -1631,6 +1655,7 @@ export class PeerLinkManager {
       ({ invite, token } = await createPeerInvite(db, {
         node: normalized,
         mode,
+        ownerAgentId: (await resolveLocalOwnerAgentId(db)) ?? undefined,
         ownerName,
         visibility,
         expiresInMs: input.expiresInMs,
@@ -2137,10 +2162,12 @@ export class PeerLinkManager {
     const conn = this.active.get(normalized);
     if (conn && conn.generation === updated.generation) {
       conn.approvalState = "approved";
+      const ownerEmail = await this.sharedOwnerEmail();
       this.sendFrame(conn.ws, {
         t: "peer.approval",
         state: "approved",
         ownerName: this.localOwnerName,
+        ...(ownerEmail ? { ownerEmail } : {}),
       });
       this.lastRosterDigestByPeer.delete(normalized);
       await this.pushLocalRosterTo(conn);
@@ -2174,10 +2201,12 @@ export class PeerLinkManager {
     if (conn) {
       conn.approvalState = "refused";
       if (existing.direction === "inbound") {
+        const ownerEmail = await this.sharedOwnerEmail();
         this.sendFrame(conn.ws, {
           t: "peer.approval",
           state: "refused",
           ownerName: this.localOwnerName,
+          ...(ownerEmail ? { ownerEmail } : {}),
         });
       }
       this.active.delete(normalized);
@@ -4269,16 +4298,22 @@ export class PeerLinkManager {
     });
 
     if (direction === "outbound") {
-      this.sendFrame(ws, {
-        t: "peer.hello",
-        version: PEER_PROTOCOL_VERSION,
-        linkProtocolVersion: LINK_PROTOCOL_VERSION,
-        node: this.localNodeName,
-        nodeId: this.localNodeId,
-        ownerName: this.localOwnerName,
-        fingerprint: this.localFingerprint,
-        ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
-        capabilities: [...DEFAULT_PEER_CAPABILITIES],
+      void this.sharedOwnerEmail().then((ownerEmail) => {
+        if (this.stopped || this.active.get(conn.node) !== conn || ws.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        this.sendFrame(ws, {
+          t: "peer.hello",
+          version: PEER_PROTOCOL_VERSION,
+          linkProtocolVersion: LINK_PROTOCOL_VERSION,
+          node: this.localNodeName,
+          nodeId: this.localNodeId,
+          ownerName: this.localOwnerName,
+          ...(ownerEmail ? { ownerEmail } : {}),
+          fingerprint: this.localFingerprint,
+          ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
+          capabilities: [...DEFAULT_PEER_CAPABILITIES],
+        });
       });
     }
   }
@@ -4340,6 +4375,7 @@ export class PeerLinkManager {
             now: this.now(),
           });
         }
+        const ownerEmail = await this.sharedOwnerEmail();
         this.sendFrame(conn.ws, {
           t: "peer.welcome",
           version: PEER_PROTOCOL_VERSION,
@@ -4347,6 +4383,7 @@ export class PeerLinkManager {
           node: this.localNodeName,
           nodeId: this.localNodeId,
           ownerName: this.localOwnerName,
+          ...(ownerEmail ? { ownerEmail } : {}),
           fingerprint: this.localFingerprint,
           ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
           approvalState: conn.approvalState,

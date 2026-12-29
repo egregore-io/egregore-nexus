@@ -101,19 +101,14 @@ fn same_project(mode: AgentAccessMode, a: Option<&str>, b: &str) -> bool {
     mode == AgentAccessMode::Observe || a.unwrap_or("default") == b
 }
 
-fn is_owner(
-    caller: &AgentAccessCaller<'_>,
-    target: &AgentAccessTarget<'_>,
-    mode: AgentAccessMode,
-) -> bool {
+fn is_owner(caller: &AgentAccessCaller<'_>, target: &AgentAccessTarget<'_>) -> bool {
     if let Some(owner) = present(target.owner_agent_id) {
         return Some(owner) == present(caller.agent_id);
     }
     if let Some(owner) = present(target.owner_session_id) {
         return Some(owner) == present(caller.session_id);
     }
-    present(target.owner_name).is_some_and(|name| name == caller.name)
-        && same_project(mode, target.owner_project, caller.project)
+    false
 }
 
 fn grant_matches(
@@ -159,7 +154,7 @@ pub fn decide_agent_access(
     if has_reach(caller, target) {
         return AgentAccessDecision::Reach;
     }
-    if is_owner(caller, target, mode) {
+    if is_owner(caller, target) {
         return AgentAccessDecision::Owner;
     }
     if let Some(index) = grants
@@ -168,9 +163,7 @@ pub fn decide_agent_access(
     {
         return AgentAccessDecision::Grant(index);
     }
-    let owned = present(target.owner_agent_id).is_some()
-        || present(target.owner_session_id).is_some()
-        || present(target.owner_name).is_some();
+    let owned = present(target.owner_agent_id).is_some() || present(target.owner_session_id).is_some();
     if !owned && mode == AgentAccessMode::Observe {
         return AgentAccessDecision::Unowned;
     }

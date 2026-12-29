@@ -77,12 +77,10 @@ function hasReach(caller: AgentAccessCaller, target: AgentAccessTarget): boolean
 const sameProject = (mode: AgentAccessMode, a: string | null | undefined, b: string | null | undefined) =>
   mode === "observe" || (a ?? "default") === (b ?? "default");
 
-function isOwner(caller: AgentAccessCaller, target: AgentAccessTarget, mode: AgentAccessMode): boolean {
+function isOwner(caller: AgentAccessCaller, target: AgentAccessTarget): boolean {
   if (present(target.ownerAgentId)) return target.ownerAgentId === caller.agentId;
   if (present(target.ownerSessionId)) return target.ownerSessionId === caller.sessionId;
-  return present(target.ownerName)
-    && target.ownerName === caller.name
-    && sameProject(mode, target.ownerProject, caller.project);
+  return false;
 }
 
 function grantMatches(grant: AgentAccessGrant, caller: AgentAccessCaller, mode: AgentAccessMode): boolean {
@@ -105,10 +103,10 @@ export function decideAgentAccess(
     return { allow: true, via: "self" };
   }
   if (hasReach(caller, target)) return { allow: true, via: "reach" };
-  if (isOwner(caller, target, mode)) return { allow: true, via: "owner" };
+  if (isOwner(caller, target)) return { allow: true, via: "owner" };
   const grantIndex = grants.findIndex(grant => grantMatches(grant, caller, mode));
   if (grantIndex >= 0) return { allow: true, via: "grant", grantIndex };
-  const owned = present(target.ownerAgentId) || present(target.ownerSessionId) || present(target.ownerName);
+  const owned = present(target.ownerAgentId) || present(target.ownerSessionId);
   if (!owned && mode === "observe") return { allow: true, via: "unowned" };
   return { allow: false, via: "deny" };
 }

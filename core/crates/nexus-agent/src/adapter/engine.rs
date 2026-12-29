@@ -597,49 +597,94 @@ fn is_interrupted_prompt_handoff(error: &agent_client_protocol::Error) -> bool {
 
 /// Resolve once the reply stream has **streamed content and then gone quiet** for `window`.
 ///
-/// Waits for the first chunk (any reply content), then watches the activity counter: every new
-/// `session/update` resets the window; when a full `window` elapses with no new activity, returns.
-/// Never returns before content arrives, so a slow first token is handled by the caller's overall
-/// ceiling instead of being mistaken for an (empty) quiescent turn.
-async fn wait_for_quiescence(activity: &TurnActivity, window: Duration) {
-    // Phase 1: wait until the turn has produced at least one reply chunk. Re-check under the
-    // notify-then-check pattern so a chunk that lands between checks is never missed.
+/// Wait until the connection closes (`is_connection_disconnected` becomes true).
+async fn wait_for_connection_disconnect(
+    activity: &TurnActivity,
+    connection_owner: Option<&str>,
+) {
     loop {
-        if activity.buffered_len() > 0 {
-            break;
-        }
         let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if activity.is_connection_disconnected(connection_owner) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Waits for the first chunk (any reply content), then watches the activity counter: every new
+/// `session/update` resets the window; when a full `window` elapses with no new activity and no
+/// pending tool calls, returns `true`. Returns `false` immediately if the ACP connection closes
+/// before quiescence is reached.
+async fn wait_for_quiescence(
+    activity: &TurnActivity,
+    window: Duration,
+    connection_owner: Option<&str>,
+) -> bool {
+    // Phase 1: wait until the turn has produced at least one reply chunk. Re-check under the
+    // notify-then-check pattern so a chunk or disconnect between checks is never missed.
+    loop {
+        let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if activity.is_connection_disconnected(connection_owner) {
+            return false;
+        }
         if activity.buffered_len() > 0 {
             break;
         }
         notified.await;
     }
 
-    // Phase 2: idle-watch. Sleep the window; if the activity counter advanced while we slept, the
-    // stream is still live — reset and wait again. Otherwise the stream is quiescent → done.
+    // Phase 2: idle-watch. Suspend while a tool call of this turn is pending; fail immediately on
+    // disconnect; otherwise return true when a full quiet window elapses with no new activity.
     loop {
+        let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if activity.is_connection_disconnected(connection_owner) {
+            return false;
+        }
+        if activity.has_pending_tool_calls() {
+            notified.await;
+            continue;
+        }
         let before = activity.activity();
-        tokio::time::sleep(window).await;
-        if activity.activity() == before {
-            return;
+        tokio::select! {
+            biased;
+            () = wait_for_connection_disconnect(activity, connection_owner) => {
+                return false;
+            }
+            () = tokio::time::sleep(window) => {
+                if activity.is_connection_disconnected(connection_owner) {
+                    return false;
+                }
+                if activity.activity() == before && !activity.has_pending_tool_calls() {
+                    return true;
+                }
+            }
         }
     }
 }
 
 /// Resolve after this turn has produced at least one real renderable harness update and then gone
-/// quiet. Unlike [`wait_for_quiescence`], this ignores synthetic events inserted by Nexus itself.
-/// That distinction is required for observed delivery: accepted-input proves only that Nexus sent
-/// the prompt, while a new model event proves that the recipient harness actually processed it.
+/// quiet with no pending tool calls. Returns `false` immediately if the connection closes before
+/// quiescence completes. Unlike [`wait_for_quiescence`], this ignores synthetic events inserted by
+/// Nexus itself.
 async fn wait_for_model_quiescence(
     activity: &TurnActivity,
     model_events_before: u64,
     window: Duration,
-) {
+    connection_owner: Option<&str>,
+) -> bool {
     loop {
-        if activity.model_events() > model_events_before {
-            break;
-        }
         let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if activity.is_connection_disconnected(connection_owner) {
+            return false;
+        }
         if activity.model_events() > model_events_before {
             break;
         }
@@ -647,10 +692,30 @@ async fn wait_for_model_quiescence(
     }
 
     loop {
+        let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if activity.is_connection_disconnected(connection_owner) {
+            return false;
+        }
+        if activity.has_pending_tool_calls() {
+            notified.await;
+            continue;
+        }
         let before = activity.activity();
-        tokio::time::sleep(window).await;
-        if activity.activity() == before {
-            return;
+        tokio::select! {
+            biased;
+            () = wait_for_connection_disconnect(activity, connection_owner) => {
+                return false;
+            }
+            () = tokio::time::sleep(window) => {
+                if activity.is_connection_disconnected(connection_owner) {
+                    return false;
+                }
+                if activity.activity() == before && !activity.has_pending_tool_calls() {
+                    return true;
+                }
+            }
         }
     }
 }
@@ -721,7 +786,12 @@ pub fn classify_acp_slash_prompt(
 /// tool calls, plan updates, compaction progress, or confirmed mid-turn steers). Non-model
 /// bookkeeping `session/update`s (`usage_update`, `available_commands_update`, mode/config/info
 /// notifications) wake `notify` for quiescence tracking without resetting this deadline, so a
-/// wedged turn cannot hold `turn_lock` and back up the queue indefinitely (T-1852).
+/// wedged turn cannot hold `turn_lock` and back up the queue indefinitely.
+///
+/// While at least one tool call of the turn is `Pending` or `InProgress` (for example a long
+/// build or test suite running silently), the inactivity watchdog is suspended until the last
+/// pending tool call completes, fails, or is cleared on disconnect; when it finishes, a fresh
+/// `timeout` window starts for the model's follow-up output.
 async fn wait_for_inactivity_timeout(activity: &TurnActivity, timeout: Duration) {
     let mut deadline = tokio::time::Instant::now() + timeout;
     let mut last_progress = activity.turn_progress();
@@ -735,6 +805,12 @@ async fn wait_for_inactivity_timeout(activity: &TurnActivity, timeout: Duration)
             deadline = tokio::time::Instant::now() + timeout;
             continue;
         }
+        if activity.has_pending_tool_calls() {
+            notified.await;
+            last_progress = activity.turn_progress();
+            deadline = tokio::time::Instant::now() + timeout;
+            continue;
+        }
         tokio::select! {
             biased;
             () = notified => {
@@ -745,7 +821,7 @@ async fn wait_for_inactivity_timeout(activity: &TurnActivity, timeout: Duration)
                 }
             }
             () = tokio::time::sleep_until(deadline) => {
-                if activity.turn_progress() == last_progress {
+                if activity.turn_progress() == last_progress && !activity.has_pending_tool_calls() {
                     return;
                 }
             }
@@ -837,14 +913,21 @@ impl<F: std::future::Future> std::future::Future for TrackedPromptFuture<F> {
 /// follow-up turn. Hermes 0.17 emits that promotion as a `UserMessageChunk` immediately before it
 /// recursively invokes the model. The returned counter is the model-event boundary captured when
 /// that echo arrived, so events from the older turn can never settle the promoted prompt.
-async fn wait_for_prompt_promotion(activity: &TurnActivity, expected_prompt: &str) -> u64 {
+/// Returns `None` immediately if the ACP connection disconnects before promotion arrives.
+async fn wait_for_prompt_promotion(
+    activity: &TurnActivity,
+    expected_prompt: &str,
+    connection_owner: Option<&str>,
+) -> Option<u64> {
     loop {
-        if let Some(model_events_before) = activity.prompt_promotion_boundary(expected_prompt) {
-            return model_events_before;
-        }
         let notified = activity.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if let Some(model_events_before) = activity.prompt_promotion_boundary(expected_prompt) {
-            return model_events_before;
+            return Some(model_events_before);
+        }
+        if activity.is_connection_disconnected(connection_owner) {
+            return None;
         }
         notified.await;
     }
@@ -1290,6 +1373,60 @@ struct TurnActivity {
     /// Keyed compaction episode tracking for ACP bridges that emit synthetic compaction notices
     /// instead of a native compaction notification.
     compaction: Mutex<AcpCompactionState>,
+    /// In-flight ACP tool calls (`Pending` / `InProgress`) scoped to the active connection and
+    /// active turn so long-running silent commands suspend inactivity/quiescence waits until they
+    /// finish, turn scope ends, or the connection disconnects.
+    pending_tool_calls: Mutex<PendingToolCallScope>,
+}
+
+const MAX_REMEMBERED_PRIOR_TOOL_CALLS: usize = 512;
+
+#[derive(Debug, Default)]
+struct PendingToolCallScope {
+    connection_owner: Option<String>,
+    disconnected: bool,
+    next_turn_token: u64,
+    active_turn_token: Option<u64>,
+    pending_ids: HashSet<String>,
+    current_turn_ids: HashSet<String>,
+    prior_turn_ids: HashSet<String>,
+    prior_turn_order: std::collections::VecDeque<String>,
+}
+
+impl PendingToolCallScope {
+    fn retire_id(&mut self, id: String) {
+        if self.prior_turn_ids.insert(id.clone()) {
+            self.prior_turn_order.push_back(id);
+            while self.prior_turn_order.len() > MAX_REMEMBERED_PRIOR_TOOL_CALLS {
+                if let Some(oldest) = self.prior_turn_order.pop_front() {
+                    self.prior_turn_ids.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn retire_current_turn(&mut self) {
+        for id in self.current_turn_ids.drain().collect::<Vec<_>>() {
+            self.retire_id(id);
+        }
+        for id in self.pending_ids.drain().collect::<Vec<_>>() {
+            self.retire_id(id);
+        }
+    }
+}
+
+/// RAII scope bounding pending tool-call tracking to one active turn on a live connection.
+/// Bound to an exact monotonic turn token so a stale guard drop can never clear a newer turn,
+/// and retires all tool IDs seen in the ending turn so late updates cannot leak into the next turn.
+struct PendingToolTurnGuard {
+    updates: Arc<TurnActivity>,
+    token: u64,
+}
+
+impl Drop for PendingToolTurnGuard {
+    fn drop(&mut self) {
+        self.updates.end_turn_scope(self.token);
+    }
 }
 
 const CODEX_ACP_COMPACTION_SOURCE: &str = "codex-acp";
@@ -1461,6 +1598,12 @@ impl Drop for StrictBufferGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolCallObservation {
+    Accepted,
+    StalePriorTurn,
+}
+
 impl TurnActivity {
     fn new() -> Self {
         Self::for_harness(None)
@@ -1479,7 +1622,163 @@ impl TurnActivity {
             advertised_commands: Mutex::new(None),
             harness,
             compaction: Mutex::new(AcpCompactionState::default()),
+            pending_tool_calls: Mutex::new(PendingToolCallScope::default()),
         }
+    }
+
+    fn begin_connection(&self, connection_owner: &str) {
+        let mut scope = self.pending_tool_calls.lock().unwrap();
+        scope.connection_owner = Some(connection_owner.to_string());
+        scope.disconnected = false;
+        scope.active_turn_token = None;
+        scope.pending_ids.clear();
+        scope.current_turn_ids.clear();
+        scope.prior_turn_ids.clear();
+        scope.prior_turn_order.clear();
+        drop(scope);
+        self.notify.notify_waiters();
+    }
+
+    fn disconnect_connection(&self, connection_owner: &str) {
+        let mut scope = self.pending_tool_calls.lock().unwrap();
+        if scope.connection_owner.is_none()
+            || scope.connection_owner.as_deref() == Some(connection_owner)
+        {
+            scope.disconnected = true;
+            scope.active_turn_token = None;
+            scope.retire_current_turn();
+            drop(scope);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn is_connection_disconnected(&self, connection_owner: Option<&str>) -> bool {
+        let scope = self.pending_tool_calls.lock().unwrap();
+        if scope.disconnected {
+            return true;
+        }
+        if let Some(expected) = connection_owner {
+            if let Some(current) = scope.connection_owner.as_deref() {
+                return current != expected;
+            }
+        }
+        false
+    }
+
+    fn begin_turn_scope(self: &Arc<Self>, connection_owner: Option<&str>) -> PendingToolTurnGuard {
+        let mut scope = self.pending_tool_calls.lock().unwrap();
+        scope.retire_current_turn();
+        let owner_matches = match (connection_owner, scope.connection_owner.as_deref()) {
+            (Some(expected), Some(current)) => expected == current,
+            _ => true,
+        };
+        scope.next_turn_token = scope.next_turn_token.wrapping_add(1).max(1);
+        let token = scope.next_turn_token;
+        scope.active_turn_token = if !scope.disconnected && owner_matches {
+            Some(token)
+        } else {
+            None
+        };
+        drop(scope);
+        self.notify.notify_waiters();
+        PendingToolTurnGuard {
+            updates: Arc::clone(self),
+            token,
+        }
+    }
+
+    fn end_turn_scope(&self, token: u64) {
+        let mut scope = self.pending_tool_calls.lock().unwrap();
+        if scope.active_turn_token != Some(token) {
+            return;
+        }
+        let had_pending = !scope.pending_ids.is_empty();
+        scope.active_turn_token = None;
+        scope.retire_current_turn();
+        drop(scope);
+        if had_pending {
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn has_pending_tool_calls(&self) -> bool {
+        let scope = self.pending_tool_calls.lock().unwrap();
+        !scope.disconnected && !scope.pending_ids.is_empty()
+    }
+
+    fn clear_pending_tool_calls(&self) {
+        let mut scope = self.pending_tool_calls.lock().unwrap();
+        let had_pending = !scope.pending_ids.is_empty();
+        if had_pending || !scope.current_turn_ids.is_empty() {
+            scope.retire_current_turn();
+            drop(scope);
+            if had_pending {
+                self.notify.notify_waiters();
+            }
+        }
+    }
+
+    fn observe_tool_call_status(
+        &self,
+        connection_owner: Option<&str>,
+        update: &SessionUpdate,
+    ) -> ToolCallObservation {
+        let (raw_id, status) = match update {
+            SessionUpdate::ToolCall(tc) => (tc.tool_call_id.0.as_ref(), Some(tc.status)),
+            SessionUpdate::ToolCallUpdate(tcu) => {
+                (tcu.tool_call_id.0.as_ref(), tcu.fields.status)
+            }
+            _ => return ToolCallObservation::Accepted,
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return ToolCallObservation::Accepted;
+        }
+        let (changed, observation) = {
+            let mut scope = self.pending_tool_calls.lock().unwrap();
+            let owner_matches = match (connection_owner, scope.connection_owner.as_deref()) {
+                (Some(incoming), Some(current)) => incoming == current,
+                _ => true,
+            };
+            if !owner_matches {
+                (false, ToolCallObservation::StalePriorTurn)
+            } else if scope.disconnected {
+                (false, ToolCallObservation::Accepted)
+            } else {
+                let can_track =
+                    scope.active_turn_token.is_some() || scope.connection_owner.is_none();
+                if !can_track {
+                    // Inter-turn stray update on an idle connection: retire ID so a late
+                    // continuation cannot leak into the next turn, while keeping unsolicited
+                    // post-turn lifecycle handling intact.
+                    scope.retire_id(id.to_string());
+                    (false, ToolCallObservation::Accepted)
+                } else if scope.prior_turn_ids.contains(id) {
+                    // Reject late ToolCall / ToolCallUpdate belonging to a prior turn's ID so it
+                    // cannot suspend, advance progress/quiescence, or leak output into the active turn.
+                    (false, ToolCallObservation::StalePriorTurn)
+                } else {
+                    if scope.current_turn_ids.len() < MAX_REMEMBERED_PRIOR_TOOL_CALLS {
+                        scope.current_turn_ids.insert(id.to_string());
+                    }
+                    let changed = match status {
+                        Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                            scope.pending_ids.len() < MAX_TRACKED_ACP_PENDING_TOOL_CALLS
+                                && scope.pending_ids.insert(id.to_string())
+                        }
+                        Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                            scope.pending_ids.remove(id)
+                        }
+                        _ => false,
+                    };
+                    (changed, ToolCallObservation::Accepted)
+                }
+            }
+        };
+        if changed {
+            self.notify.notify_waiters();
+        }
+        observation
     }
 
     fn is_codex_acp(&self) -> bool {
@@ -1632,6 +1931,7 @@ impl TurnActivity {
     /// `ingest` sends normalized renderable events here AS THEY ARRIVE (realtime). Call
     /// `clear_live` at turn-end to close the receiver.
     fn install_live(&self) -> tokio::sync::mpsc::UnboundedReceiver<StreamEvent> {
+        self.clear_pending_tool_calls();
         self.live.lock().unwrap().install_owned().1
     }
 
@@ -1641,6 +1941,7 @@ impl TurnActivity {
         LiveRelayToken,
         tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     ) {
+        self.clear_pending_tool_calls();
         self.live.lock().unwrap().install_owned()
     }
 
@@ -1651,11 +1952,13 @@ impl TurnActivity {
         live.sender = None;
         drop(live);
         self.reset_block_ids();
+        self.clear_pending_tool_calls();
     }
 
     fn clear_live_owned(&self, token: LiveRelayToken) {
         if self.live.lock().unwrap().clear_owned(token) {
             self.reset_block_ids();
+            self.clear_pending_tool_calls();
         }
     }
 
@@ -1679,7 +1982,21 @@ impl TurnActivity {
     /// quiescence window (the bridge is alive). A non-renderable update is not buffered but is still
     /// counted as activity. This replaces the old AgentMessageChunk-only capture: no variant is
     /// dropped from the relayed stream now.
+    #[cfg(test)]
     fn ingest(&self, update: &SessionUpdate) {
+        self.ingest_for_connection(None, update);
+    }
+
+    fn ingest_for_connection(&self, connection_owner: Option<&str>, update: &SessionUpdate) {
+        if self.observe_tool_call_status(connection_owner, update)
+            == ToolCallObservation::StalePriorTurn
+        {
+            debug!(
+                target: "nexus_agent::acp",
+                "ignoring stale tool call notification from prior turn"
+            );
+            return;
+        }
         if let SessionUpdate::AvailableCommandsUpdate(commands) = update {
             *self.advertised_commands.lock().unwrap() = Some(
                 commands
@@ -1890,12 +2207,13 @@ impl TurnActivity {
             .find_map(|(prompt, boundary)| (prompt == expected_prompt).then_some(*boundary))
     }
 
-    /// Reset for a fresh turn: clear the buffer (activity is a monotonic counter, so callers snapshot
-    /// it instead of resetting — avoids a race with late notifications from a prior turn).
+    /// Reset for a fresh turn: clear the buffer, promotions, block IDs, and any leftover pending
+    /// tool call IDs (activity is a monotonic counter, so callers snapshot it instead of resetting).
     fn reset_buffer(&self) {
         self.buffer.lock().unwrap().clear();
         self.prompt_promotions.lock().unwrap().clear();
         self.reset_block_ids();
+        self.clear_pending_tool_calls();
     }
 
     fn take(&self) -> Vec<StreamEvent> {
@@ -4104,6 +4422,7 @@ impl AcpEngine {
         };
         self.model_metadata.lock().unwrap().begin(&connection_owner);
         self.native_state.lock().unwrap().begin(&connection_owner);
+        self.updates.begin_connection(&connection_owner);
         let protocol = super::session_protocol::Bridge::new(
             self.bridge_limits.clone(),
             self.native_state.clone(),
@@ -4922,6 +5241,7 @@ impl AcpEngine {
             )
         };
         let acp_session = session_id.0.clone();
+        let _tool_turn_guard = self.updates.begin_turn_scope(Some(model_owner.as_str()));
         let require_terminal_response = strict || accepted_event.is_some();
 
         // The wire hop: the ACP `session/prompt` request actually leaving for the harness. A live
@@ -5053,18 +5373,35 @@ impl AcpEngine {
                                 // Hermes acknowledged only its volatile busy-session queue. Keep the
                                 // Nexus obligation unsettled until Hermes emits the exact user prompt
                                 // at queue promotion, then require new model output after that causal
-                                // boundary. A daemon restart before promotion cancels this wait and the
-                                // durable obligation is replayed into the resurrected harness.
-                                let promoted_at = wait_for_prompt_promotion(
+                                // boundary. A daemon restart or child exit before promotion ends this
+                                // wait cleanly so the durable obligation is replayed.
+                                let Some(promoted_at) = wait_for_prompt_promotion(
                                     &activity,
                                     &expected_prompt,
-                                ).await;
-                                wait_for_model_quiescence(
+                                    Some(model_owner.as_str()),
+                                )
+                                .await
+                                else {
+                                    return TurnEnd::Response(Err(
+                                        agent_client_protocol::Error::internal_error()
+                                            .data("ACP connection closed before prompt promotion"),
+                                    ));
+                                };
+                                if wait_for_model_quiescence(
                                     &activity,
                                     promoted_at,
                                     quiescence,
-                                ).await;
-                                TurnEnd::Quiescent
+                                    Some(model_owner.as_str()),
+                                )
+                                .await
+                                {
+                                    TurnEnd::Quiescent
+                                } else {
+                                    TurnEnd::Response(Err(
+                                        agent_client_protocol::Error::internal_error()
+                                            .data("ACP connection closed before turn quiescence"),
+                                    ))
+                                }
                             } else {
                                 TurnEnd::Response(response)
                             }
@@ -5073,11 +5410,21 @@ impl AcpEngine {
                         // `session/prompt`. A real model update followed by silence proves that the
                         // recipient processed the delivery. Synthetic accepted-input does not advance
                         // `model_events`, so an empty/provider-rejected turn cannot take this path.
-                        () = wait_for_model_quiescence(
+                        quiescent = wait_for_model_quiescence(
                             &activity,
                             model_events_before,
                             quiescence,
-                        ) => TurnEnd::Quiescent,
+                            Some(model_owner.as_str()),
+                        ) => {
+                            if quiescent {
+                                TurnEnd::Quiescent
+                            } else {
+                                TurnEnd::Response(Err(
+                                    agent_client_protocol::Error::internal_error()
+                                        .data("ACP connection closed before turn quiescence"),
+                                ))
+                            }
+                        },
                     }
                 } else if require_terminal_response
                     && is_quiescence_compat_harness(self.harness.as_ref())
@@ -5089,11 +5436,21 @@ impl AcpEngine {
                         // answer `session/prompt`. A new renderable model event followed by silence is
                         // recipient-side evidence for this exact observed delivery; the synthetic
                         // accepted-input event does not advance `model_events`.
-                        () = wait_for_model_quiescence(
+                        quiescent = wait_for_model_quiescence(
                             &activity,
                             model_events_before,
                             quiescence,
-                        ) => TurnEnd::Quiescent,
+                            Some(model_owner.as_str()),
+                        ) => {
+                            if quiescent {
+                                TurnEnd::Quiescent
+                            } else {
+                                TurnEnd::Response(Err(
+                                    agent_client_protocol::Error::internal_error()
+                                        .data("ACP connection closed before turn quiescence"),
+                                ))
+                            }
+                        },
                     }
                 } else if require_terminal_response {
                     // Other durable bus deliveries require the authoritative ACP terminal response.
@@ -5107,8 +5464,21 @@ impl AcpEngine {
                         .err()
                         .is_some_and(is_interrupted_prompt_handoff)
                     {
-                        wait_for_model_quiescence(&activity, model_events_before, quiescence).await;
-                        TurnEnd::InterruptedPromptHandoff
+                        if wait_for_model_quiescence(
+                            &activity,
+                            model_events_before,
+                            quiescence,
+                            Some(model_owner.as_str()),
+                        )
+                        .await
+                        {
+                            TurnEnd::InterruptedPromptHandoff
+                        } else {
+                            TurnEnd::Response(Err(
+                                agent_client_protocol::Error::internal_error()
+                                    .data("ACP connection closed during prompt handoff"),
+                            ))
+                        }
                     } else {
                         TurnEnd::Response(response)
                     }
@@ -5118,7 +5488,20 @@ impl AcpEngine {
                         response = &mut prompt_response => TurnEnd::Response(response),
                         // (2) Legacy/direct-drive fallback: content streamed, then the bridge fell
                         // silent. Never used by the observed durable bus-delivery seam.
-                        () = wait_for_quiescence(&activity, quiescence) => TurnEnd::Quiescent,
+                        quiescent = wait_for_quiescence(
+                            &activity,
+                            quiescence,
+                            Some(model_owner.as_str()),
+                        ) => {
+                            if quiescent {
+                                TurnEnd::Quiescent
+                            } else {
+                                TurnEnd::Response(Err(
+                                    agent_client_protocol::Error::internal_error()
+                                        .data("ACP connection closed before turn quiescence"),
+                                ))
+                            }
+                        },
                     }
                 }
             };
@@ -5570,6 +5953,11 @@ impl AcpEngine {
             let mut buffer = self.updates.buffer.lock().unwrap();
             let mut promotions = self.updates.prompt_promotions.lock().unwrap();
 
+            // Arm pending tool-call tracking BEFORE committing the prompt write or releasing
+            // locks so a fast first tool notification cannot race ahead of turn scope arming.
+            // If commit fails, early return drops `tool_turn_guard` before releasing `turn_lock`.
+            let tool_turn_guard = self.updates.begin_turn_scope(Some(model_owner.as_str()));
+
             let fg = fence_guard.as_ref().expect("fence guard held");
             let (prompt_turn, write_admitted_rx) = match protocol.commit_legacy_prompt_write(
                 &connection,
@@ -5663,6 +6051,7 @@ impl AcpEngine {
                 let _turn_guard = supervisor_turn_guard;
                 let _active_turn = active_turn;
                 let _pending_metadata = pending_metadata;
+                let _tool_turn_guard = tool_turn_guard;
                 let relay_guard = relay_guard;
 
                 // Phase 1: Write admission wait (strictly after stdin.write_all + \n + flush).
@@ -5711,6 +6100,7 @@ impl AcpEngine {
                             },
                         );
                         drop(relay_guard);
+                        drop(_tool_turn_guard);
                         drop(_pending_metadata);
                         drop(_active_turn);
                         drop(_turn_guard);
@@ -5742,6 +6132,7 @@ impl AcpEngine {
                             },
                         );
                         drop(relay_guard);
+                        drop(_tool_turn_guard);
                         drop(_pending_metadata);
                         drop(_active_turn);
                         drop(_turn_guard);
@@ -5760,22 +6151,70 @@ impl AcpEngine {
                                         response.usage.is_none() && updates.has_hermes_busy_queue_ack()
                                     });
                                     if deferred {
-                                        let promoted_at = wait_for_prompt_promotion(&updates, &expected_prompt).await;
-                                        wait_for_model_quiescence(&updates, promoted_at, quiescence).await;
-                                        TurnEnd::Quiescent
+                                        let Some(promoted_at) = wait_for_prompt_promotion(
+                                            &updates,
+                                            &expected_prompt,
+                                            Some(model_owner.as_str()),
+                                        )
+                                        .await
+                                        else {
+                                            return TurnEnd::Response(Err(
+                                                agent_client_protocol::Error::internal_error()
+                                                    .data("ACP connection closed before prompt promotion"),
+                                            ));
+                                        };
+                                        if wait_for_model_quiescence(
+                                            &updates,
+                                            promoted_at,
+                                            quiescence,
+                                            Some(model_owner.as_str()),
+                                        )
+                                        .await
+                                        {
+                                            TurnEnd::Quiescent
+                                        } else {
+                                            TurnEnd::Response(Err(
+                                                agent_client_protocol::Error::internal_error()
+                                                    .data("ACP connection closed before turn quiescence"),
+                                            ))
+                                        }
                                     } else {
                                         TurnEnd::Response(response)
                                     }
                                 }
-                                () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
-                                    TurnEnd::Quiescent
+                                quiescent = wait_for_model_quiescence(
+                                    &updates,
+                                    model_events_before,
+                                    quiescence,
+                                    Some(model_owner.as_str()),
+                                ) => {
+                                    if quiescent {
+                                        TurnEnd::Quiescent
+                                    } else {
+                                        TurnEnd::Response(Err(
+                                            agent_client_protocol::Error::internal_error()
+                                                .data("ACP connection closed before turn quiescence"),
+                                        ))
+                                    }
                                 }
                             }
                         } else if is_quiescence_compat_harness(harness.as_ref()) {
                             tokio::select! {
                                 response = &mut prompt_response => TurnEnd::Response(response),
-                                () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
-                                    TurnEnd::Quiescent
+                                quiescent = wait_for_model_quiescence(
+                                    &updates,
+                                    model_events_before,
+                                    quiescence,
+                                    Some(model_owner.as_str()),
+                                ) => {
+                                    if quiescent {
+                                        TurnEnd::Quiescent
+                                    } else {
+                                        TurnEnd::Response(Err(
+                                            agent_client_protocol::Error::internal_error()
+                                                .data("ACP connection closed before turn quiescence"),
+                                        ))
+                                    }
                                 }
                             }
                         } else {
@@ -5785,9 +6224,21 @@ impl AcpEngine {
                                 .err()
                                 .is_some_and(is_interrupted_prompt_handoff)
                             {
-                                wait_for_model_quiescence(&updates, model_events_before, quiescence)
-                                    .await;
-                                TurnEnd::InterruptedPromptHandoff
+                                if wait_for_model_quiescence(
+                                    &updates,
+                                    model_events_before,
+                                    quiescence,
+                                    Some(model_owner.as_str()),
+                                )
+                                .await
+                                {
+                                    TurnEnd::InterruptedPromptHandoff
+                                } else {
+                                    TurnEnd::Response(Err(
+                                        agent_client_protocol::Error::internal_error()
+                                            .data("ACP connection closed during prompt handoff"),
+                                    ))
+                                }
                             } else {
                                 TurnEnd::Response(response)
                             }
@@ -5986,6 +6437,7 @@ impl AcpEngine {
 
                 // Clear ONLY our exact relay_token -> closes relay_rx for Projection Task!
                 drop(relay_guard);
+                drop(_tool_turn_guard);
                 let _ = supervisor_native_done_tx.send(terminal);
                 drop(_pending_metadata);
                 drop(_active_turn);
@@ -7411,7 +7863,7 @@ async fn run_connection(
                     // resets the quiescence window — otherwise we could declare turn-end mid-stream.
                     // Turn-end proper is the `session/prompt` response's StopReason (or, for bridges
                     // that never send it, quiescence once content has streamed).
-                    updates.ingest(&notification.update);
+                    updates.ingest_for_connection(Some(&connection_owner), &notification.update);
                     Ok(())
                 }
             },
@@ -8070,6 +8522,7 @@ async fn run_connection(
     updates.reset_block_ids();
     native_state.lock().unwrap().close(&connection_owner);
     protocol.disconnect();
+    updates.disconnect_connection(&connection_owner);
     let mut join_set = std::mem::take(&mut *perm_tasks.lock().unwrap());
     if !join_set.is_empty() {
         let drain_grace = permission_deadline

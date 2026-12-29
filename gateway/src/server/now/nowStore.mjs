@@ -1484,8 +1484,7 @@ export function createGatewayNowStore(options = {}) {
       }
       if (!resolved.owner || (!resolved.owner.ownerAgentId && !resolved.owner.ownerName)) return true;
       if (
-        resolved.owner.ownerName === caller.name
-        || resolved.owner.ownerSessionId === "local-operator"
+        resolved.owner.ownerSessionId === "local-operator"
         || resolved.owner.ownerAgentId === "local:default:local-operator"
         || (caller.agentId && resolved.owner.ownerAgentId === caller.agentId)
       ) {

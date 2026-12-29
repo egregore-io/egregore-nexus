@@ -481,6 +481,43 @@ function isHumanIdentityRecord(agentId: string, _metadata: Record<string, unknow
  * non-owner `metadata.role`) seeded into `identities_directory_v1` on clean and upgraded homes
  * where `identities_metadata_v1` has no custom role entry.
  */
+export interface AuthoritativeOwnerCandidate {
+  [key: string]: unknown;
+  agent_id?: unknown;
+  name?: unknown;
+  tier?: unknown;
+  status?: unknown;
+  metadata_json?: unknown;
+}
+
+/**
+ * Select the single authoritative durable human owner row (`h_*`) from directory rows joined
+ * with `identities_metadata_v1`. Ignores disabled/revoked rows and non-owner humans; prefers
+ * explicit `metadata.role === "owner"`, then an active `tier === "admin"` human without an
+ * explicit non-owner role.
+ */
+export function selectAuthoritativeOwnerRow<T extends AuthoritativeOwnerCandidate>(
+  rows: readonly T[],
+): T | undefined {
+  let fallbackAdminHuman: T | undefined;
+  for (const row of rows) {
+    const agentId = optionalString(row.agent_id);
+    if (!agentId || !agentId.startsWith("h_")) continue;
+    const status = (optionalString(row.status) ?? "active").toLowerCase();
+    if (status === "disabled" || status === "revoked") continue;
+    const metadata = parseObject(row.metadata_json);
+    const explicitRole = optionalString(metadata.role)?.toLowerCase();
+    const tier = optionalString(row.tier)?.toLowerCase();
+    if (explicitRole === "owner") {
+      return row;
+    }
+    if (explicitRole === undefined && tier === "admin" && !fallbackAdminHuman) {
+      fallbackAdminHuman = row;
+    }
+  }
+  return fallbackAdminHuman;
+}
+
 export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdentity | undefined> {
   let result: { rows: Row[] };
   try {
@@ -503,23 +540,8 @@ export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdent
       ORDER BY d.updated_at DESC, d.agent_id ASC
     `);
   }
-  let fallbackAdminHuman: CanonicalIdentity | undefined;
-  for (const row of result.rows) {
-    const agentId = optionalString(row.agent_id);
-    if (!agentId || !agentId.startsWith("h_")) continue;
-    const status = (optionalString(row.status) ?? "active").toLowerCase();
-    if (status === "disabled" || status === "revoked") continue;
-    const metadata = parseObject(row.metadata_json);
-    const explicitRole = optionalString(metadata.role)?.toLowerCase();
-    const tier = optionalString(row.tier)?.toLowerCase();
-    if (explicitRole === "owner") {
-      return canonicalIdentityFromRow(row);
-    }
-    if (explicitRole === undefined && tier === "admin" && !fallbackAdminHuman) {
-      fallbackAdminHuman = canonicalIdentityFromRow(row);
-    }
-  }
-  return fallbackAdminHuman;
+  const selected = selectAuthoritativeOwnerRow(result.rows);
+  return selected ? canonicalIdentityFromRow(selected) : undefined;
 }
 
 function isAgentMemberKind(kind: string): boolean {

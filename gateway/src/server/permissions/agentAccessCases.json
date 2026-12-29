@@ -184,7 +184,7 @@
       "expect": "owner"
     },
     {
-      "name": "owner by name in the same project",
+      "name": "owner by name alone is denied (no fallback by name)",
       "mode": "control",
       "caller": {
         "agentId": null,
@@ -195,7 +195,7 @@
         "ownerName": "lead-human",
         "ownerProject": "default"
       },
-      "expect": "owner"
+      "expect": "deny"
     },
     {
       "name": "an owner name in another project is not the owner (control)",
@@ -213,7 +213,7 @@
       "expect": "deny"
     },
     {
-      "name": "an owner name in another project still owns for observation (project is metadata)",
+      "name": "owner by name alone is unowned for observation (no fallback by name)",
       "mode": "observe",
       "caller": {
         "agentId": null,
@@ -225,7 +225,7 @@
         "ownerName": "lead-human",
         "ownerProject": "default"
       },
-      "expect": "owner"
+      "expect": "unowned"
     },
     {
       "name": "a viewer grant reads",

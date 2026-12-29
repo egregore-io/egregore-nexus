@@ -322,6 +322,15 @@ impl AppState {
                 .map_err(|error| error.to_contract_error())?;
             Some((descriptor, None))
         } else {
+            self.ensure_signed_session_mint(
+                &descriptor.session.0,
+                &descriptor.agent_id,
+                descriptor.kind.as_str(),
+                client_key,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_contract_error())?;
             None
         };
         let observation = if let Some(profile) = profile {

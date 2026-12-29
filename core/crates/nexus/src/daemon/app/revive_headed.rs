@@ -3512,6 +3512,22 @@ impl AppState {
                     return Err(fail(pty_err(err)));
                 }
                 let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
+                if let Some(stored_key) = m.row.client_key.as_deref() {
+                    let revived_agent_id = m
+                        .row
+                        .agent_id
+                        .as_deref()
+                        .unwrap_or(m.row.session_id.0.as_str());
+                    let _ = self
+                        .ensure_signed_session_mint(
+                            &m.row.session_id.0,
+                            revived_agent_id,
+                            m.row.kind.as_str(),
+                            stored_key,
+                            Some(nexus_store::repos::MintReason::Resume),
+                        )
+                        .await;
+                }
                 if let Some(o) = gw.as_mut() {
                     if let Err(err) = self
                         .attach_pty_session_machinery_with_online_mode(
@@ -3569,11 +3585,48 @@ impl AppState {
                             stored_key,
                         )
                         .is_some();
+                    if !adopted_key {
+                        if let Err(error) = self
+                            .session_key_proofs
+                            .mint_session_key_from_stored_handle(
+                                std::path::Path::new(&self.nexus_home),
+                                &m.row.session_id.0,
+                                stored_key,
+                            )
+                        {
+                            tracing::warn!(
+                                target: "nexus::auth",
+                                session = %m.row.session_id,
+                                %error,
+                                "failed to re-mint missing ephemeral session key during startup_revive mux adoption"
+                            );
+                        }
+                    }
+                    let revived_agent_id = m
+                        .row
+                        .agent_id
+                        .as_deref()
+                        .unwrap_or(m.row.session_id.0.as_str());
+                    // Never hash a stored `sha256:<hex>` handle as if it were a plaintext client key.
+                    let mint_client_key = if stored_key.starts_with("sha256:") {
+                        ""
+                    } else {
+                        stored_key
+                    };
+                    let _ = self
+                        .ensure_signed_session_mint(
+                            &m.row.session_id.0,
+                            revived_agent_id,
+                            m.row.kind.as_str(),
+                            mint_client_key,
+                            Some(nexus_store::repos::MintReason::Resume),
+                        )
+                        .await;
                     tracing::debug!(
                         target: "nexus::auth",
                         session = %m.row.session_id,
                         adopted_key,
-                        "checked persisted ephemeral session key during startup_revive mux adoption"
+                        "verified ephemeral session key and signed mint during startup_revive mux adoption"
                     );
                 }
                 let mut health = sup

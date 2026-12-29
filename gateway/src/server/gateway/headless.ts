@@ -60,6 +60,7 @@ import {
   type GatewayHookService,
 } from "../hooks/service";
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
+import { fetchSharedOwnerEmailFromDaemon } from "../api/ownerProfile";
 import { createDaemonDeviceAuthoritySync } from "../devices/coreSync";
 import {
   startGatewayCoreDeviceSyncRecovery,
@@ -423,6 +424,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     const manager = new PeerLinkManager({
       db: getGatewayStore,
       nexusHome,
+      localOwnerProfile: () => fetchSharedOwnerEmailFromDaemon(nexusHome),
       allowTalkMode: resolveHeadlessAllowTalkLinks(nexusHome),
       nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity({ nexusHome }),
       publicUrl: process.env.NEXUS_PUBLIC_URL?.trim() || process.env.NEXUS_WEB_PUBLIC_URL?.trim() || undefined,

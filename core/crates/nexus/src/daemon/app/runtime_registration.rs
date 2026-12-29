@@ -274,6 +274,240 @@ impl AppState {
         Ok(registered)
     }
 
+    /// Ensure `session_id` has a valid signed session mint bound to `client_key`.
+    ///
+    /// Shared across launch, resume, revive, takeover, and boot adoption:
+    /// - No existing mint -> mints and advances `identity_heads` via CAS.
+    /// - Existing mint with matching ticket -> no-op.
+    /// - Existing mint with rotated ticket -> appends a signed chained ticket rotation retiring
+    ///   the prior ticket so resumed sessions stop logging `mint_ticket_mismatch`.
+    /// - Signing failure -> records a visible health warning and logs; fails start when
+    ///   `enforce_session_mint` is enabled.
+    pub async fn ensure_signed_session_mint(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        harness: &str,
+        client_key: &str,
+        explicit_reason: Option<nexus_store::repos::MintReason>,
+    ) -> Result<(), NexusError> {
+        let policy = *self
+            .process_identity_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let repo = nexus_store::repos::SessionMints::new(&self.store);
+        let existing_mint = match repo.find_by_session_id(session_id).await {
+            Ok(m) => m,
+            Err(err) => {
+                self.process_identity_auditor
+                    .record_mint_warning("mint_lookup_failed");
+                tracing::warn!(
+                    target: "nexus::auth",
+                    agent_id,
+                    session_id,
+                    error = %err,
+                    "session mint lookup failed during start"
+                );
+                if policy.enforce_session_mint {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        };
+
+        let result: Result<(), NexusError> = if self.session_mints.is_owner_key_lost() {
+            self.process_identity_auditor
+                .record_mint_warning("owner_key_lost_signing_refused");
+            tracing::warn!(
+                target: "nexus::auth",
+                agent_id,
+                session_id,
+                "persistent owner key is lost; refusing new mint attestation until explicit re-authentication"
+            );
+            Err(NexusError::Invalid(
+                "persistent owner key is lost; explicit re-authentication required".into(),
+            ))
+        } else if self.session_mints.is_owner_key_locked() {
+            // While the login keyring is locked, never grant new rights and never block a
+            // previously-signed resumed session bound to its Nexus-started root process.
+            let prior_mint = match &existing_mint {
+                Some(m)
+                    if crate::daemon::session_mint::verify_mint_record(m).is_ok() =>
+                {
+                    Some(m.clone())
+                }
+                None => match repo.get_head(agent_id).await {
+                    Ok(Some(head)) => repo
+                        .find_mint_by_id(&head.head_mint_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|m| crate::daemon::session_mint::verify_mint_record(m).is_ok()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let (Some(prior), Some((root_pid, Some(root_start_ticks)))) = (
+                prior_mint,
+                self.session_key_proofs.root_process(session_id),
+            ) {
+                let effective_ticket_digest = if !client_key.is_empty() {
+                    Ok(Some(crate::daemon::session_mint::derive_ticket_sha256(
+                        client_key,
+                    )))
+                } else {
+                    // During adoption of a stored `sha256:<hex>` row while locked, require a
+                    // verified rotation history read; never treat a read failure as empty history
+                    // or fall back to an obsolete original ticket digest.
+                    crate::daemon::session_mint::current_verified_ticket_digest(
+                        &self.store,
+                        &prior,
+                    )
+                    .await
+                };
+                match effective_ticket_digest {
+                    Err(err) => {
+                        self.process_identity_auditor
+                            .record_mint_warning("pending_rotation_read_failed");
+                        Err(err)
+                    }
+                    Ok(Some(ticket_digest)) => {
+                        let pending_row = nexus_store::repos::PendingSessionMintRow {
+                            session_id: session_id.to_string(),
+                            agent_id: agent_id.to_string(),
+                            harness: harness.to_string(),
+                            root_pid,
+                            root_start_ticks: Some(root_start_ticks),
+                            prior_mint_id: prior.mint_id,
+                            client_key_sha256: Some(ticket_digest),
+                            queued_at_ms: nexus_common::now(),
+                        };
+                        if let Err(err) = repo.upsert_pending_signature(&pending_row).await {
+                            Err(err)
+                        } else {
+                            // Recheck after enqueue so an unlock racing with upsert never strands the row.
+                            if !self.session_mints.is_owner_key_locked() {
+                                self.session_mints.unlock_notify().notify_one();
+                                let refresh_lock = self.session_mints.owner_refresh_lock();
+                                let _guard = refresh_lock.lock().await;
+                                let _ = self
+                                    .session_mints
+                                    .flush_pending_signatures_with_policy(
+                                        &self.store,
+                                        policy.enforce_session_succession,
+                                    )
+                                    .await;
+                            } else {
+                                self.process_identity_auditor
+                                    .record_mint_warning("owner_key_locked_signature_pending");
+                                tracing::warn!(
+                                    target: "nexus::auth",
+                                    agent_id,
+                                    session_id,
+                                    root_pid,
+                                    "owner keyring locked; queued previously-signed resumed session as signature_pending"
+                                );
+                            }
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(NexusError::Invalid(
+                        "owner keyring is locked; pending signature requires client_key digest"
+                            .into(),
+                    )),
+                }
+            } else {
+                Err(NexusError::Invalid(
+                    "owner keyring is locked; cannot mint unattested session or session without complete root evidence".into(),
+                ))
+            }
+        } else {
+            match existing_mint {
+                None => {
+                    let reason = match explicit_reason {
+                        Some(r) => r,
+                        None => {
+                            let has_head = repo.get_head(agent_id).await.ok().flatten().is_some();
+                            if has_head {
+                                nexus_store::repos::MintReason::Resume
+                            } else {
+                                nexus_store::repos::MintReason::Launch
+                            }
+                        }
+                    };
+                    self.session_mints
+                        .succeed_head(
+                            &self.store,
+                            crate::daemon::session_mint::SucceedHeadInput {
+                                session_id: session_id.to_string(),
+                                agent_id: agent_id.to_string(),
+                                harness: harness.to_string(),
+                                reason,
+                                continuity_kind: nexus_store::repos::MintContinuityKind::None,
+                                continuity_point: None,
+                                expected_prev_mint_id: None,
+                                client_key: (!client_key.is_empty()).then(|| client_key.to_string()),
+                                minted_at_ms: None,
+                            },
+                            policy.enforce_session_succession,
+                        )
+                        .await
+                        .map(|_| ())
+                }
+                Some(mint) if !client_key.is_empty() => {
+                    match crate::daemon::session_mint::verify_caller_ticket(
+                        &self.store,
+                        session_id,
+                        client_key,
+                    )
+                    .await
+                    {
+                        Ok(crate::daemon::session_mint::MintTicketStatus::Valid { .. }) => Ok(()),
+                        Ok(crate::daemon::session_mint::MintTicketStatus::TicketMismatch { .. })
+                        | Ok(crate::daemon::session_mint::MintTicketStatus::Retired { .. }) => {
+                            let reason =
+                                explicit_reason.unwrap_or(nexus_store::repos::MintReason::Resume);
+                            self.session_mints
+                                .rotate_session_ticket(&self.store, &mint, client_key, reason)
+                                .await
+                                .map(|_| ())
+                        }
+                        Ok(crate::daemon::session_mint::MintTicketStatus::Unminted)
+                        | Ok(crate::daemon::session_mint::MintTicketStatus::SignaturePending {
+                            ..
+                        }) => Ok(()),
+                        Ok(crate::daemon::session_mint::MintTicketStatus::InvalidMint {
+                            reason,
+                            ..
+                        }) => Err(NexusError::Invalid(format!("existing mint invalid: {reason}"))),
+                        Err(err) => Err(err),
+                    }
+                }
+                Some(_) => Ok(()),
+            }
+        };
+
+        if let Err(err) = result {
+            let reason_key = match &err {
+                NexusError::Conflict(_) => "mint_conflict",
+                NexusError::Invalid(_) => "mint_invalid",
+                _ => "mint_signing_failed",
+            };
+            self.process_identity_auditor.record_mint_warning(reason_key);
+            tracing::warn!(
+                target: "nexus::auth",
+                agent_id,
+                session_id,
+                error = %err,
+                "session mint signing failed during start"
+            );
+            if policy.enforce_session_mint {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn register_prepared_runtime(
         &self,
         registered: &RegisteredRuntime,
@@ -295,58 +529,14 @@ impl AppState {
         )
         .await?;
 
-        // T-1917 Slice 2: mint a signed session record & advance `identity_heads` via CAS.
-        // While `enforce_session_succession` is off (log-only default), predecessor mints are
-        // never retired or killed; only `auth.mint.would_retire_predecessor` is logged.
-        let enforce_succession = self
-            .process_identity_policy
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .enforce_session_succession;
-        let existing_mint = nexus_store::repos::SessionMints::new(&self.store)
-            .find_by_session_id(&registered.session.0)
-            .await
-            .ok()
-            .flatten();
-        if existing_mint.is_none() {
-            let has_head = nexus_store::repos::SessionMints::new(&self.store)
-                .get_head(&registered.agent_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            let reason = if has_head {
-                nexus_store::repos::MintReason::Resume
-            } else {
-                nexus_store::repos::MintReason::Launch
-            };
-            if let Err(err) = self
-                .session_mints
-                .succeed_head(
-                    &self.store,
-                    crate::daemon::session_mint::SucceedHeadInput {
-                        session_id: registered.session.0.clone(),
-                        agent_id: registered.agent_id.clone(),
-                        harness: registered.kind.as_str().to_string(),
-                        reason,
-                        continuity_kind: nexus_store::repos::MintContinuityKind::None,
-                        continuity_point: None,
-                        expected_prev_mint_id: None,
-                        client_key: Some(client_key.to_string()),
-                        minted_at_ms: None,
-                    },
-                    enforce_succession,
-                )
-                .await
-            {
-                tracing::warn!(
-                    agent_id = %registered.agent_id,
-                    session_id = %registered.session.0,
-                    error = %err,
-                    "T-1917 session mint succession skipped on register_prepared_runtime"
-                );
-            }
-        }
+        self.ensure_signed_session_mint(
+            &registered.session.0,
+            &registered.agent_id,
+            registered.kind.as_str(),
+            client_key,
+            None,
+        )
+        .await?;
 
         // T-1867 production wiring: notify enabled `lifecycle.transition` / `session.context`
         // plugins and drain persistent `inbox.db` into the live runtime (zero overhead when no

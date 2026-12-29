@@ -124,20 +124,92 @@ impl AppState {
                     );
                 }
                 if let Some(stored_key) = row.client_key.as_deref() {
-                    let adopted_key = self
-                        .session_key_proofs
-                        .adopt_session_key_if_present(
-                            std::path::Path::new(&self.nexus_home),
+                    let verified_root = runtime
+                        .os_pid
+                        .and_then(|p| u32::try_from(p).ok())
+                        .filter(|p| *p > 0)
+                        .and_then(|pid| {
+                            let id = nexus_common::process_ids::process_identity_for_pid(pid)?;
+                            if let Some(manifest) = adopted_manifest.as_ref() {
+                                let m_pid = manifest.pid;
+                                if m_pid > 0 && m_pid != pid {
+                                    // Prefer the verified manifest host pid if os_pid drifted.
+                                    let mid = nexus_common::process_ids::process_identity_for_pid(m_pid)?;
+                                    return Some((m_pid, mid.start_time_ticks));
+                                }
+                            }
+                            Some((pid, id.start_time_ticks))
+                        })
+                        .or_else(|| {
+                            adopted_manifest.as_ref().and_then(|m| {
+                                let id = nexus_common::process_ids::process_identity_for_pid(m.pid)?;
+                                Some((m.pid, id.start_time_ticks))
+                            })
+                        });
+                    if let Some((root_pid, root_start_ticks)) = verified_root {
+                        self.session_key_proofs.record_root_process(
                             &session.0,
-                            stored_key,
-                        )
-                        .is_some();
-                    tracing::debug!(
-                        target: "nexus::auth",
-                        session = %session,
-                        adopted_key,
-                        "checked persisted ephemeral session key during PTY boot adoption"
-                    );
+                            root_pid,
+                            root_start_ticks,
+                        );
+                        let adopted_key = self
+                            .session_key_proofs
+                            .adopt_session_key_if_present(
+                                std::path::Path::new(&self.nexus_home),
+                                &session.0,
+                                stored_key,
+                            )
+                            .is_some();
+                        if !adopted_key {
+                            if let Err(error) = self
+                                .session_key_proofs
+                                .mint_session_key_from_stored_handle(
+                                    std::path::Path::new(&self.nexus_home),
+                                    &session.0,
+                                    stored_key,
+                                )
+                            {
+                                tracing::warn!(
+                                    target: "nexus::auth",
+                                    session = %session,
+                                    %error,
+                                    "failed to re-mint missing ephemeral session key during PTY boot adoption"
+                                );
+                            }
+                        }
+                        let adopted_agent_id = row
+                            .agent_id
+                            .as_deref()
+                            .unwrap_or(session.0.as_str());
+                        // Never hash a stored `sha256:<hex>` handle as if it were a plaintext client key.
+                        let mint_client_key = if stored_key.starts_with("sha256:") {
+                            ""
+                        } else {
+                            stored_key
+                        };
+                        let _ = self
+                            .ensure_signed_session_mint(
+                                &session.0,
+                                adopted_agent_id,
+                                runtime.harness.as_str(),
+                                mint_client_key,
+                                Some(nexus_store::repos::MintReason::Restart),
+                            )
+                            .await;
+                        tracing::debug!(
+                            target: "nexus::auth",
+                            session = %session,
+                            root_pid,
+                            adopted_key,
+                            "verified live root, ephemeral session key, and signed mint during PTY boot adoption"
+                        );
+                    } else {
+                        tracing::warn!(
+                            target: "nexus::auth",
+                            session = %session,
+                            "skipped credential re-signing on PTY adoption: could not verify live root pid"
+                        );
+                    }
                 }
                 if let Some(manifest) = adopted_manifest.as_ref() {
                     tracing::info!(

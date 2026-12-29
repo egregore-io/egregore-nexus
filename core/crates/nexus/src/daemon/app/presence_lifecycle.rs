@@ -99,6 +99,53 @@ impl AppState {
                         );
                     }
                     st.sweep_stale_session_key_files().await;
+                    // Subscribe AND wait for monitor readiness BEFORE probing so an unlock racing
+                    // with startup is never missed.
+                    let ready_rx = st.spawn_owner_key_unlock_listener();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        ready_rx,
+                    )
+                    .await;
+                    let has_gui = crate::daemon::session_mint::has_graphical_or_secret_service();
+                    let enforce_succession = st
+                        .process_identity_policy
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .enforce_session_succession;
+                    let refresh_lock = st.session_mints.owner_refresh_lock();
+                    let _refresh_guard = refresh_lock.lock().await;
+                    match st
+                        .session_mints
+                        .refresh_owner_key_state(&st.store, has_gui)
+                        .await
+                    {
+                        Ok(crate::daemon::session_mint::OwnerKeyState::Unlocked { .. }) => {
+                            let _ = st
+                                .session_mints
+                                .flush_pending_signatures_with_policy(
+                                    &st.store,
+                                    enforce_succession,
+                                )
+                                .await;
+                            let _ = st.reconcile_missing_service_mints().await;
+                        }
+                        Ok(state_now) => {
+                            tracing::info!(
+                                target: "nexus::auth",
+                                owner_key_state = ?state_now,
+                                "owner key not unlocked at boot; waiting for login unlock signal"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "nexus::auth",
+                                error = %err,
+                                "owner key probe failed at boot"
+                            );
+                        }
+                    }
+                    drop(_refresh_guard);
                     Ok(InitialPresenceOutcome {
                         presume_dead: presume_dead.map_err(|error| error.to_string()),
                         stale: stale.map_err(|error| error.to_string()),
@@ -522,7 +569,337 @@ impl AppState {
     /// Sweep stale on-disk ephemeral session key files left behind by dead/stopped sessions
     /// from prior boots while preserving keys for live-adopted, startup-revive-pending, or
     /// freshly launched runtimes.
-    pub(crate) async fn sweep_stale_session_key_files(&self) -> usize {
+    /// Reconcile active registered services that were recorded while locked (or before signing
+    /// succeeded) so they receive a signed mint once the owner key is unlocked.
+    pub async fn reconcile_missing_service_mints(&self) -> Result<usize, NexusError> {
+        if self.session_mints.is_owner_key_locked() || self.session_mints.is_owner_key_lost() {
+            return Ok(0);
+        }
+        let entries =
+            crate::daemon::system_identities::list_service_health_entries(&self.store).await?;
+        let mut minted = 0usize;
+        for entry in entries {
+            let state = entry.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            let changed = entry
+                .get("contentChanged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let has_mint = entry
+                .get("hasSignedMint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let Some(agent_id) = entry.get("agentId").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if state == "active" && !changed && !has_mint {
+                if self
+                    .ensure_signed_session_mint(
+                        &format!("sys:{agent_id}"),
+                        agent_id,
+                        "system",
+                        "",
+                        Some(nexus_store::repos::MintReason::Launch),
+                    )
+                    .await
+                    .is_ok()
+                {
+                    minted += 1;
+                }
+            }
+        }
+        Ok(minted)
+    }
+
+    /// Compute the next backoff delay after a D-Bus monitor EOF/exit. Resets to 1s only after
+    /// the monitor stayed alive at least 5s so repeated immediate EOFs back off exponentially.
+    pub fn next_monitor_retry_delay(
+        current: std::time::Duration,
+        alive_for: std::time::Duration,
+    ) -> std::time::Duration {
+        if alive_for >= std::time::Duration::from_secs(5) {
+            std::time::Duration::from_secs(1)
+        } else {
+            (current * 2).min(std::time::Duration::from_secs(30))
+        }
+    }
+
+    /// Spawn an event-driven listener (zero polling) that refreshes the persistent owner key
+    /// and flushes pending session signatures + legacy key handovers + missing service mints when
+    /// the OS login keyring unlocks or the Secret Service starts after daemon boot.
+    ///
+    /// Returns a oneshot receiver that fires once the D-Bus monitor acknowledges subscription.
+    pub fn spawn_owner_key_unlock_listener(&self) -> tokio::sync::oneshot::Receiver<()> {
+        self.spawn_owner_key_unlock_listener_with_bus("busctl", None)
+    }
+
+    /// Variant accepting an explicit monitor executable and optional session bus address so tests
+    /// can exercise delayed subscription acknowledgement and reconnect without mutating process
+    /// environment variables.
+    pub fn spawn_owner_key_unlock_listener_with_bus(
+        &self,
+        monitor_program: &str,
+        dbus_address: Option<&str>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let st = self.clone();
+        let notify = self.session_mints.unlock_notify();
+        #[cfg(target_os = "linux")]
+        let monitor_program = monitor_program.to_string();
+        #[cfg(target_os = "linux")]
+        let dbus_address = dbus_address.map(str::to_string);
+        #[cfg(not(target_os = "linux"))]
+        let _ = (monitor_program, dbus_address);
+
+        tokio::spawn(async move {
+            #[cfg(target_os = "linux")]
+            enum MonitorState {
+                Disconnected,
+                Connecting {
+                    child: tokio::process::Child,
+                    stdout_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+                    stderr_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+                    started_at: std::time::Instant,
+                },
+                Subscribed {
+                    _child: tokio::process::Child,
+                    stdout_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+                    started_at: std::time::Instant,
+                },
+            }
+
+            #[cfg(target_os = "linux")]
+            let spawn_monitor = || -> MonitorState {
+                let effective_addr = match dbus_address.as_deref() {
+                    Some(addr) => Some(addr.to_string()),
+                    None => std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                        .map(|v| v.to_string_lossy().into_owned()),
+                };
+                let Some(addr) = effective_addr else {
+                    return MonitorState::Disconnected;
+                };
+                use std::process::Stdio;
+                let mut cmd = tokio::process::Command::new(&monitor_program);
+                cmd.args([
+                    "--user",
+                    "monitor",
+                    "--match",
+                    "type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/freedesktop/secrets/aliases/default'",
+                    "--match",
+                    "type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.secrets'",
+                    "--match",
+                    "type='signal',interface='org.freedesktop.Secret.Service',member='CollectionChanged'",
+                ])
+                .env("LC_ALL", "C")
+                .env("DBUS_SESSION_BUS_ADDRESS", addr)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .stdin(Stdio::null())
+                .kill_on_drop(true);
+                let Ok(mut child) = cmd.spawn() else {
+                    return MonitorState::Disconnected;
+                };
+                let (Some(out), Some(err)) = (child.stdout.take(), child.stderr.take()) else {
+                    return MonitorState::Disconnected;
+                };
+                use tokio::io::AsyncBufReadExt as _;
+                MonitorState::Connecting {
+                    child,
+                    stdout_lines: tokio::io::BufReader::new(out).lines(),
+                    stderr_lines: tokio::io::BufReader::new(err).lines(),
+                    started_at: std::time::Instant::now(),
+                }
+            };
+            #[cfg(target_os = "linux")]
+            let mut monitor = spawn_monitor();
+            #[cfg(target_os = "linux")]
+            let mut retry_delay = std::time::Duration::from_secs(1);
+            #[cfg(target_os = "linux")]
+            let mut ready_tx = Some(ready_tx);
+            #[cfg(not(target_os = "linux"))]
+            let _ = ready_tx.send(());
+
+            loop {
+                let trigger_signal = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        match monitor {
+                            MonitorState::Connecting {
+                                child,
+                                stdout_lines,
+                                mut stderr_lines,
+                                started_at,
+                            } => {
+                                tokio::select! {
+                                    _ = notify.notified() => {
+                                        monitor = MonitorState::Connecting {
+                                            child,
+                                            stdout_lines,
+                                            stderr_lines,
+                                            started_at,
+                                        };
+                                        true
+                                    }
+                                    line = stderr_lines.next_line() => match line {
+                                        Ok(Some(text)) if text.contains("Monitoring bus message stream.") => {
+                                            // Keep draining stderr so the monitor never hits SIGPIPE
+                                            // if it logs warnings later; exits when the child exits.
+                                            tokio::spawn(async move {
+                                                while let Ok(Some(_)) = stderr_lines.next_line().await {}
+                                            });
+                                            if let Some(tx) = ready_tx.take() {
+                                                let _ = tx.send(());
+                                            }
+                                            monitor = MonitorState::Subscribed {
+                                                _child: child,
+                                                stdout_lines,
+                                                started_at,
+                                            };
+                                            // Recheck immediately after the bus acknowledges BecomeMonitor
+                                            // so any unlock before or during delayed attach is caught even
+                                            // after the boot wait timed out.
+                                            true
+                                        }
+                                        Ok(Some(_)) => {
+                                            monitor = MonitorState::Connecting {
+                                                child,
+                                                stdout_lines,
+                                                stderr_lines,
+                                                started_at,
+                                            };
+                                            false
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            let alive_for = started_at.elapsed();
+                                            retry_delay = Self::next_monitor_retry_delay(retry_delay, alive_for);
+                                            monitor = MonitorState::Disconnected;
+                                            false
+                                        }
+                                    },
+                                }
+                            }
+                            MonitorState::Subscribed {
+                                _child,
+                                mut stdout_lines,
+                                started_at,
+                            } => {
+                                tokio::select! {
+                                    _ = notify.notified() => {
+                                        monitor = MonitorState::Subscribed {
+                                            _child,
+                                            stdout_lines,
+                                            started_at,
+                                        };
+                                        true
+                                    }
+                                    line = stdout_lines.next_line() => match line {
+                                        Ok(Some(text)) => {
+                                            monitor = MonitorState::Subscribed {
+                                                _child,
+                                                stdout_lines,
+                                                started_at,
+                                            };
+                                            text.contains("PropertiesChanged")
+                                                || text.contains("NameOwnerChanged")
+                                                || text.contains("CollectionChanged")
+                                        }
+                                        Ok(None) | Err(_) => {
+                                            let alive_for = started_at.elapsed();
+                                            retry_delay = Self::next_monitor_retry_delay(retry_delay, alive_for);
+                                            monitor = MonitorState::Disconnected;
+                                            false
+                                        }
+                                    },
+                                }
+                            }
+                            MonitorState::Disconnected => {
+                                tokio::select! {
+                                    _ = notify.notified() => {
+                                        monitor = MonitorState::Disconnected;
+                                        true
+                                    }
+                                    _ = tokio::time::sleep(retry_delay) => {
+                                        monitor = spawn_monitor();
+                                        if matches!(monitor, MonitorState::Disconnected) {
+                                            retry_delay = Self::next_monitor_retry_delay(
+                                                retry_delay,
+                                                std::time::Duration::ZERO,
+                                            );
+                                        }
+                                        false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        notify.notified().await;
+                        true
+                    }
+                };
+                if !trigger_signal {
+                    continue;
+                }
+                let has_gui = crate::daemon::session_mint::has_graphical_or_secret_service();
+                let enforce_succession = st
+                    .process_identity_policy
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .enforce_session_succession;
+                let refresh_lock = st.session_mints.owner_refresh_lock();
+                let _refresh_guard = refresh_lock.lock().await;
+                match st
+                    .session_mints
+                    .refresh_owner_key_state(&st.store, has_gui)
+                    .await
+                {
+                    Ok(crate::daemon::session_mint::OwnerKeyState::Unlocked { .. }) => {
+                        match st
+                            .session_mints
+                            .flush_pending_signatures_with_policy(&st.store, enforce_succession)
+                            .await
+                        {
+                            Ok(count) if count > 0 => {
+                                tracing::info!(
+                                    target: "nexus::auth",
+                                    flushed = count,
+                                    "flushed pending session signatures after owner keyring unlock"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "nexus::auth",
+                                    error = %err,
+                                    "failed to flush pending session signatures after unlock"
+                                );
+                            }
+                        }
+                        if let Ok(reconciled) = st.reconcile_missing_service_mints().await {
+                            if reconciled > 0 {
+                                tracing::info!(
+                                    target: "nexus::auth",
+                                    reconciled,
+                                    "reconciled missing service mints after owner keyring unlock"
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "nexus::auth",
+                            error = %err,
+                            "owner key refresh failed on unlock signal"
+                        );
+                    }
+                }
+            }
+        });
+        ready_rx
+    }
+
+    pub async fn sweep_stale_session_key_files(&self) -> usize {
         let mut active_sessions = std::collections::HashSet::new();
         if let Ok(runtimes) = AgentRuntimes::new(&self.store).list_active_runtime_pids().await {
             for (runtime_id, _) in runtimes {
@@ -535,6 +912,20 @@ impl AppState {
         {
             for cand in plan.candidates {
                 active_sessions.insert(cand.runtime_id);
+            }
+        }
+        if let Ok(sessions) = nexus_store::repos::Sessions::new(&self.store)
+            .list_all()
+            .await
+        {
+            for sess in sessions {
+                if sess
+                    .presence
+                    .as_deref()
+                    .is_some_and(|p| !p.eq_ignore_ascii_case("offline"))
+                {
+                    active_sessions.insert(sess.session_id.0);
+                }
             }
         }
         let removed = self

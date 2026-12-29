@@ -60,6 +60,7 @@ export const GATEWAY_DURABLE_SCHEMA_STATEMENTS: readonly string[] = Object.freez
     credential_id TEXT,
     key_epoch BIGINT NOT NULL,
     role TEXT NOT NULL DEFAULT 'device' CHECK (role IN ('device', 'owner')),
+    owner_agent_id TEXT,
     owner_name TEXT,
     status TEXT NOT NULL CHECK (status IN ('active','revoked')),
     grant_revision BIGINT NOT NULL DEFAULT 1,

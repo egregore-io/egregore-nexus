@@ -78,6 +78,104 @@ struct AttachLifecycleRequest {
     session_id: nexus_contracts::SessionId,
 }
 
+fn deserialize_present_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnerProfileUpdateParams {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_string")]
+    email: Option<Option<String>>,
+    #[serde(default)]
+    share_email_with_peers: Option<bool>,
+}
+
+async fn read_shared_owner_email(
+    store: &nexus_store::Store,
+) -> Result<Option<String>, NexusError> {
+    let Some(owner) = Agents::new(store).find_human_owner().await? else {
+        return Ok(None);
+    };
+    let profile = nexus_store::repos::OwnerProfile::new(store)
+        .get(&owner.agent_id)
+        .await?;
+    Ok(profile
+        .filter(|row| row.share_email_with_peers)
+        .and_then(|row| row.email)
+        .filter(|email| !email.trim().is_empty()))
+}
+
+async fn apply_owner_profile_update<F>(
+    store: &nexus_store::Store,
+    req: OwnerProfileUpdateParams,
+    now_ms: i64,
+    write_name: F,
+) -> Result<Value, NexusError>
+where
+    F: FnOnce(&str) -> Result<String, NexusError>,
+{
+    let agents = Agents::new(store);
+    let owner = agents
+        .find_human_owner()
+        .await?
+        .ok_or_else(|| NexusError::NotFound("owner identity not found".into()))?;
+    let profile_repo = nexus_store::repos::OwnerProfile::new(store);
+    let existing = profile_repo.get(&owner.agent_id).await?;
+    let next_name = match req.name.as_deref() {
+        Some(raw) => Some(nexus_store::repos::normalize_owner_display_name(raw)?),
+        None => None,
+    };
+    let email_provided = req.email.is_some();
+    let next_email = match req.email {
+        None => existing.as_ref().and_then(|row| row.email.clone()),
+        Some(None) => None,
+        Some(Some(raw)) => nexus_store::repos::normalize_owner_email(Some(&raw))?,
+    };
+    let next_share = req
+        .share_email_with_peers
+        .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.share_email_with_peers));
+    let mut active_name = owner.name.clone().unwrap_or_default();
+    let mut renamed = false;
+    if let Some(target_name) = next_name {
+        if owner.name.as_deref() != Some(target_name.as_str()) {
+            agents.rename(&owner.agent_id, &target_name).await?;
+            if let Err(err) = write_name(&target_name) {
+                if let Some(prev) = owner.name.as_deref() {
+                    let _ = agents.rename(&owner.agent_id, prev).await;
+                }
+                return Err(err);
+            }
+            active_name = target_name;
+            renamed = true;
+        }
+    }
+    let updated_row = if email_provided || req.share_email_with_peers.is_some() {
+        Some(
+            profile_repo
+                .upsert(&owner.agent_id, next_email.as_deref(), next_share, now_ms)
+                .await?,
+        )
+    } else {
+        existing
+    };
+    Ok(json!({
+        "ownerId": owner.agent_id,
+        "name": active_name,
+        "email": updated_row.as_ref().and_then(|row| row.email.clone()),
+        "shareEmailWithPeers": updated_row.as_ref().is_some_and(|row| row.share_email_with_peers),
+        "updatedAtMs": updated_row.as_ref().map(|row| row.updated_at_ms),
+        "renamed": renamed,
+    }))
+}
+
 fn bad_request(message: impl Into<String>) -> ContractError {
     ContractError {
         code: nexus_contracts::codes::INVALID_PARAMS,
@@ -2573,6 +2671,89 @@ async fn route_request_inner(
                 .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
             Ok(serde_json::to_value(out).unwrap())
         }
+        "owner.profile.get" => {
+            let c = require(caller)?;
+            if !state
+                .identity_admin
+                .caller_is_local_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?
+            {
+                return Err(contract_to_rpc(
+                    &NexusError::Forbidden("owner profile is operator-only".into())
+                        .to_contract_error(),
+                ));
+            }
+            let owner = Agents::new(&state.store)
+                .find_human_owner()
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+                .ok_or_else(|| {
+                    contract_to_rpc(
+                        &NexusError::NotFound("owner identity not found".into())
+                            .to_contract_error(),
+                    )
+                })?;
+            let profile = nexus_store::repos::OwnerProfile::new(&state.store)
+                .get(&owner.agent_id)
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+            Ok(json!({
+                "ownerId": owner.agent_id,
+                "name": owner.name,
+                "email": profile.as_ref().and_then(|row| row.email.clone()),
+                "shareEmailWithPeers": profile.as_ref().is_some_and(|row| row.share_email_with_peers),
+                "updatedAtMs": profile.as_ref().map(|row| row.updated_at_ms),
+            }))
+        }
+        "owner.profile.sharedEmail" => {
+            let c = require(caller)?;
+            let is_gateway_service_caller =
+                c.session.0 == crate::daemon::daemon_ipc::GATEWAY_SERVICE_SESSION_ID
+                    && c.access.as_deref() == Some("gateway");
+            if !is_gateway_service_caller
+                && !state
+                    .identity_admin
+                    .caller_is_local_operator(c)
+                    .await
+                    .map_err(|e| contract_to_rpc(&e))?
+            {
+                return Err(contract_to_rpc(
+                    &NexusError::Forbidden(
+                        "shared owner email is restricted to the gateway service or local operator"
+                            .into(),
+                    )
+                    .to_contract_error(),
+                ));
+            }
+            let shared_email = read_shared_owner_email(&state.store)
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+            Ok(json!({ "ownerEmail": shared_email }))
+        }
+        "owner.profile.update" => {
+            let c = require(caller)?;
+            if !state
+                .identity_admin
+                .caller_is_local_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?
+            {
+                return Err(contract_to_rpc(
+                    &NexusError::Forbidden("owner profile is operator-only".into())
+                        .to_contract_error(),
+                ));
+            }
+            let req: OwnerProfileUpdateParams = parse(p)?;
+            apply_owner_profile_update(
+                &state.store,
+                req,
+                subscription_now(),
+                crate::local_operator::write_display_name,
+            )
+            .await
+            .map_err(|e| contract_to_rpc(&e.to_contract_error()))
+        }
         "members" => {
             let c = require(caller)?;
             let r: MemberListRequest = parse(p)?;
@@ -5005,7 +5186,10 @@ mod action_params_tests {
 
 #[cfg(test)]
 mod pre_write_settlement_tests {
-    use super::{settle_tracked_interrupted, PromptDeliveryEvents};
+    use super::{
+        apply_owner_profile_update, read_shared_owner_email, settle_tracked_interrupted,
+        OwnerProfileUpdateParams, PromptDeliveryEvents,
+    };
     use crate::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
     use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
     use crate::daemon::services::ws_sink::WsSink;
@@ -5318,5 +5502,91 @@ mod pre_write_settlement_tests {
         .await;
         assert!(ws.active_foreground_turn_id(&session).is_none());
         assert!(ws.is_foreground_turn_sealed(&session, &active_turn_id));
+    }
+
+    #[tokio::test]
+    async fn owner_profile_update_distinguishes_set_omitted_and_explicit_null_email() {
+        let store = nexus_store::Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO agents(agent_id, project, name, created_at, role, metadata_json) \
+                 VALUES ('h_op1', 'default', 'operator', 100, 'owner', '{}')",
+                (),
+            )
+            .await
+            .unwrap();
+
+        let set_params: OwnerProfileUpdateParams =
+            serde_json::from_value(json!({ "email": "op@example.com", "shareEmailWithPeers": true }))
+                .unwrap();
+        let after_set = apply_owner_profile_update(&store, set_params, 100, |n| Ok(n.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(after_set["email"], json!("op@example.com"));
+        assert_eq!(after_set["shareEmailWithPeers"], json!(true));
+
+        let omit_params: OwnerProfileUpdateParams =
+            serde_json::from_value(json!({ "name": "Renamed Owner" })).unwrap();
+        let after_omit =
+            apply_owner_profile_update(&store, omit_params, 200, |n| Ok(n.to_string()))
+                .await
+                .unwrap();
+        assert_eq!(after_omit["name"], json!("Renamed Owner"));
+        assert_eq!(after_omit["renamed"], json!(true));
+        assert_eq!(after_omit["email"], json!("op@example.com"));
+        assert_eq!(after_omit["shareEmailWithPeers"], json!(true));
+
+        let clear_params: OwnerProfileUpdateParams =
+            serde_json::from_value(json!({ "email": null })).unwrap();
+        let after_clear =
+            apply_owner_profile_update(&store, clear_params, 300, |n| Ok(n.to_string()))
+                .await
+                .unwrap();
+        assert_eq!(after_clear["email"], Value::Null);
+        let stored = nexus_store::repos::OwnerProfile::new(&store)
+            .get("h_op1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.email, None);
+    }
+
+    #[tokio::test]
+    async fn read_shared_owner_email_respects_consent_and_out_of_band_revocation() {
+        let store = nexus_store::Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO agents(agent_id, project, name, created_at, role, metadata_json) \
+                 VALUES ('h_op1', 'default', 'operator', 100, 'owner', '{}')",
+                (),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(read_shared_owner_email(&store).await.unwrap(), None);
+
+        let repo = nexus_store::repos::OwnerProfile::new(&store);
+        repo.upsert("h_op1", Some("op@example.com"), false, 100)
+            .await
+            .unwrap();
+        assert_eq!(read_shared_owner_email(&store).await.unwrap(), None);
+
+        repo.upsert("h_op1", Some("op@example.com"), true, 200)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_shared_owner_email(&store).await.unwrap().as_deref(),
+            Some("op@example.com")
+        );
+
+        // Simulate an out-of-band update disabling peer sharing directly in core.
+        repo.upsert("h_op1", Some("op@example.com"), false, 300)
+            .await
+            .unwrap();
+        assert_eq!(read_shared_owner_email(&store).await.unwrap(), None);
     }
 }

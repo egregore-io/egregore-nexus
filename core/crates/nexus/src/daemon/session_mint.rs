@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -23,10 +23,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use nexus_common::secret_store::{
+    KeyringLockState, OsBackend, SecretBackend, SecretStoreError, SERVICE,
+};
 use nexus_common::{now, NexusError};
 use nexus_store::repos::{
     AdvanceHeadOutcome, AgentOwner, Agents, IdentityHeadRow, IdentityMintKeyRow, IdentityTierLevel,
-    MintContinuityKind, MintReason, NewAgent, SessionBindings, SessionMintRow, SessionMints,
+    MintContinuityKind, MintReason, NewAgent, SessionBindings, SessionMintRow,
+    SessionMintTicketRotationRow, SessionMints,
 };
 use nexus_store::Store;
 
@@ -34,7 +38,10 @@ use super::daemon_ipc::fill_csprng_bytes;
 
 const MINT_PAYLOAD_DOMAIN: &[u8] = b"nexus-session-mint-payload-v1\0";
 const MINT_SIG_DOMAIN: &[u8] = b"nexus-session-mint-v1\0";
+const ROTATION_PAYLOAD_DOMAIN: &[u8] = b"nexus-session-mint-rotation-payload-v1\0";
+const ROTATION_SIG_DOMAIN: &[u8] = b"nexus-session-mint-rotation-v1\0";
 const IDENTITY_KEY_ATTEST_DOMAIN: &[u8] = b"nexus-identity-key-attest-v1\0";
+const IDENTITY_KEY_HANDOVER_DOMAIN: &[u8] = b"nexus-identity-key-handover-v1\0";
 const OPERATOR_FORCE_HEAD_DOMAIN: &[u8] = b"nexus-operator-force-head-v1\0";
 const MINT_TICKET_DOMAIN: &[u8] = b"nexus-mint-ticket-v1\0";
 const MAX_KEY_FILE_BYTES: usize = 128;
@@ -93,6 +100,51 @@ impl OperatorSessionKey {
         let sig = signing.sign(&payload);
         URL_SAFE_NO_PAD.encode(sig.to_bytes())
     }
+}
+
+struct OwnerSeedCache {
+    seed: Option<[u8; 32]>,
+    pubkey_b64: Option<String>,
+}
+
+impl Drop for OwnerSeedCache {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.seed {
+            s.fill(0);
+        }
+    }
+}
+
+impl OwnerSeedCache {
+    fn clear(&mut self) {
+        if let Some(ref mut s) = self.seed {
+            s.fill(0);
+        }
+        self.seed = None;
+        self.pubkey_b64 = None;
+    }
+
+    fn set(&mut self, seed: [u8; 32], pubkey_b64: String) {
+        if let Some(ref mut s) = self.seed {
+            s.fill(0);
+        }
+        self.seed = Some(seed);
+        self.pubkey_b64 = Some(pubkey_b64);
+    }
+}
+
+/// Signed handover record stored in `identity_mint_keys.operator_session_attestation_json`
+/// when an identity key attested by an old per-boot session key is re-attested by the persistent
+/// owner key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityKeyHandover {
+    pub prev_attested_by_pubkey: String,
+    pub prev_attestation_sig: String,
+    pub prev_attested_at_ms: i64,
+    pub handed_over_at_ms: i64,
+    pub new_owner_pubkey: String,
+    pub handover_sig: String,
 }
 
 struct IdentitySeedCache {
@@ -255,6 +307,14 @@ pub enum MintTicketStatus {
     TicketMismatch { mint_id: String },
     /// Mint exists but failed cryptographic hash or Ed25519 signature verification.
     InvalidMint { mint_id: String, reason: String },
+    /// Owner keyring is locked; session had a prior valid mint and is bound to its recorded
+    /// live root process until unlock completes signing (no new rights granted).
+    SignaturePending {
+        prior_mint_id: String,
+        agent_id: String,
+        root_pid: u32,
+        root_start_ticks: Option<u64>,
+    },
 }
 
 /// Result of verifying an identity's complete mint chain and key attestation.
@@ -279,11 +339,107 @@ pub struct MintChainVerification {
     pub errors: Vec<String>,
 }
 
-/// Daemon-resident service managing the per-boot operator session key, Nexus-held identity mint
+/// Where identity mint signing keys are persisted on this host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SigningKeyStorage {
+    OsKeyring,
+    FileFallback { reason: String },
+    InMemory,
+}
+
+/// Durable storage choice for the persistent owner key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerStorageDecision {
+    Keyring,
+    File,
+    WaitLocked,
+}
+
+/// State of the machine's persistent owner key (stored in the OS login keyring on desktops,
+/// mode-0600 file only on true headless servers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum OwnerKeyState {
+    NoKey,
+    Locked { reason: String },
+    Unlocked { storage: String },
+    Lost { stored_pubkey: String, reason: String },
+}
+
+/// Decide owner-key storage mode without ever mistaking a pre-login desktop (`Linger=yes`) for a
+/// headless server.
+pub fn decide_owner_storage_mode(
+    recorded_mode: Option<&str>,
+    env_override: Option<&str>,
+    keyring_state: &KeyringLockState,
+    has_graphical_or_secret_service: bool,
+) -> OwnerStorageDecision {
+    if matches!(
+        env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("file")
+    ) {
+        return OwnerStorageDecision::File;
+    }
+    match recorded_mode {
+        Some("keyring") => match keyring_state {
+            KeyringLockState::Unlocked => OwnerStorageDecision::Keyring,
+            KeyringLockState::Locked { .. } | KeyringLockState::Unavailable { .. } => {
+                OwnerStorageDecision::WaitLocked
+            }
+        },
+        Some("file") => OwnerStorageDecision::File,
+        _ => match keyring_state {
+            KeyringLockState::Unlocked => OwnerStorageDecision::Keyring,
+            KeyringLockState::Locked { .. } => OwnerStorageDecision::WaitLocked,
+            KeyringLockState::Unavailable { .. } => {
+                if has_graphical_or_secret_service {
+                    OwnerStorageDecision::WaitLocked
+                } else {
+                    OwnerStorageDecision::File
+                }
+            }
+        },
+    }
+}
+
+pub fn has_graphical_or_secret_service() -> bool {
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || matches!(
+            std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+            Some("wayland" | "x11")
+        )
+    {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for p in [
+            "/usr/share/dbus-1/services/org.freedesktop.secrets.service",
+            "/usr/share/dbus-1/services/org.gnome.keyring.SystemPrompter.service",
+        ] {
+            if Path::new(p).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Daemon-resident service managing the persistent owner key, Nexus-held identity mint
 /// keys, and cryptographic mint issuance & verification.
 pub struct SessionMintService {
     operator_key: OperatorSessionKey,
     key_dir: Option<PathBuf>,
+    home_hash: Option<String>,
+    secret_backend: Option<Box<dyn SecretBackend>>,
+    storage_status: RwLock<SigningKeyStorage>,
+    owner_key_state: RwLock<OwnerKeyState>,
+    owner_seed: RwLock<OwnerSeedCache>,
+    unlock_notify: Arc<tokio::sync::Notify>,
+    owner_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    retained_seed_files: std::sync::atomic::AtomicUsize,
     seeds: RwLock<IdentitySeedCache>,
 }
 
@@ -293,22 +449,602 @@ impl SessionMintService {
         Self {
             operator_key: OperatorSessionKey::generate(),
             key_dir: None,
+            home_hash: None,
+            secret_backend: None,
+            storage_status: RwLock::new(SigningKeyStorage::InMemory),
+            owner_key_state: RwLock::new(OwnerKeyState::Unlocked {
+                storage: "in_memory".into(),
+            }),
+            owner_seed: RwLock::new(OwnerSeedCache {
+                seed: None,
+                pubkey_b64: None,
+            }),
+            unlock_notify: Arc::new(tokio::sync::Notify::new()),
+            owner_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            retained_seed_files: std::sync::atomic::AtomicUsize::new(0),
             seeds: RwLock::new(IdentitySeedCache {
                 seeds: HashMap::new(),
             }),
         }
     }
 
-    /// Construct a mint service persisting Nexus-held identity signing seeds under `key_dir`
-    /// (`<nexus_home>/identity-keys`, mode 0700 dir / mode 0600 files).
+    /// Construct a mint service storing Nexus-held identity signing seeds in the OS login keyring
+    /// via `nexus_common::secret_store::OsBackend`, keeping existing mode-0600 files intact for
+    /// downgrade rollback until enforcement is enabled.
     pub fn with_key_dir(key_dir: PathBuf) -> Self {
+        let home = key_dir.parent().unwrap_or(&key_dir);
+        Self::with_key_dir_and_backend(key_dir.clone(), home, Box::new(OsBackend))
+    }
+
+    /// Construct a mint service with an explicit [`SecretBackend`] (used by tests to verify
+    /// keyring migration, read-back verification, locked-state waiting, and rollback safety).
+    pub fn with_key_dir_and_backend(
+        key_dir: PathBuf,
+        nexus_home: &Path,
+        backend: Box<dyn SecretBackend>,
+    ) -> Self {
+        let canonical =
+            std::fs::canonicalize(nexus_home).unwrap_or_else(|_| nexus_home.to_path_buf());
+        let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+        let home_hash = hex_lower(&digest[..8]);
+        let retained = count_retained_seed_files(&key_dir);
         Self {
             operator_key: OperatorSessionKey::generate(),
             key_dir: Some(key_dir),
+            home_hash: Some(home_hash),
+            secret_backend: Some(backend),
+            storage_status: RwLock::new(SigningKeyStorage::OsKeyring),
+            owner_key_state: RwLock::new(OwnerKeyState::NoKey),
+            owner_seed: RwLock::new(OwnerSeedCache {
+                seed: None,
+                pubkey_b64: None,
+            }),
+            unlock_notify: Arc::new(tokio::sync::Notify::new()),
+            owner_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            retained_seed_files: std::sync::atomic::AtomicUsize::new(retained),
             seeds: RwLock::new(IdentitySeedCache {
                 seeds: HashMap::new(),
             }),
         }
+    }
+
+    pub fn signing_key_storage_status(&self) -> SigningKeyStorage {
+        self.storage_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn owner_key_state(&self) -> OwnerKeyState {
+        self.owner_key_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_owner_key_locked(&self) -> bool {
+        matches!(self.owner_key_state(), OwnerKeyState::Locked { .. })
+    }
+
+    pub fn is_owner_key_lost(&self) -> bool {
+        matches!(self.owner_key_state(), OwnerKeyState::Lost { .. })
+    }
+
+    pub fn unlock_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.unlock_notify)
+    }
+
+    pub fn owner_refresh_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.owner_refresh_lock)
+    }
+
+    pub fn persistent_owner_pubkey(&self) -> Option<String> {
+        self.owner_seed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pubkey_b64
+            .clone()
+    }
+
+    fn attest_with_active_owner(
+        &self,
+        agent_id: &str,
+        identity_pubkey_b64: &str,
+        attested_at_ms: i64,
+    ) -> Result<(String, String), NexusError> {
+        if let OwnerKeyState::Lost { reason, .. } = self.owner_key_state() {
+            return Err(NexusError::Invalid(format!(
+                "persistent owner key is lost ({reason}); refusing per-boot fallback attestation"
+            )));
+        }
+        let guard = self.owner_seed.read().unwrap_or_else(|e| e.into_inner());
+        if let (Some(seed), Some(pubkey)) = (guard.seed, guard.pubkey_b64.as_deref()) {
+            let payload =
+                build_identity_key_attest_payload(agent_id, identity_pubkey_b64, attested_at_ms);
+            let sig = SigningKey::from_bytes(&seed).sign(&payload);
+            return Ok((pubkey.to_string(), URL_SAFE_NO_PAD.encode(sig.to_bytes())));
+        }
+        drop(guard);
+        Ok((
+            self.operator_key.pubkey_b64(),
+            self.operator_key
+                .attest_identity_key(agent_id, identity_pubkey_b64, attested_at_ms),
+        ))
+    }
+
+    /// Re-attest identity keys that were attested by old per-boot session keys so their chain
+    /// anchors on the persistent owner key, preserving the prior attestation in JSON.
+    pub async fn handover_legacy_attested_keys(
+        &self,
+        store: &Store,
+    ) -> Result<usize, NexusError> {
+        if !matches!(self.owner_key_state(), OwnerKeyState::Unlocked { .. }) {
+            return Ok(0);
+        }
+        let (owner_seed, owner_pubkey) = {
+            let guard = self.owner_seed.read().unwrap_or_else(|e| e.into_inner());
+            match (guard.seed, guard.pubkey_b64.clone()) {
+                (Some(s), Some(pk)) => (s, pk),
+                _ => return Ok(0),
+            }
+        };
+        let repo = SessionMints::new(store);
+        let keys = repo.list_identity_keys().await?;
+        let signing = SigningKey::from_bytes(&owner_seed);
+        let mut handed_over = 0usize;
+        for row in keys {
+            if row.attested_by_pubkey == owner_pubkey {
+                continue;
+            }
+            if verify_identity_key_attestation(&row).is_err() {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    agent_id = %row.agent_id,
+                    "skipping owner-key handover for identity key with invalid prior attestation"
+                );
+                continue;
+            }
+            let handed_over_at_ms = now();
+            let new_attest_payload = build_identity_key_attest_payload(
+                &row.agent_id,
+                &row.identity_pubkey,
+                handed_over_at_ms,
+            );
+            let new_attest_sig =
+                URL_SAFE_NO_PAD.encode(signing.sign(&new_attest_payload).to_bytes());
+            let handover_payload = build_identity_key_handover_payload(
+                &row.agent_id,
+                &row.identity_pubkey,
+                &row.attested_by_pubkey,
+                &row.attestation_sig,
+                row.attested_at_ms,
+                handed_over_at_ms,
+                &owner_pubkey,
+            );
+            let handover_sig = URL_SAFE_NO_PAD.encode(signing.sign(&handover_payload).to_bytes());
+            let handover = IdentityKeyHandover {
+                prev_attested_by_pubkey: row.attested_by_pubkey.clone(),
+                prev_attestation_sig: row.attestation_sig.clone(),
+                prev_attested_at_ms: row.attested_at_ms,
+                handed_over_at_ms,
+                new_owner_pubkey: owner_pubkey.clone(),
+                handover_sig,
+            };
+            let handover_json = serde_json::to_string(&handover)
+                .map_err(|e| NexusError::Internal(format!("serialize identity handover: {e}")))?;
+            if repo
+                .record_identity_key_handover(
+                    &row.agent_id,
+                    &row.attested_by_pubkey,
+                    &owner_pubkey,
+                    &new_attest_sig,
+                    handed_over_at_ms,
+                    &handover_json,
+                )
+                .await?
+            {
+                handed_over += 1;
+            }
+        }
+        Ok(handed_over)
+    }
+
+    pub fn retained_seed_file_count(&self) -> usize {
+        self.retained_seed_files
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Probe the persistent owner key without ever triggering a background password prompt.
+    ///
+    /// - Fresh desktop (`no_key` + unlocked login keyring): automatically creates and persists
+    ///   the owner key (login IS authentication).
+    /// - Recorded `keyring` + locked/unavailable: stays `Locked` ("waiting for login"); never
+    ///   falls back to a disk file and never generates a stand-in key.
+    /// - Stored `owner_pubkey` present + keyring entry missing or mismatched: stays `Lost` and
+    ///   never silently regenerates.
+    pub async fn refresh_owner_key_state(
+        &self,
+        store: &Store,
+        has_graphical_session: bool,
+    ) -> Result<OwnerKeyState, NexusError> {
+        let Some(backend) = &self.secret_backend else {
+            let st = self.owner_key_state();
+            return Ok(st);
+        };
+        let lock_state = backend.probe_lock_state();
+        let repo = SessionMints::new(store);
+        let recorded = repo.get_owner_state().await?;
+        let env_override = std::env::var("NEXUS_OWNER_KEY_STORAGE").ok();
+        let decision = decide_owner_storage_mode(
+            recorded.as_ref().map(|r| r.storage_mode.as_str()),
+            env_override.as_deref(),
+            &lock_state,
+            has_graphical_session,
+        );
+        match decision {
+            OwnerStorageDecision::WaitLocked => {
+                let reason = match lock_state {
+                    KeyringLockState::Locked { reason }
+                    | KeyringLockState::Unavailable { reason } => reason,
+                    KeyringLockState::Unlocked => "waiting for login".into(),
+                };
+                let st = OwnerKeyState::Locked { reason };
+                self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                return Ok(st);
+            }
+            OwnerStorageDecision::Keyring => {
+                let account = format!("{}/owner-mint-key", self.home_hash.as_deref().unwrap_or("default"));
+                let existing_secret = match backend.get(SERVICE, &account) {
+                    Ok(v) => v,
+                    Err(SecretStoreError::Unavailable(reason)) => {
+                        let st = OwnerKeyState::Locked { reason };
+                        self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                        *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                        return Ok(st);
+                    }
+                    Err(err) => {
+                        return Err(NexusError::Store(format!("owner key read failed: {err}")));
+                    }
+                };
+                match (existing_secret, recorded.as_ref().and_then(|r| r.owner_pubkey.as_deref())) {
+                    (Some(hex), stored_pub) => {
+                        let seed = decode_hex_32(hex.trim()).ok_or_else(|| {
+                            NexusError::Invalid("malformed owner key in keyring".into())
+                        })?;
+                        let pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+                        if let Some(expected) = stored_pub {
+                            if expected != pk {
+                                let st = OwnerKeyState::Lost {
+                                    stored_pubkey: expected.to_string(),
+                                    reason: "keyring owner key does not match recorded public key".into(),
+                                };
+                                self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                                *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                                return Ok(st);
+                            }
+                        } else {
+                            repo.set_owner_state("keyring", Some(&pk), now()).await?;
+                        }
+                        self.owner_seed
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set(seed, pk);
+                        let st = OwnerKeyState::Unlocked {
+                            storage: "login_keyring".into(),
+                        };
+                        *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                        return Ok(st);
+                    }
+                    (None, Some(expected)) => {
+                        // Never silently regenerate a lost owner key!
+                        let st = OwnerKeyState::Lost {
+                            stored_pubkey: expected.to_string(),
+                            reason: "login keyring no longer contains the recorded owner key".into(),
+                        };
+                        self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                        *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                        return Ok(st);
+                    }
+                    (None, None) => {
+                        // Fresh desktop install: login IS the authentication — auto-create once.
+                        let mut seed = [0u8; 32];
+                        fill_csprng_bytes(&mut seed);
+                        let mut hex = hex_lower(&seed);
+                        backend
+                            .set(SERVICE, &account, &hex)
+                            .map_err(|e| NexusError::Store(format!("owner key write failed: {e}")))?;
+                        let back = backend
+                            .get(SERVICE, &account)
+                            .map_err(|e| NexusError::Store(format!("owner key verify failed: {e}")))?;
+                        let matched = matches!(
+                            back,
+                            Some(ref v) if constant_time_eq(v.trim().as_bytes(), hex.as_bytes())
+                        );
+                        unsafe { hex.as_bytes_mut().fill(0); }
+                        if !matched {
+                            seed.fill(0);
+                            return Err(NexusError::Store(
+                                "owner key keyring read-back verification failed".into(),
+                            ));
+                        }
+                        let pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+                        repo.set_owner_state("keyring", Some(&pk), now()).await?;
+                        self.owner_seed
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .set(seed, pk);
+                        seed.fill(0);
+                        let st = OwnerKeyState::Unlocked {
+                            storage: "login_keyring".into(),
+                        };
+                        *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                        return Ok(st);
+                    }
+                }
+            }
+            OwnerStorageDecision::File => {
+                let Some(dir) = self.key_dir.as_ref() else {
+                    let st = OwnerKeyState::Unlocked {
+                        storage: "in_memory".into(),
+                    };
+                    *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                    return Ok(st);
+                };
+                let owner_path = dir.join("owner.key");
+                let stored_pub = recorded.as_ref().and_then(|r| r.owner_pubkey.as_deref());
+                if owner_path.exists() {
+                    let seed = read_seed_file(&owner_path)?;
+                    let pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+                    if let Some(expected) = stored_pub {
+                        if expected != pk {
+                            let st = OwnerKeyState::Lost {
+                                stored_pubkey: expected.to_string(),
+                                reason: "owner.key file does not match recorded public key".into(),
+                            };
+                            self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                            *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                            return Ok(st);
+                        }
+                    } else {
+                        repo.set_owner_state("file", Some(&pk), now()).await?;
+                    }
+                    self.owner_seed
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set(seed, pk);
+                } else if let Some(expected) = stored_pub {
+                    let st = OwnerKeyState::Lost {
+                        stored_pubkey: expected.to_string(),
+                        reason: "recorded owner.key file is missing".into(),
+                    };
+                    self.owner_seed.write().unwrap_or_else(|e| e.into_inner()).clear();
+                    *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                    return Ok(st);
+                } else {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| NexusError::Store(format!("create identity key dir: {e}")))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                    }
+                    let mut seed = [0u8; 32];
+                    fill_csprng_bytes(&mut seed);
+                    write_seed_file(&owner_path, &seed)?;
+                    let pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+                    repo.set_owner_state("file", Some(&pk), now()).await?;
+                    self.owner_seed
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .set(seed, pk);
+                    seed.fill(0);
+                }
+                let st = OwnerKeyState::Unlocked {
+                    storage: "file_fallback".into(),
+                };
+                *self.owner_key_state.write().unwrap_or_else(|e| e.into_inner()) = st.clone();
+                Ok(st)
+            }
+        }
+    }
+
+    /// Sign every eligible session recorded in `session_mint_pending` once the owner keyring
+    /// unlocks, after handing over any identity keys attested by old per-boot session keys.
+    pub async fn flush_pending_signatures(&self, store: &Store) -> Result<usize, NexusError> {
+        self.flush_pending_signatures_with_policy(store, false).await
+    }
+
+    /// Like [`Self::flush_pending_signatures`], preserving the caller's `enforce_session_succession`
+    /// policy when executing queued head successions.
+    pub async fn flush_pending_signatures_with_policy(
+        &self,
+        store: &Store,
+        enforce_session_succession: bool,
+    ) -> Result<usize, NexusError> {
+        self.flush_pending_signatures_with_policy_and_verifier(
+            store,
+            enforce_session_succession,
+            |pid, expected_ticks| {
+                let Some(exp) = expected_ticks else {
+                    return false;
+                };
+                let Some(ident) = nexus_common::process_ids::process_identity_for_pid(pid) else {
+                    return false;
+                };
+                ident.start_time_ticks == Some(exp)
+            },
+        )
+        .await
+    }
+
+    /// Like [`Self::flush_pending_signatures`] with an injectable process-liveness check for tests.
+    pub async fn flush_pending_signatures_with_verifier<F>(
+        &self,
+        store: &Store,
+        is_same_live_process: F,
+    ) -> Result<usize, NexusError>
+    where
+        F: Fn(u32, Option<u64>) -> bool,
+    {
+        self.flush_pending_signatures_with_policy_and_verifier(store, false, is_same_live_process)
+            .await
+    }
+
+    /// Flush queued pending signatures using complete root/digest evidence, expected-head CAS
+    /// bound to `row.prior_mint_id`, and versioned deletion so concurrent requeues survive.
+    pub async fn flush_pending_signatures_with_policy_and_verifier<F>(
+        &self,
+        store: &Store,
+        enforce_session_succession: bool,
+        is_same_live_process: F,
+    ) -> Result<usize, NexusError>
+    where
+        F: Fn(u32, Option<u64>) -> bool,
+    {
+        if !matches!(self.owner_key_state(), OwnerKeyState::Unlocked { .. }) {
+            return Ok(0);
+        }
+        let _ = self.handover_legacy_attested_keys(store).await?;
+        let repo = SessionMints::new(store);
+        let pending = repo.list_pending_signatures().await?;
+        let mut flushed = 0usize;
+        for row in pending {
+            if row.root_pid == 0
+                || row.root_start_ticks.is_none()
+                || !is_same_live_process(row.root_pid, row.root_start_ticks)
+            {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    session_id = %row.session_id,
+                    root_pid = row.root_pid,
+                    "dropping pending signature because root process evidence is incomplete, dead, or changed"
+                );
+                let _ = repo.remove_pending_signature_if_matches(&row).await;
+                continue;
+            }
+            let Some(ref next_digest) = row.client_key_sha256 else {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    session_id = %row.session_id,
+                    "dropping pending signature missing client_key_sha256 evidence"
+                );
+                let _ = repo.remove_pending_signature_if_matches(&row).await;
+                continue;
+            };
+            let Some(prior_mint) = repo.find_mint_by_id(&row.prior_mint_id).await? else {
+                let _ = repo.remove_pending_signature_if_matches(&row).await;
+                continue;
+            };
+            if prior_mint.agent_id != row.agent_id || verify_mint_record(&prior_mint).is_err() {
+                let _ = repo.remove_pending_signature_if_matches(&row).await;
+                continue;
+            }
+            let signed_ok = match repo.find_by_session_id(&row.session_id).await {
+                Err(err) => Err(err),
+                Ok(Some(existing_mint)) => {
+                    if verify_mint_record(&existing_mint).is_err() {
+                        Err(NexusError::Invalid(format!(
+                            "existing mint invalid for pending session '{}'",
+                            row.session_id
+                        )))
+                    } else {
+                        match repo.list_ticket_rotations(&row.session_id).await {
+                            Err(err) => Err(err),
+                            Ok(rotations) => {
+                                match current_verified_ticket_digest_from_rows(
+                                    &existing_mint,
+                                    &rotations,
+                                ) {
+                                    Err(err) => Err(NexusError::Invalid(err)),
+                                    Ok(latest_digest) => {
+                                        if latest_digest.as_deref() == Some(next_digest.as_str()) {
+                                            Ok(())
+                                        } else if !rotations.is_empty()
+                                            && (existing_mint.ticket_sha256.as_deref()
+                                                == Some(next_digest.as_str())
+                                                || rotations
+                                                    .iter()
+                                                    .take(rotations.len() - 1)
+                                                    .any(|r| r.new_ticket_sha256 == *next_digest))
+                                        {
+                                            tracing::warn!(
+                                                target: "nexus::auth",
+                                                session_id = %row.session_id,
+                                                "refusing to rotate pending ticket back to an obsolete digest"
+                                            );
+                                            Ok(())
+                                        } else {
+                                            self.rotate_session_ticket_by_digest(
+                                                store,
+                                                &existing_mint,
+                                                next_digest,
+                                                MintReason::Resume,
+                                            )
+                                            .await
+                                            .map(|_| ())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(None) => self
+                    .succeed_head_with_ticket_digest(
+                        store,
+                        SucceedHeadInput {
+                            session_id: row.session_id.clone(),
+                            agent_id: row.agent_id.clone(),
+                            harness: row.harness.clone(),
+                            reason: MintReason::Resume,
+                            continuity_kind: MintContinuityKind::None,
+                            continuity_point: None,
+                            expected_prev_mint_id: Some(row.prior_mint_id.clone()),
+                            client_key: None,
+                            minted_at_ms: None,
+                        },
+                        Some(next_digest.clone()),
+                        enforce_session_succession,
+                    )
+                    .await
+                    .map(|_| ()),
+            };
+            match signed_ok {
+                Ok(()) => {
+                    let _ = repo.remove_pending_signature_if_matches(&row).await?;
+                    flushed += 1;
+                }
+                Err(NexusError::Conflict(msg)) => {
+                    tracing::warn!(
+                        target: "nexus::auth",
+                        session_id = %row.session_id,
+                        prior_mint_id = %row.prior_mint_id,
+                        error = %msg,
+                        "pending succession skipped because a newer head already won"
+                    );
+                    let _ = repo.remove_pending_signature_if_matches(&row).await?;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::auth",
+                        session_id = %row.session_id,
+                        error = %err,
+                        "failed to flush pending session signature after unlock"
+                    );
+                }
+            }
+        }
+        Ok(flushed)
+    }
+
+    fn keyring_account(&self, agent_id: &str) -> Option<String> {
+        let hash = self.home_hash.as_deref()?;
+        Some(format!("{hash}/identity-mint-key/{agent_id}"))
+    }
+
+    fn set_storage_status(&self, status: SigningKeyStorage) {
+        *self.storage_status.write().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
     pub fn operator_session_pubkey(&self) -> String {
@@ -326,27 +1062,28 @@ impl SessionMintService {
         if agent_id.is_empty() {
             return Err(NexusError::Invalid("agent_id must not be empty".into()));
         }
-        let seed = self.load_or_create_seed(agent_id)?;
-        let signing = SigningKey::from_bytes(&seed);
-        let pubkey_b64 = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_bytes());
         let repo = SessionMints::new(store);
+        // Check persisted identity row BEFORE ever generating or caching a new seed.
         if let Some(existing) = repo.get_identity_key(agent_id).await? {
-            if existing.identity_pubkey != pubkey_b64 {
-                return Err(NexusError::Invalid(format!(
-                    "identity mint key mismatch for '{agent_id}': stored pubkey does not match Nexus-held key"
-                )));
-            }
+            let _seed = self.load_existing_seed(agent_id, Some(&existing.identity_pubkey))?;
             verify_identity_key_attestation(&existing).map_err(NexusError::Invalid)?;
             return Ok(existing);
         }
+        if self.is_owner_key_lost() {
+            return Err(NexusError::Invalid(
+                "persistent owner key is lost; refusing new identity key creation".into(),
+            ));
+        }
+        let seed = self.load_or_create_seed(agent_id)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let pubkey_b64 = URL_SAFE_NO_PAD.encode(signing.verifying_key().to_bytes());
         let attested_at_ms = now();
-        let attestation_sig =
-            self.operator_key
-                .attest_identity_key(agent_id, &pubkey_b64, attested_at_ms);
+        let (attested_by_pubkey, attestation_sig) =
+            self.attest_with_active_owner(agent_id, &pubkey_b64, attested_at_ms)?;
         let row = IdentityMintKeyRow {
             agent_id: agent_id.to_string(),
             identity_pubkey: pubkey_b64,
-            attested_by_pubkey: self.operator_key.pubkey_b64(),
+            attested_by_pubkey,
             attestation_sig,
             attested_at_ms,
             operator_session_attestation_json: None,
@@ -434,6 +1171,22 @@ impl SessionMintService {
         input: SucceedHeadInput,
         enforce_succession: bool,
     ) -> Result<HeadSuccessionReceipt, NexusError> {
+        let ticket_sha256 = input
+            .client_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .map(derive_ticket_sha256);
+        self.succeed_head_with_ticket_digest(store, input, ticket_sha256, enforce_succession)
+            .await
+    }
+
+    pub async fn succeed_head_with_ticket_digest(
+        &self,
+        store: &Store,
+        input: SucceedHeadInput,
+        ticket_sha256: Option<String>,
+        enforce_succession: bool,
+    ) -> Result<HeadSuccessionReceipt, NexusError> {
         if input.session_id.trim().is_empty() {
             return Err(NexusError::Invalid("session_id must not be empty".into()));
         }
@@ -481,11 +1234,6 @@ impl SessionMintService {
 
         let mint_id = format!("mint_{}", Uuid::new_v4().simple());
         let minted_at_ms = input.minted_at_ms.unwrap_or_else(now);
-        let ticket_sha256 = input
-            .client_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
-            .map(derive_ticket_sha256);
 
         let mut row = SessionMintRow {
             mint_id,
@@ -1009,6 +1757,198 @@ impl SessionMintService {
         Ok((pubkey_b64, URL_SAFE_NO_PAD.encode(sig.to_bytes())))
     }
 
+    /// Record a signed chained ticket rotation for an existing `(session_id, mint_id)` when a
+    /// resume/revive/adoption presents a new `client_key` while keeping `session_id` stable.
+    /// Retires all prior active ticket rotations for that session atomically.
+    pub async fn rotate_session_ticket(
+        &self,
+        store: &Store,
+        mint: &SessionMintRow,
+        new_client_key: &str,
+        reason: MintReason,
+    ) -> Result<SessionMintTicketRotationRow, NexusError> {
+        let new_ticket_sha256 = derive_ticket_sha256(new_client_key);
+        self.rotate_session_ticket_by_digest(store, mint, &new_ticket_sha256, reason)
+            .await
+    }
+
+    pub async fn rotate_session_ticket_by_digest(
+        &self,
+        store: &Store,
+        mint: &SessionMintRow,
+        new_ticket_sha256: &str,
+        reason: MintReason,
+    ) -> Result<SessionMintTicketRotationRow, NexusError> {
+        let repo = SessionMints::new(store);
+        let rotations = repo.list_ticket_rotations(&mint.session_id).await?;
+        let prev_ticket_sha256 = rotations
+            .last()
+            .map(|r| r.new_ticket_sha256.clone())
+            .or_else(|| mint.ticket_sha256.clone());
+
+        let key_row = self.ensure_identity_key(store, &mint.agent_id).await?;
+        let seed = self.load_or_create_seed(&mint.agent_id)?;
+        let signing = SigningKey::from_bytes(&seed);
+
+        let rotated_at_ms = now();
+        let mut row = SessionMintTicketRotationRow {
+            rotation_id: format!("rot_{}", Uuid::new_v4().simple()),
+            session_id: mint.session_id.clone(),
+            agent_id: mint.agent_id.clone(),
+            mint_id: mint.mint_id.clone(),
+            prev_ticket_sha256,
+            new_ticket_sha256: new_ticket_sha256.to_string(),
+            reason: reason.as_str().to_string(),
+            rotated_at_ms,
+            rotation_hash: String::new(),
+            identity_pubkey: key_row.identity_pubkey,
+            identity_sig: String::new(),
+            retired_at_ms: None,
+            retired_reason: None,
+        };
+        row.rotation_hash = canonical_rotation_hash(&row);
+        let sig_payload = build_rotation_sig_payload(&row.rotation_hash);
+        let sig = signing.sign(&sig_payload);
+        row.identity_sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        let retire_reason = format!("rotated_by:{}", row.reason);
+        repo.record_ticket_rotation(&row, &retire_reason).await?;
+        Ok(row)
+    }
+
+    fn try_store_seed_in_keyring(
+        &self,
+        agent_id: &str,
+        seed: &[u8; 32],
+    ) -> Result<bool, NexusError> {
+        let (Some(backend), Some(account)) = (&self.secret_backend, self.keyring_account(agent_id))
+        else {
+            return Ok(false);
+        };
+        // Never call set_password on a locked or unavailable keyring (prevents background prompts).
+        match backend.probe_lock_state() {
+            KeyringLockState::Unlocked => {}
+            KeyringLockState::Locked { reason } | KeyringLockState::Unavailable { reason } => {
+                self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                return Ok(false);
+            }
+        }
+        let mut hex = hex_lower(seed);
+        let set_res = backend.set(SERVICE, &account, &hex);
+        match set_res {
+            Ok(()) => {
+                // Verify exact read-back before treating keyring persistence as complete.
+                let read_back = backend.get(SERVICE, &account);
+                let matched = matches!(
+                    read_back,
+                    Ok(Some(ref val)) if constant_time_eq(val.trim().as_bytes(), hex.as_bytes())
+                );
+                unsafe { hex.as_bytes_mut().fill(0); }
+                if !matched {
+                    return Err(NexusError::Store(
+                        "identity key keyring read-back verification failed".into(),
+                    ));
+                }
+                self.set_storage_status(SigningKeyStorage::OsKeyring);
+                Ok(true)
+            }
+            Err(SecretStoreError::Unavailable(reason)) => {
+                unsafe { hex.as_bytes_mut().fill(0); }
+                self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                Ok(false)
+            }
+            Err(err) => {
+                unsafe { hex.as_bytes_mut().fill(0); }
+                Err(NexusError::Store(format!("identity key keyring store failed: {err}")))
+            }
+        }
+    }
+
+    /// Load an already-persisted identity seed without ever creating, caching, or migrating a
+    /// candidate seed that does not match `expected_pubkey`.
+    fn load_existing_seed(
+        &self,
+        agent_id: &str,
+        expected_pubkey: Option<&str>,
+    ) -> Result<[u8; 32], NexusError> {
+        let matches_expected = |seed: &[u8; 32]| -> bool {
+            let Some(exp) = expected_pubkey else {
+                return true;
+            };
+            let pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(seed).verifying_key().to_bytes());
+            pk == exp
+        };
+        {
+            let guard = self.seeds.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(seed) = guard.seeds.get(agent_id) {
+                if matches_expected(seed) {
+                    return Ok(*seed);
+                }
+            }
+        }
+        if let (Some(backend), Some(account)) = (&self.secret_backend, self.keyring_account(agent_id))
+        {
+            match backend.probe_lock_state() {
+                KeyringLockState::Locked { reason }
+                | KeyringLockState::Unavailable { reason } => {
+                    self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                }
+                KeyringLockState::Unlocked => match backend.get(SERVICE, &account) {
+                    Ok(Some(val)) => {
+                        let seed = decode_hex_32(val.trim()).ok_or_else(|| {
+                            NexusError::Invalid("malformed identity key seed in keyring".into())
+                        })?;
+                        if !matches_expected(&seed) {
+                            return Err(NexusError::Invalid(format!(
+                                "identity mint key mismatch for '{agent_id}': keyring seed does not match recorded pubkey"
+                            )));
+                        }
+                        self.set_storage_status(SigningKeyStorage::OsKeyring);
+                        let mut guard = self.seeds.write().unwrap_or_else(|e| e.into_inner());
+                        guard.seeds.insert(agent_id.to_string(), seed);
+                        return Ok(seed);
+                    }
+                    Ok(None) => {}
+                    Err(SecretStoreError::Unavailable(reason)) => {
+                        self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                    }
+                    Err(err) => {
+                        return Err(NexusError::Store(format!(
+                            "identity key keyring read failed: {err}"
+                        )));
+                    }
+                },
+            }
+        }
+        if let Some(dir) = &self.key_dir {
+            let path = identity_key_path(dir, agent_id)?;
+            if path.exists() {
+                let seed = read_seed_file(&path)?;
+                // Verify pubkey match BEFORE migrating into keyring or caching in memory!
+                if !matches_expected(&seed) {
+                    return Err(NexusError::Invalid(format!(
+                        "identity mint key mismatch for '{agent_id}': disk seed does not match recorded pubkey"
+                    )));
+                }
+                if let Err(err) = self.try_store_seed_in_keyring(agent_id, &seed) {
+                    tracing::warn!(
+                        target: "nexus::auth",
+                        agent_id,
+                        error = %err,
+                        "failed to copy existing identity seed file into login keyring; keeping disk file"
+                    );
+                }
+                self.retained_seed_files
+                    .store(count_retained_seed_files(dir), std::sync::atomic::Ordering::Relaxed);
+                let mut guard = self.seeds.write().unwrap_or_else(|e| e.into_inner());
+                guard.seeds.insert(agent_id.to_string(), seed);
+                return Ok(seed);
+            }
+        }
+        Err(NexusError::Store(format!(
+            "existing identity key material for '{agent_id}' is unavailable; deferring without replacing seed"
+        )))
+    }
+
     fn load_or_create_seed(&self, agent_id: &str) -> Result<[u8; 32], NexusError> {
         {
             let guard = self.seeds.read().unwrap_or_else(|e| e.into_inner());
@@ -1016,24 +1956,73 @@ impl SessionMintService {
                 return Ok(*seed);
             }
         }
+        // 1. Check OS login keyring first when configured (non-prompting locked check first!).
+        if let (Some(backend), Some(account)) = (&self.secret_backend, self.keyring_account(agent_id))
+        {
+            match backend.probe_lock_state() {
+                KeyringLockState::Locked { reason } => {
+                    self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                }
+                KeyringLockState::Unavailable { reason } => {
+                    self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                }
+                KeyringLockState::Unlocked => match backend.get(SERVICE, &account) {
+                    Ok(Some(val)) => {
+                        let seed = decode_hex_32(val.trim()).ok_or_else(|| {
+                            NexusError::Invalid("malformed identity key seed in keyring".into())
+                        })?;
+                        self.set_storage_status(SigningKeyStorage::OsKeyring);
+                        let mut guard = self.seeds.write().unwrap_or_else(|e| e.into_inner());
+                        guard.seeds.insert(agent_id.to_string(), seed);
+                        return Ok(seed);
+                    }
+                    Ok(None) => {}
+                    Err(SecretStoreError::Unavailable(reason)) => {
+                        self.set_storage_status(SigningKeyStorage::FileFallback { reason });
+                    }
+                    Err(err) => {
+                        return Err(NexusError::Store(format!(
+                            "identity key keyring read failed: {err}"
+                        )));
+                    }
+                },
+            }
+        }
+        // 2. Copy existing mode-0600 disk seed into the keyring once, verifying read-back.
+        //    Keep the disk file intact for downgrade rollback (0.3.7 reads seed files directly)
+        //    until enforcement is switched on.
         if let Some(dir) = &self.key_dir {
             let path = identity_key_path(dir, agent_id)?;
             if path.exists() {
                 let seed = read_seed_file(&path)?;
+                if let Err(err) = self.try_store_seed_in_keyring(agent_id, &seed) {
+                    tracing::warn!(
+                        target: "nexus::auth",
+                        agent_id,
+                        error = %err,
+                        "failed to copy existing identity seed file into login keyring; keeping disk file"
+                    );
+                }
+                self.retained_seed_files
+                    .store(count_retained_seed_files(dir), std::sync::atomic::Ordering::Relaxed);
                 let mut guard = self.seeds.write().unwrap_or_else(|e| e.into_inner());
                 guard.seeds.insert(agent_id.to_string(), seed);
                 return Ok(seed);
             }
-            std::fs::create_dir_all(dir)
-                .map_err(|e| NexusError::Store(format!("create identity key dir: {e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-            }
+            // 3. Create fresh seed: prefer OS keyring, fall back to mode-0600 file if unavailable.
             let mut seed = [0u8; 32];
             fill_csprng_bytes(&mut seed);
-            write_seed_file(&path, &seed)?;
+            let stored_in_keyring = self.try_store_seed_in_keyring(agent_id, &seed)?;
+            if !stored_in_keyring {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| NexusError::Store(format!("create identity key dir: {e}")))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+                }
+                write_seed_file(&path, &seed)?;
+            }
             let mut guard = self.seeds.write().unwrap_or_else(|e| e.into_inner());
             guard.seeds.insert(agent_id.to_string(), seed);
             return Ok(seed);
@@ -1185,6 +2174,70 @@ pub fn verify_identity_key_attestation(row: &IdentityMintKeyRow) -> Result<(), S
         .map_err(|_| "identity key attestation signature verification failed".to_string())
 }
 
+fn build_identity_key_handover_payload(
+    agent_id: &str,
+    identity_pubkey_b64: &str,
+    prev_attested_by_pubkey: &str,
+    prev_attestation_sig: &str,
+    prev_attested_at_ms: i64,
+    handed_over_at_ms: i64,
+    new_owner_pubkey: &str,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(IDENTITY_KEY_HANDOVER_DOMAIN);
+    for s in [
+        agent_id,
+        identity_pubkey_b64,
+        prev_attested_by_pubkey,
+        prev_attestation_sig,
+        new_owner_pubkey,
+    ] {
+        out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out.extend_from_slice(&prev_attested_at_ms.to_be_bytes());
+    out.extend_from_slice(&handed_over_at_ms.to_be_bytes());
+    out
+}
+
+/// Cryptographically verify a preserved owner-key handover record attached to an identity key row.
+pub fn verify_identity_key_handover(row: &IdentityMintKeyRow) -> Result<(), String> {
+    let Some(raw) = row.operator_session_attestation_json.as_deref() else {
+        return Ok(());
+    };
+    let handover: IdentityKeyHandover =
+        serde_json::from_str(raw).map_err(|e| format!("invalid handover json: {e}"))?;
+    if handover.new_owner_pubkey != row.attested_by_pubkey {
+        return Err("handover new_owner_pubkey does not match attested_by_pubkey".to_string());
+    }
+    // Verify preserved prior attestation signature.
+    let prev_vk = decode_verifying_key(&handover.prev_attested_by_pubkey)?;
+    let prev_sig = decode_signature(&handover.prev_attestation_sig)?;
+    let prev_payload = build_identity_key_attest_payload(
+        &row.agent_id,
+        &row.identity_pubkey,
+        handover.prev_attested_at_ms,
+    );
+    prev_vk
+        .verify(&prev_payload, &prev_sig)
+        .map_err(|_| "preserved prior attestation verification failed".to_string())?;
+    // Verify handover signature from the persistent owner key.
+    let new_vk = decode_verifying_key(&handover.new_owner_pubkey)?;
+    let h_sig = decode_signature(&handover.handover_sig)?;
+    let h_payload = build_identity_key_handover_payload(
+        &row.agent_id,
+        &row.identity_pubkey,
+        &handover.prev_attested_by_pubkey,
+        &handover.prev_attestation_sig,
+        handover.prev_attested_at_ms,
+        handover.handed_over_at_ms,
+        &handover.new_owner_pubkey,
+    );
+    new_vk
+        .verify(&h_payload, &h_sig)
+        .map_err(|_| "owner-key handover signature verification failed".to_string())
+}
+
 /// Cryptographically verify a single [`SessionMintRow`] (canonical hash + Ed25519 signature +
 /// operator force-head override signature when `reason == MintReason::OperatorForce`).
 pub fn verify_mint_record(mint: &SessionMintRow) -> Result<(), String> {
@@ -1222,10 +2275,113 @@ pub fn verify_mint_record(mint: &SessionMintRow) -> Result<(), String> {
     Ok(())
 }
 
+/// Verify a mint's ticket rotation chain and return the current active ticket digest.
+/// Propagates store read errors and rejects invalid or retired rotation records instead of
+/// falling back to an obsolete original ticket digest.
+pub async fn current_verified_ticket_digest(
+    store: &Store,
+    mint: &SessionMintRow,
+) -> Result<Option<String>, NexusError> {
+    let rotations = SessionMints::new(store)
+        .list_ticket_rotations(&mint.session_id)
+        .await?;
+    current_verified_ticket_digest_from_rows(mint, &rotations).map_err(NexusError::Invalid)
+}
+
+fn current_verified_ticket_digest_from_rows(
+    mint: &SessionMintRow,
+    rotations: &[SessionMintTicketRotationRow],
+) -> Result<Option<String>, String> {
+    if rotations.is_empty() {
+        return Ok(mint.ticket_sha256.clone());
+    }
+    let mut prev_expected = mint.ticket_sha256.clone();
+    for rot in rotations {
+        verify_rotation_record(rot, prev_expected.as_deref(), &mint.identity_pubkey)?;
+        prev_expected = Some(rot.new_ticket_sha256.clone());
+    }
+    let latest = rotations.last().unwrap();
+    if latest.retired_at_ms.is_some() {
+        return Err("latest ticket rotation is retired".to_string());
+    }
+    Ok(Some(latest.new_ticket_sha256.clone()))
+}
+
 /// Verify a caller's `(session_id, client_key)` against the durable `session_mints` ledger
 /// (falling back to `session_mints_archive` so retired archived sessions are never downgraded to
 /// `Unminted`).
 pub async fn verify_caller_ticket(
+    store: &Store,
+    session_id: &str,
+    client_key: &str,
+) -> Result<MintTicketStatus, NexusError> {
+    verify_caller_ticket_with_pending(store, session_id, client_key, false, None).await
+}
+
+/// Like [`verify_caller_ticket`], also accepting strictly scoped `SignaturePending` sessions
+/// while the owner keyring is locked:
+/// 1. `owner_key_locked == true`,
+/// 2. the session has a row in `session_mint_pending`,
+/// 3. `prior_mint_id` exists in the ledger and passes `verify_mint_record`,
+/// 4. caller `root_process` matches the pending row's recorded `(root_pid, root_start_ticks)`,
+/// 5. if `client_key_sha256` was recorded, it matches `derive_ticket_sha256(client_key)`.
+pub async fn verify_caller_ticket_with_pending(
+    store: &Store,
+    session_id: &str,
+    client_key: &str,
+    owner_key_locked: bool,
+    caller_root_process: Option<(u32, Option<u64>)>,
+) -> Result<MintTicketStatus, NexusError> {
+    let status = verify_caller_ticket_core(store, session_id, client_key).await?;
+    if owner_key_locked
+        && matches!(
+            status,
+            MintTicketStatus::Unminted | MintTicketStatus::TicketMismatch { .. }
+        )
+    {
+        if let Some(pending) = SessionMints::new(store)
+            .find_pending_signature(session_id)
+            .await?
+        {
+            let pid_ok = caller_root_process.is_some_and(|(pid, ticks)| {
+                pid != 0
+                    && pid == pending.root_pid
+                    && pending.root_start_ticks.is_some()
+                    && ticks == pending.root_start_ticks
+            });
+            let digest_ok = match pending.client_key_sha256.as_deref() {
+                Some(exp) => {
+                    !client_key.is_empty()
+                        && constant_time_eq(
+                            exp.as_bytes(),
+                            derive_ticket_sha256(client_key).as_bytes(),
+                        )
+                }
+                None => false,
+            };
+            if pid_ok && digest_ok {
+                if let Some(prior_mint) = SessionMints::new(store)
+                    .find_mint_by_id(&pending.prior_mint_id)
+                    .await?
+                {
+                    if prior_mint.agent_id == pending.agent_id
+                        && verify_mint_record(&prior_mint).is_ok()
+                    {
+                        return Ok(MintTicketStatus::SignaturePending {
+                            prior_mint_id: pending.prior_mint_id,
+                            agent_id: pending.agent_id,
+                            root_pid: pending.root_pid,
+                            root_start_ticks: pending.root_start_ticks,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(status)
+}
+
+async fn verify_caller_ticket_core(
     store: &Store,
     session_id: &str,
     client_key: &str,
@@ -1268,6 +2424,51 @@ pub async fn verify_caller_ticket(
     }
     if let Some(expected_ticket) = mint.ticket_sha256.as_deref() {
         let presented = derive_ticket_sha256(client_key);
+        let rotations = SessionMints::new(store)
+            .list_ticket_rotations(session_id)
+            .await?;
+        if !rotations.is_empty() {
+            // Verify signature and hash chain for every rotation, then accept only the latest
+            // unretired rotation's ticket digest.
+            let mut prev_expected = mint.ticket_sha256.clone();
+            for rot in &rotations {
+                if let Err(reason) = verify_rotation_record(rot, prev_expected.as_deref(), &mint.identity_pubkey) {
+                    return Ok(MintTicketStatus::InvalidMint {
+                        mint_id: mint.mint_id,
+                        reason,
+                    });
+                }
+                prev_expected = Some(rot.new_ticket_sha256.clone());
+            }
+            let latest = rotations.last().unwrap();
+            if latest.retired_at_ms.is_some() {
+                return Ok(MintTicketStatus::Retired {
+                    mint_id: mint.mint_id,
+                    retired_at_ms: latest.retired_at_ms.unwrap_or(latest.rotated_at_ms),
+                });
+            }
+            if constant_time_eq(latest.new_ticket_sha256.as_bytes(), presented.as_bytes()) {
+                return Ok(MintTicketStatus::Valid {
+                    mint_id: mint.mint_id,
+                    agent_id: mint.agent_id,
+                    mint_hash: mint.mint_hash,
+                });
+            }
+            if constant_time_eq(expected_ticket.as_bytes(), presented.as_bytes())
+                || rotations
+                    .iter()
+                    .take(rotations.len() - 1)
+                    .any(|r| constant_time_eq(r.new_ticket_sha256.as_bytes(), presented.as_bytes()))
+            {
+                return Ok(MintTicketStatus::Retired {
+                    mint_id: mint.mint_id,
+                    retired_at_ms: latest.rotated_at_ms,
+                });
+            }
+            return Ok(MintTicketStatus::TicketMismatch {
+                mint_id: mint.mint_id,
+            });
+        }
         if !constant_time_eq(expected_ticket.as_bytes(), presented.as_bytes()) {
             return Ok(MintTicketStatus::TicketMismatch {
                 mint_id: mint.mint_id,
@@ -1279,6 +2480,49 @@ pub async fn verify_caller_ticket(
         agent_id: mint.agent_id,
         mint_hash: mint.mint_hash,
     })
+}
+
+fn canonical_rotation_hash(rot: &SessionMintTicketRotationRow) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(ROTATION_PAYLOAD_DOMAIN);
+    push_len_prefixed(&mut hasher, &rot.rotation_id);
+    push_len_prefixed(&mut hasher, &rot.session_id);
+    push_len_prefixed(&mut hasher, &rot.agent_id);
+    push_len_prefixed(&mut hasher, &rot.mint_id);
+    push_opt_len_prefixed(&mut hasher, rot.prev_ticket_sha256.as_deref());
+    push_len_prefixed(&mut hasher, &rot.new_ticket_sha256);
+    push_len_prefixed(&mut hasher, &rot.reason);
+    hasher.update(rot.rotated_at_ms.to_be_bytes());
+    hex_lower(&hasher.finalize())
+}
+
+fn build_rotation_sig_payload(rotation_hash: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ROTATION_SIG_DOMAIN.len() + rotation_hash.len());
+    out.extend_from_slice(ROTATION_SIG_DOMAIN);
+    out.extend_from_slice(rotation_hash.as_bytes());
+    out
+}
+
+fn verify_rotation_record(
+    rot: &SessionMintTicketRotationRow,
+    expected_prev_ticket: Option<&str>,
+    expected_pubkey: &str,
+) -> Result<(), String> {
+    if !constant_time_eq(rot.identity_pubkey.as_bytes(), expected_pubkey.as_bytes()) {
+        return Err("ticket rotation pubkey does not match mint identity pubkey".to_string());
+    }
+    if rot.prev_ticket_sha256.as_deref() != expected_prev_ticket {
+        return Err("ticket rotation prev_ticket_sha256 chain mismatch".to_string());
+    }
+    let expected_hash = canonical_rotation_hash(rot);
+    if !constant_time_eq(expected_hash.as_bytes(), rot.rotation_hash.as_bytes()) {
+        return Err("ticket rotation hash mismatch".to_string());
+    }
+    let vk = decode_verifying_key(&rot.identity_pubkey)?;
+    let sig = decode_signature(&rot.identity_sig)?;
+    let payload = build_rotation_sig_payload(&rot.rotation_hash);
+    vk.verify(&payload, &sig)
+        .map_err(|_| "ticket rotation Ed25519 signature verification failed".to_string())
 }
 
 /// Verify an identity's complete mint chain, key attestation, signed checkpoint chain (without
@@ -1299,6 +2543,9 @@ pub async fn verify_agent_chain(
         Some(k) => {
             if let Err(err) = verify_identity_key_attestation(k) {
                 errors.push(format!("identity key attestation invalid: {err}"));
+            }
+            if let Err(err) = verify_identity_key_handover(k) {
+                errors.push(format!("identity key handover invalid: {err}"));
             }
             Some(k.identity_pubkey.clone())
         }
@@ -1557,6 +2804,20 @@ fn identity_key_path(dir: &Path, agent_id: &str) -> Result<PathBuf, NexusError> 
         return Ok(dir.join(format!("id_{}.key", &digest[..32])));
     }
     Ok(dir.join(format!("{agent_id}.key")))
+}
+
+fn count_retained_seed_files(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.ends_with(".key") && s != "owner.key"
+        })
+        .count()
 }
 
 fn write_seed_file(path: &Path, seed: &[u8; 32]) -> Result<(), NexusError> {

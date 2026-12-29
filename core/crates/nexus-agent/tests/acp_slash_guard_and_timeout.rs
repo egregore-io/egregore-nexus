@@ -107,6 +107,7 @@ impl Drop for TempDir {
 
 struct CaptureHandoff {
     done_tx: std::sync::Mutex<Option<oneshot::Sender<(TurnTerminalOutcome, String)>>>,
+    events: Arc<std::sync::Mutex<Vec<StreamEvent>>>,
 }
 
 impl SessionHandoffCommit for CaptureHandoff {
@@ -117,6 +118,7 @@ impl SessionHandoffCommit for CaptureHandoff {
         native_done_rx: oneshot::Receiver<TurnTerminalOutcome>,
     ) -> ActiveTurnGuard {
         let done_tx = self.done_tx.lock().unwrap().take();
+        let events = Arc::clone(&self.events);
         tokio::spawn(async move {
             let _ = proj_cmd_rx.await;
             let mut text = String::new();
@@ -126,6 +128,7 @@ impl SessionHandoffCommit for CaptureHandoff {
                         text.push_str(chunk);
                     }
                 }
+                events.lock().unwrap().push(ev);
             }
             if let (Some(tx), Ok(outcome)) = (done_tx, native_done_rx.await) {
                 let _ = tx.send((outcome, text));
@@ -141,14 +144,26 @@ struct CaptureScope {
 
 impl CaptureScope {
     fn new() -> (Box<Self>, oneshot::Receiver<(TurnTerminalOutcome, String)>) {
+        let (scope, rx, _) = Self::with_events();
+        (scope, rx)
+    }
+
+    fn with_events() -> (
+        Box<Self>,
+        oneshot::Receiver<(TurnTerminalOutcome, String)>,
+        Arc<std::sync::Mutex<Vec<StreamEvent>>>,
+    ) {
         let (tx, rx) = oneshot::channel();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
         (
             Box::new(Self {
                 handoff: CaptureHandoff {
                     done_tx: std::sync::Mutex::new(Some(tx)),
+                    events: Arc::clone(&events),
                 },
             }),
             rx,
+            events,
         )
     }
 }
@@ -695,4 +710,255 @@ async fn steer_drain_timeout_after_primary_prompt_resolves_does_not_panic_in_inj
     .expect("recovery inject_turn must succeed");
 
     engine.kill().await;
+}
+
+#[tokio::test]
+async fn cancelling_pending_tool_turn_does_not_leak_into_subsequent_silent_non_relay_turn() {
+    let engine = Arc::new(
+        AcpEngine::new()
+            .with_turn_timeout(Duration::from_millis(200))
+            .with_cancel_settle_grace(Duration::from_millis(40)),
+    );
+    engine
+        .spawn_and_initialize(&fake_acp_command(vec![
+            ("FAKE_ACP_PENDING_TOOL_FIRST_THEN_SILENT".into(), "1".into()),
+            ("FAKE_ACP_SEND_LATE_UPDATE_ON_SILENT".into(), "1".into()),
+        ]))
+        .await
+        .expect("spawn fake acp agent");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("new session");
+
+    // Turn A emits an InProgress tool call (`tc_fake_1`) and never sends a terminal tool update.
+    // It must survive past the 200ms inactivity timeout until explicitly cancelled.
+    let engine_bg = Arc::clone(&engine);
+    let turn_a = tokio::spawn(async move {
+        engine_bg
+            .inject_with_accepted_event("turn with pending tool".to_string(), None)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        !turn_a.is_finished(),
+        "turn with pending tool call must stay alive past inactivity timeout"
+    );
+
+    engine
+        .cancel_active_turn()
+        .await
+        .expect("cancel turn A");
+    let res_a = tokio::time::timeout(Duration::from_secs(2), turn_a)
+        .await
+        .expect("turn A must settle on cancel")
+        .expect("turn A task join");
+    assert!(res_a.is_ok(), "cancelled turn A should settle cleanly: {res_a:?}");
+
+    // Turn B is silent on the same connection while the fake subprocess emits repeated
+    // ToolCallUpdate(InProgress) for Turn A's ID (`tc_fake_1`) every 50 ms for 1 s.
+    // Turn isolation must exclude them from B's progress, quiescence, and output so B times
+    // out at the 200 ms deadline BEFORE the 1 s stream ends, with zero Turn A events in B.
+    let (fence_b, _) = TestFence::new();
+    let (scope_b, done_b_rx, events_b) = CaptureScope::with_events();
+    let started_b = Instant::now();
+    let outcome_b = engine
+        .submit_prompt_for_acceptance("silent second turn".to_string(), fence_b, scope_b)
+        .await;
+    let PromptAcceptanceOutcome::Submitted(receipt_b) = outcome_b else {
+        panic!("expected Turn B Submitted, got {outcome_b:?}");
+    };
+    assert_eq!(receipt_b.wait().await, PromptTransportReceipt::AcceptedWritten);
+    let (terminal_b, text_b) = tokio::time::timeout(Duration::from_secs(2), done_b_rx)
+        .await
+        .expect("silent turn B must time out despite repeated late ToolCallUpdates for A's ID")
+        .expect("done_b channel ok");
+    let elapsed_b = started_b.elapsed();
+    assert!(
+        matches!(
+            terminal_b,
+            TurnTerminalOutcome::Error {
+                reason: TurnErrorReason::Timeout,
+                ..
+            }
+        ),
+        "expected Timeout for silent turn B, got {terminal_b:?}"
+    );
+    assert!(
+        elapsed_b < Duration::from_millis(800),
+        "silent turn B must time out before the 1s stream of 50ms stale updates finishes (elapsed={elapsed_b:?})"
+    );
+    assert!(
+        text_b.is_empty(),
+        "silent turn B must contain no text output from A: {text_b:?}"
+    );
+    let captured_b = events_b.lock().unwrap().clone();
+    assert!(
+        captured_b.is_empty(),
+        "stale Turn A tool updates must not leak into Turn B output: {captured_b:?}"
+    );
+
+    // Turn C on the same connection opens a genuinely new tool ID (`tc_fake_new_b`), stays silent
+    // past the 200 ms timeout (320 ms), then completes -> must still be allowed and succeed,
+    // with zero stale `tc_fake_1` events leaked into Turn C either.
+    let (fence_c, _) = TestFence::new();
+    let (scope_c, done_c_rx, events_c) = CaptureScope::with_events();
+    let outcome_c = engine
+        .submit_prompt_for_acceptance("new tool third turn".to_string(), fence_c, scope_c)
+        .await;
+    let PromptAcceptanceOutcome::Submitted(receipt_c) = outcome_c else {
+        panic!("expected Turn C Submitted, got {outcome_c:?}");
+    };
+    assert_eq!(receipt_c.wait().await, PromptTransportReceipt::AcceptedWritten);
+    let (terminal_c, text_c) = tokio::time::timeout(Duration::from_secs(3), done_c_rx)
+        .await
+        .expect("turn C with genuinely new tool must settle cleanly")
+        .expect("done_c channel ok");
+    assert_eq!(
+        terminal_c,
+        TurnTerminalOutcome::Ok,
+        "genuinely new tool call in turn C must survive past timeout and succeed: {terminal_c:?}"
+    );
+    assert_eq!(text_c, "completed new tool");
+    let captured_c = events_c.lock().unwrap().clone();
+    fn event_tool_id(ev: &StreamEvent) -> Option<&str> {
+        ev.data
+            .get("id")
+            .or_else(|| ev.data.get("toolCallId"))
+            .and_then(serde_json::Value::as_str)
+    }
+    assert!(
+        captured_c
+            .iter()
+            .any(|ev| event_tool_id(ev) == Some("tc_fake_new_b")),
+        "expected Turn C fresh tool call in captured events: {captured_c:?}"
+    );
+    assert!(
+        !captured_c
+            .iter()
+            .any(|ev| event_tool_id(ev) == Some("tc_fake_1")),
+        "stale Turn A tool ID must not leak into Turn C either: {captured_c:?}"
+    );
+
+    engine.kill().await;
+}
+
+#[tokio::test]
+async fn observed_submission_tracks_immediate_pending_tool_past_timeout() {
+    let engine = AcpEngine::new().with_turn_timeout(Duration::from_millis(200));
+    engine
+        .spawn_and_initialize(&fake_acp_command(vec![(
+            "FAKE_ACP_IMMEDIATE_PENDING_TOOL_HOLD_MS".into(),
+            "340".into(),
+        )]))
+        .await
+        .expect("spawn fake acp agent");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("new session");
+
+    let (fence, _released) = TestFence::new();
+    let (scope, done_rx) = CaptureScope::new();
+    let outcome = engine
+        .submit_prompt_for_acceptance("observed immediate tool".to_string(), fence, scope)
+        .await;
+    let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
+        panic!("expected Submitted outcome, got {outcome:?}");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    let (terminal, text) = tokio::time::timeout(Duration::from_secs(3), done_rx)
+        .await
+        .expect("observed turn with immediate pending tool must settle cleanly")
+        .expect("done channel ok");
+    assert_eq!(terminal, TurnTerminalOutcome::Ok);
+    assert!(
+        text.contains("immediate tool finished"),
+        "expected reply after immediate pending tool completed, got: {text:?}"
+    );
+
+    engine.kill().await;
+}
+
+#[tokio::test]
+async fn actual_child_exit_ends_pending_tool_turn_and_hermes_queue_ack_wait() {
+    // 1. Standard harness: child emits InProgress tool call, stays silent past 180ms timeout,
+    //    then exits at 300ms -> turn must end immediately on process exit.
+    let engine = AcpEngine::new().with_turn_timeout(Duration::from_millis(180));
+    engine
+        .spawn_and_initialize(&fake_acp_command(vec![(
+            "FAKE_ACP_PENDING_TOOL_EXIT_MS".into(),
+            "300".into(),
+        )]))
+        .await
+        .expect("spawn fake acp agent");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("new session");
+
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        engine.inject_with_accepted_event("run silent tool then exit".to_string(), None),
+    )
+    .await
+    .expect("child exit must end pending tool turn promptly");
+    assert!(
+        res.is_err(),
+        "exited child during pending tool call must fail turn, got {res:?}"
+    );
+    assert!(
+        !matches!(res, Err(AdapterInjectError::CompletionTimeout { .. })),
+        "turn must end from disconnect/exit, not premature timeout: {res:?}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(240),
+        "pending tool must keep turn alive past 180ms until child exits at 300ms (elapsed={:?})",
+        started.elapsed()
+    );
+    engine.kill().await;
+
+    // 2. Hermes queue-ack harness: prompt returns immediate queue ACK, then child exits at 120ms
+    //    before promotion -> observed turn must terminate promptly as Disconnected.
+    let hermes = AcpEngine::for_harness(nexus_contracts::HarnessId::new("hermes").unwrap())
+        .with_turn_timeout(Duration::from_secs(10));
+    hermes
+        .spawn_and_initialize(&fake_acp_command(vec![(
+            "FAKE_ACP_HERMES_QUEUE_EXIT_MS".into(),
+            "120".into(),
+        )]))
+        .await
+        .expect("spawn hermes fake agent");
+    hermes
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("open hermes session");
+
+    let (fence, _released) = TestFence::new();
+    let (scope, done_rx) = CaptureScope::new();
+    let outcome = hermes
+        .submit_prompt_for_acceptance("queued prompt before crash".to_string(), fence, scope)
+        .await;
+    let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
+        panic!("expected Submitted outcome for Hermes turn, got {outcome:?}");
+    };
+    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+
+    let (terminal, _) = tokio::time::timeout(Duration::from_secs(3), done_rx)
+        .await
+        .expect("child exit must immediately terminate Hermes queue-ack promotion wait")
+        .expect("terminal outcome channel");
+    assert!(
+        matches!(
+            terminal,
+            TurnTerminalOutcome::Error {
+                reason: TurnErrorReason::Disconnected,
+                ..
+            }
+        ),
+        "expected Disconnected terminal outcome after child exit, got {terminal:?}"
+    );
+    hermes.kill().await;
 }

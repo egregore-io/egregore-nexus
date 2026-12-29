@@ -39,6 +39,49 @@ fn operator_config_name() -> Option<String> {
     clean_name(parsed.get("name")?.as_str())
 }
 
+/// Atomically persist the local operator's human-facing display label in `<nexus_home>/operator.json`,
+/// preserving any existing keys in the file.
+pub(crate) fn write_display_name(new_name: &str) -> Result<String, nexus_common::NexusError> {
+    let trimmed = new_name.trim();
+    if trimmed.is_empty() {
+        return Err(nexus_common::NexusError::Invalid(
+            "owner name must not be empty".into(),
+        ));
+    }
+    let home = nexus_home()
+        .ok_or_else(|| nexus_common::NexusError::Internal("NEXUS_HOME could not be resolved".into()))?;
+    std::fs::create_dir_all(&home)
+        .map_err(|e| nexus_common::NexusError::Internal(format!("create nexus home: {e}")))?;
+    let target = home.join("operator.json");
+    let mut obj = match std::fs::read_to_string(&target) {
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default(),
+        Err(_) => serde_json::Map::new(),
+    };
+    obj.insert("name".to_string(), serde_json::Value::String(trimmed.to_string()));
+    let encoded = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+        .map_err(|e| nexus_common::NexusError::Internal(format!("encode operator.json: {e}")))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = home.join(format!(".operator.json.tmp-{}-{stamp}", std::process::id()));
+    std::fs::write(&tmp, encoded)
+        .map_err(|e| nexus_common::NexusError::Internal(format!("write operator.json temp: {e}")))?;
+    if let Ok(file) = std::fs::OpenOptions::new().read(true).open(&tmp) {
+        let _ = file.sync_all();
+    }
+    if let Err(e) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(nexus_common::NexusError::Internal(format!(
+            "rename operator.json: {e}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 pub(crate) fn nexus_home() -> Option<PathBuf> {
     std::env::var("NEXUS_HOME")
         .ok()

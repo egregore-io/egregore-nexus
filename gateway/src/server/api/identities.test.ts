@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createGatewayStore } from "@server/store/client";
 import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
-import type { PeerAgentSnapshot } from "@server/peer/protocol";
+import { selectSharedOwnerEmail, type PeerAgentSnapshot } from "@server/peer/protocol";
 import { PeerBusBridge } from "@server/peer/busBridge";
 import {
   getPeerLink,
@@ -17,6 +17,7 @@ import {
 import { Kind, Locality, Tier } from "@shared/types";
 
 import { GatewayError, type ApiDeps, type GatewayCallerIdentity } from "./http";
+import { getCachedLocalOwnerProfile, setCachedLocalOwnerProfile } from "./ownerProfile";
 import { handle } from "./router";
 
 const HERE = "11111111-1111-5111-8111-111111111111";
@@ -356,5 +357,111 @@ describe("sending to a route on a linked computer", () => {
     sharedPeers = async () => { await reuseLabel(); return { desk: "t_far_plans" }; };
     expect((await send(thread)).status).toBe(409);
     expect(sent).toEqual([]);
+  });
+});
+
+describe("owner profile API and peer email visibility", () => {
+  it("allows only the local human operator and refreshes Gateway owner_name labels by ID on rename", async () => {
+    await db.execute(
+      `INSERT INTO gateway_owner_devices (
+         device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch,
+         role, owner_agent_id, owner_name, status, created_at, approved_at
+       ) VALUES ('dev_owner_1', 'Passkey', 'browser', 'webauthn_es256', 'pk', 1,
+                 'owner', 'h_owner1', 'Old Name', 'active', 100, 100)`,
+    );
+    const localOperator: GatewayCallerIdentity = {
+      name: "Old Name",
+      project: "default",
+      kind: Kind.Human,
+      locality: Locality.Local,
+      tier: Tier.Admin,
+    };
+    const adminAgent: GatewayCallerIdentity = {
+      name: "helper",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Admin,
+      agentId: "a_helper",
+    };
+    const remoteHuman: GatewayCallerIdentity = { ...localOperator, locality: Locality.External };
+    const daemonQuery = vi.fn(async (method: string, params: unknown, _caller: GatewayCallerIdentity | undefined) => {
+      const p = (params && typeof params === "object" ? params : {}) as Record<string, unknown>;
+      if (method === "owner.profile.get") {
+        return { ownerId: "h_owner1", name: "Old Name", email: "op@example.com", shareEmailWithPeers: false, updatedAtMs: 100 };
+      }
+      if (method === "owner.profile.update") {
+        return {
+          ownerId: "h_owner1",
+          name: String(p.name ?? "Old Name"),
+          email: p.email === undefined ? "op@example.com" : p.email,
+          shareEmailWithPeers: Boolean(p.shareEmailWithPeers ?? false),
+          updatedAtMs: 200,
+          renamed: Boolean(p.name && p.name !== "Old Name"),
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    const daemonQueryAdapter: NonNullable<ApiDeps["daemonQuery"]> = async <T = unknown>(
+      method: string,
+      params: unknown,
+      caller: GatewayCallerIdentity | undefined,
+    ): Promise<T> => (await daemonQuery(method, params, caller)) as T;
+    const deps: ApiDeps = {
+      db: () => { throw new Error("unused"); },
+      commands: { submit: async () => { throw new Error("unused"); } },
+      canonicalDb: async () => db,
+      daemonQuery: daemonQueryAdapter,
+    };
+
+    for (const badCaller of [adminAgent, remoteHuman]) {
+      expect((await handle({ method: "GET", path: "/api/v1/owner/profile", query: {}, headers: {}, caller: badCaller }, deps)).status).toBe(403);
+      expect((await handle({ method: "PATCH", path: "/api/v1/owner/profile", query: {}, headers: {}, body: { name: "Hijack" }, caller: badCaller }, deps)).status).toBe(403);
+    }
+    expect(daemonQuery).not.toHaveBeenCalled();
+
+    const got = await handle({ method: "GET", path: "/api/v1/owner/profile", query: {}, headers: {}, caller: localOperator }, deps);
+    expect(got.status).toBe(200);
+    expect(got.body).toMatchObject({ ownerId: "h_owner1", email: "op@example.com", shareEmailWithPeers: false });
+    expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBeUndefined();
+
+    const patched = await handle(
+      { method: "PATCH", path: "/api/v1/owner/profile", query: {}, headers: {}, body: { name: "New Name", shareEmailWithPeers: true }, caller: localOperator },
+      deps,
+    );
+    expect(patched.status).toBe(200);
+    const device = await db.execute("SELECT owner_name FROM gateway_owner_devices WHERE device_id = 'dev_owner_1'");
+    expect(device.rows[0]?.owner_name).toBe("New Name");
+    expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBe("op@example.com");
+
+    const optedOut = await handle(
+      { method: "PATCH", path: "/api/v1/owner/profile", query: {}, headers: {}, body: { shareEmailWithPeers: false }, caller: localOperator },
+      deps,
+    );
+    expect(optedOut.status).toBe(200);
+    expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBeUndefined();
+
+    // Re-opt in, then verify revocation takes effect even when canonicalDb label sync fails.
+    const reOptedIn = await handle(
+      { method: "PATCH", path: "/api/v1/owner/profile", query: {}, headers: {}, body: { shareEmailWithPeers: true }, caller: localOperator },
+      deps,
+    );
+    expect(reOptedIn.status).toBe(200);
+    expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBe("op@example.com");
+
+    const failingLabelSyncDeps: ApiDeps = {
+      ...deps,
+      canonicalDb: async () => {
+        throw new Error("canonicalDb unavailable");
+      },
+    };
+    const failed = await handle(
+      { method: "PATCH", path: "/api/v1/owner/profile", query: {}, headers: {}, body: { name: "Renamed Again", shareEmailWithPeers: false }, caller: localOperator },
+      failingLabelSyncDeps,
+    );
+    expect(failed.status).toBe(500);
+    expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBeUndefined();
+
+    setCachedLocalOwnerProfile(null);
   });
 });

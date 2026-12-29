@@ -1,0 +1,30 @@
+name: required-checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  nexus-contracts:
+    name: Nexus architecture and release identity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure ripgrep is installed
+        run: |
+          command -v rg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ripgrep)
+
+      - name: Architecture ownership gate
+        run: ./scripts/check architecture
+
+      - name: Release identity gate
+        run: ./scripts/check release-identity

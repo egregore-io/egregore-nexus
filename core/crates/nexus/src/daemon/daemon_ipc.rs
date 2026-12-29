@@ -74,6 +74,9 @@ struct VerifiedIpcIdentityContext {
     provenance: Option<nexus_contracts::VerifiedMessageProvenance>,
     /// True when an unminted session was quarantined at the lowest tier (`enforce_fork_isolation`).
     unminted_lowest_tier: bool,
+    /// True when a previously-signed resumed session was allowed under `SignaturePending` while
+    /// the owner keyring is locked (no new rights granted).
+    signature_pending: bool,
 }
 
 fn strip_reserved_daemon_params(call: &mut DaemonIpcCall) {
@@ -1429,6 +1432,12 @@ async fn verify_request_process_identity(
                         .map(|c| c.project.as_str())
                         .filter(|p| !p.trim().is_empty())
                         .unwrap_or(&state.project);
+                    let auto_register_owner_service = peer_creds
+                        .systemd_unit
+                        .as_deref()
+                        .is_some_and(super::system_identities::is_auto_registrable_owner_service_unit)
+                        && peer_creds.script_sha256.is_some();
+                    let dry_run = !(policy.enforce_script_identity || auto_register_owner_service);
                     let resolution = resolve_detected_script_identity(
                         &state.store,
                         project,
@@ -1436,7 +1445,7 @@ async fn verify_request_process_identity(
                         &script_path,
                         peer_creds.script_sha256.as_deref(),
                         peer_creds.systemd_unit.as_deref(),
-                        !policy.enforce_script_identity,
+                        dry_run,
                     )
                     .await
                     .map_err(|e| (codes::INTERNAL_ERROR, format!("script identity resolution failed: {e}")))?;
@@ -1488,8 +1497,17 @@ async fn verify_request_process_identity(
                             }
                         }
                         DetectedScriptResolution::AutoRegistered { agent_id, name } => {
+                            let _ = state
+                                .ensure_signed_session_mint(
+                                    &format!("sys:{agent_id}"),
+                                    &agent_id,
+                                    "system",
+                                    "",
+                                    Some(nexus_store::repos::MintReason::Launch),
+                                )
+                                .await;
                             audit.record_script_event(
-                                true,
+                                policy.enforce_script_identity,
                                 "auto_registered_script",
                                 &method_label,
                                 &name,
@@ -1498,25 +1516,27 @@ async fn verify_request_process_identity(
                                 basis,
                                 &peer_creds,
                             );
-                            if let Some(caller) = request.caller.as_mut() {
-                                caller.name = Some(name.clone());
-                                caller.agent_id = Some(agent_id.clone());
-                                caller.session_id = Some(format!("sys:{agent_id}"));
-                                caller.runtime_id = Some(format!("sys:{agent_id}"));
-                                caller.kind = Kind::System;
-                                caller.tier = Tier::System;
+                            if policy.enforce_script_identity {
+                                if let Some(caller) = request.caller.as_mut() {
+                                    caller.name = Some(name.clone());
+                                    caller.agent_id = Some(agent_id.clone());
+                                    caller.session_id = Some(format!("sys:{agent_id}"));
+                                    caller.runtime_id = Some(format!("sys:{agent_id}"));
+                                    caller.kind = Kind::System;
+                                    caller.tier = Tier::System;
+                                }
+                                ctx.daemon_stamped_system_caller = true;
+                                ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                                    kind: Some(Kind::System),
+                                    via: verified_via.clone(),
+                                    node: Some("local".to_string()),
+                                    plugin: None,
+                                });
+                                let env = policy
+                                    .enforce_script_envelope
+                                    .then_some((script_path.as_str(), false, false));
+                                apply_script_message_overrides(&mut request.call, Some(&name), env);
                             }
-                            ctx.daemon_stamped_system_caller = true;
-                            ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
-                                kind: Some(Kind::System),
-                                via: verified_via.clone(),
-                                node: Some("local".to_string()),
-                                plugin: None,
-                            });
-                            let env = policy
-                                .enforce_script_envelope
-                                .then_some((script_path.as_str(), false, false));
-                            apply_script_message_overrides(&mut request.call, Some(&name), env);
                         }
                         DetectedScriptResolution::Registered {
                             agent_id,
@@ -1524,6 +1544,20 @@ async fn verify_request_process_identity(
                             manually_registered,
                             content_changed,
                         } => {
+                            if !content_changed
+                                && !state.session_mints.is_owner_key_locked()
+                                && !state.session_mints.is_owner_key_lost()
+                            {
+                                let _ = state
+                                    .ensure_signed_session_mint(
+                                        &format!("sys:{agent_id}"),
+                                        &agent_id,
+                                        "system",
+                                        "",
+                                        Some(nexus_store::repos::MintReason::Launch),
+                                    )
+                                    .await;
+                            }
                             let reason = if content_changed {
                                 "script_content_changed"
                             } else if manually_registered {
@@ -1796,6 +1830,115 @@ async fn verify_request_process_identity(
                         }
                         None => None,
                     };
+                    let mut system_service_content_changed = false;
+                    if !is_trusted_forwarder
+                        && !system_fingerprint_verified
+                        && peer_creds
+                            .systemd_unit
+                            .as_deref()
+                            .is_some_and(super::system_identities::is_auto_registrable_owner_service_unit)
+                        && peer_creds.script_sha256.is_some()
+                        && (session_is_system
+                            || matches!(
+                                sess.kind.to_ascii_lowercase().as_str(),
+                                "app" | "local.app" | "system" | "local.system"
+                            ))
+                    {
+                        if let Some((derived_name, script_path)) =
+                            derive_script_identity(&peer_creds)
+                        {
+                            let project = request
+                                .caller
+                                .as_ref()
+                                .map(|c| c.project.as_str())
+                                .filter(|p| !p.trim().is_empty())
+                                .unwrap_or(&state.project);
+                            match resolve_detected_script_identity(
+                                &state.store,
+                                project,
+                                &derived_name,
+                                &script_path,
+                                peer_creds.script_sha256.as_deref(),
+                                peer_creds.systemd_unit.as_deref(),
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(resolution) => match resolution {
+                                    DetectedScriptResolution::AutoRegistered {
+                                        agent_id,
+                                        name,
+                                    } => {
+                                        let _ = state
+                                            .ensure_signed_session_mint(
+                                                &sess.session_id.0,
+                                                &agent_id,
+                                                "system",
+                                                &key,
+                                                Some(nexus_store::repos::MintReason::Launch),
+                                            )
+                                            .await;
+                                        audit.record_script_event(
+                                            policy.enforce_script_identity,
+                                            "auto_registered_script",
+                                            &method_label,
+                                            &name,
+                                            claimed_name.as_deref(),
+                                            claimed_kind,
+                                            basis,
+                                            &peer_creds,
+                                        );
+                                    }
+                                    DetectedScriptResolution::Registered {
+                                        agent_id,
+                                        name,
+                                        content_changed,
+                                        ..
+                                    } => {
+                                        system_service_content_changed = content_changed;
+                                        if !content_changed {
+                                            let _ = state
+                                                .ensure_signed_session_mint(
+                                                    &sess.session_id.0,
+                                                    &agent_id,
+                                                    "system",
+                                                    &key,
+                                                    Some(nexus_store::repos::MintReason::Launch),
+                                                )
+                                                .await;
+                                        } else {
+                                            audit.record_script_event(
+                                                policy.enforce_script_identity,
+                                                "script_content_changed",
+                                                &method_label,
+                                                &name,
+                                                claimed_name.as_deref(),
+                                                claimed_kind,
+                                                basis,
+                                                &peer_creds,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "nexus::auth",
+                                        error = %err,
+                                        script_path = %script_path,
+                                        "service identity auto-registration failed"
+                                    );
+                                    if policy.enforce_script_identity {
+                                        return Err((
+                                            codes::INTERNAL_ERROR,
+                                            format!("service identity resolution failed: {err}"),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = system_service_content_changed;
                     if let Some(result) = verification {
                         match result {
                             super::process_identity::SystemFingerprintVerification::Matched => {
@@ -1932,11 +2075,52 @@ async fn verify_request_process_identity(
         // `enforce_fork_isolation` are false; fail closed on `enforce_session_mint`, or cap
         // unminted sessions to the lowest tier when `enforce_fork_isolation` is enabled.
         let mut unminted_lowest_tier = false;
+        let mut signature_pending = false;
         if let Some(ref sess) = session {
-            match super::session_mint::verify_caller_ticket(&state.store, &sess.session_id.0, &key)
-                .await
+            let caller_root_process = state.session_key_proofs.root_process(&sess.session_id.0);
+            let owner_locked = state.session_mints.is_owner_key_locked();
+            match super::session_mint::verify_caller_ticket_with_pending(
+                &state.store,
+                &sess.session_id.0,
+                &key,
+                owner_locked,
+                caller_root_process,
+            )
+            .await
             {
                 Ok(super::session_mint::MintTicketStatus::Valid { .. }) => {}
+                Ok(super::session_mint::MintTicketStatus::SignaturePending {
+                    prior_mint_id,
+                    ..
+                }) => {
+                    signature_pending = true;
+                    state
+                        .process_identity_auditor
+                        .record_mint_warning("signature_pending_allowed");
+                    let requests_new_rights = method_label.starts_with("local.system.")
+                        || method_label.starts_with("local.auth.")
+                        || method_label.starts_with("admin.")
+                        || method_label == "agent.transferOwner"
+                        || method_label == "agent.setTier"
+                        || method_label == "agent.grant";
+                    if requests_new_rights && policy.enforce_session_mint {
+                        return Err((
+                            codes::FORBIDDEN,
+                            format!(
+                                "session '{}' is signature_pending until login keyring unlocks; no new rights may be granted",
+                                sess.session_id.0
+                            ),
+                        ));
+                    }
+                    tracing::warn!(
+                        target: nexus_common::STRUCTURED_EVENT_TARGET,
+                        event = "auth.mint.signature_pending_allowed",
+                        session_id = %sess.session_id.0,
+                        prior_mint_id = %prior_mint_id,
+                        method = %method_label,
+                        "allowing previously-signed resumed session while owner keyring is locked (no new rights)"
+                    );
+                }
                 Ok(super::session_mint::MintTicketStatus::Unminted) => {
                     audit.record_mint_event(
                         policy.enforce_session_mint,
@@ -2062,6 +2246,7 @@ async fn verify_request_process_identity(
 
         let mut ctx = VerifiedIpcIdentityContext {
             unminted_lowest_tier,
+            signature_pending,
             ..VerifiedIpcIdentityContext::default()
         };
         if !is_trusted_forwarder {
@@ -2897,6 +3082,14 @@ async fn handle_query(
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let snapshot = state.process_identity_auditor.snapshot(limit);
+        let pending_signatures = nexus_store::repos::SessionMints::new(&state.store)
+            .count_pending_signatures()
+            .await
+            .unwrap_or(0);
+        let registered_services =
+            super::system_identities::list_service_health_entries(&state.store)
+                .await
+                .unwrap_or_default();
         return DaemonIpcResponse::success(
             request_id,
             json!({
@@ -2904,6 +3097,11 @@ async fn handle_query(
                 "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
                 "activeSessionKeys": state.session_key_proofs.active_key_count(),
                 "trackedRootProcesses": state.session_key_proofs.tracked_root_count(),
+                "signingKeyStorage": state.session_mints.signing_key_storage_status(),
+                "ownerKeyState": state.session_mints.owner_key_state(),
+                "pendingSignatures": pending_signatures,
+                "retainedSeedFiles": state.session_mints.retained_seed_file_count(),
+                "registeredServices": registered_services,
                 "counts": snapshot.counts,
                 "events": snapshot.events,
             }),
@@ -5514,6 +5712,7 @@ pub const GATEWAY_SERVICE_SESSION_ID: &str = "gateway-service";
 const GATEWAY_SERVICE_RPC_METHODS: &[&str] = &[
     "bus.publishStatus",
     "hook.metadata.merge",
+    "owner.profile.sharedEmail",
     "source.list",
     "source.show",
     "source.token",

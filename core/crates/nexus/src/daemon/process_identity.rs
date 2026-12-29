@@ -606,6 +606,14 @@ pub struct IdentityAuditCounts {
     pub mint_would_deny: u64,
     #[serde(default)]
     pub mint_denied: u64,
+    #[serde(default)]
+    pub mint_warnings: u64,
+    #[serde(default)]
+    pub would_deny_by_reason: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub mint_would_deny_by_reason: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub mint_warning_reasons: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1005,7 +1013,14 @@ impl ProcessIdentityAuditor {
     fn push(&self, event: IdentityAuditEvent) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match event.event_kind {
-            IdentityAuditEventKind::WouldDeny => guard.counts.would_deny += 1,
+            IdentityAuditEventKind::WouldDeny => {
+                guard.counts.would_deny += 1;
+                *guard
+                    .counts
+                    .would_deny_by_reason
+                    .entry(event.reason.clone())
+                    .or_insert(0) += 1;
+            }
             IdentityAuditEventKind::Denied => guard.counts.denied += 1,
             IdentityAuditEventKind::ProvenanceWouldChange => {
                 guard.counts.provenance_would_change += 1
@@ -1015,13 +1030,32 @@ impl ProcessIdentityAuditor {
                 guard.counts.script_would_attribute += 1
             }
             IdentityAuditEventKind::ScriptAttributed => guard.counts.script_attributed += 1,
-            IdentityAuditEventKind::MintWouldDeny => guard.counts.mint_would_deny += 1,
+            IdentityAuditEventKind::MintWouldDeny => {
+                guard.counts.mint_would_deny += 1;
+                *guard
+                    .counts
+                    .mint_would_deny_by_reason
+                    .entry(event.reason.clone())
+                    .or_insert(0) += 1;
+            }
             IdentityAuditEventKind::MintDenied => guard.counts.mint_denied += 1,
         }
         if guard.events.len() >= MAX_AUDIT_RING_EVENTS {
             guard.events.pop_front();
         }
         guard.events.push_back(event);
+    }
+
+    /// Record a session-mint signing failure so daemon health visibly surfaces it while
+    /// enforcement is still in log-only mode.
+    pub fn record_mint_warning(&self, reason: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.counts.mint_warnings += 1;
+        *guard
+            .counts
+            .mint_warning_reasons
+            .entry(reason.to_string())
+            .or_insert(0) += 1;
     }
 
     pub fn begin_request<'a>(&'a self) -> AuthShadowBatch<'a> {

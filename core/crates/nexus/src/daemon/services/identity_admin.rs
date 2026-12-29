@@ -485,13 +485,8 @@ impl IdentityAdminService {
         if let Some(owner_session_id) = agent.owner_session_id.as_deref() {
             return Ok(caller.session.0 == owner_session_id);
         }
-        Ok(matches!(
-            self.acl_caller_principal(caller).await?,
-            Some(AclCallerPrincipal::Legacy {
-                allow_unbound_name: true,
-                ..
-            })
-        ) && agent.owner_name.as_deref() == Some(caller.name.as_str()))
+        // Ownership is keyed strictly by stable id or session; never fall back to owner_name.
+        Ok(false)
     }
 
     /// Recover the stable identity behind an older caller envelope, or prove the compatibility

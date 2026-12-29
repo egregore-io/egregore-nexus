@@ -584,18 +584,104 @@ fn render_identity_audit(value: &Value) -> String {
     };
     let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);
     let mut out = format!(
-        "T-1241 Process Identity Policy:\n  enforceProcessAncestry: {}\n  enforceSessionKeyProof: {}\n  enforceOperatorTty:     {}\n  enforceProvenanceKind:  {}\nActive session keys: {}  Tracked root processes: {}\nAudit counts: would_deny={}  denied={}  provenance_would_change={}  provenance_enforced={}",
+        "Process Identity Policy:\n  enforceProcessAncestry: {}\n  enforceSessionKeyProof: {}\n  enforceOperatorTty:     {}\n  enforceProvenanceKind:  {}\n  enforceSessionMint:     {}\n  enforceSessionSuccession: {}\nActive session keys: {}  Tracked root processes: {}\nAudit counts: would_deny={}  denied={}  mint_would_deny={}  mint_denied={}  mint_warnings={}  provenance_would_change={}  provenance_enforced={}",
         flag("enforceProcessAncestry"),
         flag("enforceSessionKeyProof"),
         flag("enforceOperatorTty"),
         flag("enforceProvenanceKind"),
+        flag("enforceSessionMint"),
+        flag("enforceSessionSuccession"),
         active_keys,
         tracked_roots,
         count("wouldDeny"),
         count("denied"),
+        count("mintWouldDeny"),
+        count("mintDenied"),
+        count("mintWarnings"),
         count("provenanceWouldChange"),
         count("provenanceEnforced"),
     );
+    if let Some(owner) = value.get("ownerKeyState") {
+        let state = text(owner, "state");
+        let extra = owner
+            .get("reason")
+            .or_else(|| owner.get("storage"))
+            .and_then(Value::as_str);
+        if let Some(x) = extra {
+            out.push_str(&format!("\nOwner key: {state} ({x})"));
+        } else {
+            out.push_str(&format!("\nOwner key: {state}"));
+        }
+    }
+    if let Some(pending) = value.get("pendingSignatures").and_then(Value::as_u64) {
+        out.push_str(&format!("\nPending signatures: {pending}"));
+    }
+    if let Some(services) = value.get("registeredServices").and_then(Value::as_array) {
+        if !services.is_empty() {
+            out.push_str(&format!("\nRegistered services ({}):", services.len()));
+            for svc in services {
+                let name = text(svc, "name");
+                let unit = svc
+                    .get("systemdUnit")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let mode = text(svc, "registrationMode");
+                let changed = if svc
+                    .get("contentChanged")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    " [CHANGED]"
+                } else {
+                    ""
+                };
+                let minted = if svc
+                    .get("hasSignedMint")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "minted"
+                } else {
+                    "unminted"
+                };
+                out.push_str(&format!(
+                    "\n  - {name} ({unit}, {mode}, {minted}){changed}"
+                ));
+            }
+        }
+    }
+    if let Some(retained) = value.get("retainedSeedFiles").and_then(Value::as_u64) {
+        if retained > 0 {
+            out.push_str(&format!(
+                "\nRetained seed files (for downgrade rollback until enforcement is on): {retained}"
+            ));
+        }
+    }
+    if let Some(storage) = value.get("signingKeyStorage") {
+        let mode = text(storage, "mode");
+        let reason = storage.get("reason").and_then(Value::as_str);
+        if let Some(r) = reason {
+            out.push_str(&format!("\nSigning key storage: {mode} ({r})"));
+        } else {
+            out.push_str(&format!("\nSigning key storage: {mode}"));
+        }
+    }
+    for (label, field) in [
+        ("Would deny by reason", "wouldDenyByReason"),
+        ("Mint would deny by reason", "mintWouldDenyByReason"),
+        ("Mint warnings by reason", "mintWarningReasons"),
+    ] {
+        if let Some(map) = counts.get(field).and_then(Value::as_object) {
+            if !map.is_empty() {
+                let mut pairs: Vec<String> = map
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_u64().unwrap_or(0)))
+                    .collect();
+                pairs.sort();
+                out.push_str(&format!("\n{label}: {}", pairs.join(", ")));
+            }
+        }
+    }
     let events = value
         .get("events")
         .and_then(Value::as_array)

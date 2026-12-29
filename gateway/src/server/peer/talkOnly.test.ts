@@ -102,6 +102,7 @@ async function seedLocalAgent(
     runtimeId?: string;
     harness?: string;
     owner?: string;
+    ownerAgentId?: string;
   },
 ): Promise<void> {
   const now = Date.now();
@@ -112,6 +113,7 @@ async function seedLocalAgent(
       kind: "agent",
       defaultHarness: input.harness ?? "claude",
       ...(input.owner ? { owner: input.owner } : {}),
+      ...(input.ownerAgentId ? { ownerAgentId: input.ownerAgentId } : {}),
     }),
     updatedAt: now,
   });
@@ -808,6 +810,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       name: "owned-bot",
       sessionId: "s_owned",
       owner: "Owner",
+      ownerAgentId: "h_owner",
     });
 
     // (d) Local GET /api/v1/sessions/:id/hitl-status enforces exact session ACL:

@@ -1,0 +1,44 @@
+name: pr-hygiene
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-hygiene:
+    name: PR hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure PR base and head commits are present
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${PR_BASE_SHA}"
+          git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+
+      - name: Self-test hygiene checker
+        run: python3 -I scripts/test-check-pr-hygiene.py
+
+      - name: Scan every PR commit, diff, branch, and metadata
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BRANCH: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 -I scripts/check-pr-hygiene.py \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}" \
+            --branch-env PR_BRANCH \
+            --pr-title-env PR_TITLE \
+            --pr-body-env PR_BODY

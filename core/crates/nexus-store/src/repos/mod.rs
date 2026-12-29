@@ -31,6 +31,7 @@ pub mod messages;
 pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
+pub mod owner_profile;
 pub mod pact_sampling;
 pub mod producer_identities;
 pub mod proxy_state;
@@ -130,6 +131,10 @@ pub use metadata::{
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;
+pub use owner_profile::{
+    normalize_owner_display_name, normalize_owner_email, OwnerBackfillReport, OwnerProfile,
+    OwnerProfileRow, MAX_OWNER_DISPLAY_NAME_LEN, MAX_OWNER_EMAIL_LEN, OWNER_PROFILE_SCHEMA_SQL,
+};
 pub use producer_identities::{
     ProducerIdentities, ProducerIdentityRow, DEFAULT_PENDING_PRODUCER_IDENTITIES_PER_RUNTIME,
 };
@@ -147,8 +152,9 @@ pub use session_mint_checkpoints::{
     SESSION_MINT_CHECKPOINT_SCHEMA_SQL,
 };
 pub use session_mints::{
-    AdvanceHeadOutcome, IdentityHeadRow, IdentityMintKeyRow, MintContinuityKind, MintLedgerSummary,
-    MintReason, SessionMintRow, SessionMints, SESSION_MINT_SCHEMA_SQL,
+    AdvanceHeadOutcome, IdentityHeadRow, IdentityMintKeyRow, IdentityOwnerStateRow,
+    MintContinuityKind, MintLedgerSummary, MintReason, PendingSessionMintRow, SessionMintRow,
+    SessionMintTicketRotationRow, SessionMints, SESSION_MINT_SCHEMA_SQL,
 };
 pub use sessions::{agent_away_status, AgentAwayStatus, NewSession, Sessions};
 pub use sources::{SourceRow, Sources};

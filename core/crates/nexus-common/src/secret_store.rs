@@ -29,8 +29,20 @@ pub enum SecretStoreError {
     Other(String),
 }
 
+/// Non-prompting state check for the OS login keyring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyringLockState {
+    Unlocked,
+    Locked { reason: String },
+    Unavailable { reason: String },
+}
+
 /// A storage backend. The real one wraps the `keyring` crate; tests inject their own.
 pub trait SecretBackend: Send + Sync {
+    /// Non-prompting locked-state probe so background daemons never open a password prompt.
+    fn probe_lock_state(&self) -> KeyringLockState {
+        KeyringLockState::Unlocked
+    }
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, SecretStoreError>;
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretStoreError>;
     fn delete(&self, service: &str, account: &str) -> Result<(), SecretStoreError>;
@@ -48,6 +60,60 @@ fn map_keyring_error(error: keyring::Error) -> SecretStoreError {
 }
 
 impl SecretBackend for OsBackend {
+    fn probe_lock_state(&self) -> KeyringLockState {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+                return KeyringLockState::Unavailable {
+                    reason: "no D-Bus session bus".into(),
+                };
+            }
+            match std::process::Command::new("busctl")
+                .args([
+                    "--user",
+                    "get-property",
+                    "org.freedesktop.secrets",
+                    "/org/freedesktop/secrets/aliases/default",
+                    "org.freedesktop.Secret.Collection",
+                    "Locked",
+                ])
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    if text.trim() == "b true" {
+                        KeyringLockState::Locked {
+                            reason: "login keyring is locked".into(),
+                        }
+                    } else if text.trim() == "b false" {
+                        KeyringLockState::Unlocked
+                    } else {
+                        KeyringLockState::Locked {
+                            reason: format!("unexpected keyring state: {}", text.trim()),
+                        }
+                    }
+                }
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    KeyringLockState::Unavailable {
+                        reason: if err.is_empty() {
+                            "secret service unavailable".into()
+                        } else {
+                            err
+                        },
+                    }
+                }
+                Err(err) => KeyringLockState::Unavailable {
+                    reason: err.to_string(),
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            KeyringLockState::Unlocked
+        }
+    }
+
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, SecretStoreError> {
         let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
         match entry.get_password() {

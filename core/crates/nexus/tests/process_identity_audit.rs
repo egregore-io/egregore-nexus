@@ -510,12 +510,11 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
     .await;
     assert_eq!(scope_denied.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 
-    // New T-1241 gaps (reused PID, dead root, stopped runtime, Windows pipe NotDescendant) -> ALLOWED in default log-only mode!
+    // New T-1241 gaps (reused PID, dead root, stopped runtime) -> ALLOWED in default log-only mode!
     for (req_id, caller, prov) in [
         ("req-reused-log", agent_caller("reused", "a_reused", "s_reused", "ck_reused"), PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) }),
         ("req-dead-log", agent_caller("dead", "a_dead", "s_dead", "ck_dead"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
         ("req-stopped-log", agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
-        ("req-win-log", agent_caller("live", "a_live", "s_live", "ck_live"), PeerProvenance::WindowsNamedPipe { pid: Some(900) }),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
@@ -529,6 +528,28 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
         .await;
         assert!(resp.error.is_none(), "{req_id} must be allowed in log-only mode: {resp:?}");
     }
+
+    // Foreign-process Windows named pipe caller is refused immediately, matching UnixSocket.
+    let win_foreign = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-win-foreign",
+            agent_caller("live", "a_live", "s_live", "ck_live"),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::WindowsNamedPipe { pid: Some(900) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        win_foreign.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED),
+        "foreign Windows named pipe caller must be refused even in log-only mode"
+    );
 
     // Flip ONLY `enforce_process_ancestry = true`: all 4 new T-1241 ancestry gaps MUST now fail closed!
     state.process_identity_policy.write().unwrap().enforce_process_ancestry = true;
@@ -848,4 +869,428 @@ async fn plugin_db_storage_rpcs_skip_bus_provenance_audit_and_downgrade() {
         !snap_after.events.is_empty(),
         "non-plugin.db calls from unverified peer must still trigger provenance audit"
     );
+}
+
+#[tokio::test]
+async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health() {
+    let state = test_state().await;
+    let dir = tempfile::tempdir().unwrap();
+    let relay_script = dir.path().join("demo-relay.py");
+    let timer_script = dir.path().join("demo-timer.py");
+    let watch_script = dir.path().join("demo-watch.py");
+    std::fs::write(&relay_script, b"#!/usr/bin/env python3\n# relay listener\n").unwrap();
+    std::fs::write(&timer_script, b"#!/usr/bin/env python3\n# timer sender\n").unwrap();
+    std::fs::write(&watch_script, b"#!/usr/bin/env python3\n# watch v1\n").unwrap();
+
+    // Seed a listening relay session with kind='app' and a client key prior to auto-registration.
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: "a_demo_relay".into(),
+            project: "default".into(),
+            name: Some("demo-relay".into()),
+            default_harness: Some("other".into()),
+            role: Some("system".into()),
+            tier: Some("member".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: SessionId("s_demo_relay".into()),
+            name: Some("demo-relay".into()),
+            agent: Some("demo-relay".into()),
+            kind: "app".into(),
+            role: Some("system".into()),
+            tier: "member".into(),
+            harness_session_id: None,
+            client_key: Some("ck_demo_relay".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_agent_id(&SessionId("s_demo_relay".into()), "a_demo_relay")
+        .await
+        .unwrap();
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        501,
+        Some(1),
+        "python3",
+        vec!["python3".into(), relay_script.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-relay.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(5001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 501, tpgid: -1 }),
+    );
+    probe.add_proc(
+        502,
+        Some(1),
+        "python3",
+        vec!["python3".into(), timer_script.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-timer.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(5002),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 502, tpgid: -1 }),
+    );
+    probe.add_proc(
+        503,
+        Some(1),
+        "python3",
+        vec!["python3".into(), watch_script.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-watch.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(5003),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 503, tpgid: -1 }),
+    );
+    probe.add_proc(
+        510,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(5010),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 510, tpgid: 511 }),
+    );
+    probe.add_proc(
+        511,
+        Some(510),
+        "nexus",
+        vec!["nexus".into(), "admin".into(), "audit".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(5011),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 511, tpgid: 511 }),
+    );
+
+    // 1. Relay listening with client_key auto-registers and gets a signed mint.
+    let relay_session = Sessions::new(&state.store)
+        .find_by_client_key_any_project("ck_demo_relay")
+        .await
+        .unwrap()
+        .expect("demo-relay session lookup");
+    assert_eq!(relay_session.kind, "local.app");
+    let r_relay = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-demo-relay",
+            agent_caller("demo-relay", "a_demo_relay", "s_demo_relay", "ck_demo_relay"),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_relay.error.is_none(), "relay must succeed in log-only: {r_relay:?}");
+
+    // 2. Timer sending as operator fallback auto-registers and gets a signed mint.
+    let r_timer = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-demo-timer", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(502), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_timer.error.is_none(), "timer must succeed in log-only: {r_timer:?}");
+
+    // 3. Watch service registers cleanly, then its script changes on disk; keeps working while
+    //    enforcement is off and shows contentChanged=true in health.
+    let r_watch_1 = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-demo-watch-1", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(503), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_watch_1.error.is_none(), "watch initial call must succeed: {r_watch_1:?}");
+
+    std::fs::write(&watch_script, b"#!/usr/bin/env python3\n# watch modified\n").unwrap();
+    let r_watch_2 = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-demo-watch-2", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(503), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_watch_2.error.is_none(), "changed script must keep working while enforcement is off: {r_watch_2:?}");
+
+    // Inspect health output as interactive foreground operator.
+    let audit = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-demo-health", local_operator_caller(), "local.auth.identity_audit", json!({"limit": 50})),
+        &PeerProvenance::UnixSocket { pid: Some(511), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(audit.error.is_none(), "health must succeed: {audit:?}");
+    let audit_val = audit.result.unwrap();
+    let services = audit_val["registeredServices"]
+        .as_array()
+        .cloned()
+        .expect("registeredServices array");
+    let relay_creds = nexus::operator_provenance::extract_peer_credentials(
+        &PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) },
+        &probe,
+    );
+    let find_unit = |unit: &str| {
+        services
+            .iter()
+            .find(|s| s["systemdUnit"].as_str() == Some(unit))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {unit} in registeredServices: {services:?}; relay_creds={relay_creds:?}; r_relay={r_relay:?}; events={:?}",
+                    audit_val["events"]
+                )
+            })
+    };
+    let relay = find_unit("demo-relay.service");
+    let timer = find_unit("demo-timer.service");
+    let watch = find_unit("demo-watch.service");
+    assert_eq!(relay["registrationMode"], "auto");
+    assert_eq!(relay["hasSignedMint"], true);
+    assert_eq!(relay["contentChanged"], false);
+    assert_eq!(timer["registrationMode"], "auto");
+    assert_eq!(timer["hasSignedMint"], true);
+    assert_eq!(timer["contentChanged"], false);
+    assert_eq!(watch["registrationMode"], "auto");
+    assert_eq!(watch["hasSignedMint"], true);
+    assert_eq!(watch["contentChanged"], true);
+}
+
+#[tokio::test]
+async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locked_mint_reconciles() {
+    let mut state = test_state().await;
+    let dir = tempfile::tempdir().unwrap();
+    let shared_script = dir.path().join("shared-worker.py");
+    std::fs::write(&shared_script, b"#!/usr/bin/env python3\n# shared worker\n").unwrap();
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        601,
+        Some(1),
+        "python3",
+        vec!["python3".into(), shared_script.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-alpha.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(6001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 601, tpgid: -1 }),
+    );
+    probe.add_proc(
+        602,
+        Some(1),
+        "python3",
+        vec!["python3".into(), shared_script.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-beta.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(6002),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 602, tpgid: -1 }),
+    );
+    probe.add_proc(
+        610,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(6010),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 610, tpgid: 611 }),
+    );
+    probe.add_proc(
+        611,
+        Some(610),
+        "nexus",
+        vec!["nexus".into(), "admin".into(), "audit".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(6011),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 611, tpgid: 611 }),
+    );
+
+    // Locked first call for shared-alpha registers it without a mint; unlock reconciles it.
+    struct LockedBackend;
+    impl nexus_common::secret_store::SecretBackend for LockedBackend {
+        fn probe_lock_state(&self) -> nexus_common::secret_store::KeyringLockState {
+            nexus_common::secret_store::KeyringLockState::Locked { reason: "locked".into() }
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, nexus_common::secret_store::SecretStoreError> {
+            panic!("must not call get while locked")
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), nexus_common::secret_store::SecretStoreError> {
+            panic!("must not call set while locked")
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), nexus_common::secret_store::SecretStoreError> {
+            panic!("must not call delete while locked")
+        }
+    }
+    let locked_svc = Arc::new(nexus::daemon::session_mint::SessionMintService::with_key_dir_and_backend(
+        dir.path().join("identity-keys"),
+        dir.path(),
+        Box::new(LockedBackend),
+    ));
+    let _ = locked_svc.refresh_owner_key_state(&state.store, true).await.unwrap();
+    state.session_mints = locked_svc;
+
+    let r_alpha = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-alpha", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_alpha.error.is_none());
+
+    // Second unit sharing the exact same script gets its own separate identity.
+    state.session_mints = Arc::new(nexus::daemon::session_mint::SessionMintService::in_memory());
+    let r_beta = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-beta", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(602), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_beta.error.is_none());
+
+    // Reconcile missing service mint after unlock -> shared-alpha gets minted.
+    assert_eq!(state.reconcile_missing_service_mints().await.unwrap(), 1);
+
+    let audit = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-shared-health", local_operator_caller(), "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(611), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let services = audit.result.unwrap()["registeredServices"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    let alpha = services.iter().find(|s| s["systemdUnit"] == "shared-alpha.service").unwrap();
+    let beta = services.iter().find(|s| s["systemdUnit"] == "shared-beta.service").unwrap();
+    assert_ne!(alpha["agentId"], beta["agentId"], "distinct units sharing a script must have separate identities");
+    assert_eq!(alpha["hasSignedMint"], true);
+    assert_eq!(beta["hasSignedMint"], true);
+}
+
+#[tokio::test]
+async fn same_unit_with_different_script_paths_stays_isolated() {
+    let state = test_state().await;
+    let dir = tempfile::tempdir().unwrap();
+    let script_a = dir.path().join("entry-a.py");
+    let script_b = dir.path().join("entry-b.py");
+    std::fs::write(&script_a, b"#!/usr/bin/env python3\n# entry a\n").unwrap();
+    std::fs::write(&script_b, b"#!/usr/bin/env python3\n# entry b\n").unwrap();
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        701,
+        Some(1),
+        "python3",
+        vec!["python3".into(), script_a.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/combo.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(7001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 701, tpgid: -1 }),
+    );
+    probe.add_proc(
+        702,
+        Some(1),
+        "python3",
+        vec!["python3".into(), script_b.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/combo.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(7002),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 702, tpgid: -1 }),
+    );
+    probe.add_proc(
+        710,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(7010),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 710, tpgid: 711 }),
+    );
+    probe.add_proc(
+        711,
+        Some(710),
+        "nexus",
+        vec!["nexus".into(), "admin".into(), "audit".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(7011),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 711, tpgid: 711 }),
+    );
+
+    let ra = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-combo-a", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(701), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let rb = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-combo-b", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(702), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(ra.error.is_none() && rb.error.is_none());
+
+    let audit = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-combo-health", local_operator_caller(), "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(711), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let combo: Vec<_> = audit.result.unwrap()["registeredServices"]
+        .as_array()
+        .cloned()
+        .unwrap()
+        .into_iter()
+        .filter(|s| s["systemdUnit"] == "combo.service")
+        .collect();
+    assert_eq!(combo.len(), 2, "same unit with different script paths must stay separate: {combo:?}");
+    assert_ne!(combo[0]["agentId"], combo[1]["agentId"]);
 }

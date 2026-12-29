@@ -186,7 +186,7 @@ export function canObserveAgentSession(
     if (!identity.devicePrincipal.scopes.has("read")) return false;
     if (!agent || (!agent.ownerAgentId && !agent.ownerName)) return true;
     if (
-      agent.ownerName === identity.name ||
+      (identity.agentId && agent.ownerAgentId === identity.agentId) ||
       agent.ownerSessionId === "local-operator" ||
       agent.ownerAgentId === "local:default:local-operator"
     ) {

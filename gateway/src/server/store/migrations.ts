@@ -16,11 +16,12 @@ import {
   type LegacyGatewayImportResult,
   type LegacyIngressCallerPrincipalBackfillResult,
 } from "./legacyImport";
+import { backfillGatewayOwnerAgentIdsIfPending } from "./ownerIdBackfill";
 import type { GatewayPluginDbClient } from "./pluginDbClient";
 import type { DaemonIpcCallOptions } from "../daemon/ipc";
 
-export const CURRENT_GATEWAY_SCHEMA_VERSION = 14;
-export const CURRENT_GATEWAY_SCHEMA_NAME = "gateway_ingress_caller_principal_v14";
+export const CURRENT_GATEWAY_SCHEMA_VERSION = 15;
+export const CURRENT_GATEWAY_SCHEMA_NAME = "gateway_owner_agent_id";
 
 export interface ExpectedGatewayTableSchema {
   table: `gateway_${string}`;
@@ -43,6 +44,21 @@ const ADDITIVE_GATEWAY_COLUMN_MIGRATIONS: readonly AdditiveGatewayColumnMigratio
     table: "gateway_remote_access_policy",
     column: "chosen_at",
     definition: "BIGINT",
+  },
+  {
+    table: "gateway_owner_devices",
+    column: "owner_agent_id",
+    definition: "TEXT",
+  },
+  {
+    table: "gateway_peer_links",
+    column: "owner_agent_id",
+    definition: "TEXT",
+  },
+  {
+    table: "gateway_peer_invites",
+    column: "owner_agent_id",
+    definition: "TEXT",
   },
 ]);
 
@@ -319,6 +335,7 @@ export interface GatewayPluginLifecycleMigrationResult {
   schemaVersion: number;
   legacyImport: LegacyGatewayImportResult;
   ingressCallerPrincipalBackfill: LegacyIngressCallerPrincipalBackfillResult;
+  ownerAgentIdBackfilled: boolean;
 }
 
 /**
@@ -339,10 +356,12 @@ export async function runGatewayPluginLifecycleMigration(
   const legacyImport = await importLegacyGatewayStoreIfPresent(pluginDb, opts);
   const ingressCallerPrincipalBackfill =
     await backfillLegacyGatewayIngressCallerPrincipalIfPresent(pluginDb, opts);
+  const ownerAgentIdBackfilled = await backfillGatewayOwnerAgentIdsIfPending(pluginDb, opts);
   return {
     schemaVersion: CURRENT_GATEWAY_SCHEMA_VERSION,
     legacyImport,
     ingressCallerPrincipalBackfill,
+    ownerAgentIdBackfilled,
   };
 }
 

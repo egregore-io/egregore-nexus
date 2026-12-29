@@ -21,6 +21,7 @@ import * as jobsH from "./jobsHandlers";
 import * as lensStoreH from "./lensStoreHandlers";
 import { LENS_STORE_OPEN } from "./lensStoreOpen";
 import * as identities from "./identities";
+import * as ownerProfile from "./ownerProfile";
 import * as im from "./imHandlers";
 import * as voiceH from "./voiceHandlers";
 import {
@@ -258,6 +259,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/projects", projection: { read: "project.list" }, handler: h.getProjects },
   { method: "GET", pattern: "/identities", projection: { read: "identities.list" }, handler: identities.getIdentities },
   { method: "GET", pattern: "/identities/resolve", projection: { read: "identities.resolve" }, handler: identities.resolveIdentity },
+  { method: "GET", pattern: "/owner/profile", projection: { read: "owner.profile.get" }, handler: ownerProfile.getOwnerProfile },
+  { method: "PATCH", pattern: "/owner/profile", projection: { command: "owner.profile.update" }, handler: ownerProfile.patchOwnerProfile },
   { method: "GET", pattern: "/whoami", projection: { read: "identity.whoami" }, handler: h.getWhoami },
   { method: "GET", pattern: "/messages/:id/metadata", projection: { read: "metadata.get" }, handler: h.getMessageMetadata },
   { method: "GET", pattern: "/messages/:id", projection: { read: "message.get" }, handler: h.getMessage },

@@ -414,6 +414,10 @@ impl Store {
         }
         if self.object_exists("table", "agents").await? {
             self.ensure_agent_metadata_revision_column().await?;
+            self.ensure_owner_profile_schema().await?;
+            crate::repos::OwnerProfile::new(self)
+                .backfill_legacy_agent_owner_ids()
+                .await?;
         }
         if self.object_exists("table", "command_intents").await? {
             self.ensure_command_intents_indexes().await?;
@@ -543,6 +547,17 @@ impl Store {
                 .map_err(store_err)?;
         }
         Ok(())
+    }
+
+    async fn ensure_owner_profile_schema(&self) -> Result<(), NexusError> {
+        let tx = self.begin_write_txn("owner_profile_schema").await?;
+        let res = tx
+            .execute_batch(crate::repos::owner_profile::OWNER_PROFILE_SCHEMA_SQL)
+            .await;
+        match res {
+            Ok(()) => tx.commit().await,
+            Err(error) => rollback_error(tx, error).await,
+        }
     }
 
     async fn ensure_scheduled_jobs_schema(&self) -> Result<(), NexusError> {
@@ -1461,6 +1476,10 @@ pub async fn migrate_identity_with_fault(
     result?;
     if fault == MigrationFault::None && store.object_exists("table", "agents").await? {
         store.ensure_agent_metadata_revision_column().await?;
+        store.ensure_owner_profile_schema().await?;
+        crate::repos::OwnerProfile::new(&store)
+            .backfill_legacy_agent_owner_ids()
+            .await?;
     }
     if fault == MigrationFault::None {
         store.hash_plaintext_client_keys().await?;

@@ -703,9 +703,11 @@ fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
     };
     let unit = systemd_unit_with_path(Path::new("/usr/local/bin/nexus"), &paths, "/usr/local/bin:/usr/bin");
     assert!(
-        unit.contains("Environment=\"RUST_LOG=info,")
-            || unit.contains("Environment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\""),
-        "nexus-daemon.service must enable warn logging for deferred_loop and codex_bridge:\n{unit}"
+        unit.contains(&format!(
+            "Environment=\"RUST_LOG={}\"",
+            nexus_common::DEFAULT_NEXUS_RUST_LOG
+        )),
+        "nexus-daemon.service must set RUST_LOG to DEFAULT_NEXUS_RUST_LOG:\n{unit}"
     );
 }
 

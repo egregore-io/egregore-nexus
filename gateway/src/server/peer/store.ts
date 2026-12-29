@@ -563,6 +563,7 @@ export async function insertPeerLink(
     remoteNodeId?: string | null;
     token: string;
     now?: number;
+    ownerAgentId?: string | null;
     localNodeName?: string;
     localNodeId?: string;
     visibility?: PeerVisibility;
@@ -643,10 +644,10 @@ export async function insertPeerLink(
     const fingerprint = input.fingerprint?.trim() || computePeerFingerprint(`${targetNode}:${tokenHash}`);
     await tx.execute({
       sql: `INSERT INTO gateway_peer_links
-            (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
+            (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_agent_id, owner_name, fingerprint, generation,
              token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id,
              created_at, updated_at, protocol_version, visibility_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
       args: [
         targetNode,
         linkId,
@@ -655,6 +656,7 @@ export async function insertPeerLink(
         input.direction,
         mode,
         approvalState,
+        input.ownerAgentId?.trim() || null,
         input.ownerName?.trim() || null,
         fingerprint,
         tokenHash,
@@ -2835,6 +2837,7 @@ export async function createPeerInvite(
   input: {
     node?: string;
     mode?: PeerLinkMode;
+    ownerAgentId?: string | null;
     ownerName?: string;
     expiresInMs?: number;
     grants?: readonly PeerInviteGrantSpec[];
@@ -2874,13 +2877,14 @@ export async function createPeerInvite(
       grants.push({ ...grant });
     }
   }
+  const ownerAgentId = input.ownerAgentId?.trim() || null;
   const ownerName = input.ownerName?.trim() || undefined;
   const visibility = normalizePeerVisibility(input.visibility ?? { mode: "all", agentIds: [] });
   await db.execute({
     sql: `INSERT INTO gateway_peer_invites
-          (invite_id, node_name, mode, owner_name, token_hash, expires_at, consumed_at, revoked_at, grants_json, created_at, protocol_version, visibility_json)
-          VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
-    args: [inviteId, node, mode, ownerName ?? null, tokenHash, expiresAt, JSON.stringify(grants), now, JSON.stringify(visibility)],
+          (invite_id, node_name, mode, owner_agent_id, owner_name, token_hash, expires_at, consumed_at, revoked_at, grants_json, created_at, protocol_version, visibility_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ${LINK_PROTOCOL_VERSION}, ?)`,
+    args: [inviteId, node, mode, ownerAgentId, ownerName ?? null, tokenHash, expiresAt, JSON.stringify(grants), now, JSON.stringify(visibility)],
   });
   return {
     invite: {
@@ -3002,7 +3006,7 @@ export async function consumeInboundPeerInvite(
     throw new PeerNodeIdConflictError(rawClaimedNodeId, "local_node");
   }
   const candidates = await db.execute({
-    sql: `SELECT invite_id, node_name, mode, owner_name, token_hash, expires_at, grants_json, visibility_json
+    sql: `SELECT invite_id, node_name, mode, owner_agent_id, owner_name, token_hash, expires_at, grants_json, visibility_json
           FROM gateway_peer_invites
           WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
     args: [now],
@@ -3093,9 +3097,9 @@ export async function consumeInboundPeerInvite(
     });
     await tx.execute({
       sql: `INSERT INTO gateway_peer_links
-            (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name, fingerprint, generation,
+            (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_agent_id, owner_name, fingerprint, generation,
              token_hash, token_secret, status, roster_synced, roster_revision, remote_node_id, created_at, updated_at, protocol_version, visibility_json)
-            SELECT ?, ?, ?, NULL, 'inbound', ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?
+            SELECT ?, ?, ?, NULL, 'inbound', ?, ?, ?, NULL, ?, 1, ?, NULL, 'disconnected', 0, 0, ?, ?, ?, ${LINK_PROTOCOL_VERSION}, ?
             WHERE changes() = 1
               AND EXISTS (
                 SELECT 1 FROM gateway_peer_invites
@@ -3113,6 +3117,7 @@ export async function consumeInboundPeerInvite(
         wireNode,
         mode,
         approvalState,
+        matched.owner_agent_id ? String(matched.owner_agent_id) : null,
         fingerprint,
         tokenHash,
         rawClaimedNodeId,

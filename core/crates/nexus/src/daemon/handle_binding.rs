@@ -10,10 +10,10 @@
 //! peer is the Gateway process, vouched for by the local IPC token and the handle), adopted
 //! sessions and humans have no spawned root, and a root that is no longer alive binds nothing.
 //!
-//! Peer pid sources: Linux `SO_PEERCRED` and macOS `LOCAL_PEERPID` both arrive through
-//! `UnixStream::peer_cred` as [`PeerProvenance::UnixSocket`]. Windows named pipes expose no pid
-//! here yet, so [`PeerProvenance::WindowsNamedPipe`] is an explicit unsupported stub that keeps
-//! today's behaviour.
+//! Peer pid sources: Linux `SO_PEERCRED` and macOS `LOCAL_PEERPID` arrive through
+//! `UnixStream::peer_cred` as [`PeerProvenance::UnixSocket`]. Windows named pipes arrive via
+//! `GetNamedPipeClientProcessId` as [`PeerProvenance::WindowsNamedPipe`] and enforce the same
+//! foreign-process refusal.
 
 use std::collections::HashSet;
 
@@ -106,15 +106,20 @@ impl HandleBindingDenied {
         }
     }
 
-    /// Returns `true` for pre-existing T-1234 hard refusals that remain enforced even while all
-    /// new T-1241 gap switches are in log-only mode (`false`).
+    /// Returns `true` for direct peer-PID ancestry refusals that remain enforced across Unix and
+    /// Windows named pipes even while newer identity gap switches are in log-only mode (`false`).
     pub fn is_legacy_enforced(&self, provenance: &PeerProvenance) -> bool {
         match self {
-            Self::NotDescendant { .. } => matches!(provenance, PeerProvenance::UnixSocket { .. }),
+            Self::NotDescendant { .. } => matches!(
+                provenance,
+                PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
+            ),
             Self::MissingPeerPid => {
                 matches!(
                     provenance,
-                    PeerProvenance::UnixSocket { .. } | PeerProvenance::Missing
+                    PeerProvenance::UnixSocket { .. }
+                        | PeerProvenance::WindowsNamedPipe { .. }
+                        | PeerProvenance::Missing
                 )
             }
             _ => false,

@@ -1304,6 +1304,7 @@ export async function approveDeviceEnrollment(
     confirmationCode: string;
     keyEpoch: number;
     role?: DeviceRole;
+    ownerAgentId?: string | null;
     ownerName?: string;
     actorId?: string;
     now?: number;
@@ -1313,6 +1314,7 @@ export async function approveDeviceEnrollment(
   const role: DeviceRole = params.role === "owner" ? "owner" : "device";
   const ownerName =
     role === "owner" ? (params.ownerName?.trim().slice(0, 80) || "Owner") : null;
+  const ownerAgentId = role === "owner" ? (params.ownerAgentId?.trim() || null) : null;
   const now = params.now ?? Date.now();
   const confirmationCode = params.confirmationCode.trim();
   if (!confirmationCode) {
@@ -1395,15 +1397,16 @@ export async function approveDeviceEnrollment(
     "EXISTS (SELECT 1 FROM gateway_device_enrollments WHERE enrollment_id = ? AND status = 'approved' AND approved_device_id = ?)";
   const insertDeviceStatement: InStatement = {
     sql: `INSERT INTO gateway_owner_devices
-            (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
+            (device_id, label, role, owner_agent_id, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
              key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at,
              core_sync_pending, last_synced_grant_revision)
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?, ?, ?
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?, ?, ?
           WHERE ${approvalGuardSql}`,
     args: [
       deviceId,
       label,
       role,
+      ownerAgentId,
       ownerName,
       deviceKind,
       authKind,
@@ -2687,6 +2690,7 @@ export async function registerOwnerPasskey(
   db: Client,
   params: {
     challengeId: string;
+    ownerAgentId?: string | null;
     ownerName: string;
     label: string;
     deviceKind?: DeviceKind;
@@ -2709,6 +2713,7 @@ export async function registerOwnerPasskey(
   expiresAt: number;
 }> {
   const now = params.now ?? Date.now();
+  const ownerAgentId = params.ownerAgentId?.trim() || null;
   const ownerName = params.ownerName.trim().slice(0, 80);
   const label = params.label.trim().slice(0, 80) || "Owner Passkey";
   const credentialId = params.credentialId.trim().slice(0, 512);
@@ -2814,12 +2819,13 @@ export async function registerOwnerPasskey(
   try {
     await tx.execute({
       sql: `INSERT INTO gateway_owner_devices
-              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
+              (device_id, label, role, owner_agent_id, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
                key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at)
-            VALUES (?, ?, 'owner', ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
+            VALUES (?, ?, 'owner', ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?)`,
       args: [
         deviceId,
         label,
+        ownerAgentId,
         ownerName,
         deviceKind,
         authKind,
