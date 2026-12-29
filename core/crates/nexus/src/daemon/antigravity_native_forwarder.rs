@@ -129,6 +129,7 @@ pub struct AntigravityTurnCompletion {
     submission_generation: AtomicU64,
     submission_notify: tokio::sync::Notify,
     receipt_poll_wake: tokio::sync::Notify,
+    model_switch_waiters: std::sync::atomic::AtomicUsize,
     fast_observation_until: Mutex<Option<tokio::time::Instant>>,
     next_accepted_input_id: AtomicU64,
     accepted_inputs: Mutex<VecDeque<PendingAcceptedInput>>,
@@ -167,6 +168,17 @@ pub struct AntigravityTurnCompletion {
     pub(super) unsubmitted_paste: Mutex<UnsubmittedPasteTracker>,
     /// The one delivery confirmation, asked before anything is typed or submitted again.
     pub(super) typed_inputs: crate::daemon::delivery_confirmation::TypedInputs,
+}
+
+/// RAII ticket keeping `operator_waiting` elevated until dropped (releasing bus deliveries on
+/// normal exit, error, timeout, or cancellation).
+pub(crate) struct OperatorWaitTicket<'a>(&'a AntigravityTurnCompletion);
+
+impl Drop for OperatorWaitTicket<'_> {
+    fn drop(&mut self) {
+        self.0.operator_waiting.fetch_sub(1, Ordering::SeqCst);
+        self.0.operator_notify.notify_waiters();
+    }
 }
 
 #[derive(Clone)]
@@ -343,6 +355,20 @@ fn stop_for_an_earlier_turn(
         return false;
     };
     different_inputs(&stop, &open) && latest.is_none_or(|latest| different_inputs(&stop, latest))
+}
+
+/// RAII guard keeping the hook forwarder at fast observation cadence while a queued
+/// model switch waits for the session to settle idle.
+pub(crate) struct ModelSwitchPollGuard<'a> {
+    owner: &'a AntigravityTurnCompletion,
+}
+
+impl Drop for ModelSwitchPollGuard<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .model_switch_waiters
+            .fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// RAII ownership for one programmatic input awaiting its native `PreInvocation` receipt and
@@ -602,6 +628,7 @@ impl AntigravityTurnCompletion {
             submission_generation: AtomicU64::new(0),
             submission_notify: tokio::sync::Notify::new(),
             receipt_poll_wake: tokio::sync::Notify::new(),
+            model_switch_waiters: std::sync::atomic::AtomicUsize::new(0),
             fast_observation_until: Mutex::new(None),
             next_accepted_input_id: AtomicU64::new(0),
             accepted_inputs: Mutex::new(VecDeque::new()),
@@ -684,16 +711,16 @@ impl AntigravityTurnCompletion {
         self.lock_operator_lane(true).await
     }
 
-    async fn lock_operator_lane(&self, prompt: bool) -> tokio::sync::OwnedMutexGuard<()> {
-        struct Ticket<'a>(&'a AntigravityTurnCompletion);
-        impl Drop for Ticket<'_> {
-            fn drop(&mut self) {
-                self.0.operator_waiting.fetch_sub(1, Ordering::SeqCst);
-                self.0.operator_notify.notify_waiters();
-            }
-        }
+    /// Hold operator priority ahead of bus deliveries without holding the input lane (for
+    /// example while waiting on a queued model switch to settle). Decrements and wakes waiting
+    /// bus deliveries on drop, including on timeout or cancellation.
+    pub(crate) fn begin_operator_wait(&self) -> OperatorWaitTicket<'_> {
         self.operator_waiting.fetch_add(1, Ordering::SeqCst);
-        let ticket = Ticket(self);
+        OperatorWaitTicket(self)
+    }
+
+    async fn lock_operator_lane(&self, prompt: bool) -> tokio::sync::OwnedMutexGuard<()> {
+        let ticket = self.begin_operator_wait();
         let lane = self.input_lane.clone().lock_owned().await;
         if prompt {
             self.operator_retry_until.lock().unwrap().take();
@@ -1482,33 +1509,47 @@ impl AntigravityTurnCompletion {
         };
         match tail {
             AdoptedTurnTail::Idle(proof) => {
-                let mut state = self.activity.lock().unwrap();
-                if state.valid_owner
-                    && state.revision == revision
-                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
-                    && proof.is_current()
+                let mut changed = false;
                 {
-                    state.adopted_idle = Some(proof);
-                    state.adopted_foreground_idle = None;
-                    state.open = None;
-                    state.last_stop_fully_idle = Some(true);
-                    state.unknown = false;
-                    state.ambiguous = false;
+                    let mut state = self.activity.lock().unwrap();
+                    if state.valid_owner
+                        && state.revision == revision
+                        && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                        && proof.is_current()
+                    {
+                        state.adopted_idle = Some(proof);
+                        state.adopted_foreground_idle = None;
+                        state.open = None;
+                        state.last_stop_fully_idle = Some(true);
+                        state.unknown = false;
+                        state.ambiguous = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.notify.notify_waiters();
                 }
             }
             AdoptedTurnTail::ForegroundIdle(proof) => {
-                let mut state = self.activity.lock().unwrap();
-                if state.valid_owner
-                    && state.revision == revision
-                    && self.hook_log.lock().unwrap().as_deref() == Some(path)
-                    && proof.is_current()
+                let mut changed = false;
                 {
-                    state.adopted_idle = None;
-                    state.adopted_foreground_idle = Some(proof);
-                    state.open = None;
-                    state.last_stop_fully_idle = Some(false);
-                    state.unknown = false;
-                    state.ambiguous = false;
+                    let mut state = self.activity.lock().unwrap();
+                    if state.valid_owner
+                        && state.revision == revision
+                        && self.hook_log.lock().unwrap().as_deref() == Some(path)
+                        && proof.is_current()
+                    {
+                        state.adopted_idle = None;
+                        state.adopted_foreground_idle = Some(proof);
+                        state.open = None;
+                        state.last_stop_fully_idle = Some(false);
+                        state.unknown = false;
+                        state.ambiguous = false;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.notify.notify_waiters();
                 }
             }
             AdoptedTurnTail::Open {
@@ -1873,6 +1914,11 @@ impl AntigravityTurnCompletion {
         self.notify.notify_waiters();
     }
 
+    /// Event-driven wakeup notified when native turn state settles to idle or binding invalidates.
+    pub(crate) fn turn_notify(&self) -> &tokio::sync::Notify {
+        &self.notify
+    }
+
     pub async fn wait_after(&self, observed: u64, timeout: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1940,8 +1986,18 @@ impl AntigravityTurnCompletion {
             .is_some_and(|until| tokio::time::Instant::now() < until)
     }
 
+    /// Keep the native hook forwarder polling at fast cadence while a queued model switch awaits
+    /// turn completion or idle confirmation, waking the forwarder immediately.
+    pub(crate) fn enter_model_switch_wait(&self) -> ModelSwitchPollGuard<'_> {
+        self.model_switch_waiters.fetch_add(1, Ordering::AcqRel);
+        self.receipt_poll_wake.notify_one();
+        ModelSwitchPollGuard { owner: self }
+    }
+
     fn should_poll_fast(&self) -> bool {
-        self.fast_poll_active() || self.has_in_flight_receipt_wait()
+        self.fast_poll_active()
+            || self.has_in_flight_receipt_wait()
+            || self.model_switch_waiters.load(Ordering::Acquire) > 0
     }
 
     fn receipt_poll_wake(&self) -> &tokio::sync::Notify {
@@ -2637,6 +2693,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             }
         }
         let mut saw_stop = false;
+        let mut notify_idle_waiters = false;
         let mut subagent_actions: Vec<AgySubagentHookAction> = Vec::new();
         let mut hook_activity_events: Vec<&'static str> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
@@ -2724,6 +2781,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                     state.last_stop_fully_idle = None;
                     state.ambiguous = false;
                     state.unknown = false;
+                    notify_idle_waiters = true;
                     state.last_invocation_prompt = None;
                     subagent_actions.push(AgySubagentHookAction::ClearAll);
                     let rotated_ok = state.model_reporting.as_mut().map(|reporter| {
@@ -2803,6 +2861,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         state.ambiguous = true;
                     } else if !state.ambiguous {
                         state.unknown = false;
+                        notify_idle_waiters = true;
                     }
                     self.kick_setup_monitor();
                 }
@@ -3011,6 +3070,9 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
         self.resolve_ready_model_source(&mut state);
         drop(inputs);
         drop(state);
+        if notify_idle_waiters {
+            self.notify.notify_waiters();
+        }
         if !subagent_actions.is_empty() || !hook_activity_events.is_empty() {
             if let Some(tracker) = self.subagents.lock().unwrap().clone() {
                 for ev in hook_activity_events {
