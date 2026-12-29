@@ -1031,11 +1031,12 @@ impl<'a> CommandIntents<'a> {
                  SET status = 'pending', error_json = NULL, result_json = NULL, \
                      completed_at = NULL, claimed_at = NULL, started_at = NULL, \
                      lease_until = NULL, created_at = ?2, revision = revision + 1 \
-                 WHERE command_id = ?1 AND kind = ?3 AND status = 'error'",
+                 WHERE command_id = ?1 AND kind = ?3 AND status = 'error' AND revision = ?4",
                 params![
                     existing.command_id.as_str(),
                     requested.created_at,
-                    crate::command_kinds::notification::SEND
+                    crate::command_kinds::notification::SEND,
+                    existing.revision
                 ],
             )
             .await
@@ -3129,5 +3130,90 @@ fn same_optional_handle(a: Option<&str>, b: Option<&str>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => crate::client_key::same_handle(a, b),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_notification_retry_does_not_clear_intervening_uncertain_error() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = CommandIntents::new(&store);
+
+        let make_notify = |command_id: &str, created_at: i64| NewCommandIntent {
+            command_id: command_id.to_string(),
+            kind: crate::command_kinds::notification::SEND.to_string(),
+            project: "default".to_string(),
+            caller_name: "notice-job".to_string(),
+            caller_session_id: Some("s_notice".to_string()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("s_notice".to_string()),
+            caller_client_key: Some("ck_notice".to_string()),
+            caller_principal_id: None,
+            caller_kind: Some("notification".to_string()),
+            caller_tier: Some("agent".to_string()),
+            idempotency_key: Some("notice:cas:1".to_string()),
+            request_json: serde_json::json!({
+                "target": { "kind": "agent", "agentId": "a_target" },
+                "source": "notice-job",
+                "body": "cas race check",
+                "idempotencyKey": "notice:cas:1"
+            })
+            .to_string(),
+            created_at,
+        };
+
+        assert_eq!(
+            repo.insert_pending_idempotent(make_notify("cmd_cas", 100))
+                .await
+                .unwrap(),
+            "cmd_cas"
+        );
+        let claim1 = repo.claim_next(101, 5_000).await.unwrap().unwrap();
+        assert!(repo
+            .mark_error_for_claim(
+                "cmd_cas",
+                claim1.claimed_at.unwrap(),
+                r#"{"code":-32004,"message":"not found: agent id"}"#,
+                102,
+            )
+            .await
+            .unwrap());
+
+        // Both concurrent retries read the same definite-error snapshot.
+        let stale_snapshot = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert_eq!(stale_snapshot.status, "error");
+        let stale_rev = stale_snapshot.revision;
+
+        // Winner A requeues, claims, and settles with DELIVERY_UNCERTAIN.
+        let retry_a = make_notify("cmd_cas_a", 200);
+        repo.requeue_failed_notification(&stale_snapshot, &retry_a)
+            .await
+            .unwrap();
+        let claim2 = repo.claim_next(201, 5_000).await.unwrap().unwrap();
+        let uncertain_err = format!(
+            r#"{{"code":{},"message":"delivery outcome uncertain"}}"#,
+            nexus_contracts::codes::DELIVERY_UNCERTAIN
+        );
+        assert!(repo
+            .mark_error_for_claim("cmd_cas", claim2.claimed_at.unwrap(), &uncertain_err, 202)
+            .await
+            .unwrap());
+        let after_a = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert!(after_a.revision > stale_rev);
+
+        // Stale retry B still holds the earlier definite-error snapshot and must NOT clear it.
+        let retry_b = make_notify("cmd_cas_b", 203);
+        repo.requeue_failed_notification(&stale_snapshot, &retry_b)
+            .await
+            .unwrap();
+        let after_b = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert_eq!(after_b.status, "error");
+        assert_eq!(after_b.revision, after_a.revision);
+        assert_eq!(after_b.attempts, 2);
+        assert_eq!(after_b.error_json.as_deref(), Some(uncertain_err.as_str()));
     }
 }
