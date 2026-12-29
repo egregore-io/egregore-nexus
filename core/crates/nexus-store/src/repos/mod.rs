@@ -26,6 +26,7 @@ pub mod identity_sessions;
 pub mod inbox;
 pub mod inbox_subscriptions;
 pub mod initial_prompts;
+pub mod job_receiver_prefs;
 pub mod live_sessions;
 pub mod messages;
 pub mod metadata;
@@ -87,6 +88,11 @@ pub use conversation_steps::{
     LIVE_STEP_NUMBER_BASE,
 };
 pub use hook_notices::{HookNotice, HookNotices};
+pub use job_receiver_prefs::{
+    utc_day_key, JobReceiverMessageRow, JobReceiverMuteRow, JobReceiverPrefs,
+    JobReceiverStatRow, RecordJobDelivery, RecordJobFailure, JOB_RECEIVER_PREFS_SCHEMA_SQL,
+    JOB_SILENCE_EXPIRY_MS, MAX_RECENT_MESSAGES_PER_PAIR,
+};
 pub use daemon_state::{
     quota_exhausted_state_key, DaemonState, HarnessDesiredState, HarnessSupervision,
     OperatorStoppedEntry, PersistedQuotaExhausted, StartupReviveCandidate,

@@ -17,9 +17,9 @@ use super::{failure, is_delegated_system_ipc_caller, is_local_operator, write_js
 use crate::cli::plugin_registry::ExtensionPointKind;
 use crate::daemon::core_events::{
     CoreEventFilter, SubscriberDelivery, EVENT_LIVE_ACCOUNTS, EVENT_LIVE_AGENT_HEALTH,
-    EVENT_LIVE_AGENT_STATUS, EVENT_LIVE_MESSAGE, EVENT_LIVE_PIECE, EVENT_LIVE_QUESTION,
-    EVENT_LIVE_QUEUE, EVENT_LIVE_SETTLED, EVENT_LIVE_THREAD, EVENT_LIVE_UNREAD,
-    MAX_LIVE_SNAPSHOT_WIRE_BYTES,
+    EVENT_LIVE_AGENT_STATUS, EVENT_LIVE_JOBS, EVENT_LIVE_MESSAGE, EVENT_LIVE_PIECE,
+    EVENT_LIVE_QUESTION, EVENT_LIVE_QUEUE, EVENT_LIVE_SETTLED, EVENT_LIVE_THREAD,
+    EVENT_LIVE_UNREAD, MAX_LIVE_SNAPSHOT_WIRE_BYTES,
 };
 use crate::daemon::AppState;
 
@@ -66,6 +66,7 @@ fn default_live_events(include_accounts: bool) -> Vec<String> {
         EVENT_LIVE_QUEUE.to_string(),
         EVENT_LIVE_QUESTION.to_string(),
         EVENT_LIVE_SETTLED.to_string(),
+        EVENT_LIVE_JOBS.to_string(),
     ];
     if include_accounts {
         events.push(EVENT_LIVE_ACCOUNTS.to_string());
@@ -107,6 +108,7 @@ fn is_supported_live_event(event: &str) -> bool {
             | EVENT_LIVE_THREAD
             | EVENT_LIVE_UNREAD
             | EVENT_LIVE_ACCOUNTS
+            | EVENT_LIVE_JOBS
     )
 }
 

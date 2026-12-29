@@ -31,6 +31,7 @@ pub const EVENT_LIVE_MESSAGE: &str = "live.message";
 pub const EVENT_LIVE_THREAD: &str = "live.thread";
 pub const EVENT_LIVE_UNREAD: &str = "live.unread";
 pub const EVENT_LIVE_ACCOUNTS: &str = "live.accounts";
+pub const EVENT_LIVE_JOBS: &str = "jobs.updated";
 pub const EVENT_LIVE_SNAPSHOT: &str = "live.snapshot";
 pub const EVENT_LIVE_GAP: &str = "live.gap";
 
@@ -104,6 +105,7 @@ impl CoreEventFilter {
             || self.events.contains(EVENT_LIVE_THREAD)
             || self.events.contains(EVENT_LIVE_UNREAD)
             || self.events.contains(EVENT_LIVE_ACCOUNTS)
+            || self.events.contains(EVENT_LIVE_JOBS)
     }
 
     pub fn matches_target(&self, session_id: Option<&str>, agent_id: Option<&str>) -> bool {
@@ -2520,6 +2522,54 @@ impl CoreEventHub {
             boot_id: self.boot_id.clone(),
             live_seq: seq,
             agent_id: None,
+            session_id: None,
+            helper_id: None,
+            parent_turn_id: None,
+            step: None,
+            message_id: None,
+            client_message_id: None,
+            stream_event_id: None,
+            occurred_at,
+            data,
+            approx_bytes,
+        });
+    }
+
+    /// Publish a job/source receiver update (`jobs.updated`) for the session brief UI.
+    /// Never retains unbounded history in memory.
+    pub fn publish_jobs_updated(
+        &self,
+        agent_id: &str,
+        source: &str,
+        reason: &str,
+        occurred_at: i64,
+    ) {
+        let seq = {
+            let mut state = lock(&self.live_state);
+            let seq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            state.last_live_seq = state.last_live_seq.max(seq);
+            seq
+        };
+        if self.subscriber_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let data = json!({
+            "type": EVENT_LIVE_JOBS,
+            "agentId": agent_id,
+            "source": source,
+            "reason": reason,
+            "at": occurred_at,
+        });
+        let approx_bytes = data.to_string().len() + 128;
+        self.fan_out(CoreEventFrame {
+            event: EVENT_LIVE_JOBS,
+            boot_id: self.boot_id.clone(),
+            live_seq: seq,
+            agent_id: if agent_id.trim().is_empty() {
+                None
+            } else {
+                Some(agent_id.to_string())
+            },
             session_id: None,
             helper_id: None,
             parent_turn_id: None,

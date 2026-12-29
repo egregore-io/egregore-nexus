@@ -299,7 +299,7 @@ async fn is_human_admin(state: &AppState, caller: &Caller) -> bool {
         .unwrap_or(false)
 }
 
-async fn is_local_operator(state: &AppState, caller: &Caller) -> bool {
+pub(crate) async fn is_local_operator(state: &AppState, caller: &Caller) -> bool {
     state
         .identity_admin
         .caller_is_local_operator(caller)
@@ -326,6 +326,7 @@ async fn can_manage_job_authorized(
 
 fn build_send_target(target: &str) -> Value {
     let trimmed = target.trim();
+    let trimmed = trimmed.strip_prefix("agent:").unwrap_or(trimmed).trim();
     if let Some(thread_id) = trimmed.strip_prefix("thread:") {
         return json!({ "verb": "post", "thread": thread_id.trim() });
     }
@@ -351,15 +352,11 @@ async fn direct_target_killed_reason(state: &AppState, target: &str) -> Option<S
         return None;
     }
     let trimmed = target.trim();
+    let trimmed = trimmed.strip_prefix("agent:").unwrap_or(trimmed).trim();
     if trimmed.eq_ignore_ascii_case("operator") {
         return None;
     }
-    let agents = Agents::new(&state.store);
-    let agent = if trimmed.starts_with("a_") || trimmed.starts_with("agt_") {
-        agents.find_by_id(trimmed).await.ok().flatten()
-    } else {
-        agents.find_by_name(trimmed).await.ok().flatten()
-    };
+    let agent = crate::daemon::jobs_brief::resolve_durable_target_agent(state, None, target).await;
     let Some(agent_row) = agent else {
         // Target may be a human/non-agent session or a session-backed agent without an `agents`
         // row yet; only treat as missing when absent from both `agents` and `sessions`.
@@ -396,6 +393,7 @@ async fn direct_target_killed_reason(state: &AppState, target: &str) -> Option<S
 
 async fn resolve_reminder_project(state: &AppState, target: &str) -> String {
     let trimmed = target.trim();
+    let trimmed = trimmed.strip_prefix("agent:").unwrap_or(trimmed).trim();
     if let Some(thread_name) = trimmed.strip_prefix("thread:") {
         if let Ok(Some(row)) = nexus_store::repos::Threads::new(&state.store)
             .find_active_any_by_name(thread_name.trim())
@@ -404,13 +402,9 @@ async fn resolve_reminder_project(state: &AppState, target: &str) -> String {
             return row.project;
         }
     } else if !is_channel_target(trimmed) {
-        let agents = Agents::new(&state.store);
-        let agent = if trimmed.starts_with("a_") || trimmed.starts_with("agt_") {
-            agents.find_by_id(trimmed).await.ok().flatten()
-        } else {
-            agents.find_by_name(trimmed).await.ok().flatten()
-        };
-        if let Some(row) = agent {
+        if let Some(row) =
+            crate::daemon::jobs_brief::resolve_durable_target_agent(state, None, target).await
+        {
             if !row.project.trim().is_empty() {
                 return row.project;
             }
@@ -434,10 +428,99 @@ pub(crate) async fn deliver_job_message(
     body: &str,
     delivery: &str,
 ) -> Result<Option<String>, String> {
+    deliver_job_message_for_source(state, None, None, None, target, summary, body, delivery).await
+}
+
+pub(crate) enum JobDeliveryOutcome {
+    Delivered(Option<String>),
+    MutedForAgent,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_job_message_for_source(
+    state: &AppState,
+    source_id: Option<&str>,
+    job_title: Option<&str>,
+    job_summary: Option<&str>,
+    target: &str,
+    summary: &str,
+    body: &str,
+    delivery: &str,
+) -> Result<Option<String>, String> {
+    match deliver_job_message_with_status(
+        state,
+        source_id,
+        job_title,
+        job_summary,
+        target,
+        summary,
+        body,
+        delivery,
+    )
+    .await?
+    {
+        JobDeliveryOutcome::Delivered(mid) => Ok(mid),
+        JobDeliveryOutcome::MutedForAgent => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_job_message_with_status(
+    state: &AppState,
+    source_id: Option<&str>,
+    job_title: Option<&str>,
+    job_summary: Option<&str>,
+    target: &str,
+    summary: &str,
+    body: &str,
+    delivery: &str,
+) -> Result<JobDeliveryOutcome, String> {
+    let target_project = resolve_reminder_project(state, target).await;
+    let durable_target =
+        crate::daemon::jobs_brief::resolve_durable_target_agent(state, Some(&target_project), target)
+            .await;
+    let target_agent_id = if source_id.is_some() {
+        durable_target.as_ref().map(|a| a.agent_id.clone()).or(
+            crate::daemon::jobs_brief::resolve_target_agent_id(state, &target_project, target)
+                .await,
+        )
+    } else {
+        None
+    };
+    let delivery_target = durable_target
+        .as_ref()
+        .map(|a| a.agent_id.as_str())
+        .unwrap_or(target);
+    if let (Some(source), Some(agent_id)) = (source_id, target_agent_id.as_deref()) {
+        let muted = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+            .is_muted(source, agent_id)
+            .await
+            .map_err(|e| format!("failed to read mute state: {e}"))?;
+        if muted {
+            return Ok(JobDeliveryOutcome::MutedForAgent);
+        }
+    }
     if let Some(reason) = direct_target_killed_reason(state, target).await {
+        if let (Some(source), Some(agent_id)) = (source_id, target_agent_id.as_deref()) {
+            let now = now_ms();
+            let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                    source,
+                    agent_id,
+                    kind: "nexus_job",
+                    from_outside: false,
+                    title: job_title,
+                    summary: job_summary,
+                    proven_sender: true,
+                    text: body,
+                    reason: &reason,
+                    now_ms: now,
+                })
+                .await;
+            state.core_events.publish_jobs_updated(agent_id, source, "failed", now);
+        }
         return Err(reason);
     }
-    let target_project = resolve_reminder_project(state, target).await;
     let scheduler_caller = Caller {
         agent_id: None,
         session: nexus_contracts::SessionId("s_nexus_scheduler".into()),
@@ -449,7 +532,7 @@ pub(crate) async fn deliver_job_message(
         principal_id: None,
     };
     let params = Some(json!({
-        "to": build_send_target(target),
+        "to": build_send_target(delivery_target),
         "body": body,
         "summary": summary,
         "priority": if delivery == "quiet" { "low" } else { "normal" },
@@ -463,25 +546,71 @@ pub(crate) async fn deliver_job_message(
         node: None,
         plugin: None,
     };
-    let result = Box::pin(routing::route_send_request(
+    let send_res = Box::pin(routing::route_send_request(
         state,
         &scheduler_caller,
         &params,
         provenance,
     ))
     .await
-    .map_err(|err| err.message)?;
-    let message_id = result
-        .get("messageId")
-        .or_else(|| result.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    Ok(message_id)
+    .map_err(|err| err.message);
+    match send_res {
+        Ok(result) => {
+            let message_id = result
+                .get("messageId")
+                .or_else(|| result.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if let (Some(source), Some(agent_id)) = (source_id, target_agent_id.as_deref()) {
+                let now = now_ms();
+                let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                    .record_delivery(nexus_store::repos::job_receiver_prefs::RecordJobDelivery {
+                        source,
+                        agent_id,
+                        kind: "nexus_job",
+                        from_outside: false,
+                        title: job_title,
+                        summary: job_summary,
+                        proven_sender: true,
+                        message_id: message_id.as_deref(),
+                        text: body,
+                        now_ms: now,
+                    })
+                    .await;
+                state.core_events.publish_jobs_updated(agent_id, source, "delivered", now);
+            }
+            Ok(JobDeliveryOutcome::Delivered(message_id))
+        }
+        Err(reason) => {
+            if let (Some(source), Some(agent_id)) = (source_id, target_agent_id.as_deref()) {
+                let now = now_ms();
+                let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                    .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                        source,
+                        agent_id,
+                        kind: "nexus_job",
+                        from_outside: false,
+                        title: job_title,
+                        summary: job_summary,
+                        proven_sender: true,
+                        text: body,
+                        reason: &reason,
+                        now_ms: now,
+                    })
+                    .await;
+                state.core_events.publish_jobs_updated(agent_id, source, "failed", now);
+            }
+            Err(reason)
+        }
+    }
 }
 
-async fn deliver_reminder(state: &AppState, job: &ScheduledJobRow) -> Result<Option<String>, String> {
-    deliver_job_message(
+async fn deliver_reminder(state: &AppState, job: &ScheduledJobRow) -> Result<JobDeliveryOutcome, String> {
+    deliver_job_message_with_status(
         state,
+        Some(&job.id),
+        Some(&job.name),
+        Some(&job.message),
         &job.target,
         &format!("Reminder: {}", job.name),
         &job.message,
@@ -670,8 +799,11 @@ async fn execute_due_script_job(
         if body.trim().is_empty() {
             body = format!("Job '{}' finished ({status}) in {}ms.", effective_job.name, outcome.duration_ms);
         }
-        match deliver_job_message(
+        match deliver_job_message_for_source(
             state,
+            Some(&effective_job.id),
+            Some(&effective_job.name),
+            Some(&effective_job.message),
             &effective_job.target,
             &summary,
             &body,
@@ -774,9 +906,15 @@ pub async fn execute_due_job(
     }
 
     let started = now_ms();
-    let (status, message_id, error) = match deliver_reminder(state, job).await {
-        Ok(mid) => ("ok".to_string(), mid, None),
-        Err(err) => ("failed".to_string(), None, Some(err)),
+    let (status, db_status, message_id, error) = match deliver_reminder(state, job).await {
+        Ok(JobDeliveryOutcome::Delivered(mid)) => ("ok".to_string(), "ok".to_string(), mid, None),
+        Ok(JobDeliveryOutcome::MutedForAgent) => (
+            "muted_for_agent".to_string(),
+            "skipped".to_string(),
+            None,
+            Some("muted_for_agent".to_string()),
+        ),
+        Err(err) => ("failed".to_string(), "failed".to_string(), None, Some(err)),
     };
     let finished = now_ms();
     let next_slot = if manual { job.next_run_at_ms } else { next_after };
@@ -788,7 +926,7 @@ pub async fn execute_due_job(
         scheduled_for_ms: scheduled_for,
         started_at_ms: started,
         finished_at_ms: finished,
-        status: status.clone(),
+        status: db_status,
         message_id,
         error,
     };
@@ -1309,6 +1447,9 @@ pub async fn rpc_jobs_create(state: &AppState, caller: &Caller, params: &Value) 
         publish_job_proposal_question(state, &created);
     }
     state.jobs_wake.notify_one();
+    if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &created.target).await {
+        state.core_events.publish_jobs_updated(&agent_id, &created.id, "source_changed", created.updated_at_ms);
+    }
     Ok(json!({ "job": created }))
 }
 
@@ -1335,6 +1476,9 @@ pub async fn rpc_jobs_create_idempotent(
                 publish_job_proposal_question(state, &created);
             }
             state.jobs_wake.notify_one();
+            if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &created.target).await {
+                state.core_events.publish_jobs_updated(&agent_id, &created.id, "source_changed", created.updated_at_ms);
+            }
             Ok(JobsCreateIdempotentOutcome::Created(created))
         }
         nexus_store::repos::scheduled_jobs::ScheduledJobIdempotentCreate::ExistingOutcome {
@@ -1369,6 +1513,7 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
         return Err("forbidden".into());
     }
     let was_pending = job.approval_state.as_deref() == Some("pending");
+    let old_target = job.target.clone();
     if let Some(name) = params.get("name").and_then(|v| v.as_str()) {
         job.name = name.trim().into();
     }
@@ -1497,6 +1642,17 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
         publish_job_proposal_settled(state, &updated.id, "approved");
     }
     state.jobs_wake.notify_one();
+    let new_agent_id = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target).await;
+    if old_target != updated.target {
+        if let Some(old_agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &old_target).await {
+            if new_agent_id.as_deref() != Some(old_agent_id.as_str()) {
+                state.core_events.publish_jobs_updated(&old_agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+            }
+        }
+    }
+    if let Some(agent_id) = new_agent_id {
+        state.core_events.publish_jobs_updated(&agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+    }
     Ok(json!({ "job": updated }))
 }
 
@@ -1545,6 +1701,9 @@ pub async fn rpc_jobs_set_enabled(
         publish_job_proposal_settled(state, &updated.id, "approved");
     }
     state.jobs_wake.notify_one();
+    if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target).await {
+        state.core_events.publish_jobs_updated(&agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+    }
     Ok(json!({ "job": updated }))
 }
 
@@ -1574,6 +1733,11 @@ pub async fn rpc_jobs_delete(state: &AppState, caller: &Caller, params: &Value) 
         publish_job_proposal_settled(state, id, "deleted");
     }
     state.jobs_wake.notify_one();
+    if deleted {
+        if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &job.target).await {
+            state.core_events.publish_jobs_updated(&agent_id, id, "source_changed", now_ms());
+        }
+    }
     Ok(json!({ "deleted": deleted, "id": id }))
 }
 
