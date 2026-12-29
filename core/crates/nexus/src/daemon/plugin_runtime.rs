@@ -23,14 +23,51 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cli::plugin_registry::{
     ExtensionPointKind, PluginFailMode, PluginTransportMode,
+    DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES, HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES,
 };
 use crate::daemon::plugin_calls::{self, CallFailure, Ended, PluginCall};
 use crate::daemon::plugin_manager::{PluginManager, ResolvedExtensionBinding};
 use crate::daemon::plugin_output::PluginOutput;
 use crate::daemon::saved_data::SavedData;
+use nexus_store::repos::StepStamp;
+
+/// Exact decoded byte length of a standard base64 string without allocating a decode buffer.
+fn decoded_base64_byte_len(encoded: &str) -> usize {
+    let bytes = encoded.as_bytes();
+    let mut non_ws = 0usize;
+    let mut pad = 0usize;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if b == b'=' {
+            pad += 1;
+        } else {
+            pad = 0;
+        }
+    }
+    if non_ws == 0 {
+        return 0;
+    }
+    let groups = non_ws / 4;
+    let rem = non_ws % 4;
+    let extra = match rem {
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    (groups * 3 + extra).saturating_sub(pad.min(2))
+}
 
 /// Hard ceiling on a single JSON-RPC response line from a plugin worker or one-shot call (1 MiB).
 const MAX_PLUGIN_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Ceiling for `proxy.request` body-hook replies carrying a base64 replacement body up to 16 MiB.
+const MAX_PLUGIN_BODY_RPC_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum concurrent worker processes allowed for an opting `proxy.request` body-hook plugin
+/// so one slow body inspection never stalls unrelated exchanges.
+const MAX_CONCURRENT_BODY_WORKERS: usize = 16;
+const MAX_IDLE_BODY_WORKERS: usize = 8;
 
 /// A single MCP tool definition registered by an enabled plugin via `mcp.tools`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -188,7 +225,7 @@ fn plugin_subprocess_env_entries(
     out
 }
 
-fn apply_plugin_subprocess_env(
+pub(crate) fn apply_plugin_subprocess_env(
     cmd: &mut Command,
     nexus_home: &Path,
     plugin_id: &str,
@@ -203,7 +240,7 @@ fn apply_plugin_subprocess_env(
     }
 }
 
-fn build_plugin_command(binary_path: &Path) -> Result<Command, String> {
+pub(crate) fn build_plugin_command(binary_path: &Path) -> Result<Command, String> {
     if crate::gateway_lifecycle::is_js_script_path(binary_path) {
         let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary_path).map_err(
             |e| format!("resolve node for plugin script {}: {e}", binary_path.display()),
@@ -304,7 +341,12 @@ impl SupervisedWorker {
         })
     }
 
-    async fn call(&mut self, request_id: &str, request_line: &str) -> Result<Value, WorkerError> {
+    async fn call(
+        &mut self,
+        request_id: &str,
+        request_line: &str,
+        max_response_bytes: usize,
+    ) -> Result<Value, WorkerError> {
         self.stdin
             .write_all(request_line.as_bytes())
             .await
@@ -318,7 +360,7 @@ impl SupervisedWorker {
             .await
             .map_err(|e| WorkerError::NotReached(format!("worker stdin flush failed: {e}")))?;
 
-        let Some(line) = read_line_bounded(&mut self.stdout, MAX_PLUGIN_RPC_RESPONSE_BYTES)
+        let Some(line) = read_line_bounded(&mut self.stdout, max_response_bytes)
             .await
             .map_err(WorkerError::Answer)?
         else {
@@ -342,6 +384,8 @@ impl SupervisedWorker {
 struct WorkerSlot {
     generation: std::sync::atomic::AtomicU64,
     worker: AsyncMutex<Option<SupervisedWorker>>,
+    idle_body_workers: AsyncMutex<Vec<SupervisedWorker>>,
+    body_worker_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for WorkerSlot {
@@ -349,6 +393,10 @@ impl Default for WorkerSlot {
         Self {
             generation: std::sync::atomic::AtomicU64::new(0),
             worker: AsyncMutex::new(None),
+            idle_body_workers: AsyncMutex::new(Vec::new()),
+            body_worker_permits: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_BODY_WORKERS,
+            )),
         }
     }
 }
@@ -434,6 +482,11 @@ impl PluginWorkerPool {
             if let Some(mut worker) = guard.take() {
                 worker.kill().await;
             }
+            drop(guard);
+            let mut idle = slot.idle_body_workers.lock().await;
+            for mut worker in idle.drain(..) {
+                worker.kill().await;
+            }
         }
     }
 
@@ -459,6 +512,12 @@ impl PluginWorkerPool {
                 handles.push(async move {
                     let mut guard = slot.worker.lock().await;
                     if let Some(mut worker) = guard.take() {
+                        worker.kill().await;
+                        stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(guard);
+                    let mut idle = slot.idle_body_workers.lock().await;
+                    for mut worker in idle.drain(..) {
                         worker.kill().await;
                         stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -499,6 +558,270 @@ fn extract_trace_id<'a>(params: &'a Value, fallback_req_id: &'a str) -> &'a str 
 
 impl PluginWorkerPool {
     #[allow(clippy::too_many_arguments)]
+    async fn call_body_worker_concurrent(
+        &self,
+        binding: &ResolvedExtensionBinding,
+        nexus_home: &Path,
+        db_token: Option<&str>,
+        request_id: &str,
+        trace_id: &str,
+        request_line: &str,
+        timeout: Duration,
+        max_response_bytes: usize,
+        timing: &mut WorkerRpcTiming,
+    ) -> Result<Value, CallFailure> {
+        let total_start = tokio::time::Instant::now();
+        let deadline = total_start + timeout;
+        let slot = self.slot_for(&binding.plugin_id);
+        let gen_before = slot.generation.load(std::sync::atomic::Ordering::SeqCst);
+
+        let _permit = match tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&slot.body_worker_permits).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => {
+                timing.queue_wait_ms = total_start.elapsed().as_millis() as u64;
+                permit
+            }
+            Ok(Err(_)) => {
+                timing.total_ms = total_start.elapsed().as_millis() as u64;
+                return Err(CallFailure::failed(
+                    "pool_closed",
+                    format!("plugin '{}' worker pool closed", binding.plugin_id),
+                ));
+            }
+            Err(_) => {
+                timing.queue_wait_ms = total_start.elapsed().as_millis() as u64;
+                timing.total_ms = timing.queue_wait_ms;
+                return Err(CallFailure::too_slow(
+                    "queue_timeout",
+                    format!(
+                        "plugin '{}' worker queue timed out after {} ms on '{}' (queue_wait_ms={}, spawn_ms=0, rpc_ms=0, trace_id={})",
+                        binding.plugin_id,
+                        timeout.as_millis(),
+                        binding.binding.rpc,
+                        timing.queue_wait_ms,
+                        trace_id,
+                    ),
+                ));
+            }
+        };
+
+        if slot.generation.load(std::sync::atomic::Ordering::SeqCst) != gen_before {
+            timing.total_ms = total_start.elapsed().as_millis() as u64;
+            return Err(CallFailure::failed(
+                "stale_generation",
+                format!(
+                    "plugin '{}' was disabled or upgraded while request was queued",
+                    binding.plugin_id
+                ),
+            ));
+        }
+
+        // Pop an idle worker if available (lock held only for microseconds, never across RPC await).
+        let candidate = {
+            let mut idle = slot.idle_body_workers.lock().await;
+            idle.pop()
+        };
+        let mut worker = match candidate {
+            Some(mut existing) => {
+                if existing.binary_path == binding.binary_path
+                    && existing.child.try_wait().ok().flatten().is_none()
+                {
+                    existing
+                } else {
+                    existing.kill().await;
+                    let spawn_start = tokio::time::Instant::now();
+                    timing.spawned = true;
+                    match tokio::time::timeout_at(
+                        deadline,
+                        SupervisedWorker::spawn(
+                            &binding.binary_path,
+                            nexus_home,
+                            &binding.plugin_id,
+                            db_token,
+                            &self.programs,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(w)) => {
+                            timing.spawn_ms = timing
+                                .spawn_ms
+                                .saturating_add(spawn_start.elapsed().as_millis() as u64);
+                            w
+                        }
+                        Ok(Err(err)) => {
+                            timing.total_ms = total_start.elapsed().as_millis() as u64;
+                            return Err(CallFailure::failed("spawn_error", err));
+                        }
+                        Err(_) => {
+                            timing.total_ms = total_start.elapsed().as_millis() as u64;
+                            return Err(CallFailure::too_slow(
+                                "spawn_timeout",
+                                format!(
+                                    "plugin '{}' worker spawn timed out after {} ms on '{}'",
+                                    binding.plugin_id,
+                                    timeout.as_millis(),
+                                    binding.binding.rpc,
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            None => {
+                let spawn_start = tokio::time::Instant::now();
+                timing.spawned = true;
+                match tokio::time::timeout_at(
+                    deadline,
+                    SupervisedWorker::spawn(
+                        &binding.binary_path,
+                        nexus_home,
+                        &binding.plugin_id,
+                        db_token,
+                        &self.programs,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(w)) => {
+                        timing.spawn_ms = timing
+                            .spawn_ms
+                            .saturating_add(spawn_start.elapsed().as_millis() as u64);
+                        w
+                    }
+                    Ok(Err(err)) => {
+                        timing.total_ms = total_start.elapsed().as_millis() as u64;
+                        return Err(CallFailure::failed("spawn_error", err));
+                    }
+                    Err(_) => {
+                        timing.total_ms = total_start.elapsed().as_millis() as u64;
+                        return Err(CallFailure::too_slow(
+                            "spawn_timeout",
+                            format!(
+                                "plugin '{}' worker spawn timed out after {} ms on '{}'",
+                                binding.plugin_id,
+                                timeout.as_millis(),
+                                binding.binding.rpc,
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+
+        for attempt in 0..2 {
+            let rpc_start = tokio::time::Instant::now();
+            match tokio::time::timeout_at(
+                deadline,
+                worker.call(request_id, request_line, max_response_bytes),
+            )
+            .await
+            {
+                Ok(Ok(val)) => {
+                    timing.rpc_ms = timing
+                        .rpc_ms
+                        .saturating_add(rpc_start.elapsed().as_millis() as u64);
+                    timing.total_ms = total_start.elapsed().as_millis() as u64;
+                    let mut idle = slot.idle_body_workers.lock().await;
+                    if slot.generation.load(std::sync::atomic::Ordering::SeqCst) == gen_before
+                        && idle.len() < MAX_IDLE_BODY_WORKERS
+                    {
+                        idle.push(worker);
+                    } else {
+                        drop(idle);
+                        worker.kill().await;
+                    }
+                    return Ok(val);
+                }
+                Ok(Err(err)) => {
+                    timing.rpc_ms = timing
+                        .rpc_ms
+                        .saturating_add(rpc_start.elapsed().as_millis() as u64);
+                    let (stopped, detail, err) = match err {
+                        WorkerError::NotReached(err) => (true, "not reached", err),
+                        WorkerError::Stopped(err) => (true, "stopped", err),
+                        WorkerError::Answer(err) => (false, "error", err),
+                    };
+                    worker.kill().await;
+                    if stopped
+                        && attempt == 0
+                        && slot.generation.load(std::sync::atomic::Ordering::SeqCst) == gen_before
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        timing.spawned = true;
+                        timing.restarted = true;
+                        worker = match tokio::time::timeout_at(
+                            deadline,
+                            SupervisedWorker::spawn(
+                                &binding.binary_path,
+                                nexus_home,
+                                &binding.plugin_id,
+                                db_token,
+                                &self.programs,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(w)) => w,
+                            Ok(Err(spawn_err)) => {
+                                timing.total_ms = total_start.elapsed().as_millis() as u64;
+                                return Err(CallFailure::failed("respawn_error", spawn_err));
+                            }
+                            Err(_) => {
+                                timing.total_ms = total_start.elapsed().as_millis() as u64;
+                                return Err(CallFailure::too_slow(
+                                    "respawn_timeout",
+                                    format!(
+                                        "plugin '{}' worker respawn timed out after {} ms on '{}'",
+                                        binding.plugin_id,
+                                        timeout.as_millis(),
+                                        binding.binding.rpc,
+                                    ),
+                                ));
+                            }
+                        };
+                        continue;
+                    }
+                    timing.total_ms = total_start.elapsed().as_millis() as u64;
+                    return Err(CallFailure::failed(detail, err));
+                }
+                Err(_) => {
+                    timing.rpc_ms = timing
+                        .rpc_ms
+                        .saturating_add(rpc_start.elapsed().as_millis() as u64);
+                    timing.total_ms = total_start.elapsed().as_millis() as u64;
+                    worker.kill().await;
+                    return Err(CallFailure::too_slow(
+                        "rpc_timeout",
+                        format!(
+                            "plugin '{}' worker timed out after {} ms on '{}' (queue_wait_ms={}, spawn_ms={}, rpc_ms={}, trace_id={})",
+                            binding.plugin_id,
+                            timeout.as_millis(),
+                            binding.binding.rpc,
+                            timing.queue_wait_ms,
+                            timing.spawn_ms,
+                            timing.rpc_ms,
+                            trace_id,
+                        ),
+                    ));
+                }
+            }
+        }
+        timing.total_ms = total_start.elapsed().as_millis() as u64;
+        Err(CallFailure::failed(
+            "error",
+            format!(
+                "plugin '{}' worker failed on '{}'",
+                binding.plugin_id, binding.binding.rpc
+            ),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn call_worker(
         &self,
         binding: &ResolvedExtensionBinding,
@@ -508,8 +831,25 @@ impl PluginWorkerPool {
         trace_id: &str,
         request_line: &str,
         timeout: Duration,
+        max_response_bytes: usize,
         timing: &mut WorkerRpcTiming,
     ) -> Result<Value, CallFailure> {
+        if binding.binding.point == ExtensionPointKind::ProxyRequest && binding.binding.include_body
+        {
+            return self
+                .call_body_worker_concurrent(
+                    binding,
+                    nexus_home,
+                    db_token,
+                    request_id,
+                    trace_id,
+                    request_line,
+                    timeout,
+                    max_response_bytes,
+                    timing,
+                )
+                .await;
+        }
         let total_start = tokio::time::Instant::now();
         let deadline = total_start + timeout;
         let slot = self.slot_for(&binding.plugin_id);
@@ -652,7 +992,12 @@ impl PluginWorkerPool {
         // restart it once within the remaining deadline before failing (T-1915).
         for attempt in 0..2 {
             let rpc_start = tokio::time::Instant::now();
-            match tokio::time::timeout_at(deadline, worker.call(request_id, request_line)).await {
+            match tokio::time::timeout_at(
+                deadline,
+                worker.call(request_id, request_line, max_response_bytes),
+            )
+            .await
+            {
                 Ok(Ok(val)) => {
                     timing.rpc_ms = timing
                         .rpc_ms
@@ -768,6 +1113,7 @@ impl PluginWorkerPool {
 }
 
 /// Bounded one-shot subprocess invocation (`<binary> --plugin-rpc <rpc>`).
+#[allow(clippy::too_many_arguments)]
 async fn invoke_oneshot(
     programs: &RunningPrograms,
     binding: &ResolvedExtensionBinding,
@@ -776,6 +1122,7 @@ async fn invoke_oneshot(
     request_id: &str,
     request_line: &str,
     timeout: Duration,
+    max_response_bytes: usize,
 ) -> Result<Value, CallFailure> {
     let mut cmd = build_plugin_command(&binding.binary_path)
         .map_err(|error| CallFailure::failed("spawn_error", error))?;
@@ -819,7 +1166,7 @@ async fn invoke_oneshot(
         drop(stdin);
 
         let mut reader = BufReader::new(stdout);
-        let line_opt = read_line_bounded(&mut reader, MAX_PLUGIN_RPC_RESPONSE_BYTES).await?;
+        let line_opt = read_line_bounded(&mut reader, max_response_bytes).await?;
         let status = child
             .wait()
             .await
@@ -929,12 +1276,30 @@ fn build_rpc_request_line(
     (req_id, line)
 }
 
+/// Audit record of one non-auth plugin modifying or stopping a proxied request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyHookChange {
+    pub plugin_id: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub body_changed: bool,
+    #[serde(default)]
+    pub headers_changed: bool,
+    #[serde(default)]
+    pub upstream_changed: bool,
+}
+
 /// Proxy decision returned by `proxy.request` extension point chain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyRequestDecision {
     #[serde(default = "default_allow_true")]
     pub allow: bool,
+    #[serde(default)]
+    pub need_body: bool,
     #[serde(default)]
     pub passthrough: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -989,6 +1354,20 @@ pub struct ProxyRequestDecision {
     pub request_fail_closed: bool,
     #[serde(default)]
     pub response_fail_closed: bool,
+    #[serde(default)]
+    pub request_include_body: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_max_body_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_body_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_content_encoding: Option<String>,
+    #[serde(default)]
+    pub clear_content_encoding: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_changes: Vec<ProxyHookChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepStamp>,
 }
 
 fn default_allow_true() -> bool {
@@ -999,6 +1378,7 @@ impl Default for ProxyRequestDecision {
     fn default() -> Self {
         Self {
             allow: true,
+            need_body: false,
             passthrough: false,
             status: None,
             body: None,
@@ -1026,6 +1406,13 @@ impl Default for ProxyRequestDecision {
             inspect_response: false,
             request_fail_closed: false,
             response_fail_closed: false,
+            request_include_body: false,
+            request_max_body_bytes: None,
+            replace_body_base64: None,
+            replace_content_encoding: None,
+            clear_content_encoding: false,
+            hook_changes: Vec::new(),
+            step: None,
         }
     }
 }
@@ -1557,6 +1944,13 @@ impl PluginRuntime {
         call.attempt = attempt;
         call.timeout = Some(timeout);
         let asked = self.saved.asked(&binding.plugin_id);
+        let max_response_bytes = if binding.binding.point == ExtensionPointKind::ProxyRequest
+            && binding.binding.include_body
+        {
+            MAX_PLUGIN_BODY_RPC_RESPONSE_BYTES
+        } else {
+            MAX_PLUGIN_RPC_RESPONSE_BYTES
+        };
         let result = match binding.binding.transport {
             PluginTransportMode::Oneshot => {
                 invoke_oneshot(
@@ -1567,6 +1961,7 @@ impl PluginRuntime {
                     &req_id,
                     &req_line,
                     timeout,
+                    max_response_bytes,
                 )
                 .await
             }
@@ -1580,6 +1975,7 @@ impl PluginRuntime {
                         trace_id,
                         &req_line,
                         timeout,
+                        max_response_bytes,
                         &mut call.timing,
                     )
                     .await
@@ -1823,10 +2219,40 @@ impl PluginRuntime {
             .any(|b| b.binding.fail_mode == PluginFailMode::Closed)
     }
 
+    /// Returns `(include_body, max_body_bytes)` across all active non-auth `proxy.request` hooks.
+    pub fn request_body_hook_policy(&self) -> (bool, usize) {
+        let mut include = false;
+        let mut max_bytes = 0usize;
+        for b in self.manager.bindings_for(ExtensionPointKind::ProxyRequest) {
+            if !b.binding.include_body {
+                continue;
+            }
+            if self
+                .manager
+                .plugin_has_capability(&b.plugin_id, "accounts.provider")
+            {
+                continue;
+            }
+            include = true;
+            let limit = b
+                .binding
+                .max_body_bytes
+                .unwrap_or(DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES)
+                .clamp(1, HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES);
+            max_bytes = max_bytes.max(limit);
+        }
+        if include {
+            (true, max_bytes.max(1))
+        } else {
+            (false, DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES)
+        }
+    }
+
     /// 4. `proxy.request`: evaluates allow/deny/modify/route in ascending `(order, plugin_id)`
-    /// order. Each plugin observes the mutated request (`headers`, `upstreamUrl`, `upstreamHost`)
-    /// produced by earlier plugins; explicit `allow: false` short-circuits immediately; fail-closed
-    /// plugins abort on timeout, crash, malformed JSON, or invalid upstream override.
+    /// order. Each plugin observes the mutated request (`headers`, `upstreamUrl`, `upstreamHost`,
+    /// plus `bodyBase64` only when that binding opted in via `includeBody: true`) produced by
+    /// earlier plugins; explicit `allow: false` short-circuits immediately; `accounts.provider`
+    /// runs strictly last and never sees or mutates request bodies.
     pub async fn dispatch_proxy_request(
         &self,
         params: Value,
@@ -1845,14 +2271,40 @@ impl PluginRuntime {
         let request_fail_closed = all_request_bindings
             .iter()
             .any(|b| b.binding.fail_mode == PluginFailMode::Closed);
+        let (request_include_body, request_max_body_bytes) = self.request_body_hook_policy();
         if all_request_bindings.is_empty() {
             return Ok(ProxyRequestDecision {
                 inspect_response,
                 request_fail_closed,
                 response_fail_closed,
+                request_include_body,
+                request_max_body_bytes: request_include_body.then_some(request_max_body_bytes),
                 ..ProxyRequestDecision::default()
             });
         }
+        let body_included = params
+            .get("bodyIncluded")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || params.get("bodyBase64").is_some_and(Value::is_string)
+            || params.get("bodyOmittedReason").is_some_and(Value::is_string);
+        let retry_attempt = params
+            .get("retryAttempt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if request_include_body && !body_included && retry_attempt == 0 {
+            return Ok(ProxyRequestDecision {
+                allow: true,
+                need_body: true,
+                inspect_response,
+                request_fail_closed,
+                response_fail_closed,
+                request_include_body: true,
+                request_max_body_bytes: Some(request_max_body_bytes),
+                ..ProxyRequestDecision::default()
+            });
+        }
+
         // Enforce auth/accounts hooks strictly LAST regardless of any other plugin's `order`
         // so no non-auth plugin can ever observe or modify an injected login.
         let mut ordered_bindings: Vec<(ResolvedExtensionBinding, bool)> =
@@ -1871,6 +2323,24 @@ impl PluginRuntime {
         ordered_bindings.extend(auth_bindings);
 
         let mut current_params = params;
+        // Keep body bytes outside `current_params` so non-opting hooks and `accounts.provider`
+        // never receive or serialize the request body.
+        let mut current_body_b64 = current_params
+            .as_object_mut()
+            .and_then(|obj| obj.remove("bodyBase64"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let mut current_content_encoding = current_params
+            .as_object_mut()
+            .and_then(|obj| obj.remove("contentEncoding"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let body_omitted_reason = current_params
+            .as_object_mut()
+            .and_then(|obj| obj.remove("bodyOmittedReason"))
+            .and_then(|v| v.as_str().map(str::to_owned));
+        if let Some(obj) = current_params.as_object_mut() {
+            obj.remove("bodyIncluded");
+        }
+
         let exchange_id = current_params
             .get("exchangeId")
             .and_then(Value::as_str)
@@ -1880,11 +2350,85 @@ impl PluginRuntime {
             inspect_response,
             request_fail_closed,
             response_fail_closed,
+            request_include_body,
+            request_max_body_bytes: request_include_body.then_some(request_max_body_bytes),
             ..ProxyRequestDecision::default()
         };
 
         for (binding, is_auth_hook) in ordered_bindings {
-            let val = match self.invoke_binding(&binding, &current_params).await {
+            // On upstream auth retries (`retryAttempt > 0`), the request body was already
+            // inspected and finalized on attempt 0; skip `includeBody` hooks so retries only
+            // re-evaluate header/auth hooks without breaking fail-closed body hooks.
+            if retry_attempt > 0 && binding.binding.include_body {
+                continue;
+            }
+            let wants_body = !is_auth_hook && binding.binding.include_body;
+            let binding_max_body_bytes = binding
+                .binding
+                .max_body_bytes
+                .unwrap_or(DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES)
+                .clamp(1, HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES);
+            let current_body_exceeds_binding_cap = current_body_b64
+                .as_deref()
+                .is_some_and(|encoded| decoded_base64_byte_len(encoded) > binding_max_body_bytes);
+            if wants_body
+                && (body_omitted_reason.as_deref() == Some("too_large")
+                    || current_body_exceeds_binding_cap)
+            {
+                if binding.binding.fail_mode == PluginFailMode::Closed {
+                    let reason = format!(
+                        "request body exceeds maxBodyBytes for plugin '{}'",
+                        binding.plugin_id
+                    );
+                    tracing::info!(
+                        target: nexus_common::STRUCTURED_EVENT_TARGET,
+                        event = "proxy.hook.stop",
+                        plugin_id = %binding.plugin_id,
+                        exchange_id = %exchange_id,
+                        status = 413u16,
+                        reason = %reason,
+                        "fail-closed body hook refused oversized request body"
+                    );
+                    decision.allow = false;
+                    decision.actor = Some(binding.plugin_id.clone());
+                    decision.status = Some(413);
+                    decision.reason = Some(reason.clone());
+                    decision.hook_changes.push(ProxyHookChange {
+                        plugin_id: binding.plugin_id.clone(),
+                        action: "stopped".to_string(),
+                        reason: Some(reason),
+                        body_changed: false,
+                        headers_changed: false,
+                        upstream_changed: false,
+                    });
+                    return Ok(decision);
+                }
+                tracing::warn!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "proxy.hook.body_too_large.open",
+                    plugin_id = %binding.plugin_id,
+                    exchange_id = %exchange_id,
+                    "request body exceeded maxBodyBytes; skipping fail-open body hook"
+                );
+                continue;
+            }
+
+            let invoke_params = if wants_body {
+                let mut with_body = current_params.clone();
+                if let Some(obj) = with_body.as_object_mut() {
+                    if let Some(ref encoded) = current_body_b64 {
+                        obj.insert("bodyBase64".to_string(), Value::String(encoded.clone()));
+                    }
+                    if let Some(ref enc) = current_content_encoding {
+                        obj.insert("contentEncoding".to_string(), Value::String(enc.clone()));
+                    }
+                }
+                with_body
+            } else {
+                current_params.clone()
+            };
+
+            let val = match self.invoke_binding(&binding, &invoke_params).await {
                 Ok(Value::Null) => continue,
                 Ok(v) => v,
                 Err(err) => {
@@ -1958,6 +2502,49 @@ impl PluginRuntime {
                 None => None,
             };
 
+            if step.replace_body_base64.is_some()
+                || step.replace_content_encoding.is_some()
+                || step.clear_content_encoding
+            {
+                if is_auth_hook || !wants_body {
+                    Self::handle_dispatch_error(
+                        &binding,
+                        "plugin attempted to replace request body without includeBody opt-in or as accounts.provider".into(),
+                    )?;
+                    continue;
+                }
+            }
+
+            let validated_body_b64 = match step.replace_body_base64.as_deref() {
+                Some(encoded) => {
+                    use base64::Engine as _;
+                    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+                        Ok(decoded) if decoded.len() <= HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES => {
+                            Some(encoded.to_owned())
+                        }
+                        Ok(decoded) => {
+                            Self::handle_dispatch_error(
+                                &binding,
+                                format!(
+                                    "replacement request body ({} bytes) exceeds hard cap ({} bytes)",
+                                    decoded.len(),
+                                    HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES
+                                ),
+                            )?;
+                            continue;
+                        }
+                        Err(err) => {
+                            Self::handle_dispatch_error(
+                                &binding,
+                                format!("invalid proxy.request replaceBodyBase64: {err}"),
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+
             if step.account_ref.is_some() {
                 decision.account_ref = step.account_ref;
             }
@@ -2006,7 +2593,12 @@ impl PluginRuntime {
                 }
             }
             if is_auth_hook {
-                for key in step.headers.keys().chain(step.headers_set.keys()) {
+                for key in step
+                    .headers
+                    .keys()
+                    .chain(step.headers_set.keys())
+                    .chain(step.headers_append.keys())
+                {
                     let lower = key.trim().to_ascii_lowercase();
                     if !lower.is_empty()
                         && !decision
@@ -2036,7 +2628,15 @@ impl PluginRuntime {
                 decision.actor = Some(binding.plugin_id.clone());
                 decision.status = step.status;
                 decision.body = step.body;
-                decision.reason = reason;
+                decision.reason = reason.clone();
+                decision.hook_changes.push(ProxyHookChange {
+                    plugin_id: binding.plugin_id.clone(),
+                    action: "stopped".to_string(),
+                    reason,
+                    body_changed: false,
+                    headers_changed: false,
+                    upstream_changed: false,
+                });
                 return Ok(decision);
             }
 
@@ -2055,11 +2655,12 @@ impl PluginRuntime {
             }
             let headers_set_count = effective_set.len() + step.headers_append.len();
             let headers_unset_count = step.headers_unset.len();
-            let step_modified = !step.headers.is_empty()
+            let headers_changed = !step.headers.is_empty()
                 || !step.headers_set.is_empty()
                 || !step.headers_append.is_empty()
-                || !step.headers_unset.is_empty()
-                || upstream_changed;
+                || !step.headers_unset.is_empty();
+            let body_changed = validated_body_b64.is_some();
+            let step_modified = headers_changed || upstream_changed || body_changed;
 
             // Merge unset -> set -> append into `decision` cleanly across plugins.
             for name in &step.headers_unset {
@@ -2105,6 +2706,27 @@ impl PluginRuntime {
                 }
             }
 
+            if let Some(new_b64) = validated_body_b64 {
+                current_body_b64 = Some(new_b64.clone());
+                decision.replace_body_base64 = Some(new_b64);
+                if let Some(enc) = step.replace_content_encoding {
+                    let trimmed = enc.trim().to_owned();
+                    if trimmed.is_empty() {
+                        decision.replace_content_encoding = None;
+                        decision.clear_content_encoding = true;
+                        current_content_encoding = None;
+                    } else {
+                        decision.replace_content_encoding = Some(trimmed.clone());
+                        decision.clear_content_encoding = false;
+                        current_content_encoding = Some(trimmed);
+                    }
+                } else if step.clear_content_encoding || current_content_encoding.is_some() {
+                    decision.replace_content_encoding = None;
+                    decision.clear_content_encoding = true;
+                    current_content_encoding = None;
+                }
+            }
+
             // Never expose injected login headers from auth hooks back into `current_params`
             // so no subsequent hook can observe or modify credentials.
             if !is_auth_hook {
@@ -2138,10 +2760,21 @@ impl PluginRuntime {
                     headers_set_count = headers_set_count,
                     headers_unset_count = headers_unset_count,
                     upstream_changed = upstream_changed,
+                    body_changed = body_changed,
                     "proxy.request hook modified request"
                 );
                 decision.modified = true;
                 decision.actor = Some(binding.plugin_id.clone());
+                if !is_auth_hook {
+                    decision.hook_changes.push(ProxyHookChange {
+                        plugin_id: binding.plugin_id.clone(),
+                        action: "modified".to_string(),
+                        reason: step.reason,
+                        body_changed,
+                        headers_changed,
+                        upstream_changed,
+                    });
+                }
             }
         }
         Ok(decision)
@@ -3052,7 +3685,15 @@ mod worker_restart_tests {
         ) -> Result<(Value, WorkerRpcTiming), String> {
             let mut timing = WorkerRpcTiming::default();
             self.call_worker(
-                binding, nexus_home, db_token, request_id, trace_id, request_line, timeout, &mut timing,
+                binding,
+                nexus_home,
+                db_token,
+                request_id,
+                trace_id,
+                request_line,
+                timeout,
+                MAX_PLUGIN_RPC_RESPONSE_BYTES,
+                &mut timing,
             )
             .await
             .map(|value| (value, timing))
@@ -3091,6 +3732,8 @@ mod worker_restart_tests {
                 timeout_ms: 5_000,
                 fail_mode: crate::cli::plugin_registry::PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             effective_timeout_ms: 5_000,
         };
@@ -3141,6 +3784,8 @@ mod worker_restart_tests {
                 timeout_ms: ceiling,
                 fail_mode: crate::cli::plugin_registry::PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             effective_timeout_ms: ceiling,
         };
@@ -3188,6 +3833,8 @@ mod worker_restart_tests {
                 timeout_ms: 5_000,
                 fail_mode: crate::cli::plugin_registry::PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             effective_timeout_ms: 5_000,
         };
@@ -3447,6 +4094,8 @@ mod proxy_request_chain_tests {
                 timeout_ms,
                 fail_mode,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             }],
             hooks: Vec::new(),
             lifecycle_states: Vec::new(),
@@ -4065,6 +4714,8 @@ mod proxy_response_chain_tests {
                 timeout_ms,
                 fail_mode,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             }],
             hooks: Vec::new(),
             lifecycle_states: Vec::new(),

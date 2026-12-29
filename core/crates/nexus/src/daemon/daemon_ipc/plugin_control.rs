@@ -1079,8 +1079,51 @@ pub(super) async fn handle_query(
                     }
                 }
             }
+            let step_session_id = eval_session_id.clone();
+            let step_exchange_id = eval_params
+                .get("exchangeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let step_helper_id = eval_params
+                .pointer("/binding/labels/helperId")
+                .or_else(|| eval_params.pointer("/binding/helperId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let step_turn_id = eval_params
+                .pointer("/binding/labels/turnId")
+                .or_else(|| eval_params.pointer("/binding/turnId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let step_parent_turn_id = eval_params
+                .pointer("/binding/labels/parentTurnId")
+                .or_else(|| eval_params.pointer("/binding/parentTurnId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let step_headers: Vec<(String, String)> = eval_params
+                .get("headers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let items = pair.as_array()?;
+                            Some((
+                                items.first()?.as_str()?.to_owned(),
+                                items.get(1)?.as_str()?.to_owned(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             match state.plugin_runtime.dispatch_proxy_request(eval_params).await {
-                Ok(decision) => {
+                Ok(mut decision) => {
                     if let Some(ref sid) = eval_session_id {
                         if decision.login_handle.is_some() || decision.login_name.is_some() {
                             crate::daemon::proxy_control::events::update_runtime_account_login_from_proxy(
@@ -1091,6 +1134,39 @@ pub(super) async fn handle_query(
                                 decision.login_name.as_deref(),
                             )
                             .await;
+                        }
+                    }
+                    if !decision.need_body {
+                        if let (Some(sid), Some(ex_id)) =
+                            (step_session_id.as_deref(), step_exchange_id.as_deref())
+                        {
+                            decision.step = match tokio::time::timeout(
+                                std::time::Duration::from_millis(200),
+                                crate::daemon::proxy_control::raw_stream::allocate_proxy_exchange_step(
+                                    state,
+                                    sid,
+                                    step_helper_id,
+                                    step_turn_id,
+                                    step_parent_turn_id,
+                                    ex_id,
+                                    &step_headers,
+                                    nexus_common::now(),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(step) => step,
+                                Err(_) => {
+                                    tracing::warn!(
+                                        target: nexus_common::STRUCTURED_EVENT_TARGET,
+                                        event = "proxy.step_allocate.timeout",
+                                        session_id = %sid,
+                                        exchange_id = %ex_id,
+                                        "timed out allocating proxy exchange step within 200ms budget; proceeding without pre-stamped step"
+                                    );
+                                    None
+                                }
+                            };
                         }
                     }
                     match serde_json::to_value(decision) {

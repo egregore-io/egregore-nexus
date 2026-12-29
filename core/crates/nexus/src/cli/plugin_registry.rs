@@ -299,6 +299,11 @@ fn default_extension_order() -> i32 {
     100
 }
 
+/// Default request-body buffer limit for opting `proxy.request` hooks (8 MiB).
+pub const DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Hard ceiling on request-body buffering for `proxy.request` hooks (16 MiB).
+pub const HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginExtensionPointBinding {
@@ -313,6 +318,12 @@ pub struct PluginExtensionPointBinding {
     pub fail_mode: PluginFailMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_prefix: Option<String>,
+    /// Opt-in flag allowing a `proxy.request` hook to inspect or replace the request body.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_body: bool,
+    /// Optional per-binding body buffer ceiling in bytes (default 8 MiB, hard cap 16 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_body_bytes: Option<usize>,
 }
 
 /// One hook a plugin listens to. Hooks stand in a list of their own, outside `provides`, and the
@@ -1133,6 +1144,30 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), ContractError>
             if !nexus_store::retention::is_safe_sql_ident(tp) {
                 return Err(err_invalid(format!(
                     "invalid mcp.tools toolPrefix '{tp}'"
+                )));
+            }
+        }
+        if binding.include_body || binding.max_body_bytes.is_some() {
+            if binding.point != ExtensionPointKind::ProxyRequest {
+                return Err(err_invalid(format!(
+                    "includeBody and maxBodyBytes are only valid on 'proxy.request' bindings, not '{}'",
+                    binding.point.as_str()
+                )));
+            }
+            if manifest
+                .capabilities
+                .iter()
+                .any(|cap| cap == ACCOUNTS_PROVIDER_CAPABILITY)
+            {
+                return Err(err_invalid(
+                    "accounts.provider plugins must not request or mutate proxy request bodies",
+                ));
+            }
+        }
+        if let Some(limit) = binding.max_body_bytes {
+            if limit == 0 || limit > HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES {
+                return Err(err_invalid(format!(
+                    "proxy.request maxBodyBytes ({limit}) must be between 1 and {HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES}"
                 )));
             }
         }

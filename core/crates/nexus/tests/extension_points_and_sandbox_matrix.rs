@@ -316,6 +316,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 200,
                 fail_mode: PluginFailMode::Open,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::AuthClaims,
@@ -325,6 +327,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 150,
                 fail_mode: PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::SessionCredentials,
@@ -334,6 +338,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 1500,
                 fail_mode: PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::ProxyRequest,
@@ -343,6 +349,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 100,
                 fail_mode: PluginFailMode::Closed,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::SessionContext,
@@ -352,6 +360,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 500,
                 fail_mode: PluginFailMode::Open,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::LifecycleTransition,
@@ -361,6 +371,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 250,
                 fail_mode: PluginFailMode::Open,
                 tool_prefix: None,
+                include_body: false,
+                max_body_bytes: None,
             },
             PluginExtensionPointBinding {
                 point: ExtensionPointKind::McpTools,
@@ -370,6 +382,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                 timeout_ms: 2000,
                 fail_mode: PluginFailMode::Open,
                 tool_prefix: Some("demo__".into()),
+                include_body: false,
+                max_body_bytes: None,
             },
         ],
         hooks: vec![],
@@ -413,6 +427,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
             timeout_ms: 500,
             fail_mode: PluginFailMode::Open,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         }],
         hooks: vec![],
         lifecycle_states: vec![],

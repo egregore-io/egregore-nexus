@@ -199,9 +199,9 @@ struct DaemonIpcWireRequest {
     key_proof: Option<SessionKeyProof>,
 }
 
-/// Maximum encoded local IPC frame. Large transcripts are paginated domain responses; one caller
-/// cannot turn the daemon socket into an unbounded allocation.
-pub const MAX_DAEMON_IPC_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// Maximum encoded local IPC frame. Accommodates a 16 MiB raw request body
+/// encoded as base64 (~21.3 MiB) plus envelope metadata for opting `proxy.request` hooks.
+pub const MAX_DAEMON_IPC_FRAME_LEN: usize = 24 * 1024 * 1024;
 const MAX_PENDING_SESSION_PROMPTS: i64 = 100;
 const ENDPOINT_MANIFEST: &str = "daemon-ipc-endpoint.json";
 const OPERATOR_SECRET_PREFIX: &str = "nx_op_";

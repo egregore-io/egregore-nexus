@@ -103,6 +103,8 @@ fn build_accounts_plugin_pkg(
             timeout_ms: 1000,
             fail_mode: PluginFailMode::Closed,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         }],
         hooks: vec![],
         lifecycle_states: vec![],

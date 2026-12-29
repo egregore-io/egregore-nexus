@@ -2336,6 +2336,8 @@ async fn run_supervisor_loop(
         let response_hooks_fail_closed = state.plugin_runtime.has_fail_closed_bindings(
             crate::cli::plugin_registry::ExtensionPointKind::ProxyResponse,
         );
+        let (request_hooks_include_body, request_hooks_max_body_bytes) =
+            state.plugin_runtime.request_body_hook_policy();
         cmd.env(
             "NEXUS_PROXY_REQUEST_HOOKS_FAIL_CLOSED",
             if request_hooks_fail_closed { "1" } else { "0" },
@@ -2343,6 +2345,14 @@ async fn run_supervisor_loop(
         cmd.env(
             "NEXUS_PROXY_RESPONSE_HOOKS_FAIL_CLOSED",
             if response_hooks_fail_closed { "1" } else { "0" },
+        );
+        cmd.env(
+            "NEXUS_PROXY_REQUEST_HOOKS_INCLUDE_BODY",
+            if request_hooks_include_body { "1" } else { "0" },
+        );
+        cmd.env(
+            "NEXUS_PROXY_REQUEST_HOOKS_MAX_BODY_BYTES",
+            request_hooks_max_body_bytes.to_string(),
         );
 
         let mut child = match cmd.spawn() {
