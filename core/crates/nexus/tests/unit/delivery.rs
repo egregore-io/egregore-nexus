@@ -5901,3 +5901,213 @@ async fn nothing_is_typed_behind_the_rest_of_a_message_that_was_cleared_halfway(
         );
     }
 }
+
+#[tokio::test]
+async fn first_enter_waits_paste_settle_after_delayed_paint() {
+    let rig = make_rig(OnEnter::Accept, false, &[]).await;
+    let painted_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let first_enter_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let painted_clone = painted_at.clone();
+    let fake_paste = rig.fake.clone();
+    *rig.fake.on_paste.lock().unwrap() = Some(Box::new(move || {
+        fake_paste.show(|s| s.composer.clear());
+        std::thread::sleep(Duration::from_millis(120));
+        fake_paste.show(|s| s.composer = "delayed paste".into());
+        *painted_clone.lock().unwrap() = Some(Instant::now());
+    }));
+    let enter_clone = first_enter_at.clone();
+    *rig.fake.on_enter.lock().unwrap() = OnEnter::Accept;
+    let timing = DeliveryTiming {
+        paste_settle: Duration::from_millis(120),
+        paste_visible: Duration::from_secs(2),
+        ..fast()
+    };
+    let screen = rig.screen.clone();
+    let watcher = tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if enter_clone.lock().unwrap().is_none() && screen.contents().contains("delayed paste")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let start = Instant::now();
+    assert_eq!(
+        deliver(&rig, "delayed paste", timing).await,
+        Ok(Delivered::Accepted)
+    );
+    let done = Instant::now();
+    watcher.abort();
+    // Total elapsed must cover both the 120ms delayed paint AND the 120ms post-paint settle.
+    assert!(
+        done.duration_since(start) >= Duration::from_millis(200),
+        "Enter fired too early after delayed paint: {:?}",
+        done.duration_since(start)
+    );
+    assert!(painted_at.lock().unwrap().is_some());
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes, s.enters)), (1, 1));
+}
+
+#[tokio::test]
+async fn clear_composer_sends_ctrl_e_and_delete_for_stubborn_collapsed_chip() {
+    #[derive(Default)]
+    struct ChipState {
+        cleared: bool,
+        saw_ctrl_a: bool,
+        saw_ctrl_e: bool,
+        saw_delete: bool,
+    }
+    struct ChipFake {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        state: Arc<Mutex<ChipState>>,
+        accepted: Arc<AtomicBool>,
+    }
+    impl ChipFake {
+        fn paint(&self) {
+            let text = if self.state.lock().unwrap().cleared {
+                ""
+            } else {
+                "[Pasted text #1 +12 lines]"
+            };
+            let body = if text.is_empty() {
+                String::new()
+            } else {
+                format!("\u{a0}{text}")
+            };
+            let frame = format!(
+                "\x1b[2J\x1b[H● ready\r\n\r\n{RULE}\r\n❯{body}\r\n{RULE}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\x1b[4;3H"
+            );
+            let _ = self.output.send(frame.into_bytes());
+        }
+    }
+    impl nexus_pty::TerminalWriter for ChipFake {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            match bytes {
+                b"\x01" => st.saw_ctrl_a = true,
+                b"\x05" => st.saw_ctrl_e = true,
+                b"\x1b[3~" => {
+                    st.saw_delete = true;
+                    if st.saw_ctrl_e {
+                        st.cleared = true;
+                    }
+                }
+                b"\r" => self.accepted.store(true, Ordering::SeqCst),
+                _ if bytes.starts_with(b"\x1b[200~") => {
+                    st.cleared = false;
+                }
+                _ => {}
+            }
+            drop(st);
+            self.paint();
+            Ok(())
+        }
+    }
+    struct ChipBackend(Arc<ChipFake>);
+    impl TerminalBackend for ChipBackend {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.0.output.subscribe(),
+                writer: self.0.clone(),
+            }
+        }
+        fn resize(&self, _: u16, _: u16) -> Result<(), String> {
+            self.0.paint();
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((120, 38))
+        }
+    }
+    struct ChipOwner(FixtureOwner, Mutex<crate::daemon::unsubmitted_paste::UnsubmittedPasteTracker>);
+    impl HeadedTurnState for ChipOwner {
+        fn raw_write_lane(&self) -> &Mutex<()> {
+            self.0.raw_write_lane()
+        }
+        fn is_current(&self) -> bool {
+            true
+        }
+        fn has_open_turn(&self) -> bool {
+            false
+        }
+        fn submission_snapshot(&self) -> u64 {
+            0
+        }
+        fn record_unsubmitted_paste(&self, written: &str, key_seq: u64, late: bool) {
+            self.1.lock().unwrap().record(written, key_seq, late);
+        }
+        fn mark_unsubmitted_paste_painted(&self, written: &str, key_seq: u64) {
+            self.1.lock().unwrap().mark_painted(written, key_seq);
+        }
+        fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
+            self.1.lock().unwrap().mark_clearing(key_seq);
+        }
+        fn retire_unsubmitted_paste_if_painted(&self, key_seq: u64) {
+            self.1.lock().unwrap().retire_if_painted(key_seq);
+        }
+        fn retire_unsubmitted_paste_if_painted_and_matches(&self, written: &str, key_seq: u64) {
+            self.1
+                .lock()
+                .unwrap()
+                .retire_if_painted_and_matches(written, key_seq);
+        }
+        fn retire_unsubmitted_paste_on_accepted(&self, written: &str) {
+            self.1.lock().unwrap().retire_on_accepted(written);
+        }
+        fn unsubmitted_paste_at_key_seq(&self, key_seq: u64) -> Option<(String, bool)> {
+            self.1.lock().unwrap().at_key_seq(key_seq)
+        }
+        fn match_unsubmitted_placeholder(&self, key_seq: u64) -> Option<String> {
+            self.1.lock().unwrap().match_placeholder(key_seq)
+        }
+    }
+
+    let (output, _keep) = tokio::sync::broadcast::channel(64);
+    let accepted = Arc::new(AtomicBool::new(false));
+    let chip_state = Arc::new(Mutex::new(ChipState::default()));
+    let fake = Arc::new(ChipFake {
+        output,
+        state: chip_state.clone(),
+        accepted: accepted.clone(),
+    });
+    let screen = ScreenModelBackend::wrap(Arc::new(ChipBackend(fake.clone())));
+    fake.paint();
+    for _ in 0..200 {
+        if screen.contents().contains("[Pasted text #1 +12 lines]") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut tracker = crate::daemon::unsubmitted_paste::UnsubmittedPasteTracker::default();
+    tracker.record("original collapsed paste", screen.key_seq(), false);
+    let owner = ChipOwner(FixtureOwner::default(), Mutex::new(tracker));
+    let accepted_flag = accepted.clone();
+    let res = deliver_headed_prompt(
+        &DeliveryTarget {
+            input: &AliveInput,
+            terminal: &screen,
+            owner: &owner,
+            strategy: TuiSubmitStrategy::Claude,
+            append_trailing_newline: true,
+            label: "chip-fixture",
+            yields_to_operator: true,
+        },
+        "new message",
+        &DeliveryEvidence {
+            accepted: &|| accepted_flag.load(Ordering::SeqCst),
+            native_queue: false,
+            receipt_kind: nexus_common::input_receipt::InputReceiptKind::exact_prompt(),
+        },
+        fast(),
+    )
+    .await;
+    assert_eq!(res, Ok(Delivered::Accepted));
+    let st = chip_state.lock().unwrap();
+    assert!(st.saw_ctrl_a);
+    assert!(st.saw_ctrl_e);
+    assert!(st.saw_delete);
+}

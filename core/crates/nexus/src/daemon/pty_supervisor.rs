@@ -5675,7 +5675,7 @@ struct AntigravityNativeHarness {
     terminal: Option<Arc<ScreenModelBackend>>,
 }
 
-const ANTIGRAVITY_RAW_PASTE_SETTLE: Duration = Duration::from_millis(50);
+const ANTIGRAVITY_RAW_PASTE_SETTLE: Duration = Duration::from_millis(150);
 
 /// Raw-PTY Antigravity input waiting on the `> ` + `────────` composer box, preserving active
 /// human drafts, submitting via verified bracketed paste + CR, and interrupting via Escape.
