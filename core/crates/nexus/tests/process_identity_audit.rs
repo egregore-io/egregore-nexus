@@ -1068,7 +1068,10 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
     let timer = find_unit("demo-timer.service");
     let watch = find_unit("demo-watch.service");
     assert_eq!(relay["registrationMode"], "auto");
-    assert_eq!(relay["hasSignedMint"], true);
+    assert_eq!(
+        relay["hasSignedMint"], false,
+        "a session already bound to a_demo_relay keeps its owner and auto-registration must not hijack its session mint"
+    );
     assert_eq!(relay["contentChanged"], false);
     assert_eq!(timer["registrationMode"], "auto");
     assert_eq!(timer["hasSignedMint"], true);

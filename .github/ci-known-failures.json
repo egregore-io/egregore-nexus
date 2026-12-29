@@ -249,10 +249,6 @@
       "status": "fail",
       "reason": "Same on 0.3.7: asserts JSON without createdAt."
     },
-    "gateway_transport_secret_cli::shipped_cli_mutates_live_headless_gateway_secrets_via_stdin_only": {
-      "status": "fail",
-      "reason": "Same on 0.3.7: requires gateway node_modules (tsx)."
-    },
     "harness_registry_contract::opencode_and_hermes_expose_honest_hook_capabilities_across_modes": {
       "status": "fail",
       "reason": "Same on 0.3.7."
@@ -389,7 +385,7 @@
       "status": "fail",
       "reason": "Same on 0.3.7: expects old .nexus/agents fallback cwd."
     },
-    "non_default_home_systemd_isolation::non_default_home_refuses_service_install_and_uninstall_for_default_units": {
+    "non_default_home_systemd_isolation::non_default_nexus_home_refuses_service_install_and_uninstall_for_default_units": {
       "status": "fail",
       "reason": "Same on 0.3.7: expects removed nexus mcp-hub install subcommand."
     },
@@ -412,10 +408,6 @@
     "opencode_plugin_bridge::plugin_events_emit_agent_updates": {
       "status": "fail",
       "reason": "Same on 0.3.7: extra itemId field in AgentUpdate."
-    },
-    "proxy_parent_permissions::unix_tests::diagnose_catches_0775_ancestor_symlink_and_non_private_leaf_and_allows_sticky_0755": {
-      "status": "fail",
-      "reason": "Same on 0.3.7."
     },
     "setup_screen_protocol::codex_account_updated_does_not_clear_setup_hold_until_genuine_readiness_wakes_once": {
       "status": "fail",

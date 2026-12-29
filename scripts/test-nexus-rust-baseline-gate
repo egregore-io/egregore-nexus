@@ -119,7 +119,7 @@ test gamma_bad ... FAILED
     fail_n = sum(v["status"] == "fail" for v in loaded.values())
     to_n = sum(v["status"] == "timeout" for v in loaded.values())
     assert to_n == 3, f"expected 3 known hanging tests, got {to_n}"
-    assert fail_n == 117, f"expected 117 known failing tests, got {fail_n}"
+    assert fail_n == 115, f"expected 115 known failing tests, got {fail_n}"
 
     print("test-nexus-rust-baseline-gate: PASS")
     return 0
