@@ -2265,7 +2265,23 @@ async fn claude_headed_model_change_waits_out_a_turn_that_a_bus_message_joined()
     while terminal.contents().contains("esc to interrupt") {
         tokio::task::yield_now().await;
     }
-    let not_sent = switch_fact(&harness, "notSent").await;
+    let not_sent = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
+            if switch["notSent"].is_object() {
+                return switch["notSent"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let switch = completion.switch_state().2;
+        panic!(
+            "model switch never reported notSent; switch={switch}; screen={:?}",
+            terminal.contents()
+        )
+    });
     assert_eq!(not_sent["stageGuard"], "native_turn_ambiguous");
     completion.invalidate();
 }
