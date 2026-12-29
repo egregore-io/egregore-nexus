@@ -914,7 +914,7 @@ async fn live_broker_operator_query_passes_strict_local_operator_for_plugin_tool
 }
 
 #[test]
-fn build_cli_caller_json_never_spoofs_operator_or_trusts_nexus_tier() {
+fn build_cli_caller_json_never_spoofs_operator_or_serializes_key_file() {
     use nexus_mcp_hub::live_broker::build_cli_caller_json;
 
     // 1. No agent env -> human local-operator caller.
@@ -944,24 +944,24 @@ fn build_cli_caller_json_never_spoofs_operator_or_trusts_nexus_tier() {
     assert_eq!(agent["project"], json!("nexus"));
     assert_ne!(agent["sessionId"], json!("local-operator"));
 
-    // 3. Agent with NEXUS_SESSION_KEY_FILE reads trimmed credential and ignores NEXUS_TIER.
+    // 3. NEXUS_SESSION_KEY_FILE alone (without NEXUS_CLIENT_KEY) MUST fail closed and never be
+    //    serialized as caller data.
     let tmp = tempfile::Builder::new()
         .prefix("hb-key-")
         .tempdir_in("/tmp")
         .unwrap();
+    let seed = [0x42u8; 32];
+    let seed_hex = hex::encode(seed);
     let key_file = tmp.path().join("session.key");
-    std::fs::write(&key_file, "ck_from_file\n").unwrap();
+    std::fs::write(&key_file, format!("{seed_hex}\n")).unwrap();
     let key_file_str = key_file.to_string_lossy().to_string();
-    let from_file = build_cli_caller_json(|k| match k {
+    let err = build_cli_caller_json(|k| match k {
         "NEXUS_SESSION_KEY_FILE" => Some(key_file_str.clone()),
         "NEXUS_TIER" => Some("admin".into()),
         _ => None,
     })
-    .expect("key-file caller");
-    assert_eq!(from_file["kind"], json!("agent"));
-    assert_eq!(from_file["tier"], json!("agent"));
-    assert_eq!(from_file["clientKey"], json!("ck_from_file"));
-    assert_eq!(from_file["project"], json!("default"));
+    .expect_err("key file alone must never become clientKey");
+    assert!(err.to_string().contains("NEXUS_CLIENT_KEY"));
 
     // 4. Agent env without credential fails closed.
     let err = build_cli_caller_json(|k| match k {
@@ -971,15 +971,160 @@ fn build_cli_caller_json_never_spoofs_operator_or_trusts_nexus_tier() {
     })
     .expect_err("missing credential must fail closed");
     assert!(err.to_string().contains("NEXUS_CLIENT_KEY"));
+}
 
-    // 5. Empty key file fails closed.
-    let empty_file = tmp.path().join("empty.key");
-    std::fs::write(&empty_file, "   \n").unwrap();
-    let empty_file_str = empty_file.to_string_lossy().to_string();
-    let err = build_cli_caller_json(|k| match k {
-        "NEXUS_SESSION_KEY_FILE" => Some(empty_file_str.clone()),
+#[tokio::test]
+async fn query_with_caller_and_key_file_signs_detached_ed25519_proof_without_leaking_seed() {
+    use ed25519_dalek::{Signature, SigningKey, Verifier};
+    use nexus_mcp_hub::live_broker::{build_cli_caller_json, LiveBrokerClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("hb-proof-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let nexus_home = tmp.path().join("home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let sock_path = nexus_home.join("daemon-ipc.sock");
+    let expected_token = "tok-proof-check";
+    let expected_boot_id = "boot-proof-123";
+    std::fs::write(
+        nexus_home.join("daemon-ipc-endpoint.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "path": sock_path.to_string_lossy(),
+            "token": expected_token,
+            "daemonBootId": expected_boot_id,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seed = [0x24u8; 32];
+    let seed_hex = hex::encode(seed);
+    let verifying_key = SigningKey::from_bytes(&seed).verifying_key();
+    let key_file = tmp.path().join("s_admin.key");
+    std::fs::write(&key_file, format!("{seed_hex}\n")).unwrap();
+
+    let listener = UnixListener::bind(&sock_path).expect("bind daemon-ipc.sock");
+    let captured: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let cap_clone = Arc::clone(&captured);
+    let srv = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await.unwrap();
+        let len = u32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).await.unwrap();
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        *cap_clone.lock().unwrap() = Some(req.clone());
+        let resp = serde_json::to_vec(&json!({
+            "version": 1,
+            "requestId": req["requestId"],
+            "result": { "ok": true }
+        }))
+        .unwrap();
+        stream.write_all(&(resp.len() as u32).to_be_bytes()).await.unwrap();
+        stream.write_all(&resp).await.unwrap();
+    });
+
+    let caller = build_cli_caller_json(|k| match k {
+        "NEXUS_CLIENT_KEY" => Some("ck_admin_proof".into()),
+        "NEXUS_AGENT_ID" => Some("a_admin".into()),
+        "NEXUS_SESSION_ID" => Some("s_admin".into()),
+        "NEXUS_NAME" => Some("alpha".into()),
+        "NEXUS_TIER" => Some("admin".into()),
         _ => None,
     })
-    .expect_err("empty key file must fail closed");
-    assert!(err.to_string().contains("empty"));
+    .unwrap();
+    let res = LiveBrokerClient::query_with_caller_and_key_file(
+        &nexus_home,
+        caller,
+        Some(&key_file),
+        "plugin.mcp.grants",
+        json!({}),
+    )
+    .await
+    .expect("signed proof call succeeds");
+    assert_eq!(res["ok"], json!(true));
+    srv.await.unwrap();
+
+    let req = captured.lock().unwrap().clone().expect("captured request");
+    let raw = serde_json::to_string(&req).unwrap();
+    assert!(!raw.contains(&seed_hex), "private seed leaked on the wire!");
+    assert_eq!(req["caller"]["clientKey"], json!("ck_admin_proof"));
+    assert_eq!(req["caller"]["kind"], json!("agent"));
+    assert_eq!(req["caller"]["tier"], json!("agent"));
+    assert_eq!(req["token"], json!(expected_token));
+
+    let proof = req.get("keyProof").expect("missing detached keyProof");
+    let sig_b64 = proof["signature"].as_str().expect("signature str");
+    let ts_ms = proof["tsMs"].as_i64().expect("tsMs i64");
+    let request_id = req["requestId"].as_str().expect("requestId str");
+
+    // Verify with exact domain prefix from daemon/session_key_proof.rs.
+    let sig_bytes = decode_b64url_nopad(sig_b64);
+    let sig = Signature::from_slice(&sig_bytes).expect("64-byte ed25519 signature");
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"nexus-session-proof-v1\0");
+    payload.extend_from_slice(request_id.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(expected_boot_id.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(b"ck_admin_proof");
+    payload.push(0);
+    payload.extend_from_slice(ts_ms.to_string().as_bytes());
+    verifying_key
+        .verify(&payload, &sig)
+        .expect("daemon verifying key must accept keyProof");
+
+    // Malformed key file fails closed.
+    let bad_key = tmp.path().join("bad.key");
+    std::fs::write(&bad_key, "not-a-hex-seed\n").unwrap();
+    let caller2 = build_cli_caller_json(|k| match k {
+        "NEXUS_CLIENT_KEY" => Some("ck_admin_proof".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(
+        LiveBrokerClient::query_with_caller_and_key_file(
+            &nexus_home,
+            caller2,
+            Some(&bad_key),
+            "plugin.mcp.grants",
+            json!({}),
+        )
+        .await
+        .is_err(),
+        "malformed key file must fail closed"
+    );
+}
+
+fn decode_b64url_nopad(input: &str) -> Vec<u8> {
+    let val = |b: u8| -> u32 {
+        match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("invalid base64url char"),
+        }
+    };
+    let mut out = Vec::new();
+    for chunk in input.as_bytes().chunks(4) {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk.len() > 2 {
+            let c = val(chunk[2]);
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            if chunk.len() > 3 {
+                let d = val(chunk[3]);
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    out
 }

@@ -1,0 +1,338 @@
+//! Managed-session proof & attribution test for MCP grant IPC calls (under
+//! `enforce_session_key_proof = true`).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use nexus::daemon::daemon_ipc::{
+    self, PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo,
+};
+use nexus::daemon::session_key_proof::{sign_from_key_file, sign_with_seed};
+use nexus::daemon::AppState;
+use nexus_common::time::now;
+use nexus_common::Config;
+use nexus_contracts::{
+    codes, Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind, Locality,
+    McpGrantEffect, McpGrantSetRequest, RegisterRequest, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+};
+use nexus_store::Store;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+
+const TEST_IPC_TOKEN: &str = "tok-mcp-grant-proof";
+const TEST_BOOT_ID: &str = "boot-mcp-grant-proof";
+
+struct FakeProbe;
+
+impl ProcessProvenanceProbe for FakeProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(1000)
+    }
+
+    fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+        let ppid = if pid == 502 { Some(501) } else { Some(1) };
+        Ok(ProcessSnapshot {
+            pid,
+            ppid,
+            comm: Some("nexus-mcp-hub".into()),
+            cmdline: vec!["nexus-mcp-hub".into()],
+            cgroup_text: None,
+        })
+    }
+
+    fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+        Some(PathBuf::from("/usr/bin/nexus-mcp-hub"))
+    }
+
+    fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
+        Some(100)
+    }
+
+    fn process_tty(&self, _pid: u32) -> Option<ProcessTtyInfo> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
+    let tmp = tempfile::Builder::new()
+        .prefix("nx-mcp-auth-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let nexus_home = tmp.path().join("home");
+    let state_dir = nexus_home.join("mcp-hub");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default())
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+
+    // Register a local admin-tier agent and a target agent.
+    let admin = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("alpha-admin".into()),
+            harness: HarnessId::new("claude").expect("valid harness id"),
+            harness_session_id: "hs_admin".into(),
+            project: "default".into(),
+            client_key: "ck_admin_managed".into(),
+            runtime_credential: None,
+            tier: Tier::Admin,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: Some("/work/admin".into()),
+        })
+        .await
+        .unwrap();
+    let admin_agent_id = admin.agent_id.clone().expect("agent_id");
+    let target = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("beta-worker".into()),
+            harness: HarnessId::new("claude").expect("valid harness id"),
+            harness_session_id: "hs_target".into(),
+            project: "default".into(),
+            client_key: "ck_target_managed".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: Some("/work/target".into()),
+        })
+        .await
+        .unwrap();
+
+    // Mint a real ephemeral mode-0600 Ed25519 session key file and enable enforcement.
+    let key_file = state
+        .session_key_proofs
+        .mint_session_key(&nexus_home, &admin.session_id.0, "ck_admin_managed")
+        .expect("mint session key");
+    state
+        .session_key_proofs
+        .record_root_process(&admin.session_id.0, 501, Some(100));
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_session_key_proof = true;
+
+    // Spin up a minimal mock `hub.sock` capturing `actor` on `grants.set` and replying to `grants.list`.
+    let hub_sock = state_dir.join("hub.sock");
+    let listener = UnixListener::bind(&hub_sock).expect("bind hub.sock");
+    let recorded_actors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let actors_clone = Arc::clone(&recorded_actors);
+    let hub_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let actors_inner = Arc::clone(&actors_clone);
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut reader = BufReader::new(r);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    let op = req["params"]["op"].as_str().unwrap_or("");
+                    let resp = match op {
+                        "grants.list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {
+                                "revision": 1,
+                                "defaultPolicy": "allow_local",
+                                "migrationVersion": 1,
+                                "enforceDenyAll": false,
+                                "enforceDenyAllProviders": [],
+                                "updatedAt": 1,
+                                "grants": []
+                            }
+                        }),
+                        "grants.set" => {
+                            if let Some(actor) = req["params"]["payload"]["actor"].as_str() {
+                                actors_inner.lock().unwrap().push(actor.to_string());
+                            }
+                            let aid = req["params"]["payload"]["agentId"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            let tgt = req["params"]["payload"]["target"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "result": {
+                                    "revision": 2,
+                                    "changed": true,
+                                    "entry": {
+                                        "agentId": aid,
+                                        "target": tgt,
+                                        "effect": "allow",
+                                        "updatedAt": 2,
+                                        "updatedBy": req["params"]["payload"]["actor"],
+                                        "note": null
+                                    }
+                                }
+                            })
+                        }
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": { "code": -32601, "message": "unknown op" }
+                        }),
+                    };
+                    w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
+                    w.flush().await.unwrap();
+                    line.clear();
+                }
+            });
+        }
+    });
+
+    let probe = FakeProbe;
+    let ipc_caller = Some(DaemonIpcCaller {
+        name: Some("alpha-admin".into()),
+        project: "default".into(),
+        session_id: Some(admin.session_id.0.clone()),
+        agent_id: Some(admin_agent_id.0.clone()),
+        runtime_id: Some(admin.session_id.0.clone()),
+        client_key: Some("ck_admin_managed".into()),
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    });
+    let make_req = |id: &str| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: id.into(),
+        token: TEST_IPC_TOKEN.into(),
+        caller: ipc_caller.clone(),
+        call: DaemonIpcCall::Query {
+            method: "plugin.mcp.grants".into(),
+            params: json!({}),
+        },
+    };
+
+    // 1. Bare clientKey WITHOUT Ed25519 keyProof MUST be refused under enforcement.
+    let denied = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        make_req("req-no-proof"),
+        &PeerProvenance::UnixSocket {
+            pid: Some(502),
+            uid: Some(1000),
+        },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        denied.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED),
+        "bare clientKey without proof must be refused: {denied:?}"
+    );
+
+    // 2. Wrong signing key MUST be refused under enforcement.
+    let bad_proof = sign_with_seed(
+        &[0x99u8; 32],
+        "req-bad-proof",
+        TEST_BOOT_ID,
+        "ck_admin_managed",
+        now(),
+    );
+    let denied_bad = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        make_req("req-bad-proof"),
+        &PeerProvenance::UnixSocket {
+            pid: Some(502),
+            uid: Some(1000),
+        },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&bad_proof),
+    )
+    .await;
+    assert_eq!(
+        denied_bad.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED),
+        "wrong-key proof must be refused: {denied_bad:?}"
+    );
+
+    // 3. Valid detached Ed25519 proof signed from the session's .key file MUST succeed.
+    let proof = sign_from_key_file(
+        &key_file,
+        "req-with-proof",
+        TEST_BOOT_ID,
+        "ck_admin_managed",
+        now(),
+    )
+    .expect("sign proof from minted session key");
+    let allowed = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        make_req("req-with-proof"),
+        &PeerProvenance::UnixSocket {
+            pid: Some(502),
+            uid: Some(1000),
+        },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&proof),
+    )
+    .await;
+    assert!(
+        allowed.error.is_none(),
+        "valid signed session proof must succeed: {allowed:?}"
+    );
+
+    // 4. Grant mutation attributes the real admin agent (never "operator:...").
+    let mutation = state
+        .mcp_hub_set_grant(
+            &Caller {
+                agent_id: Some(admin_agent_id.clone()),
+                session: admin.session_id.clone(),
+                name: "alpha-admin".into(),
+                project: "default".into(),
+                tier: Tier::Admin,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            },
+            McpGrantSetRequest {
+                agent: target.agent_id.clone().unwrap().0,
+                target: "demo".into(),
+                note: None,
+                expected_revision: None,
+            },
+            McpGrantEffect::Allow,
+        )
+        .await
+        .expect("admin agent grant succeeds");
+    assert!(mutation.changed);
+    let actors = recorded_actors.lock().unwrap().clone();
+    assert_eq!(
+        actors,
+        vec![format!("agent:default:alpha-admin:{}", admin_agent_id.0)],
+        "MCP grant audit actor must identify the admin agent, never operator"
+    );
+
+    hub_task.abort();
+}
