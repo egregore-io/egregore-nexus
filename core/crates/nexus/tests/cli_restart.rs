@@ -229,12 +229,12 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
     let _ = slow_child.wait();
     assert!(!slow_ready, "barrier must abort teardown while CLI is still alive");
 
-    // Failed command intent MUST return false (never tear down after failed request).
+    // Errored command intent (`status = 'error'`) MUST return false (never tear down after failure).
     state
         .store
         .identity_conn()
         .execute(
-            "UPDATE command_intents SET status = 'failed' WHERE command_id = 'cmd_self_restart'",
+            "UPDATE command_intents SET status = 'error' WHERE command_id = 'cmd_self_restart'",
             (),
         )
         .await
@@ -248,7 +248,19 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
         Duration::from_millis(120),
     )
     .await;
-    assert!(!failed_ready, "barrier must abort teardown when command failed");
+    assert!(!failed_ready, "barrier must abort teardown when command errored");
+
+    // Missing expected command intent MUST return false (never treat absent row as done).
+    let missing_ready = wait_for_detached_restart_barrier_with_timeouts(
+        &state,
+        "cmd_does_not_exist",
+        &target.session_id,
+        None,
+        Duration::from_millis(200),
+        Duration::from_millis(120),
+    )
+    .await;
+    assert!(!missing_ready, "barrier must abort teardown when expected intent is missing");
 }
 
 #[tokio::test]
@@ -576,6 +588,55 @@ async fn restart_fence_prevents_dlq_during_transient_runtime_stop() {
         "DLQ sweep must revalidate is_restarting under the write lock"
     );
     assert_eq!(repo.get("p_during_restart").await.unwrap().unwrap().status, "pending");
+
+    // Deterministic interleaving: hold `lock_identity_write()` while `dead_letter_..._if` scans
+    // `active = 0` with `is_restarting == false`, then flip `active = 1` under that same lock
+    // before releasing it -> the atomic `EXISTS (... active = 0)` predicate MUST affect 0 rows
+    // and leave `p_during_restart` pending.
+    let lock_guard = state.store.lock_identity_write().await;
+    let store_for_sweep = state.store.clone();
+    let sweep_task = tokio::spawn(async move {
+        CommandIntents::new(&store_for_sweep)
+            .dead_letter_undeliverable_prompt_steers_if(
+                now_ms + 195,
+                CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+                |_| false,
+            )
+            .await
+            .unwrap()
+    });
+    // Give the sweep task time to read `active = 0` and block on `lock_identity_write()`.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "UPDATE agent_runtimes SET active = 1 WHERE runtime_id = ?1",
+            [sid.0.as_str()],
+        )
+        .await
+        .unwrap();
+    drop(lock_guard);
+    let dlq_interleaved = sweep_task.await.unwrap();
+    assert!(
+        dlq_interleaved.is_empty(),
+        "restart completing (active=1) before DLQ commit must NOT dead-letter mail: {dlq_interleaved:?}"
+    );
+    assert_eq!(
+        repo.get("p_during_restart").await.unwrap().unwrap().status,
+        "pending"
+    );
+
+    // Restore active=0 for the final real-stop check below.
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE agent_runtimes SET active = 0 WHERE runtime_id = ?1",
+            [sid.0.as_str()],
+        )
+        .await
+        .unwrap();
 
     // Once the restart fence drops with the runtime still inactive (real stop), DLQ applies.
     drop(restart_guard);

@@ -1829,23 +1829,51 @@ impl<'a> CommandIntents<'a> {
             if !expired_by_ttl && target_sid.as_deref().is_some_and(&is_restarting) {
                 continue;
             }
-            let mut updated_rows = self
-                .store
-                .identity_conn()
-                .query(
-                    &format!(
-                        "UPDATE command_intents \
-                         SET status = 'error', error_json = ?1, completed_at = ?2, \
-                             claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
-                         WHERE command_id = ?3 \
-                           AND status = 'pending' \
-                           AND started_at IS NULL \
-                         RETURNING {COLUMNS}"
-                    ),
-                    params![error_json, now_ms, candidate.command_id.clone()],
-                )
-                .await
-                .map_err(store_err)?;
+            // When dead-lettering for `runtime_stopped` (not TTL expiry), also require the target
+            // runtime to STILL be inactive inside the atomic UPDATE so a restart that completes and
+            // flips `active = 1` (and drops its fence) before commit cannot lose queued mail.
+            let mut updated_rows = if !expired_by_ttl && runtime_dead {
+                let Some(sid) = target_sid.as_deref() else {
+                    continue;
+                };
+                self.store
+                    .identity_conn()
+                    .query(
+                        &format!(
+                            "UPDATE command_intents \
+                             SET status = 'error', error_json = ?1, completed_at = ?2, \
+                                 claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
+                             WHERE command_id = ?3 \
+                               AND status = 'pending' \
+                               AND started_at IS NULL \
+                               AND EXISTS ( \
+                                   SELECT 1 FROM agent_runtimes \
+                                   WHERE runtime_id = ?4 AND active = 0 \
+                               ) \
+                             RETURNING {COLUMNS}"
+                        ),
+                        params![error_json, now_ms, candidate.command_id.clone(), sid],
+                    )
+                    .await
+                    .map_err(store_err)?
+            } else {
+                self.store
+                    .identity_conn()
+                    .query(
+                        &format!(
+                            "UPDATE command_intents \
+                             SET status = 'error', error_json = ?1, completed_at = ?2, \
+                                 claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
+                             WHERE command_id = ?3 \
+                               AND status = 'pending' \
+                               AND started_at IS NULL \
+                             RETURNING {COLUMNS}"
+                        ),
+                        params![error_json, now_ms, candidate.command_id.clone()],
+                    )
+                    .await
+                    .map_err(store_err)?
+            };
             let updated = match updated_rows.next().await.map_err(store_err)? {
                 Some(row) => Some(row_to_command_intent(&row)?),
                 None => None,

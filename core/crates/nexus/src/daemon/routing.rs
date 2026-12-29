@@ -1982,7 +1982,7 @@ pub async fn wait_for_detached_restart_barrier_with_timeouts(
                 .await
             {
                 Ok(Some(row)) if row.status == "done" => break,
-                Ok(Some(row)) if matches!(row.status.as_str(), "failed" | "cancelled") => {
+                Ok(Some(row)) if matches!(row.status.as_str(), "error" | "failed" | "cancelled") => {
                     return false;
                 }
                 Ok(Some(_)) => {
@@ -1991,7 +1991,7 @@ pub async fn wait_for_detached_restart_barrier_with_timeouts(
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                Ok(None) => break,
+                Ok(None) => return false,
                 Err(_) => return false,
             }
         }
