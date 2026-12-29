@@ -50,6 +50,9 @@ jobs:
   rust:
     name: Rust regression gates
     env:
+      # Unoptimized async revival tests need the same 32 MiB stack as the
+      # Docker test environment. Explicit 2 MiB worker checks set their own size.
+      RUST_MIN_STACK: 33554432
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
