@@ -2867,28 +2867,63 @@ fn collect_ordered_message_deltas(
                 });
             if first_piece {
                 if let Some(early) = session_buf.take_early_text(&piece_text, now) {
-                    aliases.push((early.item_id.clone(), message_id.clone()));
                     if let Some(msg) = session_buf.messages.get_mut(&message_id) {
                         msg.repeats = Some((early, 0));
                     }
                 }
             }
+            let mut restored_early: Option<EarlyText> = None;
+            let mut suppress_piece = false;
             if let Some(msg) = session_buf.messages.get_mut(&message_id) {
-                if let Some((early, repeated)) = &mut msg.repeats {
+                let repeat_action = msg.repeats.as_mut().map(|(early, repeated)| {
                     if early.text[*repeated..].starts_with(&piece_text) {
-                        // The transcript copy already gave this text out, and paired itself
-                        // with no hook copy, so nothing is left for a producer identity.
                         *repeated += piece_text.len();
-                        continue;
+                        if finished {
+                            if *repeated == early.text.len() {
+                                // Only emit the alias once the full hook copy matches the
+                                // transcript copy; partial prefix matches must never leak an
+                                // alias across polls.
+                                (true, true, None)
+                            } else {
+                                // Shorter answer that only began alike: restore it whole under
+                                // its own id and return the transcript entry for its real copy.
+                                (false, false, Some(early.text[..*repeated].to_owned()))
+                            }
+                        } else {
+                            (false, true, None)
+                        }
+                    } else {
+                        // Another answer that only began alike: give it out whole under its own
+                        // id and return the transcript entry for its real copy.
+                        let mut full = early.text[..*repeated].to_owned();
+                        full.push_str(&piece_text);
+                        (false, false, Some(full))
                     }
-                    // Another answer that only began alike: give it out whole under its own id.
-                    piece_text.insert_str(0, &early.text[..*repeated]);
-                    let first_id = early.item_id.clone();
-                    msg.repeats = None;
-                    aliases.retain(|(first, own)| *first != first_id || *own != message_id);
+                });
+                if let Some((emit_alias, suppress, restored_text)) = repeat_action {
+                    suppress_piece = suppress;
+                    if emit_alias {
+                        if let Some((early, _)) = msg.repeats.take() {
+                            aliases.push((early.item_id, message_id.clone()));
+                        }
+                    } else if let Some(full) = restored_text {
+                        piece_text = full;
+                        restored_early = msg.repeats.take().map(|(e, _)| e);
+                    }
                 }
-                msg.gave_text_out |= !piece_text.is_empty();
-                msg.given.push_str(&piece_text);
+                if !suppress_piece {
+                    msg.gave_text_out |= !piece_text.is_empty();
+                    msg.given.push_str(&piece_text);
+                }
+            }
+            if let Some(early) = restored_early {
+                session_buf.early_texts.push_front(early);
+                while session_buf.early_texts.len() > MAX_FALLBACK_TEXTS_PER_SESSION {
+                    session_buf.early_texts.pop_back();
+                }
+            }
+            if suppress_piece {
+                continue;
             }
             if complete_from_start {
                 if let Some(fallback) =
