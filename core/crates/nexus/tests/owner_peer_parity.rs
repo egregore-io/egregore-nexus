@@ -329,3 +329,84 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands() {
     let _ = tokio::time::timeout(Duration::from_secs(3), worker).await;
     ipc.shutdown().await;
 }
+
+#[tokio::test]
+async fn owner_peer_can_open_acp_channel_while_talk_peer_stays_rejected() {
+    let state = app_state().await;
+    let (agent_id, session_id) = register_agent(&state, "acp-target", "ck_acp_target").await;
+    let params = json!({
+        "protocolVersion": 1,
+        "agentId": agent_id,
+        "runtimeId": session_id,
+        "sessionId": session_id,
+        "access": "control",
+    });
+
+    // Verified owner-peer caller passes ACP channel caller resolution and session authorization
+    // (failing only because this in-memory test has no live harness attached).
+    let owner = peer_caller("peer:owner", "lnk_owner_acp", "desk", "owner");
+    let owner_err = nexus::daemon::services::acp_channel::open(&state, Some(owner), params.clone())
+        .await
+        .err()
+        .expect("no live harness is attached in unit fixture");
+    assert_ne!(
+        owner_err.code,
+        codes::UNAUTHORIZED,
+        "owner peer must pass ACP channel caller auth: {}",
+        owner_err.message
+    );
+    assert_ne!(
+        owner_err.code,
+        codes::FORBIDDEN,
+        "owner peer must pass ACP channel session authorization: {}",
+        owner_err.message
+    );
+    assert!(
+        owner_err.code == codes::NOT_FOUND || owner_err.code == codes::METHOD_NOT_FOUND,
+        "expected NOT_FOUND/METHOD_NOT_FOUND after passing ACP auth, got ({}): {}",
+        owner_err.code,
+        owner_err.message
+    );
+
+    // Talk-link peer caller (access = "peer") must stay rejected.
+    let talk = peer_caller("peer", "lnk_talk_acp", "desk", "peer");
+    let talk_err = nexus::daemon::services::acp_channel::open(&state, Some(talk), params.clone())
+        .await
+        .err()
+        .expect("talk peer must be rejected on ACP channel open");
+    assert!(
+        talk_err.code == codes::UNAUTHORIZED || talk_err.code == codes::FORBIDDEN,
+        "expected UNAUTHORIZED/FORBIDDEN for talk peer, got ({}): {}",
+        talk_err.code,
+        talk_err.message
+    );
+
+    // Owner-peer caller claiming Tier::Admin must fail closed.
+    let mut escalated = peer_caller("peer:owner", "lnk_owner_acp", "desk", "owner");
+    escalated.tier = Tier::Admin;
+    let escalated_err =
+        nexus::daemon::services::acp_channel::open(&state, Some(escalated), params.clone())
+            .await
+            .err()
+            .expect("escalated owner peer must fail closed");
+    assert!(
+        escalated_err.code == codes::UNAUTHORIZED || escalated_err.code == codes::FORBIDDEN,
+        "expected UNAUTHORIZED/FORBIDDEN for escalated owner peer, got ({}): {}",
+        escalated_err.code,
+        escalated_err.message
+    );
+
+    // Malformed principal_id must fail closed.
+    let mut malformed = peer_caller("peer:owner", "lnk_owner_acp", "desk", "owner");
+    malformed.principal_id = Some("not-a-peer-id".into());
+    let malformed_err = nexus::daemon::services::acp_channel::open(&state, Some(malformed), params)
+        .await
+        .err()
+        .expect("malformed owner peer must fail closed");
+    assert!(
+        malformed_err.code == codes::UNAUTHORIZED || malformed_err.code == codes::FORBIDDEN,
+        "expected UNAUTHORIZED/FORBIDDEN for malformed owner peer, got ({}): {}",
+        malformed_err.code,
+        malformed_err.message
+    );
+}

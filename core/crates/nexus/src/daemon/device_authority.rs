@@ -154,6 +154,32 @@ pub(crate) fn gateway_owner_caller_from_ipc(evidence: &DaemonIpcCaller) -> Optio
     })
 }
 
+/// Convert a structurally verified Gateway-delegated owner-peer IPC caller into a [`Caller`].
+/// Preserves `Tier::Agent`, `Locality::Trusted`, and `access = "peer:owner"`; never elevates to
+/// local operator or `Tier::Admin`.
+pub(crate) fn owner_peer_caller_from_ipc(evidence: &DaemonIpcCaller) -> Option<Caller> {
+    if !is_verified_owner_peer_ipc_caller(evidence) {
+        return None;
+    }
+    let session = evidence.session_id.clone()?;
+    let name = evidence.name.as_deref()?.trim().to_string();
+    let project = if evidence.project.trim().is_empty() {
+        "default".to_string()
+    } else {
+        evidence.project.clone()
+    };
+    Some(Caller {
+        agent_id: None,
+        session: SessionId(session),
+        name,
+        project,
+        tier: Tier::Agent,
+        locality: Locality::Trusted,
+        access: Some("peer:owner".into()),
+        principal_id: evidence.principal_id.clone(),
+    })
+}
+
 /// Validate structural remote-device caller attribution forwarded by the boot-token-authenticated
 /// local Gateway. Outside device policy, key epochs, scopes, operate TTLs, and resource grants are
 /// enforced strictly at the Gateway boundary.

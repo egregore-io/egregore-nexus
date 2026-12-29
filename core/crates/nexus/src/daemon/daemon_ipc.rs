@@ -5329,6 +5329,9 @@ pub(crate) async fn resolve_acp_channel_caller(
         })
     } else if let Some(owner) = super::device_authority::gateway_owner_caller_from_ipc(evidence) {
         Ok(owner)
+    } else if let Some(owner_peer) = super::device_authority::owner_peer_caller_from_ipc(evidence)
+    {
+        Ok(owner_peer)
     } else {
         resolve_registered_query_caller(state, evidence).await
     }
