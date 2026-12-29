@@ -67,6 +67,7 @@ function makePolicy(enabled: boolean): RemoteAccessPolicyState {
     relayUrl: "https://relay.example.test",
     relayConsentAt: enabled ? 1_700_000_000_000 : null,
     relayConsentHost: enabled ? "relay.example.test" : null,
+    chosenAt: enabled ? 1_700_000_000_000 : null,
     policyRevision: 1,
     updatedAt: 1_700_000_000_000,
   };

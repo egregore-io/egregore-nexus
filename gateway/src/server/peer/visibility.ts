@@ -1,6 +1,7 @@
 import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "../daemon/ipc";
 import type { PeerAgentSnapshot } from "./protocol";
 import type { PeerVisibility } from "./store";
+export type { PeerVisibility };
 
 export interface PeerVisibilityGroup {
   exists: boolean;

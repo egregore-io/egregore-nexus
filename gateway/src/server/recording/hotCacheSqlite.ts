@@ -14,6 +14,7 @@ import {
   formatWin32VerdictDetail,
   logWin32Refusal,
   protectAndVerifyWin32Paths,
+  protectWin32Paths,
   verifyWin32BatchSecurity,
   verifyWin32PathSecurity,
   type Win32PathTarget,

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, expect, it, vi } from "vitest";
 import { HookRecordingHealth, isPactRecordingLaneKey } from "./hookService";
+import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { HotCacheStore } from "./hotCacheSqlite";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";

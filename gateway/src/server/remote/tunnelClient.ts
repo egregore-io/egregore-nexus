@@ -156,6 +156,7 @@ export class TunnelClient {
     relayUrl: null,
     relayConsentAt: null,
     relayConsentHost: null,
+    chosenAt: null,
     policyRevision: 1,
     updatedAt: 0,
   };

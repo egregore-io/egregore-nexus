@@ -30,6 +30,7 @@ const TEST_DEFAULT_POLICY: RemoteAccessPolicyState = {
   relayUrl: null,
   relayConsentAt: null,
   relayConsentHost: null,
+  chosenAt: null,
   policyRevision: 0,
   updatedAt: 0,
 };
