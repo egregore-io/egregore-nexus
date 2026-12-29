@@ -391,6 +391,11 @@ pub enum OpenedHookWaiter {
     },
 }
 
+enum OpenSyncHookError {
+    Bypass(String),
+    Port(HookPortError),
+}
+
 struct ActivePending {
     item: PendingAcpRequestItem,
     responder: OneShotPermissionResponder,
@@ -1927,6 +1932,33 @@ impl HookDecisionBroker {
         payload: &Value,
         deadline_ms: Option<u64>,
     ) -> Result<OpenedHookWaiter, HookPortError> {
+        self.open_synchronous_hook_request_inner(
+            translator,
+            event,
+            agent_id,
+            session_id,
+            runtime_id,
+            payload,
+            deadline_ms,
+        )
+        .await
+        .map_err(|err| match err {
+            OpenSyncHookError::Bypass(reason) => HookPortError::RecordAppendFailed(reason),
+            OpenSyncHookError::Port(port_err) => port_err,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_synchronous_hook_request_inner(
+        &self,
+        translator: &dyn SynchronousHookTranslator,
+        event: &str,
+        agent_id: &str,
+        session_id: &str,
+        runtime_id: &str,
+        payload: &Value,
+        deadline_ms: Option<u64>,
+    ) -> Result<OpenedHookWaiter, OpenSyncHookError> {
         let created_at_ms = now_ms();
         let effective_deadline_ms =
             deadline_ms.map(|ms| ms.clamp(1, MAX_SYNCHRONOUS_HOOK_DEADLINE_MS));
@@ -1941,7 +1973,13 @@ impl HookDecisionBroker {
                 created_at_ms,
                 effective_deadline_ms,
             )
-            .map_err(HookPortError::RecordAppendFailed)?;
+            .map_err(|raw| {
+                if raw.starts_with("bypassing ") {
+                    OpenSyncHookError::Bypass(raw)
+                } else {
+                    OpenSyncHookError::Port(HookPortError::RecordAppendFailed(raw))
+                }
+            })?;
 
         let (method, hook_record, perm_record, acp_params, is_elicitation) = match translated {
             TranslatedHookRequest::Permission {
@@ -1968,7 +2006,7 @@ impl HookDecisionBroker {
             ),
         };
 
-        validate_acp_request(&request_id, method, &acp_params)?;
+        validate_acp_request(&request_id, method, &acp_params).map_err(OpenSyncHookError::Port)?;
 
         let item = PendingAcpRequestItem {
             request_id: request_id.clone(),
@@ -1987,10 +2025,36 @@ impl HookDecisionBroker {
                 .evaluate_central_auto_approve_policy(agent_id, &perm_record)
                 .await
             {
+                let settled_at_ms = now_ms();
+                let audit = DecisionAuditRecord {
+                    request_id: item.request_id.clone(),
+                    session_id: item.session_id.clone(),
+                    runtime_id: item.runtime_id.clone(),
+                    harness: item.harness.clone(),
+                    tool_call_id: perm_record.tool_call_id.clone(),
+                    answered_by: answered_by.clone(),
+                    outcome_kind: "selected".to_string(),
+                    selected_option_id: Some(option_id.clone()),
+                    cancel_reason: None,
+                    state: DecisionLifecycleState::WriteAuthorized,
+                    recorded_at_ms: settled_at_ms,
+                    native_evidence: None,
+                    reason: None,
+                };
+                {
+                    let io_guard = self.io_lock.lock().unwrap();
+                    let _ = append_bounded_jsonl_synced_locked(
+                        &self.audit_path,
+                        &audit,
+                        self.config.max_audit_records_entries,
+                        self.config.max_audit_records_bytes,
+                    );
+                    drop(io_guard);
+                }
                 let (tx, rx) = oneshot::channel();
                 let _ = tx.send(PermissionDecisionOutcome::Selected {
                     option_id: option_id.clone(),
-                    answered_by: answered_by.clone(),
+                    answered_by,
                 });
                 self.publish_settled(AcpRequestSettledEvent {
                     request_id: item.request_id.clone(),
@@ -1998,9 +2062,9 @@ impl HookDecisionBroker {
                     session_id: item.session_id.clone(),
                     runtime_id: item.runtime_id.clone(),
                     state: "answered".to_string(),
-                    resolved_by: DecisionResolvedBy::Lens,
+                    resolved_by: DecisionResolvedBy::Policy,
                     selected_option_id: Some(option_id),
-                    settled_at_ms: now_ms(),
+                    settled_at_ms,
                     native_evidence: None,
                 });
                 return Ok(OpenedHookWaiter::Permission { item, rx });
@@ -2048,15 +2112,18 @@ impl HookDecisionBroker {
                     for ev in expired {
                         self.publish_settled(ev);
                     }
-                    return Err(HookPortError::DecisionUnavailable(
+                    return Err(OpenSyncHookError::Port(HookPortError::DecisionUnavailable(
                         "max open pending decisions reached".into(),
-                    ));
+                    )));
                 }
             }
 
-            self.append_hook_record_under_io_lock(&io_guard, &hook_record)?;
+            self.append_hook_record_under_io_lock(&io_guard, &hook_record)
+                .map_err(OpenSyncHookError::Port)?;
             append_jsonl_synced_locked(&self.pending_path, &opened_entry, MAX_LINE_BYTES)
-                .map_err(|e| HookPortError::RecordAppendFailed(e.to_string()))?;
+                .map_err(|e| {
+                    OpenSyncHookError::Port(HookPortError::RecordAppendFailed(e.to_string()))
+                })?;
 
             {
                 let mut guard = self.state.lock().unwrap();
@@ -5034,7 +5101,9 @@ pub fn spawn_hook_decision_server_with_config(
             let token = token.clone();
             let conn_sd = sd.clone();
             conns.spawn(async move {
-                let _ = serve_client(stream, broker, token, conn_sd, config).await;
+                if let Err(error) = serve_client(stream, broker, token, conn_sd, config).await {
+                    tracing::warn!(%error, "hook decision client connection failed");
+                }
             });
         }
         let drain = async { while conns.join_next().await.is_some() {} };
@@ -5375,6 +5444,10 @@ where
             let Some(translator) = HarnessId::new(harness).ok().and_then(|id| {
                 crate::harness_registry::harness_registry_by_id(&id).synchronous_hook_translator()
             }) else {
+                tracing::warn!(
+                    harness = %harness,
+                    "synchronous hook request rejected: unsupported harness"
+                );
                 write_line_bounded(
                     &mut write_half,
                     &json!({ "fallback": true, "error": "unsupported_harness" }),
@@ -5409,7 +5482,7 @@ where
             let deadline = deadline_ms.map(Duration::from_millis);
 
             let opened = match broker
-                .open_synchronous_hook_request(
+                .open_synchronous_hook_request_inner(
                     translator.as_ref(),
                     event,
                     agent_id,
@@ -5421,10 +5494,39 @@ where
                 .await
             {
                 Ok(opened) => opened,
-                Err(err) => {
+                Err(OpenSyncHookError::Bypass(reason)) => {
+                    tracing::debug!(
+                        harness = %harness,
+                        event = %event,
+                        agent_id = %agent_id,
+                        session_id = %session_id,
+                        runtime_id = %runtime_id,
+                        reason = %reason,
+                        "synchronous hook request bypassed"
+                    );
                     write_line_bounded(
                         &mut write_half,
-                        &json!({ "fallback": true, "error": err.to_string() }),
+                        &json!({ "fallback": true, "bypassed": true, "reason": reason }),
+                        &shutdown,
+                        config.write_timeout,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(OpenSyncHookError::Port(err)) => {
+                    let msg = err.to_string();
+                    tracing::warn!(
+                        harness = %harness,
+                        event = %event,
+                        agent_id = %agent_id,
+                        session_id = %session_id,
+                        runtime_id = %runtime_id,
+                        error = %msg,
+                        "synchronous hook request fell back"
+                    );
+                    write_line_bounded(
+                        &mut write_half,
+                        &json!({ "fallback": true, "error": msg }),
                         &shutdown,
                         config.write_timeout,
                     )
@@ -5519,6 +5621,10 @@ where
                         )
                         .await?;
                     } else {
+                        tracing::warn!(
+                            request_id = %request_id,
+                            "synchronous hook reply formatting returned none; falling back"
+                        );
                         write_line_bounded(
                             write_half,
                             &json!({ "requestId": request_id, "fallback": true }),
@@ -5529,6 +5635,10 @@ where
                     }
                 }
                 Err(_) => {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        "synchronous hook decision waiter dropped; falling back"
+                    );
                     let _ = broker.dismiss_by_tui(request_id);
                     write_line_bounded(
                         write_half,
@@ -5543,9 +5653,17 @@ where
         _ = wait_for_client_disconnect(reader) => {
             // Bridge disconnected (e.g. vendor hook process exited or TUI closed): never auto-deny;
             // retire the remote offer as terminal-authoritative (`dismissed`/`tui`).
+            tracing::warn!(
+                request_id = %request_id,
+                "synchronous hook client disconnected before reply"
+            );
             let _ = broker.dismiss_by_tui(request_id);
         }
         _ = sleep_fut, if deadline.is_some() => {
+            tracing::warn!(
+                request_id = %request_id,
+                "synchronous hook request timed out waiting for reply; falling back"
+            );
             let _ = broker.sweep_expired();
             let _ = broker.dismiss_by_timeout(request_id);
             write_line_bounded(

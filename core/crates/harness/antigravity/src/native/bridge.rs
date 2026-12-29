@@ -2601,7 +2601,9 @@ const AGY_PRETOOL_DECISION_PY: &str = r#"import json, os, select, signal, socket
 
 MAX_FRAME_BYTES = 48 * 1024
 MAX_RESPONSE_BYTES = 64 * 1024
-MAX_ARG_STR_CHARS = 2048
+MAX_ARG_STR_CHARS = 4096
+MAX_ERROR_LOG_BYTES = 64 * 1024
+ERROR_LOG_NAME = "pretool_hook_errors.log"
 
 def _parse_optional_ms(name):
     raw = os.environ.get(name, "").strip()
@@ -2622,7 +2624,7 @@ def _parse_setup_ms():
                 return max(100, min(30_000, v))
         except ValueError:
             pass
-    return 1500
+    return 5000
 
 setup_timeout_ms = _parse_setup_ms()
 decision_timeout_ms = _parse_optional_ms("NEXUS_HOOK_DECISION_TIMEOUT_MS")
@@ -2631,6 +2633,52 @@ setup_deadline_mono = start_mono + (setup_timeout_ms / 1000.0)
 decision_deadline_mono = (
     None if decision_timeout_ms is None else start_mono + (decision_timeout_ms / 1000.0)
 )
+_stage = ["init"]
+_bridge_dir = [sys.argv[1] if len(sys.argv) > 1 else ""]
+
+def _sanitize_code(val, limit=128):
+    if not isinstance(val, str):
+        return ""
+    cleaned = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in val).strip()
+    return cleaned[:limit]
+
+def _log_hook_error(stage, reason=None, extra=None):
+    bdir = _bridge_dir[0]
+    if not bdir:
+        return
+    try:
+        entry = {
+            "at": int(time.time() * 1000),
+            "stage": _sanitize_code(stage, 64),
+            "elapsedMs": max(0, int((time.monotonic() - start_mono) * 1000)),
+        }
+        if reason is not None:
+            entry["reason"] = _sanitize_code(str(reason), 128)
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if isinstance(v, (int, bool)):
+                    entry[k] = v
+                elif isinstance(v, str):
+                    entry[k] = _sanitize_code(v, 128)
+        line = (json.dumps(entry, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        log_path = os.path.join(bdir, ERROR_LOG_NAME)
+        if os.path.islink(log_path):
+            return
+        flags = os.O_WRONLY | os.O_CREAT
+        try:
+            if os.path.getsize(log_path) + len(line) > MAX_ERROR_LOG_BYTES:
+                flags |= os.O_TRUNC
+            else:
+                flags |= os.O_APPEND
+        except OSError:
+            flags |= os.O_APPEND
+        fd = os.open(log_path, flags, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except BaseException:
+        pass
 
 class _DeadlineExceeded(Exception):
     pass
@@ -2708,10 +2756,14 @@ def _main():
     signal.setitimer(signal.ITIMER_REAL, max(0.001, setup_timeout_ms / 1000.0))
 
     bridge_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+    _bridge_dir[0] = bridge_dir
     payload_path = sys.argv[2] if len(sys.argv) > 2 else ""
+    _stage[0] = "check_payload"
     if not payload_path or not os.path.isfile(payload_path):
+        _log_hook_error("missing_payload")
         return
 
+    _stage[0] = "find_endpoint"
     candidates = []
     explicit = os.environ.get("NEXUS_HOOK_DECISIONS_ENDPOINT", "").strip()
     if explicit:
@@ -2728,33 +2780,43 @@ def _main():
 
     endpoint_path = next((p for p in candidates if os.path.isfile(p)), None)
     if not endpoint_path:
+        _log_hook_error("missing_endpoint", extra={"candidateCount": len(candidates)})
         return
 
+    _stage[0] = "read_payload"
     with open(payload_path, "rb") as pf:
         raw_bytes = pf.read(16 * 1024 * 1024 + 1)
     if not raw_bytes or len(raw_bytes) > 16 * 1024 * 1024:
+        _log_hook_error("payload_size", extra={"bytes": len(raw_bytes)})
         return
     try:
         raw_obj = json.loads(raw_bytes.decode("utf-8"))
-    except Exception:
+    except Exception as exc:
+        _log_hook_error("payload_json", type(exc).__name__, {"bytes": len(raw_bytes)})
         return
     if not isinstance(raw_obj, dict):
+        _log_hook_error("payload_json", "not_object", {"bytes": len(raw_bytes)})
         return
     compact = _compact_payload(raw_obj)
     if compact is None:
+        _log_hook_error("compact_none", "missing_tool_call")
         return
 
     _remaining()
+    _stage[0] = "read_endpoint"
     with open(endpoint_path, "r", encoding="utf-8") as ef:
         ep_raw = ef.read(MAX_FRAME_BYTES + 1)
     if len(ep_raw) > MAX_FRAME_BYTES:
+        _log_hook_error("endpoint_size", extra={"bytes": len(ep_raw)})
         return
     ep = json.loads(ep_raw)
     if not isinstance(ep, dict):
+        _log_hook_error("endpoint_json", "not_object")
         return
     sock_path = ep.get("socketPath")
     token = ep.get("token")
     if not isinstance(sock_path, str) or not sock_path or not isinstance(token, str) or not token:
+        _log_hook_error("endpoint_json", "missing_fields")
         return
 
     _remaining()
@@ -2793,21 +2855,26 @@ def _main():
         req["deadlineMs"] = max(1, int(rem_reply * 1000))
     frame_bytes = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
     if len(frame_bytes) > MAX_FRAME_BYTES:
+        _log_hook_error("frame_too_large", extra={"bytes": len(frame_bytes)})
         return
 
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
+        _stage[0] = "connect"
         s.settimeout(_remaining())
         s.connect(sock_path)
+        _stage[0] = "send"
         view = memoryview(frame_bytes)
         sent = 0
         while sent < len(frame_bytes):
             s.settimeout(_remaining())
             n = s.send(view[sent:])
             if n <= 0:
+                _log_hook_error("send_eof", extra={"bytes": sent})
                 return
             sent += n
 
+        _stage[0] = "recv"
         buf = bytearray()
         if decision_deadline_mono is None:
             signal.setitimer(signal.ITIMER_REAL, 0.0)
@@ -2828,6 +2895,7 @@ def _main():
                     break
                 buf.extend(chunk)
                 if len(buf) > MAX_RESPONSE_BYTES:
+                    _log_hook_error("response_too_large", extra={"bytes": len(buf)})
                     return
         else:
             r = _remaining_reply()
@@ -2845,6 +2913,7 @@ def _main():
                     break
                 buf.extend(chunk)
                 if len(buf) > MAX_RESPONSE_BYTES:
+                    _log_hook_error("response_too_large", extra={"bytes": len(buf)})
                     return
     finally:
         try:
@@ -2852,24 +2921,41 @@ def _main():
         except Exception:
             pass
 
+    _stage[0] = "parse_response"
     if b"\n" not in buf:
+        _log_hook_error("response_eof", extra={"bytes": len(buf)})
         return
     line = bytes(buf).split(b"\n", 1)[0].decode("utf-8").strip()
     if not line:
+        _log_hook_error("response_empty")
         return
     resp = json.loads(line)
     if not isinstance(resp, dict):
+        _log_hook_error("response_json", "not_object")
         return
     hook_out = resp.get("hookOutput")
     if isinstance(hook_out, dict) and hook_out.get("decision") in ("auto_approve", "allow", "deny"):
         signal.setitimer(signal.ITIMER_REAL, 0.0)
         sys.stdout.write(json.dumps(hook_out, separators=(",", ":")) + "\n")
         sys.stdout.flush()
+    else:
+        if resp.get("bypassed") is True:
+            return
+        err_code = resp.get("error") or resp.get("reason")
+        if isinstance(err_code, str) and err_code.startswith("bypassing "):
+            return
+        _log_hook_error(
+            "broker_fallback",
+            err_code if isinstance(err_code, str) else "no_decision",
+            {"fallback": bool(resp.get("fallback"))},
+        )
 
 try:
     _main()
-except BaseException:
-    pass
+except _DeadlineExceeded:
+    _log_hook_error("setup_timeout", _stage[0], {"timeoutMs": setup_timeout_ms})
+except BaseException as _exc:
+    _log_hook_error("exception", f"{_stage[0]}:{type(_exc).__name__}")
 finally:
     try:
         signal.setitimer(signal.ITIMER_REAL, 0.0)
@@ -2988,7 +3074,35 @@ case "$EVENT" in
     if [ "$EXEC_MODE" != "plan" ] && [ "${{BYTES:-0}}" -gt 0 ]; then
       PY_DECISION_BIN="$(command -v python3 2>/dev/null || true)"
       if [ -n "$PY_DECISION_BIN" ]; then
-        "$PY_DECISION_BIN" -c {pretool_py} "$BRIDGE_DIR" "$TMP_PAYLOAD" 2>/dev/null || true
+        PY_RC=0
+        "$PY_DECISION_BIN" -c {pretool_py} "$BRIDGE_DIR" "$TMP_PAYLOAD" 2>/dev/null || PY_RC=$?
+        if [ "$PY_RC" -ne 0 ]; then
+          ERR_LOG="$BRIDGE_DIR/pretool_hook_errors.log"
+          if [ ! -L "$ERR_LOG" ]; then
+            ERR_AT="$(date +%s%3N 2>/dev/null || true)"
+            case "$ERR_AT" in ''|*[!0-9]*) ERR_AT=null;; esac
+            ERR_SIZE="$(wc -c < "$ERR_LOG" 2>/dev/null | tr -d '[:space:]' || printf '0')"
+            case "$ERR_SIZE" in ''|*[!0-9]*) ERR_SIZE=0;; esac
+            if [ "$ERR_SIZE" -ge 65536 ]; then
+              printf '{{"at":%s,"stage":"python_exit","code":%s}}\n' "$ERR_AT" "$PY_RC" > "$ERR_LOG" 2>/dev/null || true
+            else
+              printf '{{"at":%s,"stage":"python_exit","code":%s}}\n' "$ERR_AT" "$PY_RC" >> "$ERR_LOG" 2>/dev/null || true
+            fi
+          fi
+        fi
+      else
+        ERR_LOG="$BRIDGE_DIR/pretool_hook_errors.log"
+        if [ ! -L "$ERR_LOG" ]; then
+          ERR_AT="$(date +%s%3N 2>/dev/null || true)"
+          case "$ERR_AT" in ''|*[!0-9]*) ERR_AT=null;; esac
+          ERR_SIZE="$(wc -c < "$ERR_LOG" 2>/dev/null | tr -d '[:space:]' || printf '0')"
+          case "$ERR_SIZE" in ''|*[!0-9]*) ERR_SIZE=0;; esac
+          if [ "$ERR_SIZE" -ge 65536 ]; then
+            printf '{{"at":%s,"stage":"missing_python3"}}\n' "$ERR_AT" > "$ERR_LOG" 2>/dev/null || true
+          else
+            printf '{{"at":%s,"stage":"missing_python3"}}\n' "$ERR_AT" >> "$ERR_LOG" 2>/dev/null || true
+          fi
+        fi
       fi
     fi
     ;;

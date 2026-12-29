@@ -345,18 +345,83 @@ fn hooks_json_sets_long_timeout_on_pretooluse_only() {
 }
 
 #[test]
+fn detects_long_2000_char_direct_menu_single_line_and_wrapped() {
+    let long_cmd = format!(
+        "python3 -c '{}'",
+        "a".repeat(2000 - "python3 -c ''".len())
+    );
+    assert_eq!(long_cmd.len(), 2000);
+
+    let unwrapped_screen = format!(
+        "  Running long command check...\n\
+         ────────────────────────────────────────────────────────────────────────\n\
+         Command\n\
+         Reason: Verify long command detection without truncation\n\
+         Requesting permission for: {long_cmd}\n\
+         Run this command?\n\
+         > 1. Yes\n\
+           2. Yes, allow python3 commands for this session\n\
+           3. Always allow python3 commands\n\
+           4. No, cancel\n\
+         ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n\
+         esc to cancel\n\
+         auto · gemini-4-neon · high · ⚑ 1 needs you · alt+[ agents\n"
+    );
+    let unwrapped = detect_agy_approval_screen(&unwrapped_screen)
+        .expect("unwrapped 2000-char direct permission menu must be detected");
+    assert_eq!(unwrapped.kind, AgyApprovalKind::DirectMenu);
+    assert_eq!(unwrapped.tool, "Bash");
+    assert!(unwrapped.can_approve_directly());
+
+    // Simulate a narrow PTY wrapping the 2000-char command across > 65 lines above the question.
+    let mut wrapped_lines = String::new();
+    for chunk in long_cmd.as_bytes().chunks(30) {
+        wrapped_lines.push_str(std::str::from_utf8(chunk).unwrap());
+        wrapped_lines.push('\n');
+    }
+    let wrapped_screen = format!(
+        "────────────────────────────────────────────────────────────────────────\n\
+         Command\n\
+         Reason: Multi-line explanation line 1\n\
+         continuation line 2\n\
+         continuation line 3\n\
+         continuation line 4\n\
+         continuation line 5\n\
+         Requesting permission for:\n\
+         {wrapped_lines}\
+         Run this command?\n\
+         > 1. Yes\n\
+           2. Yes, allow this very long python command\n\
+              wrapped line A\n\
+              wrapped line B\n\
+              wrapped line C\n\
+              wrapped line D\n\
+           3. No, cancel\n\
+         ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n\
+         esc to cancel\n\
+         auto · gemini-4-neon · high · ⚑ 1 needs you · alt+[ agents\n"
+    );
+    let wrapped = detect_agy_approval_screen(&wrapped_screen)
+        .expect("wrapped 2000-char direct permission menu must be detected");
+    assert_eq!(wrapped.kind, AgyApprovalKind::DirectMenu);
+    assert_eq!(wrapped.tool, "Bash");
+    assert!(wrapped.can_approve_directly());
+}
+
+#[test]
 fn version_gate_rejects_agy_newer_than_verified_versions() {
-    assert_eq!(AGY_PINNED_VENDOR_VERSION, "1.6.1");
+    assert_eq!(AGY_PINNED_VENDOR_VERSION, "1.6.4");
     assert_eq!(verify_agy_screen_detector_version("1.5.18").unwrap(), (1, 5, 18));
     assert_eq!(verify_agy_screen_detector_version("1.5.20").unwrap(), (1, 5, 20));
     assert_eq!(verify_agy_screen_detector_version("agy 1.6.1").unwrap(), (1, 6, 1));
+    assert_eq!(verify_agy_screen_detector_version("agy 1.6.4").unwrap(), (1, 6, 4));
 
-    assert!(verify_agy_screen_detector_version("1.6.2").is_err());
+    assert!(verify_agy_screen_detector_version("1.6.5").is_err());
     assert!(verify_agy_screen_detector_version("1.7.0").is_err());
     assert!(verify_agy_screen_detector_version("2.0.0").is_err());
     assert!(verify_agy_screen_detector_version("not-a-version").is_err());
 
-    // If `agy` is installed in this environment, fail loudly whenever it auto-updates past 1.6.1.
+    // If `agy` is installed in this environment, fail loudly whenever it auto-updates past 1.6.4.
     if let Some(installed) = probe_installed_agy_version() {
         verify_agy_screen_detector_version(&installed).unwrap_or_else(|err| {
             panic!("installed agy binary drifted past verified detector version: {err}")
