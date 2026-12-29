@@ -100,6 +100,9 @@ export const PEER_BUS_RPC_METHODS = {
 } as const;
 
 const MAX_SEEN_DELIVERIES = 4096;
+const OUTBOX_FLUSH_BATCH_SIZE = 200;
+const DEFAULT_OUTBOX_RETRY_INITIAL_MS = 1_000;
+const DEFAULT_OUTBOX_RETRY_MAX_MS = 30_000;
 const OPERATOR_BINDING_PREFIX = "operator:";
 
 function isOperatorBindingMarker(value: string | undefined): boolean {
@@ -158,6 +161,8 @@ export interface PeerBusBridgeDeps {
   localOperatorName?: () => string;
   now?: () => number;
   lookupDaemonThread?: (nameOrId: string) => Promise<DaemonThreadLookupResult | undefined>;
+  outboxRetryInitialMs?: number;
+  outboxRetryMaxMs?: number;
 }
 
 /**
@@ -213,6 +218,10 @@ export class PeerBusBridge {
   private readonly seenOutboundThread = new SeenDeliveryCache();
   private readonly flushingOutboxPeers = new Map<string, Promise<void>>();
   private readonly rerunOutboxPeers = new Set<string>();
+  private readonly outboxRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly outboxRetryAttempts = new Map<string, number>();
+  private readonly outboxRetryInitialMs: number;
+  private readonly outboxRetryMaxMs: number;
   private stopped = false;
   private readonly failedThreadMirrors: Array<{
     messageId: string;
@@ -231,6 +240,8 @@ export class PeerBusBridge {
     this.localOperatorName = deps.localOperatorName ?? resolveLocalOperatorName;
     this.now = deps.now ?? Date.now;
     this.lookupDaemonThread = deps.lookupDaemonThread;
+    this.outboxRetryInitialMs = Math.max(1, deps.outboxRetryInitialMs ?? DEFAULT_OUTBOX_RETRY_INITIAL_MS);
+    this.outboxRetryMaxMs = Math.max(this.outboxRetryInitialMs, deps.outboxRetryMaxMs ?? DEFAULT_OUTBOX_RETRY_MAX_MS);
     this.deliveryFailures = new PeerDeliveryFailureReporter({
       db: this.getDb, manager: this.manager, commands: this.commands, localOperatorName: this.localOperatorName,
       changeBus: this.changeBus,
@@ -278,7 +289,39 @@ export class PeerBusBridge {
 
   stop(): void {
     this.stopped = true;
+    for (const timer of this.outboxRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.outboxRetryTimers.clear();
+    this.outboxRetryAttempts.clear();
     this.deliveryFailures.stop();
+  }
+
+  private cancelOutboxRetryTimer(normalized: string): void {
+    const timer = this.outboxRetryTimers.get(normalized);
+    if (timer) {
+      clearTimeout(timer);
+      this.outboxRetryTimers.delete(normalized);
+    }
+  }
+
+  private scheduleOutboxRetry(normalized: string): void {
+    if (this.stopped || !this.manager.isPeerConnected(normalized) || this.outboxRetryTimers.has(normalized)) {
+      return;
+    }
+    const attempt = this.outboxRetryAttempts.get(normalized) ?? 0;
+    const delayMs = Math.min(this.outboxRetryMaxMs, this.outboxRetryInitialMs * 2 ** Math.min(attempt, 10));
+    this.outboxRetryAttempts.set(normalized, attempt + 1);
+    const timer = setTimeout(() => {
+      if (this.outboxRetryTimers.get(normalized) === timer) {
+        this.outboxRetryTimers.delete(normalized);
+      }
+      if (!this.stopped && this.manager.isPeerConnected(normalized)) {
+        void this.flushQueuedDmsForPeer(normalized);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.outboxRetryTimers.set(normalized, timer);
   }
 
   /**
@@ -287,16 +330,39 @@ export class PeerBusBridge {
    */
   async flushQueuedDmsForPeer(node: string): Promise<void> {
     const normalized = normalizePeerNode(node);
+    this.cancelOutboxRetryTimer(normalized);
     const existing = this.flushingOutboxPeers.get(normalized);
     if (existing) {
       this.rerunOutboxPeers.add(normalized);
       return existing;
     }
     const run = (async () => {
-      do {
-        this.rerunOutboxPeers.delete(normalized);
-        await this.flushQueuedDmsForPeerOnce(normalized);
-      } while (!this.stopped && this.rerunOutboxPeers.has(normalized) && this.manager.isPeerConnected(normalized));
+      let hasMore = false;
+      let retryableFailure = false;
+      try {
+        do {
+          this.rerunOutboxPeers.delete(normalized);
+          const result = await this.flushQueuedDmsForPeerOnce(normalized);
+          hasMore = result.hasMore;
+          retryableFailure = result.retryableFailure;
+        } while (
+          !this.stopped &&
+          this.manager.isPeerConnected(normalized) &&
+          (hasMore || this.rerunOutboxPeers.has(normalized))
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn("[gateway:peer] outbox flush failed; scheduling retry while connected", {
+          peer: normalized,
+          error: message,
+        });
+        retryableFailure = !this.stopped && this.manager.isPeerConnected(normalized);
+      }
+      if (retryableFailure) {
+        this.scheduleOutboxRetry(normalized);
+      } else if (!this.stopped) {
+        this.outboxRetryAttempts.delete(normalized);
+      }
     })().finally(() => {
       if (this.flushingOutboxPeers.get(normalized) === run) {
         this.flushingOutboxPeers.delete(normalized);
@@ -307,14 +373,23 @@ export class PeerBusBridge {
     return run;
   }
 
-  private async flushQueuedDmsForPeerOnce(normalized: string): Promise<void> {
-    if (this.stopped) return;
+  private async flushQueuedDmsForPeerOnce(
+    normalized: string,
+  ): Promise<{ hasMore: boolean; retryableFailure: boolean }> {
+    if (this.stopped) return { hasMore: false, retryableFailure: false };
     const db = await this.getDb();
-    const queued = await listQueuedPeerDmOutbox(db, normalized, 200);
-    if (queued.length === 0) return;
+    const queued = await listQueuedPeerDmOutbox(db, normalized, OUTBOX_FLUSH_BATCH_SIZE);
+    if (queued.length === 0) return { hasMore: false, retryableFailure: false };
+
+    let progressed = false;
+    let brokeEarly = false;
+    let retryableFailure = false;
 
     for (const row of queued) {
-      if (this.stopped) break;
+      if (this.stopped) {
+        brokeEarly = true;
+        break;
+      }
       const peerLink = await getPeerLink(db, normalized);
       const linkMatches =
         Boolean(peerLink) &&
@@ -338,20 +413,27 @@ export class PeerBusBridge {
           now: this.now(),
         });
         this.changeBus.publish("peer-links");
+        progressed = true;
         continue;
       }
 
       if (!linkMatches) {
         const failReason = "peer link changed or was refused before queued DM could be delivered";
         await this.failQueuedOutboxMessage(db, row, parsedPayload, failReason);
+        progressed = true;
         continue;
       }
 
-      if (!this.manager.isPeerConnected(normalized)) break;
+      if (!this.manager.isPeerConnected(normalized)) {
+        brokeEarly = true;
+        break;
+      }
 
       const existingDelivery = await getPeerDmDelivery(db, row.originNode, row.deliveryId);
       if (existingDelivery?.remoteMessageId) {
         await this.completeQueuedOutboxMessage(db, row, parsedPayload, existingDelivery.remoteMessageId);
+        this.outboxRetryAttempts.delete(normalized);
+        progressed = true;
         continue;
       }
 
@@ -386,9 +468,13 @@ export class PeerBusBridge {
             `peer ${normalized} did not return a durable DM delivery receipt`,
             this.now(),
           );
+          brokeEarly = true;
+          retryableFailure = true;
           break;
         }
         await this.completeQueuedOutboxMessage(db, row, parsedPayload, confirmedRemoteId);
+        this.outboxRetryAttempts.delete(normalized);
+        progressed = true;
       } catch (error) {
         if (error instanceof PeerLinkError) {
           if (
@@ -398,16 +484,31 @@ export class PeerBusBridge {
             error.status >= 500
           ) {
             await recordPeerDmOutboxAttempt(db, row.deliveryId, error.message, this.now());
+            brokeEarly = true;
+            retryableFailure = error.code !== "peer_unreachable" || this.manager.isPeerConnected(normalized);
             break;
           }
           await this.failQueuedOutboxMessage(db, row, parsedPayload, error.message);
+          progressed = true;
           continue;
         }
         const errMsg = error instanceof Error ? error.message : String(error);
         await recordPeerDmOutboxAttempt(db, row.deliveryId, errMsg, this.now());
+        brokeEarly = true;
+        retryableFailure = true;
         break;
       }
     }
+
+    return {
+      hasMore:
+        queued.length === OUTBOX_FLUSH_BATCH_SIZE &&
+        progressed &&
+        !brokeEarly &&
+        !this.stopped &&
+        this.manager.isPeerConnected(normalized),
+      retryableFailure,
+    };
   }
 
   private async completeQueuedOutboxMessage(
@@ -1385,7 +1486,7 @@ export class PeerBusBridge {
         this.changeBus.publish("peer-links");
       }
       // Guard against a concurrent reconnect right as the row committed.
-      if (this.manager.isPeerConnected(target.node)) {
+      if (this.manager.isPeerConnected(target.node) && !this.outboxRetryTimers.has(target.node)) {
         void this.flushQueuedDmsForPeer(target.node);
       }
       return {
@@ -1396,7 +1497,12 @@ export class PeerBusBridge {
       };
     };
 
-    if (!peerConnected) {
+    const queueBehindExisting =
+      !peerConnected ||
+      existingOutbox?.status === "queued" ||
+      this.flushingOutboxPeers.has(target.node) ||
+      (await listQueuedPeerDmOutbox(db, target.node, 1)).length > 0;
+    if (queueBehindExisting) {
       return enqueueForLaterDelivery();
     }
 

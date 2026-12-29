@@ -15,7 +15,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerBusBridge } from "./busBridge";
-import { PeerLinkManager } from "./manager";
+import { PeerLinkError, PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
 import { PeerRelay, PEER_RELAY_WS_PATH, resolvePeerRelayLimits } from "./relay";
 import { getPeerLink } from "./store";
@@ -76,6 +76,9 @@ async function createPeerNode(
     relayHeartbeatIdleTimeoutMs?: number;
     relayUrl?: string;
     relayToken?: string;
+    machineId?: string;
+    outboxRetryInitialMs?: number;
+    outboxRetryMaxMs?: number;
     now?: () => number;
   } = {},
 ): Promise<TestPeerNode> {
@@ -88,7 +91,7 @@ async function createPeerNode(
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
-    machineIdReader: () => `t1680-machine-${name}`,
+    machineIdReader: () => opts.machineId ?? `t1680-machine-${name}`,
     localOwnerName: () => ownerName,
     localNexusVersion: opts.localNexusVersion,
     allowTalkMode: true,
@@ -110,6 +113,8 @@ async function createPeerNode(
     db: () => db,
     changeBus: bus,
     localOperatorName: () => ownerName,
+    outboxRetryInitialMs: opts.outboxRetryInitialMs,
+    outboxRetryMaxMs: opts.outboxRetryMaxMs,
     commands: {
       submit: async <T = unknown>(_kind: string, payload: unknown): Promise<T> => {
         const rec = payload as Record<string, unknown>;
@@ -780,5 +785,160 @@ describe("peer link resilience, heartbeat tuning, store-and-forward DMs, and Nex
     await new Promise((resolve) => setTimeout(resolve, 350));
     expect(hostNode.manager.isPeerConnected("milan-relay")).toBe(true);
     expect(milan.manager.isPeerConnected("owner-relay")).toBe(true);
+  });
+
+  it("keeps strict FIFO order when a new DM arrives behind a draining outbox and retries transient failures while connected", async () => {
+    const senderNode = await createPeerNode("sender-fifo", "Sender", {
+      localNexusVersion: "0.3.9",
+      outboxRetryInitialMs: 40,
+      outboxRetryMaxMs: 80,
+    });
+    const peerNode = await createPeerNode("peer-fifo", "Peer", {
+      localNexusVersion: "0.3.9",
+      machineId: "machine-peer-fifo",
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+    });
+    await seedLocalAgent(peerNode.db, { agentId: "a_peer_fifo", name: "worker" });
+
+    const { token } = await senderNode.manager.createInboundLink("peer-fifo", undefined, "talk");
+    await senderNode.manager.approveLink("peer-fifo");
+    await peerNode.manager.addOutboundLink("sender-fifo", senderNode.url, token, "talk");
+
+    await waitFor(async () => {
+      const rows = await senderNode.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_peer_fifo'");
+      return rows.rows.length === 1 && senderNode.manager.isPeerConnected("peer-fifo");
+    });
+
+    // Disconnect peer so the first DM queues offline.
+    await peerNode.manager.stop();
+    await waitFor(() => !senderNode.manager.isPeerConnected("peer-fifo"));
+
+    const dm1 = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "fifo-offline-1" },
+        caller: humanCaller("Sender"),
+        body: { to: { verb: "dm", name: "worker@peer-fifo" }, body: "first queued" },
+      },
+      routerDepsFor(senderNode),
+    );
+    expect(dm1.status).toBe(201);
+    expect(dm1.body).toMatchObject({ queued: true, deliveryStatus: "waiting_for_peer" });
+
+    // Reconnect peer with 3 transient failures on dm1 (exhausts single RPC receipt recovery so the
+    // outbox retry timer must fire while connected), then succeed on the 4th attempt.
+    const seenDeliveryIds = new Set<string>();
+    const deliveredBodies: string[] = [];
+    let transientFailures = 0;
+    let releaseFirstAttempt!: () => void;
+    const firstAttemptEntered = new Promise<void>((resolve) => {
+      releaseFirstAttempt = resolve;
+    });
+    let unblockFirstAttempt!: () => void;
+    const holdFirstAttempt = new Promise<void>((resolve) => {
+      unblockFirstAttempt = resolve;
+    });
+
+    const peerRevived = new PeerLinkManager({
+      db: () => peerNode.db,
+      localNodeName: "peer-fifo",
+      machineIdReader: () => "machine-peer-fifo",
+      localOwnerName: () => "Peer",
+      localNexusVersion: "0.3.9",
+      allowTalkMode: true,
+      changeBus: peerNode.bus,
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+      pingIntervalMs: 5_000,
+      relayCatalogPath: null,
+    });
+    const peerRevivedBridge = new PeerBusBridge({
+      manager: peerRevived,
+      db: () => peerNode.db,
+      changeBus: peerNode.bus,
+      localOperatorName: () => "Peer",
+      commands: {
+        submit: async <T = unknown>(_kind: string, payload: unknown): Promise<T> => {
+          const rec = payload as Record<string, unknown>;
+          const body = String(rec.body ?? "");
+          const key = String(rec.idempotencyKey ?? body);
+          if (body === "first queued" && transientFailures < 3) {
+            transientFailures += 1;
+            if (transientFailures === 1) {
+              releaseFirstAttempt();
+              await holdFirstAttempt;
+            }
+            throw new PeerLinkError("peer_delivery_uncertain", "transient daemon restart", 504);
+          }
+          if (!seenDeliveryIds.has(key)) {
+            seenDeliveryIds.add(key);
+            deliveredBodies.push(body);
+          }
+          return { messageId: `m_fifo_${deliveredBodies.length}` } as T;
+        },
+      },
+    });
+    peerRevivedBridge.register();
+    await peerRevived.start();
+    cleanups.push(async () => {
+      peerRevivedBridge.stop();
+      await peerRevived.stop();
+    });
+
+    // While dm1 is actively draining over a live connection, send dm2.
+    await firstAttemptEntered;
+    const dm2 = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "fifo-draining-2" },
+        caller: humanCaller("Sender"),
+        body: { to: { verb: "dm", name: "worker@peer-fifo" }, body: "second while draining" },
+      },
+      routerDepsFor(senderNode),
+    );
+    expect(dm2.status).toBe(201);
+    expect(dm2.body).toMatchObject({ queued: true, deliveryStatus: "waiting_for_peer" });
+
+    // Inject one failed DB read when the retry timer fires so recovery must catch and reschedule.
+    const senderBridgeInternal = senderNode.bridge as unknown as {
+      getDb: () => Promise<Client> | Client;
+    };
+    const origGetDb = senderBridgeInternal.getDb;
+    let failedTimerDbReads = 0;
+    senderBridgeInternal.getDb = async () => {
+      if (transientFailures === 3 && failedTimerDbReads === 0) {
+        failedTimerDbReads += 1;
+        throw new Error("simulated outbox DB read failure");
+      }
+      return origGetDb();
+    };
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => {
+      unhandled.push(err);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      unblockFirstAttempt();
+
+      // Without disconnecting, the outbox retry timer recovers from the failed DB read and drains
+      // both messages once in strict FIFO order.
+      await waitFor(() => deliveredBodies.length === 2, 10_000);
+      expect(transientFailures).toBe(3);
+      expect(failedTimerDbReads).toBe(1);
+      expect(unhandled).toHaveLength(0);
+      expect(deliveredBodies).toEqual(["first queued", "second while draining"]);
+      await waitFor(async () => {
+        const link = await getPeerLink(senderNode.db, "peer-fifo");
+        return link?.queuedDmCount === 0;
+      });
+    } finally {
+      senderBridgeInternal.getDb = origGetDb;
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
