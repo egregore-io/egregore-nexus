@@ -1825,4 +1825,93 @@ describe("Relay-Blind Raw-TLS SNI Passthrough & ACME TLS-ALPN-01", () => {
       vi.useRealTimers();
     }
   });
+
+  it("requires relayBlind on TunnelRelay registration and rejects unencrypted tunnel frames", async () => {
+    const { db: relayDb } = await createTempDb("nexus-old-relay-db-");
+    const { dir: nodeDir, db: nodeDb } = await createTempDb("nexus-old-node-db-");
+    const signing = loadOrCreateNodeSigningIdentity({
+      nexusHome: nodeDir,
+      readMachineId: () => `old-relay-node-${nodeDir}`,
+    });
+    const relayPublicUrl = "https://node.egregorelabs.io";
+    const relayBaseHost = new URL(relayPublicUrl).hostname;
+
+    // Start a real TunnelRelay without SNI TLS passthrough.
+    const legacyRelay = new TunnelRelay({
+      db: () => relayDb,
+      enabled: true,
+      publicUrl: relayPublicUrl,
+      relayBaseHost,
+      heartbeatIntervalMs: 5_000,
+      idleTimeoutMs: 30_000,
+    });
+    await legacyRelay.start();
+    cleanups.push(() => legacyRelay.stop());
+    expect(legacyRelay.isRelayBlindEnabled()).toBe(false);
+
+    const relayServer = await createHeadlessGatewayServer(
+      {
+        aguiObserve: async () => new Response("not found", { status: 404 }),
+        apiV1: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+        networkMcp: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+        webuiApi: async () => Response.json({ error: { code: "not_found" } }, { status: 404 }),
+      },
+      {
+        async startHooks() { return undefined; },
+        async startProjection() {},
+        async stopProjection() {},
+        async stopHooks() {},
+        startTunnelRelay: async () => legacyRelay,
+        stopTunnelRelay: async (r) => r?.stop(),
+      },
+    );
+    cleanups.push(() => relayServer.shutdown());
+    await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", resolve));
+    const relayControlPort = (relayServer.address() as AddressInfo).port;
+
+    await nodeDb.execute({
+      sql: `INSERT INTO gateway_remote_access_policy
+              (id, enabled, carrier_mode, public_url, relay_url, relay_consent_at, relay_consent_host, policy_revision, updated_at)
+            VALUES (1, 1, 'relay', NULL, ?, ?, ?, 2, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              enabled = 1,
+              carrier_mode = 'relay',
+              relay_url = excluded.relay_url,
+              relay_consent_at = excluded.relay_consent_at,
+              relay_consent_host = excluded.relay_consent_host,
+              policy_revision = 2,
+              updated_at = excluded.updated_at`,
+      args: [relayPublicUrl, Date.now(), relayBaseHost, Date.now()],
+    });
+
+    const fetchHandler = vi.fn(async () => new Response("should_not_run", { status: 200 }));
+    const wsUpgradeHandler = vi.fn();
+    const client = new TunnelClient({
+      db: () => nodeDb,
+      nodeSigningIdentity: () => signing,
+      fetchHandler,
+      wsUpgradeHandler,
+      resolveControlWsUrl: () => `ws://127.0.0.1:${relayControlPort}${REMOTE_TUNNEL_WS_PATH}`,
+      reconnectMinMs: 5_000,
+      reconnectMaxMs: 5_000,
+    });
+    cleanups.push(() => client.stop());
+
+    await client.start();
+    await vi.waitFor(
+      () => {
+        const status = client.getStatus();
+        expect(status.state).toBe("error");
+        expect(status.publicUrl).toBeNull();
+        expect(status.relayBlind).toBe(false);
+        expect(status.lastError).toMatch(/relayBlind/i);
+      },
+      { timeout: 3_000 },
+    );
+    await vi.waitFor(() => expect(legacyRelay.isNodeConnected(signing.nodeId)).toBe(false), {
+      timeout: 3_000,
+    });
+    expect(fetchHandler).not.toHaveBeenCalled();
+    expect(wsUpgradeHandler).not.toHaveBeenCalled();
+  });
 });

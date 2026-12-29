@@ -1,8 +1,10 @@
 // @vitest-environment node
-import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { once } from "node:events";
-import { request as httpRequest, type IncomingMessage } from "node:http";
+import type { IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import type { AddressInfo } from "node:net";
+import * as tls from "node:tls";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -48,6 +50,7 @@ import {
 } from "./tunnelProtocol";
 import { TunnelRelay } from "./tunnelRelay";
 import { TunnelClient } from "./tunnelClient";
+import { NodeTlsCertManager } from "./acmeTlsAlpn01";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import { expectIdleLens, expectLensRoundtrip, largeBundle, startLensFixture } from "../../test/lensFixture";
 
@@ -83,19 +86,139 @@ interface HttpOverRelayResponse {
   body: string;
 }
 
+function derLen(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let n = len;
+  while (n > 0) {
+    bytes.unshift(n & 0xff);
+    n >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function derWrap(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content]);
+}
+
+const derSeq = (...parts: Buffer[]) => derWrap(0x30, Buffer.concat(parts));
+const derSet = (...parts: Buffer[]) => derWrap(0x31, Buffer.concat(parts));
+const derOctet = (buf: Buffer) => derWrap(0x04, buf);
+const derUtf8 = (s: string) => derWrap(0x0c, Buffer.from(s, "utf8"));
+const derBool = (v: boolean) => derWrap(0x01, Buffer.from([v ? 0xff : 0x00]));
+const derExplicit = (n: number, inner: Buffer) => derWrap(0xa0 | n, inner);
+const derCtxPrim = (n: number, inner: Buffer) => derWrap(0x80 | n, inner);
+const derBitStr = (buf: Buffer) => derWrap(0x03, Buffer.concat([Buffer.from([0x00]), buf]));
+
+function derInt(val: number | Buffer): Buffer {
+  let b =
+    typeof val === "number"
+      ? Buffer.from(
+          val.toString(16).padStart(2, "0").length % 2
+            ? "0" + val.toString(16)
+            : val.toString(16),
+          "hex",
+        )
+      : Buffer.from(val);
+  while (b.length > 1 && b[0] === 0 && (b[1]! & 0x80) === 0) b = b.subarray(1);
+  if (b.length === 0) b = Buffer.from([0]);
+  if (b[0]! & 0x80) b = Buffer.concat([Buffer.from([0x00]), b]);
+  return derWrap(0x02, b);
+}
+
+function derOid(oid: string): Buffer {
+  const nums = oid.split(".").map(Number);
+  const out: number[] = [nums[0]! * 40 + nums[1]!];
+  for (let i = 2; i < nums.length; i += 1) {
+    let v = nums[i]!;
+    const enc: number[] = [v & 0x7f];
+    v >>>= 7;
+    while (v > 0) {
+      enc.unshift((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    out.push(...enc);
+  }
+  return derWrap(0x06, Buffer.from(out));
+}
+
+function derUtc(d: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const yy = String(d.getUTCFullYear() % 100).padStart(2, "0");
+  const str = `${yy}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+  return derWrap(0x17, Buffer.from(str, "ascii"));
+}
+
+function derToPem(label: string, der: Buffer): string {
+  const b64 = der.toString("base64");
+  const lines = b64.match(/.{1,64}/g) ?? [];
+  return `-----BEGIN ${label}-----\n${lines.join("\n")}\n-----END ${label}-----\n`;
+}
+
+const ECDSA_SHA256_ALG = derSeq(derOid("1.2.840.10045.4.3.2"));
+
+function createTestCa() {
+  const caKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const caName = derSeq(derSet(derSeq(derOid("2.5.4.3"), derUtf8("Nexus Test Root CA"))));
+  const now = Date.now();
+  const serial = randomBytes(8);
+  serial[0] = (serial[0]! & 0x7f) | 0x01;
+  const tbs = derSeq(
+    derExplicit(0, derInt(2)),
+    derInt(serial),
+    ECDSA_SHA256_ALG,
+    caName,
+    derSeq(derUtc(new Date(now - 60_000)), derUtc(new Date(now + 7 * 86_400_000))),
+    caName,
+    caKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+    derExplicit(3, derSeq(derSeq(derOid("2.5.29.19"), derBool(true), derOctet(derSeq(derBool(true)))))),
+  );
+  const sig = cryptoSign("sha256", tbs, caKeys.privateKey);
+  const caCertPem = derToPem("CERTIFICATE", derSeq(tbs, ECDSA_SHA256_ALG, derBitStr(sig)));
+
+  function signLeafSpki(hostname: string, subjectSpkiDer: Buffer): string {
+    const leafSerial = randomBytes(8);
+    leafSerial[0] = (leafSerial[0]! & 0x7f) | 0x01;
+    const leafName = derSeq(derSet(derSeq(derOid("2.5.4.3"), derUtf8(hostname.slice(0, 64)))));
+    const leafTbs = derSeq(
+      derExplicit(0, derInt(2)),
+      derInt(leafSerial),
+      ECDSA_SHA256_ALG,
+      caName,
+      derSeq(derUtc(new Date(now - 60_000)), derUtc(new Date(now + 90 * 86_400_000))),
+      leafName,
+      subjectSpkiDer,
+      derExplicit(
+        3,
+        derSeq(
+          derSeq(derOid("2.5.29.19"), derBool(true), derOctet(derSeq())),
+          derSeq(derOid("2.5.29.17"), derOctet(derSeq(derCtxPrim(2, Buffer.from(hostname, "ascii"))))),
+        ),
+      ),
+    );
+    const leafSig = cryptoSign("sha256", leafTbs, caKeys.privateKey);
+    return derToPem("CERTIFICATE", derSeq(leafTbs, ECDSA_SHA256_ALG, derBitStr(leafSig)));
+  }
+
+  return { caCertPem, signLeafSpki };
+}
+
 function httpOverRelay(options: {
   port: number;
   hostHeader: string;
+  caCertPem: string;
   method?: string;
   path: string;
   headers?: Record<string, string>;
   body?: string;
 }): Promise<HttpOverRelayResponse> {
   return new Promise((resolve, reject) => {
-    const req = httpRequest(
+    const req = httpsRequest(
       {
         hostname: "127.0.0.1",
         port: options.port,
+        servername: options.hostHeader,
+        ca: options.caCertPem,
         method: options.method ?? "GET",
         path: options.path,
         headers: {
@@ -183,10 +306,31 @@ async function startTwoServerTunnelHarness(options: {
     requireToken: options.requireToken,
     publicUrl: relayPublicUrl,
     relayBaseHost,
+    sniListenPort: 0,
+    sniListenHost: "127.0.0.1",
     heartbeatIntervalMs: 5_000,
     idleTimeoutMs: 30_000,
   });
   await tunnelRelay.start();
+  const sniPort = tunnelRelay.sniListenAddress()!.port;
+  const subdomainHost = `${signing.nodeId}.${relayBaseHost}`;
+  const tlsStorageDir = join(nodeDir, "remote-tls");
+  const tlsCertManager = new NodeTlsCertManager({
+    storageDir: tlsStorageDir,
+    nodeId: signing.nodeId,
+    pollIntervalMs: 15,
+  });
+  cleanups.push(() => tlsCertManager.close());
+  const ca = createTestCa();
+  const leafKeys = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  tlsCertManager.setManualLeafCertForTests(
+    subdomainHost,
+    ca.signLeafSpki(
+      subdomainHost,
+      leafKeys.publicKey.export({ format: "der", type: "spki" }) as Buffer,
+    ),
+    leafKeys.privateKey.export({ format: "pem", type: "pkcs8" }) as string,
+  );
 
   const relayDispatchers: HeadlessGatewayDispatchers = {
     aguiObserve: async () => new Response("not found", { status: 404 }),
@@ -299,6 +443,7 @@ async function startTwoServerTunnelHarness(options: {
         fetchHandler,
         wsUpgradeHandler,
         relayToken,
+        tlsCertManager,
         resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
         reconnectMinMs: 40,
         reconnectMaxMs: 200,
@@ -312,10 +457,29 @@ async function startTwoServerTunnelHarness(options: {
   await new Promise<void>((resolve) => nodeServer.listen(0, "127.0.0.1", resolve));
   const nodePort = (nodeServer.address() as AddressInfo).port;
 
+  const openWs = (path: string, wsOptions: WebSocket.ClientOptions = {}) =>
+    new WebSocket(`wss://${subdomainHost}${path}`, {
+      ...wsOptions,
+      createConnection: () =>
+        tls.connect({
+          host: "127.0.0.1",
+          port: sniPort,
+          servername: subdomainHost,
+          ca: ca.caCertPem,
+        }),
+      headers: {
+        host: subdomainHost,
+        ...(wsOptions.headers ?? {}),
+      },
+    });
+
   return {
     relayDb,
     relayServer,
     relayPort,
+    sniPort,
+    caCertPem: ca.caCertPem,
+    openWs,
     relayHttpUrl,
     relayPublicUrl,
     relayBaseHost,
@@ -330,7 +494,7 @@ async function startTwoServerTunnelHarness(options: {
     tunnelClient: () => tunnelClient,
     webDistDir,
     expectedPublicUrl: buildTunnelPublicUrl(relayPublicUrl, signing.nodeId),
-    subdomainHost: `${signing.nodeId}.${relayBaseHost}`,
+    subdomainHost,
   };
 }
 
@@ -345,8 +509,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     const lens = await startLensFixture(h.nodeDb, h.nodeDir);
     cleanups.push(lens.stop);
     async function join() {
-      const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
-        headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie: lens.cookie },
+      const ws = h.openWs("/lens/socket", {
+        headers: { origin: h.expectedPublicUrl, cookie: lens.cookie },
       });
       cleanups.push(() => ws.terminate());
       await once(ws, "open");
@@ -373,8 +537,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     await vi.waitFor(() => expect(h.tunnelClient().getStatus().state).toBe("connected"), { timeout: 3000 });
     const lens = await startLensFixture(h.nodeDb, h.nodeDir);
     cleanups.push(lens.stop);
-    const ws = new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
-      headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie: lens.cookie },
+    const ws = h.openWs("/lens/socket", {
+      headers: { origin: h.expectedPublicUrl, cookie: lens.cookie },
     });
     cleanups.push(() => ws.terminate());
     await expectLensRoundtrip(ws);
@@ -432,7 +596,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     const lens = await startLensFixture(h.nodeDb, h.nodeDir);
     cleanups.push(lens.stop);
     const get = (path: string, headers: Record<string, string> = {}) =>
-      httpOverRelay({ hostHeader: h.subdomainHost, port: h.relayPort, path, headers });
+      httpOverRelay({ hostHeader: h.subdomainHost, port: h.sniPort, caCertPem: h.caCertPem, path, headers });
     expect(await get("/lens/")).toMatchObject({
       status: 303, headers: { location: "/login?mode=device&returnTo=%2Flens%2F" },
     });
@@ -451,9 +615,9 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     expect(asset).toMatchObject({ status: 200, body: "/lens/assets/app.js" });
     expect(asset.headers["cache-control"]).toContain("no-store");
     expect(asset.headers["set-cookie"]).toBeUndefined();
-    const connectLens = () => new WebSocket(`ws://127.0.0.1:${h.relayPort}/lens/socket`, {
+    const connectLens = () => h.openWs("/lens/socket", {
       autoPong: false,
-      headers: { host: h.subdomainHost, origin: h.expectedPublicUrl, cookie },
+      headers: { origin: h.expectedPublicUrl, cookie },
     });
     await expectIdleLens(connectLens, true);
     expect(lens.requests).toHaveLength(3);
@@ -462,12 +626,12 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       expect(headers.cookie ?? headers.authorization ?? headers.origin).toBeUndefined();
     }
     const head = await httpOverRelay({
-      hostHeader: h.subdomainHost, port: h.relayPort, path: "/lens/assets/app.js", method: "HEAD", headers: { cookie },
+      hostHeader: h.subdomainHost, port: h.sniPort, caCertPem: h.caCertPem, path: "/lens/assets/app.js", method: "HEAD", headers: { cookie },
     });
     expect(head).toMatchObject({ status: 200, body: "" });
     expect(lens.requests.at(-1)?.method).toBe("HEAD");
     const post = await httpOverRelay({
-      hostHeader: h.subdomainHost, port: h.relayPort, path: "/lens/", method: "POST", headers: { cookie },
+      hostHeader: h.subdomainHost, port: h.sniPort, caCertPem: h.caCertPem, path: "/lens/", method: "POST", headers: { cookie },
     });
     expect(post.status).toBe(403);
     expect(lens.requests).toHaveLength(4);
@@ -865,7 +1029,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     // 2. GET /login?mode=device&pair=... serves webconsole/dist/index.html (200 text/html).
     const loginPageRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: `/login?mode=device&pair=${encodeURIComponent(issued.pairingCode)}`,
     });
@@ -875,7 +1040,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     // Static assets & path-traversal refusal over the tunnel.
     const markRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: "/nexus-mark.js",
     });
@@ -884,7 +1050,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     for (const traversalPath of ["/../etc/passwd", "/assets/%2e%2e/secret", "/assets/leak.txt"]) {
       const travRes = await httpOverRelay({
-        port: harness.relayPort,
+        port: harness.sniPort,
+        caCertPem: harness.caCertPem,
         hostHeader: harness.subdomainHost,
         path: traversalPath,
       });
@@ -900,7 +1067,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     // 4. GET /api/login over tunnel MUST return directLoopback: false and NEVER grant local-operator,
     //    even if spoofed IPC/client-key/x-forwarded headers are sent!
     const apiLoginRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: "/api/login",
       headers: {
@@ -914,7 +1082,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     // Blocked /api/v1/relay/* over tunnel MUST return 403.
     const blockedRelayRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: "/api/v1/relay/members",
     });
@@ -923,7 +1092,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     // 5. Full device auth over tunnel -> preserves Set-Cookie: nexus_device_session=...; Secure!
     const deviceKey = generateEd25519Key();
     const claimRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/enroll/claim",
@@ -956,7 +1126,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     const { device } = (await approveRes.json()) as { device: { deviceId: string } };
 
     const challengeRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/challenge",
@@ -971,7 +1142,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     };
 
     const verifyRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/verify",
@@ -1001,7 +1173,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     // Authenticated GET /api/login with the tunneled device cookie succeeds with directLoopback: false.
     const authedLoginRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: "/api/login",
       headers: { cookie: cookiePair },
@@ -1016,7 +1189,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     // POST /api/login is strictly rejected over tunnel (403); multi-value Set-Cookie
     // preservation is still verified on tunneled responses via GET /api/v1/device-auth/info or POST /api/v1/device-auth/verify.
     const postLoginOverTunnelRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/login",
@@ -1079,7 +1253,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     };
     const key = generateEd25519Key();
     await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/enroll/claim",
@@ -1140,12 +1315,14 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       )
     ).json() as { token: string };
 
-    // 1. End-to-end SSE streaming + client disconnect abort propagation (http.req.abort).
+    // 1. End-to-end SSE streaming + client disconnect abort propagation over blind TLS.
     await new Promise<void>((resolve, reject) => {
-      const req = httpRequest(
+      const req = httpsRequest(
         {
           hostname: "127.0.0.1",
-          port: harness.relayPort,
+          port: harness.sniPort,
+          servername: harness.subdomainHost,
+          ca: harness.caCertPem,
           method: "GET",
           path: "/api/agui/observe?agentId=a_triage",
           headers: {
@@ -1171,9 +1348,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     // 2. Refusal of forbidden WS paths over tunnel (/api/v1/peer/ws, /api/v1/peer/relay).
     for (const forbiddenWs of ["/api/v1/peer/ws", "/api/v1/peer/relay"]) {
       const rejectedStatus = await new Promise<number>((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}${forbiddenWs}`, {
-          headers: { host: harness.subdomainHost },
-        });
+        const ws = harness.openWs(forbiddenWs);
         ws.once("unexpected-response", (_req, res) => {
           res.resume();
           resolve(res.statusCode ?? 0);
@@ -1188,9 +1363,8 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     }
 
     // 3. End-to-end WebSocket (/api/agui/ws) bidirectional frames over tunnel.
-    const aguiWs = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/agui/ws`, {
+    const aguiWs = harness.openWs("/api/agui/ws", {
       headers: {
-        host: harness.subdomainHost,
         authorization: `Bearer ${verified.token}`,
       },
     });
@@ -1216,10 +1390,12 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
 
     // 4. Open a second idle SSE stream to verify immediate teardown when Remote Access is toggled OFF.
     let activeSseEnded = false;
-    const sseReq = httpRequest(
+    const sseReq = httpsRequest(
       {
         hostname: "127.0.0.1",
-        port: harness.relayPort,
+        port: harness.sniPort,
+        servername: harness.subdomainHost,
+        ca: harness.caCertPem,
         method: "GET",
         path: "/api/agui/observe?agentId=a_triage",
         headers: {
@@ -1246,7 +1422,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       aguiWs.once("close", () => resolve());
     });
 
-    // Toggle Remote Access OFF -> tunnel closes immediately, active WS & SSE abort, subsequent requests return 503!
+    // Toggle Remote Access OFF -> tunnel closes immediately, active WS & SSE abort, subsequent blind TLS connections close!
     const offRes = await harness.nodeDispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
@@ -1268,12 +1444,14 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
       { timeout: 3_000 },
     );
 
-    const offlineRes = await httpOverRelay({
-      port: harness.relayPort,
-      hostHeader: harness.subdomainHost,
-      path: "/login",
-    });
-    expect(offlineRes.status).toBe(503);
+    await expect(
+      httpOverRelay({
+        port: harness.sniPort,
+        hostHeader: harness.subdomainHost,
+        caCertPem: harness.caCertPem,
+        path: "/login",
+      }),
+    ).rejects.toThrow();
   });
 });
 
@@ -1295,7 +1473,8 @@ async function enrollAndVerifyDeviceOverHarness(
   };
   const deviceKey = generateEd25519Key();
   const claimRes = await httpOverRelay({
-    port: harness.relayPort,
+    port: harness.sniPort,
+    caCertPem: harness.caCertPem,
     hostHeader: harness.subdomainHost,
     method: "POST",
     path: "/api/v1/device-auth/enroll/claim",
@@ -1349,7 +1528,8 @@ async function enrollAndVerifyDeviceOverHarness(
   }
 
   const chRes = await httpOverRelay({
-    port: harness.relayPort,
+    port: harness.sniPort,
+    caCertPem: harness.caCertPem,
     hostHeader: harness.subdomainHost,
     method: "POST",
     path: "/api/v1/device-auth/challenge",
@@ -1364,7 +1544,8 @@ async function enrollAndVerifyDeviceOverHarness(
   };
 
   const verifyRes = await httpOverRelay({
-    port: harness.relayPort,
+    port: harness.sniPort,
+    caCertPem: harness.caCertPem,
     hostHeader: harness.subdomainHost,
     method: "POST",
     path: "/api/v1/device-auth/verify",
@@ -1629,7 +1810,8 @@ describe("Security Regression Tests (H1-H4)", () => {
     ];
     for (const entry of blockedHttpRoutes) {
       const res = await httpOverRelay({
-        port: harness.relayPort,
+        port: harness.sniPort,
+        caCertPem: harness.caCertPem,
         hostHeader: harness.subdomainHost,
         method: entry.method,
         path: entry.path,
@@ -1650,7 +1832,8 @@ describe("Security Regression Tests (H1-H4)", () => {
       { authorization: `Bearer ${operatorBearer.accessToken}` },
     ] as Array<Record<string, string>>) {
       const membersRes = await httpOverRelay({
-        port: harness.relayPort,
+        port: harness.sniPort,
+        caCertPem: harness.caCertPem,
         hostHeader: harness.subdomainHost,
         path: "/api/v1/members",
         headers: authHeaders,
@@ -1658,7 +1841,8 @@ describe("Security Regression Tests (H1-H4)", () => {
       expect([401, 403]).toContain(membersRes.status);
 
       const observeRes = await httpOverRelay({
-        port: harness.relayPort,
+        port: harness.sniPort,
+        caCertPem: harness.caCertPem,
         hostHeader: harness.subdomainHost,
         path: "/api/agui/observe?agentId=a_triage",
         headers: authHeaders,
@@ -1668,7 +1852,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 3. Valid devicePrincipal succeeds on allowed endpoints.
     const validMembersRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       path: "/api/v1/members",
       headers: { authorization: `Bearer ${device.token}` },
@@ -1678,9 +1863,8 @@ describe("Security Regression Tests (H1-H4)", () => {
     // 4. /api/v1/agents/:id/acp WS MUST NOT be admitted over tunnel.
     expect(isAllowedTunnelWsPath("/api/v1/agents/a_triage/acp")).toBe(false);
     const acpWsRejected = await new Promise<number>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/v1/agents/a_triage/acp`, {
+      const ws = harness.openWs("/api/v1/agents/a_triage/acp", {
         headers: {
-          host: harness.subdomainHost,
           authorization: `Bearer ${device.token}`,
         },
       });
@@ -1703,9 +1887,8 @@ describe("Security Regression Tests (H1-H4)", () => {
       { authorization: `Bearer ${operatorBearer.accessToken}` },
     ] as Array<Record<string, string>>) {
       const wsOutcome = await new Promise<"rejected" | "opened_and_replied">((resolve) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/agui/ws`, {
+        const ws = harness.openWs("/api/agui/ws", {
           headers: {
-            host: harness.subdomainHost,
             ...wsAuthHeaders,
           },
         });
@@ -1753,8 +1936,9 @@ describe("Security Regression Tests (H1-H4)", () => {
       readMachineId: () => `t957-h3-${dir}`,
     });
 
-    let mode: "pre_registered" | "spoofed_public_url" | "malicious_paths" = "pre_registered";
+    let mode: "pre_registered" | "spoofed_public_url" | "non_blind_relay" | "malicious_paths" = "pre_registered";
     const rogueResponses: Array<Record<string, unknown>> = [];
+    const closeEvents: Array<{ code: number; reason: string }> = [];
     const fetchHandler = vi.fn(async () => new Response("ok", { status: 200 }));
     const wsUpgradeHandler = vi.fn();
 
@@ -1766,6 +1950,9 @@ describe("Security Regression Tests (H1-H4)", () => {
     const expectedPublicUrl = buildTunnelPublicUrl(rogueRelayUrl, signing.nodeId);
 
     rogueWss.on("connection", (ws) => {
+      ws.on("close", (code, reasonBuf) => {
+        closeEvents.push({ code, reason: reasonBuf.toString("utf8") });
+      });
       ws.send(JSON.stringify({ t: "tunnel.challenge", nonce: "n-1" }));
       ws.on("message", (raw) => {
         const msg = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -1803,6 +1990,41 @@ describe("Security Regression Tests (H1-H4)", () => {
                 nodeId: signing.nodeId,
                 publicUrl: "https://evil.com",
                 heartbeatIntervalMs: 5000,
+                relayBlind: true,
+              }),
+            );
+            return;
+          }
+          if (mode === "non_blind_relay") {
+            // Omit relayBlind: true on registration.
+            ws.send(
+              JSON.stringify({
+                t: "tunnel.registered",
+                nodeId: signing.nodeId,
+                publicUrl: expectedPublicUrl,
+                heartbeatIntervalMs: 5000,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "http.req.start",
+                streamId: "old-relay-http",
+                method: "GET",
+                pathAndQuery: "/api/v1/members",
+                headers: [],
+                remoteIp: "1.2.3.4",
+                proto: "https",
+                hasBody: false,
+              }),
+            );
+            ws.send(
+              JSON.stringify({
+                t: "ws.open",
+                streamId: "old-relay-ws",
+                pathAndQuery: "/api/agui/ws",
+                headers: [["authorization", "Bearer nx_dev_test"]],
+                remoteIp: "1.2.3.4",
+                proto: "https",
               }),
             );
             return;
@@ -1814,6 +2036,7 @@ describe("Security Regression Tests (H1-H4)", () => {
                 nodeId: signing.nodeId,
                 publicUrl: expectedPublicUrl,
                 heartbeatIntervalMs: 5000,
+                relayBlind: true,
               }),
             );
             ws.send(
@@ -1886,11 +2109,19 @@ describe("Security Regression Tests (H1-H4)", () => {
     });
     cleanups.push(() => client.stop());
 
-    // Phase 1: pre-registered frames rejected without hitting handlers.
+    // Phase 1: pre-registered http.req.start and ws.open frames are refused without hitting handlers.
     await client.start();
     await vi.waitFor(() => expect(rogueResponses.length).toBeGreaterThanOrEqual(2), { timeout: 3_000 });
-    expect(rogueResponses.find((r) => r.streamId === "pre-http-1")?.t).toBe("http.res.error");
-    expect(rogueResponses.find((r) => r.streamId === "pre-ws-1")?.t).toBe("ws.close");
+    expect(rogueResponses.find((r) => r.streamId === "pre-http-1")).toMatchObject({
+      t: "http.res.error",
+      status: 503,
+      code: "relay_blind_required",
+    });
+    expect(rogueResponses.find((r) => r.streamId === "pre-ws-1")).toMatchObject({
+      t: "ws.close",
+      code: 1008,
+      reason: "relay_blind_required",
+    });
     expect(fetchHandler).not.toHaveBeenCalled();
     expect(wsUpgradeHandler).not.toHaveBeenCalled();
 
@@ -1902,16 +2133,53 @@ describe("Security Regression Tests (H1-H4)", () => {
     await vi.waitFor(() => expect(client.getStatus().state).toBe("error"), { timeout: 3_000 });
     expect(client.getStatus().publicUrl).toBeNull();
 
-    // Phase 3: malicious pathAndQuery (absolute URL, //evil.com, WS .. traversal) rejected without hitting handlers.
+    // Phase 3: registration without relayBlind is refused with a clear error.
+    mode = "non_blind_relay";
+    rogueResponses.length = 0;
+    closeEvents.length = 0;
+    await client.stop();
+    await client.start();
+    await vi.waitFor(
+      () =>
+        expect(client.getStatus()).toMatchObject({
+          state: "error",
+          publicUrl: null,
+          relayBlind: false,
+        }),
+      { timeout: 3_000 },
+    );
+    expect(client.getStatus().lastError).toMatch(/relayBlind/i);
+    await vi.waitFor(() => expect(closeEvents.length).toBeGreaterThanOrEqual(1), { timeout: 3_000 });
+    expect(closeEvents[0]).toEqual({ code: 1008, reason: "relay_blind_required" });
+    expect(fetchHandler).not.toHaveBeenCalled();
+    expect(wsUpgradeHandler).not.toHaveBeenCalled();
+
+    // Phase 4: http.req.start and ws.open frames are always refused after relayBlind registration.
     mode = "malicious_paths";
     rogueResponses.length = 0;
     await client.stop();
     await client.start();
     await vi.waitFor(() => expect(rogueResponses.length).toBeGreaterThanOrEqual(4), { timeout: 3_000 });
-    expect(rogueResponses.find((r) => r.streamId === "bad-http-abs")?.t).toBe("http.res.error");
-    expect(rogueResponses.find((r) => r.streamId === "bad-http-proto-rel")?.t).toBe("http.res.error");
-    expect(rogueResponses.find((r) => r.streamId === "bad-ws-trav")?.t).toBe("ws.close");
-    expect(rogueResponses.find((r) => r.streamId === "bad-ws-proto-rel")?.t).toBe("ws.close");
+    expect(rogueResponses.find((r) => r.streamId === "bad-http-abs")).toMatchObject({
+      t: "http.res.error",
+      status: 503,
+      code: "relay_blind_required",
+    });
+    expect(rogueResponses.find((r) => r.streamId === "bad-http-proto-rel")).toMatchObject({
+      t: "http.res.error",
+      status: 503,
+      code: "relay_blind_required",
+    });
+    expect(rogueResponses.find((r) => r.streamId === "bad-ws-trav")).toMatchObject({
+      t: "ws.close",
+      code: 1008,
+      reason: "relay_blind_required",
+    });
+    expect(rogueResponses.find((r) => r.streamId === "bad-ws-proto-rel")).toMatchObject({
+      t: "ws.close",
+      code: 1008,
+      reason: "relay_blind_required",
+    });
     expect(fetchHandler).not.toHaveBeenCalled();
     expect(wsUpgradeHandler).not.toHaveBeenCalled();
 
@@ -1972,7 +2240,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 1. Cross-site Origin with nexus_device_session cookie -> 403!
     const crossOriginRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/messages",
@@ -1988,7 +2257,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 2. Missing Origin (and no Referer) with nexus_device_session cookie -> 403!
     const missingOriginRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/messages",
@@ -2003,7 +2273,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 3. Sec-Fetch-Site: cross-site -> 403!
     const crossSiteHeaderRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/messages",
@@ -2020,7 +2291,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 4. Logout with cross-site Origin -> 403!
     const logoutCrossOriginRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/logout",
@@ -2033,7 +2305,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 5. Matching Origin === effectivePublicUrl succeeds!
     const allowedRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/messages",
@@ -2049,7 +2322,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     // 6. Logout with matching Origin succeeds!
     const logoutAllowedRes = await httpOverRelay({
-      port: harness.relayPort,
+      port: harness.sniPort,
+      caCertPem: harness.caCertPem,
       hostHeader: harness.subdomainHost,
       method: "POST",
       path: "/api/v1/device-auth/logout",
@@ -2087,9 +2361,8 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     const probeAguiWsOverRelay = (headers: Record<string, string>) =>
       new Promise<{ outcome: "rejected_403" | "opened_and_replied" | "other"; detail: string }>((resolve) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${harness.relayPort}/api/agui/ws`, {
+        const ws = harness.openWs("/api/agui/ws", {
           headers: {
-            host: harness.subdomainHost,
             ...headers,
           },
         });
