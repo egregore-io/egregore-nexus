@@ -3371,7 +3371,7 @@ mod step_stamping_tests {
             .create(nexus_store::repos::NewSession {
                 session_id: sid.clone(),
                 name: Some("standalone-settle".into()),
-                agent: Some("claude".into()),
+                agent: Some("demo".into()),
                 kind: "agent".into(),
                 role: None,
                 tier: "agent".into(),
