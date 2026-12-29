@@ -1,3 +1,6 @@
+#[path = "support/safe_cleanup.rs"]
+mod safe_cleanup;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1231,9 +1234,10 @@ async fn claude_resume_replaces_same_identity_acp_owner_with_headed_runtime() {
 async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
     const ISOLATED_ENV: &str = "NEXUS_TEST_FALLBACK_CWD_ISOLATED";
     if std::env::var_os(ISOLATED_ENV).is_none() {
-        let temp_root = temp_dir("fallback-cwd-home");
-        let fake_home = temp_root.join("home");
-        let fake_nexus_home = temp_root.join("nexus-home");
+        let temp_root = safe_cleanup::OwnedTempDir::new("nexus-launch-reclaim-fallback-cwd-home")
+            .expect("create isolated temp root");
+        let fake_home = temp_root.path().join("home");
+        let fake_nexus_home = temp_root.path().join("nexus-home");
         std::fs::create_dir_all(&fake_home).unwrap();
         std::fs::create_dir_all(&fake_nexus_home).unwrap();
 
@@ -1244,15 +1248,14 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
                 "daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace",
                 "--nocapture",
             ])
-            .env(ISOLATED_ENV, &temp_root)
+            .env(ISOLATED_ENV, temp_root.path())
             .env("HOME", &fake_home)
             .env("USERPROFILE", &fake_home)
             .env("NEXUS_HOME", &fake_nexus_home)
             .output()
             .expect("spawn isolated fallback cwd test");
 
-        // Clean up only the temp directory created by this test, after child exits.
-        std::fs::remove_dir_all(&temp_root).unwrap();
+        // `temp_root` drops after the child exits and only removes the directory this test created.
         assert!(
             output.status.success(),
             "isolated fallback cwd test failed ({:?}):\nstdout:\n{}\nstderr:\n{}",

@@ -46,6 +46,10 @@ jobs:
         run: scripts/test-nexus-boundary-gate
       - name: Boundary gate
         run: scripts/check boundaries
+      - name: Test cleanup gate self-test
+        run: scripts/test-nexus-test-cleanup-gate
+      - name: Test cleanup gate
+        run: scripts/check test-cleanup
 
   rust:
     name: Rust regression gates

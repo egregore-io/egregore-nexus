@@ -22,7 +22,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/check [all|rust|rust-fmt|rust-test|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|silent-failures|load|hooks-practical|gateway|model-reporting] [extra args]
+Usage: scripts/check [all|rust|rust-fmt|rust-test|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|silent-failures|test-cleanup|load|hooks-practical|gateway|model-reporting] [extra args]
 EOF
 }
 
@@ -90,6 +90,11 @@ silent_failure_gate() {
   python3 scripts/nexus-silent-failure-gate
 }
 
+test_cleanup_gate() {
+  echo "── safety: test cleanup gate ──────────────"
+  python3 scripts/nexus-test-cleanup-gate
+}
+
 gateway_gate() {
   echo "── gateway: typecheck ────────────────────"
   pnpm --dir gateway typecheck
@@ -139,6 +144,7 @@ case "$MODE" in
   architecture)    architecture_ownership_gate ;;
   boundaries)      boundary_gate ;;
   silent-failures) silent_failure_gate ;;
+  test-cleanup)    test_cleanup_gate ;;
   model-reporting) model_reporting_gate ;;
   # Load-regression gate: full incident-replay run in the isolated docker env (phases 1-6,
   # ~10-15 min). NOT part of `all` — run before every deploy: scripts/check load

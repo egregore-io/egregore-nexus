@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/nexus-test-cleanup-gate."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+GATE = pathlib.Path(__file__).resolve().parent / "nexus-test-cleanup-gate"
+
+
+def run_gate(repo: pathlib.Path, baseline: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(GATE), "--repo", str(repo), "--baseline", str(baseline)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="nexus-test-cleanup-gate-") as td:
+        repo = pathlib.Path(td)
+        tests_dir = repo / "core" / "crates" / "demo" / "tests"
+        tests_dir.mkdir(parents=True)
+        baseline = repo / "baseline.json"
+        baseline.write_text(
+            json.dumps({"files": {"core/crates/demo/tests/existing.rs": {"&temp_root": 1}}}),
+            encoding="utf-8",
+        )
+
+        # 1. Existing file with exact pinned argument passes.
+        existing = tests_dir / "existing.rs"
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 0, f"expected pass, got {res.returncode}: {res.stderr}"
+
+        # 2. Swapping pinned &temp_root -> &cwd fails even at the same count (1).
+        existing.write_text("fn swap() { let _ = std::fs::remove_dir_all(&cwd); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        # 3. row.cwd.as_ref().unwrap().parent().unwrap() fails even inside baselined file.
+        existing.write_text(
+            "fn bad() { let _ = std::fs::remove_dir_all(row.cwd.as_ref().unwrap().parent().unwrap()); }\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
+
+        # 4. Multiline remove_dir_all(\n &cwd,\n) at ceiling 0 fails.
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n", encoding="utf-8")
+        added = tests_dir / "added.rs"
+        added.write_text(
+            "fn bad() {\n    let _ = std::fs::remove_dir_all(\n        &cwd,\n    );\n}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        # 5. Multiline HOME target fails as forbidden.
+        added.write_text(
+            'fn bad() {\n    let _ = std::fs::remove_dir_all(\n        format!("{HOME}/x"),\n    );\n}\n',
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
+        added.unlink()
+
+        # 6. Increasing count of pinned arg above ceiling fails.
+        existing.write_text(
+            "fn a() { let _ = std::fs::remove_dir_all(&temp_root); }\n"
+            "fn b() { let _ = std::fs::remove_dir_all(&temp_root); }\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "appears 2 time(s); ceiling is 1" in res.stderr, res.stderr
+
+        # 7. Char literal '"' / b'"', lifetime 'a, and comment before '(' cannot bypass the gate.
+        added.write_text(
+            "fn bad<'a>(_: &'a str) {\n"
+            "    let marker = '\"';\n"
+            "    let _ = std::fs::remove_dir_all(&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        added.write_text(
+            "fn bad() {\n"
+            "    let marker = b'\"';\n"
+            "    let _ = std::fs::remove_dir_all(&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        added.write_text(
+            "fn bad() {\n"
+            "    let _ = std::fs::remove_dir_all /* cleanup */ (&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+        added.unlink()
+
+        # 8. Comments (//, /* */), string literals, and safe_cleanup.rs helper are allowed.
+        helper = repo / "core" / "crates" / "nexus" / "tests" / "support" / "safe_cleanup.rs"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("pub fn ok() { let _ = std::fs::remove_dir_all(&x); }\n", encoding="utf-8")
+        existing.write_text(
+            "// std::fs::remove_dir_all(parent)\n"
+            "/* std::fs::remove_dir_all(\n   &cwd,\n) */\n"
+            'let s = "remove_dir_all(&cwd)";\n'
+            'let r = r#"remove_dir_all(parent)"#;\n'
+            "fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 0, f"expected pass with trivia+helper, got: {res.stderr}"
+
+    print("test-nexus-test-cleanup-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

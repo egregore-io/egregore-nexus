@@ -1,0 +1,426 @@
+{
+  "description": "Per-file pinned (argument -> count) ceiling for legacy raw remove_dir_all calls in core/crates/**/tests/. Counts may only decrease and arguments may not change; new cleanup must use support::safe_cleanup or tempfile::TempDir.",
+  "files": {
+    "core/crates/harness/antigravity/tests/adapter.rs": {
+      "&dir": 1,
+      "&tmp_dir": 2
+    },
+    "core/crates/harness/antigravity/tests/binary_resolution.rs": {
+      "&root": 3,
+      "root": 1
+    },
+    "core/crates/harness/antigravity/tests/headed.rs": {
+      "&root": 37
+    },
+    "core/crates/harness/antigravity/tests/model_reporting_large_hooks.rs": {
+      "&root": 2
+    },
+    "core/crates/harness/antigravity/tests/native_compaction.rs": {
+      "&self.0": 1
+    },
+    "core/crates/harness/antigravity/tests/revive_readiness.rs": {
+      "&self.root": 1
+    },
+    "core/crates/harness/antigravity/tests/workspace_direct_isolation.rs": {
+      "&self.0": 1
+    },
+    "core/crates/harness/claude/tests/claude_acp_executable.rs": {
+      "&dir": 9,
+      "root": 1
+    },
+    "core/crates/harness/claude/tests/claude_catalog_cache.rs": {
+      "&dir": 1
+    },
+    "core/crates/harness/claude/tests/hook_request_bridge.rs": {
+      "&self.0": 1
+    },
+    "core/crates/harness/claude/tests/launch_settings.rs": {
+      "root": 2
+    },
+    "core/crates/harness/claude/tests/model_catalog_discovery.rs": {
+      "&dir": 1
+    },
+    "core/crates/harness/claude/tests/native_compaction.rs": {
+      "&self.0": 1
+    },
+    "core/crates/harness/claude/tests/native_forwarder.rs": {
+      "dir": 3
+    },
+    "core/crates/harness/claude/tests/native_hooks.rs": {
+      "dir": 1
+    },
+    "core/crates/harness/claude/tests/native_parsers.rs": {
+      "&tmp_dir": 1
+    },
+    "core/crates/harness/claude/tests/native_statusline.rs": {
+      "dir": 5
+    },
+    "core/crates/harness/claude/tests/skill.rs": {
+      "dir": 1
+    },
+    "core/crates/harness/claude/tests/transcript_tail_incremental.rs": {
+      "dir": 8,
+      "fdir": 1
+    },
+    "core/crates/harness/codex/tests/app_server_bridge.rs": {
+      "&dir": 2,
+      "&dir.0": 1,
+      "&external_session_dir": 2,
+      "&root": 1,
+      "&self.0": 1,
+      "&session_dir": 5,
+      "dir": 4,
+      "new_dir": 1,
+      "old_dir": 1,
+      "root": 26,
+      "root_err": 1,
+      "session_dir": 1
+    },
+    "core/crates/harness/codex/tests/app_server_client.rs": {
+      "dir": 1
+    },
+    "core/crates/harness/codex/tests/app_server_config.rs": {
+      "dir": 1
+    },
+    "core/crates/harness/codex/tests/app_server_forwarder.rs": {
+      "&dir": 7
+    },
+    "core/crates/harness/codex/tests/app_server_launch_policy.rs": {
+      "&dir": 6
+    },
+    "core/crates/harness/codex/tests/app_server_machine_auth.rs": {
+      "&root": 5
+    },
+    "core/crates/harness/codex/tests/app_server_memory_limits.rs": {
+      "&root": 1,
+      "&self.root": 1
+    },
+    "core/crates/harness/codex/tests/app_server_resume_seed.rs": {
+      "root": 4,
+      "state_root": 3
+    },
+    "core/crates/harness/codex/tests/app_server_rollout_discovery.rs": {
+      "&dir": 3
+    },
+    "core/crates/harness/codex/tests/app_server_runtime_state.rs": {
+      "&session_dir": 4
+    },
+    "core/crates/harness/codex/tests/app_server_steer.rs": {
+      "dir": 11
+    },
+    "core/crates/harness/codex/tests/app_server_supervisor.rs": {
+      "dir": 1
+    },
+    "core/crates/harness/codex/tests/app_server_turn_completion.rs": {
+      "&dir": 12
+    },
+    "core/crates/harness/codex/tests/app_server_turn_notification_shapes.rs": {
+      "&dir": 2,
+      "dir": 1
+    },
+    "core/crates/harness/codex/tests/codex_adapter.rs": {
+      "&self.0": 1,
+      "root": 3
+    },
+    "core/crates/harness/codex/tests/codex_executable_resolution.rs": {
+      "&root": 1,
+      "root": 1
+    },
+    "core/crates/harness/codex/tests/executable.rs": {
+      "package_root": 1
+    },
+    "core/crates/harness/codex/tests/one_codex_home_per_session.rs": {
+      "&root": 3
+    },
+    "core/crates/harness/codex/tests/rollout_trim.rs": {
+      "&self.0": 1
+    },
+    "core/crates/harness/codex/tests/skill_bootstrap.rs": {
+      "&copy_synth": 1,
+      "&dir": 9,
+      "&edit_synth": 1,
+      "&edited": 1,
+      "&extra": 2,
+      "&extra_pages": 1,
+      "&link_synth": 1,
+      "&nexus_home": 7,
+      "&note_synth": 1,
+      "&personal_target": 1,
+      "&real_codex": 2,
+      "&replaced": 1,
+      "&retarget_synth": 1,
+      "&shared_root": 5,
+      "&synth": 1,
+      "&synthetic": 1,
+      "&untracked": 1,
+      "&user_pages": 1,
+      "dir": 1
+    },
+    "core/crates/harness/codex/tests/unit/app_server_bridge.rs": {
+      "&dir": 2,
+      "&root": 2
+    },
+    "core/crates/harness/codex/tests/unit/app_server_group.rs": {
+      "&dir": 1
+    },
+    "core/crates/harness/codex/tests/unit/app_server_transport.rs": {
+      "rollout_dir": 1
+    },
+    "core/crates/harness/codex/tests/unit/app_server_turn_completion.rs": {
+      "&dir": 5
+    },
+    "core/crates/harness/codex/tests/unit/storage_binding.rs": {
+      "dir": 2
+    },
+    "core/crates/harness/core/tests/native_executable.rs": {
+      "&root": 4
+    },
+    "core/crates/harness/core/tests/opencode_executable.rs": {
+      "&root": 1,
+      "linux_root": 1,
+      "root": 7,
+      "windows_root": 1
+    },
+    "core/crates/harness/opencode/tests/serve_config.rs": {
+      "root": 3
+    },
+    "core/crates/nexus-agent/tests/acp_bootstrap_execution.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-agent/tests/acp_engine.rs": {
+      "&dir": 5,
+      "dir": 12
+    },
+    "core/crates/nexus-agent/tests/acp_memory_limits.rs": {
+      "&root": 1,
+      "&self.root": 1
+    },
+    "core/crates/nexus-agent/tests/acp_native_bootstrap.rs": {
+      "dir": 3
+    },
+    "core/crates/nexus-agent/tests/acp_primary_observation.rs": {
+      "directory": 5
+    },
+    "core/crates/nexus-agent/tests/acp_session_config.rs": {
+      "dir": 13
+    },
+    "core/crates/nexus-agent/tests/acp_session_protocol.rs": {
+      "&self.0": 1,
+      "directory": 10
+    },
+    "core/crates/nexus-agent/tests/acp_slash_guard_and_timeout.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-agent/tests/agent_service.rs": {
+      "dir": 1
+    },
+    "core/crates/nexus-agent/tests/harness_binary_resolution.rs": {
+      "&root": 2
+    },
+    "core/crates/nexus-agent/tests/harness_bootstrap.rs": {
+      "&cwd": 5,
+      "&dir": 5,
+      "&home": 6,
+      "&nexus_home": 4,
+      "&ws": 1,
+      "dir": 2
+    },
+    "core/crates/nexus-agent/tests/headless_acp_prompt_acceptance.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-agent/tests/initial_launch_promotion.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-agent/tests/live_smoke.rs": {
+      "&dir": 3
+    },
+    "core/crates/nexus-agent/tests/mcp_identity.rs": {
+      "&dir": 1,
+      "&home": 1
+    },
+    "core/crates/nexus-agent/tests/opencode_legacy_acp.rs": {
+      "&dir": 4
+    },
+    "core/crates/nexus-agent/tests/provider_auth_reasons.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus-agent/tests/spawn_spec.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus-agent/tests/unit/acp_configured_lock_order.rs": {
+      "root": 1
+    },
+    "core/crates/nexus-common/tests/agent_memory.rs": {
+      "&bad_dir": 1,
+      "&dir": 5,
+      "&sym_dir": 1,
+      "&toml_dir": 1
+    },
+    "core/crates/nexus-common/tests/config.rs": {
+      "&dir": 2,
+      "&fake_home": 1,
+      "&nexus_dir": 1,
+      "dir": 4
+    },
+    "core/crates/nexus-common/tests/node_identity.rs": {
+      "&self.path": 1
+    },
+    "core/crates/nexus-common/tests/proxy_owned_reader.rs": {
+      "&dir": 3
+    },
+    "core/crates/nexus-common/tests/secret_store.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus-pty/tests/mux_backend.rs": {
+      "&self.path": 1
+    },
+    "core/crates/nexus-pty/tests/unit/screen_model_containment.rs": {
+      "&tmp_dir": 1
+    },
+    "core/crates/nexus-store/tests/boot_epoch.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-store/tests/bus_paste_recovery.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-store/tests/lens_file_identities.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus-store/tests/migrate.rs": {
+      "dir": 2
+    },
+    "core/crates/nexus-store/tests/named_stream_migrate.rs": {
+      "dir": 2
+    },
+    "core/crates/nexus-store/tests/named_stream_raw.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus-store/tests/store_location.rs": {
+      "&dir": 1,
+      "dir": 1
+    },
+    "core/crates/nexus-store/tests/wal_and_ownership.rs": {
+      "&dir": 4,
+      "dir": 1
+    },
+    "core/crates/nexus-store/tests/writer_queue_and_authorizer.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/accounts_passthrough_launch.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/accounts_plugin_migration.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/agy_proxy_swap_core.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/antigravity_native_forwarder.rs": {
+      "&root": 3
+    },
+    "core/crates/nexus/tests/app_unit.rs": {
+      "root": 1
+    },
+    "core/crates/nexus/tests/claude_native_forwarder_loop.rs": {
+      "&root": 2
+    },
+    "core/crates/nexus/tests/claude_proxy_prelaunch_probe.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus/tests/codex_appserver_launch.rs": {
+      "&session_dir": 1,
+      "root": 3
+    },
+    "core/crates/nexus/tests/core_proxy_pairing_and_claude_hook.rs": {
+      "&root": 2
+    },
+    "core/crates/nexus/tests/daemon_ipc.rs": {
+      "home": 8
+    },
+    "core/crates/nexus/tests/extension_points_and_sandbox_matrix.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/headless_acp_prompt_acceptance.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/home_isolation.rs": {
+      "&bench_ep_dir": 1
+    },
+    "core/crates/nexus/tests/hub_daemon_plugin_mcp_gate.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/identities_plugin_migration.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/isolated_account_launch_enforcement.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/live_e2e.rs": {
+      "&tmp_cwd": 1,
+      "&tmp_dir": 1
+    },
+    "core/crates/nexus/tests/manifest_and_hot_lifecycle.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/migration_parity.rs": {
+      "&root": 2
+    },
+    "core/crates/nexus/tests/nexus_home_resolution.rs": {
+      "&fake_home": 1,
+      "&nexus_home": 1
+    },
+    "core/crates/nexus/tests/plugin_db_ipc.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/proxy_routing_plugin_migration.rs": {
+      "&self.0": 1,
+      "nexus_home.join(\"plugins/egregore.proxy\")": 1,
+      "p": 1
+    },
+    "core/crates/nexus/tests/release_restart_drill.rs": {
+      "&root": 1
+    },
+    "core/crates/nexus/tests/roles_standing_instructions.rs": {
+      "pdir.join(\"rules\")": 1
+    },
+    "core/crates/nexus/tests/safe_ctrlc.rs": {
+      "&cwd": 1
+    },
+    "core/crates/nexus/tests/script_identities_and_provenance.rs": {
+      "&tmp": 2
+    },
+    "core/crates/nexus/tests/session_fork_rewind.rs": {
+      "&empty_claude_dir": 1,
+      "&tmp_root": 1
+    },
+    "core/crates/nexus/tests/session_identity_continuity.rs": {
+      "&key_dir": 1
+    },
+    "core/crates/nexus/tests/session_mint_ledger.rs": {
+      "&tmp": 1
+    },
+    "core/crates/nexus/tests/sign_in_attention.rs": {
+      "&self.0": 1
+    },
+    "core/crates/nexus/tests/store_read_client.rs": {
+      "&dir": 2
+    },
+    "core/crates/nexus/tests/unit/daemon_ipc.rs": {
+      "&dir": 1
+    },
+    "core/crates/nexus/tests/unit/delivery.rs": {
+      "&dir": 2
+    },
+    "core/crates/nexus/tests/unit/pty_supervisor.rs": {
+      "&dir": 3,
+      "dir": 6
+    },
+    "core/crates/nexus/tests/unit/terminal_socket.rs": {
+      "&dir": 3
+    },
+    "core/crates/nexus/tests/workspace_cwd.rs": {
+      "&project_x": 1,
+      "&self.0": 1
+    }
+  }
+}
