@@ -2243,7 +2243,22 @@ async fn claude_headed_model_change_waits_out_a_turn_that_a_bus_message_joined()
     while !terminal.contents().contains("esc to interrupt") {
         tokio::task::yield_now().await;
     }
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "work", 2)], Some(2), true);
+    let hook_with_prompt = |kind: &str, prompt_id: &str, prompt: &str, offset: u64| {
+        parse_hook_record(
+            &serde_json::json!({
+                "event": kind,
+                "session_id": "native",
+                "prompt_id": prompt_id,
+                "prompt": prompt,
+            }),
+            offset,
+        )
+    };
+    completion.observe_hooks(
+        &[hook_with_prompt("UserPromptSubmit", "work", "work", 2)],
+        Some(2),
+        true,
+    );
     harness
         .fixture_acp_call(
             "_nexus/session/queue_model_switch",
@@ -2251,7 +2266,11 @@ async fn claude_headed_model_change_waits_out_a_turn_that_a_bus_message_joined()
         )
         .await
         .unwrap();
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "bus", 3)], Some(3), true);
+    completion.observe_hooks(
+        &[hook_with_prompt("UserPromptSubmit", "bus", "bus", 3)],
+        Some(3),
+        true,
+    );
     for _ in 0..4 {
         tokio::time::sleep(Duration::from_secs(8)).await;
         let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
