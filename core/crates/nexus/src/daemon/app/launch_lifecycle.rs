@@ -805,7 +805,7 @@ impl AppState {
             }
         }
         if self.agent_concrete.is_none() {
-            if authority == EnsureAuthority::ExplicitOperatorResume {
+            if authority.is_explicit_operator() {
                 self.clear_operator_stop_for_row(&row).await?;
             }
             return Ok(session);
