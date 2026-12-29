@@ -1,0 +1,905 @@
+#!/usr/bin/env python3
+"""Exercise the documented Nexus user-guide commands in an isolated temp home.
+
+Creates fresh HOME and NEXUS_HOME directories inside a temporary folder, picks a
+free loopback port (never 4100), runs the offline single-machine user-guide
+steps one after another, checks each result against what the page promises, and
+always stops child processes and removes temporary files on exit.
+
+No provider accounts and no external network access are required. Steps that
+require provider sign-in, two distinct OS machine IDs, systemd, or a desktop UI
+are explicitly reported as NOT RUN with the reason.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+
+FORBIDDEN_PORT = 4100
+DEFAULT_WAIT_SECONDS = 60.0
+DEFAULT_CMD_TIMEOUT = 60.0
+SCRIPT_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class StepResult:
+    page: str
+    step: str
+    status: str  # PASS | FAIL | NOT RUN
+    detail: str = ""
+
+
+class CheckRunner:
+    def __init__(
+        self,
+        nexus_bin: Path,
+        env: dict[str, str],
+        gateway_port: int,
+        timeout: float,
+        verbose: bool,
+    ) -> None:
+        self.nexus_bin = nexus_bin
+        self.env = env
+        self.gateway_port = gateway_port
+        self.timeout = timeout
+        self.verbose = verbose
+        self.results: list[StepResult] = []
+        self.state: dict[str, str] = {}
+
+    def exec(
+        self,
+        *args: str,
+        timeout: Optional[float] = None,
+        extra_env: Optional[dict[str, str]] = None,
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = self.env if extra_env is None else {**self.env, **extra_env}
+        cmd = [str(self.nexus_bin), *args]
+        if self.verbose:
+            print(f"    $ {' '.join(cmd)}", flush=True)
+        proc = subprocess.run(
+            cmd,
+            env=run_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout or self.timeout,
+        )
+        if self.verbose:
+            out = (proc.stdout + proc.stderr).strip()
+            if out:
+                for line in out.splitlines()[:12]:
+                    print(f"      {line}", flush=True)
+        return proc
+
+    def run_step(
+        self,
+        page: str,
+        step: str,
+        fn: Callable[[], Optional[str]],
+    ) -> bool:
+        try:
+            detail = fn() or ""
+        except AssertionError as exc:
+            msg = str(exc) or "assertion failed"
+            self.results.append(StepResult(page=page, step=step, status="FAIL", detail=msg))
+            print(f"[FAIL]    {page}: {step} -- {msg}", flush=True)
+            return False
+        except subprocess.TimeoutExpired as exc:
+            msg = f"timed out after {exc.timeout}s"
+            self.results.append(StepResult(page=page, step=step, status="FAIL", detail=msg))
+            print(f"[FAIL]    {page}: {step} -- {msg}", flush=True)
+            return False
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{type(exc).__name__}: {exc}"
+            self.results.append(StepResult(page=page, step=step, status="FAIL", detail=msg))
+            print(f"[FAIL]    {page}: {step} -- {msg}", flush=True)
+            return False
+        self.results.append(StepResult(page=page, step=step, status="PASS", detail=detail))
+        suffix = f" ({detail})" if detail else ""
+        print(f"[PASS]    {page}: {step}{suffix}", flush=True)
+        return True
+
+    def skip_step(self, page: str, step: str, reason: str) -> None:
+        self.results.append(StepResult(page=page, step=step, status="NOT RUN", detail=reason))
+        print(f"[NOT RUN] {page}: {step} -- {reason}", flush=True)
+
+
+def pick_free_loopback_port() -> int:
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = int(sock.getsockname()[1])
+        if port != FORBIDDEN_PORT and port > 1024:
+            return port
+    raise RuntimeError("could not allocate a free loopback port other than 4100")
+
+
+def combined_output(proc: subprocess.CompletedProcess[str]) -> str:
+    return f"{proc.stdout}\n{proc.stderr}".strip()
+
+
+def assert_exit(
+    proc: subprocess.CompletedProcess[str],
+    expected: int,
+    label: str,
+) -> None:
+    if proc.returncode != expected:
+        snippet = combined_output(proc).replace("\n", " | ")[:240]
+        raise AssertionError(
+            f"{label}: expected exit {expected}, got {proc.returncode}: {snippet}"
+        )
+
+
+def resolve_nexus_binary(explicit: Optional[str], build_if_missing: bool) -> Path:
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"nexus binary not found: {path}")
+        return path
+
+    env_bin = os.environ.get("NEXUS_BIN", "").strip()
+    if env_bin:
+        path = Path(env_bin).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f"NEXUS_BIN not found: {path}")
+        return path
+
+    target_dirs: list[Path] = []
+    cargo_target_env = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if cargo_target_env:
+        target_dirs.append(Path(cargo_target_env).expanduser().resolve())
+    target_dirs.append(SCRIPT_REPO_ROOT / "core" / "target")
+
+    for target_dir in target_dirs:
+        for profile in ("release", "debug"):
+            candidate = target_dir / profile / "nexus"
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+
+    if build_if_missing:
+        print("Building nexus binary via cargo build --bin nexus ...", flush=True)
+        subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--manifest-path",
+                str(SCRIPT_REPO_ROOT / "core" / "Cargo.toml"),
+                "-p",
+                "egregore-nexus",
+                "--bin",
+                "nexus",
+            ],
+            check=True,
+        )
+        for target_dir in target_dirs:
+            built = target_dir / "debug" / "nexus"
+            if built.is_file() and os.access(built, os.X_OK):
+                return built
+
+    raise FileNotFoundError(
+        "no nexus binary found; pass --nexus-bin PATH or --build"
+    )
+
+
+def write_executable(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def build_sample_plugin_package(root: Path, dirname: str, version: str) -> Path:
+    """Create a minimal local plugin directory for offline add/upgrade/remove checks."""
+    pkg = root / dirname
+    plugin_id = "guide-sample"
+    bin_rel = f"bin/nexus-{plugin_id}"
+    script = f"#!/bin/sh\necho 'guide-sample {version}'\n"
+    write_executable(pkg / bin_rel, script)
+    digest = hashlib.sha256(script.encode("utf-8")).hexdigest()
+    manifest = {
+        "schemaVersion": 2,
+        "id": plugin_id,
+        "package": "@local/guide-sample",
+        "version": version,
+        "displayName": "Guide Sample",
+        "summary": "Offline local fixture for plugin lifecycle checks",
+        "tier": "standard",
+        "binary": bin_rel,
+        "stateDir": plugin_id,
+        "capabilities": [f"{plugin_id}.cli"],
+        "files": {bin_rel: digest},
+    }
+    (pkg / "nexus-plugin.json").write_text(
+        json.dumps(manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return pkg
+
+
+def terminate_process_group(proc: subprocess.Popen[bytes], label: str) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        print(f"warning: could not reap {label} (pid {proc.pid})", file=sys.stderr)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the offline, single-machine Nexus user-guide commands inside an "
+            "isolated temporary home (never ~/.nexus and never port 4100)."
+        )
+    )
+    parser.add_argument(
+        "--nexus-bin",
+        help="Path to the nexus executable (defaults to NEXUS_BIN or core/target/{release,debug}/nexus).",
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        help="Optional staged Nexus runtime directory containing gateway/, plugins/, and bin/.",
+    )
+    parser.add_argument(
+        "--gateway-bin",
+        help="Optional nexus-gateway executable path (defaults to NEXUS_GATEWAY_BIN or runtime-dir wrapper).",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="Build core/target/debug/nexus with cargo if no binary is found.",
+    )
+    parser.add_argument(
+        "--keep-tmp",
+        action="store_true",
+        help="Keep the temporary NEXUS_HOME directory on exit for inspection.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print executed commands and truncated command output.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_CMD_TIMEOUT,
+        help=f"Per-command timeout in seconds (default: {int(DEFAULT_CMD_TIMEOUT)}).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    nexus_bin = resolve_nexus_binary(args.nexus_bin, args.build)
+
+    runtime_dir_raw = args.runtime_dir or os.environ.get("NEXUS_RUNTIME_DIR", "").strip()
+    runtime_dir = Path(runtime_dir_raw).expanduser().resolve() if runtime_dir_raw else None
+    if runtime_dir is not None and not runtime_dir.is_dir():
+        raise FileNotFoundError(f"runtime directory not found: {runtime_dir}")
+
+    gateway_port = pick_free_loopback_port()
+    tmp_base = "/tmp" if os.name == "posix" and Path("/tmp").is_dir() and len(tempfile.gettempdir()) > 32 else None
+    tmp_root = Path(tempfile.mkdtemp(prefix="nug-", dir=tmp_base))
+    daemon_proc: Optional[subprocess.Popen[bytes]] = None
+    gateway_attempted = False
+    gateway_started = False
+    gateway_stop_failed = False
+    stop_requested = False
+
+    def handle_signal(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGINT, handle_signal)
+    signal.signal(signal.SIGTERM, handle_signal)
+
+    try:
+        clean_home = tmp_root / "h"
+        nexus_home = tmp_root / "nh"
+        wrap_dir = tmp_root / "wrap"
+        fixtures_dir = tmp_root / "fixtures"
+        for directory in (clean_home, nexus_home, wrap_dir, fixtures_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+        env: dict[str, str] = {
+            "HOME": str(clean_home),
+            "NEXUS_HOME": str(nexus_home),
+            "NEXUS_NO_SETUP": "1",
+            "NEXUS_GATEWAY_PORT": str(gateway_port),
+            "PATH": f"{nexus_bin.parent}:{wrap_dir}:{os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
+        }
+        if runtime_dir is not None:
+            env["NEXUS_RUNTIME_DIR"] = str(runtime_dir)
+
+        gateway_bin_raw = args.gateway_bin or os.environ.get("NEXUS_GATEWAY_BIN", "").strip()
+        gateway_bin: Optional[Path] = None
+        if gateway_bin_raw:
+            gateway_bin = Path(gateway_bin_raw).expanduser().resolve()
+            if not gateway_bin.is_file():
+                raise FileNotFoundError(f"gateway executable not found: {gateway_bin}")
+        elif runtime_dir is not None:
+            gw_script = runtime_dir / "gateway" / "scripts" / "nexus-gateway.mjs"
+            if gw_script.is_file():
+                wrapper = wrap_dir / "nexus-gateway"
+                write_executable(
+                    wrapper,
+                    f"#!/bin/sh\nexec node '{gw_script}' \"$@\"\n",
+                )
+                gateway_bin = wrapper
+
+        if gateway_bin is not None:
+            env["NEXUS_GATEWAY_BIN"] = str(gateway_bin)
+
+        print(
+            f"Running user-guide checks with binary={nexus_bin} "
+            f"nexus_home={nexus_home} gateway_port={gateway_port}",
+            flush=True,
+        )
+
+        runner = CheckRunner(
+            nexus_bin=nexus_bin,
+            env=env,
+            gateway_port=gateway_port,
+            timeout=args.timeout,
+            verbose=args.verbose,
+        )
+
+        # install-and-first-agent: version & initial down state
+        def check_version() -> str:
+            proc = runner.exec("--version")
+            assert_exit(proc, 0, "nexus --version")
+            out = combined_output(proc)
+            match = re.search(r"\b(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)\b", out)
+            if not match:
+                raise AssertionError(f"expected version string, got: {out!r}")
+            runner.state["version"] = match.group(1)
+            return match.group(1)
+
+        runner.run_step("install-and-first-agent", "nexus --version", check_version)
+        runner.run_step(
+            "install-and-first-agent",
+            "nexus daemon status (before start)",
+            lambda: (assert_exit(runner.exec("daemon", "status"), 2, "daemon status down"), "exit 2")[1],
+        )
+
+        # Start isolated daemon in foreground mode inside its own process group.
+        daemon_log_path = nexus_home / "daemon-stdout.log"
+        with daemon_log_path.open("wb") as daemon_log:
+            daemon_proc = subprocess.Popen(
+                [str(nexus_bin), "daemon", "run"],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=daemon_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        def wait_daemon_ready() -> str:
+            deadline = time.monotonic() + DEFAULT_WAIT_SECONDS
+            last = ""
+            while time.monotonic() < deadline:
+                if daemon_proc is not None and daemon_proc.poll() is not None:
+                    log_tail = daemon_log_path.read_text(encoding="utf-8", errors="replace")[-600:]
+                    raise AssertionError(f"daemon exited early ({daemon_proc.returncode}): {log_tail}")
+                try:
+                    proc = runner.exec("daemon", "status", timeout=20.0)
+                except subprocess.TimeoutExpired:
+                    last = "status timed out while starting"
+                    time.sleep(0.5)
+                    continue
+                if proc.returncode == 0:
+                    return "exit 0"
+                last = f"exit {proc.returncode}: {combined_output(proc)[:120]}"
+                time.sleep(0.5)
+            log_tail = daemon_log_path.read_text(encoding="utf-8", errors="replace")[-600:] if daemon_log_path.exists() else ""
+            raise AssertionError(
+                f"daemon did not become healthy in {DEFAULT_WAIT_SECONDS}s ({last}) | log: {log_tail}"
+            )
+
+        daemon_ready = runner.run_step(
+            "running-it",
+            "nexus daemon run -> nexus daemon status",
+            wait_daemon_ready,
+        )
+
+        if daemon_ready:
+            # Start Gateway only when a gateway binary/wrapper is available.
+            if gateway_bin is not None:
+                def start_gateway() -> str:
+                    nonlocal gateway_attempted
+                    gateway_attempted = True
+                    proc = runner.exec("gateway", "start")
+                    assert_exit(proc, 0, "gateway start")
+                    deadline = time.monotonic() + DEFAULT_WAIT_SECONDS
+                    while time.monotonic() < deadline:
+                        try:
+                            status = runner.exec("gateway", "status", timeout=20.0)
+                        except subprocess.TimeoutExpired:
+                            time.sleep(0.5)
+                            continue
+                        if status.returncode == 0:
+                            return f"port {gateway_port}"
+                        time.sleep(0.5)
+                    raise AssertionError("gateway did not become healthy")
+
+                gateway_started = runner.run_step(
+                    "running-it",
+                    "nexus gateway start -> nexus gateway status",
+                    start_gateway,
+                )
+            else:
+                runner.skip_step(
+                    "running-it",
+                    "nexus gateway start -> nexus gateway status",
+                    "no --gateway-bin or --runtime-dir gateway script provided",
+                )
+
+            # when-something-goes-wrong
+            runner.run_step(
+                "when-something-goes-wrong",
+                "nexus daemon status",
+                lambda: (assert_exit(runner.exec("daemon", "status"), 0, "daemon status"), "exit 0")[1],
+            )
+            def check_doctor() -> str:
+                proc = runner.exec("doctor")
+                if proc.returncode == 0:
+                    return "exit 0"
+                out = combined_output(proc)
+                findings = [
+                    line.strip()
+                    for line in out.splitlines()
+                    if line.strip().startswith("- ")
+                ]
+                if (
+                    proc.returncode == 1
+                    and "daemon doctor findings:" in out
+                    and findings
+                    and all(f.startswith("- PATH does not resolve ") for f in findings)
+                ):
+                    return f"exit 1 (only missing optional harness CLIs: {len(findings)})"
+                assert_exit(proc, 0, "doctor")
+                return "exit 0"
+
+            runner.run_step(
+                "when-something-goes-wrong",
+                "nexus doctor",
+                check_doctor,
+            )
+            runner.run_step(
+                "when-something-goes-wrong",
+                "nexus daemon logs -n 20",
+                lambda: (assert_exit(runner.exec("daemon", "logs", "-n", "20"), 0, "daemon logs"), "exit 0")[1],
+            )
+            runner.run_step(
+                "when-something-goes-wrong",
+                "nexus admin dlq list",
+                lambda: (assert_exit(runner.exec("admin", "dlq", "list"), 0, "admin dlq list"), "exit 0")[1],
+            )
+            if gateway_started:
+                runner.run_step(
+                    "when-something-goes-wrong",
+                    "nexus gateway status",
+                    lambda: (assert_exit(runner.exec("gateway", "status"), 0, "gateway status"), "exit 0")[1],
+                )
+                runner.run_step(
+                    "when-something-goes-wrong",
+                    "nexus gateway logs -n 20",
+                    lambda: (assert_exit(runner.exec("gateway", "logs", "-n", "20"), 0, "gateway logs"), "exit 0")[1],
+                )
+            else:
+                runner.skip_step("when-something-goes-wrong", "nexus gateway status / logs", "gateway not started")
+
+            # commands-you-need & working-with-agents (non-provider subset)
+            runner.run_step(
+                "commands-you-need",
+                "nexus members --include-offline --presence",
+                lambda: (
+                    assert_exit(runner.exec("members", "--include-offline", "--presence"), 0, "members"),
+                    "exit 0",
+                )[1],
+            )
+            runner.run_step(
+                "working-with-agents",
+                "nexus agents doctor",
+                lambda: (assert_exit(runner.exec("agents", "doctor"), 0, "agents doctor"), "exit 0")[1],
+            )
+            runner.skip_step(
+                "working-with-agents",
+                "nexus launch / attach / resume / switch / rename",
+                "requires a signed-in external provider CLI",
+            )
+            runner.skip_step(
+                "install-and-first-agent",
+                "nexus launch --name alpha ... / msg dm alpha",
+                "requires a signed-in external provider CLI",
+            )
+
+            # messages-threads-notifications-jobs & memory
+            def check_thread_lifecycle() -> str:
+                assert_exit(runner.exec("thread", "new", "design"), 0, "thread new")
+                listed = runner.exec("thread", "list")
+                assert_exit(listed, 0, "thread list")
+                if "design" not in combined_output(listed):
+                    raise AssertionError("thread list did not include 'design'")
+                members = runner.exec("thread", "members", "design")
+                assert_exit(members, 0, "thread members")
+                return "design created and listed"
+
+            thread_ok = runner.run_step(
+                "messages-threads-notifications-jobs",
+                "nexus thread new / list / members",
+                check_thread_lifecycle,
+            )
+
+            if thread_ok:
+                def check_post_idempotency() -> str:
+                    key = "guide-check-key"
+                    first = runner.exec(
+                        "msg", "post", "design",
+                        "--idempotency-key", key,
+                        "-m", "Ready for review.",
+                    )
+                    assert_exit(first, 0, "msg post")
+                    m1 = re.search(r"\bm_[0-9a-f]+\b", combined_output(first))
+                    if not m1:
+                        raise AssertionError(f"msg post returned no message id: {combined_output(first)[:160]}")
+                    msg_id = m1.group(0)
+                    runner.state["posted_id"] = msg_id
+
+                    second = runner.exec(
+                        "msg", "post", "design",
+                        "--idempotency-key", key,
+                        "-m", "Ready for review.",
+                    )
+                    assert_exit(second, 0, "msg post retry")
+                    m2 = re.search(r"\bm_[0-9a-f]+\b", combined_output(second))
+                    if not m2 or m2.group(0) != msg_id:
+                        raise AssertionError(f"idempotent retry returned {m2.group(0) if m2 else None}, expected {msg_id}")
+                    return msg_id
+
+                runner.run_step(
+                    "messages-threads-notifications-jobs",
+                    "nexus msg post (idempotent)",
+                    check_post_idempotency,
+                )
+                if gateway_started:
+                    def check_msg_read() -> str:
+                        msg_id = runner.state["posted_id"]
+                        read_proc = runner.exec("msg", "read", msg_id)
+                        assert_exit(read_proc, 0, "msg read")
+                        if "Ready for review." not in combined_output(read_proc):
+                            raise AssertionError("msg read output missing message text")
+                        return msg_id
+
+                    runner.run_step(
+                        "messages-threads-notifications-jobs",
+                        "nexus msg read",
+                        check_msg_read,
+                    )
+                    runner.run_step(
+                        "messages-threads-notifications-jobs",
+                        "nexus msg history --thread design",
+                        lambda: _assert_contains(
+                            runner.exec("msg", "history", "--thread", "design"),
+                            "Ready for review.",
+                            "msg history",
+                        ),
+                    )
+                else:
+                    runner.skip_step(
+                        "messages-threads-notifications-jobs",
+                        "nexus msg read / msg history --thread design",
+                        "gateway not started",
+                    )
+                runner.run_step(
+                    "messages-threads-notifications-jobs",
+                    "nexus msg notify --target thread:design",
+                    lambda: (
+                        assert_exit(
+                            runner.exec("msg", "notify", "--target", "thread:design", "Release is ready"),
+                            0,
+                            "msg notify",
+                        ),
+                        "exit 0",
+                    )[1],
+                )
+                runner.run_step(
+                    "messages-threads-notifications-jobs",
+                    "nexus thread rename / archive",
+                    lambda: (
+                        assert_exit(runner.exec("thread", "rename", "design", "design-renamed"), 0, "thread rename"),
+                        assert_exit(runner.exec("thread", "archive", "design-renamed"), 0, "thread archive"),
+                        "renamed and archived",
+                    )[2],
+                )
+
+                # memory page searches (wait briefly for projection/FTS indexing)
+                time.sleep(0.5)
+                if gateway_started:
+                    runner.run_step(
+                        "memory",
+                        "nexus msg search (default / --fts / --hybrid)",
+                        lambda: (
+                            _assert_contains(runner.exec("msg", "search", "review", "--limit", "20"), "Ready for review.", "msg search"),
+                            _assert_contains(runner.exec("msg", "search", "review", "--fts", "--limit", "20"), "Ready for review.", "msg search --fts"),
+                            _assert_contains(runner.exec("msg", "search", "review", "--hybrid", "--limit", "20"), "Ready for review.", "msg search --hybrid"),
+                            "matched",
+                        )[3],
+                    )
+                    runner.run_step(
+                        "memory",
+                        "nexus msg search --semantic (no embedding index)",
+                        lambda: (
+                            assert_exit(runner.exec("msg", "search", "review", "--semantic", "--limit", "20"), 0, "msg search --semantic"),
+                            "exit 0",
+                        )[1],
+                    )
+                else:
+                    runner.skip_step("memory", "nexus msg search", "gateway not started")
+
+            runner.skip_step(
+                "messages-threads-notifications-jobs",
+                "nexus msg dm alpha / Lens Jobs UI",
+                "requires a live agent or desktop UI",
+            )
+
+            # plugins page: list, status, disable/enable (when pact present), add/upgrade/remove
+            def check_plugins_list() -> str:
+                proc = runner.exec("plugins", "list")
+                assert_exit(proc, 0, "plugins list")
+                runner.state["plugins_list"] = combined_output(proc)
+                return "exit 0"
+
+            runner.run_step("plugins", "nexus plugins list", check_plugins_list)
+
+            plugins_list_out = runner.state.get("plugins_list", "")
+            for builtin_id in ("identities", "proxy", "pact"):
+                if builtin_id in plugins_list_out:
+                    runner.run_step(
+                        "plugins",
+                        f"nexus plugins status {builtin_id}",
+                        lambda pid=builtin_id: (
+                            assert_exit(runner.exec("plugins", "status", pid), 0, f"plugins status {pid}"),
+                            "exit 0",
+                        )[1],
+                    )
+            if "pact" in plugins_list_out:
+                runner.run_step(
+                    "plugins",
+                    "nexus plugins disable / enable pact",
+                    lambda: (
+                        assert_exit(runner.exec("plugins", "disable", "pact"), 0, "plugins disable pact"),
+                        assert_exit(runner.exec("plugins", "enable", "pact"), 0, "plugins enable pact"),
+                        "toggled cleanly",
+                    )[2],
+                )
+
+            def check_plugin_add_upgrade_remove() -> str:
+                pkg_first = build_sample_plugin_package(fixtures_dir, "sample-initial", "0.1.0")
+                pkg_next = build_sample_plugin_package(fixtures_dir, "sample-updated", "0.2.0")
+                assert_exit(runner.exec("plugins", "add", str(pkg_first)), 0, "plugins add")
+                status_first = runner.exec("plugins", "status", "guide-sample")
+                assert_exit(status_first, 0, "plugins status guide-sample")
+                _assert_contains(status_first, "0.1.0", "plugins status initial version")
+                assert_exit(runner.exec("plugins", "upgrade", "guide-sample", str(pkg_next)), 0, "plugins upgrade")
+                status_next = runner.exec("plugins", "status", "guide-sample")
+                assert_exit(status_next, 0, "plugins status upgraded")
+                _assert_contains(status_next, "0.2.0", "plugins status upgraded version")
+                assert_exit(runner.exec("plugins", "remove", "guide-sample"), 0, "plugins remove")
+                return "0.1.0 -> 0.2.0 -> removed"
+
+            runner.run_step(
+                "plugins",
+                "nexus plugins add / upgrade / remove (local fixture)",
+                check_plugin_add_upgrade_remove,
+            )
+            runner.skip_step(
+                "plugins",
+                "nexus plugins retry <id>",
+                "requires a plugin in failed startup or migration state",
+            )
+
+            # accounts-and-sign-in
+            if "accounts" in plugins_list_out:
+                runner.run_step(
+                    "accounts-and-sign-in",
+                    "nexus accounts list / usage (empty, no sign-in)",
+                    lambda: (
+                        assert_exit(runner.exec("accounts", "list"), 0, "accounts list"),
+                        assert_exit(runner.exec("accounts", "usage"), 0, "accounts usage"),
+                        "exit 0",
+                    )[2],
+                )
+            else:
+                runner.skip_step("accounts-and-sign-in", "nexus accounts list / usage", "accounts plugin not installed")
+            runner.skip_step(
+                "accounts-and-sign-in",
+                "nexus accounts onboard / add / signin / status / pause / resume / remove",
+                "requires real provider accounts",
+            )
+
+            # linking-computers-and-phones (single-machine offline subset)
+            if gateway_started:
+                runner.run_step(
+                    "linking-computers-and-phones",
+                    "nexus remote-access status / enable / disable",
+                    lambda: (
+                        assert_exit(runner.exec("remote-access", "status"), 0, "remote-access status"),
+                        assert_exit(
+                            runner.exec(
+                                "remote-access",
+                                "enable",
+                                "--carrier-mode",
+                                "direct",
+                                "--public-url",
+                                f"http://127.0.0.1:{gateway_port}",
+                            ),
+                            0,
+                            "remote-access enable (direct loopback)",
+                        ),
+                        assert_exit(runner.exec("remote-access", "status"), 0, "remote-access status (on)"),
+                        assert_exit(runner.exec("remote-access", "disable"), 0, "remote-access disable"),
+                        "direct loopback toggled",
+                    )[4],
+                )
+                runner.run_step(
+                    "linking-computers-and-phones",
+                    "nexus device pair --label 'My phone' --no-qr",
+                    lambda: _assert_contains(
+                        runner.exec("device", "pair", "--label", "My phone", "--no-qr"),
+                        "enr_",
+                        "device pair",
+                    ),
+                )
+                runner.run_step(
+                    "linking-computers-and-phones",
+                    "nexus link invite --public-url (loopback) + nexus link list",
+                    lambda: (
+                        _assert_contains(
+                            runner.exec("link", "invite", "--public-url", f"http://127.0.0.1:{gateway_port}"),
+                            "nxinvite_",
+                            "link invite",
+                        ),
+                        assert_exit(runner.exec("link", "list"), 0, "link list"),
+                        "invite created",
+                    )[2],
+                )
+            else:
+                runner.skip_step(
+                    "linking-computers-and-phones",
+                    "nexus remote-access / device pair / link invite",
+                    "gateway not started",
+                )
+            runner.skip_step(
+                "linking-computers-and-phones",
+                "nexus link accept <nxinvite_code>",
+                "requires two containers or distinct OS machine IDs",
+            )
+            runner.skip_step(
+                "linking-computers-and-phones",
+                "nexus device approve / grants / revoke",
+                "requires a paired phone proof-of-possession signature",
+            )
+
+            # running-it items not applicable offline / without systemd
+            runner.skip_step(
+                "running-it",
+                "nexus daemon install / uninstall / restart",
+                "requires systemd/LaunchAgent/Task Scheduler",
+            )
+            runner.skip_step(
+                "running-it",
+                "nexus webconsole launch --no-open / status / stop",
+                "not run in offline CLI pass",
+            )
+            runner.skip_step(
+                "running-it",
+                "nexus update --check / nexus update",
+                "requires external npm registry access",
+            )
+
+            # Stop Gateway and daemon gracefully.
+            if gateway_attempted:
+                def stop_gateway() -> str:
+                    nonlocal gateway_attempted
+                    proc = runner.exec("gateway", "stop")
+                    assert_exit(proc, 0, "gateway stop")
+                    gateway_attempted = False
+                    return "exit 0"
+
+                if runner.run_step("running-it", "nexus gateway stop", stop_gateway):
+                    gateway_started = False
+
+            runner.run_step(
+                "running-it",
+                "nexus daemon stop",
+                lambda: (assert_exit(runner.exec("daemon", "stop"), 0, "daemon stop"), "exit 0")[1],
+            )
+
+        passed = sum(1 for r in runner.results if r.status == "PASS")
+        failed = sum(1 for r in runner.results if r.status == "FAIL")
+        skipped = sum(1 for r in runner.results if r.status == "NOT RUN")
+        version = runner.state.get("version", "unknown")
+        print(
+            f"\nSummary (Nexus {version}): {passed} PASS, {failed} FAIL, {skipped} NOT RUN",
+            flush=True,
+        )
+        return 1 if failed > 0 or stop_requested else 0
+    finally:
+        if gateway_attempted:
+            stopped = False
+            for _ in range(2):
+                try:
+                    stop_res = subprocess.run(
+                        [str(nexus_bin), "gateway", "stop"],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=10.0,
+                    )
+                    if stop_res.returncode == 0:
+                        stopped = True
+                        break
+                except Exception:
+                    pass
+            if not stopped:
+                gateway_stop_failed = True
+                print(
+                    f"ERROR: could not confirm gateway stopped cleanly; retaining temporary directory: {tmp_root}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        if daemon_proc is not None:
+            terminate_process_group(daemon_proc, "nexus daemon")
+        if args.keep_tmp or gateway_stop_failed:
+            print(f"Kept temporary directory: {tmp_root}", flush=True)
+        else:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        if gateway_stop_failed:
+            raise SystemExit(1)
+
+
+def _assert_contains(
+    proc: subprocess.CompletedProcess[str],
+    needle: str,
+    label: str,
+) -> str:
+    assert_exit(proc, 0, label)
+    out = combined_output(proc)
+    if needle not in out:
+        snippet = out.replace("\n", " | ")[:240]
+        raise AssertionError(f"{label}: expected {needle!r} in output: {snippet}")
+    return f"matched {needle!r}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
