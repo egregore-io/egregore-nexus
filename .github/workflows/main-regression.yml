@@ -96,6 +96,20 @@ jobs:
         run: scripts/check rust-workspace
       - name: Restart-survival regression
         run: cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test store_client inbox_consume_reissues_after_daemon_boot_epoch_changes -- --exact
+      - name: Secret Service keyring boot regressions (none, locked, unlocked)
+        run: |
+          sudo apt-get update && sudo apt-get install -y dbus gnome-keyring
+          env -u DBUS_SESSION_BUS_ADDRESS NEXUS_KEYRING_TEST_MODE=none cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test secret_service_keyring_boot -- --nocapture
+          dbus-run-session -- bash -euo pipefail -c '
+            export XDG_DATA_HOME="$(mktemp -d)"
+            export XDG_RUNTIME_DIR="$(mktemp -d)"
+            chmod 700 "$XDG_RUNTIME_DIR"
+            eval "$(printf "testpass\n" | gnome-keyring-daemon --unlock --components=secrets)"
+            export GNOME_KEYRING_CONTROL
+            NEXUS_KEYRING_TEST_MODE=unlocked NEXUS_REQUIRE_REAL_KEYRING=1 cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test secret_service_keyring_boot -- --nocapture
+            busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default
+            NEXUS_KEYRING_TEST_MODE=locked NEXUS_REQUIRE_REAL_KEYRING=1 cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test secret_service_keyring_boot -- --nocapture
+          '
       - name: Acceptance gate
         run: scripts/check acceptance
       - name: Rust formatting gate

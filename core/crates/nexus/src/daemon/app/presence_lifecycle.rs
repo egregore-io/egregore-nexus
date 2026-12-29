@@ -20,7 +20,9 @@ impl AppState {
         let guard = self
             .boot_readiness
             .guard(move || reporting.close_admission());
+        let shutdown_st = self.clone();
         tokio::spawn(async move {
+            let boot_task = tokio::spawn(async move {
             let initial_presence = |selection: Option<Result<_, _>>| {
                 let st = &st;
                 async move {
@@ -113,39 +115,51 @@ impl AppState {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .enforce_session_succession;
-                    let refresh_lock = st.session_mints.owner_refresh_lock();
-                    let _refresh_guard = refresh_lock.lock().await;
-                    match st
-                        .session_mints
-                        .refresh_owner_key_state(&st.store, has_gui)
-                        .await
+                    let owner_st = st.clone();
+                    // Isolate owner-key probing/refresh so a panic here never kills `run_boot`
+                    // or prevents model reporting from admitting observers.
+                    if let Err(join_err) = tokio::spawn(async move {
+                        let refresh_lock = owner_st.session_mints.owner_refresh_lock();
+                        let _refresh_guard = refresh_lock.lock().await;
+                        match owner_st
+                            .session_mints
+                            .refresh_owner_key_state(&owner_st.store, has_gui)
+                            .await
+                        {
+                            Ok(crate::daemon::session_mint::OwnerKeyState::Unlocked { .. }) => {
+                                let _ = owner_st
+                                    .session_mints
+                                    .flush_pending_signatures_with_policy(
+                                        &owner_st.store,
+                                        enforce_succession,
+                                    )
+                                    .await;
+                                let _ = owner_st.reconcile_missing_service_mints().await;
+                            }
+                            Ok(state_now) => {
+                                tracing::info!(
+                                    target: "nexus::auth",
+                                    owner_key_state = ?state_now,
+                                    "owner key not unlocked at boot; waiting for login unlock signal"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "nexus::auth",
+                                    error = %err,
+                                    "owner key probe failed at boot"
+                                );
+                            }
+                        }
+                    })
+                    .await
                     {
-                        Ok(crate::daemon::session_mint::OwnerKeyState::Unlocked { .. }) => {
-                            let _ = st
-                                .session_mints
-                                .flush_pending_signatures_with_policy(
-                                    &st.store,
-                                    enforce_succession,
-                                )
-                                .await;
-                            let _ = st.reconcile_missing_service_mints().await;
-                        }
-                        Ok(state_now) => {
-                            tracing::info!(
-                                target: "nexus::auth",
-                                owner_key_state = ?state_now,
-                                "owner key not unlocked at boot; waiting for login unlock signal"
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "nexus::auth",
-                                error = %err,
-                                "owner key probe failed at boot"
-                            );
-                        }
+                        tracing::error!(
+                            target: "nexus::auth",
+                            error = %join_err,
+                            "owner key refresh panicked at boot; continuing without owner key"
+                        );
                     }
-                    drop(_refresh_guard);
                     Ok(InitialPresenceOutcome {
                         presume_dead: presume_dead.map_err(|error| error.to_string()),
                         stale: stale.map_err(|error| error.to_string()),
@@ -227,6 +241,15 @@ impl AppState {
             .await
             {
                 tracing::error!(target: "nexus::boot", %error, "daemon boot recovery failed");
+            }
+            });
+            if let Err(join_err) = boot_task.await {
+                tracing::error!(
+                    target: "nexus::boot",
+                    error = %join_err,
+                    "daemon boot task panicked; requesting clean shutdown so daemon does not remain unusable"
+                );
+                shutdown_st.request_shutdown();
             }
         });
     }
