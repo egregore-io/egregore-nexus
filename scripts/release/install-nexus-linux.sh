@@ -1429,16 +1429,24 @@ do_install() {
   LAST_FAIL_CHECK=""
   LAST_FAIL_DETAIL=""
   if start_and_wait_stack "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}"; then
-    upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || true
-    upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || true
-    upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || true
-    upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_recorder_plugin" 1 || true
-    upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${rb_deadline}" "${rb_start}" "auto_rollback_identities_plugin" 1 || true
-    upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_plugin" 1 || true
-    upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${rb_deadline}" "${rb_start}" "auto_rollback_lens_plugin" 1 || true
-    verify_post_switch_with_retry "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}" || true
-    log_step "auto_rollback_done:to=${ROLLBACK_ID}" 1
-    echo "ERROR: Install of ${RELEASE_ID} failed; automatically rolled back to healthy ${ROLLBACK_ID}." >&2
+    local -a rb_issues=()
+    upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || rb_issues+=("proxy")
+    upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || rb_issues+=("accounts")
+    upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || rb_issues+=("mcp-hub")
+    upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_recorder_plugin" 1 || rb_issues+=("pact-recorder")
+    upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${rb_deadline}" "${rb_start}" "auto_rollback_identities_plugin" 1 || rb_issues+=("identities")
+    upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_plugin" 1 || rb_issues+=("pact")
+    upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${rb_deadline}" "${rb_start}" "auto_rollback_lens_plugin" 1 || rb_issues+=("lens")
+    verify_post_switch_with_retry "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}" || rb_issues+=("verify")
+    if [[ "${#rb_issues[@]}" -eq 0 ]]; then
+      log_step "auto_rollback_done:to=${ROLLBACK_ID}" 1
+      echo "ERROR: Install of ${RELEASE_ID} failed; automatically rolled back to healthy ${ROLLBACK_ID}." >&2
+    else
+      local rb_summary="${rb_issues[*]}"
+      report_last_failure "auto_rollback_verify"
+      log_step "auto_rollback_degraded:to=${ROLLBACK_ID}:failed=${rb_summary// /,}" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
+      echo "ERROR: Install of ${RELEASE_ID} failed; rolled back to ${ROLLBACK_ID}, but plugin restore/verification failed (${rb_summary})." >&2
+    fi
   else
     report_last_failure "auto_rollback"
     log_step "auto_rollback_failed:to=${ROLLBACK_ID}" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
@@ -1457,6 +1465,18 @@ do_rollback() {
   confirm_warning "roll back Nexus from ${RELEASE_ID} to ${ROLLBACK_ID}"
   log_step "rollback_start:to=${ROLLBACK_ID}" 0
 
+  local prev_target_path=""
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    prev_target_path="$(readlink -f -- "${CURRENT_LINK}" 2>/dev/null || true)"
+  fi
+
+  CRITICAL_RESTORE_TARGET="${prev_target_path:-${ROLLBACK_DIR}}"
+  CRITICAL_RECOVERED=0
+  CRITICAL_ACTIVE=1
+  trap 'recover_from_critical_abort INT 130' INT
+  trap 'recover_from_critical_abort TERM 143' TERM
+  trap 'rc=$?; recover_from_critical_abort error "${rc}"' EXIT
+
   MCP_HUB_WAS_ACTIVE=0
   if systemctl --user is-active nexus-mcp-hub.service >/dev/null 2>&1; then
     MCP_HUB_WAS_ACTIVE=1
@@ -1466,9 +1486,12 @@ do_rollback() {
   if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
     systemctl --user stop nexus-mcp-hub.service || true
   fi
-  backup_pre_switch_state "pre-rollback-backup"
+  backup_pre_switch_state "pre-rollback-backup" || exit $?
   ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
   systemctl --user daemon-reload
+
+  CRITICAL_ACTIVE=0
+  trap - INT TERM EXIT
 
   local start_s=${SECONDS}
   local deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
