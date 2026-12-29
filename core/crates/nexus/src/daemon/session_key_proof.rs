@@ -218,6 +218,23 @@ impl SessionKeyProofRegistry {
         guard.get(session_id).cloned().unwrap_or_default()
     }
 
+    /// Restore a previously saved root process entry (used to roll back an unpublished root PID
+    /// if pre-publication signing fails).
+    pub fn restore_root_process(&self, session_id: &str, prev: Option<(u32, Option<u64>)>) {
+        let mut guard = self
+            .root_processes
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match prev {
+            Some(entry) => {
+                guard.insert(session_id.to_string(), entry);
+            }
+            None => {
+                guard.remove(session_id);
+            }
+        }
+    }
+
     /// Look up the recorded root OS process (`pid` + `start_ticks`) for `session_id`.
     pub fn root_process(&self, session_id: &str) -> Option<(u32, Option<u64>)> {
         let guard = self.root_processes.read().unwrap_or_else(|e| e.into_inner());

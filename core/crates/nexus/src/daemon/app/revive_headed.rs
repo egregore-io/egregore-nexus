@@ -364,8 +364,27 @@ pub(crate) const SUPERVISION_OWNED_REVIVE_MESSAGE: &str =
 pub(crate) enum EnsureAuthority {
     AutomaticWake,
     ExplicitOperatorResume,
+    ExplicitOperatorTakeover,
     /// Exact durable intent revision, consumed by one conditional recovery claim.
     ConditionalRecovery(u64),
+}
+
+impl EnsureAuthority {
+    pub(crate) fn is_explicit_operator(self) -> bool {
+        matches!(
+            self,
+            Self::ExplicitOperatorResume | Self::ExplicitOperatorTakeover
+        )
+    }
+
+    pub(crate) fn initial_mint_reason(self) -> nexus_store::repos::MintReason {
+        match self {
+            Self::ExplicitOperatorTakeover => nexus_store::repos::MintReason::Takeover,
+            Self::AutomaticWake | Self::ExplicitOperatorResume | Self::ConditionalRecovery(_) => {
+                nexus_store::repos::MintReason::Resume
+            }
+        }
+    }
 }
 
 pub(super) enum PublicationFence {
@@ -575,41 +594,35 @@ impl AppState {
             self, &row, harness, true,
         )
         .await?;
-        let spawned = self.resume_registered_session(session_id, None).await?;
-        // T-1917 Slice 2: if this takeover session is not yet minted in `session_mints`, record
-        // its signed `MintReason::Takeover` mint via CAS succession (respecting log-only default:
-        // zero extra kills beyond T-1864 takeover when `enforce_session_succession` is false).
-        if let Some(agent_id) = row.agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
-            let enforce_succession = self
-                .process_identity_policy
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .enforce_session_succession;
-            let already_minted = nexus_store::repos::SessionMints::new(&self.store)
-                .find_by_session_id(&session_id.0)
+        let signing_handled = std::sync::atomic::AtomicBool::new(false);
+        let spawned = self
+            .resume_registered_session_with_authority_tracked(
+                session_id,
+                None,
+                EnsureAuthority::ExplicitOperatorTakeover,
+                Some(&signing_handled),
+            )
+            .await?;
+        // Headed/adopted paths already handled signing (minted, queued `signature_pending`,
+        // or logged failure with enforcement off) before publication. For unhandled paths
+        // (including `AlreadyLive` and non-headed transports), delegate directly to
+        // `ensure_signed_session_mint` so ticket checks and lookup-error policy match.
+        if !signing_handled.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(agent_id) = row.agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let mint_client_key = row
+                    .client_key
+                    .as_deref()
+                    .filter(|k| !k.starts_with("sha256:"))
+                    .unwrap_or("");
+                self.ensure_signed_session_mint(
+                    &session_id.0,
+                    agent_id,
+                    harness,
+                    mint_client_key,
+                    Some(nexus_store::repos::MintReason::Takeover),
+                )
                 .await
-                .ok()
-                .flatten()
-                .is_some();
-            if !already_minted {
-                let _ = self
-                    .session_mints
-                    .succeed_head(
-                        &self.store,
-                        crate::daemon::session_mint::SucceedHeadInput {
-                            session_id: session_id.0.clone(),
-                            agent_id: agent_id.to_string(),
-                            harness: harness.to_string(),
-                            reason: nexus_store::repos::MintReason::Takeover,
-                            continuity_kind: nexus_store::repos::MintContinuityKind::None,
-                            continuity_point: None,
-                            expected_prev_mint_id: None,
-                            client_key: row.client_key.clone(),
-                            minted_at_ms: None,
-                        },
-                        enforce_succession,
-                    )
-                    .await;
+                .map_err(|e| e.to_contract_error())?;
             }
         }
         Ok(spawned)
@@ -656,8 +669,25 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<(SessionId, EnsureOutcome), ContractError> {
-        self.ensure_via_two_stage_with_queue_wait(row, requested_key, authority, None)
+        self.ensure_via_two_stage_with_queue_wait_tracked(row, requested_key, authority, None, None)
             .await
+    }
+
+    pub(crate) async fn ensure_via_two_stage_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.ensure_via_two_stage_with_queue_wait_tracked(
+            row,
+            requested_key,
+            authority,
+            None,
+            signing_handled,
+        )
+        .await
     }
 
     pub(crate) async fn ensure_via_two_stage_with_queue_wait(
@@ -666,6 +696,24 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
         queue_wait_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.ensure_via_two_stage_with_queue_wait_tracked(
+            row,
+            requested_key,
+            authority,
+            queue_wait_ms,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_via_two_stage_with_queue_wait_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        queue_wait_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(SessionId, EnsureOutcome), ContractError> {
         self.plugin_manager
             .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
@@ -703,6 +751,7 @@ impl AppState {
             authority,
             revocation_epoch,
             queue_wait_ms,
+            signing_handled,
         ))
         .await
     }
@@ -720,6 +769,7 @@ impl AppState {
             authority,
             revocation_epoch,
             None,
+            None,
         )
         .await
     }
@@ -731,6 +781,7 @@ impl AppState {
         authority: EnsureAuthority,
         mut revocation_epoch: u64,
         queue_wait_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(SessionId, EnsureOutcome), ContractError> {
         self.plugin_manager
             .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
@@ -762,7 +813,7 @@ impl AppState {
             // On explicit operator resume, never let a dead or wedged/unresponsive backend
             // short-circuit to `RevivePlan::AlreadyLive`: tear it down first so the planner
             // replaces it cleanly.
-            if authority == EnsureAuthority::ExplicitOperatorResume
+            if authority.is_explicit_operator()
                 && matches!(
                     self.agent.check_harness_input_health(&sid),
                     Some(
@@ -795,7 +846,7 @@ impl AppState {
                     if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
                         return Err(pty_err("conditional recovery found a live native owner"));
                     }
-                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                    if authority.is_explicit_operator() {
                         self.clear_operator_stop_under_lease(
                             &lease,
                             &sid.0,
@@ -805,7 +856,7 @@ impl AppState {
                     }
                     self.enroll_supervision_locked(
                         &row,
-                        authority == EnsureAuthority::ExplicitOperatorResume,
+                        authority.is_explicit_operator(),
                     )
                     .await
                     .map_err(|e| e.to_contract_error())?;
@@ -821,13 +872,13 @@ impl AppState {
                     }
                     // A failed ACP load must leave a stopped conversation protected from
                     // automatic wakes, which can otherwise fall back to session/new.
-                    let deferred_stop_clear = authority == EnsureAuthority::ExplicitOperatorResume
+                    let deferred_stop_clear = authority.is_explicit_operator()
                         && matches!(&plan, RevivePlan::Acp(..))
                         && self
                             .is_stopped_checked(&sid.0, row.agent_id.as_deref().unwrap_or_default())
                             .await
                             .map_err(|e| e.to_contract_error())?;
-                    if authority == EnsureAuthority::ExplicitOperatorResume && !deferred_stop_clear {
+                    if authority.is_explicit_operator() && !deferred_stop_clear {
                         self.clear_operator_stop_under_lease(
                             &lease,
                             &sid.0,
@@ -842,7 +893,7 @@ impl AppState {
                     break (plan, permit, deferred_stop_clear);
                 }
                 Err(PlanRejection::ReadinessHold(reason)) => {
-                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                    if authority.is_explicit_operator() {
                         tracing::warn!(
                             target: "nexus::revive",
                             event = "agent.resume.readiness_blocked",
@@ -889,7 +940,7 @@ impl AppState {
         let cancel = lease.arm_attempt_cancel();
         drop(lease);
         let trigger = match authority {
-            EnsureAuthority::ExplicitOperatorResume => "manual",
+            EnsureAuthority::ExplicitOperatorResume | EnsureAuthority::ExplicitOperatorTakeover => "manual",
             EnsureAuthority::AutomaticWake => "dm_or_wake",
             EnsureAuthority::ConditionalRecovery(_) => "recovery",
         };
@@ -1072,13 +1123,14 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())
         };
-        match Box::pin(self.bind_published_runtime_locked(
+        match Box::pin(self.bind_published_runtime_locked_tracked(
             &lease,
             u,
             PublicationFence::OrdinaryEnsure {
                 revocation_epoch,
                 authority,
             },
+            signing_handled,
         ))
         .await
         {
@@ -1162,7 +1214,7 @@ impl AppState {
         }
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != epoch
-            || (authority != EnsureAuthority::ExplicitOperatorResume
+            || (!authority.is_explicit_operator()
                 && self
                     .is_stopped_checked(&row.session_id.0, aid)
                     .await
@@ -1553,6 +1605,7 @@ impl AppState {
                 let fallback = match authority {
                     _ if empty => AcpResumeFallback::OpenEmptyConversation,
                     EnsureAuthority::ExplicitOperatorResume
+                    | EnsureAuthority::ExplicitOperatorTakeover
                     | EnsureAuthority::ConditionalRecovery(_) => {
                         AcpResumeFallback::RefuseFreshSession
                     }
@@ -3271,6 +3324,17 @@ impl AppState {
         unpublished: UnpublishedRuntime,
         fence: PublicationFence,
     ) -> Result<EnsureOutcome, BindFailure> {
+        self.bind_published_runtime_locked_tracked(lease, unpublished, fence, None)
+            .await
+    }
+
+    pub(super) async fn bind_published_runtime_locked_tracked(
+        &self,
+        lease: &LifecycleLease,
+        unpublished: UnpublishedRuntime,
+        fence: PublicationFence,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<EnsureOutcome, BindFailure> {
         let (sid, expected_aid) = {
             let m = unpublished.meta();
             (m.row.session_id.clone(), m.row.agent_id.clone())
@@ -3328,7 +3392,7 @@ impl AppState {
                         return Err(BindFailure::Error(Some(unpublished), error));
                     }
                 }
-                if authority != EnsureAuthority::ExplicitOperatorResume {
+                if !authority.is_explicit_operator() {
                     match self.is_stopped_checked(&sid.0, aid).await {
                         Ok(true) => {
                             return Err(BindFailure::Loser(
@@ -3404,6 +3468,10 @@ impl AppState {
         if !self.unpublished_can_bind(&unpublished) {
             return Err(BindFailure::Loser(unpublished, BindLoss::AlreadyLive));
         }
+        let initial_mint_reason = match fence {
+            PublicationFence::OrdinaryEnsure { authority, .. } => authority.initial_mint_reason(),
+            PublicationFence::Coordinator { .. } => nexus_store::repos::MintReason::Resume,
+        };
         let fail = |e: ContractError| BindFailure::Error(None, e);
         match unpublished {
             UnpublishedRuntime::Acp(mut m, u, mut obs) => {
@@ -3552,30 +3620,54 @@ impl AppState {
             UnpublishedRuntime::HeadedPty(mut m, u, mut gw) => {
                 let sup = self.pty.as_ref().expect("checked");
                 let defer_online = matches!(fence, PublicationFence::Coordinator { .. });
-                if let Err(err) = sup.publish_mux(u).await {
-                    if let Some(route) = sup.detach_claude_proxy_route(&m.row.session_id) {
-                        let _ = route.retire().await;
-                    }
-                    m.revoke_mcp_hub_now().await;
-                    return Err(fail(pty_err(err)));
-                }
-                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
-                if let Some(stored_key) = m.row.client_key.as_deref() {
+                // Sign before publishing the mux binding or stamping the ledger so an enforced
+                // mint failure cleanly disposes the unpublished runtime without leaving a live
+                // binding behind.
+                {
                     let revived_agent_id = m
                         .row
                         .agent_id
                         .as_deref()
                         .unwrap_or(m.row.session_id.0.as_str());
-                    let _ = self
+                    let revived_harness = m.row.agent.as_deref().unwrap_or(m.row.kind.as_str());
+                    // Never hash a stored `sha256:<hex>` handle as if it were a plaintext client key.
+                    let mint_client_key = m
+                        .row
+                        .client_key
+                        .as_deref()
+                        .filter(|k| !k.starts_with("sha256:"))
+                        .unwrap_or("");
+                    let mut root_guard = RootProcessGuard::enter(
+                        &self.session_key_proofs,
+                        &m.row.session_id.0,
+                    );
+                    sup.set_unpublished_root_pid(&m.row.session_id, u.root_os_pid());
+                    if let Err(err) = self
                         .ensure_signed_session_mint(
                             &m.row.session_id.0,
                             revived_agent_id,
-                            m.row.kind.as_str(),
-                            stored_key,
-                            Some(nexus_store::repos::MintReason::Resume),
+                            revived_harness,
+                            mint_client_key,
+                            Some(initial_mint_reason),
                         )
-                        .await;
+                        .await
+                    {
+                        sup.detach_all_proxy_routes(&m.row.session_id).await;
+                        u.dispose_loser();
+                        m.revoke_mcp_hub_now().await;
+                        return Err(fail(err.to_contract_error()));
+                    }
+                    if let Some(handled) = signing_handled {
+                        handled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if let Err(err) = sup.publish_mux(u).await {
+                        sup.detach_all_proxy_routes(&m.row.session_id).await;
+                        m.revoke_mcp_hub_now().await;
+                        return Err(fail(pty_err(err)));
+                    }
+                    root_guard.commit();
                 }
+                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
                 if let Some(o) = gw.as_mut() {
                     if let Err(err) = self
                         .attach_pty_session_machinery_with_online_mode(
@@ -3620,10 +3712,15 @@ impl AppState {
                     fallback_reason: m.fallback,
                 })
             }
-            UnpublishedRuntime::AdoptedMux(m, u) => {
+            UnpublishedRuntime::AdoptedMux(mut m, u) => {
                 let sup = self.pty.as_ref().expect("checked");
-                sup.publish_adopted_mux(u).map_err(|e| fail(pty_err(e)))?;
-                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
+                // Verify key and sign before publishing the adopted mux binding or stamping the
+                // ledger so an enforced mint failure cleanly disposes the unpublished runtime.
+                let mut adopted_root_guard = RootProcessGuard::enter(
+                    &self.session_key_proofs,
+                    &m.row.session_id.0,
+                );
+                sup.set_unpublished_root_pid(&m.row.session_id, u.root_os_pid());
                 if let Some(stored_key) = m.row.client_key.as_deref() {
                     let adopted_key = self
                         .session_key_proofs
@@ -3650,33 +3747,53 @@ impl AppState {
                             );
                         }
                     }
+                    tracing::debug!(
+                        target: "nexus::auth",
+                        session = %m.row.session_id,
+                        adopted_key,
+                        "verified ephemeral session key during startup_revive mux adoption"
+                    );
+                }
+                {
                     let revived_agent_id = m
                         .row
                         .agent_id
                         .as_deref()
                         .unwrap_or(m.row.session_id.0.as_str());
                     // Never hash a stored `sha256:<hex>` handle as if it were a plaintext client key.
-                    let mint_client_key = if stored_key.starts_with("sha256:") {
-                        ""
-                    } else {
-                        stored_key
-                    };
-                    let _ = self
+                    let mint_client_key = m
+                        .row
+                        .client_key
+                        .as_deref()
+                        .filter(|k| !k.starts_with("sha256:"))
+                        .unwrap_or("");
+                    let revived_harness = m.row.agent.as_deref().unwrap_or(m.row.kind.as_str());
+                    if let Err(err) = self
                         .ensure_signed_session_mint(
                             &m.row.session_id.0,
                             revived_agent_id,
-                            m.row.kind.as_str(),
+                            revived_harness,
                             mint_client_key,
-                            Some(nexus_store::repos::MintReason::Resume),
+                            Some(initial_mint_reason),
                         )
-                        .await;
-                    tracing::debug!(
-                        target: "nexus::auth",
-                        session = %m.row.session_id,
-                        adopted_key,
-                        "verified ephemeral session key and signed mint during startup_revive mux adoption"
-                    );
+                        .await
+                    {
+                        sup.detach_all_proxy_routes(&m.row.session_id).await;
+                        u.dispose_loser();
+                        m.revoke_mcp_hub_now().await;
+                        return Err(fail(err.to_contract_error()));
+                    }
+                    if let Some(handled) = signing_handled {
+                        handled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
+                if let Err(err) = sup.publish_adopted_mux(u) {
+                    sup.detach_all_proxy_routes(&m.row.session_id).await;
+                    m.revoke_mcp_hub_now().await;
+                    return Err(fail(pty_err(err)));
+                }
+                adopted_root_guard.commit();
+                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
                 let mut health = sup
                     .transport()
                     .check_harness_input_health(&m.row.session_id);
@@ -3952,3 +4069,41 @@ impl AppState {
 
 #[path = "../../../tests/unit/configured_model_resume.rs"]
 mod configured_resume_tests;
+struct RootProcessGuard<'a> {
+    registry: &'a crate::daemon::session_key_proof::SessionKeyProofRegistry,
+    session_id: String,
+    prev: Option<(u32, Option<u64>)>,
+    committed: bool,
+}
+
+impl<'a> RootProcessGuard<'a> {
+    fn enter(
+        registry: &'a crate::daemon::session_key_proof::SessionKeyProofRegistry,
+        session_id: &str,
+    ) -> Self {
+        let prev = registry.root_process(session_id);
+        Self {
+            registry,
+            session_id: session_id.to_string(),
+            prev,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for RootProcessGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.registry
+                .restore_root_process(&self.session_id, self.prev);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/takeover_mint.rs"]
+mod takeover_mint_tests;

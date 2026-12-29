@@ -23,6 +23,36 @@ impl AppState {
         session: &SessionId,
         launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
+        self.resume_registered_session_with_authority(
+            session,
+            launch_config,
+            EnsureAuthority::ExplicitOperatorResume,
+        )
+        .await
+    }
+
+    pub(crate) async fn resume_registered_session_with_authority(
+        &self,
+        session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+        authority: EnsureAuthority,
+    ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
+        self.resume_registered_session_with_authority_tracked(
+            session,
+            launch_config,
+            authority,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn resume_registered_session_with_authority_tracked(
+        &self,
+        session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+        authority: EnsureAuthority,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
         let invalid = |reason: &str| {
             NexusError::Invalid(format!("cannot resume {session}: {reason}")).to_contract_error()
         };
@@ -61,7 +91,9 @@ impl AppState {
         } else {
             None
         };
-        let resumed = self.explicit_resume_row(row, None).await?;
+        let resumed = self
+            .explicit_resume_row_with_authority_tracked(row, None, authority, signing_handled)
+            .await?;
         if &resumed != session {
             return Err(invalid("resume returned a different canonical session"));
         }
@@ -1374,10 +1406,36 @@ impl AppState {
         row: SessionRow,
         requested_key: Option<&str>,
     ) -> Result<SessionId, ContractError> {
-        self.ensure_alive_row_with_native_request_for_authority(
+        self.explicit_resume_row_with_authority(
             row,
             requested_key,
             EnsureAuthority::ExplicitOperatorResume,
+        )
+        .await
+    }
+
+    pub(crate) async fn explicit_resume_row_with_authority(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        self.explicit_resume_row_with_authority_tracked(row, requested_key, authority, None)
+            .await
+    }
+
+    pub(crate) async fn explicit_resume_row_with_authority_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_alive_row_with_native_request_for_authority_tracked(
+            row,
+            requested_key,
+            authority,
+            signing_handled,
         )
         .await
     }
@@ -1667,6 +1725,22 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<SessionId, ContractError> {
+        self.ensure_alive_row_with_native_request_for_authority_tracked(
+            row,
+            requested_key,
+            authority,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_alive_row_with_native_request_for_authority_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SessionId, ContractError> {
         let route = revive_route(row.transport.as_deref());
         if let Some(requested) = requested_key {
             if route != ReviveRoute::OpenCodePlugin {
@@ -1680,7 +1754,7 @@ impl AppState {
                     .await
             }
             ReviveRoute::Pty => {
-                self.ensure_harness_live_row_with_authority(row, authority)
+                self.ensure_harness_live_row_with_authority_tracked(row, authority, signing_handled)
                     .await
             }
             ReviveRoute::CodexAppServer => {
@@ -1753,7 +1827,7 @@ impl AppState {
         }
         let session = row.session_id.clone();
         if !row.is_agent() || self.pty.is_none() {
-            if authority == EnsureAuthority::ExplicitOperatorResume {
+            if authority.is_explicit_operator() {
                 self.clear_operator_stop_for_row(&row).await?;
             }
             return Ok(session);
@@ -1778,7 +1852,7 @@ impl AppState {
                 .is_none();
             if missing_runtime
                 || (durable_was_not_responding
-                    && authority == EnsureAuthority::ExplicitOperatorResume)
+                    && authority.is_explicit_operator())
             {
                 self.presence
                     .recover_online(&sid)
@@ -1845,7 +1919,7 @@ impl AppState {
         }
         let session = row.session_id.clone();
         if !row.is_agent() || self.pty.is_none() {
-            if authority == EnsureAuthority::ExplicitOperatorResume {
+            if authority.is_explicit_operator() {
                 self.clear_operator_stop_for_row(&row).await?;
             }
             return Ok(session);
@@ -1864,7 +1938,7 @@ impl AppState {
                 .is_none();
             if missing_runtime
                 || (durable_was_not_responding
-                    && authority == EnsureAuthority::ExplicitOperatorResume)
+                    && authority.is_explicit_operator())
             {
                 self.mark_rebound_agent_live(&sid).await?;
             }
@@ -1898,6 +1972,16 @@ impl AppState {
         row: SessionRow,
         authority: EnsureAuthority,
     ) -> Result<SessionId, ContractError> {
+        self.ensure_harness_live_row_with_authority_tracked(row, authority, None)
+            .await
+    }
+
+    pub(crate) async fn ensure_harness_live_row_with_authority_tracked(
+        &self,
+        row: SessionRow,
+        authority: EnsureAuthority,
+        signing_handled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SessionId, ContractError> {
         if row.name.is_none() {
             return Err(
                 NexusError::Invalid("cannot revive unnamed harness runtime".into())
@@ -1906,7 +1990,7 @@ impl AppState {
         }
         let session = row.session_id.clone();
         if !row.is_agent() {
-            if authority == EnsureAuthority::ExplicitOperatorResume {
+            if authority.is_explicit_operator() {
                 self.clear_operator_stop_for_row(&row).await?;
             }
             return Ok(session);
@@ -1919,13 +2003,15 @@ impl AppState {
                 .await;
         }
         if self.pty.is_none() {
-            if authority == EnsureAuthority::ExplicitOperatorResume {
+            if authority.is_explicit_operator() {
                 self.clear_operator_stop_for_row(&row).await?;
             }
             return Ok(session);
         }
         let durable_was_not_responding = row.presence.as_deref() == Some("not_responding");
-        let (sid, outcome) = self.ensure_via_two_stage(row, None, authority).await?;
+        let (sid, outcome) = self
+            .ensure_via_two_stage_tracked(row, None, authority, signing_handled)
+            .await?;
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
             if self.agent.is_harness_alive(&sid) == Some(true) {
@@ -1940,7 +2026,7 @@ impl AppState {
                     .is_none();
                 if missing_runtime
                     || (durable_was_not_responding
-                        && authority == EnsureAuthority::ExplicitOperatorResume)
+                        && authority.is_explicit_operator())
                 {
                     self.mark_rebound_agent_live(&sid).await?;
                 }

@@ -7505,6 +7505,10 @@ pub(crate) struct UnpublishedMux {
 }
 
 impl UnpublishedMux {
+    pub(crate) fn root_os_pid(&self) -> Option<u32> {
+        self.mux.child_pid().filter(|&pid| pid != 0)
+    }
+
     pub(crate) fn dispose_loser(mut self) {
         self.armed = false;
         let _ = self.mux.kill();
@@ -7546,6 +7550,10 @@ impl UnpublishedAdoptedMux {
     /// Fence an adoption-only probe to the same authenticated host incarnation that was opened.
     pub(crate) fn matches_owner(&self, expected: &nexus_mux::MuxManifest) -> bool {
         self.harness.manifest() == expected
+    }
+
+    pub(crate) fn root_os_pid(&self) -> Option<u32> {
+        self.harness.child_pid().filter(|&pid| pid != 0)
     }
 
     pub(crate) fn dispose_loser(self) {
@@ -8255,6 +8263,30 @@ impl PtySupervisor {
                 );
             }
         }
+    }
+
+    /// Replace the session root PID + kernel start ticks for an unpublished backend so locked-key
+    /// signing only sees current root evidence (clears stale root when `os_pid` is absent).
+    pub(crate) fn set_unpublished_root_pid(&self, session: &SessionId, os_pid: Option<u32>) {
+        match os_pid {
+            Some(pid) if pid != 0 => self.record_session_root_pid(session, pid),
+            _ => {
+                if let Some(registry) = self.session_key_proofs.get() {
+                    registry.restore_root_process(&session.0, None);
+                }
+            }
+        }
+    }
+
+    /// Detach every harness proxy route associated with `session` during failure cleanup.
+    pub(crate) async fn detach_all_proxy_routes(&self, session: &SessionId) {
+        if let Some(route) = self.detach_claude_proxy_route(session) {
+            let _ = route.retire().await;
+        }
+        let _ = self.detach_agy_proxy_route(session);
+        let _ = self.detach_codex_proxy_route(session);
+        let _ = self.detach_hermes_proxy_route(session);
+        let _ = self.detach_pi_proxy_route(session);
     }
 
     fn record_session_root_pid(&self, session: &SessionId, os_pid: u32) {
