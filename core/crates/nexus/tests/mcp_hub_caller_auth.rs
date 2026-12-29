@@ -4,11 +4,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use nexus::daemon::daemon_ipc::{
-    self, PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo,
-};
+use nexus::daemon::daemon_ipc;
 use nexus::daemon::session_key_proof::{sign_from_key_file, sign_with_seed};
 use nexus::daemon::AppState;
+use nexus::operator_provenance::{
+    PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo,
+};
 use nexus_common::time::now;
 use nexus_common::Config;
 use nexus_contracts::{
