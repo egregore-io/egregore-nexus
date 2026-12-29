@@ -589,3 +589,161 @@ test('stop() called while start() is still loading cancels the loop cleanly', as
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(runs, 0);
 });
+
+test('statuses() surfaces exhausted and retrying one-shot tasks alongside pending work', async () => {
+  let now = 0;
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'task-only',
+    maxFailures: 2,
+    backoffMs: [1_000],
+    async run(ctx) {
+      if (ctx.taskKey === 'bad') throw new Error('provider rejected resume');
+    },
+  });
+
+  await runner.scheduleTask('task-only', 'bad', 0, {});
+  await runner.scheduleTask('task-only', 'pending', 999_999, {});
+
+  assert.equal((await runner.tick())[0].outcome, 'retry');
+  let [st] = runner.statuses();
+  assert.equal(st.status, 'retrying');
+  assert.equal(st.failures, 1);
+  assert.equal(st.gaveUp, false);
+  assert.equal(st.lastError, 'provider rejected resume');
+  assert.equal(st.pendingTasks, 2);
+  assert.equal(st.failedTasks.length, 1);
+
+  now = 1_000;
+  assert.equal((await runner.tick())[0].outcome, 'gave_up');
+  [st] = runner.statuses();
+  assert.equal(st.status, 'failed');
+  assert.equal(st.failures, 2);
+  assert.equal(st.gaveUp, true);
+  assert.equal(st.lastError, 'provider rejected resume');
+  assert.equal(st.pendingTasks, 1);
+  assert.equal(st.failedTasks[0].taskKey, 'bad');
+  assert.equal(st.failedTasks[0].gaveUp, true);
+});
+
+test('start() keeps standalone Node process alive until alarm fires (unref defaults to false)', async () => {
+  const { spawn } = await import('node:child_process');
+  const scriptUrl = new URL('../src/job-runner.mjs', import.meta.url).href;
+  const code = `
+    import { createJobRunner, MemoryJobStateStore } from ${JSON.stringify(scriptUrl)};
+    const client = { messaging: { async dmById() { return { messageId: 'm_1' }; }, async dm() { return { messageId: 'm_1' }; } } };
+    const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+    runner.register({
+      id: 'child-wake',
+      async run() {
+        console.log('FIRED');
+        await runner.stop();
+      },
+    });
+    await runner.start();
+    await runner.scheduleTask('child-wake', 't1', Date.now() + 40, {});
+  `;
+  const { exitCode, stdout, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ exitCode: code, stdout: out, stderr: err }));
+  });
+  assert.equal(exitCode, 0, stderr);
+  assert.match(stdout, /FIRED/);
+});
+
+test('muted {} notification acks record suppression without retry or false delivery claims', async () => {
+  let now = 0;
+  const calls = [];
+  const client = {
+    messaging: {
+      async dmById() { throw new Error('unexpected dm'); },
+      async dm() { throw new Error('unexpected dm'); },
+    },
+    notifications: {
+      async send(input) {
+        calls.push(input);
+        if (input.target.agentId === 'a_target') return {};
+        if (input.target.agentId === 'a_owner') return {};
+        return { messageId: 'm_ok' };
+      },
+    },
+  };
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'muted-job',
+    intervalMs: 60_000,
+    async run(ctx) {
+      await ctx.send({ kind: 'agent', agentId: 'a_target' }, 'Hello');
+    },
+  });
+  runner.register({
+    id: 'muted-owner-job',
+    intervalMs: 60_000,
+    maxFailures: 1,
+    owner: { kind: 'agent', agentId: 'a_owner' },
+    async run() {
+      throw new Error('boom');
+    },
+  });
+
+  await runner.load();
+  now = 60_000;
+  const results = await runner.tick();
+  const mutedRes = results.find((r) => r.jobId === 'muted-job');
+  assert.equal(mutedRes.outcome, 'muted');
+  assert.equal(mutedRes.sent, 0);
+  assert.equal(mutedRes.muted, 1);
+
+  const byId = new Map(runner.statuses().map((row) => [row.id, row]));
+  assert.ok(byId.get('muted-job').logs.some((l) => /Suppressed 1 muted/.test(l.message)));
+  assert.ok(!byId.get('muted-job').logs.some((l) => /Sent \d+ message/.test(l.message)));
+  assert.ok(byId.get('muted-owner-job').logs.some((l) => /Owner notice suppressed \(muted\)/.test(l.message)));
+  assert.ok(!byId.get('muted-owner-job').logs.some((l) => /Notified owner/.test(l.message)));
+  assert.equal(calls.length, 2);
+});
+
+test('overlapping manual tick waits cleanly on due alarm and stop() waits for active manual tick', async () => {
+  let releaseHandler;
+  const gate = new Promise((resolve) => { releaseHandler = resolve; });
+  let handlerStarted;
+  const started = new Promise((resolve) => { handlerStarted = resolve; });
+  let runs = 0;
+  let finished = false;
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  runner.register({
+    id: 'slow-manual',
+    async run() {
+      runs += 1;
+      handlerStarted();
+      await gate;
+      finished = true;
+    },
+  });
+
+  await runner.start();
+  await runner.scheduleTask('slow-manual', 't1', Date.now() + 20, {});
+  const manualTick = runner.tick();
+  await started;
+  // Let the scheduled alarm fire while manualTick is still inside the handler.
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.equal(runs, 1);
+
+  let stopResolved = false;
+  const stopP = runner.stop().then(() => { stopResolved = true; });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(stopResolved, false, 'stop() must wait for active manual tick');
+  releaseHandler();
+  await Promise.all([manualTick, stopP]);
+  assert.equal(finished, true);
+  assert.equal(stopResolved, true);
+  assert.equal(runs, 1);
+});
