@@ -741,7 +741,7 @@ impl AppState {
                         match crate::daemon::account_launch::lookup_account_ref_checked(
                             &self.store,
                             agent_id,
-                            harness,
+                            kind.as_str(),
                         )
                         .await
                         {
