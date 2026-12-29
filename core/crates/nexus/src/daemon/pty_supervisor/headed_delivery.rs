@@ -1415,7 +1415,7 @@ async fn writable_composer(
                     );
                     target.terminal.set_waiting_delivery_notice(Some(notice.clone()));
                     let has_timer = trace.as_ref().is_some_and(|tr| {
-                        crate::daemon::quota_exhausted::has_reset_timer(
+                        crate::daemon::quota_exhausted::has_active_timed_reset(
                             &nexus_contracts::SessionId(tr.session_id.clone()),
                         )
                     });

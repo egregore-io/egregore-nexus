@@ -1785,7 +1785,7 @@ async fn route_prompt(
         }));
     }
     if row.presence.as_deref() == Some("quota_exhausted")
-        && !crate::daemon::quota_exhausted::has_reset_timer(&session)
+        && !crate::daemon::quota_exhausted::has_active_timed_reset(&session)
     {
         crate::daemon::quota_exhausted::clear_for_next_message_retry(state, &session).await;
     }

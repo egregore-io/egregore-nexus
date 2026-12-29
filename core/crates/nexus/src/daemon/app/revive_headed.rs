@@ -646,7 +646,7 @@ impl AppState {
             return true;
         }
         if row.presence.as_deref() == Some("quota_exhausted") {
-            if crate::daemon::quota_exhausted::has_reset_timer(&row.session_id) {
+            if crate::daemon::quota_exhausted::has_active_timed_reset(&row.session_id) {
                 tracing::debug!(
                     target: "nexus::revive",
                     session = %row.session_id,

@@ -52,6 +52,9 @@ pub struct QuotaExhaustedInfo {
     /// Origin of detection (`"tui_screen"` or `"proxy_error"`).
     pub source: String,
     pub reason: String,
+    /// True when the refusal interrupted an active/in-progress turn rather than hitting an idle agent.
+    #[serde(default)]
+    pub turn_interrupted: bool,
     pub detected_at_ms: i64,
 }
 
@@ -66,6 +69,7 @@ impl QuotaExhaustedInfo {
             && self.retry_after_ms == other.retry_after_ms
             && self.source == other.source
             && self.reason == other.reason
+            && self.turn_interrupted == other.turn_interrupted
     }
 }
 
@@ -77,6 +81,27 @@ fn active_map() -> &'static Mutex<HashMap<String, QuotaExhaustedInfo>> {
 fn reset_timers() -> &'static Mutex<HashMap<String, tokio::task::JoinHandle<()>>> {
     static TIMERS: OnceLock<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>> = OnceLock::new();
     TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Known future reset deadlines per session — kept even when `NEXUS_EXTERNAL_LIMIT_RECOVERY`
+/// suppresses the internal timer so early prompts never treat a timed hold as untimed.
+fn timed_resets() -> &'static Mutex<HashMap<String, i64>> {
+    static DEADLINES: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    DEADLINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// True when `session_id` has an active future reset deadline (either owned by the internal
+/// reset timer or tracked for external SDK limit recovery across restarts).
+pub fn has_active_timed_reset(session_id: &SessionId) -> bool {
+    if has_reset_timer(session_id) {
+        return true;
+    }
+    let now_ms = nexus_common::now();
+    timed_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&session_id.0)
+        .is_some_and(|&deadline_ms| deadline_ms > now_ms)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,6 +552,7 @@ fn from_persisted_record(rec: &PersistedQuotaExhausted) -> QuotaExhaustedInfo {
         retry_after_ms: rec.retry_after_ms,
         source: rec.source.clone(),
         reason: rec.reason.clone(),
+        turn_interrupted: false,
         detected_at_ms: rec.detected_at_ms,
     }
 }
@@ -540,14 +566,43 @@ fn wake_session_after_quota_lift(state: &AppState, sid: &SessionId) {
     state.store.notify_command_intent_inserted();
 }
 
+fn external_limit_recovery_enabled_from_value(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    })
+}
+
+fn external_limit_recovery_enabled() -> bool {
+    external_limit_recovery_enabled_from_value(
+        std::env::var("NEXUS_EXTERNAL_LIMIT_RECOVERY")
+            .ok()
+            .as_deref(),
+    )
+}
+
 fn schedule_reset_timer_until(
     state: &AppState,
     info: &QuotaExhaustedInfo,
     reset_at_ms: Option<i64>,
 ) {
     let Some(deadline_ms) = reset_at_ms else {
+        timed_resets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&info.session_id.0);
         return;
     };
+    timed_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(info.session_id.0.clone(), deadline_ms);
+    if external_limit_recovery_enabled() {
+        cancel_reset_timer(&info.session_id);
+        return;
+    }
     let delay_ms = deadline_ms
         .saturating_sub(nexus_common::now())
         .max(0)
@@ -600,6 +655,10 @@ pub fn active_for_session(session_id: &SessionId) -> Option<QuotaExhaustedInfo> 
 /// Drop in-memory tracking for a session without mutating presence (used when a session stops).
 pub fn clear_tracked_only(session_id: &SessionId) {
     cancel_reset_timer(session_id);
+    timed_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&session_id.0);
     expired_resets()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -845,6 +904,9 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
                 if info.agent_name.is_none() {
                     info.agent_name = existing.agent_name.clone();
                 }
+                if existing.turn_interrupted {
+                    info.turn_interrupted = true;
+                }
                 let updated = !existing.semantically_same(&info);
                 if updated {
                     guard.insert(info.session_id.0.clone(), info.clone());
@@ -923,6 +985,8 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
             data: json!({
                 "kind": "quota_exhausted",
                 "state": "quota_exhausted",
+                "agentId": info.agent_id,
+                "agentName": info.agent_name,
                 "harness": info.harness,
                 "provider": info.provider,
                 "accountRef": info.account_ref,
@@ -931,6 +995,7 @@ pub async fn report_quota_exhausted(state: &AppState, mut info: QuotaExhaustedIn
                 "retryAfterMs": info.retry_after_ms,
                 "source": info.source,
                 "reason": info.reason,
+                "turnInterrupted": info.turn_interrupted,
                 "message": waiting_message,
                 "ts": info.detected_at_ms,
             }),
@@ -974,6 +1039,10 @@ pub async fn clear_quota_exhausted_if_active(
     resolution: &str,
 ) -> bool {
     cancel_reset_timer(session_id);
+    timed_resets()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&session_id.0);
     let removed = active_map()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1171,6 +1240,10 @@ pub async fn reconcile_persisted_quota(state: &AppState) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.entry(sid.0.clone()).or_insert_with(|| info.clone());
                 }
+                timed_resets()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(sid.0.clone(), reset_ms);
                 if !has_reset_timer(&sid) {
                     schedule_reset_timer_until(state, &info, Some(reset_ms));
                 }
@@ -1191,7 +1264,7 @@ pub async fn reconcile_persisted_quota(state: &AppState) {
 ///
 /// Never bypasses a session with an active future reset timer.
 pub async fn clear_for_next_message_retry(state: &AppState, session_id: &SessionId) -> bool {
-    if has_reset_timer(session_id) {
+    if has_active_timed_reset(session_id) {
         return false;
     }
     let active = active_for_session(session_id);
@@ -1346,6 +1419,7 @@ mod tests {
                 retry_after_ms: Some(150),
                 source: "proxy_error".into(),
                 reason: "quota_exhausted".into(),
+                turn_interrupted: true,
                 detected_at_ms: nexus_common::now(),
             },
         )
@@ -1410,6 +1484,7 @@ mod tests {
                 retry_after_ms: None,
                 source: "tui_screen".into(),
                 reason: "quota_exhausted".into(),
+                turn_interrupted: false,
                 detected_at_ms: nexus_common::now(),
             },
         )
@@ -1455,6 +1530,7 @@ mod tests {
             retry_after_ms: None,
             source: "proxy_error".into(),
             reason: "quota_exhausted".into(),
+            turn_interrupted: false,
             detected_at_ms: nexus_common::now(),
         };
         assert!(report_quota_exhausted(&state, base_info.clone()).await);
@@ -1462,10 +1538,15 @@ mod tests {
 
         let mut updated_info = base_info;
         updated_info.retry_after_ms = Some(120);
+        updated_info.turn_interrupted = true;
         assert!(
             report_quota_exhausted(&state, updated_info).await,
             "adding retry_after_ms on report #2 must be detected as a change and arm timer"
         );
+        assert!(external_limit_recovery_enabled_from_value(Some("1")));
+        assert!(external_limit_recovery_enabled_from_value(Some("true")));
+        assert!(!external_limit_recovery_enabled_from_value(Some("0")));
+        assert!(!external_limit_recovery_enabled_from_value(None));
         for _ in 0..40 {
             if active_for_session(&sid2).is_none() {
                 break;
@@ -1476,5 +1557,109 @@ mod tests {
             active_for_session(&sid2).is_none(),
             "timer armed on report #2 retry_after_ms must lift quota_exhausted"
         );
+    }
+
+    #[test]
+    fn activity_liveness_distinguishes_in_flight_turn_from_recent_proxy_error() {
+        let tracker = crate::daemon::activity_liveness::ActivityLivenessTracker::new();
+        let sid = "s_proxy_error_liveness";
+        let now_ms = 10_000;
+        assert!(!tracker.has_in_flight_turn(sid));
+
+        tracker.record_proxy_request_seen(sid, now_ms);
+        assert!(tracker.has_in_flight_turn(sid));
+
+        // Recording proxy_error completion updates last_progress_ms (so has_recent_progress
+        // stays true), but clears the in-flight request marker so a post-completion error
+        // is not misclassified as interrupting an active turn.
+        tracker.record_proxy_response_completed(sid, now_ms + 50);
+        assert!(tracker.has_recent_progress(sid, now_ms + 100));
+        assert!(!tracker.has_in_flight_turn(sid));
+
+        // Active tool call still counts as in flight until ended.
+        tracker.record_tool_call_started(sid, Some("call_1"), now_ms + 120);
+        assert!(tracker.has_in_flight_turn(sid));
+        tracker.record_tool_call_finished(sid, Some("call_1"), now_ms + 140);
+        assert!(!tracker.has_in_flight_turn(sid));
+    }
+
+    #[tokio::test]
+    async fn external_timed_reset_survives_early_prompt_retry_and_clears_on_lift() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(&tmp.path().join("nexus.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_test(store.clone(), tmp.path().to_path_buf()).await;
+        let sid = SessionId("s_ext_timed_reset_hold".into());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: sid.clone(),
+                name: Some("ext-timed-worker".into()),
+                agent: Some("other".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_ext_timed".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&sid, nexus_contracts::Presence::QuotaExhausted)
+            .await
+            .unwrap();
+
+        let future_reset_ms = nexus_common::now() + 60_000;
+        let info = QuotaExhaustedInfo {
+            session_id: sid.clone(),
+            agent_id: None,
+            agent_name: Some("ext-timed-worker".into()),
+            harness: "other".into(),
+            provider: Some("anthropic".into()),
+            account_ref: Some("acc_ext".into()),
+            model: None,
+            reset_at: Some(chrono::DateTime::from_timestamp_millis(future_reset_ms).unwrap().to_rfc3339()),
+            retry_after_ms: Some(60_000),
+            source: "proxy_error".into(),
+            reason: "quota_exhausted".into(),
+            turn_interrupted: true,
+            detected_at_ms: nexus_common::now(),
+        };
+        active_map()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(sid.0.clone(), info);
+        // Simulate external SDK recovery suppressing the internal timer while recording the deadline.
+        timed_resets()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(sid.0.clone(), future_reset_ms);
+        assert!(!has_reset_timer(&sid));
+        assert!(has_active_timed_reset(&sid));
+
+        // Early prompt retry must NOT lift an active timed hold even with no internal timer.
+        assert!(!clear_for_next_message_retry(&state, &sid).await);
+        let row = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.presence.as_deref(), Some("quota_exhausted"));
+
+        // Explicit lift clears the tracked deadline.
+        assert!(clear_quota_exhausted_if_active(&state, &sid, "test_lift").await);
+        assert!(!has_active_timed_reset(&sid));
+
+        // Re-inserting and calling clear_tracked_only also removes the deadline.
+        timed_resets()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(sid.0.clone(), future_reset_ms);
+        assert!(has_active_timed_reset(&sid));
+        clear_tracked_only(&sid);
+        assert!(!has_active_timed_reset(&sid));
     }
 }
