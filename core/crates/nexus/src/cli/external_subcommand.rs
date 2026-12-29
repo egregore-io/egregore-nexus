@@ -647,9 +647,7 @@ pub fn authorize_plugin_command(
     } else if required_tier == PluginCommandTier::Admin || requires_admin_perm {
         match caller {
             Ok(None) => "operator",
-            Ok(Some(_)) if matches!(verified_agent_tier, Some(Tier::Admin | Tier::System)) => {
-                "admin_agent"
-            }
+            Ok(Some(_)) if verified_agent_tier == Some(Tier::Admin) => "admin_agent",
             Ok(Some(reg)) => {
                 let caller_label = reg
                     .name
@@ -1425,6 +1423,17 @@ mod tests {
                 &["rotate".into()],
                 Ok(Some(&spoofed_admin_env)),
                 Some(Tier::Agent),
+            ),
+            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Admin, .. })
+        ));
+        // Tier::System has messaging reach only and must NOT satisfy plugin admin commands.
+        assert!(matches!(
+            authorize_plugin_command(
+                "vault",
+                &cmd,
+                &["rotate".into()],
+                Ok(Some(&spoofed_admin_env)),
+                Some(Tier::System),
             ),
             Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Admin, .. })
         ));
