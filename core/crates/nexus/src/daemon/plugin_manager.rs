@@ -920,19 +920,37 @@ impl PluginManager {
                 }
             };
 
-            // Clear volatile prefix tables on boot while preserving schema.
+            // Clear volatile prefix tables once per activation on boot while preserving schema.
+            // A second boot_reconcile() pass after boot_reconcile_without_migrations() must not
+            // wipe volatile rows written by an already-active plugin during proxy startup.
+            // If clearing fails, defer activation so the next pass retries before exposing the plugin.
             if let (Some(ref engine), Some(ref storage)) = (&self.plugin_db, &rec.manifest.storage)
             {
-                if storage.volatile {
+                if storage.volatile && !existing_active.contains_key(&rec.id) {
                     match engine.clear_volatile_prefix(&storage.prefix).await {
                         Ok(cleared) => report.cleared_volatile_rows += cleared,
                         Err(err) => {
+                            let message = format!(
+                                "failed to clear volatile prefix '{}' on boot: {err}",
+                                storage.prefix
+                            );
                             tracing::warn!(
                                 plugin_id = %rec.id,
                                 prefix = %storage.prefix,
                                 error = %err,
-                                "failed to clear volatile prefix on boot"
+                                "deferring plugin activation until volatile prefix clear succeeds"
                             );
+                            if run_migrations {
+                                record_boot_failure(
+                                    &mut failed_boot_plugins,
+                                    &mut persisted_failures,
+                                    &rec,
+                                    "boot_volatile_clear",
+                                    message.clone(),
+                                );
+                            }
+                            report.skipped_plugins.push((rec.id.clone(), message));
+                            continue;
                         }
                     }
                 }
