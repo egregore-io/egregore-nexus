@@ -648,7 +648,7 @@ export async function runLifecycleCase3Restart(ctx) {
         });
         const p1 = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3p1-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
         const ok =
           p0.ok &&
           rstCmd.status === 0 &&
@@ -699,7 +699,7 @@ export async function runLifecycleCase3Restart(ctx) {
         });
         const pAfter = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3busy-after-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
         const waitedForTurn = rstCmd.elapsedMs >= 1_500 && finished.ok;
         const explainsWait = /waiting for .* to become idle:/i.test(rstCmd.stderr);
         const ok =
@@ -748,7 +748,7 @@ export async function runLifecycleCase3Restart(ctx) {
         });
         const pNow = afterNow?.presence === 'online'
           ? await verifyPromptRoundTrip(afterNow, harness, mode, `c3draft-now-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${afterNow?.presence ?? 'missing'})` };
         const ok = ready.ok && explainsDraft && nowCmd.status === 0 && nowInc.ok && pNow.ok;
         recordResult(
           caseName,
@@ -786,7 +786,7 @@ export async function runLifecycleCase3Restart(ctx) {
         });
         const pAfter = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3now-after-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
         const ok =
           sawPrompt &&
           nowCmd.status === 0 &&
@@ -853,7 +853,7 @@ export async function runLifecycleCase3Restart(ctx) {
         });
         const pAfter = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3self-after-${tag}`)
-          : { ok: false, detail: 'offline' };
+          : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
         const ok =
           grantCmd.status === 0 &&
           selfEntry?.status === 0 &&
@@ -1192,7 +1192,7 @@ export async function runLifecycleCase5Messages(ctx) {
       await sleep(800);
       const afterP = resumed?.presence === 'online'
         ? await verifyPromptRoundTrip(resumed, harness, mode, `c5after-${tag}`)
-        : { ok: false, detail: 'offline' };
+        : { ok: false, detail: `skipped(presence=${resumed?.presence ?? 'missing'})` };
 
       const beforeCount = countJournalPromptsContaining(readJournalSince, harness, tCase - 500, beforeP.token);
       const duringCount = countJournalPromptsContaining(readJournalSince, harness, tCase - 500, duringTok);
@@ -1369,7 +1369,7 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
     const sameId = after?.agentId === a.member.agentId && after?.sessionId === a.member.sessionId;
     const p = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, a.harness, 'headed', `c6post-${a.name}`)
-      : { ok: false, detail: 'offline' };
+      : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
     const ok = a.warmOk && stayedAlive && sameId && after?.presence === 'online' && p.ok;
     recordResult(
       caseName,
@@ -1388,7 +1388,7 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
     const sameId = after?.agentId === a.member.agentId && after?.sessionId === a.member.sessionId;
     const p = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, a.harness, 'headless', `c6post-${a.name}`)
-      : { ok: false, detail: 'offline' };
+      : { ok: false, detail: `skipped(presence=${after?.presence ?? 'missing'})` };
     const ok = a.warmOk && sameId && after?.presence === 'online' && p.ok;
     recordResult(
       caseName,
@@ -1902,7 +1902,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
 
     const pAfter = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, harness, 'headed', `c8post-${harness}`)
-      : { ok: false, token: '', detail: 'offline' };
+      : { ok: false, token: '', detail: `skipped(presence=${after?.presence ?? 'missing'})` };
 
     if (includeOpenReconnect && openClient) {
       await sleep(600);
@@ -1946,7 +1946,7 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReco
       freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
       const freshPrompt = after?.presence === 'online'
         ? await verifyPromptRoundTrip(after, harness, 'headed', `c8fresh-${harness}`)
-        : { ok: false, token: '', detail: 'offline' };
+        : { ok: false, token: '', detail: `skipped(presence=${after?.presence ?? 'missing'})` };
       const newPidMarkers = (incCheck.newlySpawned || []).map((pid) => `pid=${pid}`);
       const freshDeadline = Date.now() + 4_000;
       while (Date.now() < freshDeadline) {
