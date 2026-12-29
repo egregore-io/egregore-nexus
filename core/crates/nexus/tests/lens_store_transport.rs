@@ -2391,6 +2391,30 @@ async fn delegated_program_consumer_bus_preserves_upgraded_operator_consumers_le
     assert!(board_cursor_before > 0);
     assert!(live_cursor_before > 0);
 
+    // Boot-time purged-agent orphan migration must never drop live queued pull-consumer
+    // obligations or advance their cursors on an upgraded store.
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let clear_tx = state
+        .store
+        .begin_identity_write_txn("reset_orphan_migration_marker_for_upgrade_test")
+        .await
+        .unwrap();
+    clear_tx
+        .execute(
+            "DELETE FROM daemon_state WHERE key = ?1",
+            libsql::params![nexus_store::repos::PURGED_AGENT_ORPHAN_MIGRATION_KEY],
+        )
+        .await
+        .unwrap();
+    clear_tx.commit().await.unwrap();
+    let migration_report = state.reconcile_purged_agent_orphans_once().await.unwrap();
+    assert!(!migration_report.already_migrated);
+    assert!(
+        migration_report.settled_obligations.is_empty(),
+        "orphan migration must preserve pending pull-consumer leases: {:?}",
+        migration_report.settled_obligations
+    );
+
     // 2. Cutover: register & mint delegated Lens program; take over without any human caller.
     let reg_lens = daemon_ipc::handle_request_with_key_proof(
         &state,
