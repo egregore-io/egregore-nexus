@@ -1466,6 +1466,7 @@ print(json.dumps({"metadata": {"attributed": {"ticket": "T-1"}}}))
                 receipt: nexus_contracts::Ack {
                     message_id: nexus_contracts::MessageId("m_rcpt_1".into()),
                     fanout: Some(1),
+                    recipient_availability: None,
                 },
                 executed_by: Vec::new(),
             })

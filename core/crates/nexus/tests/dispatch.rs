@@ -163,6 +163,7 @@ impl nexus_contracts::BusPort for MockBus {
         Ok(Ack {
             message_id: MessageId("m_mock".into()),
             fanout: None,
+            recipient_availability: None,
         })
     }
     async fn notify(&self, caller: &Caller, req: NotifySendRequest) -> PortResult<Ack> {
@@ -173,6 +174,7 @@ impl nexus_contracts::BusPort for MockBus {
         Ok(Ack {
             message_id: MessageId("m_notification".into()),
             fanout: Some(1),
+            recipient_availability: None,
         })
     }
     async fn create_thread(&self, _c: &Caller, _r: CreateThreadRequest) -> PortResult<()> {
@@ -2309,4 +2311,154 @@ async fn ensure_in_workspace_moves_a_cross_workspace_agent() {
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
+}
+#[tokio::test]
+async fn dm_recipient_availability_resets_after_online_recovery_and_ignores_scripts() {
+    use nexus_common::Config;
+    use nexus_contracts::{Presence, RegisterRequest};
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+
+    let reg_recipient = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("recipient-avail".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_recipient_avail".into(),
+            project: "default".into(),
+            client_key: "ck_recipient_avail".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: None,
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+    let recipient_sid = reg_recipient.session_id;
+    let reg_sender = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("sender-avail".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_sender_avail".into(),
+            project: "default".into(),
+            client_key: "ck_sender_avail".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: None,
+            locality: Default::default(),
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+    let sessions = Sessions::new(&state.store);
+    sessions
+        .create(NewSession {
+            session_id: SessionId("s_script_avail".into()),
+            name: Some("watcher-script".into()),
+            agent: None,
+            kind: "system".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some("ck_script_avail".into()),
+            cwd: None,
+            project: "default".into(),
+            transport: None,
+        })
+        .await
+        .unwrap();
+
+    let sender_caller = Caller {
+        agent_id: reg_sender.agent_id,
+        session: reg_sender.session_id,
+        name: "sender-avail".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let script_caller = Caller {
+        agent_id: None,
+        session: SessionId("s_script_avail".into()),
+        name: "watcher-script".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    sessions.set_presence(&recipient_sid, Presence::Offline).await.unwrap();
+
+    let send_to_recipient = |caller: Caller, body: &str| {
+        let state = &state;
+        async move {
+            let resp = dispatch(
+                state,
+                Some(caller),
+                req(
+                    "send",
+                    Some(
+                        serde_json::to_value(SendRequest {
+                            to: SendTarget::dm_name("recipient-avail"),
+                            summary: None,
+                            body: body.into(),
+                            mention: vec![],
+                            metadata: None,
+                            idempotency_key: None,
+                            auto_reply: false,
+                        })
+                        .unwrap(),
+                    ),
+                ),
+            )
+            .await;
+            assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+            serde_json::from_value::<Ack>(resp.result.unwrap())
+                .unwrap()
+                .recipient_availability
+                .expect("expected recipient_availability fact")
+        }
+    };
+
+    // Script send first must report from_script and must NOT suppress the human/agent sender.
+    let s1 = send_to_recipient(script_caller.clone(), "script ping").await;
+    assert_eq!(s1.state, "stopped");
+    assert!(s1.from_script);
+    assert!(!s1.suppressed);
+
+    // First pause notice to sender is unsuppressed; second during the same pause is suppressed.
+    let a1 = send_to_recipient(sender_caller.clone(), "first").await;
+    assert_eq!(a1.state, "stopped");
+    assert!(!a1.from_script);
+    assert!(!a1.suppressed);
+
+    let a2 = send_to_recipient(sender_caller.clone(), "second").await;
+    assert_eq!(a2.state, "stopped");
+    assert!(a2.suppressed);
+
+    // Recover recipient online with NO DM sent while online, then pause offline again.
+    state.restore_online_on_activity(&recipient_sid).await.unwrap();
+    sessions.set_presence(&recipient_sid, Presence::Offline).await.unwrap();
+
+    let a3 = send_to_recipient(sender_caller, "third after recovery").await;
+    assert_eq!(a3.state, "stopped");
+    assert!(
+        !a3.suppressed,
+        "a new pause after online recovery with no DM sent while online must emit a fresh notice"
+    );
 }

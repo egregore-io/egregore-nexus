@@ -1100,8 +1100,16 @@ pub(crate) async fn route_send_request(
                 .await;
         }
     }
+    let dm_availability_target = dm_target.clone();
+    let dm_from_script = matches!(
+        provenance.kind,
+        Some(nexus_contracts::Kind::System | nexus_contracts::Kind::Notification)
+    ) || provenance
+        .via
+        .as_deref()
+        .is_some_and(|v| v.contains("job") || v.contains("script"));
     let send_started = std::time::Instant::now();
-    let out = state
+    let mut out = state
         .bus
         .send_in_context(
             c,
@@ -1245,7 +1253,182 @@ pub(crate) async fn route_send_request(
             )
             .await;
     }
+    if let Some((target_name, target_agent_id)) = dm_availability_target {
+        out.recipient_availability = resolve_dm_recipient_availability(
+            state,
+            c,
+            target_name.as_deref(),
+            target_agent_id.as_ref(),
+            dm_from_script,
+        )
+        .await;
+    }
     Ok(serde_json::to_value(out).unwrap())
+}
+
+const MAX_AVAILABILITY_NOTICE_KEYS: usize = 4_096;
+
+fn availability_notice_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), String>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), String>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Clear cached availability-notice suppression state for a recipient when it recovers to
+/// `online` or `busy`, so a subsequent pause generates a fresh notice even if no DM was sent
+/// while the recipient was available.
+pub(crate) fn clear_availability_notices_for_recipient(
+    agent_id: Option<&str>,
+    session_id: &str,
+    name: Option<&str>,
+) {
+    let mut cache = availability_notice_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    cache.retain(|(_, recipient_key), _| {
+        recipient_key != session_id
+            && agent_id.is_none_or(|aid| recipient_key != aid)
+            && name.is_none_or(|n| recipient_key != n)
+    });
+}
+
+fn evaluate_availability_suppression(
+    sender_key: &str,
+    recipient_key: &str,
+    pause_key: Option<&str>,
+    from_script: bool,
+) -> bool {
+    let mut cache = availability_notice_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let key = (sender_key.to_string(), recipient_key.to_string());
+    let Some(pause) = pause_key else {
+        cache.remove(&key);
+        return false;
+    };
+    if from_script {
+        return false;
+    }
+    if cache.get(&key).map(String::as_str) == Some(pause) {
+        return true;
+    }
+    if cache.len() >= MAX_AVAILABILITY_NOTICE_KEYS {
+        cache.clear();
+    }
+    cache.insert(key, pause.to_string());
+    false
+}
+
+async fn resolve_dm_recipient_availability(
+    state: &AppState,
+    caller: &Caller,
+    target_name: Option<&str>,
+    target_agent_id: Option<&nexus_contracts::AgentId>,
+    from_script: bool,
+) -> Option<nexus_contracts::RecipientAvailability> {
+    let sessions = Sessions::new(&state.store);
+    let target_row = if let Some(aid) = target_agent_id {
+        match sessions.find_by_agent_id(&aid.0).await {
+            Ok(row) => row,
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::bus",
+                    agent_id = %aid.0,
+                    error = %err,
+                    "failed to read recipient session availability by agent_id"
+                );
+                return None;
+            }
+        }
+    } else if let Some(name) = target_name {
+        match sessions.find_by_name(&caller.project, name).await {
+            Ok(Some(row)) => Some(row),
+            Ok(None) => match sessions.find_by_name_any_project(name).await {
+                Ok(row) => row,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::bus",
+                        recipient = name,
+                        error = %err,
+                        "failed to read recipient session availability across projects"
+                    );
+                    return None;
+                }
+            },
+            Err(err) => {
+                tracing::warn!(
+                    target: "nexus::bus",
+                    recipient = name,
+                    project = %caller.project,
+                    error = %err,
+                    "failed to read recipient session availability by name"
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+
+    let sender_key = caller
+        .agent_id
+        .as_ref()
+        .map(|id| id.0.as_str())
+        .unwrap_or(caller.session.0.as_str());
+
+    let Some(row) = target_row else {
+        let recipient_key = target_agent_id
+            .map(|id| id.0.clone())
+            .or_else(|| target_name.map(str::to_string))?;
+        let suppressed = evaluate_availability_suppression(
+            sender_key,
+            &recipient_key,
+            Some("stopped:"),
+            from_script,
+        );
+        return Some(nexus_contracts::RecipientAvailability {
+            name: target_name.map(str::to_string),
+            state: "stopped".into(),
+            until: None,
+            from_script,
+            suppressed,
+        });
+    };
+
+    let recipient_key = row
+        .agent_id
+        .clone()
+        .unwrap_or_else(|| row.session_id.0.clone());
+    let display_name = row
+        .name
+        .clone()
+        .or_else(|| target_name.map(str::to_string));
+
+    let quota_info = crate::daemon::quota_exhausted::active_for_session(&row.session_id);
+    let presence = row.presence.as_deref();
+    let (avail_state, until) = if quota_info.is_some() || presence == Some("quota_exhausted") {
+        ("quota_limit", quota_info.and_then(|q| q.reset_at))
+    } else if presence == Some("offline") {
+        ("stopped", None)
+    } else if presence == Some("unreachable") {
+        ("unreachable", None)
+    } else {
+        let _ = evaluate_availability_suppression(sender_key, &recipient_key, None, from_script);
+        return None;
+    };
+
+    let pause_key = format!("{avail_state}:{}", until.as_deref().unwrap_or(""));
+    let suppressed =
+        evaluate_availability_suppression(sender_key, &recipient_key, Some(&pause_key), from_script);
+    Some(nexus_contracts::RecipientAvailability {
+        name: display_name,
+        state: avail_state.into(),
+        until,
+        from_script,
+        suppressed,
+    })
 }
 
 pub async fn route_request(state: &AppState, caller: Option<Caller>, req: Request) -> Response {
@@ -5622,5 +5805,36 @@ mod pre_write_settlement_tests {
             .await
             .unwrap();
         assert_eq!(read_shared_owner_email(&store).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_dm_recipient_availability_returns_none_on_store_error() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        // Intentionally skip migrations so `sessions` lookup returns a DB error, not Ok(None).
+        let state = AppState::wire(store, &nexus_common::Config::default());
+        let caller = Caller {
+            agent_id: Some(nexus_contracts::AgentId("a_sender_err_test".into())),
+            session: SessionId("s_sender_err_test".into()),
+            name: "sender-err".into(),
+            project: "default".into(),
+            tier: nexus_contracts::Tier::Agent,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+        };
+        let by_name =
+            resolve_dm_recipient_availability(&state, &caller, Some("missing-due-to-err"), None, false)
+                .await;
+        assert!(
+            by_name.is_none(),
+            "store error on name lookup must return None, not stopped: {by_name:?}"
+        );
+        let aid = nexus_contracts::AgentId("a_missing_due_to_err".into());
+        let by_aid =
+            resolve_dm_recipient_availability(&state, &caller, Some("x"), Some(&aid), false).await;
+        assert!(
+            by_aid.is_none(),
+            "store error on agent_id lookup must return None, not stopped: {by_aid:?}"
+        );
     }
 }

@@ -119,6 +119,7 @@ fn after_receipt_round_trips_message_receipt_and_metadata_patch() {
         receipt: Ack {
             message_id: MessageId("m_01".into()),
             fanout: None,
+            recipient_availability: None,
         },
         executed_by: vec![],
     };

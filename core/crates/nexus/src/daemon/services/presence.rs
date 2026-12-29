@@ -1475,6 +1475,13 @@ impl PresenceWriter {
         if !row.is_agent() {
             return Ok(());
         }
+        if matches!(presence, Presence::Online | Presence::Busy) {
+            crate::daemon::routing::clear_availability_notices_for_recipient(
+                row.agent_id.as_deref(),
+                &session.0,
+                row.name.as_deref(),
+            );
+        }
         if presence == Presence::Online {
             self.store.events().runtime_activated().signal();
         }

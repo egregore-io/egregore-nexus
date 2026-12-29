@@ -69,9 +69,43 @@ pub fn normalize_idempotency_key(
 
 /// Issue one send and render its durable message id. Recipient expansion is daemon-owned and is
 /// deliberately not part of the public acknowledgement envelope.
+fn format_recipient_availability_notice(
+    info: &nexus_contracts::RecipientAvailability,
+) -> Option<String> {
+    if info.from_script || info.suppressed {
+        return None;
+    }
+    let state = info.state.trim().to_ascii_lowercase();
+    if state.is_empty() || state == "available" || state == "online" {
+        return None;
+    }
+    let name = info
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Agent");
+    match info.until.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(until) => Some(format!(
+            "{name} is unavailable until {until}. Your message is stored."
+        )),
+        None => Some(format!("{name} is unavailable right now. Your message is stored.")),
+    }
+}
+
 async fn do_send(client: &StoreClient, req: SendRequest, json: bool) -> ExitCode {
     let res: Result<Ack, ContractError> = client.message_post_send(&req).await;
-    finish_with(res, json, |a| a.message_id.0.clone())
+    finish_with(res, json, |a| {
+        if let Some(note) = a
+            .recipient_availability
+            .as_ref()
+            .and_then(format_recipient_availability_notice)
+        {
+            format!("{}\n{note}", a.message_id.0)
+        } else {
+            a.message_id.0.clone()
+        }
+    })
 }
 
 /// `nexus msg dm <name> (-m <msg> | --stdin)`.

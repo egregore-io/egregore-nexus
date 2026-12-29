@@ -71,6 +71,7 @@ async fn complete_next(store: Arc<Store>, count: usize, fanout: Option<u32>) {
     let ack = Ack {
         message_id: MessageId(format!("m_{count}")),
         fanout,
+        recipient_availability: None,
     };
     CommandIntents::new(&store)
         .mark_done(

@@ -1675,12 +1675,41 @@ mod send {
         let ack = Ack {
             message_id: MessageId("m_10".into()),
             fanout: Some(3),
+            recipient_availability: None,
         };
         let json = serde_json::to_value(&ack).unwrap();
         assert_eq!(json["messageId"], "m_10");
         assert!(
             json.get("fanout").is_none(),
             "recipient counts are internal routing telemetry, not envelope data"
+        );
+        assert!(json.get("recipientAvailability").is_none());
+
+        let unavailable_ack = Ack {
+            message_id: MessageId("m_11".into()),
+            fanout: None,
+            recipient_availability: Some(RecipientAvailability {
+                name: Some("scout".into()),
+                state: "quota_limit".into(),
+                until: Some("17:09".into()),
+                from_script: false,
+                suppressed: false,
+            }),
+        };
+        let unavailable_json = serde_json::to_value(&unavailable_ack).unwrap();
+        assert_eq!(unavailable_json["recipientAvailability"]["name"], "scout");
+        assert_eq!(
+            unavailable_json["recipientAvailability"]["state"],
+            "quota_limit"
+        );
+        assert_eq!(unavailable_json["recipientAvailability"]["until"], "17:09");
+        assert_eq!(
+            unavailable_json["recipientAvailability"]["fromScript"],
+            false
+        );
+        assert_eq!(
+            unavailable_json["recipientAvailability"]["suppressed"],
+            false
         );
         let back: Ack = serde_json::from_value(json).unwrap();
         assert_eq!(back.message_id, ack.message_id);
