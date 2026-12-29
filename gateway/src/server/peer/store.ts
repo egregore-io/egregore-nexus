@@ -1266,6 +1266,7 @@ export async function setPeerLinkMetadata(
     ownerName?: string;
     fingerprint?: string;
     remoteNexusVersion?: string;
+    wireNodeName?: string;
     approvalState?: PeerLinkApprovalState;
     expectedGeneration?: number;
     now?: number;
@@ -1286,6 +1287,10 @@ export async function setPeerLinkMetadata(
   if (input.remoteNexusVersion !== undefined) {
     sets.push("remote_nexus_version = ?");
     args.push(input.remoteNexusVersion.trim() || null);
+  }
+  if (input.wireNodeName !== undefined && input.wireNodeName.trim()) {
+    sets.push("wire_node_name = ?");
+    args.push(input.wireNodeName.trim());
   }
   if (input.approvalState !== undefined) {
     sets.push("approval_state = ?");
@@ -1350,7 +1355,11 @@ export async function authenticateInboundPeerToken(
     // (falling back to local label for legacy rows) so locally aliased/renamed links keep
     // authenticating seamlessly across reconnects.
     if (claimedNode && link.wireNodeName !== claimedNode) {
-      return null;
+      const pinnedNodeId = link.remoteNodeId?.trim().toLowerCase();
+      const claimedId = options.claimedNodeId?.trim().toLowerCase();
+      if (!pinnedNodeId || !claimedId || claimedId !== pinnedNodeId) {
+        return null;
+      }
     }
     return link;
   }

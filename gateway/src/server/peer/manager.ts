@@ -4767,25 +4767,24 @@ export class PeerLinkManager {
           void closeWebSocketQuietly(conn.ws, 1008, "unexpected peer.hello on outbound link");
           return;
         }
-        // Strict configured peer identity binding across authenticated pairing & negotiated wire node.
-        const expectedWireNode = conn.wireNodeName ?? conn.node;
-        if (frame.node !== expectedWireNode) {
-          void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
-          return;
-        }
+        // Verify pinned remote nodeId on the already-authenticated link so a renamed
+        // computer (same nodeId + signing key/PSK) keeps its link; unpinned links still
+        // require the expected wire node name before pinning.
         const db = await this.getDb();
-        if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
+        const wireNodeChanged = await this.verifyHandshakePeerIdentity(db, conn, frame.node, frame.nodeId);
+        if (wireNodeChanged === undefined) {
           return;
         }
         const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
         conn.capabilities = new Set(frame.capabilities);
         this.logPeerHandshake(conn, repeated);
-        if (frame.ownerName || frame.fingerprint || frame.nexusVersion) {
+        if (frame.ownerName || frame.fingerprint || frame.nexusVersion || wireNodeChanged) {
           await setPeerLinkMetadata(db, conn.node, {
             ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
             ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
             ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
+            ...(wireNodeChanged ? { wireNodeName: frame.node } : {}),
             expectedGeneration: conn.generation,
             now: this.now(),
           });
@@ -4831,13 +4830,12 @@ export class PeerLinkManager {
           void closeWebSocketQuietly(conn.ws, 1008, "peer.welcome is host-originated only");
           return;
         }
-        const expectedWireNode = conn.wireNodeName ?? conn.node;
-        if (frame.node !== expectedWireNode) {
-          void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
-          return;
-        }
+        // Verify pinned remote nodeId on the already-authenticated link so a renamed
+        // computer (same nodeId + signing key/PSK) keeps its link; unpinned links still
+        // require the expected wire node name before pinning.
         const db = await this.getDb();
-        if (!(await this.verifyAndPinRemoteNodeId(db, conn, frame.nodeId))) {
+        const wireNodeChanged = await this.verifyHandshakePeerIdentity(db, conn, frame.node, frame.nodeId);
+        if (wireNodeChanged === undefined) {
           return;
         }
         const repeated = conn.handshakeComplete;
@@ -4851,6 +4849,7 @@ export class PeerLinkManager {
           ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
           ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
           ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
+          ...(wireNodeChanged ? { wireNodeName: frame.node } : {}),
           approvalState: nextApproval,
           expectedGeneration: conn.generation,
           now: this.now(),
@@ -5178,6 +5177,47 @@ export class PeerLinkManager {
         return;
       }
     }
+  }
+
+  /**
+   * Bind/verify handshake identity against pinned `remoteNodeId`.
+   * Returns `true` if `wireNodeName` changed on an already-pinned matching link,
+   * `false` if unchanged, or `undefined` if the handshake was rejected/superseded.
+   */
+  private async verifyHandshakePeerIdentity(
+    db: Client,
+    conn: ActivePeerConnection,
+    frameNode: string,
+    frameNodeId: string | undefined,
+  ): Promise<boolean | undefined> {
+    const expectedWireNode = conn.wireNodeName ?? conn.node;
+    const wireNodeChanged = frameNode !== expectedWireNode;
+    if (wireNodeChanged) {
+      const persisted = await getPeerLink(db, conn.node);
+      if (
+        this.stopped ||
+        this.active.get(conn.node) !== conn ||
+        !this.isCurrentGeneration(conn.node, conn.generation)
+      ) {
+        return undefined;
+      }
+      const alreadyPinned = Boolean(persisted?.remoteNodeId?.trim());
+      if (!alreadyPinned) {
+        void closeWebSocketQuietly(conn.ws, 1008, "peer node identity mismatch");
+        return undefined;
+      }
+    }
+    if (!(await this.verifyAndPinRemoteNodeId(db, conn, frameNodeId))) {
+      return undefined;
+    }
+    if (wireNodeChanged) {
+      conn.wireNodeName = frameNode;
+      const target = this.outboundTargets.get(conn.node);
+      if (target && target.generation === conn.generation) {
+        target.wireNodeName = frameNode;
+      }
+    }
+    return wireNodeChanged;
   }
 
   private async verifyAndPinRemoteNodeId(
