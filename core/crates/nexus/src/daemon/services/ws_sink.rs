@@ -2426,13 +2426,22 @@ impl EventSink for WsSink {
             }
 
             // 4. Volatile stream append + CoreEventHub live fanout + Gateway live stream.
+            //    Mark standalone settlements in stream_events only so a deferred foreground fold
+            //    ignores another prompt's terminal row without leaking an internal field on wire.
+            let stream_event_json = if matches!(admission, TurnAdmission::StandaloneSettlement) {
+                let mut row_data = stamped_data.clone();
+                if let Some(obj) = row_data.as_object_mut() {
+                    obj.insert(
+                        "standaloneSettlement".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
+                row_data.to_string()
+            } else {
+                stamped_data.to_string()
+            };
             match nexus_store::repos::StreamEvents::new(store)
-                .append_at(
-                    session_id,
-                    &kind_str,
-                    &stamped_data.to_string(),
-                    event_created_at,
-                )
+                .append_at(session_id, &kind_str, &stream_event_json, event_created_at)
                 .await
             {
                 Ok(stream_event_id) => {
@@ -3426,6 +3435,10 @@ mod step_stamping_tests {
                         data["stepNumber"].as_u64().unwrap(),
                     ));
                 } else if kind == AgentUpdateKind::TurnEnd && data["clientMessageId"] == "cm_b" {
+                    assert!(
+                        data.get("standaloneSettlement").is_none(),
+                        "internal standaloneSettlement marker must not leak on wire: {data}"
+                    );
                     b_ends += 1;
                 }
             }
@@ -3454,6 +3467,34 @@ mod step_stamping_tests {
         assert_eq!(
             count, 0,
             "B's standalone settlement must not fold A's buffered events as interrupted"
+        );
+
+        // Now A finishes normally: deferred fold must record A's turn as `final`, NOT `interrupted`.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "done",
+                "clientMessageId": "cm_a",
+            }),
+        })
+        .await;
+        let mut turn_rows = store
+            .conn
+            .query(
+                "SELECT status FROM agent_session_turns WHERE session_id = ?1",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        while let Some(row) = turn_rows.next().await.unwrap() {
+            statuses.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(
+            statuses,
+            vec!["final".to_string()],
+            "A's successful TurnEnd must materialize as final despite B's earlier standalone interrupted TurnEnd"
         );
     }
 }
