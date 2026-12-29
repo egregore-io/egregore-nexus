@@ -12,6 +12,7 @@
  * - Serialized load, tick, and save coordination (while letting handlers schedule tasks)
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -233,6 +234,7 @@ export class JobRunner {
   #onError = null;
   #inflightWake = null;
   #activeTickPromise = null;
+  #handlerContext = new AsyncLocalStorage();
 
   constructor({ client, stateStore = new MemoryJobStateStore(), clock = () => Date.now(), onLog = null } = {}) {
     if (!client || !client.messaging) {
@@ -448,11 +450,23 @@ export class JobRunner {
     this.#armTimer();
   }
 
-  /** Stop the single-alarm loop and wait for any in-flight tick (alarm or manual) to finish. */
-  async stop() {
+  /** Request stop synchronously without waiting on active work (safe inside a handler). */
+  requestStop() {
     this.#runToken += 1;
     this.#running = false;
     this.#clearTimer();
+  }
+
+  /**
+   * Stop the single-alarm loop and wait for any in-flight tick (alarm or manual) to finish.
+   * When invoked from inside a running handler, behaves like `requestStop()` to avoid self-deadlock
+   * so the handler completes and durable state commits before exit.
+   */
+  async stop() {
+    this.requestStop();
+    if (this.#handlerContext.getStore() === this) {
+      return;
+    }
     while (this.#inflightWake || this.#activeTickPromise) {
       const wake = this.#inflightWake;
       const active = this.#activeTickPromise;
@@ -577,7 +591,7 @@ export class JobRunner {
     let handlerFailed = false;
     let handlerError;
     try {
-      const result = await job.run(ctx);
+      const result = await this.#handlerContext.run(this, () => job.run(ctx));
       if (result && typeof result === 'object' && result.target && typeof result.body === 'string' && result.body.trim() && result.skip !== true) {
         await ctx.send(result.target, result.body, result.keySuffix ?? '');
       }
@@ -672,7 +686,7 @@ export class JobRunner {
     let handlerFailed = false;
     let handlerError;
     try {
-      await job.run(ctx);
+      await this.#handlerContext.run(this, () => job.run(ctx));
     } catch (err) {
       handlerFailed = true;
       handlerError = err;
@@ -732,10 +746,10 @@ export class JobRunner {
 
   /** Run every due interval job and every due one-shot task once (overlapping ticks are skipped). */
   async tick() {
-    await this.#ensureLoaded();
     if (this.#tickActive) return [];
     this.#tickActive = true;
     const run = (async () => {
+      await this.#ensureLoaded();
       const nowMs = this.#clock();
       const results = [];
 

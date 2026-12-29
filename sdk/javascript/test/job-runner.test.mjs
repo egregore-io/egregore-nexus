@@ -627,18 +627,20 @@ test('statuses() surfaces exhausted and retrying one-shot tasks alongside pendin
   assert.equal(st.failedTasks[0].gaveUp, true);
 });
 
-test('start() keeps standalone Node process alive until alarm fires (unref defaults to false)', async () => {
+test('start() keeps standalone Node process alive until alarm fires and persists task removal before exit', async () => {
   const { spawn } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-job-child-'));
+  const statePath = join(dir, 'state.json');
   const scriptUrl = new URL('../src/job-runner.mjs', import.meta.url).href;
   const code = `
-    import { createJobRunner, MemoryJobStateStore } from ${JSON.stringify(scriptUrl)};
+    import { createJobRunner, FileJobStateStore } from ${JSON.stringify(scriptUrl)};
     const client = { messaging: { async dmById() { return { messageId: 'm_1' }; }, async dm() { return { messageId: 'm_1' }; } } };
-    const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+    const runner = createJobRunner({ client, stateStore: new FileJobStateStore(${JSON.stringify(statePath)}) });
     runner.register({
       id: 'child-wake',
       async run() {
-        console.log('FIRED');
         await runner.stop();
+        console.log('FIRED');
       },
     });
     await runner.start();
@@ -657,6 +659,8 @@ test('start() keeps standalone Node process alive until alarm fires (unref defau
   });
   assert.equal(exitCode, 0, stderr);
   assert.match(stdout, /FIRED/);
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.deepEqual(persisted.tasks, {}, 'task must be durably deleted before child process exits');
 });
 
 test('muted {} notification acks record suppression without retry or false delivery claims', async () => {
@@ -710,40 +714,104 @@ test('muted {} notification acks record suppression without retry or false deliv
   assert.equal(calls.length, 2);
 });
 
-test('overlapping manual tick waits cleanly on due alarm and stop() waits for active manual tick', async () => {
+test('tick() tracks activeTickPromise before load and stop() waits for manual already-due work', async () => {
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
   let releaseHandler;
-  const gate = new Promise((resolve) => { releaseHandler = resolve; });
+  const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
   let handlerStarted;
   const started = new Promise((resolve) => { handlerStarted = resolve; });
   let runs = 0;
   let finished = false;
+  const store = {
+    async load() {
+      await loadGate;
+      return {
+        version: 1,
+        jobs: {},
+        tasks: {
+          'slow-manual:due-now': {
+            instanceId: 'inst-due',
+            jobId: 'slow-manual',
+            taskKey: 'due-now',
+            dueAtMs: Date.now() - 10,
+            payload: {},
+            pendingKey: 'job:slow-manual:due-now',
+            failures: 0,
+            gaveUp: false,
+            lastError: null,
+            lastOwnerNotifiedKey: null,
+            status: 'scheduled',
+          },
+        },
+      };
+    },
+    async save() {},
+  };
   const { client } = makeFakeClient();
-  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  const runner = createJobRunner({ client, stateStore: store });
   runner.register({
     id: 'slow-manual',
-    async run() {
+    async run(ctx) {
+      assert.equal(ctx.taskKey, 'due-now');
       runs += 1;
       handlerStarted();
-      await gate;
+      await handlerGate;
       finished = true;
     },
   });
 
-  await runner.start();
-  await runner.scheduleTask('slow-manual', 't1', Date.now() + 20, {});
+  // Start manual tick while store load is still pending, then call stop() immediately.
   const manualTick = runner.tick();
-  await started;
-  // Let the scheduled alarm fire while manualTick is still inside the handler.
-  await new Promise((resolve) => setTimeout(resolve, 35));
-  assert.equal(runs, 1);
-
   let stopResolved = false;
   const stopP = runner.stop().then(() => { stopResolved = true; });
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.equal(stopResolved, false, 'stop() must wait for active manual tick');
+  await Promise.resolve();
+  assert.equal(stopResolved, false, 'stop() must wait while tick() is still loading');
+
+  releaseLoad();
+  await started;
+  assert.equal(runs, 1);
+  assert.equal(stopResolved, false, 'stop() must wait for manual handler to finish');
+
   releaseHandler();
-  await Promise.all([manualTick, stopP]);
+  const [tickRes] = await Promise.all([manualTick, stopP]);
+  assert.equal(tickRes.length, 1);
+  assert.equal(tickRes[0].outcome, 'ok');
   assert.equal(finished, true);
   assert.equal(stopResolved, true);
+  assert.equal(runs, 1);
+});
+
+test('overlapping due alarm waits for manual already-due tick without zero-delay spin', async () => {
+  let releaseHandler;
+  const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
+  let handlerStarted;
+  const started = new Promise((resolve) => { handlerStarted = resolve; });
+  let runs = 0;
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  runner.register({
+    id: 'overlap-manual',
+    async run(ctx) {
+      assert.equal(ctx.taskKey, 'due-first');
+      runs += 1;
+      handlerStarted();
+      await handlerGate;
+    },
+  });
+
+  await runner.scheduleTask('overlap-manual', 'due-first', Date.now() - 10, {});
+  const manualTick = runner.tick();
+  await started;
+  // Start the alarm loop after manualTick owns the due task; alarm must wait on manualTick.
+  await runner.start();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(runs, 1);
+
+  const stopP = runner.stop();
+  releaseHandler();
+  const [tickRes] = await Promise.all([manualTick, stopP]);
+  assert.equal(tickRes.length, 1);
+  assert.equal(tickRes[0].outcome, 'ok');
   assert.equal(runs, 1);
 });
