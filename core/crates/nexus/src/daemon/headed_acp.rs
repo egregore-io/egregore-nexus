@@ -390,8 +390,10 @@ fn profile(
     } else {
         "Trusted Core existing-native-policy grant required; the harness's own UI and policy remain the only approval owner"
     };
-    let mut send_methods: std::collections::BTreeSet<String> =
-        ["initialize", "session/prompt"].into_iter().map(Into::into).collect();
+    let mut send_methods: std::collections::BTreeSet<String> = ["initialize", "session/prompt"]
+        .into_iter()
+        .map(Into::into)
+        .collect();
     if port.supports_prompt_controls() {
         send_methods.extend([
             "session/cancel".into(),
@@ -748,7 +750,12 @@ impl Scope {
                 self.error_locked(state, &prompt.id, "native processing failed", json!({}));
             }
             _ => {
-                self.error_locked(state, &prompt.id, "native processing outcome unknown", json!({}));
+                self.error_locked(
+                    state,
+                    &prompt.id,
+                    "native processing outcome unknown",
+                    json!({}),
+                );
             }
         }
         None
@@ -1082,7 +1089,9 @@ impl TurnAcceptanceObserver for Observer {
             // The native adapter has published its output before this signal,
             // but the ACP subscription may not yet have consumed that output.
             // Use publication only as a delivery barrier, not terminal evidence.
-            prompt.native_result.get_or_insert(((scope.watermark)(), result));
+            prompt
+                .native_result
+                .get_or_insert(((scope.watermark)(), result));
             scope.settle_native_result_locked(state, prompt)
         });
     }
@@ -1778,9 +1787,7 @@ impl AcpMessageSender for Sender {
                     }
                     "session/prompt" => self.prompt(id, &params),
                     STOP if self.0.port.supports_prompt_controls() => self.stop(id, &params),
-                    COMPACT if self.0.port.supports_prompt_controls() => {
-                        self.compact(id, &params)
-                    }
+                    COMPACT if self.0.port.supports_prompt_controls() => self.compact(id, &params),
                     SEND_QUEUED_NOW if self.0.port.supports_prompt_controls() => {
                         self.send_queued_now(id);
                         Ok(())
@@ -1790,7 +1797,9 @@ impl AcpMessageSender for Sender {
                     _ => Err(AcpPortError::UnsupportedMethod),
                 }
             }
-            (AcpMessageKind::Notification, Some("session/cancel")) if self.0.port.supports_prompt_controls() => {
+            (AcpMessageKind::Notification, Some("session/cancel"))
+                if self.0.port.supports_prompt_controls() =>
+            {
                 self.cancel(&params);
                 Ok(())
             }

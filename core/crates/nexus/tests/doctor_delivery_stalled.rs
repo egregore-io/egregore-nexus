@@ -11,9 +11,7 @@ use nexus_store::DaemonStore;
 
 const PROJECT: &str = "default";
 
-async fn open_split_state(
-    prefix: &str,
-) -> (tempfile::TempDir, Arc<nexus_store::Store>, AppState) {
+async fn open_split_state(prefix: &str) -> (tempfile::TempDir, Arc<nexus_store::Store>, AppState) {
     let dir = tempfile::Builder::new()
         .prefix(prefix)
         .tempdir_in("/tmp")
@@ -135,13 +133,33 @@ async fn record_stall_event(
 async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
     let (_dir, store, state) = open_split_state("doctor-stall-recovered").await;
     let sid = SessionId("s_doctor_stall_recovered".into());
-    register_agent(&state, &store, "a_doctor_stall_recovered", &sid, "worker-a", "ck_stall_a")
-        .await;
+    register_agent(
+        &state,
+        &store,
+        "a_doctor_stall_recovered",
+        &sid,
+        "worker-a",
+        "ck_stall_a",
+    )
+    .await;
 
     let now_ms = nexus_common::now();
-    insert_message_and_enqueue(&store, "m_stalled_then_delivered", &sid, now_ms - 5_000, "pending")
-        .await;
-    record_stall_event(&store, "worker-a", &sid, "m_stalled_then_delivered", now_ms - 4_000).await;
+    insert_message_and_enqueue(
+        &store,
+        "m_stalled_then_delivered",
+        &sid,
+        now_ms - 5_000,
+        "pending",
+    )
+    .await;
+    record_stall_event(
+        &store,
+        "worker-a",
+        &sid,
+        "m_stalled_then_delivered",
+        now_ms - 4_000,
+    )
+    .await;
 
     // While the stalled message is still pending in_flight, doctor reports delivery_stalled=true.
     let while_pending = state
@@ -203,11 +221,25 @@ async fn delivery_stalled_clears_once_stalled_message_is_delivered() {
 async fn delivery_stalled_ignores_delivered_stall_with_unrelated_pending() {
     let (_dir, store, state) = open_split_state("doctor-stall-unrelated").await;
     let sid = SessionId("s_doctor_stall_unrelated".into());
-    register_agent(&state, &store, "a_doctor_stall_unrelated", &sid, "worker-b", "ck_stall_b")
-        .await;
+    register_agent(
+        &state,
+        &store,
+        "a_doctor_stall_unrelated",
+        &sid,
+        "worker-b",
+        "ck_stall_b",
+    )
+    .await;
 
     let now_ms = nexus_common::now();
-    insert_message_and_enqueue(&store, "m_old_recovered", &sid, now_ms - 10_000, "delivered").await;
+    insert_message_and_enqueue(
+        &store,
+        "m_old_recovered",
+        &sid,
+        now_ms - 10_000,
+        "delivered",
+    )
+    .await;
     record_stall_event(&store, "worker-b", &sid, "m_old_recovered", now_ms - 9_000).await;
 
     // A brand-new unrelated message is currently pending, but the stalled message recovered.
@@ -232,8 +264,15 @@ async fn delivery_stalled_ignores_delivered_stall_with_unrelated_pending() {
 async fn delivery_stalled_handles_none_message_id_explicitly() {
     let (_dir, store, state) = open_split_state("doctor-stall-none-id").await;
     let sid = SessionId("s_doctor_stall_none_id".into());
-    register_agent(&state, &store, "a_doctor_stall_none_id", &sid, "worker-c", "ck_stall_c")
-        .await;
+    register_agent(
+        &state,
+        &store,
+        "a_doctor_stall_none_id",
+        &sid,
+        "worker-c",
+        "ck_stall_c",
+    )
+    .await;
 
     let now_ms = nexus_common::now();
     record_stall_event(&store, "worker-c", &sid, "none", now_ms - 5_000).await;
@@ -252,8 +291,14 @@ async fn delivery_stalled_handles_none_message_id_explicitly() {
     );
 
     // A fresh message arriving AFTER the "none" stall must not re-activate the old stall.
-    insert_message_and_enqueue(&store, "m_arrived_after_none_stall", &sid, now_ms - 1_000, "pending")
-        .await;
+    insert_message_and_enqueue(
+        &store,
+        "m_arrived_after_none_stall",
+        &sid,
+        now_ms - 1_000,
+        "pending",
+    )
+    .await;
     let after_stall_msg = state
         .agents_doctor(AgentsDoctorRequest {
             name: Some("worker-c".into()),
@@ -267,8 +312,14 @@ async fn delivery_stalled_handles_none_message_id_explicitly() {
     );
 
     // An undelivered message that was already queued at or before the "none" stall does count.
-    insert_message_and_enqueue(&store, "m_queued_before_none_stall", &sid, now_ms - 6_000, "pending")
-        .await;
+    insert_message_and_enqueue(
+        &store,
+        "m_queued_before_none_stall",
+        &sid,
+        now_ms - 6_000,
+        "pending",
+    )
+    .await;
     let before_stall_msg = state
         .agents_doctor(AgentsDoctorRequest {
             name: Some("worker-c".into()),
@@ -307,20 +358,47 @@ async fn delivery_stalled_ignores_message_pending_on_other_session() {
     let (_dir, store, state) = open_split_state("doctor-stall-cross-session").await;
     let sid_first = SessionId("s_doctor_stall_first".into());
     let sid_second = SessionId("s_doctor_stall_second".into());
-    register_agent(&state, &store, "a_doctor_stall_first", &sid_first, "worker-d", "ck_stall_d")
-        .await;
-    register_agent(&state, &store, "a_doctor_stall_second", &sid_second, "worker-e", "ck_stall_e")
-        .await;
+    register_agent(
+        &state,
+        &store,
+        "a_doctor_stall_first",
+        &sid_first,
+        "worker-d",
+        "ck_stall_d",
+    )
+    .await;
+    register_agent(
+        &state,
+        &store,
+        "a_doctor_stall_second",
+        &sid_second,
+        "worker-e",
+        "ck_stall_e",
+    )
+    .await;
 
     let now_ms = nexus_common::now();
     // Message delivered to first session, still pending on second session.
-    insert_message_and_enqueue(&store, "m_shared_broadcast", &sid_first, now_ms - 5_000, "delivered")
-        .await;
+    insert_message_and_enqueue(
+        &store,
+        "m_shared_broadcast",
+        &sid_first,
+        now_ms - 5_000,
+        "delivered",
+    )
+    .await;
     Inbox::new(&store)
         .enqueue(&MessageId("m_shared_broadcast".into()), &sid_second)
         .await
         .expect("enqueue for second session");
-    record_stall_event(&store, "worker-d", &sid_first, "m_shared_broadcast", now_ms - 4_000).await;
+    record_stall_event(
+        &store,
+        "worker-d",
+        &sid_first,
+        "m_shared_broadcast",
+        now_ms - 4_000,
+    )
+    .await;
 
     let report = state
         .agents_doctor(AgentsDoctorRequest {

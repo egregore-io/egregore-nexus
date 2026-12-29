@@ -19,8 +19,8 @@ use nexus_common::config::Config;
 use nexus_common::now;
 use nexus_contracts::ids::{AgentId, MessageId, ProjectId, SessionId, ThreadId};
 use nexus_contracts::{
-    Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind,
-    Locality, Message, Provenance, Request, Scope, SendContext, SendRequest, SendTarget, Tier,
+    Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, Locality,
+    Message, Provenance, Request, Scope, SendContext, SendRequest, SendTarget, Tier,
     DAEMON_IPC_PROTOCOL_VERSION, JSONRPC_VERSION,
 };
 use nexus_store::repos::metadata::{Metadata, MetadataEntity};
@@ -486,8 +486,15 @@ async fn bus_message_push_emits_once_with_committed_target_and_timestamp() {
         },
     )
     .await;
-    assert!(first_resp.error.is_none(), "first send failed: {:?}", first_resp.error);
-    let first_mid = first_resp.result.unwrap()["messageId"].as_str().unwrap().to_string();
+    assert!(
+        first_resp.error.is_none(),
+        "first send failed: {:?}",
+        first_resp.error
+    );
+    let first_mid = first_resp.result.unwrap()["messageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     tokio::time::sleep(Duration::from_millis(25)).await;
     let replay_resp = route_request(
@@ -501,8 +508,15 @@ async fn bus_message_push_emits_once_with_committed_target_and_timestamp() {
         },
     )
     .await;
-    assert!(replay_resp.error.is_none(), "replay send failed: {:?}", replay_resp.error);
-    assert_eq!(replay_resp.result.unwrap()["messageId"].as_str().unwrap(), first_mid);
+    assert!(
+        replay_resp.error.is_none(),
+        "replay send failed: {:?}",
+        replay_resp.error
+    );
+    assert_eq!(
+        replay_resp.result.unwrap()["messageId"].as_str().unwrap(),
+        first_mid
+    );
 
     let frames_a = drain_events_for(&mut sub, Duration::from_millis(250)).await;
     let msg_frames_a: Vec<&Value> = frames_a
@@ -513,8 +527,16 @@ async fn bus_message_push_emits_once_with_committed_target_and_timestamp() {
         .iter()
         .filter(|f| f["event"] == "live.unread" && f["data"]["messageId"] == first_mid)
         .collect();
-    assert_eq!(msg_frames_a.len(), 1, "replay must not re-publish live.message");
-    assert_eq!(unread_frames_a.len(), 1, "replay must not re-publish live.unread");
+    assert_eq!(
+        msg_frames_a.len(),
+        1,
+        "replay must not re-publish live.message"
+    );
+    assert_eq!(
+        unread_frames_a.len(),
+        1,
+        "replay must not re-publish live.unread"
+    );
 
     // Verify timestamp matches the committed row's created_at.
     let committed_row = Messages::new(&store)
@@ -549,7 +571,11 @@ async fn bus_message_push_emits_once_with_committed_target_and_timestamp() {
         },
     )
     .await;
-    assert!(reply_resp.error.is_none(), "implicit reply failed: {:?}", reply_resp.error);
+    assert!(
+        reply_resp.error.is_none(),
+        "implicit reply failed: {:?}",
+        reply_resp.error
+    );
     let reply_mid = reply_resp.result.unwrap()["messageId"]
         .as_str()
         .unwrap()
@@ -720,7 +746,14 @@ async fn unread_seen_returns_error_without_broadcast_or_cached_success_on_store_
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &attestation, boot_id, call_id, "unread.seen", &seen_params),
+        sign_live_command(
+            &op_key,
+            &attestation,
+            boot_id,
+            call_id,
+            "unread.seen",
+            &seen_params,
+        ),
     )
     .await;
     assert!(

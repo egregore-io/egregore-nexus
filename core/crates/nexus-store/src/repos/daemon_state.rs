@@ -1621,10 +1621,9 @@ impl<'a> DaemonState<'a> {
         let mut by_session: std::collections::BTreeMap<String, PersistedQuotaExhausted> =
             std::collections::BTreeMap::new();
         if let Some(raw) = self.get_raw(QUOTA_EXHAUSTED_STATE_KEY).await? {
-            if let Ok(legacy) =
-                serde_json::from_str::<std::collections::BTreeMap<String, PersistedQuotaExhausted>>(
-                    &raw,
-                )
+            if let Ok(legacy) = serde_json::from_str::<
+                std::collections::BTreeMap<String, PersistedQuotaExhausted>,
+            >(&raw)
             {
                 by_session.extend(legacy);
             }

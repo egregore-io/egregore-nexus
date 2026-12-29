@@ -210,11 +210,7 @@ pub fn validate_conversation_id(id: &str) -> bool {
 
 /// Expected Antigravity provider brain directory under `$HOME` (`$HOME/.gemini/antigravity-cli/brain`).
 pub fn default_brain_root() -> Option<PathBuf> {
-    nexus_common::user_home_dir().map(|h| {
-        h.join(".gemini")
-            .join("antigravity-cli")
-            .join("brain")
-    })
+    nexus_common::user_home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
 }
 
 /// Expected user Antigravity CLI settings path under `$HOME`
@@ -425,7 +421,8 @@ fn collect_trusted_workspaces(
 /// verify that `--add-dir` works while trusting only daemon-owned agent directories, preserving
 /// the operator's workspace trust policy for user repositories.
 pub fn session_settings(cwd: &str, extra_trusted_dirs: &[String]) -> Value {
-    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &UserSettingsRoot::Empty, None);
+    let trusted =
+        collect_trusted_workspaces(cwd, extra_trusted_dirs, &UserSettingsRoot::Empty, None);
     json!({
         "trustedWorkspaces": trusted,
         "showFeedbackSurvey": false
@@ -617,7 +614,8 @@ pub fn session_settings_with_mcp_hub_permissions_and_owned_root(
 ) -> Value {
     let mut settings = session_settings(cwd, extra_trusted_dirs);
     let user_root = load_user_settings_root(user_settings_path);
-    let trusted = collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root);
+    let trusted =
+        collect_trusted_workspaces(cwd, extra_trusted_dirs, &user_root, owned_agents_root);
     if let Some(obj) = settings.as_object_mut() {
         obj.insert(
             "trustedWorkspaces".to_string(),
@@ -3209,11 +3207,9 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     }
     let statusline_script_cmd = path_to_text(&paths.statusline_script_path);
     let chain_statusline = extract_statusline_command(&settings)
-        .or_else(|| {
-            match load_user_settings_root(user_settings_path) {
-                UserSettingsRoot::Loaded(root) => extract_statusline_command(&Value::Object(root)),
-                _ => None,
-            }
+        .or_else(|| match load_user_settings_root(user_settings_path) {
+            UserSettingsRoot::Loaded(root) => extract_statusline_command(&Value::Object(root)),
+            _ => None,
         })
         .filter(|cmd| cmd.trim() != statusline_script_cmd);
     if let Some(obj) = settings.as_object_mut() {
@@ -3333,7 +3329,10 @@ fn is_disallowed_agy_mcp_settings_key(key: &str) -> bool {
 
 fn rule_matches_suppressed_mcp_server(rule: &str, suppressed_servers: &[String]) -> bool {
     let trimmed = rule.trim();
-    let Some(inner) = trimmed.strip_prefix("mcp(").and_then(|s| s.strip_suffix(')')) else {
+    let Some(inner) = trimmed
+        .strip_prefix("mcp(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
         return false;
     };
     let server = inner.split('/').next().unwrap_or("").trim();
@@ -3343,10 +3342,7 @@ fn rule_matches_suppressed_mcp_server(rule: &str, suppressed_servers: &[String])
         .any(|s| s.trim().to_ascii_lowercase().replace('-', "_") == norm)
 }
 
-fn union_json_string_arrays(
-    primary: Option<&Value>,
-    secondary: Option<&Value>,
-) -> Vec<Value> {
+fn union_json_string_arrays(primary: Option<&Value>, secondary: Option<&Value>) -> Vec<Value> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for src in [primary, secondary].into_iter().flatten() {
@@ -3390,8 +3386,10 @@ pub fn merge_agy_launch_settings(
             Value::Null => {}
             Value::Array(ref items) if items.iter().all(Value::is_string) => {
                 if let Some(nexus_obj) = nexus_settings.as_object_mut() {
-                    let merged =
-                        union_json_string_arrays(nexus_obj.get("trustedWorkspaces"), Some(&caller_trusted));
+                    let merged = union_json_string_arrays(
+                        nexus_obj.get("trustedWorkspaces"),
+                        Some(&caller_trusted),
+                    );
                     nexus_obj.insert("trustedWorkspaces".to_string(), Value::Array(merged));
                 }
             }
@@ -3414,7 +3412,9 @@ pub fn merge_agy_launch_settings(
                         "launchConfig.settings.permissions has unrecognized field shapes",
                     ));
                 }
-                let sid = session_id.map(|s| s.0.as_str()).filter(|s| !s.trim().is_empty());
+                let sid = session_id
+                    .map(|s| s.0.as_str())
+                    .filter(|s| !s.trim().is_empty());
                 let protected = mcp_hub_server_name_for_opt_session(sid);
                 let suppressed = mcp_hub
                     .map(|hub| collect_hub_suppressed_servers(hub, &protected))
@@ -3428,7 +3428,8 @@ pub fn merge_agy_launch_settings(
                     .cloned()
                     .unwrap_or_default();
 
-                let deny = union_json_string_arrays(nexus_perms.get("deny"), caller_perms.get("deny"));
+                let deny =
+                    union_json_string_arrays(nexus_perms.get("deny"), caller_perms.get("deny"));
                 if !deny.is_empty() {
                     merged_perms.insert("deny".to_string(), Value::Array(deny));
                 }
@@ -3575,7 +3576,8 @@ pub fn write_launch_bridge_with_launch_config(
     };
 
     let final_settings = if let Some(caller_settings) = cfg.settings.as_ref() {
-        let merged = merge_agy_launch_settings(nexus_settings, caller_settings, session_id, mcp_hub)?;
+        let merged =
+            merge_agy_launch_settings(nexus_settings, caller_settings, session_id, mcp_hub)?;
         write_file_atomic_no_symlink(
             &paths.settings_path,
             &serde_json::to_vec_pretty(&merged)?,
@@ -3600,7 +3602,10 @@ pub fn write_launch_bridge_with_launch_config(
                 servers.insert(sname.clone(), agy_mcp_server_spec_json(spec));
             }
         }
-        nexus_common::write_private_file_atomic(&mcp_path, &serde_json::to_string_pretty(&mcp_val)?)?;
+        nexus_common::write_private_file_atomic(
+            &mcp_path,
+            &serde_json::to_string_pretty(&mcp_val)?,
+        )?;
     }
 
     Ok(final_settings)

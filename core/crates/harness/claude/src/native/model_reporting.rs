@@ -171,10 +171,7 @@ struct CountingReader<R> {
 }
 
 impl<R> CountingReader<R> {
-    fn new(
-        inner: R,
-        bytes_read: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
-    ) -> Self {
+    fn new(inner: R, bytes_read: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>) -> Self {
         Self { inner, bytes_read }
     }
 
@@ -675,7 +672,9 @@ impl ClaudeTranscriptRead {
         if max_bytes == usize::MAX {
             reader.read_to_end(&mut bytes)?;
         } else if max_bytes > 0 {
-            (&mut reader).take(max_bytes as u64).read_to_end(&mut bytes)?;
+            (&mut reader)
+                .take(max_bytes as u64)
+                .read_to_end(&mut bytes)?;
         }
         let file = reader.into_inner();
         Ok(Self {
@@ -1140,7 +1139,9 @@ impl ClaudeTranscriptCheckpoint {
     /// Cheap metadata fingerprint of the retained open transcript file handle
     /// `(len, modified, unix_ctime_ns)` so background full-prefix scrubbing can back off when the
     /// underlying file has not been modified since the last passing full scrub.
-    pub fn file_stat_fingerprint(&self) -> Option<(u64, Option<std::time::SystemTime>, Option<i128>)> {
+    pub fn file_stat_fingerprint(
+        &self,
+    ) -> Option<(u64, Option<std::time::SystemTime>, Option<i128>)> {
         let meta = self.handle.as_ref()?.as_file().metadata().ok()?;
         let modified = meta.modified().ok();
         #[cfg(unix)]
@@ -1439,14 +1440,12 @@ fn capture_response_source_inner(
                             break;
                         }
                         Err(_) => {
-                            if let Some(nl) = pending[consumed..].iter().position(|&b| b == b'\n')
-                            {
+                            if let Some(nl) = pending[consumed..].iter().position(|&b| b == b'\n') {
                                 consumed += nl + 1;
                                 subslice_base = consumed;
-                                stream = serde_json::Deserializer::from_slice(
-                                    &pending[subslice_base..],
-                                )
-                                .into_iter::<Value>();
+                                stream =
+                                    serde_json::Deserializer::from_slice(&pending[subslice_base..])
+                                        .into_iter::<Value>();
                                 continue;
                             }
                             if !at_prefix_end && pending.len() < MAX_CLAUDE_HOOK_PENDING_BYTES {

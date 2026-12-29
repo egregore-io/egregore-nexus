@@ -288,7 +288,10 @@ impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
             .contains(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH)
     }
 
-    async fn queue_model_switch(&self, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    async fn queue_model_switch(
+        &self,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
         self.check()?;
         self.binding
             .input

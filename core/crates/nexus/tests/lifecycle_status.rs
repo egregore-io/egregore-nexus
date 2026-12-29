@@ -95,7 +95,11 @@ async fn lifecycle_status_reads_exact_lifecycle_commands_on_the_split_store() {
     let generic = daemon_ipc::handle_request(
         &state,
         "test-token",
-        query(operator.clone(), "local.store.read", json!({ "sql": "SELECT 1", "args": [] })),
+        query(
+            operator.clone(),
+            "local.store.read",
+            json!({ "sql": "SELECT 1", "args": [] }),
+        ),
     )
     .await;
     assert_eq!(generic.error.map(|e| e.code), Some(codes::METHOD_NOT_FOUND));
@@ -108,7 +112,11 @@ async fn lifecycle_status_reads_exact_lifecycle_commands_on_the_split_store() {
         let resp = daemon_ipc::handle_request(
             &state,
             "test-token",
-            query(operator.clone(), "local.lifecycle.status", json!({ "commandId": id })),
+            query(
+                operator.clone(),
+                "local.lifecycle.status",
+                json!({ "commandId": id }),
+            ),
         )
         .await;
         assert!(resp.error.is_none(), "{id}: {:?}", resp.error);
@@ -123,16 +131,28 @@ async fn lifecycle_status_reads_exact_lifecycle_commands_on_the_split_store() {
         let resp = daemon_ipc::handle_request(
             &state,
             "test-token",
-            query(operator.clone(), "local.lifecycle.status", json!({ "commandId": id })),
+            query(
+                operator.clone(),
+                "local.lifecycle.status",
+                json!({ "commandId": id }),
+            ),
         )
         .await;
-        assert_eq!(resp.result.unwrap()["command"], serde_json::Value::Null, "{id}");
+        assert_eq!(
+            resp.result.unwrap()["command"],
+            serde_json::Value::Null,
+            "{id}"
+        );
     }
 
     let bad = daemon_ipc::handle_request(
         &state,
         "test-token",
-        query(operator, "local.lifecycle.status", json!({ "commandId": "" })),
+        query(
+            operator,
+            "local.lifecycle.status",
+            json!({ "commandId": "" }),
+        ),
     )
     .await;
     assert_eq!(bad.error.map(|e| e.code), Some(codes::INVALID_PARAMS));

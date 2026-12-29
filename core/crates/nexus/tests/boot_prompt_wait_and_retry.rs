@@ -78,10 +78,7 @@ fn operator_caller() -> DaemonIpcCaller {
     }
 }
 
-async fn wired_state(
-    exec: Arc<RecordingTurnExec>,
-    boot_wait_window: Duration,
-) -> AppState {
+async fn wired_state(exec: Arc<RecordingTurnExec>, boot_wait_window: Duration) -> AppState {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire_with_turn_exec(store, &Config::default(), exec)
@@ -287,7 +284,8 @@ async fn mismatched_active_session_still_fails_immediately_without_waiting() {
         "mismatched active session must fail immediately, took {:?}",
         started.elapsed()
     );
-    let err: serde_json::Value = serde_json::from_str(failed.error_json.as_deref().unwrap()).unwrap();
+    let err: serde_json::Value =
+        serde_json::from_str(failed.error_json.as_deref().unwrap()).unwrap();
     assert_eq!(err["code"], codes::INVALID_PARAMS);
     assert!(exec.delivered().is_empty());
 
@@ -296,7 +294,8 @@ async fn mismatched_active_session_still_fails_immediately_without_waiting() {
 }
 
 #[tokio::test]
-async fn boot_wait_fails_fast_if_different_session_activates_and_fails_after_window_if_never_ready() {
+async fn boot_wait_fails_fast_if_different_session_activates_and_fails_after_window_if_never_ready()
+{
     let exec = Arc::new(RecordingTurnExec::new());
     let state = wired_state(exec.clone(), Duration::from_millis(220)).await;
     seed_booting_agent(&state, "a_triage", "s_old", "triage").await;
@@ -377,7 +376,8 @@ async fn boot_wait_fails_fast_if_different_session_activates_and_fails_after_win
         .await
         .unwrap();
 
-    let rebound_failed = wait_for_status(&state, "cmd_rebound", "error", Duration::from_secs(2)).await;
+    let rebound_failed =
+        wait_for_status(&state, "cmd_rebound", "error", Duration::from_secs(2)).await;
     let rebound_err: serde_json::Value =
         serde_json::from_str(rebound_failed.error_json.as_deref().unwrap()).unwrap();
     assert_eq!(rebound_err["code"], codes::INVALID_PARAMS);
@@ -475,7 +475,11 @@ async fn retry_failed_prompt_reuses_exact_client_message_id_with_zero_duplicates
         true,
     )
     .await;
-    assert!(duplicate_retry.error.is_none(), "{:?}", duplicate_retry.error);
+    assert!(
+        duplicate_retry.error.is_none(),
+        "{:?}",
+        duplicate_retry.error
+    );
     let dup_res = duplicate_retry.result.unwrap();
     assert_eq!(dup_res["commandId"], "cmd_retry_1");
     assert_eq!(dup_res["status"], "done");
@@ -718,7 +722,10 @@ fn real_nexus_binary_boot_wait_mismatch_and_same_client_message_id_retry() {
         );
         std::thread::sleep(Duration::from_millis(150));
     }
-    assert_eq!(count_request_log_matches(&codex_req_log, "hehllo-real-boot"), 0);
+    assert_eq!(
+        count_request_log_matches(&codex_req_log, "hehllo-real-boot"),
+        0
+    );
 
     // Bring triage online via real `nexus resume triage` -> prompt MUST deliver promptly inside 30s.
     let ready_at = Instant::now();
@@ -785,7 +792,11 @@ fn real_nexus_binary_boot_wait_mismatch_and_same_client_message_id_retry() {
     // 3. Confirmed-failed prompt Retry with exact same clientMessageId -> zero duplicates!
     env.stop_latest_daemon();
     env.kill_recorded_fake_children();
-    start_scratch_daemon_with_env(&mut env, "daemon3.log", &[("NEXUS_BOOT_PROMPT_WAIT_MS", "500")]);
+    start_scratch_daemon_with_env(
+        &mut env,
+        "daemon3.log",
+        &[("NEXUS_BOOT_PROMPT_WAIT_MS", "500")],
+    );
 
     let retry_enq = env.operator_ipc(
         &rt,
@@ -819,7 +830,11 @@ fn real_nexus_binary_boot_wait_mismatch_and_same_client_message_id_retry() {
                 }),
             },
         );
-        assert!(snap.error.is_none(), "queue snapshot failed: {:?}", snap.error);
+        assert!(
+            snap.error.is_none(),
+            "queue snapshot failed: {:?}",
+            snap.error
+        );
         let commands = snap
             .result
             .unwrap()

@@ -18,10 +18,25 @@ use serde_json::json;
 
 #[derive(Clone, Default)]
 struct RecordedReadAuth {
-    calls: Arc<Mutex<Vec<(String, Option<String>, Option<String>, Option<String>, Option<String>)>>>,
+    calls: Arc<
+        Mutex<
+            Vec<(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>,
+        >,
+    >,
 }
 
-fn record_auth(recorded: &RecordedReadAuth, path: &str, headers: &HeaderMap, query: &HashMap<String, String>) {
+fn record_auth(
+    recorded: &RecordedReadAuth,
+    path: &str,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) {
     let hdr = |name: &str| {
         headers
             .get(name)
@@ -224,7 +239,10 @@ async fn memory_reads_use_the_discovered_gateway_instead_of_daemon_query() {
     let calls = recorded.calls.lock().unwrap();
     assert_eq!(calls.len(), 6);
     for (_, ipc, key, op, me) in &calls[..3] {
-        assert!(ipc.is_some() ^ op.is_some(), "operator read must send one auth header");
+        assert!(
+            ipc.is_some() ^ op.is_some(),
+            "operator read must send one auth header"
+        );
         assert!(key.is_none());
         assert!(me.is_none(), "authenticated read must omit me");
     }

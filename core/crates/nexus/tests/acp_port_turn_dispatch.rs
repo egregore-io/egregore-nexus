@@ -129,7 +129,10 @@ impl HarnessInput for FakeHeadedHarness {
         text: &str,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> Result<BusPromptAdmission, String> {
-        self.bus_queued_prompts.lock().unwrap().push(text.to_string());
+        self.bus_queued_prompts
+            .lock()
+            .unwrap()
+            .push(text.to_string());
         if self.queue_mode.load(Ordering::Acquire) {
             let release = self.release_queued.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -367,7 +370,9 @@ async fn headed_acp_owner_routes_all_dispatch_paths_preserving_bus_priority_and_
     );
 
     // 2. admit_operator_prompt with delayed api_accepted -> must NOT return Submitted early.
-    harness.delay_submitted_accept.store(true, Ordering::Release);
+    harness
+        .delay_submitted_accept
+        .store(true, Ordering::Release);
     let events_sub = Arc::new(RecordingEvents::default());
     let exec_arc = Arc::new(exec);
     let exec_bg = exec_arc.clone();
@@ -396,7 +401,9 @@ async fn headed_acp_owner_routes_all_dispatch_paths_preserving_bus_priority_and_
         .expect("admit ok");
     assert_eq!(sub_adm, OperatorPromptAdmission::Submitted);
     assert_eq!(events_sub.0.lock().unwrap().len(), 1);
-    harness.delay_submitted_accept.store(false, Ordering::Release);
+    harness
+        .delay_submitted_accept
+        .store(false, Ordering::Release);
 
     // 3. admit_operator_prompt in NativeQueued mode -> returns NativeQueued immediately,
     //    then emits accepted_event once the harness submits the queued prompt.
@@ -667,7 +674,10 @@ async fn stop_routes_through_headed_acp_port_with_mode_and_surfaces_failure() {
     assert_eq!(*harness_ok.stop_calls.lock().unwrap(), vec![true, false]);
 
     let err = exec
-        .stop_active_turn(&session_err, nexus_contracts::ports::StopMode::DeliverQueued)
+        .stop_active_turn(
+            &session_err,
+            nexus_contracts::ports::StopMode::DeliverQueued,
+        )
         .await
         .expect_err("running turn past bound must surface stop_failed through ACP");
     assert!(
@@ -803,7 +813,9 @@ impl HarnessInput for FakeBoundedCompactHarness {
         Ok(())
     }
     async fn compact(&self) -> Result<(), String> {
-        panic!("bound headed ACP session must dispatch compact through ACP compact_with_instructions")
+        panic!(
+            "bound headed ACP session must dispatch compact through ACP compact_with_instructions"
+        )
     }
     async fn compact_with_instructions(
         &self,
@@ -1065,7 +1077,10 @@ async fn queue_model_switch_is_advertised_and_routed_on_headed_acp_port() {
     );
     let calls = harness.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, nexus_contracts::headed_models::QUEUE_MODEL_SWITCH);
+    assert_eq!(
+        calls[0].0,
+        nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
+    );
     assert_eq!(calls[0].1["sessionId"], serde_json::json!("s_model_acp"));
     let _ = attachment.close().await;
 }

@@ -417,7 +417,6 @@ async fn legacy_structured_bridge_host_is_not_adopted_as_plain_pty() {
     native.kill().unwrap();
 }
 
-
 /// Exact pre-upgrade failure state from 2026-12-05 (8 live agents):
 /// Candidate enters reboot as `Adopted / Watching` with historical `attempts = 4 >= 3` and
 /// `active = 0` from graceful shutdown. `merge_candidates` turns it into `Pending (attempts = 4)`.

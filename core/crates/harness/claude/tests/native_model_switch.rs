@@ -737,14 +737,19 @@ fn effort_answer_recorded_as_a_user_row_confirms_an_unchanged_effort() {
     };
     let printed = "<local-command-stdout>Set effort level to high (saved as your default for new \
                    sessions): Comprehensive implementation</local-command-stdout>";
-    let marker = parse_transcript_value(&row(printed)).unwrap().compaction.unwrap();
+    let marker = parse_transcript_value(&row(printed))
+        .unwrap()
+        .compaction
+        .unwrap();
     assert_eq!(marker.phase, CompactionPhase::CommandOutput);
     let answered = i64::try_from(marker.at_ms.unwrap()).unwrap();
     for other in [
         "Set effort level to high",
         "<local-command-stdout>Compacted</local-command-stdout>",
     ] {
-        assert!(parse_transcript_value(&row(other)).is_none_or(|record| record.compaction.is_none()));
+        assert!(
+            parse_transcript_value(&row(other)).is_none_or(|record| record.compaction.is_none())
+        );
     }
 
     let mut control = SwitchControl::default();

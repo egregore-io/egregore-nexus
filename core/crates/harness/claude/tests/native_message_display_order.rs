@@ -108,16 +108,15 @@ fn emitted_text_items(sink: &CaptureSink) -> Vec<(Option<String>, String)> {
                 kind: AgentUpdateKind::Text,
                 data,
                 ..
-            } if data.get("aliases").is_none() => data
-                .get("text")
-                .and_then(|v| v.as_str())
-                .map(|text| {
+            } if data.get("aliases").is_none() => {
+                data.get("text").and_then(|v| v.as_str()).map(|text| {
                     let item_id = data
                         .get("itemId")
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
                     (item_id, text.to_owned())
-                }),
+                })
+            }
             _ => None,
         })
         .collect()
@@ -896,7 +895,10 @@ async fn distinct_message_ids_emit_distinct_item_ids_in_same_poll_and_across_too
     assert_eq!(poll2.text_events, 1);
     assert_eq!(
         emitted_text_items(&sink),
-        vec![(Some("msg-after-tool".to_string()), "done reading".to_string())]
+        vec![(
+            Some("msg-after-tool".to_string()),
+            "done reading".to_string()
+        )]
     );
 }
 
@@ -1051,7 +1053,9 @@ fn user_prompt_hook_record(session_id: &str, prompt_id: &str, prompt: &str) -> S
     .to_string()
 }
 
-fn emitted_kinds_and_text_lens(sink: &CaptureSink) -> Vec<(AgentUpdateKind, Option<String>, usize)> {
+fn emitted_kinds_and_text_lens(
+    sink: &CaptureSink,
+) -> Vec<(AgentUpdateKind, Option<String>, usize)> {
     sink.events
         .lock()
         .unwrap()
@@ -1086,7 +1090,13 @@ async fn stop_waits_for_final_message_display_delta_before_turn_end() {
     // Poll 1: 207-char first chunk (final: false) AND Stop hook arrive before final 745-char chunk.
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318", item_id, 0, false, &first_delta)],
+        &[message_display_record(
+            "claude-t1318",
+            item_id,
+            0,
+            false,
+            &first_delta,
+        )],
     );
     append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318")]);
 
@@ -1111,7 +1121,13 @@ async fn stop_waits_for_final_message_display_delta_before_turn_end() {
     // Poll 2: remaining 745 chars under the SAME itemId (final: true) + matching transcript twin.
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318", item_id, 1, true, &last_delta)],
+        &[message_display_record(
+            "claude-t1318",
+            item_id,
+            1,
+            true,
+            &last_delta,
+        )],
     );
     append_lines(
         &transcript,
@@ -1164,9 +1180,18 @@ async fn stop_waits_for_out_of_order_held_chunks_before_turn_end() {
     // Poll 1: index 1 (final: true) arrives before index 0, alongside Stop hook.
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318-ooo", item_id, 1, true, &last_delta)],
+        &[message_display_record(
+            "claude-t1318-ooo",
+            item_id,
+            1,
+            true,
+            &last_delta,
+        )],
     );
-    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-ooo")]);
+    append_lines(
+        &paths.hook_log_path,
+        &[stop_hook_record("claude-t1318-ooo")],
+    );
 
     let poll1 = forward_once(
         store.clone(),
@@ -1182,7 +1207,13 @@ async fn stop_waits_for_out_of_order_held_chunks_before_turn_end() {
     // Poll 2: index 0 arrives -> emits complete 952-char text first, then turn_end.
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318-ooo", item_id, 0, false, &first_delta)],
+        &[message_display_record(
+            "claude-t1318-ooo",
+            item_id,
+            0,
+            false,
+            &first_delta,
+        )],
     );
     let poll2 = forward_once(
         store.clone(),
@@ -1211,9 +1242,18 @@ async fn deferred_stop_flushes_on_bounded_wait_if_final_chunk_never_arrives() {
     // Poll 1: non-final chunk + Stop, but final chunk is lost.
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318-bound", item_id, 0, false, "partial")],
+        &[message_display_record(
+            "claude-t1318-bound",
+            item_id,
+            0,
+            false,
+            "partial",
+        )],
     );
-    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-bound")]);
+    append_lines(
+        &paths.hook_log_path,
+        &[stop_hook_record("claude-t1318-bound")],
+    );
 
     let poll1 = forward_once(
         store.clone(),
@@ -1259,9 +1299,18 @@ async fn deferred_stop_flushes_before_next_turn_user_prompt() {
     // Poll 1: non-final chunk + Stop (deferred).
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("claude-t1318-next", item_id, 0, false, "turn 1")],
+        &[message_display_record(
+            "claude-t1318-next",
+            item_id,
+            0,
+            false,
+            "turn 1",
+        )],
     );
-    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-next")]);
+    append_lines(
+        &paths.hook_log_path,
+        &[stop_hook_record("claude-t1318-next")],
+    );
     let poll1 = forward_once(
         store.clone(),
         sid.clone(),
@@ -1342,7 +1391,11 @@ fn answers(sink: &CaptureSink) -> Vec<(String, String, Vec<String>)> {
 #[tokio::test]
 async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
     let expected = |id: &str, alias: &str| {
-        vec![(id.to_owned(), "Partly, I think so.".to_owned(), vec![alias.to_owned()])]
+        vec![(
+            id.to_owned(),
+            "Partly, I think so.".to_owned(),
+            vec![alias.to_owned()],
+        )]
     };
 
     // The transcript first, the hook copy later and in pieces.
@@ -1355,12 +1408,20 @@ async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
     one_pass(&store, &sid, &paths, &sink).await;
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("owned", "hook-A", 0, false, "Partly, ")],
+        &[message_display_record(
+            "owned", "hook-A", 0, false, "Partly, ",
+        )],
     );
     one_pass(&store, &sid, &paths, &sink).await;
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("owned", "hook-A", 1, true, "I think so.")],
+        &[message_display_record(
+            "owned",
+            "hook-A",
+            1,
+            true,
+            "I think so.",
+        )],
     );
     one_pass(&store, &sid, &paths, &sink).await;
     assert_eq!(answers(&sink), expected("model-A", "hook-A"));
@@ -1375,7 +1436,11 @@ async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
     one_pass(&store, &sid, &paths, &sink).await;
     assert_eq!(
         answers(&sink)[1],
-        ("hook-B".to_owned(), "Next.".to_owned(), vec!["model-B".to_owned()])
+        (
+            "hook-B".to_owned(),
+            "Next.".to_owned(),
+            vec!["model-B".to_owned()]
+        )
     );
 
     // The hook first.
@@ -1383,7 +1448,13 @@ async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
     let transcript = paths.bridge_dir.join("transcript.jsonl");
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("owned", "hook-A", 0, true, "Partly, I think so.")],
+        &[message_display_record(
+            "owned",
+            "hook-A",
+            0,
+            true,
+            "Partly, I think so.",
+        )],
     );
     one_pass(&store, &sid, &paths, &sink).await;
     append_lines(
@@ -1398,18 +1469,27 @@ async fn one_answer_keeps_the_id_it_was_given_out_with_first() {
 async fn an_answer_that_only_begins_like_the_last_one_is_given_out_whole() {
     let (store, sid, paths, sink) = setup("same-beginning").await;
     let transcript = paths.bridge_dir.join("transcript.jsonl");
-    append_lines(&transcript, &[transcript_assistant_row("model-A", "Done. All green.")]);
-    one_pass(&store, &sid, &paths, &sink).await;
     append_lines(
-        &paths.message_delta_log_path,
-        &[
-            message_display_record("owned", "hook-B", 0, false, "Done. "),
-        ],
+        &transcript,
+        &[transcript_assistant_row("model-A", "Done. All green.")],
     );
     one_pass(&store, &sid, &paths, &sink).await;
     append_lines(
         &paths.message_delta_log_path,
-        &[message_display_record("owned", "hook-B", 1, true, "One test fails.")],
+        &[message_display_record(
+            "owned", "hook-B", 0, false, "Done. ",
+        )],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record(
+            "owned",
+            "hook-B",
+            1,
+            true,
+            "One test fails.",
+        )],
     );
     one_pass(&store, &sid, &paths, &sink).await;
     let given = answers(&sink);

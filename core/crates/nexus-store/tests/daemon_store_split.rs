@@ -818,7 +818,10 @@ async fn restore_deferred_and_not_submitted_preserve_recipient_runtime_id() {
         .enqueue(&message.id, &recipient)
         .await
         .expect("enqueue");
-    inbox.mark_notified(&recipient).await.expect("mark notified");
+    inbox
+        .mark_notified(&recipient)
+        .await
+        .expect("mark notified");
 
     // 1. Pre-entry deferral preserves recipient_runtime_id and undoes attempt.
     assert_eq!(
@@ -1032,10 +1035,14 @@ async fn outbox_survives_failed_receipt_and_pins_unfinished_channels() {
         )
         .await
         .unwrap();
-    assert_eq!(prune(&store, None, Some(100), 10).await.unwrap(), (0,0));
-    let pending = nexus_store::repos::thread_history::inbox_pending(&store).await.unwrap();
+    assert_eq!(prune(&store, None, Some(100), 10).await.unwrap(), (0, 0));
+    let pending = nexus_store::repos::thread_history::inbox_pending(&store)
+        .await
+        .unwrap();
     assert!(!pending.is_empty());
-    nexus_store::repos::thread_history::inbox_confirm(&store, &pending).await.unwrap();
+    nexus_store::repos::thread_history::inbox_confirm(&store, &pending)
+        .await
+        .unwrap();
     assert_eq!(prune(&store, None, None, 10).await.unwrap(), (0, 0));
     assert_eq!(
         prune(&store, Some(100), Some(100), 1).await.unwrap(),
@@ -1184,8 +1191,16 @@ async fn membership_checked_thread_reads_and_outbox_poison_guard_and_portable_pu
     assert_eq!(
         quarantined,
         vec![
-            ("m_ambig".to_string(), "ambiguous_recipient".to_string(), Some(65)),
-            ("m_orphan".to_string(), "unresolved_recipient".to_string(), Some(55)),
+            (
+                "m_ambig".to_string(),
+                "ambiguous_recipient".to_string(),
+                Some(65)
+            ),
+            (
+                "m_orphan".to_string(),
+                "unresolved_recipient".to_string(),
+                Some(55)
+            ),
         ]
     );
     assert!(
@@ -1375,7 +1390,11 @@ async fn core_shared_views_soft_leave_and_single_message_read() {
         .remove_member(&tid, "alpha", Some("ag_1"))
         .await
         .unwrap();
-    assert!(RoutingThreads::new(&store).members(&tid).await.unwrap().is_empty());
+    assert!(RoutingThreads::new(&store)
+        .members(&tid)
+        .await
+        .unwrap()
+        .is_empty());
     assert!(matches!(
         read_thread_page(&store, "th_views", Some("ag_1"), false, None, 10).await,
         Err(nexus_common::NexusError::Unauthorized)
@@ -1397,7 +1416,10 @@ async fn core_shared_views_soft_leave_and_single_message_read() {
         .unwrap()
         .get(0)
         .unwrap();
-    assert!(left_at.is_some(), "soft-leave must preserve left_at timestamp");
+    assert!(
+        left_at.is_some(),
+        "soft-leave must preserve left_at timestamp"
+    );
 
     // T-1868 1b r2 HOLD: unresolved name-only add_member(tid, "alpha", None) MUST NEVER
     // reactivate the departed stable agent 'ag_1' or grant it page/read access again!
@@ -1445,7 +1467,10 @@ async fn core_shared_views_soft_leave_and_single_message_read() {
     );
 
     // 3. Topics & subscriptions shared views.
-    Topics::new(&store).ensure("alerts", "default").await.unwrap();
+    Topics::new(&store)
+        .ensure("alerts", "default")
+        .await
+        .unwrap();
     Topics::new(&store)
         .subscribe("alerts", "ag_1", Some("ops"))
         .await
@@ -1472,9 +1497,16 @@ async fn core_shared_views_soft_leave_and_single_message_read() {
             .await
             .unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap())
+        (
+            row.get(0).unwrap(),
+            row.get(1).unwrap(),
+            row.get(2).unwrap(),
+        )
     };
-    assert_eq!(sub_row, ("alerts".into(), "ag_1".into(), Some("ops".into())));
+    assert_eq!(
+        sub_row,
+        ("alerts".into(), "ag_1".into(), Some("ops".into()))
+    );
 
     // 4. core_shared_runtime_status_v1 keeps runtime_id distinct from session_id and preserves
     //    launch_account_ref independently of mutable account_bindings.
@@ -1762,8 +1794,23 @@ async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_c
     });
     let merged_meta_str = serde_json::to_string(&merged_meta).unwrap();
     let updated_payload = serde_json::to_string(&serde_json::json!([
-        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
-        "original-body", "{}", 100, merged_meta_str, "[]", null, null, null
+        "m_crash_1",
+        "thread",
+        null,
+        null,
+        null,
+        null,
+        "t_crash",
+        null,
+        null,
+        "original-body",
+        "{}",
+        100,
+        merged_meta_str,
+        "[]",
+        null,
+        null,
+        null
     ]))
     .unwrap();
     store
@@ -1788,7 +1835,10 @@ async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_c
         .unwrap()
         .get(0)
         .unwrap();
-    assert_eq!(remaining_a, 0, "updated outbox replay must reconcile and drain cleanly");
+    assert_eq!(
+        remaining_a, 0,
+        "updated outbox replay must reconcile and drain cleanly"
+    );
     let row_a = read_thread_message_by_id(&store, "m_crash_1", None, true)
         .await
         .unwrap()
@@ -1800,8 +1850,23 @@ async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_c
     // 2. Crash Scenario B: merged durable row already exists, stale pre-merge outbox replays ->
     //    must NOT conflict and must NOT regress enriched metadata back to "draft".
     let stale_payload = serde_json::to_string(&serde_json::json!([
-        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
-        "original-body", "{}", 100, "{\"status\":\"draft\"}", "[]", null, null, null
+        "m_crash_1",
+        "thread",
+        null,
+        null,
+        null,
+        null,
+        "t_crash",
+        null,
+        null,
+        "original-body",
+        "{}",
+        100,
+        "{\"status\":\"draft\"}",
+        "[]",
+        null,
+        null,
+        null
     ]))
     .unwrap();
     store
@@ -1826,7 +1891,10 @@ async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_c
         .unwrap()
         .get(0)
         .unwrap();
-    assert_eq!(remaining_b, 0, "stale outbox replay must reconcile without conflict");
+    assert_eq!(
+        remaining_b, 0,
+        "stale outbox replay must reconcile without conflict"
+    );
     let row_b = read_thread_message_by_id(&store, "m_crash_1", None, true)
         .await
         .unwrap()
@@ -1891,8 +1959,23 @@ async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_c
 
     // 4. Immutable field tamper still fails closed (body cannot be overwritten on replay).
     let tampered_payload = serde_json::to_string(&serde_json::json!([
-        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
-        "TAMPERED-BODY", "{}", 100, merged_meta_str, "[]", null, null, null
+        "m_crash_1",
+        "thread",
+        null,
+        null,
+        null,
+        null,
+        "t_crash",
+        null,
+        null,
+        "TAMPERED-BODY",
+        "{}",
+        100,
+        merged_meta_str,
+        "[]",
+        null,
+        null,
+        null
     ]))
     .unwrap();
     store
@@ -2069,11 +2152,19 @@ async fn non_thread_history_persists_on_commit_supports_merge_retention_and_sear
     nexus_store::repos::thread_history::flush(&store).await;
 
     // Wipe transport.db messages completely — durable history in nexus.db must survive intact!
-    store.conn.execute("DELETE FROM messages", ()).await.unwrap();
+    store
+        .conn
+        .execute("DELETE FROM messages", ())
+        .await
+        .unwrap();
 
     // Post-settlement hook metadata merge must update core_non_thread_messages even after transport wipe.
     Metadata::new(&store)
-        .merge_message_hook_metadata("m_nt_dm_1", "hr_nt_1", &serde_json::json!({"tag": "verified"}))
+        .merge_message_hook_metadata(
+            "m_nt_dm_1",
+            "hr_nt_1",
+            &serde_json::json!({"tag": "verified"}),
+        )
         .await
         .unwrap();
 
@@ -2151,11 +2242,17 @@ async fn non_thread_history_persists_on_commit_supports_merge_retention_and_sear
     let pruned_dms = prune_non_thread(&store, Some(dm_cutoff), None, None, 500)
         .await
         .unwrap();
-    assert_eq!(pruned_dms, 3, "opt-in dm_retention must prune 3 expired DMs");
+    assert_eq!(
+        pruned_dms, 3,
+        "opt-in dm_retention must prune 3 expired DMs"
+    );
     let remaining_kinds: i64 = daemon
         .identity()
         .conn
-        .query("SELECT COUNT(*) FROM core_non_thread_messages WHERE kind = 'dm'", ())
+        .query(
+            "SELECT COUNT(*) FROM core_non_thread_messages WHERE kind = 'dm'",
+            (),
+        )
         .await
         .unwrap()
         .next()
@@ -2164,11 +2261,17 @@ async fn non_thread_history_persists_on_commit_supports_merge_retention_and_sear
         .unwrap()
         .get(0)
         .unwrap();
-    assert_eq!(remaining_kinds, 0, "opt-in dm_retention must prune expired DMs");
+    assert_eq!(
+        remaining_kinds, 0,
+        "opt-in dm_retention must prune expired DMs"
+    );
     let remaining_non_dm: i64 = daemon
         .identity()
         .conn
-        .query("SELECT COUNT(*) FROM core_non_thread_messages WHERE kind != 'dm'", ())
+        .query(
+            "SELECT COUNT(*) FROM core_non_thread_messages WHERE kind != 'dm'",
+            (),
+        )
         .await
         .unwrap()
         .next()
@@ -2177,5 +2280,8 @@ async fn non_thread_history_persists_on_commit_supports_merge_retention_and_sear
         .unwrap()
         .get(0)
         .unwrap();
-    assert_eq!(remaining_non_dm, 2, "topic and notification remain Keep::Always");
+    assert_eq!(
+        remaining_non_dm, 2,
+        "topic and notification remain Keep::Always"
+    );
 }

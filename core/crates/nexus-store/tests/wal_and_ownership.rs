@@ -84,7 +84,10 @@ async fn wal_pragmas_and_separate_files() {
     assert_eq!(daemon.identity_path(), Some(nexus_db.as_path()));
     assert_eq!(daemon.transport_path(), Some(expected_transport.as_path()));
     assert!(nexus_db.exists(), "nexus.db must exist on disk");
-    assert!(expected_transport.exists(), "transport.db must exist on disk");
+    assert!(
+        expected_transport.exists(),
+        "transport.db must exist on disk"
+    );
 
     assert_eq!(
         pragma_string(daemon.identity(), "PRAGMA journal_mode")
@@ -98,11 +101,23 @@ async fn wal_pragmas_and_separate_files() {
             .to_ascii_lowercase(),
         "wal"
     );
-    assert_eq!(pragma_i64(daemon.identity(), "PRAGMA cache_size").await, -65_536);
-    assert_eq!(pragma_i64(daemon.transport(), "PRAGMA cache_size").await, -32_768);
+    assert_eq!(
+        pragma_i64(daemon.identity(), "PRAGMA cache_size").await,
+        -65_536
+    );
+    assert_eq!(
+        pragma_i64(daemon.transport(), "PRAGMA cache_size").await,
+        -32_768
+    );
     assert_eq!(pragma_i64(daemon.identity(), "PRAGMA temp_store").await, 2);
-    assert_eq!(pragma_i64(daemon.identity(), "PRAGMA trusted_schema").await, 0);
-    assert_eq!(pragma_i64(daemon.transport(), "PRAGMA trusted_schema").await, 0);
+    assert_eq!(
+        pragma_i64(daemon.identity(), "PRAGMA trusted_schema").await,
+        0
+    );
+    assert_eq!(
+        pragma_i64(daemon.transport(), "PRAGMA trusted_schema").await,
+        0
+    );
     #[cfg(target_pointer_width = "64")]
     {
         assert!(pragma_i64(daemon.identity(), "PRAGMA mmap_size").await >= 268_435_456);
@@ -348,7 +363,11 @@ async fn transport_reconciles_injecting_as_unknown_and_drops_orphan_pending() {
         )
         .await
         .unwrap();
-    let row = rows.next().await.unwrap().expect("injecting row preserved as error");
+    let row = rows
+        .next()
+        .await
+        .unwrap()
+        .expect("injecting row preserved as error");
     assert_eq!(row.get::<String>(0).unwrap(), "error");
     assert_eq!(
         row.get::<String>(1).unwrap(),
@@ -367,7 +386,13 @@ async fn transport_reconciles_injecting_as_unknown_and_drops_orphan_pending() {
         .await
         .unwrap();
     assert_eq!(
-        p_rows.next().await.unwrap().unwrap().get::<String>(0).unwrap(),
+        p_rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
         "pending"
     );
     drop(p_rows);
@@ -377,10 +402,16 @@ async fn transport_reconciles_injecting_as_unknown_and_drops_orphan_pending() {
         let mut r = reopened
             .transport()
             .conn
-            .query("SELECT 1 FROM messages WHERE message_id = ?1", params![gone])
+            .query(
+                "SELECT 1 FROM messages WHERE message_id = ?1",
+                params![gone],
+            )
             .await
             .unwrap();
-        assert!(r.next().await.unwrap().is_none(), "{gone} should be cleaned");
+        assert!(
+            r.next().await.unwrap().is_none(),
+            "{gone} should be cleaned"
+        );
     }
 
     assert!(LiveSessions::new(reopened.transport())
@@ -468,7 +499,10 @@ async fn retention_registry_allowlist_and_core_shared_views() {
         .unwrap();
 
     // Undeclared tables default to Keep and MUST be refused.
-    assert_eq!(registry.class_for("testplug_undeclared"), RetentionClass::Keep);
+    assert_eq!(
+        registry.class_for("testplug_undeclared"),
+        RetentionClass::Keep
+    );
     assert!(registry
         .prune_table_batch(daemon.identity(), "testplug_undeclared", now_ms, 5)
         .await

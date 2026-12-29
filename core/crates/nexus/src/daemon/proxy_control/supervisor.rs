@@ -304,7 +304,10 @@ enum StaleProxyCheck {
 
 fn proxy_lease_path(nexus_home: &Path, slot: ProxySlot) -> PathBuf {
     let (sup_name, _, _) = slot_dir_names(slot);
-    nexus_home.join("runtime").join(sup_name).join(PROXY_LEASE_FILENAME)
+    nexus_home
+        .join("runtime")
+        .join(sup_name)
+        .join(PROXY_LEASE_FILENAME)
 }
 
 fn read_managed_proxy_lease(nexus_home: &Path, slot: ProxySlot) -> Option<ManagedProxyLease> {
@@ -417,13 +420,17 @@ fn lease_matches_live_process_inner(
     let live_arg0 = snapshot.cmdline.first().map(|a| normalized_exe_stem(a));
     let live_comm = snapshot.comm.as_deref().map(normalized_exe_stem);
 
-    let program_matches = [live_exe.as_deref(), live_arg0.as_deref(), live_comm.as_deref()]
-        .into_iter()
-        .flatten()
-        .any(|cand| {
-            !cand.is_empty()
-                && (cand == expected_program || (!expected_bin.is_empty() && cand == expected_bin))
-        });
+    let program_matches = [
+        live_exe.as_deref(),
+        live_arg0.as_deref(),
+        live_comm.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|cand| {
+        !cand.is_empty()
+            && (cand == expected_program || (!expected_bin.is_empty() && cand == expected_bin))
+    });
     if !program_matches {
         return StaleProxyCheck::Mismatch(format!(
             "program_mismatch(expected={expected_program},live_exe={live_exe:?},live_comm={live_comm:?})"
@@ -593,7 +600,10 @@ async fn reap_stale_managed_proxy_for(nexus_home: &Path, slot: ProxySlot) -> boo
 
 /// Probe both loopback ports before spawning a managed proxy so a foreign process holding a
 /// port produces one clear diagnostic instead of an endless spawn/health failure loop.
-fn check_proxy_ports_available(control_port: u16, model_port: u16) -> Result<(), (u16, &'static str, String)> {
+fn check_proxy_ports_available(
+    control_port: u16,
+    model_port: u16,
+) -> Result<(), (u16, &'static str, String)> {
     for (listener, port) in [("model", model_port), ("control", control_port)] {
         match TcpListener::bind(("127.0.0.1", port)) {
             Ok(sock) => drop(sock),
@@ -820,8 +830,8 @@ fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
 }
 
 fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, String), String> {
-    let bytes = std::fs::read(dir.join("package.json"))
-        .map_err(|e| format!("read package.json: {e}"))?;
+    let bytes =
+        std::fs::read(dir.join("package.json")).map_err(|e| format!("read package.json: {e}"))?;
     let val: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("parse package.json: {e}"))?;
     let pkg_name = val
@@ -845,9 +855,7 @@ fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, Str
     Ok((pkg_name, version, bin_rel))
 }
 
-fn collect_source_runtime_files(
-    source_dir: &Path,
-) -> Result<BTreeMap<String, Vec<u8>>, String> {
+fn collect_source_runtime_files(source_dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
     let pkg_bytes = std::fs::read(source_dir.join("package.json"))
         .map_err(|e| format!("read package.json: {e}"))?;
@@ -878,8 +886,8 @@ fn collect_dir_recursive(
             continue;
         }
         let path = entry.path();
-        let meta =
-            std::fs::symlink_metadata(&path).map_err(|e| format!("lstat {}: {e}", path.display()))?;
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("lstat {}: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -891,7 +899,8 @@ fn collect_dir_recursive(
                     .map_err(|e| format!("strip prefix: {e}"))?,
             )
             .map_err(|e| format!("invalid relative path in proxy package: {e}"))?;
-            let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
             out.insert(rel, bytes);
         }
     }
@@ -932,7 +941,8 @@ fn ensure_dir_mode(path: &Path, _mode: u32) -> Result<(), String> {
 #[cfg(unix)]
 fn ensure_home_private_dir(home: &Path) -> Result<(), String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::fs::create_dir_all(home).map_err(|e| format!("create nexus_home {}: {e}", home.display()))?;
+    std::fs::create_dir_all(home)
+        .map_err(|e| format!("create nexus_home {}: {e}", home.display()))?;
     if let Ok(meta) = std::fs::symlink_metadata(home) {
         if meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && (meta.mode() & 0o022) != 0 {
             let clean = (meta.mode() & 0o7777) & !0o022;
@@ -960,9 +970,7 @@ fn write_file_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), St
         .ok_or_else(|| format!("missing parent for {}", path.display()))?;
     let tmp = parent.join(format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         new_proxy_opaque_id()
     ));
     #[cfg(unix)]
@@ -1289,7 +1297,9 @@ fn load_configured_proxy_rate_limit(
 ) -> Option<serde_json::Value> {
     let override_path = nexus_home.join(PROXY_RATE_LIMIT_OVERRIDE_FILENAME);
     if override_path.symlink_metadata().is_ok() {
-        if let Some(parsed) = read_bounded_regular_json(&override_path, MAX_PROXY_RATE_LIMIT_FILE_BYTES) {
+        if let Some(parsed) =
+            read_bounded_regular_json(&override_path, MAX_PROXY_RATE_LIMIT_FILE_BYTES)
+        {
             if let Some(sanitized) = sanitize_proxy_rate_limit_value(&parsed) {
                 return Some(sanitized);
             }
@@ -1302,7 +1312,8 @@ fn load_configured_proxy_rate_limit(
         );
     }
 
-    let existing = read_bounded_regular_json(existing_proxy_config_path, MAX_EXISTING_PROXY_CONFIG_BYTES)?;
+    let existing =
+        read_bounded_regular_json(existing_proxy_config_path, MAX_EXISTING_PROXY_CONFIG_BYTES)?;
     let existing_rate_limit = existing.get("rateLimit")?;
     sanitize_proxy_rate_limit_value(existing_rate_limit)
 }
@@ -2025,11 +2036,7 @@ async fn run_deferred_supervisor_loop(
 /// Configure the managed proxy child process environment with `NEXUS_HOME` and
 /// the live boot-scoped `NEXUS_PLUGIN_DB_TOKEN` for the active `proxy.routing` plugin (or remove
 /// any inherited `NEXUS_PLUGIN_DB_TOKEN` when absent so a stale token is never handed down).
-fn configure_proxy_child_env(
-    cmd: &mut Command,
-    nexus_home: &Path,
-    plugin_token: Option<&str>,
-) {
+fn configure_proxy_child_env(cmd: &mut Command, nexus_home: &Path, plugin_token: Option<&str>) {
     cmd.env("NEXUS_HOME", nexus_home);
     match plugin_token.filter(|t| !t.is_empty()) {
         Some(tok) => {
@@ -2364,7 +2371,8 @@ async fn run_supervisor_loop(
                     // SAFE-IGNORE: caller may have dropped wait_initial_ready receiver after timeout.
                     let _ = tx.send(Err(msg));
                 }
-                let Some(delay) = advance_recovery_or_interrupt_on_degraded(&state, slot).await else {
+                let Some(delay) = advance_recovery_or_interrupt_on_degraded(&state, slot).await
+                else {
                     continue;
                 };
                 if !sleep_or_shutdown_or_disabled(&mut shutdown_rx, &mut global_enabled_rx, delay)
@@ -2382,13 +2390,7 @@ async fn run_supervisor_loop(
         // and so the supervisor can signal `open_model_listener` once active routes are rebound.
         let mut child_stdin = child.stdin.take();
         if let Some(pid) = child_pid {
-            write_managed_proxy_lease(
-                state.nexus_home_path(),
-                slot,
-                pid,
-                &program,
-                &provisioned,
-            );
+            write_managed_proxy_lease(state.nexus_home_path(), slot, pid, &program, &provisioned);
         }
         let last_stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         if let Some(stderr) = child.stderr.take() {
@@ -2496,12 +2498,10 @@ async fn run_supervisor_loop(
             }
             // Publish the routing endpoint BEFORE marking the slot healthy so launches woken
             // from `wait_until_settled` immediately observe `is_proxy_routing_ready_for(slot)`.
-            state
-                .plugin_runtime
-                .set_proxy_routing_endpoint_for(
-                    slot,
-                    Some(format!("http://127.0.0.1:{}", provisioned.model_port)),
-                );
+            state.plugin_runtime.set_proxy_routing_endpoint_for(
+                slot,
+                Some(format!("http://127.0.0.1:{}", provisioned.model_port)),
+            );
             state.proxy_lifecycle_for(slot).mark_healthy();
             has_ever_been_ready = true;
             if let Some(tx) = initial_ready_tx.take() {
@@ -2821,7 +2821,13 @@ fn ready_timeout_for_attempt(has_ever_been_ready: bool) -> Duration {
 async fn read_stdout_ready_status(
     stdout: tokio::process::ChildStdout,
     ready_timeout: Duration,
-) -> Result<(bool, tokio::io::Lines<BufReader<tokio::process::ChildStdout>>), String> {
+) -> Result<
+    (
+        bool,
+        tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    ),
+    String,
+> {
     let mut lines = BufReader::new(stdout).lines();
     let read_res = tokio::time::timeout(ready_timeout, async {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -3011,8 +3017,7 @@ pub async fn rebind_active_routes_after_proxy_restart_with_control(
         let sup = supervisor.clone();
         let ready = ready.clone();
         set.spawn(async move {
-            match super::codex_route::rebind_codex_proxy_route_with_ready(&st, &sid.0, &ready)
-                .await
+            match super::codex_route::rebind_codex_proxy_route_with_ready(&st, &sid.0, &ready).await
             {
                 Ok(route) => {
                     sup.attach_codex_proxy_route(sid, route);
@@ -3071,10 +3076,8 @@ pub async fn rebind_active_routes_after_proxy_restart_with_control(
         let sup = supervisor.clone();
         let ready = ready.clone();
         set.spawn(async move {
-            match super::opencode_route::rebind_opencode_proxy_route_with_ready(
-                &st, &sid.0, &ready,
-            )
-            .await
+            match super::opencode_route::rebind_opencode_proxy_route_with_ready(&st, &sid.0, &ready)
+                .await
             {
                 Ok(route) => {
                     sup.attach_opencode_proxy_route(sid, route);
@@ -3245,7 +3248,9 @@ mod proxy_supervisor_tests {
             None
         );
         assert_eq!(
-            is_valid_non_loopback_https_origin("https://daily-cloudcode-pa.googleapis.com/v1internal"),
+            is_valid_non_loopback_https_origin(
+                "https://daily-cloudcode-pa.googleapis.com/v1internal"
+            ),
             Some("https://daily-cloudcode-pa.googleapis.com".to_string())
         );
     }
@@ -3273,10 +3278,7 @@ mod proxy_supervisor_tests {
             base.join("grant_new")
         );
         // Same-grant fast-path reuse keeps legacy base dir if scoped dir doesn't exist yet.
-        assert_eq!(
-            resolve_grant_state_dir(&base, "grant_old", true),
-            base
-        );
+        assert_eq!(resolve_grant_state_dir(&base, "grant_old", true), base);
         // Once a scoped dir exists, reuse keeps using it.
         std::fs::create_dir_all(base.join("grant_new")).expect("mkdir scoped");
         assert_eq!(
@@ -3430,10 +3432,8 @@ mod proxy_supervisor_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                temp_home.path(),
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ =
+                std::fs::set_permissions(temp_home.path(), std::fs::Permissions::from_mode(0o700));
         }
 
         let pkg_dir = temp_home.path().join("plugins/egregore.proxy/package");
@@ -3466,7 +3466,10 @@ mod proxy_supervisor_tests {
             .expect("booted-off daemon must still spawn a parked supervisor handle");
 
         let initial_ready = handle.wait_initial_ready(Duration::from_secs(1)).await;
-        assert_eq!(initial_ready.as_ref().map_err(String::as_str), Err("proxy is off"));
+        assert_eq!(
+            initial_ready.as_ref().map_err(String::as_str),
+            Err("proxy is off")
+        );
         assert!(handle.provisioned().is_none());
         assert_eq!(
             state.proxy_lifecycle.mode(),
@@ -3552,10 +3555,8 @@ mod proxy_supervisor_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                temp_home.path(),
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ =
+                std::fs::set_permissions(temp_home.path(), std::fs::Permissions::from_mode(0o700));
         }
 
         // Install legacy JS proxy under plugins/egregore.proxy/package
@@ -3571,7 +3572,11 @@ mod proxy_supervisor_tests {
             .unwrap(),
         )
         .unwrap();
-        std::fs::write(legacy_pkg.join("bin/nexus-proxy.mjs"), b"#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            legacy_pkg.join("bin/nexus-proxy.mjs"),
+            b"#!/usr/bin/env node\n",
+        )
+        .unwrap();
 
         // Install generic native proxy under plugins/egregore.proxy.generic/package
         let generic_pkg = temp_home
@@ -4082,10 +4087,8 @@ mod proxy_supervisor_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                temp_home.path(),
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ =
+                std::fs::set_permissions(temp_home.path(), std::fs::Permissions::from_mode(0o700));
         }
 
         let starts_log = temp_home.path().join("starts.log");
@@ -4109,8 +4112,7 @@ mod proxy_supervisor_tests {
              setTimeout(() => process.exit(0), 2500);\n",
             serde_json::to_string(&starts_log.to_string_lossy().to_string()).unwrap(),
         );
-        std::fs::write(bin_dir.join("nexus-proxy.mjs"), stub.as_bytes())
-            .expect("write proxy stub");
+        std::fs::write(bin_dir.join("nexus-proxy.mjs"), stub.as_bytes()).expect("write proxy stub");
 
         let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
@@ -4154,8 +4156,7 @@ mod proxy_supervisor_tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let lines = loop {
             if let Ok(text) = std::fs::read_to_string(&starts_log) {
-                let collected: Vec<String> =
-                    text.lines().map(|l| l.to_string()).collect();
+                let collected: Vec<String> = text.lines().map(|l| l.to_string()).collect();
                 if !collected.is_empty() {
                     break collected;
                 }
@@ -4195,10 +4196,8 @@ mod proxy_supervisor_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                temp_home.path(),
-                std::fs::Permissions::from_mode(0o700),
-            );
+            let _ =
+                std::fs::set_permissions(temp_home.path(), std::fs::Permissions::from_mode(0o700));
         }
 
         let starts_log = temp_home.path().join("starts.log");
@@ -4222,8 +4221,7 @@ mod proxy_supervisor_tests {
              setTimeout(() => process.exit(0), 2500);\n",
             serde_json::to_string(&starts_log.to_string_lossy().to_string()).unwrap(),
         );
-        std::fs::write(bin_dir.join("nexus-proxy.mjs"), stub.as_bytes())
-            .expect("write proxy stub");
+        std::fs::write(bin_dir.join("nexus-proxy.mjs"), stub.as_bytes()).expect("write proxy stub");
 
         let store = std::sync::Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
@@ -4302,7 +4300,10 @@ mod proxy_supervisor_tests {
                     break collected;
                 }
             }
-            assert!(Instant::now() < deadline, "proxy did not start with final token");
+            assert!(
+                Instant::now() < deadline,
+                "proxy did not start with final token"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         tokio::time::sleep(Duration::from_millis(300)).await;

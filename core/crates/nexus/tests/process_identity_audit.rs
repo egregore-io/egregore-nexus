@@ -24,9 +24,7 @@ use nexus_contracts::{
     codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, SessionId, Tier,
     DAEMON_IPC_PROTOCOL_VERSION,
 };
-use nexus_store::repos::{
-    AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
-};
+use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
 use nexus_store::Store;
 use serde_json::json;
 
@@ -169,7 +167,12 @@ fn agent_caller(name: &str, agent_id: &str, session_id: &str, client_key: &str) 
     }
 }
 
-fn query_req(id: &str, caller: DaemonIpcCaller, method: &str, params: serde_json::Value) -> DaemonIpcRequest {
+fn query_req(
+    id: &str,
+    caller: DaemonIpcCaller,
+    method: &str,
+    params: serde_json::Value,
+) -> DaemonIpcRequest {
     DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: TEST_IPC_TOKEN.into(),
@@ -293,11 +296,18 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
         202,
         Some(1),
         "notify-install.sh",
-        vec!["/bin/bash".into(), "/home/operator/.local/state/tools/notify-install.sh".into()],
+        vec![
+            "/bin/bash".into(),
+            "/home/operator/.local/state/tools/notify-install.sh".into(),
+        ],
         Some("0::/user.slice/user-1000.slice/session-2.scope\n".into()),
         Some("/usr/bin/bash"),
         Some(1002),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 202, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 202,
+            tpgid: -1,
+        }),
     );
     // 3. Systemd env-key service (`build-queue.service`) using bare NEXUS_CLIENT_KEY without Ed25519 proof.
     probe.add_proc(
@@ -305,10 +315,17 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
         Some(1),
         "python3",
         vec!["python3".into(), "/home/operator/bin/build-queue".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/build-queue.service\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/build-queue.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3.12"),
         Some(1003),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 203, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 203,
+            tpgid: -1,
+        }),
     );
     // 4. Owner in his own interactive foreground terminal (kitty .scope -> interactive bash -> nexus).
     probe.add_proc(
@@ -337,42 +354,65 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
         &state,
         TEST_IPC_TOKEN,
         query_req("req-systemd", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(201), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(201),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_systemd.error.is_none(), "systemd service must keep working in log-only: {r_systemd:?}");
+    assert!(
+        r_systemd.error.is_none(),
+        "systemd service must keep working in log-only: {r_systemd:?}"
+    );
 
     let r_script = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-script", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(202), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(202),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_script.error.is_none(), "non-TTY script must keep working in log-only: {r_script:?}");
+    assert!(
+        r_script.error.is_none(),
+        "non-TTY script must keep working in log-only: {r_script:?}"
+    );
 
     let r_bq = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req(
             "req-bq",
-            agent_caller("build-queue", "a_build_queue", "s_build_queue", "ck_build_queue_inventory"),
+            agent_caller(
+                "build-queue",
+                "a_build_queue",
+                "s_build_queue",
+                "ck_build_queue_inventory",
+            ),
             "whoami",
             json!({}),
         ),
-        &PeerProvenance::UnixSocket { pid: Some(203), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(203),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_bq.error.is_none(), "build-queue bare NEXUS_CLIENT_KEY must keep working in log-only: {r_bq:?}");
+    assert!(
+        r_bq.error.is_none(),
+        "build-queue bare NEXUS_CLIENT_KEY must keep working in log-only: {r_bq:?}"
+    );
 
     let counts_before_operator = state.process_identity_auditor.snapshot(100).counts;
 
@@ -381,20 +421,35 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
         &state,
         TEST_IPC_TOKEN,
         query_req("req-owner", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(204), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(204),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_operator.error.is_none(), "interactive operator must succeed: {r_operator:?}");
+    assert!(
+        r_operator.error.is_none(),
+        "interactive operator must succeed: {r_operator:?}"
+    );
 
     let snap = state.process_identity_auditor.snapshot(100);
-    assert_eq!(snap.counts, counts_before_operator, "interactive foreground operator must emit zero would_deny / provenance events");
+    assert_eq!(
+        snap.counts, counts_before_operator,
+        "interactive foreground operator must emit zero would_deny / provenance events"
+    );
     assert_eq!(snap.counts.denied, 0);
     assert_eq!(snap.counts.provenance_enforced, 0);
-    assert_eq!(snap.counts.would_deny, 3, "expected 3 would_deny events (systemd, non-TTY script, bare env-key service)");
-    assert_eq!(snap.counts.provenance_would_change, 3, "expected 3 provenance_would_change events");
+    assert_eq!(
+        snap.counts.would_deny, 3,
+        "expected 3 would_deny events (systemd, non-TTY script, bare env-key service)"
+    );
+    assert_eq!(
+        snap.counts.provenance_would_change, 3,
+        "expected 3 provenance_would_change events"
+    );
 
     assert!(snap.events.iter().any(|e| {
         e.event_kind == IdentityAuditEventKind::WouldDeny
@@ -419,14 +474,25 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
     let audit_ok = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-audit-op", local_operator_caller(), "local.auth.identity_audit", json!({"limit": 50})),
-        &PeerProvenance::UnixSocket { pid: Some(204), uid: Some(1000) },
+        query_req(
+            "req-audit-op",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({"limit": 50}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(204),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(audit_ok.error.is_none(), "operator must read identity audit: {audit_ok:?}");
+    assert!(
+        audit_ok.error.is_none(),
+        "operator must read identity audit: {audit_ok:?}"
+    );
     let audit_val = audit_ok.result.unwrap();
     assert_eq!(audit_val["counts"]["wouldDeny"], 3);
     assert_eq!(audit_val["policy"]["enforceProcessAncestry"], false);
@@ -436,11 +502,19 @@ async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
         TEST_IPC_TOKEN,
         query_req(
             "req-audit-agent",
-            agent_caller("build-queue", "a_build_queue", "s_build_queue", "ck_build_queue_inventory"),
+            agent_caller(
+                "build-queue",
+                "a_build_queue",
+                "s_build_queue",
+                "ck_build_queue_inventory",
+            ),
             "local.auth.identity_audit",
             json!({}),
         ),
-        &PeerProvenance::UnixSocket { pid: Some(203), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(203),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -458,20 +532,79 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
     let state = test_state().await;
     // Seed 3 managed runtimes:
     // 1. Live root pid 500 with expected start_ticks 9000 (will be reused as 9999)
-    seed_agent_session(&state, "a_reused", "s_reused", "reused", "ck_reused", Some((500, Some(9000), true))).await;
+    seed_agent_session(
+        &state,
+        "a_reused",
+        "s_reused",
+        "reused",
+        "ck_reused",
+        Some((500, Some(9000), true)),
+    )
+    .await;
     // 2. Dead root pid 600 (absent from probe)
-    seed_agent_session(&state, "a_dead", "s_dead", "dead", "ck_dead", Some((600, Some(8000), true))).await;
+    seed_agent_session(
+        &state,
+        "a_dead",
+        "s_dead",
+        "dead",
+        "ck_dead",
+        Some((600, Some(8000), true)),
+    )
+    .await;
     // 3. Stopped runtime
-    seed_agent_session(&state, "a_stopped", "s_stopped", "stopped", "ck_stopped", Some((700, Some(7000), false))).await;
+    seed_agent_session(
+        &state,
+        "a_stopped",
+        "s_stopped",
+        "stopped",
+        "ck_stopped",
+        Some((700, Some(7000), false)),
+    )
+    .await;
     // 4. Live non-reused root pid 800 (pre-existing T-1234 NotDescendant test)
-    seed_agent_session(&state, "a_live", "s_live", "live", "ck_live", Some((800, Some(8888), true))).await;
+    seed_agent_session(
+        &state,
+        "a_live",
+        "s_live",
+        "live",
+        "ck_live",
+        Some((800, Some(8888), true)),
+    )
+    .await;
 
     let mut probe = SyntheticProbe::new(1000);
     // PID 500 was reused with start_ticks 9999 != 9000
-    probe.add_proc(500, Some(1), "bash", vec!["bash".into()], None, Some("/bin/bash"), Some(9999), None);
-    probe.add_proc(501, Some(500), "nexus", vec!["nexus".into()], None, Some("/usr/local/bin/nexus"), Some(10000), None);
+    probe.add_proc(
+        500,
+        Some(1),
+        "bash",
+        vec!["bash".into()],
+        None,
+        Some("/bin/bash"),
+        Some(9999),
+        None,
+    );
+    probe.add_proc(
+        501,
+        Some(500),
+        "nexus",
+        vec!["nexus".into()],
+        None,
+        Some("/usr/local/bin/nexus"),
+        Some(10000),
+        None,
+    );
     // Unrelated attacker PID 900
-    probe.add_proc(900, Some(1), "bash", vec!["bash".into()], None, Some("/bin/bash"), Some(5555), None);
+    probe.add_proc(
+        900,
+        Some(1),
+        "bash",
+        vec!["bash".into()],
+        None,
+        Some("/bin/bash"),
+        Some(5555),
+        None,
+    );
     // Genuine live root PID 800
     probe.add_proc(
         800,
@@ -488,33 +621,71 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
     let denied_case = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-t1234", agent_caller("live", "a_live", "s_live", "ck_live"), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) },
+        query_req(
+            "req-t1234",
+            agent_caller("live", "a_live", "s_live", "ck_live"),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(900),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(denied_case.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+    assert_eq!(
+        denied_case.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED)
+    );
 
     // Pre-existing T-1234: managed agent scope calling as local-operator MUST STILL BE DENIED!
     let scope_denied = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-scope", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(800), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(800),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(scope_denied.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+    assert_eq!(
+        scope_denied.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED)
+    );
 
     // New T-1241 gaps (reused PID, dead root, stopped runtime) -> ALLOWED in default log-only mode!
     for (req_id, caller, prov) in [
-        ("req-reused-log", agent_caller("reused", "a_reused", "s_reused", "ck_reused"), PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) }),
-        ("req-dead-log", agent_caller("dead", "a_dead", "s_dead", "ck_dead"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
-        ("req-stopped-log", agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
+        (
+            "req-reused-log",
+            agent_caller("reused", "a_reused", "s_reused", "ck_reused"),
+            PeerProvenance::UnixSocket {
+                pid: Some(501),
+                uid: Some(1000),
+            },
+        ),
+        (
+            "req-dead-log",
+            agent_caller("dead", "a_dead", "s_dead", "ck_dead"),
+            PeerProvenance::UnixSocket {
+                pid: Some(900),
+                uid: Some(1000),
+            },
+        ),
+        (
+            "req-stopped-log",
+            agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"),
+            PeerProvenance::UnixSocket {
+                pid: Some(900),
+                uid: Some(1000),
+            },
+        ),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
@@ -526,7 +697,10 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
             None,
         )
         .await;
-        assert!(resp.error.is_none(), "{req_id} must be allowed in log-only mode: {resp:?}");
+        assert!(
+            resp.error.is_none(),
+            "{req_id} must be allowed in log-only mode: {resp:?}"
+        );
     }
 
     // Foreign-process Windows named pipe caller is refused immediately, matching UnixSocket.
@@ -552,12 +726,41 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
     );
 
     // Flip ONLY `enforce_process_ancestry = true`: all 4 new T-1241 ancestry gaps MUST now fail closed!
-    state.process_identity_policy.write().unwrap().enforce_process_ancestry = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_process_ancestry = true;
     for (req_id, caller, prov) in [
-        ("req-reused-enf", agent_caller("reused", "a_reused", "s_reused", "ck_reused"), PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) }),
-        ("req-dead-enf", agent_caller("dead", "a_dead", "s_dead", "ck_dead"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
-        ("req-stopped-enf", agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
-        ("req-win-enf", agent_caller("live", "a_live", "s_live", "ck_live"), PeerProvenance::WindowsNamedPipe { pid: Some(900) }),
+        (
+            "req-reused-enf",
+            agent_caller("reused", "a_reused", "s_reused", "ck_reused"),
+            PeerProvenance::UnixSocket {
+                pid: Some(501),
+                uid: Some(1000),
+            },
+        ),
+        (
+            "req-dead-enf",
+            agent_caller("dead", "a_dead", "s_dead", "ck_dead"),
+            PeerProvenance::UnixSocket {
+                pid: Some(900),
+                uid: Some(1000),
+            },
+        ),
+        (
+            "req-stopped-enf",
+            agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"),
+            PeerProvenance::UnixSocket {
+                pid: Some(900),
+                uid: Some(1000),
+            },
+        ),
+        (
+            "req-win-enf",
+            agent_caller("live", "a_live", "s_live", "ck_live"),
+            PeerProvenance::WindowsNamedPipe { pid: Some(900) },
+        ),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
@@ -580,12 +783,22 @@ async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_e
 #[tokio::test]
 async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forwarder() {
     let state = test_state().await;
-    seed_agent_session(&state, "a_agent", "s_agent", "kernel", "ck_agent_proof", Some((400, Some(4000), true))).await;
+    seed_agent_session(
+        &state,
+        "a_agent",
+        "s_agent",
+        "kernel",
+        "ck_agent_proof",
+        Some((400, Some(4000), true)),
+    )
+    .await;
     let seed = [42u8; 32];
     let signing_key = SigningKey::from_bytes(&seed);
-    state
-        .session_key_proofs
-        .register_verifying_key("s_agent", "ck_agent_proof", signing_key.verifying_key());
+    state.session_key_proofs.register_verifying_key(
+        "s_agent",
+        "ck_agent_proof",
+        signing_key.verifying_key(),
+    );
 
     let mut probe = SyntheticProbe::new(1000);
     probe.add_proc(
@@ -613,7 +826,10 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
         Some(1),
         "node",
         vec!["node".into(), "headless.mjs".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n"
+                .into(),
+        ),
         Some("/usr/bin/node"),
         Some(4500),
         None,
@@ -626,7 +842,10 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
         &state,
         TEST_IPC_TOKEN,
         query_req("req-bare-log", caller.clone(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -635,20 +854,30 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
     assert!(bare_log.error.is_none());
 
     // 2. Flip enforce_session_key_proof = true.
-    state.process_identity_policy.write().unwrap().enforce_session_key_proof = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_session_key_proof = true;
 
     // Bare key now DENIED.
     let bare_enf = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-bare-enf", caller.clone(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(bare_enf.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+    assert_eq!(
+        bare_enf.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED)
+    );
 
     // Valid Ed25519 proof ALLOWED.
     let valid_proof = sign_with_seed(&seed, "req-signed-1", TEST_BOOT_ID, "ck_agent_proof", now());
@@ -656,39 +885,57 @@ async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forw
         &state,
         TEST_IPC_TOKEN,
         query_req("req-signed-1", caller.clone(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         Some(&valid_proof),
     )
     .await;
-    assert!(signed_ok.error.is_none(), "valid Ed25519 proof must pass: {signed_ok:?}");
+    assert!(
+        signed_ok.error.is_none(),
+        "valid Ed25519 proof must pass: {signed_ok:?}"
+    );
 
     // Replay of exact same request_id + proof DENIED.
     let replayed = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-signed-1", caller.clone(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         Some(&valid_proof),
     )
     .await;
-    assert_eq!(replayed.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+    assert_eq!(
+        replayed.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED)
+    );
 
     // Verified Gateway forwarder (nexus-gateway.service) still ALLOWED without direct client proof.
     let gw_fwd = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-gw-fwd", caller, "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(450), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(450),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(gw_fwd.error.is_none(), "verified Gateway forwarder must remain allowed: {gw_fwd:?}");
+    assert!(
+        gw_fwd.error.is_none(),
+        "verified Gateway forwarder must remain allowed: {gw_fwd:?}"
+    );
 }
 
 #[tokio::test]
@@ -700,10 +947,16 @@ async fn operator_tty_and_provenance_kind_switches_isolate_cleanly() {
         Some(1),
         "pm-notice",
         vec!["python3".into(), "pm-notice.py".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/pm-notice.service\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pm-notice.service\n".into(),
+        ),
         Some("/usr/bin/python3"),
         Some(3001),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 301, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 301,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         300,
@@ -727,24 +980,47 @@ async fn operator_tty_and_provenance_kind_switches_isolate_cleanly() {
     );
 
     // 1. Flip ONLY enforce_operator_tty = true: pm-notice.service blocked, Owner's TTY still passes.
-    state.process_identity_policy.write().unwrap().enforce_operator_tty = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_operator_tty = true;
     let pm_denied = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-pm-tty", local_operator_caller(), "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(301), uid: Some(1000) },
+        query_req(
+            "req-pm-tty",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(301),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(pm_denied.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+    assert_eq!(
+        pm_denied.error.as_ref().map(|e| e.code),
+        Some(codes::UNAUTHORIZED)
+    );
 
     let operator_ok = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-owner-tty", local_operator_caller(), "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(302), uid: Some(1000) },
+        query_req(
+            "req-owner-tty",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(302),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -763,8 +1039,16 @@ async fn operator_tty_and_provenance_kind_switches_isolate_cleanly() {
     let pm_stamped = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-pm-prov", local_operator_caller(), "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(301), uid: Some(1000) },
+        query_req(
+            "req-pm-prov",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(301),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -800,11 +1084,19 @@ async fn plugin_db_storage_rpcs_skip_bus_provenance_audit_and_downgrade() {
         401,
         Some(1),
         "node",
-        vec!["node".into(), "nexus-gateway.mjs".into(), "--migrate-only".into()],
+        vec![
+            "node".into(),
+            "nexus-gateway.mjs".into(),
+            "--migrate-only".into(),
+        ],
         Some("0::/\n".into()),
         Some("/usr/bin/node"),
         Some(4001),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 401, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 401,
+            tpgid: -1,
+        }),
     );
 
     let gw_caller = DaemonIpcCaller {
@@ -833,7 +1125,10 @@ async fn plugin_db_storage_rpcs_skip_bus_provenance_audit_and_downgrade() {
             "plugin.db.execute",
             json!({ "sql": "SELECT 1", "params": [] }),
         ),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -857,8 +1152,16 @@ async fn plugin_db_storage_rpcs_skip_bus_provenance_audit_and_downgrade() {
     let _other = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-gw-other", gw_caller, "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        query_req(
+            "req-gw-other",
+            gw_caller,
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(401),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -921,51 +1224,95 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
         501,
         Some(1),
         "python3",
-        vec!["python3".into(), relay_script.to_string_lossy().into_owned()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-relay.service\n".into()),
+        vec![
+            "python3".into(),
+            relay_script.to_string_lossy().into_owned(),
+        ],
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-relay.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3"),
         Some(5001),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 501, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 501,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         502,
         Some(1),
         "python3",
-        vec!["python3".into(), timer_script.to_string_lossy().into_owned()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-timer.service\n".into()),
+        vec![
+            "python3".into(),
+            timer_script.to_string_lossy().into_owned(),
+        ],
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-timer.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3"),
         Some(5002),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 502, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 502,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         503,
         Some(1),
         "python3",
-        vec!["python3".into(), watch_script.to_string_lossy().into_owned()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-watch.service\n".into()),
+        vec![
+            "python3".into(),
+            watch_script.to_string_lossy().into_owned(),
+        ],
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/demo-watch.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3"),
         Some(5003),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 503, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 503,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         510,
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(5010),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 510, tpgid: 511 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 510,
+            tpgid: 511,
+        }),
     );
     probe.add_proc(
         511,
         Some(510),
         "nexus",
         vec!["nexus".into(), "admin".into(), "audit".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(5011),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 511, tpgid: 511 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 511,
+            tpgid: 511,
+        }),
     );
 
     // 1. Relay listening with client_key auto-registers and gets a signed mint.
@@ -980,64 +1327,116 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
         TEST_IPC_TOKEN,
         query_req(
             "req-demo-relay",
-            agent_caller("demo-relay", "a_demo_relay", "s_demo_relay", "ck_demo_relay"),
+            agent_caller(
+                "demo-relay",
+                "a_demo_relay",
+                "s_demo_relay",
+                "ck_demo_relay",
+            ),
             "whoami",
             json!({}),
         ),
-        &PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(501),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_relay.error.is_none(), "relay must succeed in log-only: {r_relay:?}");
+    assert!(
+        r_relay.error.is_none(),
+        "relay must succeed in log-only: {r_relay:?}"
+    );
 
     // 2. Timer sending as operator fallback auto-registers and gets a signed mint.
     let r_timer = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-demo-timer", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(502), uid: Some(1000) },
+        query_req(
+            "req-demo-timer",
+            local_operator_caller(),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(502),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_timer.error.is_none(), "timer must succeed in log-only: {r_timer:?}");
+    assert!(
+        r_timer.error.is_none(),
+        "timer must succeed in log-only: {r_timer:?}"
+    );
 
     // 3. Watch service registers cleanly, then its script changes on disk; keeps working while
     //    enforcement is off and shows contentChanged=true in health.
     let r_watch_1 = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-demo-watch-1", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(503), uid: Some(1000) },
+        query_req(
+            "req-demo-watch-1",
+            local_operator_caller(),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(503),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_watch_1.error.is_none(), "watch initial call must succeed: {r_watch_1:?}");
+    assert!(
+        r_watch_1.error.is_none(),
+        "watch initial call must succeed: {r_watch_1:?}"
+    );
 
     std::fs::write(&watch_script, b"#!/usr/bin/env python3\n# watch modified\n").unwrap();
     let r_watch_2 = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-demo-watch-2", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(503), uid: Some(1000) },
+        query_req(
+            "req-demo-watch-2",
+            local_operator_caller(),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(503),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(r_watch_2.error.is_none(), "changed script must keep working while enforcement is off: {r_watch_2:?}");
+    assert!(
+        r_watch_2.error.is_none(),
+        "changed script must keep working while enforcement is off: {r_watch_2:?}"
+    );
 
     // Inspect health output as interactive foreground operator.
     let audit = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-demo-health", local_operator_caller(), "local.auth.identity_audit", json!({"limit": 50})),
-        &PeerProvenance::UnixSocket { pid: Some(511), uid: Some(1000) },
+        query_req(
+            "req-demo-health",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({"limit": 50}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(511),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1050,7 +1449,10 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
         .cloned()
         .expect("registeredServices array");
     let relay_creds = nexus::operator_provenance::extract_peer_credentials(
-        &PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(501),
+            uid: Some(1000),
+        },
         &probe,
     );
     let find_unit = |unit: &str| {
@@ -1079,7 +1481,8 @@ async fn owner_user_services_auto_register_mint_and_flag_script_change_in_health
 }
 
 #[tokio::test]
-async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locked_mint_reconciles() {
+async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locked_mint_reconciles()
+{
     let mut state = test_state().await;
     let dir = tempfile::tempdir().unwrap();
     let shared_script = dir.path().join("shared-worker.py");
@@ -1090,72 +1493,129 @@ async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locke
         601,
         Some(1),
         "python3",
-        vec!["python3".into(), shared_script.to_string_lossy().into_owned()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-alpha.service\n".into()),
+        vec![
+            "python3".into(),
+            shared_script.to_string_lossy().into_owned(),
+        ],
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-alpha.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3"),
         Some(6001),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 601, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 601,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         602,
         Some(1),
         "python3",
-        vec!["python3".into(), shared_script.to_string_lossy().into_owned()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-beta.service\n".into()),
+        vec![
+            "python3".into(),
+            shared_script.to_string_lossy().into_owned(),
+        ],
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/shared-beta.service\n"
+                .into(),
+        ),
         Some("/usr/bin/python3"),
         Some(6002),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 602, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 602,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         610,
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(6010),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 610, tpgid: 611 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 610,
+            tpgid: 611,
+        }),
     );
     probe.add_proc(
         611,
         Some(610),
         "nexus",
         vec!["nexus".into(), "admin".into(), "audit".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(6011),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 611, tpgid: 611 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 611,
+            tpgid: 611,
+        }),
     );
 
     // Locked first call for shared-alpha registers it without a mint; unlock reconciles it.
     struct LockedBackend;
     impl nexus_common::secret_store::SecretBackend for LockedBackend {
         fn probe_lock_state(&self) -> nexus_common::secret_store::KeyringLockState {
-            nexus_common::secret_store::KeyringLockState::Locked { reason: "locked".into() }
+            nexus_common::secret_store::KeyringLockState::Locked {
+                reason: "locked".into(),
+            }
         }
-        fn get(&self, _: &str, _: &str) -> Result<Option<String>, nexus_common::secret_store::SecretStoreError> {
+        fn get(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>, nexus_common::secret_store::SecretStoreError> {
             panic!("must not call get while locked")
         }
-        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), nexus_common::secret_store::SecretStoreError> {
+        fn set(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), nexus_common::secret_store::SecretStoreError> {
             panic!("must not call set while locked")
         }
-        fn delete(&self, _: &str, _: &str) -> Result<(), nexus_common::secret_store::SecretStoreError> {
+        fn delete(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), nexus_common::secret_store::SecretStoreError> {
             panic!("must not call delete while locked")
         }
     }
-    let locked_svc = Arc::new(nexus::daemon::session_mint::SessionMintService::with_key_dir_and_backend(
-        dir.path().join("identity-keys"),
-        dir.path(),
-        Box::new(LockedBackend),
-    ));
-    let _ = locked_svc.refresh_owner_key_state(&state.store, true).await.unwrap();
+    let locked_svc = Arc::new(
+        nexus::daemon::session_mint::SessionMintService::with_key_dir_and_backend(
+            dir.path().join("identity-keys"),
+            dir.path(),
+            Box::new(LockedBackend),
+        ),
+    );
+    let _ = locked_svc
+        .refresh_owner_key_state(&state.store, true)
+        .await
+        .unwrap();
     state.session_mints = locked_svc;
 
     let r_alpha = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-alpha", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(601),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1169,7 +1629,10 @@ async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locke
         &state,
         TEST_IPC_TOKEN,
         query_req("req-beta", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(602), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(602),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1183,8 +1646,16 @@ async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locke
     let audit = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-shared-health", local_operator_caller(), "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(611), uid: Some(1000) },
+        query_req(
+            "req-shared-health",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(611),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1194,9 +1665,18 @@ async fn two_distinct_units_sharing_one_script_get_separate_identities_and_locke
         .as_array()
         .cloned()
         .unwrap();
-    let alpha = services.iter().find(|s| s["systemdUnit"] == "shared-alpha.service").unwrap();
-    let beta = services.iter().find(|s| s["systemdUnit"] == "shared-beta.service").unwrap();
-    assert_ne!(alpha["agentId"], beta["agentId"], "distinct units sharing a script must have separate identities");
+    let alpha = services
+        .iter()
+        .find(|s| s["systemdUnit"] == "shared-alpha.service")
+        .unwrap();
+    let beta = services
+        .iter()
+        .find(|s| s["systemdUnit"] == "shared-beta.service")
+        .unwrap();
+    assert_ne!(
+        alpha["agentId"], beta["agentId"],
+        "distinct units sharing a script must have separate identities"
+    );
     assert_eq!(alpha["hasSignedMint"], true);
     assert_eq!(beta["hasSignedMint"], true);
 }
@@ -1219,7 +1699,11 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
         Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/combo.service\n".into()),
         Some("/usr/bin/python3"),
         Some(7001),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 701, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 701,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         702,
@@ -1229,34 +1713,55 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
         Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/combo.service\n".into()),
         Some("/usr/bin/python3"),
         Some(7002),
-        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 702, tpgid: -1 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 702,
+            tpgid: -1,
+        }),
     );
     probe.add_proc(
         710,
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(7010),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 710, tpgid: 711 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 710,
+            tpgid: 711,
+        }),
     );
     probe.add_proc(
         711,
         Some(710),
         "nexus",
         vec!["nexus".into(), "admin".into(), "audit".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(7011),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 711, tpgid: 711 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 711,
+            tpgid: 711,
+        }),
     );
 
     let ra = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req("req-combo-a", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(701), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(701),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1266,7 +1771,10 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
         &state,
         TEST_IPC_TOKEN,
         query_req("req-combo-b", local_operator_caller(), "whoami", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(702), uid: Some(1000) },
+        &PeerProvenance::UnixSocket {
+            pid: Some(702),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1277,8 +1785,16 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
     let audit = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("req-combo-health", local_operator_caller(), "local.auth.identity_audit", json!({})),
-        &PeerProvenance::UnixSocket { pid: Some(711), uid: Some(1000) },
+        query_req(
+            "req-combo-health",
+            local_operator_caller(),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket {
+            pid: Some(711),
+            uid: Some(1000),
+        },
         &probe,
         TEST_BOOT_ID,
         None,
@@ -1291,6 +1807,10 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
         .into_iter()
         .filter(|s| s["systemdUnit"] == "combo.service")
         .collect();
-    assert_eq!(combo.len(), 2, "same unit with different script paths must stay separate: {combo:?}");
+    assert_eq!(
+        combo.len(),
+        2,
+        "same unit with different script paths must stay separate: {combo:?}"
+    );
     assert_ne!(combo[0]["agentId"], combo[1]["agentId"]);
 }

@@ -1602,7 +1602,11 @@ impl<'a> CommandIntents<'a> {
             .or_else(|| target.and_then(|row| row.agent_id.as_deref()));
         let session_id = target
             .map(|row| row.session_id.0.as_str())
-            .or_else(|| request.get("expectedSessionId").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                request
+                    .get("expectedSessionId")
+                    .and_then(serde_json::Value::as_str)
+            })
             .or_else(|| request.get("sessionId").and_then(serde_json::Value::as_str));
         // Only an ACTIVE runtime's pending initial prompt may hold back subsequent commands.
         // An orphaned `pending` row from a stopped/superseded runtime must never block a live
@@ -1626,8 +1630,7 @@ impl<'a> CommandIntents<'a> {
 
     /// Default TTL for unclaimed/unstarted `harness.prompt` and `harness.steer` intents before
     /// moving to the dead-letter queue (1 hour; configurable via `NEXUS_PROMPT_STEER_DLQ_TTL_MS`).
-    pub const DEFAULT_PROMPT_STEER_DLQ_TTL_MS: i64 =
-        crate::repos::inbox::PROMPT_STEER_DLQ_TTL_MS;
+    pub const DEFAULT_PROMPT_STEER_DLQ_TTL_MS: i64 = crate::repos::inbox::PROMPT_STEER_DLQ_TTL_MS;
 
     /// Move unclaimed, unstarted `pending` `harness.prompt` and `harness.steer` rows to the
     /// existing dead-letter queue (`in_flight` + `messages`) when either:
@@ -2364,7 +2367,9 @@ impl<'a> CommandIntents<'a> {
                     .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
                     .await?
             } else if let Some(client_key) = candidate.caller_client_key.as_deref() {
-                sessions.find_by_stored_client_key_any_project(client_key).await?
+                sessions
+                    .find_by_stored_client_key_any_project(client_key)
+                    .await?
             } else {
                 None
             };

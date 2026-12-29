@@ -219,13 +219,13 @@ fn acp_startup_and_session_open_timeouts_exceed_slow_70s_boot() {
 #[tokio::test]
 async fn liveness_timeout_fails_hung_idle_process_at_idle_bound() {
     let started = std::time::Instant::now();
-    let kind = wait_for_hang_or_hard_timeout(
-        None,
-        Duration::from_secs(10),
-        Duration::from_millis(120),
-    )
-    .await;
-    assert_eq!(kind, LivenessTimeoutKind::HungIdle(Duration::from_millis(120)));
+    let kind =
+        wait_for_hang_or_hard_timeout(None, Duration::from_secs(10), Duration::from_millis(120))
+            .await;
+    assert_eq!(
+        kind,
+        LivenessTimeoutKind::HungIdle(Duration::from_millis(120))
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "idle hang must fail near idle_timeout, not hard_timeout"
@@ -284,7 +284,8 @@ async fn clearing_pending_tool_calls_on_disconnect_unblocks_watchdog_and_ends_tu
     assert!(activity.has_pending_tool_calls());
 
     // Simulate the program behind the call exiting (prompt future settles with disconnect error).
-    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<Result<(), &'static str>>();
+    let (disconnect_tx, disconnect_rx) =
+        tokio::sync::oneshot::channel::<Result<(), &'static str>>();
     let activity_bg = Arc::clone(&activity);
     let race = tokio::spawn(async move {
         tokio::select! {

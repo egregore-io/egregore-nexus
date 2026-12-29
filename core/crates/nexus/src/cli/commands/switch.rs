@@ -22,7 +22,11 @@ pub struct SwitchArgs {
     #[arg(long, conflicts_with = "headed", required_unless_present = "headed")]
     pub headless: bool,
     /// Switch the runtime to headed interactive PTY mode.
-    #[arg(long, conflicts_with = "headless", required_unless_present = "headless")]
+    #[arg(
+        long,
+        conflicts_with = "headless",
+        required_unless_present = "headless"
+    )]
     pub headed: bool,
 }
 

@@ -29,7 +29,10 @@ fn operator_caller() -> Caller {
 
 #[test]
 fn sanitize_model_id_accepts_model_ids_and_rejects_prompt_text() {
-    assert_eq!(sanitize_model_id(Some("claude-opus-4-6")), Some("claude-opus-4-6"));
+    assert_eq!(
+        sanitize_model_id(Some("claude-opus-4-6")),
+        Some("claude-opus-4-6")
+    );
     assert_eq!(
         sanitize_model_id(Some("  gpt-5.4-2026-03-01  ")),
         Some("gpt-5.4-2026-03-01")
@@ -135,7 +138,11 @@ async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured
         .iter()
         .filter(|r| r.event == "proxy.usage.observed")
         .collect();
-    assert_eq!(usage_records.len(), 2, "expected 2 proxy.usage.observed records");
+    assert_eq!(
+        usage_records.len(),
+        2,
+        "expected 2 proxy.usage.observed records"
+    );
 
     let first = usage_records[0];
     assert_eq!(first.session_id.as_deref(), Some("s_t1630_1"));
@@ -146,8 +153,14 @@ async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured
         data.get("model").and_then(|v| v.as_str()),
         Some("claude-sonnet-4-5-20250929")
     );
-    assert_eq!(data.get("input_tokens").and_then(|v| v.as_u64()), Some(1200));
-    assert_eq!(data.get("output_tokens").and_then(|v| v.as_u64()), Some(340));
+    assert_eq!(
+        data.get("input_tokens").and_then(|v| v.as_u64()),
+        Some(1200)
+    );
+    assert_eq!(
+        data.get("output_tokens").and_then(|v| v.as_u64()),
+        Some(340)
+    );
     assert_eq!(
         data.get("cache_read_tokens").and_then(|v| v.as_u64()),
         Some(800)
@@ -161,7 +174,10 @@ async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured
     let second = usage_records[1];
     assert_eq!(second.session_id.as_deref(), Some("s_t1630_2"));
     let data2 = second.data.as_ref().expect("data2 map expected");
-    assert!(data2.get("model").is_none(), "invalid model text must not be stored");
+    assert!(
+        data2.get("model").is_none(),
+        "invalid model text must not be stored"
+    );
     let serialized = serde_json::to_string(second).unwrap();
     assert!(!serialized.contains("secret prompt text"));
 }
@@ -243,5 +259,8 @@ async fn usage_observed_survives_restrictive_daemon_rust_log_filter() {
         Some("gemini-2.5-pro")
     );
     assert_eq!(data.get("input_tokens").and_then(|v| v.as_u64()), Some(900));
-    assert_eq!(data.get("output_tokens").and_then(|v| v.as_u64()), Some(210));
+    assert_eq!(
+        data.get("output_tokens").and_then(|v| v.as_u64()),
+        Some(210)
+    );
 }

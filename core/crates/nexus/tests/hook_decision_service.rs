@@ -146,7 +146,12 @@ async fn a_request_is_announced_listed_answered_and_returned_to_the_agent() {
     .await;
     assert_eq!(answered["status"], 200, "{answered}");
 
-    match tokio::time::timeout(LIMIT, agent).await.unwrap().unwrap().unwrap() {
+    match tokio::time::timeout(LIMIT, agent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    {
         PermissionDecisionOutcome::Selected { option_id, .. } => assert_eq!(option_id, "once"),
         other => panic!("the agent did not get the answer: {other:?}"),
     }
@@ -160,10 +165,13 @@ async fn a_client_without_the_published_token_is_refused() {
     let broker = HookDecisionBroker::open(home.path()).unwrap();
     let server = spawn_hook_decision_server(broker, home.path()).unwrap();
     let endpoint = published(home.path());
-    let refused = Client::send(&endpoint.socket_path, json!({"token": "wrong", "op": "list"}))
-        .await
-        .next()
-        .await;
+    let refused = Client::send(
+        &endpoint.socket_path,
+        json!({"token": "wrong", "op": "list"}),
+    )
+    .await
+    .next()
+    .await;
     assert_eq!(refused, json!({"error": "unauthorized"}));
     server.shutdown().await;
 }
@@ -227,8 +235,14 @@ fn windows_address_is_a_unique_local_pipe() {
     let second = service_address(dir, true);
     let name = first.to_string_lossy();
     assert!(name.starts_with(r"\\.\pipe\nexus-hook-decisions-"));
-    assert!(name.len() < 256, "Windows limits pipe names to 256 characters");
-    assert!(!name.contains(".nexus"), "a machine-wide name must not show the user's paths");
+    assert!(
+        name.len() < 256,
+        "Windows limits pipe names to 256 characters"
+    );
+    assert!(
+        !name.contains(".nexus"),
+        "a machine-wide name must not show the user's paths"
+    );
     assert_ne!(first, second);
 }
 

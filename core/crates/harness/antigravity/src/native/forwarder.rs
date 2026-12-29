@@ -157,7 +157,11 @@ pub trait AntigravityHookObservationSink: Send + Sync {
     async fn resolve_pending_model_source(&self, _brain_root: Option<&Path>) {}
 
     /// Observe the launch-local `statusline.json` fallback snapshot written by `agy`'s `statusLine`.
-    fn observe_statusline(&self, _snapshot: &crate::native::statusline::AntigravityStatuslineSnapshot) {}
+    fn observe_statusline(
+        &self,
+        _snapshot: &crate::native::statusline::AntigravityStatuslineSnapshot,
+    ) {
+    }
 
     /// Whether the currently bound root conversation is idle and eligible to rotate to a new
     /// verified root `SessionStart`. Returns `false` while the active root has an open foreground
@@ -254,18 +258,24 @@ pub async fn forward_once_with_observations_in_brain_root(
     // If more than one bounded page remains on the old root, checkpoint the old transcript cursor
     // and the hook cursor right before the rotation boundary and return early so subsequent polls
     // finish draining before binding the new root.
-    let stored_retired: &[String] = state_ref
-        .map(|s| s.retired_roots.as_slice())
-        .unwrap_or(&[]);
+    let stored_retired: &[String] = state_ref.map(|s| s.retired_roots.as_slice()).unwrap_or(&[]);
     let initial_root_busy = hooks.as_ref().is_some_and(|h| !h.can_rotate_root());
-    let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
-        None;
+    let mut final_old_drain: Option<(
+        &str,
+        Vec<&AntigravityHookRecord>,
+        Vec<AntigravityTranscriptRecord>,
+    )> = None;
     if let Some(old_conv) = state_ref
         .and_then(|s| s.antigravity_session_id.as_deref())
         .filter(|id| crate::native::bridge::validate_conversation_id(id))
     {
-        if first_legitimate_root_rotation(&hook_records, old_conv, stored_retired, initial_root_busy)
-            .is_some()
+        if first_legitimate_root_rotation(
+            &hook_records,
+            old_conv,
+            stored_retired,
+            initial_root_busy,
+        )
+        .is_some()
         {
             // Collect all valid hooks for the outgoing root in this batch (including any late
             // Stop arriving after the new root's first hook) so its final drain settles turn-end
@@ -1295,8 +1305,7 @@ async fn emit_hook_tool(
     }
 }
 
-static UNINDEXED_TRANSCRIPT_INCARNATION: std::sync::OnceLock<String> =
-    std::sync::OnceLock::new();
+static UNINDEXED_TRANSCRIPT_INCARNATION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static NEXT_UNINDEXED_TRANSCRIPT_SEQ: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -1305,10 +1314,9 @@ fn unindexed_transcript_step(incarnation: &str, seq: u64) -> String {
 }
 
 fn next_unindexed_transcript_step() -> String {
-    let incarnation = UNINDEXED_TRANSCRIPT_INCARNATION
-        .get_or_init(nexus_common::ids::new_binding_id);
-    let seq = NEXT_UNINDEXED_TRANSCRIPT_SEQ
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let incarnation =
+        UNINDEXED_TRANSCRIPT_INCARNATION.get_or_init(nexus_common::ids::new_binding_id);
+    let seq = NEXT_UNINDEXED_TRANSCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     unindexed_transcript_step(incarnation, seq)
 }
 
@@ -1499,12 +1507,7 @@ async fn resolve_transcript_tail(
             {
                 if let Some(active_root) = current_root.as_deref() {
                     if root_busy
-                        && !root_tears_down_idle_later_in_batch(
-                            hook_records,
-                            idx,
-                            active_root,
-                            cid,
-                        )
+                        && !root_tears_down_idle_later_in_batch(hook_records, idx, active_root, cid)
                     {
                         continue;
                     }

@@ -300,9 +300,7 @@ impl<'a> CodexRuntimeStateRepo<'a> {
         codex_home: &Path,
     ) -> Result<(), NexusError> {
         self.ensure_schema().await?;
-        let trimmed_tid = codex_thread_id
-            .map(str::trim)
-            .filter(|tid| !tid.is_empty());
+        let trimmed_tid = codex_thread_id.map(str::trim).filter(|tid| !tid.is_empty());
         if let Some(thread_id) = trimmed_tid {
             self.claim_native_thread_binding(runtime_id, thread_id)
                 .await?;

@@ -110,8 +110,7 @@ fn claude_install_writes_session_start_hook_script_and_skill_in_internal_storage
     let expected_script = nexus_harness_claude::skill::shared_bootstrap_script_path();
     let expected_cmd =
         nexus_harness_claude::skill::posix_single_quote(&expected_script.to_string_lossy());
-    let settings = nexus_harness_claude::skill::launch_settings()
-        .unwrap();
+    let settings = nexus_harness_claude::skill::launch_settings().unwrap();
     assert_eq!(
         settings["hooks"]["SessionStart"][0]["hooks"][0]["command"].as_str(),
         Some(expected_cmd.as_str())
@@ -129,14 +128,20 @@ fn claude_install_writes_session_start_hook_script_and_skill_in_internal_storage
     assert!(spaced_cmd.contains("nexus home with spaces"));
     std::env::set_var("NEXUS_HOME", &fake_nexus);
 
-    assert!(expected_script.exists(), "shared bootstrap script should be written in NEXUS_HOME");
+    assert!(
+        expected_script.exists(),
+        "shared bootstrap script should be written in NEXUS_HOME"
+    );
     let script_body = std::fs::read_to_string(&expected_script).unwrap();
     assert!(script_body.contains("nexus register"));
     assert!(script_body.contains("NEXUS_CLIENT_KEY"));
 
     let shared_skill = nexus_harness_claude::skill::shared_claude_bus_dir()
         .join(".claude/skills/nexus-bus/SKILL.md");
-    assert!(shared_skill.exists(), "shared nexus-bus SKILL.md should live in NEXUS_HOME");
+    assert!(
+        shared_skill.exists(),
+        "shared nexus-bus SKILL.md should live in NEXUS_HOME"
+    );
 
     // Verify launch_spec spawns directly in workspace X (zero private per-session folder)
     // and passes the shared internal-storage skill dir via --add-dir.

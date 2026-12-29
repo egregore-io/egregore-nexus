@@ -1104,11 +1104,7 @@ impl ClaudeTurnCompletion {
 
     /// Retire an interrupted operator prompt after clearing it from the composer and settle its
     /// durable state + observer inside a non-cancellable spawned completion task.
-    pub(crate) async fn finish_interrupted_operator(
-        &self,
-        tracked_id: u64,
-        reason: &str,
-    ) {
+    pub(crate) async fn finish_interrupted_operator(&self, tracked_id: u64, reason: &str) {
         if let Some(handle) = self.spawn_interrupted_operator_settlement(tracked_id, reason) {
             let _ = handle.await;
         }

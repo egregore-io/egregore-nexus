@@ -487,8 +487,7 @@ impl TuiSubmitStrategy {
         let previous_rows = (0..row).filter(|&row| !screen.row_wrapped(row));
         let logical_start = previous_rows.clone().next_back().map_or(0, |row| row + 1);
         let logical_row = previous_rows.count();
-        let logical_col =
-            usize::from(col) + usize::from(row - logical_start) * usize::from(cols);
+        let logical_col = usize::from(col) + usize::from(row - logical_start) * usize::from(cols);
         (composer.prompt_idx..composer.end_idx).contains(&logical_row)
             && (logical_row != composer.prompt_idx || logical_col >= composer.prompt_prefix_chars)
     }
@@ -641,8 +640,7 @@ impl TuiSubmitStrategy {
                             return ComposerInk::Ink;
                         }
                         let rendered = normalize_extracted_composer_draft(&non_dim_region);
-                        if !rendered.is_empty()
-                            && composer_text_matches_written(&rendered, written)
+                        if !rendered.is_empty() && composer_text_matches_written(&rendered, written)
                         {
                             return ComposerInk::Ink;
                         }
@@ -1218,7 +1216,6 @@ fn normalize_extracted_composer_draft(region: &str) -> String {
     lines.join("\n")
 }
 
-
 fn is_menu_option_rest(rest: &str) -> bool {
     let rest = rest.trim_start_matches([' ', '\u{a0}']);
     if rest.starts_with(['✔', '✓', '●', '○', '◉', '☐', '☑']) {
@@ -1621,10 +1618,7 @@ fn is_agy_never_draft_mode_hint(raw_text: &str, collapsed: &str) -> bool {
 }
 
 fn has_footer_column_suffix(rest: &str) -> bool {
-    rest.is_empty()
-        || rest.starts_with("  ")
-        || rest.starts_with('\t')
-        || rest.starts_with(" · ")
+    rest.is_empty() || rest.starts_with("  ") || rest.starts_with('\t') || rest.starts_with(" · ")
 }
 
 fn is_never_draft_footer_line(raw_line: &str) -> bool {
@@ -1896,8 +1890,7 @@ fn is_never_draft_hint_or_footer(strategy: TuiSubmitStrategy, text: &str) -> boo
     if collapsed.is_empty() {
         return true;
     }
-    if strategy == TuiSubmitStrategy::Antigravity
-        && is_agy_never_draft_mode_hint(text, &collapsed)
+    if strategy == TuiSubmitStrategy::Antigravity && is_agy_never_draft_mode_hint(text, &collapsed)
     {
         return true;
     }
@@ -2085,7 +2078,10 @@ pub fn detect_codex_quota_screen(screen: &str) -> Option<QuotaScreenHit> {
     let tail_start = non_empty.len().saturating_sub(24);
     let tail = non_empty[tail_start..].join("\n");
     let lower = tail.to_ascii_lowercase();
-    let reason = if lower.contains("rate limit") && !lower.contains("usage limit") && !lower.contains("quota") {
+    let reason = if lower.contains("rate limit")
+        && !lower.contains("usage limit")
+        && !lower.contains("quota")
+    {
         "rate_limited"
     } else {
         "quota_exhausted"
@@ -2117,9 +2113,7 @@ pub fn detect_opencode_quota_screen(screen: &str) -> Option<QuotaScreenHit> {
         .rposition(|line| is_horizontal_rule_line(line))
         .map(|idx| idx + 1)
         .unwrap_or_else(|| non_empty.len().saturating_sub(3));
-    let composer_region = non_empty[composer_start..]
-        .join("\n")
-        .to_ascii_lowercase();
+    let composer_region = non_empty[composer_start..].join("\n").to_ascii_lowercase();
     let has_live_composer = composer_region.contains("ask anything")
         || composer_region.contains("ctrl+p commands")
         || composer_region.contains("tab agents")
@@ -2281,15 +2275,12 @@ pub fn extract_quota_reset_hint(text: &str) -> Option<String> {
             if cleaned.is_empty() {
                 continue;
             }
-            let formatted = if out_prefix.is_empty()
-                || cleaned
-                    .to_ascii_lowercase()
-                    .starts_with(out_prefix)
-            {
-                cleaned
-            } else {
-                format!("{out_prefix}{cleaned}")
-            };
+            let formatted =
+                if out_prefix.is_empty() || cleaned.to_ascii_lowercase().starts_with(out_prefix) {
+                    cleaned
+                } else {
+                    format!("{out_prefix}{cleaned}")
+                };
             return Some(truncate_reset_hint(&formatted, 64));
         }
     }
@@ -2313,10 +2304,7 @@ fn cut_reset_clause(s: &str) -> &str {
 }
 
 fn sanitize_reset_hint(s: &str) -> String {
-    let filtered: String = s
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect();
+    let filtered: String = s.chars().filter(|ch| !ch.is_control()).collect();
     let mut trimmed = filtered
         .trim()
         .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))

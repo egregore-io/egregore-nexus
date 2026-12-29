@@ -160,10 +160,7 @@ pub struct GatewaySupervisorHandle {
 
 impl GatewaySupervisorHandle {
     pub fn snapshot(&self) -> GatewaySupervisorSnapshot {
-        self.status
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.status.read().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub async fn shutdown_with_budget(mut self, budget: Duration) {
@@ -553,10 +550,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let status = Arc::new(RwLock::new(GatewaySupervisorSnapshot::default()));
         let (exe, args) = if cfg!(target_os = "windows") {
-            (
-                PathBuf::from("cmd.exe"),
-                vec!["/C".into(), "exit 1".into()],
-            )
+            (PathBuf::from("cmd.exe"), vec!["/C".into(), "exit 1".into()])
         } else {
             (PathBuf::from("/bin/sh"), vec!["-c".into(), "exit 1".into()])
         };

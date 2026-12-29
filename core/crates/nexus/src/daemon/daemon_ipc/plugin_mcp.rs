@@ -131,13 +131,12 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let (agent_id, is_op) = match resolve_hub_or_operator_subject(
-                caller.as_ref(),
-                req.for_agent_id.as_deref(),
-            ) {
-                Ok(s) => s,
-                Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
-            };
+            let (agent_id, is_op) =
+                match resolve_hub_or_operator_subject(caller.as_ref(), req.for_agent_id.as_deref())
+                {
+                    Ok(s) => s,
+                    Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
+                };
             match state
                 .plugin_runtime
                 .list_granted_mcp_tools(agent_id.as_deref(), is_op)
@@ -158,13 +157,12 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let (agent_id, is_op) = match resolve_hub_or_operator_subject(
-                caller.as_ref(),
-                req.for_agent_id.as_deref(),
-            ) {
-                Ok(s) => s,
-                Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
-            };
+            let (agent_id, is_op) =
+                match resolve_hub_or_operator_subject(caller.as_ref(), req.for_agent_id.as_deref())
+                {
+                    Ok(s) => s,
+                    Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
+                };
             match state
                 .plugin_runtime
                 .call_granted_mcp_tool(&req.tool, req.arguments, agent_id.as_deref(), is_op)
@@ -263,12 +261,7 @@ pub(super) async fn handle_query(
             .await
             {
                 Ok(val) => {
-                    if val
-                        .get("removedCount")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        > 0
-                    {
+                    if val.get("removedCount").and_then(Value::as_u64).unwrap_or(0) > 0 {
                         state.publish_mcp_hub_changed(
                             "grants",
                             val.get("revision").and_then(Value::as_u64),

@@ -66,13 +66,7 @@ pub fn log_accepted(message_id: &str, from: &str, to: &str, kind: &str) {
 }
 
 /// Stage 1 with explicit acceptance timing.
-pub fn log_accepted_timed(
-    message_id: &str,
-    from: &str,
-    to: &str,
-    kind: &str,
-    duration_ms: u64,
-) {
+pub fn log_accepted_timed(message_id: &str, from: &str, to: &str, kind: &str, duration_ms: u64) {
     let trace_id = nexus_common::new_trace_id();
     let agent = to
         .strip_prefix("dm:")
@@ -330,7 +324,22 @@ fn is_box_rule_line(line: &str) -> bool {
         && trimmed.chars().all(|c| {
             matches!(
                 c,
-                '─' | '━' | '═' | '┄' | '┈' | '-' | '_' | '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '├' | '┤'
+                '─' | '━'
+                    | '═'
+                    | '┄'
+                    | '┈'
+                    | '-'
+                    | '_'
+                    | '╭'
+                    | '╮'
+                    | '╰'
+                    | '╯'
+                    | '┌'
+                    | '┐'
+                    | '└'
+                    | '┘'
+                    | '├'
+                    | '┤'
             )
         })
 }
@@ -368,7 +377,8 @@ fn redact_composer_line(line: &str) -> String {
 }
 
 fn looks_like_secret_token(word: &str) -> bool {
-    let clean = word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['));
+    let clean =
+        word.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | ']' | '['));
     if clean.starts_with("sk-")
         || clean.starts_with("ghp_")
         || clean.starts_with("gho_")
@@ -434,7 +444,10 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 /// Extract and redact the composer and footer regions from a full terminal pane snapshot.
 /// Preserves structural TUI chrome (prompt glyph, box borders, paste placeholder markers,
 /// status/footer indicators) while redacting user/message draft text and secret tokens.
-pub fn redact_composer_and_footer(full_pane: &str, _strategy: TuiSubmitStrategy) -> (String, String) {
+pub fn redact_composer_and_footer(
+    full_pane: &str,
+    _strategy: TuiSubmitStrategy,
+) -> (String, String) {
     let lines: Vec<&str> = full_pane.lines().collect();
     // Locate the last prompt glyph line in the lower portion of the screen.
     let prompt_idx = lines.iter().rposition(|l| prompt_glyph_split(l).is_some());
@@ -487,7 +500,11 @@ pub fn redact_composer_and_footer(full_pane: &str, _strategy: TuiSubmitStrategy)
     (
         truncate_chars(&composer, MAX_SNAPSHOT_CHARS),
         truncate_chars(
-            if footer.is_empty() { "<empty>" } else { &footer },
+            if footer.is_empty() {
+                "<empty>"
+            } else {
+                &footer
+            },
             MAX_SNAPSHOT_CHARS,
         ),
     )

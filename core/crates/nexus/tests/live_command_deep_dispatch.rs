@@ -27,8 +27,8 @@ use nexus_common::config::Config;
 use nexus_common::{now, NexusError};
 use nexus_contracts::{
     ContractError, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, HarnessId,
-    Kind, Locality, RpcError, SessionId, SteerCapability, Tier, TurnObservation,
-    TurnState, DAEMON_IPC_PROTOCOL_VERSION,
+    Kind, Locality, RpcError, SessionId, SteerCapability, Tier, TurnObservation, TurnState,
+    DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::repos::scheduled_jobs::ScheduledJobs;
 use nexus_store::repos::{Sessions, Threads};
@@ -112,7 +112,11 @@ async fn call_signed_live_command(
     method: &str,
     params: Value,
 ) -> Value {
-    let call_id = format!("call-deep-{}-{}", covered.len() + 1, method.replace('.', "-"));
+    let call_id = format!(
+        "call-deep-{}-{}",
+        covered.len() + 1,
+        method.replace('.', "-")
+    );
     eprintln!("[deep-dispatch] #{}: {}", covered.len() + 1, method);
     let target = json!({
         "callId": call_id,
@@ -816,7 +820,10 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(saw_pending, "pending permission must appear in questions.pending");
+        assert!(
+            saw_pending,
+            "pending permission must appear in questions.pending"
+        );
         call_signed_live_command(
             &sock,
             &token,

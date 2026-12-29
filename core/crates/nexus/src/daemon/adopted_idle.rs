@@ -219,12 +219,9 @@ fn completed_tail<'a>(
         ForegroundStop(stop) if allow_foreground_stop => stop,
         _ => return false,
     };
-    let Some(Start(start)) = events.find(|event| {
-        !matches!(
-            event,
-            Activity | SubagentStop | CompactStart | CompactEnd
-        )
-    }) else {
+    let Some(Start(start)) =
+        events.find(|event| !matches!(event, Activity | SubagentStop | CompactStart | CompactEnd))
+    else {
         return false;
     };
     if matches!((start, stop), (Some(start), Some(stop)) if start != stop) {
@@ -232,12 +229,8 @@ fn completed_tail<'a>(
     }
     // A second unmatched start makes the terminal boundary ambiguous, even
     // when both turns omitted prompt IDs.
-    match events.find(|event| {
-        !matches!(
-            event,
-            Activity | SubagentStop | CompactStart | CompactEnd
-        )
-    }) {
+    match events.find(|event| !matches!(event, Activity | SubagentStop | CompactStart | CompactEnd))
+    {
         Some(Stop(_) | ForegroundStop(_) | Resume) => true,
         None => !clipped,
         _ => false,
@@ -365,16 +358,15 @@ pub(super) fn claude_transcript_confirms_prompt_ended(
                     prompt_id: row_pid, ..
                 } => {
                     if saw_matching_prompt
-                        && prompt_id.is_none_or(|exp| {
-                            row_pid.as_deref().is_none_or(|got| got == exp)
-                        })
+                        && prompt_id
+                            .is_none_or(|exp| row_pid.as_deref().is_none_or(|got| got == exp))
                     {
                         ended_after_prompt = true;
                     }
                     continue;
                 }
-                ClaudeNativeTurnRecordKind::Assistant { .. }
-                | ClaudeNativeTurnRecordKind::Link => {}
+                ClaudeNativeTurnRecordKind::Assistant { .. } | ClaudeNativeTurnRecordKind::Link => {
+                }
             }
         }
         if !saw_matching_prompt {
@@ -390,7 +382,9 @@ pub(super) fn claude_transcript_confirms_prompt_ended(
                 ended_after_prompt = true;
             }
             Some("assistant") => {
-                if let Some(reason) = value.pointer("/message/stop_reason").and_then(Value::as_str)
+                if let Some(reason) = value
+                    .pointer("/message/stop_reason")
+                    .and_then(Value::as_str)
                 {
                     if reason == "tool_use" {
                         ended_after_prompt = false;
@@ -421,7 +415,11 @@ mod tests {
         use Boundary::*;
         // Exact T-1097 live schedule: UserPromptSubmit -> Stop -> SubagentStop.
         assert!(tail(
-            vec![Start(Some("p1".into())), Stop(Some("p1".into())), SubagentStop],
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop
+            ],
             false
         ));
         // Multiple trailing SubagentStops and Resume after trailing SubagentStop.
@@ -458,11 +456,7 @@ mod tests {
         assert!(!tail(vec![Start(Some("p1".into())), SubagentStop], false));
         assert!(!tail(vec![SubagentStop], false));
         assert!(!tail(
-            vec![
-                Start(Some("p1".into())),
-                Stop(Some("p1".into())),
-                Activity,
-            ],
+            vec![Start(Some("p1".into())), Stop(Some("p1".into())), Activity,],
             false
         ));
         assert!(!tail(
@@ -475,11 +469,7 @@ mod tests {
             false
         ));
         assert!(!tail(
-            vec![
-                Start(Some("p1".into())),
-                Stop(Some("p1".into())),
-                Uncertain,
-            ],
+            vec![Start(Some("p1".into())), Stop(Some("p1".into())), Uncertain,],
             false
         ));
     }
@@ -636,10 +626,7 @@ mod tests {
         );
         // Overlapping unmatched starts fail closed.
         assert_eq!(
-            open_turn_start_index(
-                &[Start(Some("p1".into())), Start(Some("p2".into()))],
-                false
-            ),
+            open_turn_start_index(&[Start(Some("p1".into())), Start(Some("p2".into()))], false),
             None
         );
         // Preceding ForegroundStop cleanly closes the earlier turn.
@@ -675,18 +662,38 @@ mod tests {
 
         // Still executing tool_use -> NOT ended.
         fs::write(&tp, format!("{user_row}\n{tool_use_row}\n")).unwrap();
-        assert!(!claude_transcript_confirms_prompt_ended(&tp, "root", Some("p1")));
+        assert!(!claude_transcript_confirms_prompt_ended(
+            &tp,
+            "root",
+            Some("p1")
+        ));
 
         // Interrupted row -> ended.
-        fs::write(&tp, format!("{user_row}\n{tool_use_row}\n{interrupted_row}\n")).unwrap();
-        assert!(claude_transcript_confirms_prompt_ended(&tp, "root", Some("p1")));
+        fs::write(
+            &tp,
+            format!("{user_row}\n{tool_use_row}\n{interrupted_row}\n"),
+        )
+        .unwrap();
+        assert!(claude_transcript_confirms_prompt_ended(
+            &tp,
+            "root",
+            Some("p1")
+        ));
 
         // Assistant end_turn -> ended.
         fs::write(&tp, format!("{user_row}\n{tool_use_row}\n{end_turn_row}\n")).unwrap();
-        assert!(claude_transcript_confirms_prompt_ended(&tp, "root", Some("p1")));
+        assert!(claude_transcript_confirms_prompt_ended(
+            &tp,
+            "root",
+            Some("p1")
+        ));
 
         // Corrupt trailing line -> fail closed.
         fs::write(&tp, format!("{user_row}\n{end_turn_row}\n{{\"broken\":")).unwrap();
-        assert!(!claude_transcript_confirms_prompt_ended(&tp, "root", Some("p1")));
+        assert!(!claude_transcript_confirms_prompt_ended(
+            &tp,
+            "root",
+            Some("p1")
+        ));
     }
 }

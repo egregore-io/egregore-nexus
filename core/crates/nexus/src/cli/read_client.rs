@@ -17,12 +17,12 @@ use nexus_contracts::{
     codes, AgentId, AgentRuntimeListRequest, AgentRuntimeListResponse, AgentRuntimeSummary,
     AgentShowRequest, AgentShowResponse, AgentSummary, Caller, ContractError, DaemonIpcCall,
     DaemonIpcCaller, DaemonIpcRequest, HarnessId, HeartbeatResponse, HistoryRequest,
-    HistoryResponse, IdentityPort, Kind, Locality, MemberListRequest, MemberListResponse,
-    LocalNameMatch, LocalNameMatches, MemberSummary, NameKind, NameResolution, ResolveRequest,
-    ResolveSubject, Message, MessageId, Presence, RegisterRequest, RegisterResponse, SearchPort,
-    SearchRequest, SearchResponse, SessionId, Source, SourceListResponse, SourceRef, SpawnRequest,
-    StatusRequest, StatusResponse, ThreadListResponse, ThreadMembersRequest, ThreadSummary, Tier,
-    TopicListResponse, TopicSummary, Whoami, DAEMON_IPC_PROTOCOL_VERSION,
+    HistoryResponse, IdentityPort, Kind, LocalNameMatch, LocalNameMatches, Locality,
+    MemberListRequest, MemberListResponse, MemberSummary, Message, MessageId, NameKind,
+    NameResolution, Presence, RegisterRequest, RegisterResponse, ResolveRequest, ResolveSubject,
+    SearchPort, SearchRequest, SearchResponse, SessionId, Source, SourceListResponse, SourceRef,
+    SpawnRequest, StatusRequest, StatusResponse, ThreadListResponse, ThreadMembersRequest,
+    ThreadSummary, Tier, TopicListResponse, TopicSummary, Whoami, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::repos::{
     AgentRef, AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, Messages,
@@ -338,10 +338,14 @@ impl ReadClient {
             ..Default::default()
         };
         let found: LocalNameMatches = self.daemon_query("identities.resolve", &request).await?;
-        found.matches.into_iter().next().ok_or_else(|| ContractError {
-            code: codes::NOT_FOUND,
-            message: "the caller has no durable identity".into(),
-        })
+        found
+            .matches
+            .into_iter()
+            .next()
+            .ok_or_else(|| ContractError {
+                code: codes::NOT_FOUND,
+                message: "the caller has no durable identity".into(),
+            })
     }
 
     /// Resolve a name on this and on linked computers through the running Gateway.
@@ -1653,7 +1657,8 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         None
     };
     let account_login_name = if login_allowed {
-        row.account_login_name.or_else(|| account_login_handle.clone())
+        row.account_login_name
+            .or_else(|| account_login_handle.clone())
     } else {
         None
     };

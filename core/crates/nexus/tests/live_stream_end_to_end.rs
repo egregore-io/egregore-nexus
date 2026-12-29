@@ -577,7 +577,9 @@ async fn live_snapshot_reports_recorded_turns_omissions_and_stays_under_frame_li
     assert!(
         open_turns
             .iter()
-            .filter(|t| t["sessionId"].as_str().is_some_and(|s| s.starts_with("s_par_")))
+            .filter(|t| t["sessionId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("s_par_")))
             .any(|t| t["framesTruncated"] == true && t["framesOmitted"].as_u64().unwrap_or(0) > 0),
         "shed parallel turns must explicitly report framesTruncated + framesOmitted"
     );

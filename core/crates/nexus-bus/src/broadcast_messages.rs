@@ -63,11 +63,10 @@ pub fn is_directly_addressed(
     let Some(name) = recipient_name.map(str::trim).filter(|n| !n.is_empty()) else {
         return false;
     };
-    if mention.iter().any(|m| {
-        m.trim()
-            .trim_start_matches('@')
-            .eq_ignore_ascii_case(name)
-    }) {
+    if mention
+        .iter()
+        .any(|m| m.trim().trim_start_matches('@').eq_ignore_ascii_case(name))
+    {
         return true;
     }
     let body_lower = body.to_ascii_lowercase();
@@ -156,7 +155,10 @@ pub(crate) async fn broadcast_messages(
     sender_node: Option<String>,
     from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
-    mut committed_message_push: Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)>,
+    mut committed_message_push: Option<(
+        Arc<dyn CommittedMessageObserver>,
+        Box<CommittedBusMessage>,
+    )>,
     notes: &SendNotes,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
@@ -365,10 +367,7 @@ pub(crate) async fn broadcast_messages(
                 .thread
                 .as_deref()
                 .or(msg.provenance.topic.as_deref());
-            let is_notice = matches!(
-                msg.provenance.kind,
-                Kind::Notification | Kind::System
-            );
+            let is_notice = matches!(msg.provenance.kind, Kind::Notification | Kind::System);
             let is_quiet = delivery_mode
                 .as_deref()
                 .is_some_and(|d| d.eq_ignore_ascii_case("quiet"));
@@ -378,12 +377,7 @@ pub(crate) async fn broadcast_messages(
             let is_replaceable_notice = is_notice && replace_key.is_some() && !is_explicit_wake;
             let direct = !is_quiet
                 && !is_replaceable_notice
-                && is_directly_addressed(
-                    msg.scope,
-                    recipient.name.as_deref(),
-                    &msg.body,
-                    &mention,
-                );
+                && is_directly_addressed(msg.scope, recipient.name.as_deref(), &msg.body, &mention);
             if direct {
                 let _ = daemon_state
                     .record_away_direct_item(
@@ -650,8 +644,8 @@ pub(crate) async fn broadcast_messages(
         Some(meta_val.to_string())
     };
 
-    let keeps_notes = store.has_split_authority()
-        && (!notes.answers.is_empty() || notes.audience.is_open());
+    let keeps_notes =
+        store.has_split_authority() && (!notes.answers.is_empty() || notes.audience.is_open());
     let write_result: Result<(), NexusError> = if spec.expected_thread_id.is_some() || keeps_notes {
         let tx = store.begin_write_txn("broadcast_checked").await?;
         let outcome: Result<bool, NexusError> = async {

@@ -48,10 +48,7 @@ pub fn proxy_pi_enabled() -> bool {
     std::env::var("NEXUS_PROXY_PI_ENABLED").ok().as_deref() == Some("1")
 }
 
-pub fn build_pi_proxy_env_overrides(
-    base_url: &str,
-    agent_dir: &Path,
-) -> Vec<(String, String)> {
+pub fn build_pi_proxy_env_overrides(base_url: &str, agent_dir: &Path) -> Vec<(String, String)> {
     let base = base_url.trim().trim_end_matches('/');
     vec![
         (
@@ -157,7 +154,10 @@ pub fn write_pi_proxy_agent_dir(
     // Merge optional existing models.json (closed provider set only) + closed built-in overrides.
     let mut root_obj = Map::new();
     let mut providers_obj = Map::new();
-    if let Some(src_models) = source_dir.map(|d| d.join("models.json")).filter(|p| p.is_file()) {
+    if let Some(src_models) = source_dir
+        .map(|d| d.join("models.json"))
+        .filter(|p| p.is_file())
+    {
         let raw = std::fs::read_to_string(&src_models).map_err(|err| {
             refusal(
                 "proxy_unavailable",
@@ -288,10 +288,7 @@ fn route_record_path(nexus_home: &str, session_id: &str) -> Result<PathBuf, Cont
         .join(format!("{key}.json")))
 }
 
-fn save_route_record(
-    path: &Path,
-    record: &PersistedPiProxyRoute,
-) -> Result<(), ContractError> {
+fn save_route_record(path: &Path, record: &PersistedPiProxyRoute) -> Result<(), ContractError> {
     let parent = path.parent().ok_or_else(|| {
         refusal(
             "proxy_unavailable",
@@ -318,9 +315,7 @@ fn save_route_record(
     })?;
     let tmp = parent.join(format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("route"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("route"),
         new_proxy_opaque_id()
     ));
     #[cfg(unix)]
@@ -579,7 +574,8 @@ fn spawn_route_background_task(
                                 Ok(_) => {
                                     consecutive_renew_failures = 0;
                                     record.ownership_revision = next_revision;
-                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                    if let Err(save_err) = save_route_record(&record_path, &record)
+                                    {
                                         tracing::warn!(
                                             target: "nexus::proxy",
                                             event = "proxy.route.persist_failed",
@@ -668,10 +664,7 @@ pub async fn prepare_pi_proxy_route(
     let native_digest = sha256_hex(session_id.as_bytes());
     let now_ms = system_clock_ms();
 
-    let base_url = format!(
-        "http://127.0.0.1:{}/a/{}/pi",
-        ready.model_port, route_token
-    );
+    let base_url = format!("http://127.0.0.1:{}/a/{}/pi", ready.model_port, route_token);
     let source_dir = resolve_source_pi_agent_dir();
     write_pi_proxy_agent_dir(source_dir.as_deref(), &agent_dir, &base_url)?;
     let account_ref =
@@ -746,7 +739,10 @@ pub async fn prepare_pi_proxy_route(
         agent_dir: agent_dir.clone(),
     };
     save_route_record(&record_path, &record)?;
-    state.record_session_proxy_slot(&nexus_contracts::SessionId(session_id.to_owned()), proxy_slot);
+    state.record_session_proxy_slot(
+        &nexus_contracts::SessionId(session_id.to_owned()),
+        proxy_slot,
+    );
 
     let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
 
@@ -884,10 +880,7 @@ async fn rebind_pi_route_inner(
     record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
-    if let Some(witness_id) = reply
-        .get("firstRequestWitnessId")
-        .and_then(|v| v.as_str())
-    {
+    if let Some(witness_id) = reply.get("firstRequestWitnessId").and_then(|v| v.as_str()) {
         record.first_request_witness_id = Some(witness_id.to_owned());
     }
     save_route_record(&record_path, &record)?;
@@ -940,7 +933,10 @@ mod tests {
             written["providers"]["openai-codex"]["baseUrl"],
             "http://127.0.0.1:41999/a/aaaa/pi/openai-codex"
         );
-        assert_eq!(std::fs::read_to_string(src.join("models.json")).unwrap(), orig);
+        assert_eq!(
+            std::fs::read_to_string(src.join("models.json")).unwrap(),
+            orig
+        );
         // SAFE-IGNORE: test scratch cleanup before/after tempdir assertions.
         let _ = std::fs::remove_dir_all(&tmp);
     }

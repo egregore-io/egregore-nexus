@@ -300,7 +300,8 @@ async fn connect_generation_advances_even_with_zero_subscribers() {
 }
 
 #[tokio::test]
-async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpressure_in_optional_mode() {
+async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpressure_in_optional_mode(
+) {
     let bridge = GatewayHookBridge::new(1);
     let port = GatewayMessageHookPort::new(
         Some(bridge.clone()),
@@ -344,7 +345,10 @@ async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpre
     .await
     .unwrap();
     let bp_err = port.before_send(sample("he_fc_bp")).await.unwrap_err();
-    assert_eq!(bp_err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
+    assert_eq!(
+        bp_err.code,
+        nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE
+    );
     let _ = first_task.await.unwrap();
     while incoming.try_recv().is_ok() {}
 
@@ -361,7 +365,10 @@ async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpre
     let _disc_frame = incoming.recv().await.expect("disconnect request");
     drop(provider);
     let disc_err = disc_task.await.unwrap().unwrap_err();
-    assert_eq!(disc_err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
+    assert_eq!(
+        disc_err.code,
+        nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE
+    );
 }
 
 #[tokio::test]

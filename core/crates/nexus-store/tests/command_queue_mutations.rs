@@ -186,7 +186,11 @@ async fn exact_redirect_requires_matching_immutable_original_selector() {
             .unwrap();
         assert_eq!(
             outcome.status,
-            if selector == Some("s_osprey") { 200 } else { 409 },
+            if selector == Some("s_osprey") {
+                200
+            } else {
+                409
+            },
             "{selector:?}: {outcome:?}"
         );
         let row = CommandIntents::new(&store)
@@ -274,7 +278,12 @@ async fn exact_mutation_reads_runtime_only_after_waiting_for_identity_transactio
         .begin_identity_write_txn("test_rebind_before_mutation_lock")
         .await
         .unwrap();
-    let request = exact_mutation(CommandQueueAction::Cancel, "mut_wait", "cmd_wait", "s_osprey");
+    let request = exact_mutation(
+        CommandQueueAction::Cancel,
+        "mut_wait",
+        "cmd_wait",
+        "s_osprey",
+    );
     let queue = CommandQueue::new(&store);
     let mut mutation = Box::pin(queue.mutate("metadata", &request, 4));
     // Embedded reads complete synchronously. Poll through them to the held write

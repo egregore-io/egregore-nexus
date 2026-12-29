@@ -253,11 +253,8 @@ async fn opencode_plugin_bridge_records_body_free_lifecycle_events_and_skips_tex
 
     // Turn 1: full lifecycle (bind -> accepted -> streaming deltas skipped -> tool_call -> turn_end -> complete).
     let input = bridge.input();
-    let turn1_handle = tokio::spawn(async move {
-        input
-            .send_turn("SECRET_OPENCODE_PROMPT_SENTINEL_111")
-            .await
-    });
+    let turn1_handle =
+        tokio::spawn(async move { input.send_turn("SECRET_OPENCODE_PROMPT_SENTINEL_111").await });
     let (status, turn1) = opencode_http_json(&bridge, "GET", "/turn/next", None).await;
     assert_eq!(status, 200);
     let turn1_id = turn1["id"].as_str().expect("turn1 id").to_string();
@@ -359,11 +356,8 @@ async fn opencode_plugin_bridge_records_body_free_lifecycle_events_and_skips_tex
 
     // Turn 2: error path records `turn.error` with zero error/provider bodies.
     let input2 = bridge.input();
-    let turn2_handle = tokio::spawn(async move {
-        input2
-            .send_turn("SECRET_OPENCODE_PROMPT_ERR_700")
-            .await
-    });
+    let turn2_handle =
+        tokio::spawn(async move { input2.send_turn("SECRET_OPENCODE_PROMPT_ERR_700").await });
     let (status, turn2) = opencode_http_json(&bridge, "GET", "/turn/next", None).await;
     assert_eq!(status, 200);
     let turn2_id = turn2["id"].as_str().expect("turn2 id").to_string();
@@ -487,11 +481,13 @@ async fn opencode_plugin_bridge_never_stalls_on_failing_or_hung_hook_record_port
         "hung append_record future must be dropped on timeout"
     );
     assert!(
-        sink.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|ev| matches!(ev, WsEvent::AgentUpdate { kind: AgentUpdateKind::ToolCall, .. })),
+        sink.events.lock().unwrap().iter().any(|ev| matches!(
+            ev,
+            WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::ToolCall,
+                ..
+            }
+        )),
         "EventSink must still receive the live tool_call update after bounded hook timeout"
     );
 
@@ -592,10 +588,7 @@ impl nexus_contracts::model_report::ModelObservationSink for TestHermesModelCapt
         self.closed.store(true, Ordering::SeqCst);
     }
 
-    fn observe_telemetry(
-        &self,
-        update: nexus_contracts::telemetry::NativeTelemetryUpdate,
-    ) -> bool {
+    fn observe_telemetry(&self, update: nexus_contracts::telemetry::NativeTelemetryUpdate) -> bool {
         !self.closed.load(Ordering::SeqCst)
             && self.root.lock().unwrap().as_deref() == Some(update.native_session_id())
     }
@@ -638,7 +631,12 @@ async fn hermes_gateway_bridge_records_body_free_lifecycle_events_and_skips_text
         .unwrap();
     let mut reader = BufReader::new(plugin.try_clone().unwrap());
 
-    writeln!(plugin, "{}", json!({"t": "subscribe", "token": "hermes-tok"})).unwrap();
+    writeln!(
+        plugin,
+        "{}",
+        json!({"t": "subscribe", "token": "hermes-tok"})
+    )
+    .unwrap();
     writeln!(
         plugin,
         "{}",
@@ -882,12 +880,15 @@ async fn hermes_gateway_bridge_never_stalls_on_hung_hook_record_port() {
 
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let received = sink
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|ev| matches!(ev, WsEvent::AgentUpdate { kind: AgentUpdateKind::ToolCall, .. }));
+            let received = sink.events.lock().unwrap().iter().any(|ev| {
+                matches!(
+                    ev,
+                    WsEvent::AgentUpdate {
+                        kind: AgentUpdateKind::ToolCall,
+                        ..
+                    }
+                )
+            });
             if received && hung_port.dropped.load(Ordering::SeqCst) {
                 return;
             }
@@ -997,7 +998,11 @@ async fn hermes_model_source_gates_lifecycle_audit_on_admitted_authority() {
         "agent:start",
         "root_1"
     ));
-    assert!(no_cap_bridge.drain_hook_records(Duration::from_secs(1)).await);
+    assert!(
+        no_cap_bridge
+            .drain_hook_records(Duration::from_secs(1))
+            .await
+    );
     assert!(
         no_cap_port.snapshot().is_empty(),
         "rejected model_source on unobserved bridge must emit zero lifecycle audit records"
@@ -1049,11 +1054,7 @@ async fn hermes_model_source_gates_lifecycle_audit_on_admitted_authority() {
     ));
     assert!(obs_bridge.drain_hook_records(Duration::from_secs(1)).await);
 
-    let events: Vec<String> = obs_port
-        .snapshot()
-        .into_iter()
-        .map(|r| r.event)
-        .collect();
+    let events: Vec<String> = obs_port.snapshot().into_iter().map(|r| r.event).collect();
     assert_eq!(
         events,
         vec!["gateway.subscribed".to_string(), "agent:start".to_string()],
@@ -1089,7 +1090,11 @@ async fn hermes_model_source_gates_lifecycle_audit_on_admitted_authority() {
         "agent:end",
         "foreign_root_999"
     ));
-    assert!(foreign_bridge.drain_hook_records(Duration::from_secs(1)).await);
+    assert!(
+        foreign_bridge
+            .drain_hook_records(Duration::from_secs(1))
+            .await
+    );
     let foreign_events: Vec<String> = foreign_port
         .snapshot()
         .into_iter()

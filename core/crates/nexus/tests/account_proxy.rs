@@ -34,9 +34,7 @@ fn make_signed(
 }
 
 fn find_env<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env.iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+    env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
 #[tokio::test]
@@ -68,17 +66,34 @@ async fn account_and_agent_proxy_override_precedence_and_loopback_no_proxy() {
             status: AccountBindingStatus::Active,
         },
     );
-    repo.sync("agt_proxy", "accounts", &signed, &resolved, &pk, tmp.path(), 1000)
-        .await
-        .unwrap();
+    repo.sync(
+        "agt_proxy",
+        "accounts",
+        &signed,
+        &resolved,
+        &pk,
+        tmp.path(),
+        1000,
+    )
+    .await
+    .unwrap();
 
     // 1. Account proxy applies by default and preserves loopback NO_PROXY.
     let r1 = resolve_launch_account_binding(&store, tmp.path(), "agt_proxy", "claude")
         .await
         .unwrap();
-    assert_eq!(find_env(&r1.env_overrides, "HTTPS_PROXY"), Some("http://10.0.0.10:8080"));
-    assert_eq!(find_env(&r1.env_overrides, "HTTP_PROXY"), Some("http://10.0.0.10:8080"));
-    assert_eq!(find_env(&r1.env_overrides, "ALL_PROXY"), Some("http://10.0.0.10:8080"));
+    assert_eq!(
+        find_env(&r1.env_overrides, "HTTPS_PROXY"),
+        Some("http://10.0.0.10:8080")
+    );
+    assert_eq!(
+        find_env(&r1.env_overrides, "HTTP_PROXY"),
+        Some("http://10.0.0.10:8080")
+    );
+    assert_eq!(
+        find_env(&r1.env_overrides, "ALL_PROXY"),
+        Some("http://10.0.0.10:8080")
+    );
     let no_proxy = find_env(&r1.env_overrides, "NO_PROXY").unwrap();
     assert!(no_proxy.contains("127.0.0.1"));
     assert!(no_proxy.contains("localhost"));
@@ -91,7 +106,10 @@ async fn account_and_agent_proxy_override_precedence_and_loopback_no_proxy() {
     let r2 = resolve_launch_account_binding(&store, tmp.path(), "agt_proxy", "claude")
         .await
         .unwrap();
-    assert_eq!(find_env(&r2.env_overrides, "HTTPS_PROXY"), Some("socks5://127.0.0.1:1080"));
+    assert_eq!(
+        find_env(&r2.env_overrides, "HTTPS_PROXY"),
+        Some("socks5://127.0.0.1:1080")
+    );
 
     // 3. Clearing agent override falls back to account proxy; updating account proxy updates launch.
     repo.set_agent_proxy_override("agt_proxy", None, 1002)
@@ -103,7 +121,10 @@ async fn account_and_agent_proxy_override_precedence_and_loopback_no_proxy() {
     let r3 = resolve_launch_account_binding(&store, tmp.path(), "agt_proxy", "claude")
         .await
         .unwrap();
-    assert_eq!(find_env(&r3.env_overrides, "HTTPS_PROXY"), Some("https://proxy.corp:8443"));
+    assert_eq!(
+        find_env(&r3.env_overrides, "HTTPS_PROXY"),
+        Some("https://proxy.corp:8443")
+    );
 
     // 4. Clearing account proxy removes proxy env vars.
     repo.set_account_proxy("acc_PROXY01", None, 1004)

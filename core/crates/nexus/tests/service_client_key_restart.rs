@@ -22,11 +22,15 @@ async fn service_agent_client_key_survives_daemon_restart_and_respects_clear() {
             .await
             .expect("boot 1 daemon store");
         let store = Arc::new(daemon.compatibility_store());
-        let state = AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
-        tokio::time::timeout(Duration::from_secs(2), state.wait_for_runtime_identity_ready())
-            .await
-            .expect("boot 1 ready timeout")
-            .expect("boot 1 ready");
+        let state =
+            AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for_runtime_identity_ready(),
+        )
+        .await
+        .expect("boot 1 ready timeout")
+        .expect("boot 1 ready");
 
         let resp = state
             .identity
@@ -49,10 +53,7 @@ async fn service_agent_client_key_survives_daemon_restart_and_respects_clear() {
             .expect("register service agent");
 
         registered_session_id = resp.session_id.clone();
-        registered_agent_id = resp
-            .agent_id
-            .expect("durable agent id assigned")
-            .0;
+        registered_agent_id = resp.agent_id.expect("durable agent id assigned").0;
 
         // Verify durable continuity capsule was persisted in identity_sessions.
         let capsule = IdentitySessions::new(&store)
@@ -78,11 +79,15 @@ async fn service_agent_client_key_survives_daemon_restart_and_respects_clear() {
             .await
             .expect("boot 2 daemon store");
         let store = Arc::new(daemon.compatibility_store());
-        let state = AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
-        tokio::time::timeout(Duration::from_secs(2), state.wait_for_runtime_identity_ready())
-            .await
-            .expect("boot 2 ready timeout")
-            .expect("boot 2 ready");
+        let state =
+            AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for_runtime_identity_ready(),
+        )
+        .await
+        .expect("boot 2 ready timeout")
+        .expect("boot 2 ready");
 
         let restored = Sessions::new(&store)
             .find_by_client_key_any_project(client_key)
@@ -90,7 +95,10 @@ async fn service_agent_client_key_survives_daemon_restart_and_respects_clear() {
             .expect("lookup by client_key")
             .expect("service agent client_key must resolve immediately after daemon restart");
         assert_eq!(restored.session_id, registered_session_id);
-        assert_eq!(restored.agent_id.as_deref(), Some(registered_agent_id.as_str()));
+        assert_eq!(
+            restored.agent_id.as_deref(),
+            Some(registered_agent_id.as_str())
+        );
         assert_eq!(restored.name.as_deref(), Some("box-outbox"));
         assert_eq!(restored.agent.as_deref(), Some("other"));
         assert_eq!(restored.transport, None);
@@ -112,11 +120,15 @@ async fn service_agent_client_key_survives_daemon_restart_and_respects_clear() {
             .await
             .expect("boot 3 daemon store");
         let store = Arc::new(daemon.compatibility_store());
-        let state = AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
-        tokio::time::timeout(Duration::from_secs(2), state.wait_for_runtime_identity_ready())
-            .await
-            .expect("boot 3 ready timeout")
-            .expect("boot 3 ready");
+        let state =
+            AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new());
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.wait_for_runtime_identity_ready(),
+        )
+        .await
+        .expect("boot 3 ready timeout")
+        .expect("boot 3 ready");
 
         assert!(
             Sessions::new(&store)

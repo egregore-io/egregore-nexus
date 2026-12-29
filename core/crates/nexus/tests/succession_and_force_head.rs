@@ -199,8 +199,7 @@ async fn setup_state() -> (tempfile::TempDir, AppState) {
     store.migrate().await.unwrap();
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
-    let state = AppState::wire(Arc::new(store), &cfg)
-        .with_nexus_home(dir.path().to_string_lossy());
+    let state = AppState::wire(Arc::new(store), &cfg).with_nexus_home(dir.path().to_string_lossy());
     (dir, state)
 }
 
@@ -297,7 +296,10 @@ async fn cas_succession_log_only_vs_enforced_and_concurrent_race() {
         )
         .await
         .expect_err("stale CAS expected_prev_mint_id must fail");
-    assert!(matches!(stale_err, NexusError::Conflict(_)), "{stale_err:?}");
+    assert!(
+        matches!(stale_err, NexusError::Conflict(_)),
+        "{stale_err:?}"
+    );
 
     // 4. Concurrent CAS race on `r2.mint.mint_id`: exactly ONE wins, ONE gets Conflict!
     let expected = r2.mint.mint_id.clone();
@@ -411,7 +413,11 @@ async fn lens_only_force_head_auth_crypto_and_tamper_detection() {
         let resp = daemon_ipc::handle_request(
             &state,
             TEST_IPC_TOKEN,
-            ipc_query("local.mint.force_head", valid_params.clone(), forbidden_caller),
+            ipc_query(
+                "local.mint.force_head",
+                valid_params.clone(),
+                forbidden_caller,
+            ),
         )
         .await;
         assert_eq!(
@@ -454,7 +460,11 @@ async fn lens_only_force_head_auth_crypto_and_tamper_detection() {
         ),
     )
     .await;
-    assert!(ok_resp.error.is_none(), "force_head failed: {:?}", ok_resp.error);
+    assert!(
+        ok_resp.error.is_none(),
+        "force_head failed: {:?}",
+        ok_resp.error
+    );
     let result = ok_resp.result.unwrap();
     assert_eq!(result["enforced"], json!(false));
     assert_eq!(result["mint"]["reason"], json!("operator_force"));

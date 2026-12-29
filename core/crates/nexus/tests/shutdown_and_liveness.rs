@@ -607,11 +607,23 @@ async fn wire_pty_periodic_health_reports_without_killing_the_native_owner() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        let presence = Sessions::new(&store).find_by_session_id(&sid).await.unwrap().and_then(|r| r.presence);
-        assert!(sup.transport().is_bound(&sid), "health reporting must retain the exact live binding");
+        let presence = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .and_then(|r| r.presence);
+        assert!(
+            sup.transport().is_bound(&sid),
+            "health reporting must retain the exact live binding"
+        );
         assert_eq!(sup.transport().is_harness_alive(&sid), Some(true));
-        if presence.as_deref() == Some("not_responding") { break; }
-        assert!(tokio::time::Instant::now() < deadline, "periodic native health was not reported");
+        if presence.as_deref() == Some("not_responding") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "periodic native health was not reported"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;

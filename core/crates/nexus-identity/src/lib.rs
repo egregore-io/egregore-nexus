@@ -12,9 +12,9 @@
 //! - **Tiers** ([`tier`]): [`tier::tier_guard`] — `Unauthorized` when `caller.tier < required`.
 //! - **Service** ([`service`]): the [`service::Identity`] wiring all of the above into the port.
 
+pub mod agent_access;
 mod binding;
 mod error;
-pub mod agent_access;
 pub mod permissions;
 pub mod presence;
 pub mod registry;

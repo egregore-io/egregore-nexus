@@ -16,12 +16,9 @@ async fn daemon_acp_host_capture_does_not_deadlock_on_agy_claude_or_codex() {
         .unwrap();
     let store = Arc::new(daemon.compatibility_store());
     let broker = HookDecisionBroker::open(dir.path()).unwrap();
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &Config::default(),
-        AdapterRegistry::new(),
-    )
-    .with_hook_decisions(broker);
+    let state =
+        AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new())
+            .with_hook_decisions(broker);
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     for harness_name in ["agy", "claude", "codex"] {
@@ -50,9 +47,7 @@ async fn daemon_acp_host_capture_does_not_deadlock_on_agy_claude_or_codex() {
             state.capture_acp_host_for_test(&registered.session_id),
         )
         .await
-        .unwrap_or_else(|_| {
-            panic!("DaemonAcpHost::capture deadlocked for harness={harness_name}")
-        })
+        .unwrap_or_else(|_| panic!("DaemonAcpHost::capture deadlocked for harness={harness_name}"))
         .unwrap_or_else(|err| {
             panic!("DaemonAcpHost::capture failed for harness={harness_name}: {err:?}")
         })
@@ -71,12 +66,9 @@ async fn daemon_acp_host_capture_does_not_starve_concurrent_identity_write() {
         .unwrap();
     let store = Arc::new(daemon.compatibility_store());
     let broker = HookDecisionBroker::open(dir.path()).unwrap();
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &Config::default(),
-        AdapterRegistry::new(),
-    )
-    .with_hook_decisions(broker);
+    let state =
+        AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new())
+            .with_hook_decisions(broker);
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let registered = state

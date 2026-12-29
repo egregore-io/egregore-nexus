@@ -622,56 +622,32 @@ async fn query_local_message_rows(
     let q_has = q_aid.is_some() || !q_keys.is_empty();
     match (p_has, q_has) {
         (true, true) => {
-            let p_from = push_actor_side_expr(
-                &mut args,
-                "from_name",
-                "from_agent_id",
-                p_aid,
-                &p_keys,
-            )
-            .expect("p_has");
-            let q_to =
-                push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
-                    .expect("q_has");
-            let q_from = push_actor_side_expr(
-                &mut args,
-                "from_name",
-                "from_agent_id",
-                q_aid,
-                &q_keys,
-            )
-            .expect("q_has");
-            let p_to =
-                push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+            let p_from =
+                push_actor_side_expr(&mut args, "from_name", "from_agent_id", p_aid, &p_keys)
                     .expect("p_has");
+            let q_to = push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
+                .expect("q_has");
+            let q_from =
+                push_actor_side_expr(&mut args, "from_name", "from_agent_id", q_aid, &q_keys)
+                    .expect("q_has");
+            let p_to = push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+                .expect("p_has");
             clauses.push(format!("(({p_from} AND {q_to}) OR ({q_from} AND {p_to}))"));
         }
         (true, false) => {
-            let p_from = push_actor_side_expr(
-                &mut args,
-                "from_name",
-                "from_agent_id",
-                p_aid,
-                &p_keys,
-            )
-            .expect("p_has");
-            let p_to =
-                push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+            let p_from =
+                push_actor_side_expr(&mut args, "from_name", "from_agent_id", p_aid, &p_keys)
                     .expect("p_has");
+            let p_to = push_actor_side_expr(&mut args, "to_name", "to_agent_id", p_aid, &p_keys)
+                .expect("p_has");
             clauses.push(format!("({p_from} OR {p_to})"));
         }
         (false, true) => {
-            let q_from = push_actor_side_expr(
-                &mut args,
-                "from_name",
-                "from_agent_id",
-                q_aid,
-                &q_keys,
-            )
-            .expect("q_has");
-            let q_to =
-                push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
+            let q_from =
+                push_actor_side_expr(&mut args, "from_name", "from_agent_id", q_aid, &q_keys)
                     .expect("q_has");
+            let q_to = push_actor_side_expr(&mut args, "to_name", "to_agent_id", q_aid, &q_keys)
+                .expect("q_has");
             clauses.push(format!("({q_from} OR {q_to})"));
         }
         (false, false) => {}
@@ -689,17 +665,11 @@ async fn query_local_message_rows(
     if query.exclude_dms {
         clauses.push("kind != 'dm'".to_string());
     } else if vis_aid.is_some() || !vis_keys.is_empty() {
-        let v_from = push_actor_side_expr(
-            &mut args,
-            "from_name",
-            "from_agent_id",
-            vis_aid,
-            &vis_keys,
-        )
-        .expect("vis_has");
-        let v_to =
-            push_actor_side_expr(&mut args, "to_name", "to_agent_id", vis_aid, &vis_keys)
+        let v_from =
+            push_actor_side_expr(&mut args, "from_name", "from_agent_id", vis_aid, &vis_keys)
                 .expect("vis_has");
+        let v_to = push_actor_side_expr(&mut args, "to_name", "to_agent_id", vis_aid, &vis_keys)
+            .expect("vis_has");
         clauses.push(format!(
             "(kind NOT IN ('dm', 'notification') OR {v_from} OR {v_to})"
         ));

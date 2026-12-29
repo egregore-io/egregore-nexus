@@ -847,7 +847,9 @@ pub trait Adapter: Send + Sync {
         &self,
         prompt: String,
         accepted_event: Option<StreamEvent>,
-        on_turn_owned: Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
+        on_turn_owned: Box<
+            dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+        >,
     ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
         on_turn_owned(None);
         let res = if accepted_event.is_some() {

@@ -173,12 +173,7 @@ impl SessionKeyProofRegistry {
     /// Record the spawned OS root PID and kernel start-time ticks for `session_id` to defeat PID
     /// reuse in `handle_binding`. Stored independently of whether an ephemeral key was minted so
     /// PID-reuse protection always applies.
-    pub fn record_root_process(
-        &self,
-        session_id: &str,
-        root_pid: u32,
-        start_ticks: Option<u64>,
-    ) {
+    pub fn record_root_process(&self, session_id: &str, root_pid: u32, start_ticks: Option<u64>) {
         let mut guard = self
             .root_processes
             .write()
@@ -220,13 +215,19 @@ impl SessionKeyProofRegistry {
 
     /// Look up the recorded root OS process (`pid` + `start_ticks`) for `session_id`.
     pub fn root_process(&self, session_id: &str) -> Option<(u32, Option<u64>)> {
-        let guard = self.root_processes.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .root_processes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         guard.get(session_id).copied()
     }
 
     /// Look up the recorded kernel start ticks for `(session_id, root_pid)`.
     pub fn root_start_ticks(&self, session_id: &str, root_pid: u32) -> Option<u64> {
-        let guard = self.root_processes.read().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .root_processes
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let (recorded_pid, start_ticks) = guard.get(session_id)?;
         if *recorded_pid == root_pid {
             *start_ticks
@@ -407,8 +408,8 @@ impl SessionKeyProofRegistry {
         if (now_ms.saturating_sub(proof.ts_ms)).abs() > PROOF_FRESHNESS_WINDOW_MS {
             return Err(HandleBindingDenied::KeyProofExpired);
         }
-        let sig_bytes = decode_base64url_nopad(&proof.signature)
-            .ok_or(HandleBindingDenied::KeyProofInvalid)?;
+        let sig_bytes =
+            decode_base64url_nopad(&proof.signature).ok_or(HandleBindingDenied::KeyProofInvalid)?;
         let sig_arr: [u8; 64] = sig_bytes
             .try_into()
             .map_err(|_| HandleBindingDenied::KeyProofInvalid)?;
@@ -488,7 +489,13 @@ pub fn sign_from_env(
     if path.is_empty() {
         return None;
     }
-    sign_from_key_file(Path::new(&path), request_id, daemon_boot_id, client_key, ts_ms)
+    sign_from_key_file(
+        Path::new(&path),
+        request_id,
+        daemon_boot_id,
+        client_key,
+        ts_ms,
+    )
 }
 
 fn build_signing_payload(

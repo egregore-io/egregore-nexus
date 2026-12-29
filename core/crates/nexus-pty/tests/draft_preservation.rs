@@ -842,7 +842,8 @@ fn agy_running_task_row_and_divider_keeps_hint_empty_and_draft_intact() {
     let cols = 120u16;
     let rows = 40u16;
     let rule = format!("{border}{}\x1b[m", "─".repeat(cols as usize));
-    let footer = format!("{muted}? for shortcuts   auto · Gemini 4 Neon · high   1 task(s) · /tasks\x1b[m");
+    let footer =
+        format!("{muted}? for shortcuts   auto · Gemini 4 Neon · high   1 task(s) · /tasks\x1b[m");
     let one_row_tray = "  ● [15:38:27] flock -x /tmp/work.lock cargo test ... running";
     let two_row_tray = format!(
         "{one_row_tray}\r\n  ● [15:39:02] cargo test -p nexus-pty --test draft_preservation ... running"
@@ -1299,7 +1300,10 @@ fn composer_ink_for_paste_preserves_owned_multiline_residuals() {
             "esc to cancel\n? for shortcuts",
             "esc to cancel\nplease preserve\n? for shortcuts",
         ),
-        ("esc to cancel", "esc to cancel: explain the cancellation path"),
+        (
+            "esc to cancel",
+            "esc to cancel: explain the cancellation path",
+        ),
         ("esc to interrupt", "esc to interrupt\nplease preserve\n"),
         (auto_hint, &auto_multiline),
     ];
@@ -1408,14 +1412,18 @@ fn claude_dim_contextual_suggestion_is_empty_without_clobbering_real_draft() {
     let rule = "─".repeat(80);
     let bypass_footer = "⏵⏵ bypass permissions on (shift+tab to cycle)";
     let shortcuts_footer = "? for shortcuts";
-    let statusline_and_footer = "Opus 5.5 · 14% ctx\r\n⏵⏵ bypass permissions on (shift+tab to cycle)";
+    let statusline_and_footer =
+        "Opus 5.5 · 14% ctx\r\n⏵⏵ bypass permissions on (shift+tab to cycle)";
 
     // 1. Unfocused Claude Code contextual dim prompt suggestion (SGR 2) with Claude footer chrome
     //    must classify as Empty / ComposerInk::Empty so /compact and bus delivery proceed without stalling.
     for (suggestion, footer) in [
         ("check prism's review and package T-1087", bypass_footer),
         ("yes, go ahead and commit the hotfix", shortcuts_footer),
-        ("now run the targeted regression tests   ↵ send", statusline_and_footer),
+        (
+            "now run the targeted regression tests   ↵ send",
+            statusline_and_footer,
+        ),
     ] {
         let frame = format!(
             "\x1b[2J\x1b[Hprevious turn finished\r\n{rule}\r\n❯ \x1b[2m{suggestion}\x1b[22m\r\n{rule}\r\n{footer}\r\n"
@@ -1554,9 +1562,8 @@ fn claude_dim_contextual_suggestion_is_empty_without_clobbering_real_draft() {
         ComposerDraftState::Uncertain(_)
     ));
 
-    let bare_no_footer_dim = format!(
-        "\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[2mleftover dim text\x1b[22m\r\n{rule}\r\n"
-    );
+    let bare_no_footer_dim =
+        format!("\x1b[2J\x1b[Hdone\r\n{rule}\r\n❯ \x1b[2mleftover dim text\x1b[22m\r\n{rule}\r\n");
     let (bf_full, bf_filtered) = nexus_pty::screen_model::captured_draft_panes(
         bare_no_footer_dim.as_bytes(),
         80,

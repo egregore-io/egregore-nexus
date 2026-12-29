@@ -316,8 +316,7 @@ fn raw_pty_recovers_output_coherence_after_resize_when_edit_dialog_replaces_comp
     // Wait for lag invalidation to drop coherence and enter Phase 1 (nudge width 79).
     assert!(
         wait_until(Duration::from_secs(2), || {
-            !model.input_screen_available()
-                && backend.resizes.lock().unwrap().contains(&(79, 24))
+            !model.input_screen_available() && backend.resizes.lock().unwrap().contains(&(79, 24))
         }),
         "expected lag to enter Phase 1 recovery"
     );

@@ -138,11 +138,10 @@ pub async fn handle_agents_roster(
         .await
         .unwrap_or_default();
     let subagents_registry = state.subagents.clone();
-    let subagents_by_runtime = tokio::task::spawn_blocking(move || {
-        subagents_registry.snapshot_all(&runtime_roots)
-    })
-    .await
-    .unwrap_or_default();
+    let subagents_by_runtime =
+        tokio::task::spawn_blocking(move || subagents_registry.snapshot_all(&runtime_roots))
+            .await
+            .unwrap_or_default();
     let supervision_by_owner = state
         .identity_admin
         .supervision_snapshot()
@@ -238,10 +237,9 @@ pub async fn handle_agents_roster(
             if let Some(sid) = session_id.as_deref() {
                 let (_, open_turn, _) = state.core_events.open_turn_snapshot_for_session(sid);
                 match open_turn {
-                    Some(ot) if ot.get("ended").and_then(Value::as_bool) != Some(true) => (
-                        true,
-                        ot.get("startedAt").and_then(Value::as_i64),
-                    ),
+                    Some(ot) if ot.get("ended").and_then(Value::as_bool) != Some(true) => {
+                        (true, ot.get("startedAt").and_then(Value::as_i64))
+                    }
                     _ => (false, None),
                 }
             } else {
@@ -296,10 +294,8 @@ pub async fn handle_agents_roster(
             row.metadata_json.as_deref(),
             &["computerName", "nodeName", "node"],
         );
-        let remote_name = extract_metadata_string(
-            row.metadata_json.as_deref(),
-            &["remoteName", "remote_name"],
-        );
+        let remote_name =
+            extract_metadata_string(row.metadata_json.as_deref(), &["remoteName", "remote_name"]);
         let computer = if computer_name.is_some() {
             "linked"
         } else {
@@ -339,7 +335,9 @@ pub async fn handle_agents_roster(
             .unwrap_or((None, None, None, None));
         let login_allowed = is_active && presence != "offline";
         let account_login_handle = if login_allowed {
-            latest_rt.as_ref().and_then(|rt| rt.account_login_handle.clone())
+            latest_rt
+                .as_ref()
+                .and_then(|rt| rt.account_login_handle.clone())
         } else {
             None
         };
@@ -387,7 +385,9 @@ pub async fn handle_agents_roster(
         entry.insert("stopReason".into(), Value::Null);
         entry.insert(
             "incarnation".into(),
-            json!(session_id.as_ref().map(|id| json!({ "id": id, "startedAt": started_at }))),
+            json!(session_id
+                .as_ref()
+                .map(|id| json!({ "id": id, "startedAt": started_at }))),
         );
         entry.insert("incarnationRevision".into(), json!(incarnation_revision));
         entry.insert("backgroundTasks".into(), json!(background_tasks));
@@ -456,7 +456,12 @@ pub async fn handle_session_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT_TURNS)
         .clamp(1, MAX_HISTORY_LIMIT_TURNS);
 
-    let before_cursor = match req.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let before_cursor = match req
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_history_cursor(raw).ok_or_else(|| RpcError {
             code: nexus_contracts::codes::INVALID_PARAMS,
             message: "invalid session.history before cursor".to_string(),
@@ -467,8 +472,9 @@ pub async fn handle_session_history(
 
     // Capture livePosition + openTurn BEFORE reading SQLite / PACT so live events emitted
     // concurrently carry liveSeq > livePosition.liveSeq and never slip through a hole.
-    let ((boot_id, live_seq), open_turn, open_steps) =
-        state.core_events.open_turn_snapshot_for_session(&session_id);
+    let ((boot_id, live_seq), open_turn, open_steps) = state
+        .core_events
+        .open_turn_snapshot_for_session(&session_id);
 
     let mut finished_main_steps: Vec<u64> = Vec::new();
     let mut unfinished_main_steps: Vec<u64> = open_steps.clone();
@@ -625,10 +631,7 @@ pub async fn handle_session_history(
                     item.client_message_ids
                         .iter()
                         .any(|c| p.client_message_ids.contains(c))
-                        || item
-                            .step_id_keys
-                            .iter()
-                            .any(|k| p.step_id_keys.contains(k))
+                        || item.step_id_keys.iter().any(|k| p.step_id_keys.contains(k))
                         || item
                             .step_num_keys
                             .iter()
@@ -838,20 +841,14 @@ pub async fn handle_session_history_block(
     )?;
 
     if req.block_id.starts_with("pact:") {
-        let cfg = resolve_pact_reader_config(Path::new(state.nexus_home())).ok_or_else(|| {
-            RpcError {
+        let cfg =
+            resolve_pact_reader_config(Path::new(state.nexus_home())).ok_or_else(|| RpcError {
                 code: nexus_contracts::codes::NOT_FOUND,
                 message: "PACT history reader is unavailable".to_string(),
                 data: None,
-            }
-        })?;
-        let full_block = fetch_pact_history_block(
-            &cfg,
-            sid,
-            target_agent_id.as_deref(),
-            &req.block_id,
-        )
-        .await?;
+            })?;
+        let full_block =
+            fetch_pact_history_block(&cfg, sid, target_agent_id.as_deref(), &req.block_id).await?;
         return Ok(json!({
             "sessionId": sid,
             "blockId": req.block_id,
@@ -886,11 +883,14 @@ pub async fn handle_session_history_block(
         })?;
 
     let raw_blocks = parse_content_blocks(&msg.content_json);
-    let raw_block = raw_blocks.into_iter().nth(block_idx).ok_or_else(|| RpcError {
-        code: nexus_contracts::codes::NOT_FOUND,
-        message: format!("history block index out of range: {}", req.block_id),
-        data: None,
-    })?;
+    let raw_block = raw_blocks
+        .into_iter()
+        .nth(block_idx)
+        .ok_or_else(|| RpcError {
+            code: nexus_contracts::codes::NOT_FOUND,
+            message: format!("history block index out of range: {}", req.block_id),
+            data: None,
+        })?;
     let msg_finalized = msg.status != "streaming" && msg.finalized_at.is_some();
     let full_block = normalize_history_block(raw_block, &req.block_id, msg_finalized, false);
 
@@ -901,10 +901,7 @@ pub async fn handle_session_history_block(
     }))
 }
 
-async fn resolve_agent_id_for_session(
-    store: &nexus_store::Store,
-    sid: &str,
-) -> Option<String> {
+async fn resolve_agent_id_for_session(store: &nexus_store::Store, sid: &str) -> Option<String> {
     if let Some(aid) = Sessions::new(store)
         .find_by_session_id(&SessionId(sid.to_string()))
         .await
@@ -985,7 +982,12 @@ async fn resolve_history_target(
     };
 
     let runtimes = AgentRuntimes::new(&state.store);
-    let rt = if let Some(active) = runtimes.active_for_agent(&row.agent_id).await.ok().flatten() {
+    let rt = if let Some(active) = runtimes
+        .active_for_agent(&row.agent_id)
+        .await
+        .ok()
+        .flatten()
+    {
         Some(active)
     } else {
         runtimes
@@ -1108,8 +1110,7 @@ pub fn compute_session_recording_state(
         }
     }
 
-    let agent_proxy_enabled =
-        nexus_store::repos::resolve_agent_proxy_enabled(agent_metadata_json);
+    let agent_proxy_enabled = nexus_store::repos::resolve_agent_proxy_enabled(agent_metadata_json);
     if !agent_proxy_enabled
         || !policy::proxy_enabled_env()
         || harness.is_some_and(policy::harness_explicit_disable)
@@ -1117,9 +1118,10 @@ pub fn compute_session_recording_state(
         return not_recording("proxy_off");
     }
 
-    let configured_slot =
-        ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(agent_metadata_json))
-            .unwrap_or(ProxySlot::Legacy);
+    let configured_slot = ProxySlot::parse(nexus_store::repos::resolve_agent_proxy_choice(
+        agent_metadata_json,
+    ))
+    .unwrap_or(ProxySlot::Legacy);
     let live_slot = if is_active {
         session_id.and_then(|sid| state.session_proxy_slot(&SessionId(sid.to_string())))
     } else {
@@ -1166,7 +1168,11 @@ async fn compute_recording_state_for_history(
     agent_id: Option<&str>,
 ) -> Value {
     let agent_row = match agent_id {
-        Some(aid) => Agents::new(&state.store).find_by_id(aid).await.ok().flatten(),
+        Some(aid) => Agents::new(&state.store)
+            .find_by_id(aid)
+            .await
+            .ok()
+            .flatten(),
         None => None,
     };
     let active_rt = match agent_id {
@@ -1296,11 +1302,7 @@ fn extract_telemetry_account_id(
             };
             cursor = next;
         }
-        if let Some(s) = cursor
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(s) = cursor.as_str().map(str::trim).filter(|s| !s.is_empty()) {
             return Some(s.to_string());
         }
     }
@@ -1309,7 +1311,12 @@ fn extract_telemetry_account_id(
 
 pub(crate) fn extract_model_and_effort_from_value(
     val: &Value,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let pick_model = |slot: &str| -> Option<String> {
         let entry = val.get(slot)?;
         if entry.get("status").and_then(Value::as_str) == Some("observed") {
@@ -1369,7 +1376,12 @@ pub(crate) fn extract_model_and_effort_from_value(
 
 fn extract_model_and_effort(
     report: &nexus_contracts::model_report::RuntimeModelReport,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let Ok(val) = serde_json::to_value(report) else {
         return (None, None, None, None);
     };
@@ -1398,7 +1410,11 @@ async fn load_sql_turns_page(
 ) -> Result<(Vec<SqlTurnItem>, bool), RpcError> {
     let repo = AgentSessionMessages::new(store);
     let (turns, sql_has_more) = repo
-        .turns_page_for_session(&SessionId(session_id.to_string()), before, limit_turns as i64)
+        .turns_page_for_session(
+            &SessionId(session_id.to_string()),
+            before,
+            limit_turns as i64,
+        )
         .await
         .map_err(|e| RpcError {
             code: nexus_contracts::codes::INTERNAL_ERROR,

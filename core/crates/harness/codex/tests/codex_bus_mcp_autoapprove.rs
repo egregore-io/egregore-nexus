@@ -116,13 +116,15 @@ fn codex_headed_overrides_auto_approve_only_nexus_bus_tools() {
     assert_eq!(tools.len(), BUS_TOOLS.len());
 
     // Legacy stdio headed args must also include nexus-bus tool auto-approval.
-    let pty_args = headed_pty_args_with_identity("bravo", "default", "/usr/bin/nexus", "ck", "codex");
+    let pty_args =
+        headed_pty_args_with_identity("bravo", "default", "/usr/bin/nexus", "ck", "codex");
     let pty_joined = pty_args.join(" ");
     assert!(
         pty_joined.contains(r#"dm = { approval_mode = "approve" }"#),
         "headed_pty_args_with_identity must auto-approve nexus-bus tools: {pty_joined}"
     );
-    let cli_args = headed_cli_args_with_identity("bravo", "default", "/usr/bin/nexus", "ck", "codex");
+    let cli_args =
+        headed_cli_args_with_identity("bravo", "default", "/usr/bin/nexus", "ck", "codex");
     let cli_joined = cli_args.join(" ");
     assert!(
         cli_joined.contains(r#"dm = { approval_mode = "approve" }"#),
@@ -140,7 +142,9 @@ fn codex_fallback_hub_entry_and_thread_launch_config_auto_approve_only_nexus_bus
     configured.stdio_names.insert("nexus-bus".into());
     let overrides = codex_mcp_hub_config_overrides_for_config(&sample_hub(), &configured);
     assert!(
-        overrides.iter().any(|o| o == "mcp_servers.nexus-bus.enabled=false"),
+        overrides
+            .iter()
+            .any(|o| o == "mcp_servers.nexus-bus.enabled=false"),
         "legacy stdio nexus-bus must be disabled: {overrides:?}"
     );
     let hub_override = overrides

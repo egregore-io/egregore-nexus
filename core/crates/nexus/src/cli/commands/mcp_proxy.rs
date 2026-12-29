@@ -27,7 +27,9 @@ use nexus_common::{
     is_loopback_http_url, DEFAULT_MCP_HUB_URL, NEXUS_MCP_TOKEN_ENV, NEXUS_MCP_URL_ENV,
 };
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -160,7 +162,9 @@ fn validate_bearer_token(raw: &str) -> Result<String, String> {
         ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err("MCP hub bearer token contains invalid whitespace or control characters".into());
+        return Err(
+            "MCP hub bearer token contains invalid whitespace or control characters".into(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -1108,7 +1112,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ProxyContext<W> {
                 Err(_) if self.inflight_cancel.is_cancelled() => return Ok(()),
                 Err(err) => {
                     if let Some(id) = request_id {
-                        let msg = redact_token(&format!("invalid hub response: {err}"), &self.token);
+                        let msg =
+                            redact_token(&format!("invalid hub response: {err}"), &self.token);
                         let err_resp = json_rpc_error(id, JSONRPC_TRANSPORT_ERROR, &msg);
                         self.write_stdout(&err_resp, framing, write_timeout).await?;
                     }
@@ -1261,9 +1266,9 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ProxyContext<W> {
         if !response_emitted && !self.inflight_cancel.is_cancelled() {
             if let Some(id) = request_id {
                 let msg = redact_token(
-                    stream_err.as_deref().unwrap_or(
-                        "MCP hub closed SSE stream without delivering a response",
-                    ),
+                    stream_err
+                        .as_deref()
+                        .unwrap_or("MCP hub closed SSE stream without delivering a response"),
                     &self.token,
                 );
                 let err_resp = json_rpc_error(id, JSONRPC_TRANSPORT_ERROR, &msg);
@@ -1286,8 +1291,8 @@ impl<W: AsyncWrite + Unpin + Send + 'static> ProxyContext<W> {
             return Ok(false);
         }
         if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
-            let is_matching_response = request_id
-                .is_some_and(|expected_id| matches_jsonrpc_response(&val, expected_id));
+            let is_matching_response =
+                request_id.is_some_and(|expected_id| matches_jsonrpc_response(&val, expected_id));
             redact_json_value(&mut val, &self.token);
             self.write_stdout(&val, framing, write_timeout).await?;
             return Ok(is_matching_response);
@@ -1810,10 +1815,7 @@ enum DirectWriteOutcome {
 /// normal pipelined-write-then-EOF clients with a writable stdout always receive their direct
 /// error reply first. If `stdin` still has buffered bytes ahead of EOF, stay pending so the
 /// bounded write deadline governs return to the reader loop instead of dropping unread frames.
-async fn wait_for_stdin_eof_after_grace<R: AsyncBufRead + Unpin>(
-    stdin: &mut R,
-    grace: Duration,
-) {
+async fn wait_for_stdin_eof_after_grace<R: AsyncBufRead + Unpin>(stdin: &mut R, grace: Duration) {
     tokio::time::sleep(grace).await;
     match stdin.fill_buf().await {
         Ok(buf) if buf.is_empty() => {}
@@ -1963,7 +1965,10 @@ fn extract_error_summary(body: &[u8], token: &str) -> String {
     }
     let raw = if let Ok(val) = serde_json::from_slice::<Value>(trimmed) {
         val.get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(Value::as_str)))
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(Value::as_str))
+            })
             .or_else(|| val.get("message").and_then(Value::as_str))
             .map(str::to_string)
             .unwrap_or_else(|| String::from_utf8_lossy(trimmed).into_owned())

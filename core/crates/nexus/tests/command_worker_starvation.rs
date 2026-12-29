@@ -678,7 +678,13 @@ async fn harness_prompts_for_different_sessions_overlap() {
     .unwrap();
 
     let worker = command_worker::spawn(state.clone());
-    wait_for_status(&state, "cmd_alpha_prompt", "done", Duration::from_millis(800)).await;
+    wait_for_status(
+        &state,
+        "cmd_alpha_prompt",
+        "done",
+        Duration::from_millis(800),
+    )
+    .await;
     wait_for_status(
         &state,
         "cmd_blake_prompt",

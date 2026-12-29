@@ -9,7 +9,10 @@ struct HeadedLaunchEnvGuard {
 impl HeadedLaunchEnvGuard {
     async fn set(dir: &std::path::Path, fake_exe: &std::path::Path) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let lock = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let previous = ["NEXUS_HOME", "NEXUS_AGY_BIN"].map(|key| (key, std::env::var_os(key)));
         std::env::set_var("NEXUS_HOME", dir);
         std::env::set_var("NEXUS_AGY_BIN", fake_exe);
@@ -116,7 +119,11 @@ async fn ipc_requires_local_operator_and_returns_invalid_params_on_bad_payload()
         let get_resp = daemon_ipc::handle_request(
             &state,
             "test-token",
-            ipc_query(caller.clone(), "local.settings.agentMemory.get", serde_json::json!({})),
+            ipc_query(
+                caller.clone(),
+                "local.settings.agentMemory.get",
+                serde_json::json!({}),
+            ),
         )
         .await;
         assert_eq!(
@@ -252,10 +259,18 @@ async fn ipc_persists_atomically_updates_shared_supervisor_and_never_kills_runni
     let set_resp = daemon_ipc::handle_request(
         &state,
         "test-token",
-        ipc_query(Some(local_operator()), "local.settings.agentMemory.set", payload),
+        ipc_query(
+            Some(local_operator()),
+            "local.settings.agentMemory.set",
+            payload,
+        ),
     )
     .await;
-    assert!(set_resp.error.is_none(), "unexpected error: {:?}", set_resp.error);
+    assert!(
+        set_resp.error.is_none(),
+        "unexpected error: {:?}",
+        set_resp.error
+    );
     let saved = set_resp.result.unwrap();
     assert_eq!(saved["global"]["memoryHigh"], "4G");
     assert_eq!(saved["agents"]["a_running"]["env"]["GOMEMLIMIT"], "3000MiB");
@@ -336,7 +351,10 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
             memory_high: Some("3G".to_string()),
             memory_max: Some("5G".to_string()),
             tasks_max: Some(512),
-            env: BTreeMap::from([("NODE_OPTIONS".to_string(), "--max-old-space-size=2048".to_string())]),
+            env: BTreeMap::from([(
+                "NODE_OPTIONS".to_string(),
+                "--max-old-space-size=2048".to_string(),
+            )]),
             ..Default::default()
         },
     );
@@ -358,7 +376,10 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
         .find(|(k, _)| k == "GOMEMLIMIT")
         .map(|(_, v)| v.as_str())
         .unwrap();
-    assert_eq!(parse_go_mem_limit_bytes(emitted_custom_limit).unwrap(), 3_145_728_000);
+    assert_eq!(
+        parse_go_mem_limit_bytes(emitted_custom_limit).unwrap(),
+        3_145_728_000
+    );
     assert!(custom_env.contains(&("GOGC".to_string(), "50".to_string())));
 
     let (_resolved_cwd_none, none_env) = state.agent_launch_ctx(
@@ -370,7 +391,9 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
         "nexus_ck_none",
         Some(cwd.to_string_lossy().into_owned()),
     );
-    assert!(!none_env.iter().any(|(k, _)| k == "GOMEMLIMIT" || k == "GOGC"));
+    assert!(!none_env
+        .iter()
+        .any(|(k, _)| k == "GOMEMLIMIT" || k == "GOGC"));
 
     // Headed agy launch preparation injects default + per-agent env, systemd memory/tasks limits,
     // and mode=none unset_env.
@@ -421,7 +444,10 @@ async fn launch_ctx_and_codex_opts_inject_agy_defaults_and_agent_overrides() {
             .find(|(k, _)| k == "GOMEMLIMIT")
             .map(|(_, v)| v.as_str())
             .unwrap();
-        assert_eq!(parse_go_mem_limit_bytes(headed_emitted).unwrap(), 3_145_728_000);
+        assert_eq!(
+            parse_go_mem_limit_bytes(headed_emitted).unwrap(),
+            3_145_728_000
+        );
         assert!(headed_custom_env.contains(&("GOGC".to_string(), "50".to_string())));
 
         let (headed_none_env, headed_none_limits, headed_none_unset) = sup
@@ -549,9 +575,18 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
 
     // Non-operator rejected on all three per-agent methods
     for (method, params) in [
-        ("local.settings.agentMemory.getAgent", serde_json::json!({ "agentId": "a_agy_agent" })),
-        ("local.settings.agentMemory.setAgent", serde_json::json!({ "agentId": "a_agy_agent", "mode": "none" })),
-        ("local.settings.agentMemory.deleteAgent", serde_json::json!({ "agentId": "a_agy_agent" })),
+        (
+            "local.settings.agentMemory.getAgent",
+            serde_json::json!({ "agentId": "a_agy_agent" }),
+        ),
+        (
+            "local.settings.agentMemory.setAgent",
+            serde_json::json!({ "agentId": "a_agy_agent", "mode": "none" }),
+        ),
+        (
+            "local.settings.agentMemory.deleteAgent",
+            serde_json::json!({ "agentId": "a_agy_agent" }),
+        ),
     ] {
         let resp = daemon_ipc::handle_request(
             &state,
@@ -559,7 +594,10 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
             ipc_query(Some(non_operator_agent()), method, params),
         )
         .await;
-        assert_eq!(resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(codes::UNAUTHORIZED)
+        );
     }
 
     // GET registered agy vs claude agent reflects harness-aware effective limits truthfully
@@ -583,10 +621,8 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
     assert_eq!(agy_get["effective"]["agyGoMemLimit"], "1500MiB");
     assert_eq!(agy_get["effective"]["env"]["GOMEMLIMIT"], "1572864000B");
     assert_eq!(
-        parse_go_mem_limit_bytes(
-            agy_get["effective"]["env"]["GOMEMLIMIT"].as_str().unwrap()
-        )
-        .unwrap(),
+        parse_go_mem_limit_bytes(agy_get["effective"]["env"]["GOMEMLIMIT"].as_str().unwrap())
+            .unwrap(),
         1_572_864_000
     );
     assert_eq!(agy_get["effective"]["env"]["GOGC"], "50");
@@ -625,7 +661,11 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
         ),
     )
     .await;
-    assert!(set_custom.error.is_none(), "unexpected error: {:?}", set_custom.error);
+    assert!(
+        set_custom.error.is_none(),
+        "unexpected error: {:?}",
+        set_custom.error
+    );
     let custom_val = set_custom.result.unwrap();
     assert_eq!(custom_val["effective"]["mode"], "custom");
     assert_eq!(custom_val["effective"]["memoryHigh"], "4G");
@@ -694,7 +734,10 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
             ),
         )
         .await;
-        assert_eq!(resp.error.as_ref().map(|e| e.code), Some(codes::INVALID_PARAMS));
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(codes::INVALID_PARAMS)
+        );
     }
 
     // Valid Go GOMEMLIMIT forms (integer bytes, B, KiB, GiB, i64::MAX) accepted via IPC and
@@ -722,7 +765,11 @@ async fn per_agent_ipc_endpoints_manage_inherit_custom_none_with_harness_aware_e
             ),
         )
         .await;
-        assert!(resp.error.is_none(), "expected {input_limit:?} accepted: {:?}", resp.error);
+        assert!(
+            resp.error.is_none(),
+            "expected {input_limit:?} accepted: {:?}",
+            resp.error
+        );
         let body = resp.result.unwrap();
         assert_eq!(body["override"]["agyGoMemLimit"], input_limit);
         assert_eq!(body["effective"]["agyGoMemLimit"], input_limit);

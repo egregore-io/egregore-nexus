@@ -21,8 +21,8 @@ use nexus_contracts::{AgentUpdateKind, ChildResolution};
 use nexus_harness_codex::app_server::{
     notification_thread_identity, route_notification, spawn_codex_forwarder_scoped,
     spawn_codex_forwarder_with_child_observer, CodexChildEvent, CodexChildObserver,
-    CodexThreadScope, CodexToolObservationSink, LineageResolver, NotificationRoute,
-    ThreadIdentity, ThreadSpawnMeta,
+    CodexThreadScope, CodexToolObservationSink, LineageResolver, NotificationRoute, ThreadIdentity,
+    ThreadSpawnMeta,
 };
 use nexus_harness_codex::CodexTurnTracker;
 use nexus_harness_codex::{AutoApprove, CodexAppServer, CodexAppServerClient, SupervisorOpts};
@@ -927,7 +927,9 @@ impl RecordingChildObserver {
             .lock()
             .unwrap()
             .iter()
-            .filter(|e| matches!(e, CodexChildEvent::Started { thread_id: t, .. } if t == thread_id))
+            .filter(
+                |e| matches!(e, CodexChildEvent::Started { thread_id: t, .. } if t == thread_id),
+            )
             .count()
     }
 
@@ -1151,7 +1153,10 @@ async fn child_observer_held_lineage_lookup_never_blocks_parent_or_speculatively
         .turn_start(MAIN, "parent while held")
         .await
         .expect("parent turn");
-    let got = wait_for(&h.sink, |e| parent_kinds(e).contains(&AgentUpdateKind::TurnEnd)).await;
+    let got = wait_for(&h.sink, |e| {
+        parent_kinds(e).contains(&AgentUpdateKind::TurnEnd)
+    })
+    .await;
     assert_eq!(
         parent_kinds(&got),
         vec![AgentUpdateKind::Text, AgentUpdateKind::TurnEnd],
@@ -1240,7 +1245,10 @@ async fn codex_main_bg_items_clear_on_aborted_failed_and_completed_turns() {
     assert_eq!(observer.bg_live_count(), 0);
 
     // Turn 3: turn/completed without item/completed
-    h.driver.turn_start(MAIN, "finish me").await.expect("turn 3");
+    h.driver
+        .turn_start(MAIN, "finish me")
+        .await
+        .expect("turn 3");
     wait_for(&h.sink, |e| {
         parent_kinds(e)
             .iter()

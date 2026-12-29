@@ -106,9 +106,9 @@ fn validate_denied_mcp_server_entry(entry: &serde_json::Value) -> Result<(), Str
         "serverCommand" => {
             // Claude's own schema accepts any strings as command/argument elements (including
             // empty or whitespace-only arguments); only the array must be non-empty.
-            let valid = value
-                .as_array()
-                .is_some_and(|items| !items.is_empty() && items.iter().all(|item| item.is_string()));
+            let valid = value.as_array().is_some_and(|items| {
+                !items.is_empty() && items.iter().all(|item| item.is_string())
+            });
             if !valid {
                 return Err(
                     "Claude settings deniedMcpServers.serverCommand must be a non-empty array of strings"
@@ -206,7 +206,10 @@ pub(crate) fn apply_mcp_hub_settings(
         .iter()
         .any(|name| matches!(name.as_str(), "playwright" | "playwright-mcp"))
     {
-        if matches!(settings.get("enabledPlugins"), Some(serde_json::Value::Null)) {
+        if matches!(
+            settings.get("enabledPlugins"),
+            Some(serde_json::Value::Null)
+        ) {
             settings.remove("enabledPlugins");
         }
         let plugins = settings
@@ -269,7 +272,9 @@ pub fn headed_cli_args_with_identity(
 fn valid_cli_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
-        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn flag_value_from_tail(args: &[String], flag: &str) -> Option<String> {

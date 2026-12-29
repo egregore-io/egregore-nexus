@@ -46,8 +46,9 @@ const DEFAULT_GATEWAY_ORIGIN: &str = "http://127.0.0.1:4100";
 
 static PACT_READER_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 static PACT_TURN_SAVED_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
-static VERIFIED_BINARY_SHA_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, String)>>> =
-    OnceLock::new();
+static VERIFIED_BINARY_SHA_CACHE: OnceLock<
+    Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, String)>>,
+> = OnceLock::new();
 
 fn reader_semaphore() -> &'static Semaphore {
     PACT_READER_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PACT_READERS))
@@ -694,7 +695,15 @@ async fn query_hook_service_page_on_semaphore(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "SystemRoot"] {
+    for key in [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "SYSTEMROOT",
+        "SystemRoot",
+    ] {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
         }
@@ -745,11 +754,14 @@ async fn query_hook_service_page_on_semaphore(
         })?;
         let mut reader = BufReader::new(stdout);
         let mut resp_line = String::new();
-        reader.read_line(&mut resp_line).await.map_err(|e| RpcError {
-            code: codes::INTERNAL_ERROR,
-            message: format!("failed reading PACT hook-service stdout: {e}"),
-            data: None,
-        })?;
+        reader
+            .read_line(&mut resp_line)
+            .await
+            .map_err(|e| RpcError {
+                code: codes::INTERNAL_ERROR,
+                message: format!("failed reading PACT hook-service stdout: {e}"),
+                data: None,
+            })?;
         let status = child.wait().await.map_err(|e| RpcError {
             code: codes::INTERNAL_ERROR,
             message: format!("failed waiting for PACT hook-service: {e}"),
@@ -917,14 +929,12 @@ async fn query_hook_service_page_adaptive_on_semaphore(
 }
 
 fn extract_hook_document(row: &Value) -> Option<&Value> {
-    row.get("hook")
-        .and_then(|h| h.get("document"))
-        .or_else(|| {
-            row.get("record")
-                .and_then(|r| r.get("payload"))
-                .and_then(|p| p.get("event"))
-                .and_then(|e| e.get("document"))
-        })
+    row.get("hook").and_then(|h| h.get("document")).or_else(|| {
+        row.get("record")
+            .and_then(|r| r.get("payload"))
+            .and_then(|p| p.get("event"))
+            .and_then(|e| e.get("document"))
+    })
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -954,7 +964,10 @@ fn extract_user_input_lineage(row: &Value) -> Option<UserInputLineage> {
     if let Some(one) = non_empty_str(data.get("supersedesClientMessageId")) {
         supersedes.push(one);
     }
-    if let Some(arr) = data.get("supersedesClientMessageIds").and_then(Value::as_array) {
+    if let Some(arr) = data
+        .get("supersedesClientMessageIds")
+        .and_then(Value::as_array)
+    {
         for item in arr {
             if let Some(s) = non_empty_str(Some(item)) {
                 if !supersedes.contains(&s) {
@@ -1070,7 +1083,11 @@ fn row_timestamp_ms(row: &Value, data: &Map<String, Value>) -> i64 {
         .or_else(|| data.get("endedAt"))
         .and_then(Value::as_i64)
         .filter(|&v| v > 0)
-        .or_else(|| row.get("created_at_ms").and_then(Value::as_i64).filter(|&v| v > 0))
+        .or_else(|| {
+            row.get("created_at_ms")
+                .and_then(Value::as_i64)
+                .filter(|&v| v > 0)
+        })
         .or_else(|| {
             row.get("created_at_ns")
                 .and_then(Value::as_u64)
@@ -1193,7 +1210,11 @@ fn extract_step_meta(data: &Map<String, Value>) -> (Option<u64>, Option<String>,
 
 /// Convert a single chronological raw PACT hook row into a raw content block map before
 /// `normalize_history_block`.
-fn raw_block_from_hook_doc(kind: &str, data: &Map<String, Value>, ts: i64) -> Option<Map<String, Value>> {
+fn raw_block_from_hook_doc(
+    kind: &str,
+    data: &Map<String, Value>,
+    ts: i64,
+) -> Option<Map<String, Value>> {
     let mut b = Map::new();
     let (step_num, step_id, helper_id) = extract_step_meta(data);
     if let Some(s) = step_num {
@@ -1552,19 +1573,18 @@ fn group_pact_rows_into_turns(
                     }
                 }
                 let is_aborted_label = |v: Option<&str>| {
-                    v.map(|s| s.trim().to_ascii_lowercase())
-                        .is_some_and(|s| {
-                            matches!(
-                                s.as_str(),
-                                "interrupted"
-                                    | "aborted"
-                                    | "cancelled"
-                                    | "canceled"
-                                    | "stopped"
-                                    | "failed"
-                                    | "interrupted_handoff"
-                            )
-                        })
+                    v.map(|s| s.trim().to_ascii_lowercase()).is_some_and(|s| {
+                        matches!(
+                            s.as_str(),
+                            "interrupted"
+                                | "aborted"
+                                | "cancelled"
+                                | "canceled"
+                                | "stopped"
+                                | "failed"
+                                | "interrupted_handoff"
+                        )
+                    })
                 };
                 if data.get("ok").and_then(Value::as_bool) == Some(false)
                     || is_aborted_label(data.get("status").and_then(Value::as_str))
@@ -1691,12 +1711,8 @@ fn group_pact_rows_into_turns(
                     None,
                     true,
                 );
-                let normalized = normalize_history_block(
-                    Value::Object(raw_block),
-                    &block_id,
-                    true,
-                    true,
-                );
+                let normalized =
+                    normalize_history_block(Value::Object(raw_block), &block_id, true, true);
                 record_block_step_accounting(
                     &normalized,
                     &mut first_step,
@@ -1818,10 +1834,7 @@ fn group_pact_rows_into_turns(
                     .get("source")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                let phase = raw_block
-                    .get("phase")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let phase = raw_block.get("phase").and_then(Value::as_str).unwrap_or("");
                 let key = format!("{src}\0{op_id}");
                 if phase == "started" {
                     compaction_index_by_key.insert(key, assistant_blocks.len());
@@ -1855,9 +1868,14 @@ fn group_pact_rows_into_turns(
                     let same_kind = prev.raw.get("type").and_then(Value::as_str) == Some(kind);
                     let same_step = prev.raw.get("stepNumber") == raw_block.get("stepNumber")
                         && prev.raw.get("helperId") == raw_block.get("helperId");
-                    let within_span = raw_idx.saturating_sub(prev.first_raw_idx) + 1 <= MAX_BLOCK_FETCH_SPAN;
+                    let within_span =
+                        raw_idx.saturating_sub(prev.first_raw_idx) + 1 <= MAX_BLOCK_FETCH_SPAN;
                     let prev_has_seq = prev.raw.get("pieceSeq").and_then(Value::as_u64).is_some()
-                        || prev.raw.get("pieceSeqs").and_then(Value::as_array).is_some();
+                        || prev
+                            .raw
+                            .get("pieceSeqs")
+                            .and_then(Value::as_array)
+                            .is_some();
                     let next_seq = raw_block.get("pieceSeq").and_then(Value::as_u64);
                     let allow_merge = turn_complete || (!prev_has_seq && next_seq.is_none());
                     if same_kind && same_step && within_span && allow_merge {
@@ -1917,12 +1935,8 @@ fn group_pact_rows_into_turns(
                     pb.call_id,
                     turn_finalized,
                 );
-                let normalized = normalize_history_block(
-                    Value::Object(pb.raw),
-                    &block_id,
-                    turn_finalized,
-                    true,
-                );
+                let normalized =
+                    normalize_history_block(Value::Object(pb.raw), &block_id, turn_finalized, true);
                 record_block_step_accounting(
                     &normalized,
                     &mut first_step,
@@ -2052,7 +2066,10 @@ fn turn_overlaps_seam(turn: &BuiltPactTurn, seam: &SeamContext) -> bool {
         // Stamped turns deduplicate strictly by `turnId` (plus currently open live steps on page 1).
         if !seam.open_main_steps.is_empty()
             && !turn.main_steps.is_empty()
-            && turn.main_steps.iter().all(|s| seam.open_main_steps.contains(s))
+            && turn
+                .main_steps
+                .iter()
+                .all(|s| seam.open_main_steps.contains(s))
         {
             return true;
         }
@@ -2081,7 +2098,10 @@ fn turn_overlaps_seam(turn: &BuiltPactTurn, seam: &SeamContext) -> bool {
     }
     if !seam.open_main_steps.is_empty()
         && !turn.main_steps.is_empty()
-        && turn.main_steps.iter().all(|s| seam.open_main_steps.contains(s))
+        && turn
+            .main_steps
+            .iter()
+            .all(|s| seam.open_main_steps.contains(s))
     {
         return true;
     }
@@ -2247,7 +2267,12 @@ fn record_positive_identity_ordered(
     seen_step_nums_order: &mut Vec<(String, u64)>,
 ) {
     for cid in cids {
-        push_bounded_recent(seen_cids_order, seen_cids, cid.clone(), MAX_CARRIED_SEAM_ITEMS);
+        push_bounded_recent(
+            seen_cids_order,
+            seen_cids,
+            cid.clone(),
+            MAX_CARRIED_SEAM_ITEMS,
+        );
     }
     for k in step_ids {
         push_bounded_recent(
@@ -2319,13 +2344,12 @@ pub(crate) async fn fetch_pact_turns_page(
             )
             .await;
         }
-        let gw = c
-            .gw
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| cfg.gateway_origin.clone());
+        let gw =
+            c.gw.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| cfg.gateway_origin.clone());
         return fetch_pact_turns_page_single_origin(
             cfg,
             &gw,
@@ -2389,33 +2413,73 @@ async fn fetch_pact_turns_page_multi_origin(
     let mut seen_step_nums_order: Vec<(String, u64)> = Vec::new();
 
     for tid in &seam.seen_turn_ids {
-        push_bounded_recent(&mut seen_turn_ids_order, &mut seen_turn_ids, tid.clone(), MAX_CARRIED_SEAM_ITEMS);
+        push_bounded_recent(
+            &mut seen_turn_ids_order,
+            &mut seen_turn_ids,
+            tid.clone(),
+            MAX_CARRIED_SEAM_ITEMS,
+        );
     }
     for cid in &seam.seen_cids {
-        push_bounded_recent(&mut seen_cids_order, &mut seen_cids, cid.clone(), MAX_CARRIED_SEAM_ITEMS);
+        push_bounded_recent(
+            &mut seen_cids_order,
+            &mut seen_cids,
+            cid.clone(),
+            MAX_CARRIED_SEAM_ITEMS,
+        );
     }
     for pair in &seam.seen_step_ids {
-        push_bounded_recent(&mut seen_step_ids_order, &mut seen_step_ids, pair.clone(), MAX_CARRIED_SEAM_ITEMS);
+        push_bounded_recent(
+            &mut seen_step_ids_order,
+            &mut seen_step_ids,
+            pair.clone(),
+            MAX_CARRIED_SEAM_ITEMS,
+        );
     }
     for pair in &seam.seen_step_nums {
-        push_bounded_recent(&mut seen_step_nums_order, &mut seen_step_nums, pair.clone(), MAX_CARRIED_SEAM_ITEMS);
+        push_bounded_recent(
+            &mut seen_step_nums_order,
+            &mut seen_step_nums,
+            pair.clone(),
+            MAX_CARRIED_SEAM_ITEMS,
+        );
     }
     if let Some(c) = parent_cursor {
         for tid in c.seam_turn_ids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
             combined_seam.seen_turn_ids.insert(tid.clone());
-            push_bounded_recent(&mut seen_turn_ids_order, &mut seen_turn_ids, tid.clone(), MAX_CARRIED_SEAM_ITEMS);
+            push_bounded_recent(
+                &mut seen_turn_ids_order,
+                &mut seen_turn_ids,
+                tid.clone(),
+                MAX_CARRIED_SEAM_ITEMS,
+            );
         }
         for cid in c.seam_cids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
             combined_seam.seen_cids.insert(cid.clone());
-            push_bounded_recent(&mut seen_cids_order, &mut seen_cids, cid.clone(), MAX_CARRIED_SEAM_ITEMS);
+            push_bounded_recent(
+                &mut seen_cids_order,
+                &mut seen_cids,
+                cid.clone(),
+                MAX_CARRIED_SEAM_ITEMS,
+            );
         }
         for pair in c.seam_step_ids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
             combined_seam.seen_step_ids.insert(pair.clone());
-            push_bounded_recent(&mut seen_step_ids_order, &mut seen_step_ids, pair.clone(), MAX_CARRIED_SEAM_ITEMS);
+            push_bounded_recent(
+                &mut seen_step_ids_order,
+                &mut seen_step_ids,
+                pair.clone(),
+                MAX_CARRIED_SEAM_ITEMS,
+            );
         }
         for pair in c.seam_step_nums.iter().take(MAX_CARRIED_SEAM_ITEMS) {
             combined_seam.seen_step_nums.insert(pair.clone());
-            push_bounded_recent(&mut seen_step_nums_order, &mut seen_step_nums, pair.clone(), MAX_CARRIED_SEAM_ITEMS);
+            push_bounded_recent(
+                &mut seen_step_nums_order,
+                &mut seen_step_nums,
+                pair.clone(),
+                MAX_CARRIED_SEAM_ITEMS,
+            );
         }
     }
 
@@ -2489,7 +2553,12 @@ async fn fetch_pact_turns_page_multi_origin(
         b.item
             .started_at
             .cmp(&a.item.started_at)
-            .then_with(|| b.item.last_step.unwrap_or(0).cmp(&a.item.last_step.unwrap_or(0)))
+            .then_with(|| {
+                b.item
+                    .last_step
+                    .unwrap_or(0)
+                    .cmp(&a.item.last_step.unwrap_or(0))
+            })
             .then_with(|| b.item.complete.cmp(&a.item.complete))
             .then_with(|| a.origin_idx.cmp(&b.origin_idx))
             .then_with(|| a.item_idx.cmp(&b.item_idx))
@@ -2799,14 +2868,10 @@ async fn fetch_pact_turns_page_single_origin(
                 .filter(|t| !turn_overlaps_seam(t, &combined_seam))
                 .collect();
             let usable_count = usable_turns.len();
-            let any_selected_missing_start = usable_turns
-                .iter()
-                .rev()
-                .take(limit_turns)
-                .any(|t| {
-                    t.canonical_turn_id.is_some()
-                        && extract_piece_seq(&t.first_row).is_some_and(|s| s > 1)
-                });
+            let any_selected_missing_start = usable_turns.iter().rev().take(limit_turns).any(|t| {
+                t.canonical_turn_id.is_some()
+                    && extract_piece_seq(&t.first_row).is_some_and(|s| s > 1)
+            });
             if oldest_starts_with_user && usable_count > limit_turns && !any_selected_missing_start
             {
                 break;
@@ -2817,9 +2882,7 @@ async fn fetch_pact_turns_page_single_origin(
                 {
                     break;
                 }
-                if any_selected_missing_start
-                    || (usable_count == 1 && !oldest_starts_with_user)
-                {
+                if any_selected_missing_start || (usable_count == 1 && !oldest_starts_with_user) {
                     // A turn spans > PACT_MAX_CHUNKS_PER_PAGE chunks (e.g. >1,920 small records
                     // or a foreground turn split across chunks by intervening helper rows): keep
                     // scanning backwards until we reach its beginning (bounded by PACT_MAX_SCAN_CHUNKS).
@@ -2903,7 +2966,10 @@ async fn fetch_pact_turns_page_single_origin(
                     }
                 }
 
-                carried_sup_ids = sup_id_set.into_iter().take(MAX_CARRIED_SUPERSEDED).collect();
+                carried_sup_ids = sup_id_set
+                    .into_iter()
+                    .take(MAX_CARRIED_SUPERSEDED)
+                    .collect();
                 carried_sup_parents = sup_parent_set
                     .into_iter()
                     .take(MAX_CARRIED_SUPERSEDED)
@@ -3132,11 +3198,7 @@ async fn fetch_pact_turns_page_single_origin(
             .collect();
 
         let anchor_cursor = anchor_row
-            .and_then(|row| {
-                cursor_meta
-                    .as_ref()
-                    .and_then(|m| encode_row_cursor(m, row))
-            })
+            .and_then(|row| cursor_meta.as_ref().and_then(|m| encode_row_cursor(m, row)))
             .or_else(|| {
                 let idx = chronological.iter().position(is_user_input_row)?;
                 if idx > 0 {
@@ -3150,8 +3212,7 @@ async fn fetch_pact_turns_page_single_origin(
             .or_else(|| next_raw_cursor.clone());
 
         let mut next_seam_turn_ids = carried_seam_turn_ids.clone();
-        let mut next_seam_turn_set: HashSet<String> =
-            next_seam_turn_ids.iter().cloned().collect();
+        let mut next_seam_turn_set: HashSet<String> = next_seam_turn_ids.iter().cloned().collect();
         for t in emitted_prefix {
             if let Some(ref tid) = t.canonical_turn_id {
                 push_bounded_recent(
@@ -3387,12 +3448,8 @@ pub(crate) async fn fetch_pact_history_block(
         data: None,
     })?;
 
-    let full_block = normalize_history_block(
-        Value::Object(raw_block),
-        block_id,
-        ptr.finalized,
-        false,
-    );
+    let full_block =
+        normalize_history_block(Value::Object(raw_block), block_id, ptr.finalized, false);
     Ok(full_block)
 }
 
@@ -3486,9 +3543,7 @@ fn scan_stream_turns_from_rows(
         let data = doc.get("data").and_then(Value::as_object);
         let is_end = kind == "turn_end"
             || (kind == "delivery_status"
-                && data
-                    .and_then(|d| d.get("status"))
-                    .and_then(Value::as_str)
+                && data.and_then(|d| d.get("status")).and_then(Value::as_str)
                     == Some("request_stopped_by_hook"));
         if kind == "user_input" && !current.is_empty() {
             slices.push(std::mem::take(&mut current));
@@ -3774,7 +3829,10 @@ fn evaluate_single_recording_audit(
             }
         }
     }
-    let has_out_of_range = audit.recorded_by_seq.keys().any(|&s| s == 0 || s > expected);
+    let has_out_of_range = audit
+        .recorded_by_seq
+        .keys()
+        .any(|&s| s == 0 || s > expected);
     if audit.has_valid_turn_end
         && !audit.marked_incomplete
         && !audit.conflicting_seq
@@ -3978,12 +4036,7 @@ async fn check_pact_turn_saved_with_cfg(
                     None => {
                         if matches!(
                             kind,
-                            "user_input"
-                                | "text"
-                                | "thinking"
-                                | "tool_call"
-                                | "plan"
-                                | "turn_end"
+                            "user_input" | "text" | "thinking" | "tool_call" | "plan" | "turn_end"
                         ) {
                             origin_legacy_without_tid = true;
                         }
@@ -4000,11 +4053,9 @@ async fn check_pact_turn_saved_with_cfg(
                     &target_turn_id,
                     helper_id.as_deref(),
                 );
-                if let Some(eval) = evaluate_single_recording_audit(
-                    &audit,
-                    &target_turn_id,
-                    best_contiguous_step,
-                ) {
+                if let Some(eval) =
+                    evaluate_single_recording_audit(&audit, &target_turn_id, best_contiguous_step)
+                {
                     if eval.saved {
                         return eval;
                     }
@@ -4015,11 +4066,9 @@ async fn check_pact_turn_saved_with_cfg(
                     &target_turn_id,
                     helper_id.as_deref(),
                 );
-                if let Some(eval) = evaluate_single_recording_audit(
-                    &audit,
-                    &target_turn_id,
-                    best_contiguous_step,
-                ) {
+                if let Some(eval) =
+                    evaluate_single_recording_audit(&audit, &target_turn_id, best_contiguous_step)
+                {
                     if eval.saved {
                         return eval;
                     }
@@ -4163,12 +4212,48 @@ mod tests {
     #[test]
     fn active_branch_prunes_multi_turn_rewind_and_cross_page_parent_uuid() {
         let rows = vec![
-            mk_hook_row(1, 0, "hook_alpha", "user_input", json!({ "text": "turn one", "clientMessageId": "proxy_user:ex_alpha:0" })),
-            mk_hook_row(1, 1, "hook_alpha_reply", "text", json!({ "text": "answer one" })),
-            mk_hook_row(2, 0, "hook_beta", "user_input", json!({ "text": "turn two old", "clientMessageId": "proxy_user:ex_beta:0", "parentUuid": "proxy_user:ex_alpha:0" })),
-            mk_hook_row(2, 1, "hook_beta_reply", "text", json!({ "text": "rewound answer two" })),
-            mk_hook_row(3, 0, "hook_gamma", "user_input", json!({ "text": "turn three old", "clientMessageId": "proxy_user:ex_gamma:0", "parentUuid": "proxy_user:ex_beta:0" })),
-            mk_hook_row(3, 1, "hook_gamma_reply", "text", json!({ "text": "rewound answer three" })),
+            mk_hook_row(
+                1,
+                0,
+                "hook_alpha",
+                "user_input",
+                json!({ "text": "turn one", "clientMessageId": "proxy_user:ex_alpha:0" }),
+            ),
+            mk_hook_row(
+                1,
+                1,
+                "hook_alpha_reply",
+                "text",
+                json!({ "text": "answer one" }),
+            ),
+            mk_hook_row(
+                2,
+                0,
+                "hook_beta",
+                "user_input",
+                json!({ "text": "turn two old", "clientMessageId": "proxy_user:ex_beta:0", "parentUuid": "proxy_user:ex_alpha:0" }),
+            ),
+            mk_hook_row(
+                2,
+                1,
+                "hook_beta_reply",
+                "text",
+                json!({ "text": "rewound answer two" }),
+            ),
+            mk_hook_row(
+                3,
+                0,
+                "hook_gamma",
+                "user_input",
+                json!({ "text": "turn three old", "clientMessageId": "proxy_user:ex_gamma:0", "parentUuid": "proxy_user:ex_beta:0" }),
+            ),
+            mk_hook_row(
+                3,
+                1,
+                "hook_gamma_reply",
+                "text",
+                json!({ "text": "rewound answer three" }),
+            ),
             mk_hook_row(
                 4,
                 0,
@@ -4182,16 +4267,32 @@ mod tests {
                     "supersedesClientMessageIds": ["proxy_user:ex_beta:0", "proxy_user:ex_gamma:0"],
                 }),
             ),
-            mk_hook_row(4, 1, "hook_delta_reply", "text", json!({ "text": "replacement answer" })),
+            mk_hook_row(
+                4,
+                1,
+                "hook_delta_reply",
+                "text",
+                json!({ "text": "replacement answer" }),
+            ),
         ];
         let (kept_idx, sup_ids, sup_parents) = prune_superseded_pact_rows(&rows, &[], &[], None);
         let texts: Vec<&str> = kept_idx
             .iter()
-            .filter_map(|&i| extract_hook_document(&rows[i])?.get("data")?.get("text")?.as_str())
+            .filter_map(|&i| {
+                extract_hook_document(&rows[i])?
+                    .get("data")?
+                    .get("text")?
+                    .as_str()
+            })
             .collect();
         assert_eq!(
             texts,
-            vec!["turn one", "answer one", "turn two replacement", "replacement answer"]
+            vec![
+                "turn one",
+                "answer one",
+                "turn two replacement",
+                "replacement answer"
+            ]
         );
         assert!(sup_ids.contains(&"proxy_user:ex_beta:0".to_string()));
         assert!(sup_ids.contains(&"proxy_user:ex_gamma:0".to_string()));
@@ -4207,7 +4308,13 @@ mod tests {
                 "user_input",
                 json!({ "text": "stale sibling", "clientMessageId": "proxy_user:ex_old:0", "parentUuid": "proxy_user:ex_alpha:0" }),
             ),
-            mk_hook_row(1, 2, "hook_stale_reply", "text", json!({ "text": "stale reply" })),
+            mk_hook_row(
+                1,
+                2,
+                "hook_stale_reply",
+                "text",
+                json!({ "text": "stale reply" }),
+            ),
         ];
         let (older_kept, _, _) =
             prune_superseded_pact_rows(&older_page, &sup_ids, &sup_parents, None);
@@ -4218,13 +4325,49 @@ mod tests {
     fn group_pact_rows_preserves_null_legacy_steps_merges_tools_and_pairs_compaction() {
         let big_text = "x".repeat(20 * 1024);
         let rows = vec![
-            mk_hook_row(1, 0, "rec_alpha", "user_input", json!({ "text": "legacy prompt", "clientMessageId": "cm_alpha" })),
-            mk_hook_row(1, 1, "rec_beta", "thinking", json!({ "text": "thinking part" })),
-            mk_hook_row(1, 2, "rec_gamma", "tool_call", json!({ "id": "call_alpha", "tool": "Bash", "input": { "cmd": "ls" }, "status": "running" })),
-            mk_hook_row(1, 3, "rec_delta", "tool_call", json!({ "id": "call_alpha", "tool": "Bash", "output": "ok.txt", "status": "completed" })),
+            mk_hook_row(
+                1,
+                0,
+                "rec_alpha",
+                "user_input",
+                json!({ "text": "legacy prompt", "clientMessageId": "cm_alpha" }),
+            ),
+            mk_hook_row(
+                1,
+                1,
+                "rec_beta",
+                "thinking",
+                json!({ "text": "thinking part" }),
+            ),
+            mk_hook_row(
+                1,
+                2,
+                "rec_gamma",
+                "tool_call",
+                json!({ "id": "call_alpha", "tool": "Bash", "input": { "cmd": "ls" }, "status": "running" }),
+            ),
+            mk_hook_row(
+                1,
+                3,
+                "rec_delta",
+                "tool_call",
+                json!({ "id": "call_alpha", "tool": "Bash", "output": "ok.txt", "status": "completed" }),
+            ),
             mk_hook_row(1, 4, "rec_epsilon", "text", json!({ "text": big_text })),
-            mk_hook_row(1, 5, "rec_zeta", "compaction", json!({ "operationId": "cmp_alpha", "phase": "started", "source": "seen", "startedAt": 1000 })),
-            mk_hook_row(1, 6, "rec_eta", "compaction", json!({ "operationId": "cmp_alpha", "phase": "ended", "source": "seen", "startedAt": 1000, "endedAt": 2000, "summary": "brief summary" })),
+            mk_hook_row(
+                1,
+                5,
+                "rec_zeta",
+                "compaction",
+                json!({ "operationId": "cmp_alpha", "phase": "started", "source": "seen", "startedAt": 1000 }),
+            ),
+            mk_hook_row(
+                1,
+                6,
+                "rec_eta",
+                "compaction",
+                json!({ "operationId": "cmp_alpha", "phase": "ended", "source": "seen", "startedAt": 1000, "endedAt": 2000, "summary": "brief summary" }),
+            ),
             mk_hook_row(1, 7, "rec_theta", "turn_end", json!({ "ok": true })),
         ];
         let meta = CursorMeta {
@@ -4233,12 +4376,25 @@ mod tests {
             snapshot: 1,
         };
         let all_idx: Vec<usize> = (0..rows.len()).collect();
-        let turns = group_pact_rows_into_turns(&rows, &all_idx, Some(&meta), "a_test", DEFAULT_GATEWAY_ORIGIN, false);
+        let turns = group_pact_rows_into_turns(
+            &rows,
+            &all_idx,
+            Some(&meta),
+            "a_test",
+            DEFAULT_GATEWAY_ORIGIN,
+            false,
+        );
         assert_eq!(turns.len(), 1);
         let t = &turns[0].turn_json;
         assert_eq!(t["status"], "finalized");
-        assert!(t["firstStep"].is_null(), "legacy unnumbered turn must keep firstStep null");
-        assert!(t["lastStep"].is_null(), "legacy unnumbered turn must keep lastStep null");
+        assert!(
+            t["firstStep"].is_null(),
+            "legacy unnumbered turn must keep firstStep null"
+        );
+        assert!(
+            t["lastStep"].is_null(),
+            "legacy unnumbered turn must keep lastStep null"
+        );
         let msgs = t["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "user");
@@ -4254,7 +4410,10 @@ mod tests {
         assert_eq!(assistant_blocks[2]["type"], "text");
         assert_eq!(assistant_blocks[2]["truncated"], true);
         assert_eq!(assistant_blocks[2]["fullBytes"], 20 * 1024);
-        assert!(assistant_blocks[2]["blockId"].as_str().unwrap().starts_with("pact:"));
+        assert!(assistant_blocks[2]["blockId"]
+            .as_str()
+            .unwrap()
+            .starts_with("pact:"));
         assert_eq!(assistant_blocks[3]["type"], "compaction");
         assert_eq!(assistant_blocks[3]["phase"], "ended");
         assert_eq!(assistant_blocks[3]["summary"], "brief summary");
@@ -4263,15 +4422,46 @@ mod tests {
     #[test]
     fn seam_dedup_skips_overlapping_steps_and_cids() {
         let rows = vec![
-            mk_hook_row(1, 0, "rec_old_u", "user_input", json!({ "text": "old turn", "clientMessageId": "cm_old", "stepNumber": 10 })),
-            mk_hook_row(1, 1, "rec_old_a", "text", json!({ "text": "old answer", "stepNumber": 11 })),
+            mk_hook_row(
+                1,
+                0,
+                "rec_old_u",
+                "user_input",
+                json!({ "text": "old turn", "clientMessageId": "cm_old", "stepNumber": 10 }),
+            ),
+            mk_hook_row(
+                1,
+                1,
+                "rec_old_a",
+                "text",
+                json!({ "text": "old answer", "stepNumber": 11 }),
+            ),
             mk_hook_row(1, 2, "rec_old_end", "turn_end", json!({ "ok": true })),
-            mk_hook_row(2, 0, "rec_seam_u", "user_input", json!({ "text": "seam turn", "clientMessageId": "cm_seam", "stepNumber": 12 })),
-            mk_hook_row(2, 1, "rec_seam_a", "text", json!({ "text": "seam answer", "stepNumber": 13 })),
+            mk_hook_row(
+                2,
+                0,
+                "rec_seam_u",
+                "user_input",
+                json!({ "text": "seam turn", "clientMessageId": "cm_seam", "stepNumber": 12 }),
+            ),
+            mk_hook_row(
+                2,
+                1,
+                "rec_seam_a",
+                "text",
+                json!({ "text": "seam answer", "stepNumber": 13 }),
+            ),
             mk_hook_row(2, 2, "rec_seam_end", "turn_end", json!({ "ok": true })),
         ];
         let all_idx: Vec<usize> = (0..rows.len()).collect();
-        let turns = group_pact_rows_into_turns(&rows, &all_idx, None, "a_test", DEFAULT_GATEWAY_ORIGIN, false);
+        let turns = group_pact_rows_into_turns(
+            &rows,
+            &all_idx,
+            None,
+            "a_test",
+            DEFAULT_GATEWAY_ORIGIN,
+            false,
+        );
         assert_eq!(turns.len(), 2);
         let seam = SeamContext {
             seen_cids: HashSet::from(["cm_seam".to_string()]),

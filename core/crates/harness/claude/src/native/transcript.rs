@@ -107,7 +107,13 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
         .then(|| {
             string_field(
                 payload,
-                &["task", "description", "prompt", "subagent_prompt", "message"],
+                &[
+                    "task",
+                    "description",
+                    "prompt",
+                    "subagent_prompt",
+                    "message",
+                ],
             )
         })
         .flatten();
@@ -282,9 +288,8 @@ impl UserInputOriginMarks {
 /// transcript `user` record or `UserPromptSubmit` hook payload without inventing marks.
 pub fn extract_user_input_origin_marks(value: &Value) -> UserInputOriginMarks {
     let payload = wrapped_payload(value);
-    let read_str = |names: &[&str]| {
-        string_field(payload, names).or_else(|| string_field(value, names))
-    };
+    let read_str =
+        |names: &[&str]| string_field(payload, names).or_else(|| string_field(value, names));
     let read_origin_field = |names: &[&str]| {
         for source in [payload, value] {
             if let Some(origin) = source.get("origin") {

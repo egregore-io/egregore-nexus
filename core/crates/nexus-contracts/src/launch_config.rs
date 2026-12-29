@@ -270,8 +270,7 @@ impl LaunchConfig {
             if !is_valid_mcp_server_name(name) {
                 return Err(format!("invalid launchConfig.mcpServers name {name:?}"));
             }
-            if name.eq_ignore_ascii_case("nexus-bus")
-                || normalized_server_key(name) == "nexus_bus"
+            if name.eq_ignore_ascii_case("nexus-bus") || normalized_server_key(name) == "nexus_bus"
             {
                 return Err(
                     "launchConfig.mcpServers cannot override reserved server \"nexus-bus\""
@@ -359,7 +358,10 @@ impl LaunchConfig {
                 );
             }
             if !seen_skills.insert(skill.name.as_str()) {
-                return Err(format!("duplicate launchConfig.skills name {:?}", skill.name));
+                return Err(format!(
+                    "duplicate launchConfig.skills name {:?}",
+                    skill.name
+                ));
             }
             if skill.content.len() > MAX_LAUNCH_SKILL_BYTES {
                 return Err(format!(
@@ -374,9 +376,7 @@ impl LaunchConfig {
                 return Err("launchConfig.instructions.text must not be empty".to_string());
             }
             if instr.text.contains('\0') {
-                return Err(
-                    "launchConfig.instructions.text must not contain NUL bytes".to_string(),
-                );
+                return Err("launchConfig.instructions.text must not contain NUL bytes".to_string());
             }
             if instr.text.len() > MAX_LAUNCH_INSTRUCTIONS_BYTES {
                 return Err(format!(
@@ -386,10 +386,7 @@ impl LaunchConfig {
                 ));
             }
             if let Some(sha) = &instr.sha256 {
-                if sha.is_empty()
-                    || sha.len() > 64
-                    || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-                {
+                if sha.is_empty() || sha.len() > 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                     return Err(
                         "launchConfig.instructions.sha256 must be 1..=64 ASCII hex characters"
                             .to_string(),
@@ -402,10 +399,7 @@ impl LaunchConfig {
                 ("versionTag", &instr.version_tag, 160usize),
             ] {
                 if let Some(v) = val {
-                    if v.trim().is_empty()
-                        || v.len() > max_len
-                        || v.chars().any(char::is_control)
-                    {
+                    if v.trim().is_empty() || v.len() > max_len || v.chars().any(char::is_control) {
                         return Err(format!(
                             "launchConfig.instructions.{field} must be 1..={max_len} non-control characters"
                         ));

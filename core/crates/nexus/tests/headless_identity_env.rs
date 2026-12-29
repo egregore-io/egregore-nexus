@@ -4,7 +4,6 @@
 //! without `T997-identity-mismatch`, while scrubbing any stale inherited parent identity.
 
 #![recursion_limit = "256"]
-
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
@@ -16,7 +15,9 @@ use async_trait::async_trait;
 use nexus::daemon::routing::route_request;
 use nexus::daemon::AppState;
 use nexus_agent::adapter::opencode::OpenCodeAdapter;
-use nexus_agent::{Adapter, AdapterInjectError, AdapterRegistry, LaunchCtx, MockAdapter, StreamEvent};
+use nexus_agent::{
+    Adapter, AdapterInjectError, AdapterRegistry, LaunchCtx, MockAdapter, StreamEvent,
+};
 use nexus_common::{Config, NexusError};
 use nexus_contracts::*;
 use nexus_harness_antigravity::AntigravityAdapter;
@@ -66,7 +67,10 @@ struct EnvGuard {
 impl EnvGuard {
     async fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let lock = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let mut previous = Vec::with_capacity(vars.len());
         for (key, value) in vars {
             previous.push((*key, std::env::var_os(key)));
@@ -250,10 +254,9 @@ async fn headless_acp_launch_and_resume_carry_full_nexus_identity_env_for_all_ha
     ])
     .await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let captures = Arc::new(Mutex::new(Vec::<CapturedLaunch>::new()));
@@ -499,10 +502,9 @@ async fn real_acp_child_process_receives_canonical_nexus_session_id_not_inherite
     ])
     .await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let mut registry = AdapterRegistry::new();

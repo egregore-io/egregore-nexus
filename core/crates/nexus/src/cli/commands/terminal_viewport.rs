@@ -90,7 +90,8 @@ impl InputActivityClassifier {
                         }
                         self.state = ActivityParseState::Ground;
                         self.buf.clear();
-                    } else if self.buf.len() > MAX_RESPONSE_SEQUENCE_LEN || !(0x20..=0x3f).contains(&b)
+                    } else if self.buf.len() > MAX_RESPONSE_SEQUENCE_LEN
+                        || !(0x20..=0x3f).contains(&b)
                     {
                         has_human = true;
                         self.state = ActivityParseState::Ground;

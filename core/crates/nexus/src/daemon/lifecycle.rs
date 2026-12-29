@@ -653,7 +653,9 @@ async fn install_service_inner(
                     .arg(&paths.home)
                     .output()
                     .await
-                    .map_err(|e| LifecycleError::Command(format!("MCP hub plugin install failed: {e}")))?;
+                    .map_err(|e| {
+                        LifecycleError::Command(format!("MCP hub plugin install failed: {e}"))
+                    })?;
                 if !out.status.success() {
                     return Err(LifecycleError::Command(format!(
                         "MCP hub plugin install failed: {}",
@@ -728,7 +730,9 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
             let out = std::process::Command::new(&hub_bin)
                 .arg("uninstall")
                 .output()
-                .map_err(|e| LifecycleError::Command(format!("MCP hub plugin uninstall failed: {e}")))?;
+                .map_err(|e| {
+                    LifecycleError::Command(format!("MCP hub plugin uninstall failed: {e}"))
+                })?;
             if !out.status.success() {
                 return Err(LifecycleError::Command(format!(
                     "MCP hub plugin uninstall failed: {}",
@@ -869,12 +873,11 @@ async fn offer_link_unlinked_agents(
         let accounts = if let Some(cached) = cache.get(&agent.harness) {
             cached.clone()
         } else {
-            let fetched =
-                crate::daemon::account_launch::list_active_provider_accounts_for_harness(
-                    nexus_home,
-                    &agent.harness,
-                )
-                .await;
+            let fetched = crate::daemon::account_launch::list_active_provider_accounts_for_harness(
+                nexus_home,
+                &agent.harness,
+            )
+            .await;
             cache.insert(agent.harness.clone(), fetched.clone());
             fetched
         };
@@ -1983,12 +1986,9 @@ async fn collect_failed_plugins(nexus_home: &Path, running: bool) -> Vec<FailedP
                     params: serde_json::json!({}),
                 },
             };
-            if let Ok(resp) = crate::daemon::daemon_ipc::call_daemon_ipc(
-                nexus_home,
-                req,
-                Duration::from_secs(3),
-            )
-            .await
+            if let Ok(resp) =
+                crate::daemon::daemon_ipc::call_daemon_ipc(nexus_home, req, Duration::from_secs(3))
+                    .await
             {
                 if let Some(entries) = resp
                     .result

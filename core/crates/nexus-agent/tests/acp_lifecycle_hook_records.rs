@@ -279,9 +279,7 @@ async fn acp_engine_records_body_free_coarse_lifecycle_and_skips_streaming_delta
 
     let tool_rec = records
         .iter()
-        .find(|r| {
-            r.event == "session/update.tool_call" && r.payload["toolCallId"] == "tc_secret_1"
-        })
+        .find(|r| r.event == "session/update.tool_call" && r.payload["toolCallId"] == "tc_secret_1")
         .expect("tc_secret_1 tool_call record");
     assert_eq!(tool_rec.payload["toolKind"], "execute");
     assert_eq!(tool_rec.payload["status"], "in_progress");

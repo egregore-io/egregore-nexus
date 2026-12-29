@@ -26,22 +26,18 @@ use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::{HarnessId, RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_dispatch::Bell;
-use nexus_harness_core::stop_queue::{NativeStopQueuePolicy, StopQueueView};
 use nexus_harness_antigravity::headed::{
     add_dir_targets, antigravity_resume_id_from_tail, execution_mode_from_tail,
     extract_and_strip_settings_args, has_settings_arg,
 };
 use nexus_harness_antigravity::native::bridge::{
-    default_transcript_path_for_conversation,
-    AntigravityNativeBridgePaths,
+    default_transcript_path_for_conversation, AntigravityNativeBridgePaths,
 };
 use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
 use nexus_harness_antigravity::STRIPPED_AMBIENT_API_KEYS;
 use nexus_harness_claude::headed::headed_pty_args_with_mcp_hub;
+use nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths;
 use nexus_harness_claude::native::input_recovery::SEND_QUEUED_NOW_KEY as CLAUDE_SEND_QUEUED_NOW;
-use nexus_harness_claude::native::bridge::{
-    ClaudeNativeBridgePaths,
-};
 use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
 use nexus_harness_codex::{
     remote_command_with_policy, remote_resume_command_with_executable,
@@ -49,6 +45,7 @@ use nexus_harness_codex::{
     CodexBridge, CodexChildEvent, CodexChildObserver, CodexToolObservationSink, QuestionPort,
     SupervisorOpts, ThreadDiscovered,
 };
+use nexus_harness_core::stop_queue::{NativeStopQueuePolicy, StopQueueView};
 use nexus_harness_core::{
     harness_bin_env_vars, is_executable_file, native_harness_program,
     resolve_executable_in_context, resolve_explicit_override_in_context,
@@ -136,7 +133,9 @@ fn verify_screen_idle_and_empty_for_strategy(
     let Some((full, non_dim)) = screen.composer_panes_for_input(strategy) else {
         return Err("composer input ownership is unavailable; refusing mode switch".into());
     };
-    if strategy.inspect_terminal_view(&full, &non_dim) != nexus_pty::TerminalViewState::MainConversation {
+    if strategy.inspect_terminal_view(&full, &non_dim)
+        != nexus_pty::TerminalViewState::MainConversation
+    {
         return Err("terminal is showing a subagent transcript view; refusing mode switch".into());
     }
     match strategy.inspect_composer_draft(&full, &non_dim) {
@@ -401,26 +400,25 @@ pub struct PtySupervisor {
     setup_screen_kinds: Arc<Mutex<HashMap<SessionId, SetupScreenKind>>>,
     claude_completions: Arc<Mutex<HashMap<SessionId, Arc<ClaudeTurnCompletion>>>>,
     claude_catalog_cache: Arc<
-        std::sync::RwLock<Option<Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>>>,
+        std::sync::RwLock<
+            Option<Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>>,
+        >,
     >,
     claude_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::claude_route::ClaudeProxyRoute>>,
     >,
-    codex_proxy_routes: Arc<
-        Mutex<HashMap<SessionId, crate::daemon::proxy_control::codex_route::CodexProxyRoute>>,
-    >,
-    agy_proxy_routes: Arc<
-        Mutex<HashMap<SessionId, crate::daemon::proxy_control::agy_route::AgyProxyRoute>>,
-    >,
+    codex_proxy_routes:
+        Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::codex_route::CodexProxyRoute>>>,
+    agy_proxy_routes:
+        Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::agy_route::AgyProxyRoute>>>,
     opencode_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::opencode_route::OpenCodeProxyRoute>>,
     >,
     hermes_proxy_routes: Arc<
         Mutex<HashMap<SessionId, crate::daemon::proxy_control::hermes_route::HermesProxyRoute>>,
     >,
-    pi_proxy_routes: Arc<
-        Mutex<HashMap<SessionId, crate::daemon::proxy_control::pi_route::PiProxyRoute>>,
-    >,
+    pi_proxy_routes:
+        Arc<Mutex<HashMap<SessionId, crate::daemon::proxy_control::pi_route::PiProxyRoute>>>,
     antigravity_completions: Arc<Mutex<HashMap<SessionId, Arc<AntigravityTurnCompletion>>>>,
     terminal: TerminalSocketRegistry,
     ctrl_c_guard: Arc<PtySupervisorCtrlCGuard>,
@@ -526,7 +524,8 @@ impl CtrlCInterruptGuard for PtySupervisorCtrlCGuard {
             return held_terminal_interrupt(nexus_contracts::TurnState::Unavailable);
         };
         let state = harness.observe_turn().state;
-        let busy = harness.has_observed_open_turn() || state == nexus_contracts::TurnState::NativeOpen;
+        let busy =
+            harness.has_observed_open_turn() || state == nexus_contracts::TurnState::NativeOpen;
         if !busy {
             return held_terminal_interrupt(state);
         }
@@ -853,12 +852,14 @@ impl<'a> RedeliverBusPlan<'a> {
     }
 
     pub(super) fn mark_clear_attempted(&self) {
-        self.owner.mark_redeliver_clear_attempted(self.obligation_id);
+        self.owner
+            .mark_redeliver_clear_attempted(self.obligation_id);
     }
 
     pub(super) fn mark_composer_cleared(&mut self) {
         self.composer_cleared = true;
-        self.owner.mark_redeliver_composer_cleared(self.obligation_id);
+        self.owner
+            .mark_redeliver_composer_cleared(self.obligation_id);
     }
 
     pub(super) fn arm_attempt(&mut self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
@@ -1049,7 +1050,10 @@ pub(super) trait HeadedTurnState: Send + Sync {
 
 impl HeadedTurnState for ClaudeTurnCompletion {
     fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
-        self.unsubmitted_paste.lock().unwrap().mark_clearing(key_seq);
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_clearing(key_seq);
     }
     fn begin_typed(&self, text: &str) -> Option<u64> {
         self.typed_inputs.begin(text)
@@ -1259,7 +1263,10 @@ impl HeadedTurnState for ClaudeTurnCompletion {
 
 impl HeadedTurnState for AntigravityTurnCompletion {
     fn mark_unsubmitted_paste_clearing(&self, key_seq: u64) {
-        self.unsubmitted_paste.lock().unwrap().mark_clearing(key_seq);
+        self.unsubmitted_paste
+            .lock()
+            .unwrap()
+            .mark_clearing(key_seq);
     }
     fn begin_typed(&self, text: &str) -> Option<u64> {
         self.typed_inputs.begin(text)
@@ -3638,7 +3645,8 @@ fn capture_claude_stop_queue(
     if completion.question_open() || !completion.model_switch_quiet() {
         return None;
     }
-    let screen = terminal.stop_queue_admission_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy)?;
+    let screen =
+        terminal.stop_queue_admission_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy)?;
     let row = nexus_harness_claude::native::input_recovery::StopQueuePolicy.capture(&screen)?;
     // The receipt's original key probe reads the tracker: evaluate it before taking that
     // tracker's generation lock, then seal the captured pre-Stop watermark below.
@@ -3655,13 +3663,10 @@ fn claude_stop_queue_view(
     text: &str,
     queue_row: &str,
 ) -> StopQueueView {
-    let screen = terminal
-        .stop_queue_continuation_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy, text);
-    nexus_harness_claude::native::input_recovery::StopQueuePolicy.continuation(
-        &screen,
-        text,
-        queue_row,
-    )
+    let screen =
+        terminal.stop_queue_continuation_screen(ClaudeRawPtyInput::COMPOSER_PROFILE.strategy, text);
+    nexus_harness_claude::native::input_recovery::StopQueuePolicy
+        .continuation(&screen, text, queue_row)
 }
 
 async fn continue_claude_stop_queue(
@@ -3849,8 +3854,7 @@ async fn wait_daemon_keys_quiet(terminal: &ScreenModelBackend) {
 fn composer_shows_queued_text(terminal: &ScreenModelBackend, text: &str) -> bool {
     let strategy = ClaudeRawPtyInput::COMPOSER_PROFILE.strategy;
     let (full, non_dim) = terminal.draft_panes_for(strategy);
-    strategy.composer_ink_for_paste(&full, &non_dim, text)
-        == nexus_pty::ComposerInk::Ink
+    strategy.composer_ink_for_paste(&full, &non_dim, text) == nexus_pty::ComposerInk::Ink
         && terminal
             .contents_for_input()
             .is_some_and(|screen| strategy.composer_shows_text(&screen, text))
@@ -4708,8 +4712,8 @@ impl ClaudeNativeHarness {
         } else {
             false
         };
-        if let Some(handle) =
-            accepted.settle_in_flight_interrupted("prompt interrupted before reply", composer_cleared)
+        if let Some(handle) = accepted
+            .settle_in_flight_interrupted("prompt interrupted before reply", composer_cleared)
         {
             let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
@@ -4717,7 +4721,10 @@ impl ClaudeNativeHarness {
     }
 
     #[inline(never)]
-    async fn interrupt_active_turn_inner(&self, reconcile_pre_assistant: bool) -> Result<(), String> {
+    async fn interrupt_active_turn_inner(
+        &self,
+        reconcile_pre_assistant: bool,
+    ) -> Result<(), String> {
         // Lens Stop and the terminal's Ctrl+C go first and never wait out a held delivery: the
         // lane is tried without waiting; when a delivery keeps it, Escape is written without it. That is
         // safe: Escape is one key, written under the raw write lane and key fence, so it never
@@ -5596,9 +5603,7 @@ impl HarnessInput for ClaudeNativeHarness {
             self.input.compact().await
         })
         .await
-        .map_err(|_| {
-            "compact_not_executed: timed out after 8s; input lane released".to_owned()
-        })?
+        .map_err(|_| "compact_not_executed: timed out after 8s; input lane released".to_owned())?
     }
 
     async fn compact_with_instructions(
@@ -5954,11 +5959,8 @@ fn antigravity_stop_queue_view(
 ) -> StopQueueView {
     let screen = terminal
         .stop_queue_continuation_screen(AntigravityRawPtyInput::COMPOSER_PROFILE.strategy, text);
-    nexus_harness_antigravity::native::input_queue::StopQueuePolicy.continuation(
-        &screen,
-        text,
-        queue_row,
-    )
+    nexus_harness_antigravity::native::input_queue::StopQueuePolicy
+        .continuation(&screen, text, queue_row)
 }
 
 fn capture_antigravity_stop_queue(
@@ -6073,9 +6075,7 @@ async fn continue_antigravity_stop_queue(
     })
     .await;
     if result.is_err() {
-        tracing::debug!(
-            "Stop queue continuation expired; original receipt remains pending"
-        );
+        tracing::debug!("Stop queue continuation expired; original receipt remains pending");
     }
 }
 
@@ -7270,7 +7270,9 @@ impl HarnessInput for HermesMuxHarness {
         text: &str,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> Result<(), String> {
-        self.bridge.send_rendered_turn_observed(text, observer).await
+        self.bridge
+            .send_rendered_turn_observed(text, observer)
+            .await
     }
 
     /// A turn Hermes admitted is still running. Hermes has no native queue, so dispatch waits
@@ -7391,9 +7393,8 @@ impl Default for PtySupervisor {
         let transport = PtyTransport::default();
         let codex_bridge = CodexBridge::new();
         let subagents = Arc::new(RuntimeSubagentRegistry::new());
-        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver::new(
-            subagents.clone(),
-        )));
+        codex_bridge
+            .set_child_observer(Arc::new(RegistryCodexChildObserver::new(subagents.clone())));
         let ctrl_c_guard = Arc::new(PtySupervisorCtrlCGuard::new(
             transport.clone(),
             codex_bridge.transport(),
@@ -7710,9 +7711,7 @@ async fn spawn_mux_cmd(
         req.memory_high = memory_limits.memory_high.clone();
         req.memory_max = memory_limits.memory_max.clone();
         req.tasks_max = memory_limits.tasks_max;
-        MuxHarness::spawn(req)
-            .await
-            .map(Arc::new)
+        MuxHarness::spawn(req).await.map(Arc::new)
     } else {
         let token = uuid::Uuid::new_v4().to_string();
         let socket_path = nexus_mux::mux_socket_path(&nexus_home, &session.0);
@@ -7767,7 +7766,10 @@ impl PtySupervisor {
     fn clear_session_proxy_slot(&self, session: &SessionId) {
         if let Ok(guard) = self.session_proxy_slots.read() {
             if let Some(slots) = guard.as_ref() {
-                slots.lock().unwrap_or_else(|e| e.into_inner()).remove(session);
+                slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(session);
             }
         }
     }
@@ -7948,7 +7950,9 @@ impl PtySupervisor {
             _ => None,
         };
         match base_url {
-            Some(base_url) => crate::daemon::account_launch::ProxyLaunchContext::Active { base_url },
+            Some(base_url) => {
+                crate::daemon::account_launch::ProxyLaunchContext::Active { base_url }
+            }
             None => crate::daemon::account_launch::ProxyLaunchContext::Inactive,
         }
     }
@@ -7976,15 +7980,26 @@ impl PtySupervisor {
     /// `session` (covers Claude, Codex, Antigravity, OpenCode, Hermes, and pi across launch,
     /// revive, adoption, and refresh; T-1786).
     pub fn has_proxy_route(&self, session: &SessionId) -> bool {
-        self.claude_proxy_routes.lock().unwrap().contains_key(session)
-            || self.codex_proxy_routes.lock().unwrap().contains_key(session)
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .contains_key(session)
+            || self
+                .codex_proxy_routes
+                .lock()
+                .unwrap()
+                .contains_key(session)
             || self.agy_proxy_routes.lock().unwrap().contains_key(session)
             || self
                 .opencode_proxy_routes
                 .lock()
                 .unwrap()
                 .contains_key(session)
-            || self.hermes_proxy_routes.lock().unwrap().contains_key(session)
+            || self
+                .hermes_proxy_routes
+                .lock()
+                .unwrap()
+                .contains_key(session)
             || self.pi_proxy_routes.lock().unwrap().contains_key(session)
     }
 
@@ -8072,9 +8087,7 @@ impl PtySupervisor {
     /// Attach a shared [`RuntimeSubagentRegistry`] owned by [`crate::daemon::AppState`].
     pub fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
         self.codex_bridge
-            .set_child_observer(Arc::new(RegistryCodexChildObserver::new(
-                subagents.clone(),
-            )));
+            .set_child_observer(Arc::new(RegistryCodexChildObserver::new(subagents.clone())));
         self.subagents = subagents;
         self
     }
@@ -8777,8 +8790,9 @@ impl PtySupervisor {
                 .map_err(PtyError::Io)?;
                 args.extend(harness_args.iter().cloned());
             } else if let Some(cfg) = launch_cfg.as_ref() {
-                let extra = nexus_harness_codex::headed::codex_launch_config_overrides(None, Some(cfg))
-                    .map_err(PtyError::Io)?;
+                let extra =
+                    nexus_harness_codex::headed::codex_launch_config_overrides(None, Some(cfg))
+                        .map_err(PtyError::Io)?;
                 let mut merged = Vec::with_capacity(extra.len() * 2 + args.len());
                 for item in extra {
                     merged.push("-c".into());
@@ -8937,7 +8951,7 @@ impl PtySupervisor {
             .map_err(|e| PtyError::Spawn(format!("start native gateway bridge: {e}")))?;
             if let Some(broker) = self.hook_decisions.get().cloned() {
                 bridge.attach_hook_record_port(
-                    broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>,
+                    broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>
                 );
                 bridge.attach_decision_port(Arc::new(
                     crate::daemon::hook_decisions::AgentDecisionPort::new(broker, t.agent_id),
@@ -9303,8 +9317,9 @@ impl PtySupervisor {
         let launch_label = name.unwrap_or(agent_id);
         nexus_harness_claude::skill::install_bus_skill(cwd);
         let paths = ClaudeNativeBridgePaths::new(state_dir, session);
-        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
-            .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
+        let launch_cfg =
+            crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+                .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
         nexus_harness_claude::native::bridge::write_bridge_identity(&paths, launch_label, session)
             .map_err(|e| PtyError::Io(format!("write claude bridge identity: {e}")))?;
         nexus_harness_claude::native::bridge::write_launch_settings_with_launch_config(
@@ -9485,8 +9500,10 @@ impl PtySupervisor {
     ) -> Result<AntigravityNativeBridgePaths, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         let paths = AntigravityNativeBridgePaths::new(state_dir, session);
-        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
-            .map_err(|e| PtyError::Io(format!("load antigravity launch config snapshot: {e}")))?;
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+            state_dir, session,
+        )
+        .map_err(|e| PtyError::Io(format!("load antigravity launch config snapshot: {e}")))?;
         nexus_harness_antigravity::native::bridge::write_launch_bridge_with_launch_config(
             &paths,
             Path::new(cwd),
@@ -10229,14 +10246,8 @@ impl PtySupervisor {
         budget: Duration,
     ) -> Result<(), String> {
         let proof = StaleCodexUpstreamProof::DeadWitness(expected_witness.clone());
-        self.stop_verified_stale_mux_owner_inner(
-            session,
-            expected,
-            upstream_sock,
-            &proof,
-            budget,
-        )
-        .await
+        self.stop_verified_stale_mux_owner_inner(session, expected, upstream_sock, &proof, budget)
+            .await
     }
 
     async fn revalidate_upstream_death_witness(
@@ -10497,7 +10508,8 @@ impl PtySupervisor {
                     "immediately before mux kill",
                 )?;
                 if let Ok(Ok(())) = tokio::time::timeout_at(deadline, client.kill()).await {
-                    let wait_cap = deadline.min(tokio::time::Instant::now() + Duration::from_millis(600));
+                    let wait_cap =
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(600));
                     while tokio::time::Instant::now() < wait_cap {
                         match tokio::time::timeout_at(wait_cap, events.recv()).await {
                             Ok(Some(nexus_mux::MuxStreamEvent::Exit { .. })) | Ok(None) => break,
@@ -10520,8 +10532,8 @@ impl PtySupervisor {
                         return true;
                     }
                     Ok(_) => {
-                        let sleep_until =
-                            sub_deadline.min(tokio::time::Instant::now() + Duration::from_millis(25));
+                        let sleep_until = sub_deadline
+                            .min(tokio::time::Instant::now() + Duration::from_millis(25));
                         tokio::time::sleep_until(sleep_until).await;
                     }
                     Err(_) => break,
@@ -10555,11 +10567,12 @@ impl PtySupervisor {
                     )
                     .await?;
                     let rem = remaining_or_err()?;
-                    let _ = nexus_harness_codex::app_server::supervisor::stop_scope_unit_bounded_async(
-                        unit,
-                        rem.min(Duration::from_millis(1200)),
-                    )
-                    .await;
+                    let _ =
+                        nexus_harness_codex::app_server::supervisor::stop_scope_unit_bounded_async(
+                            unit,
+                            rem.min(Duration::from_millis(1200)),
+                        )
+                        .await;
                     if tokio::time::Instant::now() < deadline
                         && wait_until_no_owner(Duration::from_secs(1)).await
                     {
@@ -10826,14 +10839,7 @@ impl PtySupervisor {
     }
 
     pub(crate) fn publish_adopted_mux(&self, u: UnpublishedAdoptedMux) -> Result<(), PtyError> {
-        let (
-            session,
-            runtime,
-            harness,
-            claude_launch_cwd,
-            claude_account_ref,
-            claude_account_env,
-        ) = (
+        let (session, runtime, harness, claude_launch_cwd, claude_account_ref, claude_account_env) = (
             &u.session,
             u.runtime,
             u.harness,
@@ -11081,7 +11087,13 @@ impl PtySupervisor {
         if !binding.is_alive() {
             return Err(format!("headed runtime {} is no longer alive", id.0));
         }
-        let Some(completion) = self.antigravity_completions.lock().unwrap().get(id).cloned() else {
+        let Some(completion) = self
+            .antigravity_completions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+        else {
             return Err(
                 "native Antigravity turn observer is unavailable; refusing mode switch".into(),
             );
@@ -11161,9 +11173,7 @@ impl PtySupervisor {
             return Err(format!("headed Claude runtime {} is no longer alive", id.0));
         }
         let Some(completion) = self.claude_completions.lock().unwrap().get(id).cloned() else {
-            return Err(
-                "native Claude turn observer is unavailable; refusing mode switch".into(),
-            );
+            return Err("native Claude turn observer is unavailable; refusing mode switch".into());
         };
         let Some(lane_guard) = completion.try_lock_operator_input() else {
             return Err(
@@ -11199,9 +11209,7 @@ impl PtySupervisor {
                 );
             }
             nexus_contracts::TurnState::Unavailable => {
-                return Err(
-                    "native Claude turn state is unavailable; refusing mode switch".into(),
-                );
+                return Err("native Claude turn state is unavailable; refusing mode switch".into());
             }
         }
         if binding.check_input_health() != nexus_pty::InputHealth::Healthy {
@@ -11246,7 +11254,10 @@ impl PtySupervisor {
         id: &SessionId,
     ) -> Result<crate::daemon::opencode_plugin_bridge::OpenCodeIdleTeardownGuard, String> {
         let Some(bridge) = self.opencode_plugins.lock().unwrap().get(id).cloned() else {
-            return Err(format!("live headed OpenCode runtime {} is not bound", id.0));
+            return Err(format!(
+                "live headed OpenCode runtime {} is not bound",
+                id.0
+            ));
         };
         bridge.try_acquire_idle_teardown_guard()
     }
@@ -11278,7 +11289,11 @@ impl PtySupervisor {
         &self,
         id: &SessionId,
     ) -> Option<Arc<AntigravityTurnCompletion>> {
-        self.antigravity_completions.lock().unwrap().get(id).cloned()
+        self.antigravity_completions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
     }
 
     /// Capture an exact incarnation witness for a session whose bound PTY harness is definitively
@@ -12003,7 +12018,13 @@ impl PtySupervisor {
         }
         let sock_path = self
             .codex_bridge
-            .launch_with_options_and_proxy(session.clone(), opts, events, bridge_options, codex_proxy_url)
+            .launch_with_options_and_proxy(
+                session.clone(),
+                opts,
+                events,
+                bridge_options,
+                codex_proxy_url,
+            )
             .await
             .map_err(|e| PtyError::Spawn(format!("codex app-server launch failed: {e}")))?;
         let tui_thread_id = self
@@ -12469,7 +12490,10 @@ impl PtySupervisor {
         agent_id: &str,
     ) -> (crate::daemon::proxy_control::lifecycle::ProxySlot, bool) {
         let Some(store) = self.runtime_store.as_ref() else {
-            return (crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy, true);
+            return (
+                crate::daemon::proxy_control::lifecycle::ProxySlot::Legacy,
+                true,
+            );
         };
         let lifecycles = self.proxy_lifecycles.read().ok().and_then(|g| g.clone());
         if let Some((legacy, generic)) = lifecycles {
@@ -12523,7 +12547,8 @@ impl PtySupervisor {
         } else {
             crate::daemon::account_launch::ResolvedLaunchAccount::default()
         };
-        let (effective_proxy_url, use_proxy_isolated_auth) = if let Some(rt) = runtime_opt.as_deref()
+        let (effective_proxy_url, use_proxy_isolated_auth) = if let Some(rt) =
+            runtime_opt.as_deref()
         {
             let decision =
                 crate::daemon::account_launch::resolve_launch_proxy_decision_for_agent_slot(
@@ -12681,8 +12706,11 @@ impl PtySupervisor {
                     .await;
                 let ws_opt = self.ws_sink.read().ok().and_then(|g| g.clone());
                 if let Some(ws) = ws_opt {
-                    ws.project_runtime_binding(t.session, &nexus_contracts::AgentId(t.agent_id.to_string()))
-                        .await;
+                    ws.project_runtime_binding(
+                        t.session,
+                        &nexus_contracts::AgentId(t.agent_id.to_string()),
+                    )
+                    .await;
                 }
             }
         }
@@ -12704,8 +12732,9 @@ impl PtySupervisor {
         adopt_only: bool,
     ) -> Result<PreparedCodexOpts, PtyError> {
         nexus_harness_codex::skill::install_skill_only(t.cwd);
-        let launch_config = nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
-            .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
+        let launch_config =
+            nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
+                .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
         if let Some(cfg) = launch_config.as_ref() {
             let suppressed = mcp_hub
                 .as_ref()
@@ -12738,7 +12767,9 @@ impl PtySupervisor {
             || effective_proxy_url.is_some()
             || has_account_isolation;
         let server_dir = if dedicated_server {
-            Path::new(state_dir).join("codex-sessions").join(&t.session.0)
+            Path::new(state_dir)
+                .join("codex-sessions")
+                .join(&t.session.0)
         } else {
             nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(Path::new(state_dir))
         };
@@ -13493,7 +13524,7 @@ impl PtySupervisor {
         );
         if let Some(broker) = self.hook_decisions.get().cloned() {
             bridge.attach_hook_record_port(
-                broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>,
+                broker.clone() as Arc<dyn nexus_harness_core::HookRecordPort>
             );
             bridge.attach_decision_port(Arc::new(
                 crate::daemon::hook_decisions::AgentDecisionPort::new(broker, t.agent_id),
@@ -13613,9 +13644,7 @@ impl PtySupervisor {
                     .or_insert_with(|| serde_json::json!({}))
                     .as_object_mut()
                     .ok_or_else(|| {
-                        PtyError::Spawn(
-                            "OPENCODE_CONFIG_CONTENT skills must be an object".into(),
-                        )
+                        PtyError::Spawn("OPENCODE_CONFIG_CONTENT skills must be an object".into())
                     })?;
                 let paths_arr = skills_obj
                     .entry("paths")
@@ -14234,7 +14263,12 @@ pub(crate) fn nexus_runtime_env_with_home(
     // Launchers first scrub every inherited `NEXUS_*` variable so stale operator identity
     // cannot leak into a harness. Restore only daemon IPC discovery and the operator's explicit
     // Tokio runtime bound; child processes never receive direct durable-store coordinates.
-    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS", "NEXUS_TRACE_ID", "NEXUS_BOOT_ID"] {
+    for key in [
+        "NEXUS_NO_AUTOSTART",
+        "TOKIO_WORKER_THREADS",
+        "NEXUS_TRACE_ID",
+        "NEXUS_BOOT_ID",
+    ] {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 env.push((key.to_string(), value));
@@ -14369,7 +14403,10 @@ pub(crate) fn with_nexus_cli_path_from(
 }
 
 fn launch_path(cli: &str, nexus_exe: &str, existing: &str) -> Option<String> {
-    let dir = Path::new(cli).parent()?.to_str().filter(|s| !s.is_empty())?;
+    let dir = Path::new(cli)
+        .parent()?
+        .to_str()
+        .filter(|s| !s.is_empty())?;
     let sep = if cfg!(windows) { ';' } else { ':' };
     let mut path = dir.to_owned();
     if !existing.is_empty() {
@@ -14620,11 +14657,7 @@ fn merge_claude_trust(root: serde_json::Value, cwd: &str) -> serde_json::Value {
 /// Collect the directories Nexus may pre-trust in Claude's user config for this headed launch:
 /// the launch `cwd` and, if present in `--add-dir`, strictly Nexus's own internal `shared_bus_dir`
 /// (never arbitrary user-supplied `--add-dir` paths).
-fn claude_trust_dirs_for_launch(
-    cwd: &str,
-    args: &[String],
-    shared_bus_dir: &Path,
-) -> Vec<String> {
+fn claude_trust_dirs_for_launch(cwd: &str, args: &[String], shared_bus_dir: &Path) -> Vec<String> {
     let mut dirs = Vec::new();
     let mut push_unique = |candidate: String| {
         if !candidate.trim().is_empty() && !dirs.iter().any(|existing| existing == &candidate) {
@@ -14741,9 +14774,9 @@ fn materialize_pi_standing_instructions(
 }
 
 fn append_pi_standing_instructions_arg(args: &mut Vec<String>, instr_path: &Path) {
-    let already_has_flag = args.iter().any(|arg| {
-        arg == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
-    });
+    let already_has_flag = args
+        .iter()
+        .any(|arg| arg == "--append-system-prompt" || arg.starts_with("--append-system-prompt="));
     if already_has_flag {
         return;
     }

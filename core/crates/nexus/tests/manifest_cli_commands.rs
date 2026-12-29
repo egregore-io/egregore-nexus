@@ -365,7 +365,10 @@ async fn manifest_cli_routing_collisions_help_permissions_and_logging() {
         .expect("nexus --help after enable");
     assert!(help_after.status.success());
     let help_after_txt = String::from_utf8_lossy(&help_after.stdout);
-    assert!(help_after_txt.contains("Plugin Commands:"), "{help_after_txt}");
+    assert!(
+        help_after_txt.contains("Plugin Commands:"),
+        "{help_after_txt}"
+    );
     assert!(help_after_txt.contains("widgets"), "{help_after_txt}");
     assert!(
         help_after_txt.contains("Manage workspace widgets [plugin: widgets]"),
@@ -420,8 +423,20 @@ async fn manifest_cli_routing_collisions_help_permissions_and_logging() {
         .expect("open nexus.db");
     let store = Arc::new(daemon_store.compatibility_store());
     for (aid, sid, name, ck, tier) in [
-        ("a_test_agent", "s_test_agent", "kernel", "ck_test_agent", "agent"),
-        ("a_test_admin", "s_test_admin", "triage", "ck_test_admin", "admin"),
+        (
+            "a_test_agent",
+            "s_test_agent",
+            "kernel",
+            "ck_test_agent",
+            "agent",
+        ),
+        (
+            "a_test_admin",
+            "s_test_admin",
+            "triage",
+            "ck_test_admin",
+            "admin",
+        ),
     ] {
         nexus_store::repos::Agents::new(&store)
             .create(nexus_store::repos::NewAgent {
@@ -490,15 +505,60 @@ async fn manifest_cli_routing_collisions_help_permissions_and_logging() {
     //     OR spoofing `NEXUS_TIER=admin`!
     let invocations_before_denials = fs::read_to_string(&run_log).unwrap_or_default();
     for (label, ck, env_tier, args) in [
-        ("agent-rotate", "ck_test_agent", "agent", vec!["widgets", "rotate"]),
-        ("agent-write-custom-perm", "ck_test_agent", "agent", vec!["widgets", "write"]),
-        ("agent-flag-bypass-json", "ck_test_agent", "agent", vec!["widgets", "--json", "purge"]),
-        ("agent-flag-bypass-dashdash", "ck_test_agent", "agent", vec!["widgets", "--", "purge"]),
-        ("agent-flag-bypass-rotate", "ck_test_agent", "agent", vec!["widgets", "--format", "json", "rotate"]),
-        ("agent-spoofed-tier-admin", "ck_test_agent", "admin", vec!["widgets", "rotate"]),
-        ("unknown-ck-spoofed-tier-admin", "ck_unknown_spoof", "admin", vec!["widgets", "rotate"]),
-        ("admin-agent-purge", "ck_test_admin", "admin", vec!["widgets", "purge"]),
-        ("admin-agent-custom-perm", "ck_test_admin", "admin", vec!["widgets", "write"]),
+        (
+            "agent-rotate",
+            "ck_test_agent",
+            "agent",
+            vec!["widgets", "rotate"],
+        ),
+        (
+            "agent-write-custom-perm",
+            "ck_test_agent",
+            "agent",
+            vec!["widgets", "write"],
+        ),
+        (
+            "agent-flag-bypass-json",
+            "ck_test_agent",
+            "agent",
+            vec!["widgets", "--json", "purge"],
+        ),
+        (
+            "agent-flag-bypass-dashdash",
+            "ck_test_agent",
+            "agent",
+            vec!["widgets", "--", "purge"],
+        ),
+        (
+            "agent-flag-bypass-rotate",
+            "ck_test_agent",
+            "agent",
+            vec!["widgets", "--format", "json", "rotate"],
+        ),
+        (
+            "agent-spoofed-tier-admin",
+            "ck_test_agent",
+            "admin",
+            vec!["widgets", "rotate"],
+        ),
+        (
+            "unknown-ck-spoofed-tier-admin",
+            "ck_unknown_spoof",
+            "admin",
+            vec!["widgets", "rotate"],
+        ),
+        (
+            "admin-agent-purge",
+            "ck_test_admin",
+            "admin",
+            vec!["widgets", "purge"],
+        ),
+        (
+            "admin-agent-custom-perm",
+            "ck_test_admin",
+            "admin",
+            vec!["widgets", "write"],
+        ),
     ] {
         let out = clean_nexus_cmd(&nexus_home, &path_with_fake)
             .env("NEXUS_NAME", "kernel")
@@ -567,12 +627,30 @@ async fn manifest_cli_routing_collisions_help_permissions_and_logging() {
     // Verify structured spool logs contain `plugin.cli.routed` + `plugin.cli.denied`,
     // `plugin_id`, `trace_id`, `duration_ms`, `exit_code`, and ZERO secret argument leakage!
     let spool = read_cli_spool_logs(&nexus_home);
-    assert!(spool.contains("\"plugin.cli.routed\""), "missing routed log: {spool}");
-    assert!(spool.contains("\"plugin.cli.denied\""), "missing denied log: {spool}");
-    assert!(spool.contains("\"plugin_id\":\"widgets\""), "missing plugin_id: {spool}");
-    assert!(spool.contains("\"trace_id\":\"trc_"), "missing trace_id: {spool}");
-    assert!(spool.contains("\"duration_ms\":"), "missing duration_ms: {spool}");
-    assert!(spool.contains("\"exit_code\":0"), "missing exit_code: {spool}");
+    assert!(
+        spool.contains("\"plugin.cli.routed\""),
+        "missing routed log: {spool}"
+    );
+    assert!(
+        spool.contains("\"plugin.cli.denied\""),
+        "missing denied log: {spool}"
+    );
+    assert!(
+        spool.contains("\"plugin_id\":\"widgets\""),
+        "missing plugin_id: {spool}"
+    );
+    assert!(
+        spool.contains("\"trace_id\":\"trc_"),
+        "missing trace_id: {spool}"
+    );
+    assert!(
+        spool.contains("\"duration_ms\":"),
+        "missing duration_ms: {spool}"
+    );
+    assert!(
+        spool.contains("\"exit_code\":0"),
+        "missing exit_code: {spool}"
+    );
     assert!(
         !spool.contains("top-secret-arg-do-not-log"),
         "raw CLI arguments must never be written to logs: {spool}"

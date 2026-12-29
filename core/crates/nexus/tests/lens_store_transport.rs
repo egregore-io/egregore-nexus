@@ -223,7 +223,11 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
         }),
     )
     .await;
-    assert!(create_resp.error.is_none(), "create batch failed: {:?}", create_resp.error);
+    assert!(
+        create_resp.error.is_none(),
+        "create batch failed: {:?}",
+        create_resp.error
+    );
     let created = create_resp.result.unwrap();
     assert_eq!(created["revision"], 1);
     let seq1 = created["seq"].as_i64().unwrap();
@@ -305,7 +309,10 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
     assert!(tamper_resp.error.is_some());
     let tamper_err = tamper_resp.error.unwrap();
     assert_eq!(tamper_err.code, codes::CONFLICT);
-    assert_eq!(tamper_err.data.as_ref().unwrap()["kind"], "constraint_violation");
+    assert_eq!(
+        tamper_err.data.as_ref().unwrap()["kind"],
+        "constraint_violation"
+    );
 
     // 3. Paired phone reads the thread snapshot paired with exact (revision, seq).
     let read_resp = ipc_query(
@@ -320,7 +327,11 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
         }),
     )
     .await;
-    assert!(read_resp.error.is_none(), "read failed: {:?}", read_resp.error);
+    assert!(
+        read_resp.error.is_none(),
+        "read failed: {:?}",
+        read_resp.error
+    );
     let read_val = read_resp.result.unwrap();
     assert_eq!(read_val["revision"], 1);
     assert_eq!(read_val["seq"], seq1);
@@ -378,9 +389,17 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
         }),
     )
     .await;
-    assert!(reply_resp.error.is_none(), "phone reply failed: {:?}", reply_resp.error);
+    assert!(
+        reply_resp.error.is_none(),
+        "phone reply failed: {:?}",
+        reply_resp.error
+    );
     let sub_resp = sub_task.await.unwrap();
-    assert!(sub_resp.error.is_none(), "change wait failed: {:?}", sub_resp.error);
+    assert!(
+        sub_resp.error.is_none(),
+        "change wait failed: {:?}",
+        sub_resp.error
+    );
     let sub_val = sub_resp.result.unwrap();
     assert_eq!(sub_val["gap"], false);
     assert_eq!(sub_val["events"].as_array().unwrap().len(), 1);
@@ -400,7 +419,10 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
     row.insert("source".into(), json!("relay"));
     row.insert("relay_provider_id".into(), json!("nexus"));
     row.insert("relay_message_id".into(), json!("m_closed_1"));
-    row.insert("body".into(), json!("Reply delivered while all clients closed"));
+    row.insert(
+        "body".into(),
+        json!("Reply delivered while all clients closed"),
+    );
     row.insert("created_at".into(), json!(3000.0));
     let daemon_res = state
         .lens_store
@@ -446,7 +468,10 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
     )
     .await;
     assert!(by_addr_eq.error.is_none(), "{:?}", by_addr_eq.error);
-    assert_eq!(by_addr_eq.result.unwrap()["rows"][0]["id"], "ent_3_closed_client");
+    assert_eq!(
+        by_addr_eq.result.unwrap()["rows"][0]["id"],
+        "ent_3_closed_client"
+    );
 
     let by_addr_like = ipc_query(
         &state,
@@ -461,7 +486,10 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
     )
     .await;
     assert!(by_addr_like.error.is_none(), "{:?}", by_addr_like.error);
-    let like_rows = by_addr_like.result.unwrap()["rows"].as_array().unwrap().clone();
+    let like_rows = by_addr_like.result.unwrap()["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(like_rows.len(), 2);
     assert_eq!(like_rows[0]["address"], "TH-1:002:001");
     assert_eq!(like_rows[1]["address"], "TH-1:002");
@@ -502,7 +530,11 @@ async fn lens_store_threads_tables_read_guarded_batch_and_live_changes() {
         json!({ "table": "review_files", "limit": 5 }),
     )
     .await;
-    assert!(review_read.error.is_none(), "review_files table missing: {:?}", review_read.error);
+    assert!(
+        review_read.error.is_none(),
+        "review_files table missing: {:?}",
+        review_read.error
+    );
 }
 
 #[tokio::test]
@@ -548,7 +580,15 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
             "expectChanges": { "min": 1, "max": 1 }
         }]
     });
-    assert!(ipc_query(&state, Some(owner.clone()), "lens.store.batch", first_params.clone()).await.error.is_none());
+    assert!(ipc_query(
+        &state,
+        Some(owner.clone()),
+        "lens.store.batch",
+        first_params.clone()
+    )
+    .await
+    .error
+    .is_none());
 
     // 1. Stale revision refused with 409 stale_revision { expected: 0, actual: 1 }.
     let stale = ipc_query(
@@ -575,11 +615,20 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
     assert_eq!(stale_err.data.as_ref().unwrap()["actual"], 1);
 
     // 2. Exact duplicate mutationId by owner returns 409 duplicate_mutation_id WITH original receipt.
-    let dup = ipc_query(&state, Some(owner.clone()), "lens.store.batch", first_params).await;
+    let dup = ipc_query(
+        &state,
+        Some(owner.clone()),
+        "lens.store.batch",
+        first_params,
+    )
+    .await;
     assert!(dup.error.is_some());
     let dup_err = dup.error.unwrap();
     assert_eq!(dup_err.code, codes::CONFLICT);
-    assert_eq!(dup_err.data.as_ref().unwrap()["kind"], "duplicate_mutation_id");
+    assert_eq!(
+        dup_err.data.as_ref().unwrap()["kind"],
+        "duplicate_mutation_id"
+    );
     assert_eq!(dup_err.data.as_ref().unwrap()["receipt"]["revision"], 1);
 
     // 3. Reused mutationId with different intent returns 409 mutation_id_conflict (no receipt).
@@ -603,7 +652,10 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
     assert!(conflict.error.is_some());
     let conf_err = conflict.error.unwrap();
     assert_eq!(conf_err.code, codes::CONFLICT);
-    assert_eq!(conf_err.data.as_ref().unwrap()["kind"], "mutation_id_conflict");
+    assert_eq!(
+        conf_err.data.as_ref().unwrap()["kind"],
+        "mutation_id_conflict"
+    );
 
     // 4. Second identity probing owner's mutationId via batch OR receipt -> 403 FORBIDDEN (zero leak).
     let peer_probe_batch = ipc_query(
@@ -655,7 +707,13 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
     )
     .await;
     assert!(peer_changes.error.is_none());
-    assert_eq!(peer_changes.result.unwrap()["events"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        peer_changes.result.unwrap()["events"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // 6. Forbidden/missing row update with expectChanges.min=1 rolls back entire multi-op batch.
     let forbidden_row = ipc_query(
@@ -751,9 +809,14 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         }),
     )
     .await;
-    let ins_err = first_insert_race.error.expect("expected ref_counter_conflict on duplicate insert");
+    let ins_err = first_insert_race
+        .error
+        .expect("expected ref_counter_conflict on duplicate insert");
     assert_eq!(ins_err.code, codes::CONFLICT);
-    assert_eq!(ins_err.data.as_ref().unwrap()["kind"], "ref_counter_conflict");
+    assert_eq!(
+        ins_err.data.as_ref().unwrap()["kind"],
+        "ref_counter_conflict"
+    );
     assert_eq!(ins_err.data.as_ref().unwrap()["cause"], "unique_name");
     assert_eq!(ins_err.data.as_ref().unwrap()["operationIndex"], 0);
 
@@ -777,9 +840,14 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         }),
     )
     .await;
-    let cas_err = cas_race.error.expect("expected ref_counter_conflict on CAS miss");
+    let cas_err = cas_race
+        .error
+        .expect("expected ref_counter_conflict on CAS miss");
     assert_eq!(cas_err.code, codes::CONFLICT);
-    assert_eq!(cas_err.data.as_ref().unwrap()["kind"], "ref_counter_conflict");
+    assert_eq!(
+        cas_err.data.as_ref().unwrap()["kind"],
+        "ref_counter_conflict"
+    );
     assert_eq!(cas_err.data.as_ref().unwrap()["cause"], "compare_mismatch");
     assert_eq!(cas_err.data.as_ref().unwrap()["operationIndex"], 0);
     assert_eq!(cas_err.data.as_ref().unwrap()["actual"], 0);
@@ -800,9 +868,14 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         }),
     )
     .await;
-    let chk_err = check_violation.error.expect("expected constraint_violation on negative value");
+    let chk_err = check_violation
+        .error
+        .expect("expected constraint_violation on negative value");
     assert_eq!(chk_err.code, codes::CONFLICT);
-    assert_eq!(chk_err.data.as_ref().unwrap()["kind"], "constraint_violation");
+    assert_eq!(
+        chk_err.data.as_ref().unwrap()["kind"],
+        "constraint_violation"
+    );
 
     // 6c. file_identities guarded compare miss and unique location collisions return
     //     409 CONFLICT with kind = "file_identity_conflict" while preserving FORBIDDEN for auth.
@@ -857,8 +930,14 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         .error
         .expect("expected file_identity_conflict on stale location update");
     assert_eq!(stale_err.code, codes::CONFLICT);
-    assert_eq!(stale_err.data.as_ref().unwrap()["kind"], "file_identity_conflict");
-    assert_eq!(stale_err.data.as_ref().unwrap()["cause"], "compare_mismatch");
+    assert_eq!(
+        stale_err.data.as_ref().unwrap()["kind"],
+        "file_identity_conflict"
+    );
+    assert_eq!(
+        stale_err.data.as_ref().unwrap()["cause"],
+        "compare_mismatch"
+    );
     assert_eq!(stale_err.data.as_ref().unwrap()["operationIndex"], 0);
 
     let dup_loc_insert = ipc_query(
@@ -887,7 +966,10 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         .error
         .expect("expected file_identity_conflict on duplicate location insert");
     assert_eq!(loc_err.code, codes::CONFLICT);
-    assert_eq!(loc_err.data.as_ref().unwrap()["kind"], "file_identity_conflict");
+    assert_eq!(
+        loc_err.data.as_ref().unwrap()["kind"],
+        "file_identity_conflict"
+    );
     assert_eq!(loc_err.data.as_ref().unwrap()["cause"], "location_conflict");
     assert_eq!(loc_err.data.as_ref().unwrap()["operationIndex"], 0);
 
@@ -940,7 +1022,11 @@ async fn lens_store_refuses_stale_write_duplicate_id_forbidden_row_and_cross_ide
         json!({ "table": "comment_threads", "subject": sub }),
     )
     .await;
-    assert!(ro_read.error.is_none(), "read-only paired device should read: {:?}", ro_read.error);
+    assert!(
+        ro_read.error.is_none(),
+        "read-only paired device should read: {:?}",
+        ro_read.error
+    );
 
     let ro_batch = ipc_query(
         &state,
@@ -1191,10 +1277,13 @@ async fn lens_store_latency_and_queue_delay_measurement() {
             }),
         )
         .await;
-        assert!(resp.error.is_none(), "perf write {i} failed: {:?}", resp.error);
+        assert!(
+            resp.error.is_none(),
+            "perf write {i} failed: {:?}",
+            resp.error
+        );
         write_us.push(t0.elapsed().as_micros() as u64);
-        max_queue_ms =
-            max_queue_ms.max(resp.result.unwrap()["queueWaitMs"].as_u64().unwrap_or(0));
+        max_queue_ms = max_queue_ms.max(resp.result.unwrap()["queueWaitMs"].as_u64().unwrap_or(0));
     }
 
     let mut read_us = Vec::with_capacity(200);
@@ -1236,10 +1325,14 @@ async fn lens_store_atomic_rows_guard_replay_and_rollback() {
     let dir = tempfile::tempdir().unwrap();
     let (_db, state) = build_state(&dir, "bulk", 1000).await;
     let caller = Some(local_operator("owner"));
-    let rows: Vec<_> = (0..300).map(|i| json!({
-        "thread_id": format!("t{i}"), "subject_kind": "task", "subject_key": "item",
-        "reason": "ticket done", "cause": "subject", "closed_at": 42
-    })).collect();
+    let rows: Vec<_> = (0..300)
+        .map(|i| {
+            json!({
+                "thread_id": format!("t{i}"), "subject_kind": "task", "subject_key": "item",
+                "reason": "ticket done", "cause": "subject", "closed_at": 42
+            })
+        })
+        .collect();
     let mut request = json!({
         "subject": "task:item", "mutationId": "close", "expectedRevision": 0,
         "operations": [{
@@ -1249,30 +1342,55 @@ async fn lens_store_atomic_rows_guard_replay_and_rollback() {
     });
     let mut invalid = request.clone();
     invalid["operations"][0]["rows"][299]["cause"] = json!("bad");
-    assert!(ipc_query(&state, caller.clone(), "lens.store.batch", invalid).await.error.is_some());
+    assert!(
+        ipc_query(&state, caller.clone(), "lens.store.batch", invalid)
+            .await
+            .error
+            .is_some()
+    );
     let read = json!({"subject": "task:item", "table": "comment_thread_closures", "limit": 500});
-    let before = ipc_query(&state, caller.clone(), "lens.store.read", read.clone()).await.result.unwrap();
+    let before = ipc_query(&state, caller.clone(), "lens.store.read", read.clone())
+        .await
+        .result
+        .unwrap();
     assert_eq!(before["rows"], json!([]));
     assert_eq!(before["revision"], 0);
     let result = ipc_query(&state, caller.clone(), "lens.store.batch", request.clone()).await;
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(result.result.unwrap()["operationChanges"], json!([300]));
-    let after = ipc_query(&state, caller.clone(), "lens.store.read", read).await.result.unwrap();
+    let after = ipc_query(&state, caller.clone(), "lens.store.read", read)
+        .await
+        .result
+        .unwrap();
     assert_eq!(after["rows"].as_array().unwrap().len(), 300);
     assert_eq!(after["revision"], 1);
     let newest = ipc_query(
-        &state, caller.clone(), "lens.store.read",
+        &state,
+        caller.clone(),
+        "lens.store.read",
         json!({
             "subject": "task:item", "table": "comment_thread_closures", "limit": 1,
             "orderBy": [{"col":"closed_at","dir":"desc"},{"col":"insertion_order","dir":"desc"}]
         }),
-    ).await.result.unwrap();
-    assert_eq!(newest["rows"][0]["thread_id"], request["operations"][0]["rows"][299]["thread_id"]);
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(
+        newest["rows"][0]["thread_id"],
+        request["operations"][0]["rows"][299]["thread_id"]
+    );
     let retry = ipc_query(&state, caller.clone(), "lens.store.batch", request.clone()).await;
-    assert_eq!(retry.error.unwrap().data.unwrap()["kind"], "duplicate_mutation_id");
+    assert_eq!(
+        retry.error.unwrap().data.unwrap()["kind"],
+        "duplicate_mutation_id"
+    );
     request["operations"][0]["rows"][1]["closed_at"] = json!(44);
     let conflict = ipc_query(&state, caller, "lens.store.batch", request).await;
-    assert_eq!(conflict.error.unwrap().data.unwrap()["kind"], "mutation_id_conflict");
+    assert_eq!(
+        conflict.error.unwrap().data.unwrap()["kind"],
+        "mutation_id_conflict"
+    );
 }
 
 #[tokio::test]
@@ -1298,7 +1416,12 @@ async fn lens_store_bulk_validates_shape_and_aggregate_budget() {
         "op":"insert", "table":"ref_counters", "rows":[row, {"name":"other","value":1}],
         "expectChanges":{"max":1}
     }]);
-    assert!(ipc_query(&state, caller.clone(), "lens.store.batch", batch.clone()).await.error.is_some());
+    assert!(
+        ipc_query(&state, caller.clone(), "lens.store.batch", batch.clone())
+            .await
+            .error
+            .is_some()
+    );
     batch["operations"][0]["expectChanges"] = json!({"min":2,"max":2});
     let ok = ipc_query(&state, caller, "lens.store.batch", batch).await;
     assert_eq!(ok.result.unwrap()["operationChanges"], json!([2]));
@@ -1439,7 +1562,10 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         Some(1),
         "node",
         vec!["/usr/bin/node".into(), plain_canon.to_string_lossy().into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/plain-worker.service\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/plain-worker.service\n"
+                .into(),
+        ),
         Some("/usr/bin/node"),
         Some(dir.path()),
         None,
@@ -1472,16 +1598,17 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         pid: Some(400),
     };
 
-    let make_req = |caller: Option<DaemonIpcCaller>, method: &str, params: Value| DaemonIpcRequest {
-        version: DAEMON_IPC_PROTOCOL_VERSION,
-        request_id: format!("req_{}", uuid::Uuid::new_v4()),
-        token: "test-ipc-tok".into(),
-        caller,
-        call: DaemonIpcCall::Query {
-            method: method.into(),
-            params,
-        },
-    };
+    let make_req =
+        |caller: Option<DaemonIpcCaller>, method: &str, params: Value| DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            request_id: format!("req_{}", uuid::Uuid::new_v4()),
+            token: "test-ipc-tok".into(),
+            caller,
+            call: DaemonIpcCall::Query {
+                method: method.into(),
+                params,
+            },
+        };
 
     // 1. Register Lens with full_operator delegation and mint its pass-through session.
     let reg_lens = daemon_ipc::handle_request_with_key_proof(
@@ -1505,8 +1632,14 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         None,
     )
     .await;
-    assert!(reg_lens.error.is_none(), "register lens failed: {reg_lens:?}");
-    assert_eq!(reg_lens.result.as_ref().unwrap()["delegationScope"], json!("full_operator"));
+    assert!(
+        reg_lens.error.is_none(),
+        "register lens failed: {reg_lens:?}"
+    );
+    assert_eq!(
+        reg_lens.result.as_ref().unwrap()["delegationScope"],
+        json!("full_operator")
+    );
 
     let mint_lens = daemon_ipc::handle_request_with_key_proof(
         &state,
@@ -1628,7 +1761,10 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
     )
     .await;
     assert!(lens_read.error.is_none());
-    assert_eq!(lens_read.result.unwrap()["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        lens_read.result.unwrap()["rows"].as_array().unwrap().len(),
+        1
+    );
 
     let lens_rcpt = daemon_ipc::handle_request_with_key_proof(
         &state,
@@ -1738,7 +1874,10 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         None,
     )
     .await;
-    assert!(reg_plain.error.is_none(), "register plain failed: {reg_plain:?}");
+    assert!(
+        reg_plain.error.is_none(),
+        "register plain failed: {reg_plain:?}"
+    );
 
     let mint_plain = daemon_ipc::handle_request_with_key_proof(
         &state,
@@ -1750,7 +1889,10 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         None,
     )
     .await;
-    assert!(mint_plain.error.is_none(), "mint plain failed: {mint_plain:?}");
+    assert!(
+        mint_plain.error.is_none(),
+        "mint plain failed: {mint_plain:?}"
+    );
     let plain_body = mint_plain.result.unwrap();
     assert_eq!(plain_body["delegationScope"], Value::Null);
     let plain_caller = DaemonIpcCaller {

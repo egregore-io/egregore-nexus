@@ -102,11 +102,8 @@ impl AppState {
                     // Subscribe AND wait for monitor readiness BEFORE probing so an unlock racing
                     // with startup is never missed.
                     let ready_rx = st.spawn_owner_key_unlock_listener();
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        ready_rx,
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_millis(500), ready_rx).await;
                     let has_gui = crate::daemon::session_mint::has_graphical_or_secret_service();
                     let enforce_succession = st
                         .process_identity_policy
@@ -123,10 +120,7 @@ impl AppState {
                         Ok(crate::daemon::session_mint::OwnerKeyState::Unlocked { .. }) => {
                             let _ = st
                                 .session_mints
-                                .flush_pending_signatures_with_policy(
-                                    &st.store,
-                                    enforce_succession,
-                                )
+                                .flush_pending_signatures_with_policy(&st.store, enforce_succession)
                                 .await;
                             let _ = st.reconcile_missing_service_mints().await;
                         }
@@ -241,7 +235,9 @@ impl AppState {
 
     /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
     /// is bound to `"local-operator"`, and has been projected to Gateway.
-    pub async fn ensure_owner_identity(&self) -> Result<Option<nexus_contracts::AgentId>, NexusError> {
+    pub async fn ensure_owner_identity(
+        &self,
+    ) -> Result<Option<nexus_contracts::AgentId>, NexusError> {
         let display_name = crate::local_operator::display_name();
         self.identity
             .ensure_owner_identity(&self.project, &display_name)
@@ -656,13 +652,16 @@ impl AppState {
                 Disconnected,
                 Connecting {
                     child: tokio::process::Child,
-                    stdout_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
-                    stderr_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+                    stdout_lines:
+                        tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+                    stderr_lines:
+                        tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
                     started_at: std::time::Instant,
                 },
                 Subscribed {
                     _child: tokio::process::Child,
-                    stdout_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+                    stdout_lines:
+                        tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
                     started_at: std::time::Instant,
                 },
             }
@@ -901,7 +900,10 @@ impl AppState {
 
     pub async fn sweep_stale_session_key_files(&self) -> usize {
         let mut active_sessions = std::collections::HashSet::new();
-        if let Ok(runtimes) = AgentRuntimes::new(&self.store).list_active_runtime_pids().await {
+        if let Ok(runtimes) = AgentRuntimes::new(&self.store)
+            .list_active_runtime_pids()
+            .await
+        {
             for (runtime_id, _) in runtimes {
                 active_sessions.insert(runtime_id);
             }
@@ -945,10 +947,8 @@ impl AppState {
         if self.presence.is_background_offline_fenced() {
             return Ok(());
         }
-        self.session_key_proofs.revoke_session_with_home(
-            std::path::Path::new(&self.nexus_home),
-            &session.0,
-        );
+        self.session_key_proofs
+            .revoke_session_with_home(std::path::Path::new(&self.nexus_home), &session.0);
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(session);
         }
@@ -1318,23 +1318,25 @@ impl AppState {
                                 else {
                                     continue;
                                 };
-                                let stopped_under_lease =
-                                    match self.is_stopped_checked(&sid.0, aid).await {
-                                        Ok(stopped) => stopped,
-                                        Err(err) => {
-                                            tracing::warn!(
-                                                target: "nexus::presence",
-                                                event = "presence.reconcile.drift",
-                                                outcome = "skip",
-                                                session_id = %sid.0,
-                                                agent = %row.display_name(),
-                                                drift = "stop_recheck_under_lease_failed_closed",
-                                                error = %err,
-                                                "aborting periodic mux re-adopt: stop recheck under lease failed closed"
-                                            );
-                                            continue;
-                                        }
-                                    };
+                                let stopped_under_lease = match self
+                                    .is_stopped_checked(&sid.0, aid)
+                                    .await
+                                {
+                                    Ok(stopped) => stopped,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: "nexus::presence",
+                                            event = "presence.reconcile.drift",
+                                            outcome = "skip",
+                                            session_id = %sid.0,
+                                            agent = %row.display_name(),
+                                            drift = "stop_recheck_under_lease_failed_closed",
+                                            error = %err,
+                                            "aborting periodic mux re-adopt: stop recheck under lease failed closed"
+                                        );
+                                        continue;
+                                    }
+                                };
                                 if stopped_under_lease || supervisor.transport().is_bound(sid) {
                                     continue;
                                 }
@@ -1505,8 +1507,7 @@ impl AppState {
                     _ => false,
                 };
             let verified_idle =
-                self.is_acp_session_verified_idle(sid, effective_transport)
-                    || headed_verified_idle;
+                self.is_acp_session_verified_idle(sid, effective_transport) || headed_verified_idle;
             let snapshot = self.activity_liveness.snapshot_for_session_with_turn_state(
                 &sid.0,
                 now_ms,
@@ -1524,9 +1525,7 @@ impl AppState {
             }
             let target_presence = status.as_presence();
             let current_token = row.presence.as_deref();
-            let runtime_presence_token = runtime_row
-                .as_ref()
-                .and_then(|rt| rt.presence.as_deref());
+            let runtime_presence_token = runtime_row.as_ref().and_then(|rt| rt.presence.as_deref());
             let target_token = match target_presence {
                 Presence::Busy => "busy",
                 Presence::Online => "online",
@@ -1589,10 +1588,10 @@ impl AppState {
                             .agent
                             .is_harness_alive(sid)
                             .unwrap_or_else(|| os_pid.is_some_and(os_pid_is_alive));
-                        let accepting_input =
-                            self.agent.check_harness_input_health(sid).map(|health| {
-                                matches!(health, nexus_contracts::InputHealth::Healthy)
-                            });
+                        let accepting_input = self
+                            .agent
+                            .check_harness_input_health(sid)
+                            .map(|health| matches!(health, nexus_contracts::InputHealth::Healthy));
                         let evidence = WedgeEvidence {
                             no_activity_secs: elapsed_secs,
                             threshold_secs: DEFAULT_WEDGE_CHECK_THRESHOLD_SECS,
@@ -1838,11 +1837,7 @@ impl AppState {
                     crate::daemon::auth_sign_in::report_sign_in_required(self, req).await;
                 }
             } else if normal_prompt_confirmed {
-                let tracked_active = self
-                    .setup_screen_active
-                    .lock()
-                    .unwrap()
-                    .contains(&session);
+                let tracked_active = self.setup_screen_active.lock().unwrap().contains(&session);
                 let durably_needs_setup = if tracked_active {
                     true
                 } else {
@@ -1906,16 +1901,14 @@ impl AppState {
                         .terminal_screen(&session)
                         .is_some_and(|current| Arc::ptr_eq(&current, &screen))
                 {
-                    let quota_active =
-                        crate::daemon::quota_exhausted::active_for_session(&session).is_some()
-                            || Sessions::new(&self.store)
-                                .find_by_session_id(&session)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|row| {
-                                    row.presence.as_deref() == Some("quota_exhausted")
-                                });
+                    let quota_active = crate::daemon::quota_exhausted::active_for_session(&session)
+                        .is_some()
+                        || Sessions::new(&self.store)
+                            .find_by_session_id(&session)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|row| row.presence.as_deref() == Some("quota_exhausted"));
                     if quota_active && inspect_quota_screen(&screen, kind).is_none() {
                         crate::daemon::quota_exhausted::clear_quota_exhausted_if_active(
                             self,
@@ -1936,15 +1929,13 @@ impl AppState {
                 // mentioning OAuth URLs or auth strings never trigger false positives.
                 let screen_text = screen.contents();
                 let harness_name = setup_kind_harness_name(kind);
-                if let Some(req) =
-                    crate::daemon::auth_sign_in::detect_blocking_pty_sign_in_screen(
-                        harness_name,
-                        &session,
-                        None,
-                        None,
-                        &screen_text,
-                    )
-                {
+                if let Some(req) = crate::daemon::auth_sign_in::detect_blocking_pty_sign_in_screen(
+                    harness_name,
+                    &session,
+                    None,
+                    None,
+                    &screen_text,
+                ) {
                     crate::daemon::auth_sign_in::report_sign_in_required(self, req).await;
                 }
             }
@@ -1971,7 +1962,11 @@ impl AppState {
                 let Some(pty) = account_ctx.pty.upgrade() else {
                     return;
                 };
-                if pty.codex_transport().session_for_thread(thread_id).is_some() {
+                if pty
+                    .codex_transport()
+                    .session_for_thread(thread_id)
+                    .is_some()
+                {
                     account_ctx.setup_monitor_kick.notify_one();
                 }
             }));
@@ -1987,11 +1982,7 @@ impl AppState {
             compact_retry_not_before: self.compact_retry_not_before.clone(),
             bell: self.loop_wiring.as_ref().map(|w| w.bell.clone()),
             registry: self.loop_wiring.as_ref().map(|w| w.registry.clone()),
-            pty: self
-                .pty
-                .as_ref()
-                .map(Arc::downgrade)
-                .unwrap_or_default(),
+            pty: self.pty.as_ref().map(Arc::downgrade).unwrap_or_default(),
         }
     }
 

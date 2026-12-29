@@ -272,7 +272,10 @@ pub fn load_pinned_operator_public_key_in_dir(key_dir: &Path) -> Result<[u8; 32]
     })?;
     let mut lines = contents.lines().filter(|l| !l.trim().is_empty());
     let first = lines.next().ok_or_else(|| {
-        NexusError::Invalid(format!("pinned operator.pub is empty: {}", pub_path.display()))
+        NexusError::Invalid(format!(
+            "pinned operator.pub is empty: {}",
+            pub_path.display()
+        ))
     })?;
     if lines.next().is_some() {
         return Err(NexusError::Invalid(format!(
@@ -372,7 +375,9 @@ pub fn verify_signed_tier(
     let canonical = canonical_tier_message(agent_id, signed);
     verifying_key
         .verify_strict(canonical.as_bytes(), &signature)
-        .map_err(|_| NexusError::Invalid("signedTier Ed25519 signature verification failed".into()))?;
+        .map_err(|_| {
+            NexusError::Invalid("signedTier Ed25519 signature verification failed".into())
+        })?;
     Ok(level)
 }
 
@@ -881,8 +886,11 @@ fn row_to_binding(row: &libsql::Row) -> Result<SessionBindingRow, NexusError> {
     let key_id = get_opt_text(row, 3)?;
     let public_key = get_opt_text(row, 4)?;
     let revoked_raw = get_text(row, 5)?;
-    let revoked_key_ids: Vec<String> = serde_json::from_str(&revoked_raw)
-        .map_err(|e| NexusError::Store(format!("corrupt session_bindings.revoked_key_ids_json: {e}")))?;
+    let revoked_key_ids: Vec<String> = serde_json::from_str(&revoked_raw).map_err(|e| {
+        NexusError::Store(format!(
+            "corrupt session_bindings.revoked_key_ids_json: {e}"
+        ))
+    })?;
     let tier = IdentityTierLevel::parse(&get_text(row, 6)?)?;
     let tier_version = get_opt_int(row, 7)?.unwrap_or(0);
     let tier_updated_at = get_opt_text(row, 8)?;
@@ -958,7 +966,11 @@ mod tests {
         assert_eq!(b.active_session_id.as_deref(), Some("s_1"));
 
         // 2. Detach with wrong session is a no-op
-        let still = repo.detach(agent_id, "s_other", 1001).await.unwrap().unwrap();
+        let still = repo
+            .detach(agent_id, "s_other", 1001)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(still.status, SessionBindingStatus::Active);
         assert_eq!(still.active_session_id.as_deref(), Some("s_1"));
 

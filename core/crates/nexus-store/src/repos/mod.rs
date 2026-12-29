@@ -77,8 +77,7 @@ pub use child_stream_events::{
 };
 pub use command_intents::{
     CommandIntentDepth, CommandIntentReceipt, CommandIntentRow, CommandIntents, NewCommandIntent,
-    RequeuedProviderPrompt,
-    PromptCommandOutcome,
+    PromptCommandOutcome, RequeuedProviderPrompt,
 };
 pub use command_queue::{CommandQueue, CommandQueueEventsPage, CommandQueueMutationOutcome};
 pub use conversation_steps::{
@@ -86,12 +85,6 @@ pub use conversation_steps::{
     step_store_write_count, AllocatedStep, ConversationStepRow, ConversationSteps,
     HelperStreamSummary, NewConversationStep, StepStamp, CONVERSATION_STEPS_SCHEMA_SQL,
     LIVE_STEP_NUMBER_BASE,
-};
-pub use hook_notices::{HookNotice, HookNotices};
-pub use job_receiver_prefs::{
-    utc_day_key, JobReceiverMessageRow, JobReceiverMuteRow, JobReceiverPrefs,
-    JobReceiverStatRow, RecordJobDelivery, RecordJobFailure, JOB_RECEIVER_PREFS_SCHEMA_SQL,
-    JOB_SILENCE_EXPIRY_MS, MAX_RECENT_MESSAGES_PER_PAIR,
 };
 pub use daemon_state::{
     quota_exhausted_state_key, DaemonState, HarnessDesiredState, HarnessSupervision,
@@ -108,6 +101,7 @@ pub use delivery_obligations::{
 pub use developer_events::{
     DeveloperEventRow, DeveloperEvents, NewDeveloperEvent, AGENT_LIFECYCLE_TOPIC,
 };
+pub use hook_notices::{HookNotice, HookNotices};
 pub use identity_sessions::{IdentitySessionRow, IdentitySessions, NewIdentitySession};
 pub use inbox::{
     DeadLetterEntry, DeadLetterFilter, DeadLetterMutation, DeadLetterSelector, DeadLetterSummary,
@@ -120,6 +114,11 @@ pub use inbox_subscriptions::{
 pub use initial_prompts::{
     InitialPromptDeliveries, InitialPromptInsert, InitialPromptInsertOutcome, InitialPromptRow,
 };
+pub use job_receiver_prefs::{
+    utc_day_key, JobReceiverMessageRow, JobReceiverMuteRow, JobReceiverPrefs, JobReceiverStatRow,
+    RecordJobDelivery, RecordJobFailure, JOB_RECEIVER_PREFS_SCHEMA_SQL, JOB_SILENCE_EXPIRY_MS,
+    MAX_RECENT_MESSAGES_PER_PAIR,
+};
 pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
@@ -128,11 +127,11 @@ pub use metadata::{
     parse_agent_auto_approve_permissions, parse_agent_auto_reply, parse_agent_default_mode,
     parse_agent_proxy_choice, parse_agent_proxy_enabled, resolve_agent_auto_approve_permissions,
     resolve_agent_auto_reply, resolve_agent_proxy_choice, resolve_agent_proxy_enabled,
-    try_resolve_agent_auto_reply, AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
+    try_resolve_agent_auto_reply, AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity,
+    AGENT_ACL_AUDIT_MAX_EVENTS, AGENT_ACL_AUDIT_METADATA_KEY,
+    AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY,
     AGENT_DEFAULT_MODE_METADATA_KEY, AGENT_PROXY_CHOICE_METADATA_KEY,
-    AGENT_PROXY_ENABLED_METADATA_KEY, AgentMetadataWriter, EntityMetadataRow, Metadata,
-    MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS, AGENT_ACL_AUDIT_METADATA_KEY,
-    AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY, AGENT_SYSTEM_IDENTITY_METADATA_KEY,
+    AGENT_PROXY_ENABLED_METADATA_KEY, AGENT_ROLE_METADATA_KEY, AGENT_SYSTEM_IDENTITY_METADATA_KEY,
     AGENT_SYSTEM_ROLE, MESSAGE_AUTO_REPLY_METADATA_KEY, MESSAGE_RELAY_METADATA_KEY,
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
@@ -148,10 +147,10 @@ pub use remote_devices::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDev
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
 pub use session_bindings::{
     canonical_tier_message, decode_ed25519_public_key_b64url,
-    load_pinned_operator_public_key_in_dir,
-    operator_key_fingerprint, validate_binding_agent_id, verify_signed_tier, IdentityTierLevel,
-    SessionBindingRow, SessionBindingStatus, SessionBindings, SignedTierPayload,
-    UpdateAuthOutcome, UpdateSessionBindingAuth, SIGNED_TIER_DOMAIN,
+    load_pinned_operator_public_key_in_dir, operator_key_fingerprint, validate_binding_agent_id,
+    verify_signed_tier, IdentityTierLevel, SessionBindingRow, SessionBindingStatus,
+    SessionBindings, SignedTierPayload, UpdateAuthOutcome, UpdateSessionBindingAuth,
+    SIGNED_TIER_DOMAIN,
 };
 pub use session_mint_checkpoints::{
     ArchivedSessionMintRow, SessionMintCheckpointRow, SessionMintCheckpoints,

@@ -103,10 +103,7 @@ pub fn build_safe_job_env(job: &ScheduledJobRow) -> Vec<(String, String)> {
     }
     if !has_path {
         #[cfg(unix)]
-        env.push((
-            "PATH".into(),
-            "/usr/local/bin:/usr/bin:/bin".into(),
-        ));
+        env.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()));
         #[cfg(windows)]
         env.push((
             "PATH".into(),
@@ -190,10 +187,7 @@ impl TailCapture {
     }
 }
 
-async fn drain_reader_into<R: AsyncRead + Unpin>(
-    mut reader: R,
-    capture: Arc<Mutex<TailCapture>>,
-) {
+async fn drain_reader_into<R: AsyncRead + Unpin>(mut reader: R, capture: Arc<Mutex<TailCapture>>) {
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf).await {
@@ -395,12 +389,7 @@ fn prepare_command(job: &ScheduledJobRow) -> Result<Command, String> {
     if let Some(args) = job.args.as_ref() {
         cmd.args(args);
     }
-    if let Some(cwd) = job
-        .cwd
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(cwd) = job.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.current_dir(cwd);
     }
     cmd.env_clear();
@@ -414,10 +403,7 @@ fn prepare_command(job: &ScheduledJobRow) -> Result<Command, String> {
 }
 
 /// Execute a single scheduled script job with clean env, timeout, and process-tree cleanup.
-pub async fn run_script_process(
-    job: &ScheduledJobRow,
-    shutdown: Arc<Notify>,
-) -> ScriptRunOutcome {
+pub async fn run_script_process(job: &ScheduledJobRow, shutdown: Arc<Notify>) -> ScriptRunOutcome {
     let started = Instant::now();
     let timeout_secs = job.timeout_secs.unwrap_or(60).clamp(1, 600) as u64;
     let mut cmd = match prepare_command(job) {
@@ -445,7 +431,10 @@ pub async fn run_script_process(
                 output_hash: String::new(),
                 output_excerpt: String::new(),
                 output_non_empty: false,
-                spawn_error: Some(format!("failed to spawn {}: {err}", job.program.as_deref().unwrap_or(""))),
+                spawn_error: Some(format!(
+                    "failed to spawn {}: {err}",
+                    job.program.as_deref().unwrap_or("")
+                )),
             };
         }
     };
@@ -720,7 +709,10 @@ impl JobExecutionRuntime {
     /// Latches cancellation and joins any stopped/replaced watcher task before spawning its replacement.
     pub async fn reconcile_watchers(&self, state: &Arc<AppState>) {
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        let desired = match ScheduledJobs::new(&state.store).list_enabled_watchers().await {
+        let desired = match ScheduledJobs::new(&state.store)
+            .list_enabled_watchers()
+            .await
+        {
             Ok(list) => list,
             Err(err) => {
                 tracing::warn!(error = %err, "failed to load enabled watcher jobs");

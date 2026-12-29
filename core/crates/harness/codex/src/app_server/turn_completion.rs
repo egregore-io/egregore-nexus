@@ -677,9 +677,7 @@ impl CodexTurnTracker {
             OwnerPhase::Provisional(expected) => thread
                 .zip(expected.as_deref())
                 .is_none_or(|(t, exp)| t == exp),
-            OwnerPhase::Published(root) => {
-                !inner.disconnected && thread.is_none_or(|t| root == t)
-            }
+            OwnerPhase::Published(root) => !inner.disconnected && thread.is_none_or(|t| root == t),
             OwnerPhase::Revoked | OwnerPhase::Legacy => false,
         };
         if !phase_ok {
@@ -2023,11 +2021,7 @@ impl CodexTurnTracker {
                         } else {
                             exact_claimed = true;
                         }
-                        confirmed.push((
-                            None,
-                            pending.receipt_kind.clone(),
-                            pending.text.clone(),
-                        ));
+                        confirmed.push((None, pending.receipt_kind.clone(), pending.text.clone()));
                     }
                 }
             }
@@ -2607,11 +2601,7 @@ fn bind_accepted_echo_entry(inner: &mut Inner, thread_id: &str, echo: AcceptedUs
     }
 }
 
-fn clear_active_for_non_active_thread(
-    inner: &mut Inner,
-    thread: &str,
-    active_turn: Option<&str>,
-) {
+fn clear_active_for_non_active_thread(inner: &mut Inner, thread: &str, active_turn: Option<&str>) {
     let mut changed = inner.active_turn_ids.remove(thread).is_some();
     changed |= inner.idle_threads.remove(thread);
     if let Some(turn) = active_turn {

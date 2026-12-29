@@ -469,8 +469,8 @@ async fn serve_terminal_pipe(
             break;
         }
         let connected = server;
-        let next =
-            match crate::daemon::win_pipe_security::create_owner_only_pipe(&pipe_name, false) {
+        let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&pipe_name, false)
+        {
             Ok(next) => next,
             Err(_) => {
                 let session = session.clone();
@@ -1018,7 +1018,8 @@ pub fn terminal_socket_path_for_home(nexus_home: &std::path::Path, session: &Ses
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tsock_dir, std::fs::Permissions::from_mode(0o700));
+                let _ =
+                    std::fs::set_permissions(&tsock_dir, std::fs::Permissions::from_mode(0o700));
             }
             return preferred;
         }

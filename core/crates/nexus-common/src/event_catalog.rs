@@ -222,9 +222,7 @@ pub fn format_rfc3339_ms(ts_ms: i64) -> String {
     let minute = (secs_of_day % 3600) / 60;
     let second = secs_of_day % 60;
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Format `YYYY-MM` bucket name for 30-day archive files.
@@ -299,7 +297,11 @@ pub fn parse_time_spec(spec: &str, now_ms: i64) -> Result<i64, String> {
 
 fn parse_rfc3339_utc_ms(raw: &str) -> Option<i64> {
     // Minimal parser for YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS(.sss)?Z
-    let s = raw.trim().strip_suffix('Z').or_else(|| raw.trim().strip_suffix('z')).unwrap_or(raw.trim());
+    let s = raw
+        .trim()
+        .strip_suffix('Z')
+        .or_else(|| raw.trim().strip_suffix('z'))
+        .unwrap_or(raw.trim());
     let (date_part, time_part) = match s.split_once('T').or_else(|| s.split_once(' ')) {
         Some((d, t)) => (d, Some(t)),
         None => (s, None),
@@ -401,7 +403,9 @@ fn is_sensitive_key(key: &str) -> bool {
     ) {
         return false;
     }
-    SENSITIVE_KEY_SUBSTRINGS.iter().any(|needle| lower.contains(needle))
+    SENSITIVE_KEY_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// Redact tokens, auth headers, cookies, and API keys from arbitrary log text.
@@ -414,16 +418,7 @@ pub fn scrub_secrets(input: &str) -> String {
     out = scrub_prefix_token(&out, "basic ");
     // Scrub well-known API key / OAuth / plugin token / JWT prefixes
     for prefix in [
-        "sk-ant-",
-        "sk-proj-",
-        "sk-",
-        "ghp_",
-        "gho_",
-        "xoxb-",
-        "xoxp-",
-        "nx_",
-        "ya29.",
-        "AIza",
+        "sk-ant-", "sk-proj-", "sk-", "ghp_", "gho_", "xoxb-", "xoxp-", "nx_", "ya29.", "AIza",
         "eyJ",
     ] {
         out = scrub_inline_prefix(&out, prefix);
@@ -525,7 +520,9 @@ fn scrub_key_assignment(text: &str, key: &str) -> String {
         let val_start = after_key + sep_len;
         let val_tail = &text[val_start..];
         let val_len = val_tail
-            .find(|c: char| matches!(c, '\n' | '\r' | ';' | '"' | '\'' | '}' | ',') || c.is_whitespace())
+            .find(|c: char| {
+                matches!(c, '\n' | '\r' | ';' | '"' | '\'' | '}' | ',') || c.is_whitespace()
+            })
             .unwrap_or(val_tail.len());
         if val_len > 0 {
             result.push_str("[REDACTED]");
@@ -850,7 +847,10 @@ mod tests {
     #[test]
     fn glob_matches_dotted_events() {
         assert!(event_matches_glob("recording.*", "recording.child.exit"));
-        assert!(event_matches_glob("delivery.*.error", "delivery.proxy.error"));
+        assert!(event_matches_glob(
+            "delivery.*.error",
+            "delivery.proxy.error"
+        ));
         assert!(event_matches_glob("agent.?", "agent.x"));
         assert!(!event_matches_glob("recording.*", "delivery.proxy.error"));
     }
@@ -881,7 +881,10 @@ mod tests {
         let now_ms = 1_700_000_000_000i64;
         assert_eq!(parse_time_spec("10m", now_ms).unwrap(), now_ms - 600_000);
         assert_eq!(parse_time_spec("2h", now_ms).unwrap(), now_ms - 7_200_000);
-        assert_eq!(parse_time_spec("30d", now_ms).unwrap(), now_ms - 30 * 86_400_000);
+        assert_eq!(
+            parse_time_spec("30d", now_ms).unwrap(),
+            now_ms - 30 * 86_400_000
+        );
         let iso = format_rfc3339_ms(now_ms);
         assert_eq!(parse_time_spec(&iso, now_ms).unwrap(), now_ms);
     }

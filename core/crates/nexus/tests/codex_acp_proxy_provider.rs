@@ -50,8 +50,14 @@ fn merge_codex_proxy_config_env_sets_and_replaces_model_provider_nexus_proxy() {
     )
     .expect("valid JSON");
     assert_eq!(cfg["model_provider"], "nexus_proxy");
-    assert_eq!(cfg["model_providers"]["nexus_proxy"]["base_url"], TEST_BASE_URL);
-    assert_eq!(cfg["model_providers"]["nexus_proxy"]["wire_api"], "responses");
+    assert_eq!(
+        cfg["model_providers"]["nexus_proxy"]["base_url"],
+        TEST_BASE_URL
+    );
+    assert_eq!(
+        cfg["model_providers"]["nexus_proxy"]["wire_api"],
+        "responses"
+    );
     assert_eq!(
         cfg["model_providers"]["nexus_proxy"]["requires_openai_auth"],
         true
@@ -128,8 +134,11 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
         })
     );
     std::fs::write(&rollout_path, &original_body).expect("write legacy rollout");
-    std::fs::write(codex_home.join("auth.json"), "{\"OPENAI_API_KEY\":\"real-secret-never-leak\"}")
-        .expect("write host auth.json");
+    std::fs::write(
+        codex_home.join("auth.json"),
+        "{\"OPENAI_API_KEY\":\"real-secret-never-leak\"}",
+    )
+    .expect("write host auth.json");
     std::fs::write(codex_home.join("config.toml"), "model = \"gpt-5.4\"\n")
         .expect("write config.toml");
 
@@ -155,12 +164,10 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
         .expect("insert legacy thread row");
     }
 
-    let outcome = nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
-        &codex_home,
-        tid,
-    )
-    .await
-    .expect("migration must succeed");
+    let outcome =
+        nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(&codex_home, tid)
+            .await
+            .expect("migration must succeed");
 
     match outcome {
         nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::Migrated {
@@ -172,7 +179,10 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
         } => {
             assert_eq!(from_provider, "openai");
             let bak = rollout_backup_path.expect("rollout backup path must exist");
-            assert!(bak.is_file(), "rollout backup must be written before mutation");
+            assert!(
+                bak.is_file(),
+                "rollout backup must be written before mutation"
+            );
             assert_eq!(
                 std::fs::read_to_string(&bak).expect("read rollout backup"),
                 original_body
@@ -201,7 +211,10 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
             .expect("reopen state_5.sqlite");
         let conn = db.connect().expect("connect");
         let mut rows = conn
-            .query("SELECT model_provider FROM threads WHERE id = ?1", libsql::params![tid])
+            .query(
+                "SELECT model_provider FROM threads WHERE id = ?1",
+                libsql::params![tid],
+            )
             .await
             .expect("query");
         let row = rows.next().await.expect("next").expect("row");
@@ -210,12 +223,10 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
     }
 
     // Second migration call must be idempotent (AlreadyNexusProxy).
-    let second = nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
-        &codex_home,
-        tid,
-    )
-    .await
-    .expect("second migration must succeed");
+    let second =
+        nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(&codex_home, tid)
+            .await
+            .expect("second migration must succeed");
     assert!(matches!(
         second,
         nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::AlreadyNexusProxy { .. }
@@ -224,14 +235,15 @@ async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sq
     // Verify isolated proxied CODEX_HOME carries synced state_5.sqlite + symlinked sessions +
     // placeholder-only auth.json (never real host auth.json).
     let server_dir = dir.path().join("server");
-    let proxied = nexus::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
-        &server_dir,
-        "nx_proxy_placeholder_timber",
-        Some(&codex_home),
-        Some(tid),
-    )
-    .await
-    .expect("prepare proxied CODEX_HOME");
+    let proxied =
+        nexus::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+            &server_dir,
+            "nx_proxy_placeholder_timber",
+            Some(&codex_home),
+            Some(tid),
+        )
+        .await
+        .expect("prepare proxied CODEX_HOME");
     assert!(proxied.join("sessions").is_symlink());
     assert!(proxied.join("config.toml").is_symlink());
     assert!(proxied.join("state_5.sqlite").is_file());
@@ -284,9 +296,7 @@ fn detect_codex_rollout_model_provider_reads_session_meta_from_codex_home() {
 
     let malformed_tid = "01a281ac-0000-0000-0000-000000000000";
     std::fs::write(
-        sessions_dir.join(format!(
-            "rollout-2026-12-17T09-31-00-{malformed_tid}.jsonl"
-        )),
+        sessions_dir.join(format!("rollout-2026-12-17T09-31-00-{malformed_tid}.jsonl")),
         "not-json\n",
     )
     .expect("write malformed rollout");

@@ -161,14 +161,19 @@ impl SecretStore {
 
     /// A store over an injected backend, with its own private memory fallback.
     pub fn with_backend(nexus_home: &Path, backend: Box<dyn SecretBackend>) -> Self {
-        let canonical = std::fs::canonicalize(nexus_home).unwrap_or_else(|_| nexus_home.to_path_buf());
+        let canonical =
+            std::fs::canonicalize(nexus_home).unwrap_or_else(|_| nexus_home.to_path_buf());
         let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
         let mut home_hash = String::with_capacity(16);
         for byte in &digest[..8] {
             use std::fmt::Write as _;
             let _ = write!(home_hash, "{byte:02x}");
         }
-        Self { home_hash, backend, memory: MemoryMap::default() }
+        Self {
+            home_hash,
+            backend,
+            memory: MemoryMap::default(),
+        }
     }
 
     /// The backend account name for `purpose`: `<short hash of nexus_home>/<purpose>`.
@@ -186,7 +191,12 @@ impl SecretStore {
             Ok(None) | Err(SecretStoreError::Unavailable(_)) => {}
             Err(error) => return Err(error),
         }
-        Ok(self.memory.lock().unwrap().get(&self.memory_key(purpose)).cloned())
+        Ok(self
+            .memory
+            .lock()
+            .unwrap()
+            .get(&self.memory_key(purpose))
+            .cloned())
     }
 
     pub fn set(&self, purpose: &str, secret: &str) -> Result<(), SecretStoreError> {
@@ -197,11 +207,17 @@ impl SecretStore {
         }
         match self.backend.set(SERVICE, &self.account(purpose), secret) {
             Ok(()) => {
-                self.memory.lock().unwrap().remove(&self.memory_key(purpose));
+                self.memory
+                    .lock()
+                    .unwrap()
+                    .remove(&self.memory_key(purpose));
                 Ok(())
             }
             Err(SecretStoreError::Unavailable(_)) => {
-                self.memory.lock().unwrap().insert(self.memory_key(purpose), secret.to_string());
+                self.memory
+                    .lock()
+                    .unwrap()
+                    .insert(self.memory_key(purpose), secret.to_string());
                 Ok(())
             }
             Err(error) => Err(error),
@@ -209,7 +225,10 @@ impl SecretStore {
     }
 
     pub fn delete(&self, purpose: &str) -> Result<(), SecretStoreError> {
-        self.memory.lock().unwrap().remove(&self.memory_key(purpose));
+        self.memory
+            .lock()
+            .unwrap()
+            .remove(&self.memory_key(purpose));
         match self.backend.delete(SERVICE, &self.account(purpose)) {
             Ok(()) | Err(SecretStoreError::Unavailable(_)) => Ok(()),
             Err(error) => Err(error),
@@ -218,6 +237,9 @@ impl SecretStore {
 
     /// True when the secret exists only in this process's memory (no OS store holds it).
     pub fn is_memory_only(&self, purpose: &str) -> bool {
-        self.memory.lock().unwrap().contains_key(&self.memory_key(purpose))
+        self.memory
+            .lock()
+            .unwrap()
+            .contains_key(&self.memory_key(purpose))
     }
 }

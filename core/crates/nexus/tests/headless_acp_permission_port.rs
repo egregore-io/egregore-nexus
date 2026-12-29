@@ -29,9 +29,7 @@ use nexus::daemon::AppState;
 use nexus_agent::adapter::HarnessCommand;
 use nexus_agent::{Adapter, AdapterRegistry, LaunchCtx};
 use nexus_common::Config;
-use nexus_contracts::{
-    BatchCounts, BatchMessage, HarnessId, Kind, MessageId, NexusBatch, Scope,
-};
+use nexus_contracts::{BatchCounts, BatchMessage, HarnessId, Kind, MessageId, NexusBatch, Scope};
 use nexus_harness_antigravity::AntigravityAdapter;
 use nexus_harness_core::HarnessHookRecord;
 use nexus_store::{repos::Sessions, DaemonStore};
@@ -335,8 +333,8 @@ async fn headless_agy_oversized_nexus_bus_dm_raw_input_still_allows_and_stays_bo
 }
 
 #[tokio::test]
-async fn headless_agy_shell_command_forwards_to_broker_with_nexus_session_runtime_ids_and_raw_input()
-{
+async fn headless_agy_shell_command_forwards_to_broker_with_nexus_session_runtime_ids_and_raw_input(
+) {
     let private = tempfile::tempdir().unwrap();
     let store = Arc::new(
         DaemonStore::open(private.path().join("identity.db").to_str().unwrap())
@@ -400,7 +398,9 @@ async fn headless_agy_shell_command_forwards_to_broker_with_nexus_session_runtim
         assert_eq!(pending.agent_id, expected_agent_id);
         assert_eq!(pending.harness, "agy");
         assert!(
-            pending.request_id.starts_with(&format!("acp:{}:", launched.session_id.0)),
+            pending
+                .request_id
+                .starts_with(&format!("acp:{}:", launched.session_id.0)),
             "ACP permission request_id must be collision-free across agents/switches, got: {}",
             pending.request_id
         );
@@ -503,7 +503,10 @@ async fn headless_agy_non_bus_mcp_tool_on_nexus_bus_hub_never_auto_allows_and_re
             .unwrap();
 
         let pending = wait_for_pending_offer(&broker, &launched.session_id.0).await;
-        assert_eq!(pending.params["toolCall"]["toolCallId"], "call_hub_playwright_1");
+        assert_eq!(
+            pending.params["toolCall"]["toolCallId"],
+            "call_hub_playwright_1"
+        );
         assert_eq!(
             pending.params["toolCall"]["rawInput"]["ToolName"],
             "playwright_navigate"

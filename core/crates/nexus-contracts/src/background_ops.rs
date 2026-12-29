@@ -357,7 +357,10 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["sessionId"], "s_1");
         assert_eq!(v["toolCallId"], "tc_42");
-        assert_eq!(serde_json::from_value::<BackgroundTaskParams>(v).unwrap(), req);
+        assert_eq!(
+            serde_json::from_value::<BackgroundTaskParams>(v).unwrap(),
+            req
+        );
 
         let res = BackgroundTaskResult {
             outcome: "sent".into(),
@@ -366,6 +369,9 @@ mod tests {
         let rv = serde_json::to_value(&res).unwrap();
         assert_eq!(rv["outcome"], "sent");
         assert!(rv.get("reason").is_none());
-        assert_eq!(serde_json::from_value::<BackgroundTaskResult>(rv).unwrap(), res);
+        assert_eq!(
+            serde_json::from_value::<BackgroundTaskResult>(rv).unwrap(),
+            res
+        );
     }
 }

@@ -106,7 +106,8 @@ impl SetupBackend for FullStackFake {
         Ok(())
     }
     fn remember(&mut self, accepted: bool) -> Result<(), String> {
-        self.calls.push(if accepted { "accepted" } else { "declined" });
+        self.calls
+            .push(if accepted { "accepted" } else { "declined" });
         Ok(())
     }
 }

@@ -32,7 +32,12 @@ impl MuxManifest {
     /// Return the owning `mux-host` executable path, falling back to `/proc/<pid>/exe` on Linux
     /// for pre-T-1864 manifests (e.g. an older `desktop-*` runtime still hosting a live PTY).
     pub fn resolved_host_exe(&self) -> Option<String> {
-        if let Some(exe) = self.host_exe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exe) = self
+            .host_exe
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(exe.to_string());
         }
         #[cfg(target_os = "linux")]

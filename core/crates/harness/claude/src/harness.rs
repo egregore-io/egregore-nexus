@@ -33,9 +33,8 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_npm_runner,
-    resolve_acp_cmd_override, resolve_executable_in_context, resolve_harness_executable_in_context,
-    NativeProcessPlatform,
+    first_non_empty_env_in_context, native_npm_runner, resolve_acp_cmd_override,
+    resolve_executable_in_context, resolve_harness_executable_in_context, NativeProcessPlatform,
 };
 
 /// Default user-installed Claude Code ACP bridge binary name resolved from `PATH`.
@@ -207,7 +206,9 @@ impl ClaudeAdapter {
                             next.insert("append".into(), serde_json::Value::String(combined));
                             serde_json::Value::Object(next)
                         }
-                        Some(serde_json::Value::String(existing)) if !existing.trim().is_empty() => {
+                        Some(serde_json::Value::String(existing))
+                            if !existing.trim().is_empty() =>
+                        {
                             serde_json::Value::String(format!("{}\n\n{}", existing.trim(), block))
                         }
                         _ => serde_json::json!({
@@ -223,13 +224,10 @@ impl ClaudeAdapter {
                     .iter()
                     .rev()
                     .find(|(k, _)| k == "NEXUS_HOME")
-                    .zip(
-                        ctx.env
-                            .iter()
-                            .rev()
-                            .find(|(k, _)| k == "NEXUS_SESSION_ID"),
-                    )
-                    .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+                    .zip(ctx.env.iter().rev().find(|(k, _)| k == "NEXUS_SESSION_ID"))
+                    .filter(|((_, home), (_, sid))| {
+                        !home.trim().is_empty() && !sid.trim().is_empty()
+                    })
                     .map(|((_, home), (_, sid))| {
                         crate::native::bridge::ClaudeNativeBridgePaths::new(
                             Path::new(home),
@@ -255,10 +253,9 @@ impl ClaudeAdapter {
                             .as_array_mut()
                             .ok_or("Claude launch options.plugins must be an array")?;
                         let plugin_path = plugin_dir.to_string_lossy().into_owned();
-                        if !plugins
-                            .iter()
-                            .any(|p| p.get("path").and_then(|v| v.as_str()) == Some(plugin_path.as_str()))
-                        {
+                        if !plugins.iter().any(|p| {
+                            p.get("path").and_then(|v| v.as_str()) == Some(plugin_path.as_str())
+                        }) {
                             plugins.push(serde_json::json!({
                                 "type": "local",
                                 "path": plugin_path,
@@ -285,8 +282,7 @@ impl ClaudeAdapter {
                 ),
             };
         command.env = ctx.env.clone();
-        if let Ok(executable) =
-            resolve_claude_code_executable_in_context(launch_cwd, &command.env)
+        if let Ok(executable) = resolve_claude_code_executable_in_context(launch_cwd, &command.env)
         {
             // On Windows, Node 24's child_process.spawn without shell:true rejects `.cmd` shims
             // with EINVAL. Unwrap npm `claude.cmd` to its target JS entry when present so
@@ -353,7 +349,9 @@ impl ClaudeAdapter {
             if nexus_common::acp_bundle::selected("claude", &command.args)
                 .map_err(NexusError::Adapter)?
             {
-                let probe = self.engine.cli_probe(&executable.to_string_lossy(), &command);
+                let probe = self
+                    .engine
+                    .cli_probe(&executable.to_string_lossy(), &command);
                 nexus_common::acp_bundle::check_native("claude", probe)
                     .await
                     .map_err(NexusError::Adapter)?;
@@ -1260,9 +1258,8 @@ fn npx_package_declared_min_claude_version(
         || (!path_str.starts_with('@') && (path_str.contains('/') || path_str.contains('\\')))
     {
         if candidate_local.is_dir() {
-            return match check_package_json_for_claude_floor(
-                &candidate_local.join("package.json"),
-            ) {
+            return match check_package_json_for_claude_floor(&candidate_local.join("package.json"))
+            {
                 PackageJsonCheck::Found(requirement) => Some(requirement),
                 PackageJsonCheck::StopAtNamedPackageRoot | PackageJsonCheck::Continue => None,
             };
@@ -1566,7 +1563,8 @@ pub async fn verify_claude_code_executable_in_context(
         cfg!(windows),
     )
     .map_err(NexusError::Adapter)?;
-    let mut cmd = tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
+    let mut cmd =
+        tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1594,14 +1592,20 @@ pub async fn verify_claude_code_executable_in_context(
     let read_capped = |pipe: Option<tokio::process::ChildStdout>| async move {
         let mut buf = Vec::new();
         if let Some(stream) = pipe {
-            let _ = stream.take(MAX_VERSION_OUTPUT_BYTES).read_to_end(&mut buf).await;
+            let _ = stream
+                .take(MAX_VERSION_OUTPUT_BYTES)
+                .read_to_end(&mut buf)
+                .await;
         }
         buf
     };
     let read_capped_err = |pipe: Option<tokio::process::ChildStderr>| async move {
         let mut buf = Vec::new();
         if let Some(stream) = pipe {
-            let _ = stream.take(MAX_VERSION_OUTPUT_BYTES).read_to_end(&mut buf).await;
+            let _ = stream
+                .take(MAX_VERSION_OUTPUT_BYTES)
+                .read_to_end(&mut buf)
+                .await;
         }
         buf
     };
@@ -1934,7 +1938,8 @@ impl Adapter for ClaudeAdapter {
 
     fn install_unsolicited_relay(
         &self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>> {
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>>
+    {
         Some(self.engine.install_unsolicited_relay())
     }
 

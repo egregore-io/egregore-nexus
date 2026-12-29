@@ -91,7 +91,9 @@ impl Router {
         &self.identity
     }
 
-    async fn resolve_local_owner_identity(&self) -> Result<Option<(AgentId, Option<String>)>, NexusError> {
+    async fn resolve_local_owner_identity(
+        &self,
+    ) -> Result<Option<(AgentId, Option<String>)>, NexusError> {
         let local_op = SessionId("local-operator".into());
         if let Some(row) = Sessions::new(&self.store)
             .find_by_session_id(&local_op)
@@ -274,12 +276,10 @@ impl Router {
         match self.identity.resolve(&caller.project, name).await {
             Ok(recipient) => match recipient.agent_id {
                 Some(agent_id) => self.resolve_dm_agent_id(caller, agent_id).await,
-                None if recipient.session.0 == "local-operator" => {
-                    Ok(Resolved::LocalOperatorDm {
-                        name: recipient.name,
-                        agent_id: None,
-                    })
-                }
+                None if recipient.session.0 == "local-operator" => Ok(Resolved::LocalOperatorDm {
+                    name: recipient.name,
+                    agent_id: None,
+                }),
                 None => Ok(Resolved::Dm(Recipient::from_caller(recipient))),
             },
             Err(err)
@@ -289,10 +289,7 @@ impl Router {
                     return Ok(Resolved::Dm(recipient));
                 }
                 if is_local_operator_name(name) {
-                    let owner_id = self
-                        .resolve_local_owner_identity()
-                        .await?
-                        .map(|(id, _)| id);
+                    let owner_id = self.resolve_local_owner_identity().await?.map(|(id, _)| id);
                     return Ok(Resolved::LocalOperatorDm {
                         name: name.to_string(),
                         agent_id: owner_id,
@@ -560,7 +557,9 @@ impl Router {
                 });
             }
         }
-        let recipient = self.recipient_for_agent_id(caller, agent_id.clone()).await?;
+        let recipient = self
+            .recipient_for_agent_id(caller, agent_id.clone())
+            .await?;
         if recipient.session.0 == "local-operator" {
             return Ok(Resolved::LocalOperatorDm {
                 name: recipient.name.unwrap_or_else(|| "operator".to_string()),

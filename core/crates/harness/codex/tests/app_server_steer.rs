@@ -636,7 +636,10 @@ async fn lens_prompt_to_busy_codex_steers_and_settles_on_its_echo() {
     );
     // The running turn is still the native active turn: no new turn/start replaced it.
     assert_eq!(
-        transport.turn_tracker().active_turn_id("fake-thread").as_deref(),
+        transport
+            .turn_tracker()
+            .active_turn_id("fake-thread")
+            .as_deref(),
         Some("t1")
     );
     forwarder.abort();
@@ -723,7 +726,10 @@ async fn bus_to_busy_codex_steers_now_and_settles_at_its_later_echo() {
             "the steer acknowledgement is not the agent's record"
         );
         assert_eq!(
-            transport.turn_tracker().active_turn_id("fake-thread").as_deref(),
+            transport
+                .turn_tracker()
+                .active_turn_id("fake-thread")
+                .as_deref(),
             Some("t1"),
             "no turn/start replaced the running turn"
         );
@@ -734,8 +740,15 @@ async fn bus_to_busy_codex_steers_now_and_settles_at_its_later_echo() {
                 .is_err(),
             "the settlement waits for the echo"
         );
-        std::fs::write(&gate, if abort { b"abort".as_slice() } else { b"consume".as_slice() })
-            .unwrap();
+        std::fs::write(
+            &gate,
+            if abort {
+                b"abort".as_slice()
+            } else {
+                b"consume".as_slice()
+            },
+        )
+        .unwrap();
         let settled = tokio::time::timeout(Duration::from_secs(3), settlement)
             .await
             .expect("settles at the later echo (or the turn's close)")

@@ -116,25 +116,44 @@ fn human_rendering_is_concise_and_names_the_essentials() {
         "activity": [{"event": "created", "at": 1}, {"event": "revoked", "at": 2}]
     });
     let text = scripts::render(&ScriptsCmd::Show(name_args("backup-job")), &show);
-    assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
+    assert!(
+        text.contains("backup-job") && text.contains("revoked"),
+        "{text}"
+    );
     assert!(text.contains("/opt/backup.py"), "{text}");
-    assert!(text.contains("created") && text.contains("revoked"), "{text}");
+    assert!(
+        text.contains("created") && text.contains("revoked"),
+        "{text}"
+    );
 
     let revoked = json!({"agentId": "a_1", "name": "backup-job", "state": "revoked", "revokedCredentials": 2});
     let text = scripts::render(&ScriptsCmd::Revoke(name_args("backup-job")), &revoked);
-    assert!(text.contains("backup-job") && text.contains("revoked"), "{text}");
+    assert!(
+        text.contains("backup-job") && text.contains("revoked"),
+        "{text}"
+    );
     assert!(text.contains('2'), "{text}");
     let restored = json!({"agentId": "a_1", "name": "backup-job", "state": "active"});
     let text = scripts::render(&ScriptsCmd::Restore(name_args("backup-job")), &restored);
-    assert!(text.contains("backup-job") && text.contains("active"), "{text}");
+    assert!(
+        text.contains("backup-job") && text.contains("active"),
+        "{text}"
+    );
 }
 
 #[test]
 fn agent_shells_are_refused_before_any_daemon_call() {
     // A full agent identity, a bare agent-shell marker, and a half identity must all refuse.
     for vars in [
-        vec![("NEXUS_NAME", Some("clara")), ("NEXUS_CLIENT_KEY", Some("ck_clara"))],
-        vec![("NEXUS_NAME", None), ("NEXUS_CLIENT_KEY", None), ("CLAUDECODE", Some("1"))],
+        vec![
+            ("NEXUS_NAME", Some("clara")),
+            ("NEXUS_CLIENT_KEY", Some("ck_clara")),
+        ],
+        vec![
+            ("NEXUS_NAME", None),
+            ("NEXUS_CLIENT_KEY", None),
+            ("CLAUDECODE", Some("1")),
+        ],
         vec![("NEXUS_NAME", Some("clara")), ("NEXUS_CLIENT_KEY", None)],
     ] {
         let mut env = vec![
@@ -268,9 +287,10 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
     assert_eq!(list[0]["name"], "backup-job");
     assert_eq!(list[0]["state"], "active");
 
-    let show = scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
-        .await
-        .unwrap();
+    let show =
+        scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
+            .await
+            .unwrap();
     assert_eq!(show["fingerprint"]["path"], "/opt/backup.py");
     assert!(show["activity"].as_array().unwrap().len() >= 1);
 
@@ -279,9 +299,10 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
             .await
             .unwrap();
     assert_eq!(revoked["state"], "revoked");
-    let show = scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
-        .await
-        .unwrap();
+    let show =
+        scripts::execute_as_operator(home.path(), &ScriptsCmd::Show(name_args("backup-job")))
+            .await
+            .unwrap();
     assert_eq!(show["state"], "revoked");
 
     let restored =
@@ -303,9 +324,8 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
 /// outright (no alias).
 #[test]
 fn script_management_lives_under_admin_scripts_and_nexus_system_is_gone() {
-    let parse_result = |args: &[&str]| {
-        Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()))
-    };
+    let parse_result =
+        |args: &[&str]| Cli::try_parse_from(std::iter::once("nexus").chain(args.iter().copied()));
     for args in [
         &["admin", "scripts", "list"][..],
         &["admin", "scripts", "show", "backup-job"][..],
@@ -315,7 +335,10 @@ fn script_management_lives_under_admin_scripts_and_nexus_system_is_gone() {
     ] {
         assert!(parse_result(args).is_ok(), "{args:?} must parse");
     }
-    for args in [&["system", "list"][..], &["system", "show", "backup-job"][..]] {
+    for args in [
+        &["system", "list"][..],
+        &["system", "show", "backup-job"][..],
+    ] {
         assert!(parse_result(args).is_err(), "{args:?} must no longer parse");
     }
 }

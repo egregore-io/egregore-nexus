@@ -10,9 +10,7 @@ use nexus::daemon::wedge_check::{
 };
 use nexus::daemon::AppState;
 use nexus_common::Config;
-use nexus_contracts::{
-    Presence, RuntimeSubagentKind, RuntimeSubagentSummary, SessionId,
-};
+use nexus_contracts::{Presence, RuntimeSubagentKind, RuntimeSubagentSummary, SessionId};
 use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
 use nexus_store::Store;
 
@@ -89,20 +87,38 @@ async fn four_step_activity_reconcile_across_proxy_bg_subagent_and_idle() {
     let state = AppState::wire(store.clone(), &Config::default());
 
     let sid = SessionId("s_t1147_claude".into());
-    seed_agent(&store, "a_t1147_claude", "claude-worker", &sid, "claude", Presence::Online).await;
+    seed_agent(
+        &store,
+        "a_t1147_claude",
+        "claude-worker",
+        &sid,
+        "claude",
+        Presence::Online,
+    )
+    .await;
 
     let now = nexus_common::now();
 
     // Step 1: proxy request active -> busy
-    state.activity_liveness.record_proxy_request_seen(&sid.0, now);
+    state
+        .activity_liveness
+        .record_proxy_request_seen(&sid.0, now);
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy")
     );
 
     // Step 1 ends, Step 2: background task running -> stays busy
-    state.activity_liveness.record_proxy_response_completed(&sid.0, now + 1000);
+    state
+        .activity_liveness
+        .record_proxy_response_completed(&sid.0, now + 1000);
     state.subagents.upsert(
         &sid.0,
         Some("a_t1147_claude"),
@@ -118,7 +134,13 @@ async fn four_step_activity_reconcile_across_proxy_bg_subagent_and_idle() {
     );
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy")
     );
 
@@ -139,7 +161,13 @@ async fn four_step_activity_reconcile_across_proxy_bg_subagent_and_idle() {
     );
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy")
     );
 
@@ -147,7 +175,13 @@ async fn four_step_activity_reconcile_across_proxy_bg_subagent_and_idle() {
     state.subagents.clear_runtime(&sid.0);
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("online")
     );
 }
@@ -161,36 +195,88 @@ async fn preserves_needs_setup_and_offline_and_supports_direct_non_proxy_session
     let sid_setup = SessionId("s_t1147_setup".into());
     let sid_offline = SessionId("s_t1147_offline".into());
     let sid_direct = SessionId("s_t1147_codex_direct".into());
-    seed_agent(&store, "a_t1147_setup", "agy-setup", &sid_setup, "antigravity", Presence::NeedsSetup).await;
-    seed_agent(&store, "a_t1147_offline", "claude-off", &sid_offline, "claude", Presence::Offline).await;
-    seed_agent(&store, "a_t1147_direct", "codex-timber", &sid_direct, "codex", Presence::Online).await;
+    seed_agent(
+        &store,
+        "a_t1147_setup",
+        "agy-setup",
+        &sid_setup,
+        "antigravity",
+        Presence::NeedsSetup,
+    )
+    .await;
+    seed_agent(
+        &store,
+        "a_t1147_offline",
+        "claude-off",
+        &sid_offline,
+        "claude",
+        Presence::Offline,
+    )
+    .await;
+    seed_agent(
+        &store,
+        "a_t1147_direct",
+        "codex-timber",
+        &sid_direct,
+        "codex",
+        Presence::Online,
+    )
+    .await;
 
     let now = nexus_common::now();
     // Direct non-proxy Codex transcript/hook activity -> busy
-    state.activity_liveness.record_transcript_or_hook_activity(&sid_direct.0, now);
+    state
+        .activity_liveness
+        .record_transcript_or_hook_activity(&sid_direct.0, now);
     state.reconcile_activity_liveness_once().await;
 
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid_setup).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid_setup)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("needs_setup"),
         "needs_setup must never be overwritten by activity check"
     );
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid_offline).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid_offline)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("offline"),
         "offline must never be overwritten by activity check"
     );
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid_direct).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid_direct)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy"),
         "direct non-proxy Codex session must show busy on recent transcript/hook activity"
     );
 
     // Explicit turn end clears direct activity -> online
-    state.activity_liveness.record_turn_ended(&sid_direct.0, now + 500);
+    state
+        .activity_liveness
+        .record_turn_ended(&sid_direct.0, now + 500);
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid_direct).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid_direct)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("online")
     );
 }
@@ -237,7 +323,9 @@ fn wedge_check_requires_confirming_evidence_and_reports_plain_fact_otherwise() {
         subagent_running: false,
     });
     match confirmed {
-        WedgeCheckOutcome::ConfirmedWedged { summary, evidence, .. } => {
+        WedgeCheckOutcome::ConfirmedWedged {
+            summary, evidence, ..
+        } => {
             assert!(summary.contains("wedged"));
             assert!(summary.contains("no activity for 12 min"));
             assert_eq!(evidence.accepting_input, Some(false));
@@ -256,20 +344,46 @@ async fn parallel_tools_hooks_offline_clear_and_hung_proxy_wedge_reachability() 
     let state = AppState::wire(store.clone(), &Config::default());
 
     let sid = SessionId("s_t1147_r2".into());
-    seed_agent(&store, "a_t1147_r2", "claude-r2", &sid, "claude", Presence::Online).await;
+    seed_agent(
+        &store,
+        "a_t1147_r2",
+        "claude-r2",
+        &sid,
+        "claude",
+        Presence::Online,
+    )
+    .await;
 
     // 1. Parallel PreToolUse hooks via subagents registry: 2 tools start, 1 finishes -> still busy
-    state.subagents.record_hook_event(&sid.0, "PreToolUse", Some("t1"));
-    state.subagents.record_hook_event(&sid.0, "PreToolUse", Some("t2"));
+    state
+        .subagents
+        .record_hook_event(&sid.0, "PreToolUse", Some("t1"));
+    state
+        .subagents
+        .record_hook_event(&sid.0, "PreToolUse", Some("t2"));
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy")
     );
-    state.subagents.record_hook_event(&sid.0, "PostToolUse", Some("t1"));
+    state
+        .subagents
+        .record_hook_event(&sid.0, "PostToolUse", Some("t1"));
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy"),
         "parallel sibling tool t2 still running must keep agent busy"
     );
@@ -291,9 +405,16 @@ async fn parallel_tools_hooks_offline_clear_and_hung_proxy_wedge_reachability() 
     // 3. Hung proxy request at 350s (> 300s wedge threshold, < 900s proxy expiry) stays busy
     //    AND reports has_recent_progress == false so wedge check is reachable.
     let now = nexus_common::now();
-    state.activity_liveness.record_proxy_request_seen(&sid.0, now - 350_000);
-    let snap = state.activity_liveness.snapshot_for_session(&sid.0, now, false, true, 0, 0);
-    assert_eq!(evaluate_activity_liveness(&snap), ActivityStatus::BusyModelOrTool);
+    state
+        .activity_liveness
+        .record_proxy_request_seen(&sid.0, now - 350_000);
+    let snap = state
+        .activity_liveness
+        .snapshot_for_session(&sid.0, now, false, true, 0, 0);
+    assert_eq!(
+        evaluate_activity_liveness(&snap),
+        ActivityStatus::BusyModelOrTool
+    );
     assert!(
         !state.activity_liveness.has_recent_progress(&sid.0, now),
         "hung open turn at 350s must NOT report recent progress"
@@ -552,7 +673,9 @@ async fn agy_acp_verified_idle_ignores_stray_proxy_input_seen_and_clears_stale_b
         .set_presence(&sid.0, Presence::Busy)
         .await
         .unwrap();
-    state.activity_liveness.record_proxy_request_seen(&sid.0, now + 120_000);
+    state
+        .activity_liveness
+        .record_proxy_request_seen(&sid.0, now + 120_000);
     state.reconcile_activity_liveness_once().await;
     assert_eq!(
         Sessions::new(&store)

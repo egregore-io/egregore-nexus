@@ -156,9 +156,16 @@ async fn red_privileged_agent_cannot_read_raw_store_or_steal_human_client_key() 
         },
     )
     .await;
-    let exported = export.result.as_ref().map(Value::to_string).unwrap_or_default();
+    let exported = export
+        .result
+        .as_ref()
+        .map(Value::to_string)
+        .unwrap_or_default();
     let err = export.error.unwrap_or_else(|| {
-        panic!("SECURITY ESCALATION: privileged agent exported the store: {}", &exported[..exported.len().min(300)])
+        panic!(
+            "SECURITY ESCALATION: privileged agent exported the store: {}",
+            &exported[..exported.len().min(300)]
+        )
     });
     assert!(
         err.code == codes::UNAUTHORIZED || err.code == codes::FORBIDDEN,

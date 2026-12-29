@@ -1893,8 +1893,7 @@ async fn explicit_headed_resume_validates_native_keys_without_model_claim() {
 }
 
 #[tokio::test]
-async fn fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_observed_exact_root(
-) {
+async fn fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_observed_exact_root() {
     use std::sync::Arc;
 
     struct RootReportAdapter {
@@ -1949,10 +1948,8 @@ async fn fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_obser
                 nexus_contracts::ModelEvidenceCapability::Unverified,
                 nexus_contracts::ModelEvidenceCapability::Unverified,
                 nexus_agent::adapter::AcpModelMetadataDialect::ConfigOptions {
-                    source: nexus_contracts::ModelObservationSource::new(
-                        "fixture.t158-exact-root",
-                    )
-                    .unwrap(),
+                    source: nexus_contracts::ModelObservationSource::new("fixture.t158-exact-root")
+                        .unwrap(),
                 },
             )
             .unwrap();
@@ -2076,12 +2073,13 @@ async fn headless_codex_resume_ignores_observed_report_and_rollout_unless_explic
 
     // No explicit pick persisted -> even though store has observed model_report.configured
     // ("restored-sol"), explicit_model is None and resume must NOT pin a model.
-    assert_eq!(repo.find_explicit_model(&row.session_id).await.unwrap(), None);
-    assert!(
-        explicit_acp_resume_model(thread_id, &profile, None)
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        repo.find_explicit_model(&row.session_id).await.unwrap(),
+        None
     );
+    assert!(explicit_acp_resume_model(thread_id, &profile, None)
+        .unwrap()
+        .is_none());
 
     // Persisting an explicit user pick (with optional [effort] suffix) normalizes and survives resume.
     repo.set_explicit_model(&row.session_id, Some("gpt-5.4-mini[high]"))
@@ -2096,8 +2094,13 @@ async fn headless_codex_resume_ignores_observed_report_and_rollout_unless_explic
     assert_eq!(hint.model_id(), "gpt-5.4-mini");
 
     // Clearing explicit pick restores harness-default behavior.
-    repo.set_explicit_model(&row.session_id, None).await.unwrap();
-    assert_eq!(repo.find_explicit_model(&row.session_id).await.unwrap(), None);
+    repo.set_explicit_model(&row.session_id, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.find_explicit_model(&row.session_id).await.unwrap(),
+        None
+    );
 
     reporting
         .shutdown(std::time::Duration::from_secs(2))

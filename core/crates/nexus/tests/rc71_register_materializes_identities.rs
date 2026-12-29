@@ -366,7 +366,11 @@ async fn rc71_register_materializes_identities_directory_immediately_and_tracks_
         ),
     )
     .await;
-    assert!(en_gw.error.is_none(), "enable gateway failed: {:?}", en_gw.error);
+    assert!(
+        en_gw.error.is_none(),
+        "enable gateway failed: {:?}",
+        en_gw.error
+    );
 
     // 1. Before `identities` is enabled, `plugin.db.capability_token` reports false.
     let cap_before = daemon_ipc::handle_request(
@@ -408,7 +412,11 @@ async fn rc71_register_materializes_identities_directory_immediately_and_tracks_
         ),
     )
     .await;
-    assert!(en_id.error.is_none(), "enable identities failed: {:?}", en_id.error);
+    assert!(
+        en_id.error.is_none(),
+        "enable identities failed: {:?}",
+        en_id.error
+    );
     recv_plugin_changed(&mut gw_rx, "identities", true).await;
 
     let cap_active = daemon_ipc::handle_request(
@@ -512,13 +520,20 @@ async fn rc71_register_materializes_identities_directory_immediately_and_tracks_
         },
     )
     .await;
-    assert!(human_resp.error.is_none(), "human register failed: {:?}", human_resp.error);
+    assert!(
+        human_resp.error.is_none(),
+        "human register failed: {:?}",
+        human_resp.error
+    );
     let mut count_rows = conn
         .query("SELECT COUNT(*) FROM identities_directory_v1", ())
         .await
         .unwrap();
     let count: i64 = count_rows.next().await.unwrap().unwrap().get(0).unwrap();
-    assert_eq!(count, 1, "human registration without agent_id must not create an agent directory row");
+    assert_eq!(
+        count, 1,
+        "human registration without agent_id must not create an agent directory row"
+    );
 
     // 5. Disable `identities` -> live `plugin.changed(active=false)` frame + token flag false.
     let dis_id = daemon_ipc::handle_request(
@@ -531,7 +546,11 @@ async fn rc71_register_materializes_identities_directory_immediately_and_tracks_
         ),
     )
     .await;
-    assert!(dis_id.error.is_none(), "disable identities failed: {:?}", dis_id.error);
+    assert!(
+        dis_id.error.is_none(),
+        "disable identities failed: {:?}",
+        dis_id.error
+    );
     recv_plugin_changed(&mut gw_rx, "identities", false).await;
 
     let cap_after = daemon_ipc::handle_request(

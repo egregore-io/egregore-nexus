@@ -115,7 +115,11 @@ fn gateway_manifest() -> PluginManifest {
     ] {
         tables.insert(name.to_string(), d14(ts_col));
     }
-    assert_eq!(tables.len(), 57, "57 Gateway durable tables (gateway_mcp_acl retired)");
+    assert_eq!(
+        tables.len(),
+        57,
+        "57 Gateway durable tables (gateway_mcp_acl retired)"
+    );
 
     let consumes = CORE_SHARED_READ_VIEWS
         .iter()
@@ -311,7 +315,10 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
         ),
     )
     .await;
-    assert!(batch.error.is_none(), "gateway_* batch must succeed: {batch:?}");
+    assert!(
+        batch.error.is_none(),
+        "gateway_* batch must succeed: {batch:?}"
+    );
 
     // execute with {$blobBase64} (including empty blob and URL-safe -/_ bytes)
     let exec_blob = daemon_ipc::handle_request(
@@ -327,7 +334,10 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
         ),
     )
     .await;
-    assert!(exec_blob.error.is_none(), "gateway_* execute blob must succeed: {exec_blob:?}");
+    assert!(
+        exec_blob.error.is_none(),
+        "gateway_* execute blob must succeed: {exec_blob:?}"
+    );
 
     // query with {$blobBase64} bind param returns {$blobBase64: URL_SAFE_NO_PAD}
     let query_blob = daemon_ipc::handle_request(
@@ -343,8 +353,14 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
         ),
     )
     .await;
-    assert!(query_blob.error.is_none(), "gateway_* query blob must succeed: {query_blob:?}");
-    let blob_rows = query_blob.result.unwrap()["rows"].as_array().unwrap().clone();
+    assert!(
+        query_blob.error.is_none(),
+        "gateway_* query blob must succeed: {query_blob:?}"
+    );
+    let blob_rows = query_blob.result.unwrap()["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(blob_rows.len(), 2);
     assert_eq!(blob_rows[0][0], json!("c_1"));
     assert_eq!(blob_rows[0][1], json!({ "$blobBase64": "APv__oAB" }));
@@ -365,7 +381,10 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
         ),
     )
     .await;
-    assert!(bad_blob.error.is_some(), "__nexusBytesBase64 must be rejected by plugin_db");
+    assert!(
+        bad_blob.error.is_some(),
+        "__nexusBytesBase64 must be rejected by plugin_db"
+    );
 
     // 2. Gateway reads ALL 9 declared core_shared_*_v1 views cleanly.
     for view in CORE_SHARED_READ_VIEWS {
@@ -445,8 +464,8 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
 static GW_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_and_exports_legacy_readonly()
-{
+async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_and_exports_legacy_readonly(
+) {
     let _env_guard = GW_ENV_LOCK.lock().await;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -513,9 +532,7 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         .unwrap()
         .is_empty());
 
-    let retention = Arc::new(std::sync::RwLock::new(
-        nexus_store::RetentionRegistry::new(),
-    ));
+    let retention = Arc::new(std::sync::RwLock::new(nexus_store::RetentionRegistry::new()));
     let plugin_manager = PluginManager::new(home.clone(), Some(engine.clone()), retention);
     let report = plugin_manager.boot_reconcile().await.unwrap();
     assert!(
@@ -595,7 +612,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         },
     )
     .await;
-    assert!(denied_agent.error.is_some(), "agent caller must be denied capability token");
+    assert!(
+        denied_agent.error.is_some(),
+        "agent caller must be denied capability token"
+    );
 
     let denied_cap = daemon_ipc::handle_request(
         &state,
@@ -609,7 +629,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         },
     )
     .await;
-    assert!(denied_cap.error.is_some(), "disallowed capability must be refused");
+    assert!(
+        denied_cap.error.is_some(),
+        "disallowed capability must be refused"
+    );
 
     let token_resp = daemon_ipc::handle_request(
         &state,
@@ -623,7 +646,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         },
     )
     .await;
-    assert!(token_resp.error.is_none(), "strict local operator must get gateway token: {token_resp:?}");
+    assert!(
+        token_resp.error.is_none(),
+        "strict local operator must get gateway token: {token_resp:?}"
+    );
     let gw_service_token_resp = daemon_ipc::handle_request(
         &state,
         "test-gw-ipc-tok",
@@ -681,7 +707,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         ),
     )
     .await;
-    assert!(export_denied.error.is_some(), "non-migration plugin token must be denied legacy export");
+    assert!(
+        export_denied.error.is_some(),
+        "non-migration plugin token must be denied legacy export"
+    );
 
     engine.set_migration_mode("gateway", true).unwrap();
     let export_list = daemon_ipc::handle_request(
@@ -693,7 +722,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
         ),
     )
     .await;
-    assert!(export_list.error.is_none(), "migration hook must list legacy tables: {export_list:?}");
+    assert!(
+        export_list.error.is_none(),
+        "migration hook must list legacy tables: {export_list:?}"
+    );
     let list_val = export_list.result.unwrap();
     assert_eq!(list_val["present"], json!(true));
     assert!(list_val["availableTables"]
@@ -711,7 +743,10 @@ async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_a
     )
     .await;
     engine.set_migration_mode("gateway", false).unwrap();
-    assert!(export_page.error.is_none(), "migration hook must read legacy table page: {export_page:?}");
+    assert!(
+        export_page.error.is_none(),
+        "migration hook must read legacy table page: {export_page:?}"
+    );
     let page_val = export_page.result.unwrap();
     assert_eq!(page_val["rows"].as_array().unwrap().len(), 1);
     assert_eq!(page_val["rows"][0][0], json!("dev_pixel_70"));
@@ -755,22 +790,41 @@ fn gateway_refresh_preserves_other_installs_and_refuses_tampered_package_digest(
     let tpl_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../gateway/nexus-plugin.json.template");
     let tpl_raw = std::fs::read_to_string(&tpl_src).unwrap();
-    std::fs::write(pkg_dir.join("scripts/nexus-gateway.mjs"), "export const v = 1;\n").unwrap();
-    std::fs::write(pkg_dir.join("dist-gateway/headless.mjs"), "export const h = 1;\n").unwrap();
+    std::fs::write(
+        pkg_dir.join("scripts/nexus-gateway.mjs"),
+        "export const v = 1;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("dist-gateway/headless.mjs"),
+        "export const h = 1;\n",
+    )
+    .unwrap();
     std::fs::write(pkg_dir.join("nexus-plugin.json.template"), &tpl_raw).unwrap();
 
     // 1. Register from bundled pkg_dir.
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &pkg_dir);
-    let reg1 = nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
+    let reg1 =
+        nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
     assert_eq!(reg1, Some("gateway".to_string()));
     let before = load_registry(&home).unwrap().plugins["gateway"].clone();
 
     // 2. If the registry entry points to a separate npm install dir, do NOT overwrite it.
     let mut reg_npm = load_registry(&home).unwrap();
-    reg_npm.plugins.get_mut("gateway").unwrap().install_dir = npm_dir.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_npm).unwrap()).unwrap();
-    std::fs::write(pkg_dir.join("dist-gateway/headless.mjs"), "export const h = 2;\n").unwrap();
-    let skipped = nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
+    reg_npm.plugins.get_mut("gateway").unwrap().install_dir =
+        npm_dir.to_string_lossy().into_owned();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_npm).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_dir.join("dist-gateway/headless.mjs"),
+        "export const h = 2;\n",
+    )
+    .unwrap();
+    let skipped =
+        nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
     assert!(skipped.is_none());
     assert_eq!(
         load_registry(&home).unwrap().plugins["gateway"].install_dir,
@@ -780,8 +834,13 @@ fn gateway_refresh_preserves_other_installs_and_refuses_tampered_package_digest(
     // 3. Restore install_dir to pkg_dir: legitimate upgrade refreshes digest cleanly.
     let mut reg_own = load_registry(&home).unwrap();
     reg_own.plugins.get_mut("gateway").unwrap().install_dir = before.install_dir.clone();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_own).unwrap()).unwrap();
-    let refreshed = nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_own).unwrap(),
+    )
+    .unwrap();
+    let refreshed =
+        nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap();
     assert_eq!(refreshed, Some("gateway".to_string()));
     let after = load_registry(&home).unwrap().plugins["gateway"].clone();
     assert_ne!(
@@ -820,7 +879,11 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     let make_pkg = |dir: &std::path::Path, body: &str| {
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::create_dir_all(dir.join("dist-gateway")).unwrap();
-        std::fs::write(dir.join("scripts/nexus-gateway.mjs"), "export const v = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("scripts/nexus-gateway.mjs"),
+            "export const v = 1;\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("dist-gateway/headless.mjs"), body).unwrap();
         std::fs::write(dir.join("nexus-plugin.json.template"), &tpl_raw).unwrap();
     };
@@ -837,8 +900,9 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
         nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home).unwrap(),
         Some("gateway".to_string())
     );
-    let old_digest = load_registry(&home).unwrap().plugins["gateway"].manifest.files
-        ["dist-gateway/headless.mjs"]
+    let old_digest = load_registry(&home).unwrap().plugins["gateway"]
+        .manifest
+        .files["dist-gateway/headless.mjs"]
         .clone();
 
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &ver_new);
@@ -851,7 +915,10 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
         std::fs::canonicalize(&after_ver.install_dir).unwrap(),
         std::fs::canonicalize(&ver_new).unwrap()
     );
-    assert_ne!(after_ver.manifest.files["dist-gateway/headless.mjs"], old_digest);
+    assert_ne!(
+        after_ver.manifest.files["dist-gateway/headless.mjs"],
+        old_digest
+    );
 
     // 2. Unrelated parent directory ending in runtime/gateway must NOT be overwritten.
     let unrelated = tmp.path().join("other-root/desktop-other/runtime/gateway");
@@ -876,7 +943,11 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     make_pkg(&app_new, "export const h = 'app-new';\n");
     let mut reg = load_registry(&home).unwrap();
     reg.plugins.get_mut("gateway").unwrap().install_dir = app_old.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg).unwrap()).unwrap();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg).unwrap(),
+    )
+    .unwrap();
 
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &app_new);
     assert_eq!(
@@ -890,11 +961,18 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     );
 
     // 4. Separate npm install path must never be overwritten by an AppImage mount.
-    let npm_dir = tmp.path().join("global/node_modules/@egregore/nexus-gateway");
+    let npm_dir = tmp
+        .path()
+        .join("global/node_modules/@egregore/nexus-gateway");
     make_pkg(&npm_dir, "export const h = 'npm';\n");
     let mut reg_npm = load_registry(&home).unwrap();
-    reg_npm.plugins.get_mut("gateway").unwrap().install_dir = npm_dir.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_npm).unwrap()).unwrap();
+    reg_npm.plugins.get_mut("gateway").unwrap().install_dir =
+        npm_dir.to_string_lossy().into_owned();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_npm).unwrap(),
+    )
+    .unwrap();
     assert!(
         nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home)
             .unwrap()
@@ -910,8 +988,13 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     let manual_dir = state_base.join("manual/runtime/gateway");
     make_pkg(&manual_dir, "export const h = 'manual';\n");
     let mut reg_manual = load_registry(&home).unwrap();
-    reg_manual.plugins.get_mut("gateway").unwrap().install_dir = manual_dir.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_manual).unwrap()).unwrap();
+    reg_manual.plugins.get_mut("gateway").unwrap().install_dir =
+        manual_dir.to_string_lossy().into_owned();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_manual).unwrap(),
+    )
+    .unwrap();
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &ver_new);
     assert!(
         nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home)
@@ -926,7 +1009,11 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     make_pkg(&nm_b, "export const h = 'nmb';\n");
     let mut reg_nm = load_registry(&home).unwrap();
     reg_nm.plugins.get_mut("gateway").unwrap().install_dir = nm_a.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_nm).unwrap()).unwrap();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_nm).unwrap(),
+    )
+    .unwrap();
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &nm_b);
     assert!(
         nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home)
@@ -938,8 +1025,13 @@ fn gateway_refresh_handles_versioned_runtime_and_appimage_paths_only() {
     let app_unrelated = app_root.join(".mount_Unrelated/resources/nexus/gateway");
     make_pkg(&app_unrelated, "export const h = 'unrel';\n");
     let mut reg_unrel = load_registry(&home).unwrap();
-    reg_unrel.plugins.get_mut("gateway").unwrap().install_dir = app_unrelated.to_string_lossy().into_owned();
-    std::fs::write(registry_path(&home), serde_json::to_vec_pretty(&reg_unrel).unwrap()).unwrap();
+    reg_unrel.plugins.get_mut("gateway").unwrap().install_dir =
+        app_unrelated.to_string_lossy().into_owned();
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg_unrel).unwrap(),
+    )
+    .unwrap();
     std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &app_new);
     assert!(
         nexus::cli::plugin_registry::ensure_installed_gateway_plugin_registered(&home)

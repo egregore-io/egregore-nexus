@@ -317,13 +317,20 @@ async fn claude_fork_and_rewind_truncate_real_jsonl_and_preserve_original() {
     assert_eq!(fork_res["inPlace"], false);
 
     let forked_jsonl = proj_dir.join(format!("{forked_native}.jsonl"));
-    assert!(forked_jsonl.is_file(), "forked Claude JSONL must exist on disk");
+    assert!(
+        forked_jsonl.is_file(),
+        "forked Claude JSONL must exist on disk"
+    );
     let forked_lines: Vec<Value> = std::fs::read_to_string(&forked_jsonl)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(forked_lines.len(), 2, "must truncate strictly at a1, not copy all 4 lines");
+    assert_eq!(
+        forked_lines.len(),
+        2,
+        "must truncate strictly at a1, not copy all 4 lines"
+    );
     assert_eq!(forked_lines[0]["uuid"], "u1");
     assert_eq!(forked_lines[1]["uuid"], "a1");
     assert_eq!(forked_lines[1]["sessionId"], forked_native);
@@ -368,13 +375,19 @@ async fn claude_fork_and_rewind_truncate_real_jsonl_and_preserve_original() {
         .await
         .unwrap()
         .expect("original session still exists");
-    assert_eq!(orig.harness_session_id.as_deref(), Some(orig_native.as_str()));
+    assert_eq!(
+        orig.harness_session_id.as_deref(),
+        Some(orig_native.as_str())
+    );
     let forked_row = Sessions::new(&store)
         .find_by_session_id(&SessionId(forked_sid.into()))
         .await
         .unwrap()
         .expect("forked session persisted");
-    assert_eq!(forked_row.harness_session_id.as_deref(), Some(forked_native));
+    assert_eq!(
+        forked_row.harness_session_id.as_deref(),
+        Some(forked_native)
+    );
 
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
@@ -573,10 +586,7 @@ async fn codex_fork_wires_through_routing_turn_exec_to_codex_app_server_thread_f
         .await
         .unwrap()
         .expect("original codex session preserved");
-    assert_eq!(
-        orig_row.harness_session_id.as_deref(),
-        Some("thr_orig_99")
-    );
+    assert_eq!(orig_row.harness_session_id.as_deref(), Some("thr_orig_99"));
 
     let _ = std::fs::remove_file(&sock_path);
 }
@@ -725,8 +735,7 @@ async fn agy_headed_rewind_invokes_driver_and_fails_closed_when_driver_refuses()
 
 #[tokio::test]
 async fn unsupported_harness_rejects_both_fork_and_rewind_cleanly() {
-    let (state, _store, caller) =
-        setup("a_hermes", "s_hermes", "hermes", "acp", "acp", None).await;
+    let (state, _store, caller) = setup("a_hermes", "s_hermes", "hermes", "acp", "acp", None).await;
 
     for method in [SESSION_FORK, NEXUS_SESSION_FORK, NEXUS_SESSION_REWIND] {
         let err = dispatch(

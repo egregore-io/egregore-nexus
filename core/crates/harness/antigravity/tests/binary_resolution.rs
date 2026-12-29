@@ -12,7 +12,9 @@ use nexus_harness_antigravity::{antigravity_command_in_context, AntigravityAdapt
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
@@ -77,7 +79,8 @@ async fn headless_agy_uses_the_builtin_bus_skill_and_existing_acp_mcp() {
         bus_project: Some("fixture-project".into()),
         ..Default::default()
     };
-    let request = serde_json::to_value(build_new_session_request(ctx.cwd.as_deref(), &ctx)).unwrap();
+    let request =
+        serde_json::to_value(build_new_session_request(ctx.cwd.as_deref(), &ctx)).unwrap();
     let adapter = AntigravityAdapter::new(ctx);
     let skill = std::fs::read_to_string(root.join(".agents/skills/nexus-bus/SKILL.md"));
     let has_headed_plugin = root.join(".agents/plugins").exists();
@@ -131,8 +134,8 @@ async fn headless_agy_preserves_local_skills_and_honors_opt_out() {
     std::fs::create_dir(&skipped_skill).unwrap();
     launch(&skipped_bootstrap, "1", "0");
     launch(&skipped_skill, "0", "1");
-    let installed_when_skipped = skipped_bootstrap.join(".agents").exists()
-        || skipped_skill.join(".agents").exists();
+    let installed_when_skipped =
+        skipped_bootstrap.join(".agents").exists() || skipped_skill.join(".agents").exists();
     std::fs::remove_dir_all(&root).unwrap();
 
     assert_eq!(preserved, "workspace instructions");
@@ -167,8 +170,7 @@ async fn antigravity_honors_nexus_agy_bin_and_alias_ignores_empty_acp_cmd_and_re
     write_executable(&alias_bin, "#!/bin/sh\nexit 0\n");
     write_executable(&rel_bin, "#!/bin/sh\nexit 0\n");
 
-    let primary_canon =
-        std::fs::canonicalize(&primary_bin).unwrap_or_else(|_| primary_bin.clone());
+    let primary_canon = std::fs::canonicalize(&primary_bin).unwrap_or_else(|_| primary_bin.clone());
     let alias_canon = std::fs::canonicalize(&alias_bin).unwrap_or_else(|_| alias_bin.clone());
     let rel_canon = std::fs::canonicalize(&rel_bin).unwrap_or_else(|_| rel_bin.clone());
 
@@ -223,7 +225,8 @@ async fn antigravity_honors_nexus_agy_bin_and_alias_ignores_empty_acp_cmd_and_re
         .await
         .expect_err("relative NEXUS_AGY_BIN must fail closed");
     assert!(
-        err.to_string().contains("must be an absolute executable path"),
+        err.to_string()
+            .contains("must be an absolute executable path"),
         "{err}"
     );
 

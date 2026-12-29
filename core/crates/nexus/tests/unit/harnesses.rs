@@ -911,31 +911,31 @@ async fn agy_idle_bus_settles_at_pre_invocation_not_turn_completion() {
 #[tokio::test]
 async fn agy_busy_bus_queues_natively_then_settles_on_the_drained_invocation() {
     let rig = agy_rig(true, &[]).await;
-        assert!(rig.completion.has_open_turn());
-        let observer = Arc::new(CountAcceptance::default());
-        let send = tokio::spawn({
-            let harness = rig.harness.clone();
-            let observer = observer.clone();
-            async move {
-                harness
-                    .send_bus_turn_observed("queued for agy", observer, &bus_context())
-                    .await
-            }
-        });
-        // No "native turn is already open" refusal: the paste goes into agy's own queue.
-        wait_until(|| rig.fake.snapshot(|s| s.queue.len()) == 1).await;
-        assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!send.is_finished(), "queued is not delivered");
-        assert_eq!(observer.count.load(Ordering::SeqCst), 0);
-        rig.fake.drain_one(3).await;
-        tokio::time::timeout(Duration::from_secs(3), send)
-            .await
-            .unwrap()
-            .unwrap()
-            .expect("a queued bus message is never failed");
-        assert_eq!(observer.count.load(Ordering::SeqCst), 1);
-        assert_eq!(rig.fake.snapshot(|s| (s.pastes.len(), s.enters)), (1, 1));
+    assert!(rig.completion.has_open_turn());
+    let observer = Arc::new(CountAcceptance::default());
+    let send = tokio::spawn({
+        let harness = rig.harness.clone();
+        let observer = observer.clone();
+        async move {
+            harness
+                .send_bus_turn_observed("queued for agy", observer, &bus_context())
+                .await
+        }
+    });
+    // No "native turn is already open" refusal: the paste goes into agy's own queue.
+    wait_until(|| rig.fake.snapshot(|s| s.queue.len()) == 1).await;
+    assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!send.is_finished(), "queued is not delivered");
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+    rig.fake.drain_one(3).await;
+    tokio::time::timeout(Duration::from_secs(3), send)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("a queued bus message is never failed");
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.fake.snapshot(|s| (s.pastes.len(), s.enters)), (1, 1));
 }
 
 #[tokio::test]
@@ -1678,7 +1678,10 @@ async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt(
     rig.fake.drain_one(2).await;
     rig.fake.drain_one(3).await;
     assert_eq!(observer.count.load(Ordering::SeqCst), 2);
-    assert_eq!(rig.completion.observe_native_queue("s_agy_bus").tray_count, 0);
+    assert_eq!(
+        rig.completion.observe_native_queue("s_agy_bus").tray_count,
+        0
+    );
     assert!(!rig.completion.native_queue_is_full());
 }
 
@@ -2083,7 +2086,8 @@ async fn agy_controls_never_wait_out_a_held_input_lane() {
     let mut stop = Box::pin(rig.harness.interrupt_active_turn());
     assert!(futures::poll!(stop.as_mut()).is_pending());
     assert_eq!(
-        rig.fake.snapshot(|s| s.other_writes), 1,
+        rig.fake.snapshot(|s| s.other_writes),
+        1,
         "T937: agy Escape must be written on the first poll despite the held input lane",
     );
     tokio::time::timeout(Duration::from_secs(2), stop)

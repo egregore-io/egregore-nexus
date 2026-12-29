@@ -207,15 +207,7 @@ pub(crate) async fn watch_stop_observation(
     queue_wake: Option<StopQueueWake>,
 ) {
     watch_stop_observation_with_sink(
-        agent,
-        session,
-        before,
-        publisher,
-        shutdown,
-        diagnostic,
-        queue_wake,
-        None,
-        None,
+        agent, session, before, publisher, shutdown, diagnostic, queue_wake, None, None,
     )
     .await;
 }

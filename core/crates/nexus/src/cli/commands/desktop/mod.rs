@@ -311,7 +311,10 @@ async fn run_bridge_cli(args: BridgeArgs, json_output: bool) -> ExitCode {
     let client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: failed to connect to Nexus store client: {}", err.message);
+            eprintln!(
+                "error: failed to connect to Nexus store client: {}",
+                err.message
+            );
             return ExitCode::from(1);
         }
     };
@@ -330,8 +333,16 @@ async fn run_bridge_cli(args: BridgeArgs, json_output: bool) -> ExitCode {
         BridgeMode::Stdio => {
             let reader = BufReader::new(tokio::io::stdin());
             let writer = tokio::io::stdout();
-            match run_stdio_bridge_io(client, identity, reader, writer, config, args.once, shutdown_rx)
-                .await
+            match run_stdio_bridge_io(
+                client,
+                identity,
+                reader,
+                writer,
+                config,
+                args.once,
+                shutdown_rx,
+            )
+            .await
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -441,7 +452,12 @@ where
 {
     let reg = ensure_external_mcp_registered(&client, &identity)
         .await
-        .map_err(|e| format!("failed to register external desktop identity: {}", e.message))?;
+        .map_err(|e| {
+            format!(
+                "failed to register external desktop identity: {}",
+                e.message
+            )
+        })?;
     let receiver_id = reg.session_id.0.clone();
 
     let mut subscription_id = subscribe(&client, Some(config.timeout_ms), config.max_per_batch)
@@ -787,7 +803,12 @@ where
 {
     let reg = ensure_external_mcp_registered(&client, &identity)
         .await
-        .map_err(|e| format!("failed to register external watcher identity: {}", e.message))?;
+        .map_err(|e| {
+            format!(
+                "failed to register external watcher identity: {}",
+                e.message
+            )
+        })?;
     let receiver_id = reg.session_id.0.clone();
 
     let mut subscription_id = subscribe(&client, Some(config.timeout_ms), config.max_per_batch)
@@ -984,7 +1005,9 @@ pub async fn push_via_codex_app_server(
             let mut line = String::new();
             let n = tokio::time::timeout_at(deadline, reader.read_line(&mut line))
                 .await
-                .map_err(|_| format!("timed out waiting for codex app-server response id={want_id}"))?
+                .map_err(|_| {
+                    format!("timed out waiting for codex app-server response id={want_id}")
+                })?
                 .map_err(|e| format!("failed reading codex app-server stdout: {e}"))?;
             if n == 0 {
                 return Err(format!(
@@ -1082,11 +1105,14 @@ pub fn write_codex_thread_binding(path: &Path, binding: &CodexThreadBinding) -> 
     let bytes = serde_json::to_vec_pretty(binding)
         .map_err(|e| format!("failed to serialize binding: {e}"))?;
     let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, bytes)
-        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    std::fs::write(&tmp, bytes).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("failed to rename {} -> {}: {e}", tmp.display(), path.display())
+        format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
     })
 }
 
@@ -1195,7 +1221,11 @@ fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(&tmp, bytes).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
-        format!("failed to rename {} -> {}: {e}", tmp.display(), path.display())
+        format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        )
     })
 }
 
@@ -1258,7 +1288,12 @@ pub fn install_desktop_config(args: &InstallArgs) -> Result<InstallSummary, Stri
                 "clientKey": client_key,
                 "nexusBin": nexus_bin,
             });
-            if let Some(dir) = args.directory.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(dir) = args
+                .directory
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 bridge_cfg["directory"] = Value::String(dir.to_string());
             }
             if let Ok(home) = std::env::var("NEXUS_HOME") {
@@ -1309,9 +1344,9 @@ pub fn install_desktop_config(args: &InstallArgs) -> Result<InstallSummary, Stri
             let hooks_entry = hooks_root
                 .entry("hooks".to_string())
                 .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            let hooks_map = hooks_entry
-                .as_object_mut()
-                .ok_or_else(|| format!("{}: `hooks` must be a JSON object", hooks_path.display()))?;
+            let hooks_map = hooks_entry.as_object_mut().ok_or_else(|| {
+                format!("{}: `hooks` must be a JSON object", hooks_path.display())
+            })?;
             let session_start_entry = hooks_map
                 .entry("SessionStart".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
@@ -1548,7 +1583,11 @@ fn run_install(args: InstallArgs, json_output: bool) -> ExitCode {
             } else {
                 println!(
                     "{} {} integration ({}): as={} project={} client_key={}",
-                    if summary.dry_run { "Planned" } else { "Installed" },
+                    if summary.dry_run {
+                        "Planned"
+                    } else {
+                        "Installed"
+                    },
                     summary.app,
                     summary.push_mode,
                     summary.name,
@@ -1634,7 +1673,10 @@ mod tests {
         assert_eq!(merged["model"], "claude-sonnet-4-5");
         assert!(merged["mcp"]["existing"].is_object());
         assert_eq!(merged["mcp"]["nexus-bus"]["type"], "local");
-        assert_eq!(merged["mcp"]["nexus-bus"]["command"][0], "/usr/local/bin/nexus");
+        assert_eq!(
+            merged["mcp"]["nexus-bus"]["command"][0],
+            "/usr/local/bin/nexus"
+        );
     }
 
     #[test]
@@ -1760,9 +1802,15 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(summary.push_mode, "watcher_fallback_desktop_or_cli_channels");
+        assert_eq!(
+            summary.push_mode,
+            "watcher_fallback_desktop_or_cli_channels"
+        );
         let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert!(parsed["mcpServers"]["other"].is_object());
-        assert_eq!(parsed["mcpServers"]["nexus-bus"]["command"], "/usr/local/bin/nexus");
+        assert_eq!(
+            parsed["mcpServers"]["nexus-bus"]["command"],
+            "/usr/local/bin/nexus"
+        );
     }
 }

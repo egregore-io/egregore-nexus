@@ -18,9 +18,7 @@ use serde::{Deserialize, Serialize};
 use nexus_common::NexusError;
 
 use crate::error::store_err;
-use crate::repos::session_bindings::{
-    operator_key_fingerprint, validate_binding_agent_id,
-};
+use crate::repos::session_bindings::{operator_key_fingerprint, validate_binding_agent_id};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::state::Store;
 
@@ -40,8 +38,7 @@ pub const ALLOWED_ISOLATED_ENV_KEYS: &[&str] = &[
 ];
 
 /// Supported canonical harness identifiers.
-pub const SUPPORTED_HARNESSES: &[&str] =
-    &["claude", "codex", "antigravity", "opencode", "hermes"];
+pub const SUPPORTED_HARNESSES: &[&str] = &["claude", "codex", "antigravity", "opencode", "hermes"];
 
 /// Canonicalize a harness identifier (`"agy"` -> `"antigravity"`).
 pub fn canonical_harness_name(raw: &str) -> Result<&'static str, NexusError> {
@@ -288,18 +285,15 @@ pub fn verify_signed_account_attachments(
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(payload.signature.trim())
         .map_err(|_| NexusError::Invalid("invalid signedAttachments.signature encoding".into()))?;
-    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-        NexusError::Invalid("signedAttachments.signature must be 64 bytes".into())
-    })?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| NexusError::Invalid("signedAttachments.signature must be 64 bytes".into()))?;
     let signature = Signature::from_bytes(&sig_arr);
-    let verifying = VerifyingKey::from_bytes(operator_pub).map_err(|_| {
-        NexusError::Invalid("pinned operator public key is invalid".into())
-    })?;
+    let verifying = VerifyingKey::from_bytes(operator_pub)
+        .map_err(|_| NexusError::Invalid("pinned operator public key is invalid".into()))?;
     let msg = canonical_account_attachments_message(agent_id, payload)?;
     verifying.verify_strict(&msg, &signature).map_err(|_| {
-        NexusError::Invalid(
-            "signedAttachments Ed25519 signature verification failed".into(),
-        )
+        NexusError::Invalid("signedAttachments Ed25519 signature verification failed".into())
     })
 }
 
@@ -307,18 +301,14 @@ fn validate_env_var_name(key: &str) -> Result<String, NexusError> {
     let trimmed = key.trim();
     let bytes = trimmed.as_bytes();
     if bytes.is_empty() || bytes.len() > 128 {
-        return Err(NexusError::Invalid(format!(
-            "invalid env var name '{key}'"
-        )));
+        return Err(NexusError::Invalid(format!("invalid env var name '{key}'")));
     }
     if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
         || !bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
     {
-        return Err(NexusError::Invalid(format!(
-            "invalid env var name '{key}'"
-        )));
+        return Err(NexusError::Invalid(format!("invalid env var name '{key}'")));
     }
     Ok(trimmed.to_string())
 }
@@ -331,9 +321,7 @@ fn validate_expected_handle(raw: Option<&str>) -> Result<Option<String>, NexusEr
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.len() > 254
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.len() > 254 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(NexusError::Invalid(
             "expectedHandle must be 1..=254 printable non-whitespace characters".into(),
         ));
@@ -417,9 +405,9 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, NexusError> {
         ));
     }
     if let Some(p) = port_opt {
-        let parsed: u16 = p.parse().map_err(|_| {
-            NexusError::Invalid(format!("proxyUrl has invalid port '{p}'"))
-        })?;
+        let parsed: u16 = p
+            .parse()
+            .map_err(|_| NexusError::Invalid(format!("proxyUrl has invalid port '{p}'")))?;
         if parsed == 0 {
             return Err(NexusError::Invalid(
                 "proxyUrl port must be between 1 and 65535".into(),
@@ -526,9 +514,9 @@ fn validate_confined_isolated_dir(
     }
 
     // Walk every component from $NEXUS_HOME down to candidate with lstat to reject symlinks.
-    let rel = canonical.strip_prefix(canonical_nexus_home).map_err(|_| {
-        NexusError::Invalid("isolated account directory escaped NEXUS_HOME".into())
-    })?;
+    let rel = canonical
+        .strip_prefix(canonical_nexus_home)
+        .map_err(|_| NexusError::Invalid("isolated account directory escaped NEXUS_HOME".into()))?;
     let mut walk = canonical_nexus_home.to_path_buf();
     for comp in rel.components() {
         walk.push(comp);
@@ -678,7 +666,14 @@ impl<'a> AccountBindings<'a> {
                         )?;
                         let handle = validate_expected_handle(input.expected_handle.as_deref())?;
                         let proxy = validate_optional_proxy_url(input.proxy_url.as_deref())?;
-                        (input.profile_mode, env_ov, env_un, handle, proxy, input.status)
+                        (
+                            input.profile_mode,
+                            env_ov,
+                            env_un,
+                            handle,
+                            proxy,
+                            input.status,
+                        )
                     }
                     None => (
                         AccountProfileMode::HostDefault,
@@ -1120,7 +1115,11 @@ impl<'a> AccountBindings<'a> {
         raw_agent_id: &str,
         raw_harness: &str,
     ) -> Result<Option<AccountBindingRow>, NexusError> {
-        Ok(self.get(raw_agent_id, Some(raw_harness)).await?.into_iter().next())
+        Ok(self
+            .get(raw_agent_id, Some(raw_harness))
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// List all bindings, optionally filtered by `account_id`.
@@ -1298,16 +1297,34 @@ mod tests {
         );
 
         let rows = repo
-            .sync("agt_01", "accounts", &signed, &resolved, &pk, tmp.path(), 1000)
+            .sync(
+                "agt_01",
+                "accounts",
+                &signed,
+                &resolved,
+                &pk,
+                tmp.path(),
+                1000,
+            )
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
 
         // Tampering by_harness breaks signature verification.
         let mut tampered = signed.clone();
-        tampered.by_harness.insert("codex".into(), "acc_evil".into());
+        tampered
+            .by_harness
+            .insert("codex".into(), "acc_evil".into());
         assert!(repo
-            .sync("agt_01", "accounts", &tampered, &resolved, &pk, tmp.path(), 1001)
+            .sync(
+                "agt_01",
+                "accounts",
+                &tampered,
+                &resolved,
+                &pk,
+                tmp.path(),
+                1001
+            )
             .await
             .is_err());
 
@@ -1316,7 +1333,15 @@ mod tests {
         by_h2.insert("claude".into(), "acc_01".into());
         let signed2 = make_signed(&sk, "agt_01", by_h2, 2);
         let rows2 = repo
-            .sync("agt_01", "accounts", &signed2, &resolved, &pk, tmp.path(), 1002)
+            .sync(
+                "agt_01",
+                "accounts",
+                &signed2,
+                &resolved,
+                &pk,
+                tmp.path(),
+                1002,
+            )
             .await
             .unwrap();
         assert_eq!(rows2.len(), 1);
@@ -1324,7 +1349,15 @@ mod tests {
 
         // Replaying version 1 fails closed with conflict.
         assert!(repo
-            .sync("agt_01", "accounts", &signed, &resolved, &pk, tmp.path(), 1003)
+            .sync(
+                "agt_01",
+                "accounts",
+                &signed,
+                &resolved,
+                &pk,
+                tmp.path(),
+                1003
+            )
             .await
             .is_err());
     }

@@ -36,9 +36,7 @@ const MAX_GRANT_AUDIT_ENTRIES: usize = 200;
 /// Strict local human owner check matching T-924 / Gateway ACL R4:
 /// remote Admins and Admin-tier agents are refused.
 pub(crate) fn require_local_human_operator(caller: &Caller) -> Result<(), ContractError> {
-    if caller.tier != Tier::Admin
-        || caller.locality != Locality::Local
-        || caller.agent_id.is_some()
+    if caller.tier != Tier::Admin || caller.locality != Locality::Local || caller.agent_id.is_some()
     {
         return Err(ContractError {
             code: codes::FORBIDDEN,
@@ -281,7 +279,12 @@ impl AppState {
         req: McpGrantListRequest,
     ) -> Result<McpGrantListResponse, ContractError> {
         self.require_mcp_grant_operator(caller).await?;
-        let agent_id = match req.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let agent_id = match req
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => Some(self.resolve_grant_agent(caller, raw).await?.0),
             None => None,
         };
@@ -426,10 +429,11 @@ impl AppState {
         let val = self
             .call_mcp_hub_control("grants.audit", json!({ "limit": limit }))
             .await?;
-        let audit: HubGrantAuditResult = serde_json::from_value(val).map_err(|e| ContractError {
-            code: codes::INTERNAL_ERROR,
-            message: format!("invalid grants.audit response: {e}"),
-        })?;
+        let audit: HubGrantAuditResult =
+            serde_json::from_value(val).map_err(|e| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: format!("invalid grants.audit response: {e}"),
+            })?;
         let names = self.agent_name_map().await;
         Ok(McpGrantAuditResponse {
             revision: audit.revision,
@@ -447,7 +451,9 @@ impl AppState {
         caller: &Caller,
     ) -> Result<McpGrantGlobalResponse, ContractError> {
         self.require_mcp_grant_operator(caller).await?;
-        let val = self.call_mcp_hub_control("grants.global", json!({})).await?;
+        let val = self
+            .call_mcp_hub_control("grants.global", json!({}))
+            .await?;
         let report: HubGlobalGrantsSnapshot =
             serde_json::from_value(val).map_err(|e| ContractError {
                 code: codes::INTERNAL_ERROR,
@@ -520,12 +526,7 @@ impl AppState {
                 message: format!("invalid grants.set_global response: {e}"),
             })?;
         if res.changed {
-            self.publish_mcp_hub_changed(
-                "global",
-                Some(res.revision),
-                None,
-                "grants.set_global",
-            );
+            self.publish_mcp_hub_changed("global", Some(res.revision), None, "grants.set_global");
         }
         Ok(McpGrantSetGlobalResponse {
             revision: res.revision,
@@ -545,8 +546,9 @@ impl AppState {
         req: McpGrantMigrateAuthorityRequest,
     ) -> Result<McpGrantMigrateAuthorityResponse, ContractError> {
         self.require_mcp_grant_operator(caller).await?;
-        let mut inventory =
-            crate::daemon::launch_config::scan_persisted_launch_configs(Path::new(&self.nexus_home));
+        let mut inventory = crate::daemon::launch_config::scan_persisted_launch_configs(Path::new(
+            &self.nexus_home,
+        ));
         let mut external_grants = Vec::new();
         let sessions = Sessions::new(&self.store);
         for (sid, target, effect, source) in inventory.legacy_hub_grants {
@@ -708,7 +710,10 @@ impl AppState {
             .await
         {
             Ok(val) => {
-                let migrated = val.get("migrated").and_then(Value::as_bool).unwrap_or(false);
+                let migrated = val
+                    .get("migrated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if migrated {
                     let count = val
                         .get("grantedAgentIds")

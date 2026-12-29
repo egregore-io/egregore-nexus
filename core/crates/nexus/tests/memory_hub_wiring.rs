@@ -22,8 +22,7 @@ use nexus_harness_codex::app_server::supervisor::{
     codex_mcp_hub_config_overrides_for_paths, nexus_bus_tools_approval_json,
     nexus_bus_tools_approval_toml, nexus_hub_tools_approval_json,
     nexus_hub_tools_approval_json_for, nexus_hub_tools_approval_toml,
-    nexus_hub_tools_approval_toml_for, NEXUS_BUS_AUTO_APPROVE_TOOLS,
-    NEXUS_HUB_AUTO_APPROVE_TOOLS,
+    nexus_hub_tools_approval_toml_for, NEXUS_BUS_AUTO_APPROVE_TOOLS, NEXUS_HUB_AUTO_APPROVE_TOOLS,
 };
 use nexus_harness_codex::headed::headed_cli_args_with_identity;
 use nexus_harness_codex::skill::SKILL_MD as CODEX_SKILL_MD;

@@ -42,7 +42,11 @@ impl ClearAuthReason {
     }
 
     pub fn format_operator_action_reason(self, harness: &HarnessId) -> String {
-        format!("{}; auth_reason={}", self.user_message(harness), self.code())
+        format!(
+            "{}; auth_reason={}",
+            self.user_message(harness),
+            self.code()
+        )
     }
 }
 
@@ -599,10 +603,7 @@ fn parse_rfc3339_unix_ms(raw: &str) -> Option<i64> {
     let mut rest = &s[19..];
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
@@ -616,7 +617,10 @@ fn parse_rfc3339_unix_ms(raw: &str) -> Option<i64> {
     }
     let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
         0
-    } else if rest.len() == 6 && matches!(rest.as_bytes()[0], b'+' | b'-') && rest.as_bytes()[3] == b':' {
+    } else if rest.len() == 6
+        && matches!(rest.as_bytes()[0], b'+' | b'-')
+        && rest.as_bytes()[3] == b':'
+    {
         let sign = if rest.as_bytes()[0] == b'-' { -1 } else { 1 };
         let tz_h: i64 = rest[1..3].parse().ok()?;
         let tz_m: i64 = rest[4..6].parse().ok()?;

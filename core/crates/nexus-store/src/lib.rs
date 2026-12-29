@@ -52,9 +52,8 @@ pub use plugin_db::{
     read_legacy_sqlite_table_digest_sync, read_legacy_sqlite_table_page_sync,
     validate_table_prefix, validate_table_prefix_for_tier, AuthorizerDenial, LegacyTablePage,
     PluginBatchMode, PluginBatchResult, PluginDbEngine, PluginDbError, PluginDbPolicy,
-    PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget,
-    PublishedDataWatch, SqlParam,
-    SqlStatement, TableDigestSummary, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
+    PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget, PublishedDataWatch,
+    SqlParam, SqlStatement, TableDigestSummary, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
     RESERVED_PLUGIN_PREFIXES,
 };
 pub use repos::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};

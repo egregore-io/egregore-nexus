@@ -345,8 +345,14 @@ mod tests {
             .await
             .unwrap();
         let m = match_rows.next().await.unwrap().unwrap();
-        assert_eq!(m.get::<Option<String>>(0).unwrap().as_deref(), Some("h_owner1"));
-        assert_eq!(m.get::<Option<String>>(1).unwrap().as_deref(), Some("operator"));
+        assert_eq!(
+            m.get::<Option<String>>(0).unwrap().as_deref(),
+            Some("h_owner1")
+        );
+        assert_eq!(
+            m.get::<Option<String>>(1).unwrap().as_deref(),
+            Some("operator")
+        );
 
         let mut other_rows = store
             .conn
@@ -372,7 +378,13 @@ mod tests {
             .await
             .unwrap();
         let second = repo.backfill_legacy_agent_owner_ids().await.unwrap();
-        assert_eq!(second, OwnerBackfillReport { backfilled: 0, cleared: 0 });
+        assert_eq!(
+            second,
+            OwnerBackfillReport {
+                backfilled: 0,
+                cleared: 0
+            }
+        );
         let mut later_rows = store
             .conn
             .query(
@@ -383,7 +395,10 @@ mod tests {
             .unwrap();
         let later = later_rows.next().await.unwrap().unwrap();
         assert_eq!(later.get::<Option<String>>(0).unwrap(), None);
-        assert_eq!(later.get::<Option<String>>(1).unwrap().as_deref(), Some("operator"));
+        assert_eq!(
+            later.get::<Option<String>>(1).unwrap().as_deref(),
+            Some("operator")
+        );
     }
 
     #[tokio::test]
@@ -414,7 +429,9 @@ mod tests {
             let loaded = repo.get("h_split_owner").await.unwrap().unwrap();
             assert_eq!(loaded.email.as_deref(), Some("split@example.com"));
             assert!(loaded.share_email_with_peers);
-            repo.upsert("h_split_owner", None, false, 2000).await.unwrap();
+            repo.upsert("h_split_owner", None, false, 2000)
+                .await
+                .unwrap();
         }
         {
             let reopened_again = crate::DaemonStore::open(db_str).await.unwrap();

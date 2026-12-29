@@ -104,7 +104,12 @@ fn ipc_query(
     }
 }
 
-fn build_plugin_pkg(root: &Path, dir_name: &str, mut manifest: PluginManifest, script: &str) -> PathBuf {
+fn build_plugin_pkg(
+    root: &Path,
+    dir_name: &str,
+    mut manifest: PluginManifest,
+    script: &str,
+) -> PathBuf {
     let pkg = root.join(dir_name);
     let bin_rel = PathBuf::from(&manifest.binary);
     let bin_path = pkg.join(&bin_rel);
@@ -194,27 +199,39 @@ fn manifest_current_validation_and_legacy_compat() {
     let mut m = base_manifest("identities", "0.3.0", "identities_");
     m.files
         .insert("bin/nexus-identities".into(), "b".repeat(64));
-    m.storage.as_mut().unwrap().owned_files.push(PluginOwnedFileSpec {
-        file: "inbox.db".into(),
-        format: "sqlite_wal".into(),
-        mode: "single_writer".into(),
-        purpose: "persistent agent inbox".into(),
-        retention: Some("delivered:14d".into()),
-    });
-    m.storage.as_mut().unwrap().exports.push(PluginStorageExport {
-        name: "identities_directory_v1".into(),
-        kind: PluginStorageObjectKind::View,
-        access: PluginStorageAccess::Read,
-        schema_version: 1,
-        shape: json!({ "columns": ["agent_id", "name"] }),
-    });
-    m.storage.as_mut().unwrap().consumes.push(PluginStorageConsume {
-        plugin: "core".into(),
-        name: "core_shared_sessions_v1".into(),
-        access: PluginStorageAccess::Read,
-        min_schema_version: Some(1),
-        optional: false,
-    });
+    m.storage
+        .as_mut()
+        .unwrap()
+        .owned_files
+        .push(PluginOwnedFileSpec {
+            file: "inbox.db".into(),
+            format: "sqlite_wal".into(),
+            mode: "single_writer".into(),
+            purpose: "persistent agent inbox".into(),
+            retention: Some("delivered:14d".into()),
+        });
+    m.storage
+        .as_mut()
+        .unwrap()
+        .exports
+        .push(PluginStorageExport {
+            name: "identities_directory_v1".into(),
+            kind: PluginStorageObjectKind::View,
+            access: PluginStorageAccess::Read,
+            schema_version: 1,
+            shape: json!({ "columns": ["agent_id", "name"] }),
+        });
+    m.storage
+        .as_mut()
+        .unwrap()
+        .consumes
+        .push(PluginStorageConsume {
+            plugin: "core".into(),
+            name: "core_shared_sessions_v1".into(),
+            access: PluginStorageAccess::Read,
+            min_schema_version: Some(1),
+            optional: false,
+        });
     m.provides.push(PluginExtensionPointBinding {
         point: ExtensionPointKind::McpTools,
         rpc: "identities.inbox_tools".into(),
@@ -261,7 +278,9 @@ fn manifest_current_validation_and_legacy_compat() {
 
     // 7. Standard plugin cannot claim privileged gateway_ prefix, Privileged plugin CAN!
     let mut std_gw = base_manifest("gw-fake", "0.3.0", "gateway_");
-    std_gw.files.insert("bin/nexus-gw-fake".into(), "c".repeat(64));
+    std_gw
+        .files
+        .insert("bin/nexus-gw-fake".into(), "c".repeat(64));
     assert!(validate_manifest(&std_gw).is_err());
     std_gw.tier = PluginTier::Privileged;
     assert!(validate_manifest(&std_gw).is_ok());
@@ -286,27 +305,42 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
     // Build Producer v1.0.0 exporting a table + view (with read_write declared on table to prove
     // manifest v2 accepts the field while 0.3.0 runtime enforces read-only).
     let mut prod_m = base_manifest("producer", "1.0.0", "prod_");
-    prod_m.storage.as_mut().unwrap().owned_files.push(PluginOwnedFileSpec {
-        file: "inbox.db".into(),
-        format: "sqlite_wal".into(),
-        mode: "single_writer".into(),
-        purpose: "test owned file".into(),
-        retention: None,
-    });
-    prod_m.storage.as_mut().unwrap().exports.push(PluginStorageExport {
-        name: "prod_items".into(),
-        kind: PluginStorageObjectKind::Table,
-        access: PluginStorageAccess::ReadWrite,
-        schema_version: 1,
-        shape: json!({ "columns": ["id", "val"] }),
-    });
-    prod_m.storage.as_mut().unwrap().exports.push(PluginStorageExport {
-        name: "prod_items_v1".into(),
-        kind: PluginStorageObjectKind::View,
-        access: PluginStorageAccess::Read,
-        schema_version: 1,
-        shape: json!({ "columns": ["id", "val"] }),
-    });
+    prod_m
+        .storage
+        .as_mut()
+        .unwrap()
+        .owned_files
+        .push(PluginOwnedFileSpec {
+            file: "inbox.db".into(),
+            format: "sqlite_wal".into(),
+            mode: "single_writer".into(),
+            purpose: "test owned file".into(),
+            retention: None,
+        });
+    prod_m
+        .storage
+        .as_mut()
+        .unwrap()
+        .exports
+        .push(PluginStorageExport {
+            name: "prod_items".into(),
+            kind: PluginStorageObjectKind::Table,
+            access: PluginStorageAccess::ReadWrite,
+            schema_version: 1,
+            shape: json!({ "columns": ["id", "val"] }),
+        });
+    prod_m
+        .storage
+        .as_mut()
+        .unwrap()
+        .exports
+        .push(PluginStorageExport {
+            name: "prod_items_v1".into(),
+            kind: PluginStorageObjectKind::View,
+            access: PluginStorageAccess::Read,
+            schema_version: 1,
+            shape: json!({ "columns": ["id", "val"] }),
+        });
     prod_m.provides.push(PluginExtensionPointBinding {
         point: ExtensionPointKind::SessionContext,
         rpc: "producer.context".into(),
@@ -366,7 +400,10 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         ),
     )
     .await;
-    assert!(en_prod.error.is_none(), "enable producer failed: {en_prod:?}");
+    assert!(
+        en_prod.error.is_none(),
+        "enable producer failed: {en_prod:?}"
+    );
     assert!(state.plugin_manager.is_enabled("producer"));
     assert_eq!(
         state
@@ -383,7 +420,10 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         ipc_query("plugin.lifecycle_states", json!({}), None),
     )
     .await;
-    let states_arr = ls_resp.result.unwrap()["states"].as_array().unwrap().clone();
+    let states_arr = ls_resp.result.unwrap()["states"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(states_arr.iter().any(|s| s["name"] == json!("prod_ready")));
 
     // Verify producer's 14d table was automatically registered in AppState.retention_registry!
@@ -404,8 +444,14 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         .plugin_batch(
             &prod_tok,
             vec![
-                SqlStatement::new("CREATE TABLE prod_items (id TEXT PRIMARY KEY, val TEXT)", vec![]),
-                SqlStatement::new("INSERT INTO prod_items VALUES ('k1', 'hello-interop')", vec![]),
+                SqlStatement::new(
+                    "CREATE TABLE prod_items (id TEXT PRIMARY KEY, val TEXT)",
+                    vec![],
+                ),
+                SqlStatement::new(
+                    "INSERT INTO prod_items VALUES ('k1', 'hello-interop')",
+                    vec![],
+                ),
                 SqlStatement::new(
                     "CREATE VIEW prod_items_v1 AS SELECT id, val FROM prod_items",
                     vec![],
@@ -481,7 +527,10 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         ),
     )
     .await;
-    assert!(en_cons.error.is_none(), "enable consumer failed: {en_cons:?}");
+    assert!(
+        en_cons.error.is_none(),
+        "enable consumer failed: {en_cons:?}"
+    );
 
     // Consumer can READ producer's exported table & view via automatically derived grants,
     // and CANNOT write to producer's table (0.3.0 read-only enforcement)!
@@ -523,17 +572,29 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
 
     // Required cross-plugin read_write consumer MUST FAIL CLOSED on enable!
     let mut bad_rw_m = base_manifest("bad-writer", "1.0.0", "badw_");
-    bad_rw_m.storage.as_mut().unwrap().consumes.push(PluginStorageConsume {
-        plugin: "producer".into(),
-        name: "prod_items".into(),
-        access: PluginStorageAccess::ReadWrite,
-        min_schema_version: Some(1),
-        optional: false,
-    });
+    bad_rw_m
+        .storage
+        .as_mut()
+        .unwrap()
+        .consumes
+        .push(PluginStorageConsume {
+            plugin: "producer".into(),
+            name: "prod_items".into(),
+            access: PluginStorageAccess::ReadWrite,
+            min_schema_version: Some(1),
+            optional: false,
+        });
     let bad_rw_pkg = build_plugin_pkg(dir.path(), "pkg-bad-rw", bad_rw_m, "#!/bin/sh\nexit 0\n");
-    add_plugin(&nexus_home, bad_rw_pkg.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
+    add_plugin(
+        &nexus_home,
+        bad_rw_pkg.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
     let bad_rw_en = daemon_ipc::handle_request(
         &state,
         "test-s3-tok",
@@ -625,12 +686,14 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         },
     ];
     prod_good_up.lifecycle.on_upgrade = vec!["migrate".into()];
-    prod_good_up.lifecycle_states.push(PluginLifecycleStateSpec {
-        name: "prod_v2".into(),
-        label: "Producer V2".into(),
-        category: "custom".into(),
-        description: None,
-    });
+    prod_good_up
+        .lifecycle_states
+        .push(PluginLifecycleStateSpec {
+            name: "prod_v2".into(),
+            label: "Producer V2".into(),
+            category: "custom".into(),
+            description: None,
+        });
     let good_up_pkg = build_plugin_pkg(
         dir.path(),
         "pkg-producer-good2",
@@ -733,7 +796,10 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
     )
     .await;
     assert!(rm_keep.error.is_none());
-    assert!(owned_inbox_path.exists(), "non-purge remove must preserve ownedFiles");
+    assert!(
+        owned_inbox_path.exists(),
+        "non-purge remove must preserve ownedFiles"
+    );
     let mut chk = daemon
         .identity()
         .conn
@@ -790,9 +856,16 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
     let mut vol_m = base_manifest("ephemeral", "1.0.0", "ephm_");
     vol_m.storage.as_mut().unwrap().volatile = true;
     let vol_pkg = build_plugin_pkg(dir.path(), "pkg-vol", vol_m, "#!/bin/sh\nexit 0\n");
-    add_plugin(&nexus_home, vol_pkg.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
+    add_plugin(
+        &nexus_home,
+        vol_pkg.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
     state
         .plugin_manager
         .enable_plugin("ephemeral", true, &nexus_bin)
@@ -822,7 +895,10 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
     assert_eq!(boot_rep.cleared_volatile_rows, 3);
     assert!(boot_rep.loaded_plugins.contains(&"ephemeral".to_string()));
     let new_vol_tok = rebooted_pm.db_token_for("ephemeral").unwrap();
-    assert_ne!(new_vol_tok, vol_tok, "reboot must mint a fresh boot-scoped token");
+    assert_ne!(
+        new_vol_tok, vol_tok,
+        "reboot must mint a fresh boot-scoped token"
+    );
     let q_after_boot = engine
         .plugin_query(
             &new_vol_tok,
@@ -873,13 +949,18 @@ async fn legacy_to_current_upgrade_and_boot_reconcile_auto_migrate_unmigrated_pl
     //    migration mode with `NEXUS_PLUGIN_DB_TOKEN`!
     let boot_marker = dir.path().join("boot-mig-ran.flag");
     let mut boot_m = base_manifest("bootmig", "1.0.0", "mig_");
-    boot_m.storage.as_mut().unwrap().consumes.push(PluginStorageConsume {
-        plugin: "core".into(),
-        name: "core_shared_sessions_v1".into(),
-        access: PluginStorageAccess::Read,
-        min_schema_version: Some(1),
-        optional: false,
-    });
+    boot_m
+        .storage
+        .as_mut()
+        .unwrap()
+        .consumes
+        .push(PluginStorageConsume {
+            plugin: "core".into(),
+            name: "core_shared_sessions_v1".into(),
+            access: PluginStorageAccess::Read,
+            min_schema_version: Some(1),
+            optional: false,
+        });
     boot_m.lifecycle.on_enable = vec!["on-enable".into()];
     boot_m.lifecycle.on_upgrade = vec!["on-upgrade".into()];
     let boot_pkg = build_plugin_pkg(
@@ -967,14 +1048,28 @@ async fn legacy_to_current_upgrade_and_boot_reconcile_auto_migrate_unmigrated_pl
     assert!(!boot_marker.exists());
 
     // Offline package upgrade must run before exposing the new storage views.
-    engine.mark_plugin_migration_completed("bootmig", "0.9.0").await.unwrap();
-    let deferred = state.plugin_manager.boot_reconcile_without_migrations().await.unwrap();
+    engine
+        .mark_plugin_migration_completed("bootmig", "0.9.0")
+        .await
+        .unwrap();
+    let deferred = state
+        .plugin_manager
+        .boot_reconcile_without_migrations()
+        .await
+        .unwrap();
     assert!(!deferred.loaded_plugins.contains(&"bootmig".to_string()));
     assert!(!boot_marker.exists());
     let upgraded = state.plugin_manager.boot_reconcile().await.unwrap();
     assert!(upgraded.migrated_plugins.contains(&"bootmig".to_string()));
     assert!(boot_marker.exists());
-    assert_eq!(engine.plugin_migration_completed("bootmig").await.unwrap().as_deref(), Some("1.0.0"));
+    assert_eq!(
+        engine
+            .plugin_migration_completed("bootmig")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("1.0.0")
+    );
     fs::remove_file(&boot_marker).unwrap();
 
     // And if the marker is cleared while the plugin is already active in-memory, explicit
@@ -1059,8 +1154,14 @@ async fn legacy_to_current_upgrade_and_boot_reconcile_auto_migrate_unmigrated_pl
         ),
     )
     .await;
-    assert!(up_resp.error.is_none(), "v1->v2 upgrade failed: {up_resp:?}");
-    assert!(up_marker.exists(), "v1->v2 upgrade must run onUpgrade with minted DB token");
+    assert!(
+        up_resp.error.is_none(),
+        "v1->v2 upgrade failed: {up_resp:?}"
+    );
+    assert!(
+        up_marker.exists(),
+        "v1->v2 upgrade must run onUpgrade with minted DB token"
+    );
     let current_tok = state
         .plugin_manager
         .db_token_for("v1up")

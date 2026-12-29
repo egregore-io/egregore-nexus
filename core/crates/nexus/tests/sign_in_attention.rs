@@ -126,7 +126,8 @@ async fn wait_for_log_lines(path: &Path, expected: usize) -> Vec<serde_json::Val
 }
 
 #[tokio::test]
-async fn sign_in_attention_covers_agy_claude_codex_and_proxy_401_with_agent_name_and_auto_resolve() {
+async fn sign_in_attention_covers_agy_claude_codex_and_proxy_401_with_agent_name_and_auto_resolve()
+{
     let tmp = TempDir::new("sign-in-attention");
     let log_file = tmp.path().join("lens-cli-calls.jsonl");
     let fake_lens_cli = tmp.path().join("fake-lens-cli.py");
@@ -246,9 +247,21 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
     };
 
     for (agent_name, expected_url, expected_reason_sub) in [
-        ("rover", Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=agy123"), "rover (agy) needs sign-in"),
-        ("triage", Some("https://claude.ai/oauth/authorize?client_id=cl456"), "triage (claude) needs sign-in"),
-        ("kernel", Some("https://auth.openai.com/codex/device"), "kernel (codex) needs sign-in"),
+        (
+            "rover",
+            Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=agy123"),
+            "rover (agy) needs sign-in",
+        ),
+        (
+            "triage",
+            Some("https://claude.ai/oauth/authorize?client_id=cl456"),
+            "triage (claude) needs sign-in",
+        ),
+        (
+            "kernel",
+            Some("https://auth.openai.com/codex/device"),
+            "kernel (codex) needs sign-in",
+        ),
         ("vector", None, "vector (agy) needs sign-in"),
     ] {
         let call = find_call(agent_name);
@@ -286,15 +299,37 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
             ),
         }
         assert!(
-            argv.windows(2).any(|w| w == ["--reason", expected_reason_sub]),
+            argv.windows(2)
+                .any(|w| w == ["--reason", expected_reason_sub]),
             "missing --reason {expected_reason_sub}: {argv:?}"
         );
     }
 
     // 5. Auto-resolve: prompt return clears agy/claude/codex; authenticated usage_observed clears proxy 401.
-    assert!(clear_sign_in_if_active(&state, &SessionId("s_rover_agy".into()), "Harness prompt returned").await);
-    assert!(clear_sign_in_if_active(&state, &SessionId("s_triage_claude".into()), "Harness prompt returned").await);
-    assert!(clear_sign_in_if_active(&state, &SessionId("s_kernel_codex".into()), "Harness prompt returned").await);
+    assert!(
+        clear_sign_in_if_active(
+            &state,
+            &SessionId("s_rover_agy".into()),
+            "Harness prompt returned"
+        )
+        .await
+    );
+    assert!(
+        clear_sign_in_if_active(
+            &state,
+            &SessionId("s_triage_claude".into()),
+            "Harness prompt returned"
+        )
+        .await
+    );
+    assert!(
+        clear_sign_in_if_active(
+            &state,
+            &SessionId("s_kernel_codex".into()),
+            "Harness prompt returned"
+        )
+        .await
+    );
     ingest_proxy_event(
         &state,
         &local_operator(),
@@ -322,7 +357,10 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
                 && argv.get(1).and_then(|v| v.as_str()) == Some("resolve")
         })
         .count();
-    assert_eq!(resolve_count, 4, "all 4 sign-in attentions must auto-resolve");
+    assert_eq!(
+        resolve_count, 4,
+        "all 4 sign-in attentions must auto-resolve"
+    );
 
     // Verify WsEvent::AgentUpdate frames carried agentName on both sign_in_required and sign_in_cleared.
     let mut required_names = Vec::new();
@@ -346,8 +384,14 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
         }
     }
     for name in ["rover", "triage", "kernel", "vector"] {
-        assert!(required_names.iter().any(|n| n == name), "missing sign_in_required agentName={name}");
-        assert!(cleared_names.iter().any(|n| n == name), "missing sign_in_cleared agentName={name}");
+        assert!(
+            required_names.iter().any(|n| n == name),
+            "missing sign_in_required agentName={name}"
+        );
+        assert!(
+            cleared_names.iter().any(|n| n == name),
+            "missing sign_in_cleared agentName={name}"
+        );
     }
 
     // Negative regression test: active streaming code/diff output mentioning OAuth URLs or auth
@@ -374,7 +418,8 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
         .is_none(),
         "streaming code/diff output must never trigger mid-session sign-in attention"
     );
-    let loose_log = "2026-12-21 INFO checking login required / authentication required / enter api key";
+    let loose_log =
+        "2026-12-21 INFO checking login required / authentication required / enter api key";
     assert!(
         detect_blocking_pty_sign_in_screen(
             "claude",
@@ -664,7 +709,10 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
     // even when an unrelated malformed request_json row exists in command_intents.
     store
         .conn
-        .execute("DELETE FROM in_flight WHERE in_flight_id = 'if_waiting_1'", ())
+        .execute(
+            "DELETE FROM in_flight WHERE in_flight_id = 'if_waiting_1'",
+            (),
+        )
         .await
         .unwrap();
     let now_ms = nexus_common::now();

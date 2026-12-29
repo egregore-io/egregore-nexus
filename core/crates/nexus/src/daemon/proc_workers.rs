@@ -189,7 +189,11 @@ pub fn scan_proc_snapshot_for_runtimes(
         }
 
         if !workers.is_empty() {
-            workers.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+            workers.sort_by(|a, b| {
+                a.started_at
+                    .cmp(&b.started_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
             result.insert(runtime_id.clone(), workers);
         }
     }

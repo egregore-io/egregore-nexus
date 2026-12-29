@@ -1309,7 +1309,10 @@ async fn settled_unchanged_child_files_skip_file_reads_until_modified_or_truncat
     for _ in 0..3 {
         forwarded += pass(&fx).await.child_events;
     }
-    assert_eq!(forwarded, 1, "appended record on settled child must forward");
+    assert_eq!(
+        forwarded, 1,
+        "appended record on settled child must forward"
+    );
     let truncated = cursor_of(&fx, "idle01").await;
     assert!(truncated.halted, "truncated settled child must halt");
     assert_eq!(truncated.halt_reason, "source_truncated");

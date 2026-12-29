@@ -26,9 +26,7 @@ use nexus_harness_antigravity::native::transcript::parse_hook_record as parse_ag
 use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
 use nexus_harness_claude::native::transcript::parse_hook_record as parse_claude_hook;
 use nexus_harness_codex::{CodexChildEvent, CodexChildObserver};
-use nexus_store::repos::{
-    AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
-};
+use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
 use nexus_store::Store;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -62,7 +60,10 @@ async fn post_json(base_url: &str, path: &str, token: &str, body: &serde_json::V
 
 #[test]
 fn shared_idleness_rule_and_wire_counts() {
-    assert_eq!(effective_presence_for_activity(false, false), Presence::Online);
+    assert_eq!(
+        effective_presence_for_activity(false, false),
+        Presence::Online
+    );
     assert_eq!(effective_presence_for_activity(true, false), Presence::Busy);
     assert_eq!(effective_presence_for_activity(false, true), Presence::Busy);
     assert_eq!(effective_presence_for_activity(true, true), Presence::Busy);
@@ -403,17 +404,18 @@ async fn ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then_trans
         ws_for_hook.spawn_sync_background_work_presence(runtime_id, has_live);
     });
 
-    let next_presence_projection = |rx: &mut tokio::sync::broadcast::Receiver<GatewayStreamFrame>| {
-        let mut collected = Vec::new();
-        while let Ok(frame) = rx.try_recv() {
-            if let GatewayStreamFrame::Projection { event } = frame {
-                if event.kind == GatewayProjectionKind::PresenceChanged {
-                    collected.push(event.payload);
+    let next_presence_projection =
+        |rx: &mut tokio::sync::broadcast::Receiver<GatewayStreamFrame>| {
+            let mut collected = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                if let GatewayStreamFrame::Projection { event } = frame {
+                    if event.kind == GatewayProjectionKind::PresenceChanged {
+                        collected.push(event.payload);
+                    }
                 }
             }
-        }
-        collected
-    };
+            collected
+        };
 
     // 1. Foreground turn starts -> Busy, turn_active == Some(true), projects PresenceChanged(busy, turnActive=true).
     ws.emit(WsEvent::AgentUpdate {
@@ -537,7 +539,11 @@ async fn ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then_trans
         "clearing the last background process with no foreground turn must restore Presence::Online"
     );
     let p5 = next_presence_projection(&mut rx);
-    assert_eq!(p5.len(), 1, "finishing background work must project PresenceChanged(online)");
+    assert_eq!(
+        p5.len(),
+        1,
+        "finishing background work must project PresenceChanged(online)"
+    );
     assert_eq!(p5[0]["presence"], "online");
     assert_eq!(p5[0]["turnActive"], false);
 }

@@ -2151,12 +2151,8 @@ impl<'a> AgentRuntimes<'a> {
                 .await?;
             }
             if prev_pid.is_some() && (prev_pid != Some(new_pid) || prev_pgid != Some(new_pgid)) {
-                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
-                    &tx,
-                    runtime_id,
-                    ts,
-                )
-                .await?;
+                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(&tx, runtime_id, ts)
+                    .await?;
             }
             Ok(())
         }
@@ -2266,12 +2262,8 @@ impl<'a> AgentRuntimes<'a> {
             )
             .await?;
             if had_process {
-                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
-                    &tx,
-                    runtime_id,
-                    ts,
-                )
-                .await?;
+                crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(&tx, runtime_id, ts)
+                    .await?;
             }
             Ok(())
         }

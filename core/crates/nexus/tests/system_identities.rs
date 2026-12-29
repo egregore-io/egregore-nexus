@@ -292,7 +292,11 @@ async fn fingerprint_change_is_recorded_and_never_rekeys() {
 async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
     let state = state().await;
     // Fail finalization only, after the pending marker and corresponding hash are durable.
-    state.store.conn.execute_batch(r#"
+    state
+        .store
+        .conn
+        .execute_batch(
+            r#"
         CREATE TRIGGER fixture_reject_first_system_record
         BEFORE UPDATE OF metadata_json ON agents
         WHEN NEW.name = 'record-write-fault'
@@ -301,30 +305,63 @@ async fn ensure_can_deliver_a_credential_after_the_first_record_write_failed() {
         BEGIN
             SELECT RAISE(ABORT, 'fixture rejected registry record write');
         END;
-    "#).await.unwrap();
+    "#,
+        )
+        .await
+        .unwrap();
     let name = "record-write-fault";
     let params = ensure_params(name, "/opt/scripts/record-write-fault.py", SHA_A);
-    let first = call(&state, Some(operator()), "local.system.ensure", params.clone()).await;
-    assert!(first.error.is_some(), "the first ensure must not report success");
-    assert!(first.result.is_none(), "a failed call delivered no credential");
-    let row = Agents::new(&state.store).find_all_by_name(name).await.unwrap().remove(0);
+    let first = call(
+        &state,
+        Some(operator()),
+        "local.system.ensure",
+        params.clone(),
+    )
+    .await;
+    assert!(
+        first.error.is_some(),
+        "the first ensure must not report success"
+    );
+    assert!(
+        first.result.is_none(),
+        "a failed call delivered no credential"
+    );
+    let row = Agents::new(&state.store)
+        .find_all_by_name(name)
+        .await
+        .unwrap()
+        .remove(0);
     let credentials = AgentCredentials::new(&state.store);
     let stranded = credentials.find_active(&row.agent_id).await.unwrap();
-    assert_eq!(stranded.len(), 1, "the injected failure must happen after hash creation");
+    assert_eq!(
+        stranded.len(),
+        1,
+        "the injected failure must happen after hash creation"
+    );
     let stranded_id = &stranded[0].credential_id;
-    state.store.conn
+    state
+        .store
+        .conn
         .execute_batch("DROP TRIGGER fixture_reject_first_system_record")
-        .await.unwrap();
+        .await
+        .unwrap();
 
     let retry = ok(&state, "local.system.ensure", params).await;
     let agent_id = retry["agentId"].as_str().expect("stable identity");
-    let secret = credential_of(&retry).expect("retry must deliver a usable new credential, not merely an id");
-    state.identity.register(app_register(name, agent_id, Some(secret)))
-        .await.expect("recovered credential is valid for its own identity");
+    let secret = credential_of(&retry)
+        .expect("retry must deliver a usable new credential, not merely an id");
+    state
+        .identity
+        .register(app_register(name, agent_id, Some(secret)))
+        .await
+        .expect("recovered credential is valid for its own identity");
     assert_eq!(agent_id, row.agent_id);
     let active = credentials.find_active(agent_id).await.unwrap();
     assert_eq!(active.len(), 1);
-    assert_ne!(active[0].credential_id, *stranded_id, "only the unfinished mint is retired");
+    assert_ne!(
+        active[0].credential_id, *stranded_id,
+        "only the unfinished mint is retired"
+    );
 }
 
 #[tokio::test]
@@ -445,16 +482,24 @@ async fn revoked_identity_keeps_its_last_seen_history() {
     let name = "seen-app";
     let ensured = ensure(&state, name, SHA_A).await;
     let agent_id = ensured["agentId"].as_str().unwrap();
-    state.identity
+    state
+        .identity
         .register(app_register(name, agent_id, credential_of(&ensured)))
-        .await.unwrap();
+        .await
+        .unwrap();
     let active = ok(&state, "local.system.show", json!({"name": name})).await;
-    let last_seen = active["lastSeenAt"].as_i64().expect("registration stamps last seen");
+    let last_seen = active["lastSeenAt"]
+        .as_i64()
+        .expect("registration stamps last seen");
 
     ok(&state, "local.system.revoke", json!({"name": name})).await;
     let revoked = ok(&state, "local.system.show", json!({"name": name})).await;
     assert_eq!(revoked["state"], "revoked");
-    assert_eq!(revoked["lastSeenAt"], json!(last_seen), "revocation does not erase historical activity");
+    assert_eq!(
+        revoked["lastSeenAt"],
+        json!(last_seen),
+        "revocation does not erase historical activity"
+    );
 }
 
 #[tokio::test]
@@ -627,7 +672,10 @@ async fn ensure_preserves_an_independently_issued_credential_for_the_same_identi
 
     let again = ensure(&state, name, SHA_B).await;
     assert_eq!(again["agentId"], agent_id);
-    assert!(credential_of(&again).is_none(), "fingerprint refresh is not a rotation");
+    assert!(
+        credential_of(&again).is_none(),
+        "fingerprint refresh is not a rotation"
+    );
     assert!(
         credentials
             .find_active(agent_id)
@@ -648,30 +696,44 @@ async fn ensure_can_mint_when_an_independent_credential_cannot_register() {
     let credentials = AgentCredentials::new(&state.store);
     let original_active = credentials.find_active(agent_id).await.unwrap();
     assert_eq!(original_active.len(), 1);
-    credentials.revoke(&original_active[0].credential_id).await.unwrap();
+    credentials
+        .revoke(&original_active[0].credential_id)
+        .await
+        .unwrap();
 
     // This is an ordinary independently issued credential, scoped to a different capability.
     let independent_id = "cred_independent_read_fixture";
-    credentials.create_hash(NewAgentCredential {
-        credential_id: independent_id.into(),
-        agent_id: agent_id.into(),
-        secret_hash: hash_runtime_credential("in-memory-independent-read-fixture"),
-        purpose: None,
-        label: None,
-        scopes_json: r#"["message:read"]"#.into(),
-        metadata_json: None,
-    }).await.unwrap();
+    credentials
+        .create_hash(NewAgentCredential {
+            credential_id: independent_id.into(),
+            agent_id: agent_id.into(),
+            secret_hash: hash_runtime_credential("in-memory-independent-read-fixture"),
+            purpose: None,
+            label: None,
+            scopes_json: r#"["message:read"]"#.into(),
+            metadata_json: None,
+        })
+        .await
+        .unwrap();
 
     let retried = ensure(&state, name, SHA_A).await;
     assert_eq!(retried["agentId"], agent_id);
-    let new_credential = credential_of(&retried)
-        .expect("ensure must deliver a usable runtime credential when no active credential can register");
-    state.identity.register(app_register(name, agent_id, Some(new_credential)))
-        .await.expect("the replacement credential must register its own identity");
+    let new_credential = credential_of(&retried).expect(
+        "ensure must deliver a usable runtime credential when no active credential can register",
+    );
+    state
+        .identity
+        .register(app_register(name, agent_id, Some(new_credential)))
+        .await
+        .expect("the replacement credential must register its own identity");
     let active = credentials.find_active(agent_id).await.unwrap();
     assert_eq!(active.len(), 2);
-    assert!(active.iter().any(|credential| credential.credential_id == independent_id),
-        "the independently scoped credential must not be revoked");
+    assert!(
+        active
+            .iter()
+            .any(|credential| credential.credential_id == independent_id),
+        "the independently scoped credential must not be revoked"
+    );
 }
 
 #[tokio::test]
@@ -679,8 +741,18 @@ async fn default_script_name_can_be_a_normal_nested_absolute_path() {
     let state = state().await;
     let path = "/home/worker/projects/egregore/labs/automation/fixtures/integration/desktop-platform/observability/presence-and-runtime/reporting/scripts/watch-status.py";
     assert!(path.len() > 128);
-    let first = ok(&state, "local.system.ensure", ensure_params(path, path, SHA_A)).await;
-    let again = ok(&state, "local.system.ensure", ensure_params(path, path, SHA_A)).await;
+    let first = ok(
+        &state,
+        "local.system.ensure",
+        ensure_params(path, path, SHA_A),
+    )
+    .await;
+    let again = ok(
+        &state,
+        "local.system.ensure",
+        ensure_params(path, path, SHA_A),
+    )
+    .await;
     assert_eq!(first["name"], path);
     assert_eq!(first["agentId"], again["agentId"]);
 }
@@ -693,15 +765,29 @@ async fn long_default_names_map_to_stable_distinct_keys_and_explicit_long_names_
     let first = ok(&state, "local.system.ensure", ensure_params(&a, &a, SHA_A)).await;
     let again = ok(&state, "local.system.ensure", ensure_params(&a, &a, SHA_A)).await;
     let other = ok(&state, "local.system.ensure", ensure_params(&b, &b, SHA_A)).await;
-    assert_eq!(first["agentId"], again["agentId"], "same path, same identity");
-    assert_ne!(first["agentId"], other["agentId"], "different paths never collide");
+    assert_eq!(
+        first["agentId"], again["agentId"],
+        "same path, same identity"
+    );
+    assert_ne!(
+        first["agentId"], other["agentId"],
+        "different paths never collide"
+    );
     let show = ok(&state, "local.system.show", json!({"name": a})).await;
     assert_eq!(show["agentId"], first["agentId"]);
     ok(&state, "local.system.revoke", json!({"name": a})).await;
     let long = "x".repeat(129);
-    let rejected = call(&state, Some(operator()), "local.system.ensure",
-        ensure_params(&long, "/opt/scripts/x.py", SHA_A)).await;
-    assert!(rejected.error.is_some(), "explicit over-limit names stay rejected");
+    let rejected = call(
+        &state,
+        Some(operator()),
+        "local.system.ensure",
+        ensure_params(&long, "/opt/scripts/x.py", SHA_A),
+    )
+    .await;
+    assert!(
+        rejected.error.is_some(),
+        "explicit over-limit names stay rejected"
+    );
 }
 
 #[tokio::test]
@@ -709,20 +795,50 @@ async fn stranded_credential_recovery_leaves_other_identities_credentials_alone(
     let state = state().await;
     let other = ensure(&state, "bystander", SHA_A).await;
     let other_id = other["agentId"].as_str().unwrap();
-    state.store.conn.execute_batch(r#"
+    state
+        .store
+        .conn
+        .execute_batch(
+            r#"
         CREATE TRIGGER fixture_reject_stranded
         BEFORE UPDATE OF metadata_json ON agents
         WHEN NEW.name = 'stranded-app' AND json_type(NEW.metadata_json, '$.nexusSystem') = 'object'
         BEGIN SELECT RAISE(ABORT, 'fixture'); END;
-    "#).await.unwrap();
+    "#,
+        )
+        .await
+        .unwrap();
     let params = ensure_params("stranded-app", "/opt/scripts/stranded-app.py", SHA_A);
-    assert!(call(&state, Some(operator()), "local.system.ensure", params.clone()).await.error.is_some());
-    state.store.conn.execute_batch("DROP TRIGGER fixture_reject_stranded").await.unwrap();
+    assert!(call(
+        &state,
+        Some(operator()),
+        "local.system.ensure",
+        params.clone()
+    )
+    .await
+    .error
+    .is_some());
+    state
+        .store
+        .conn
+        .execute_batch("DROP TRIGGER fixture_reject_stranded")
+        .await
+        .unwrap();
     let retry = ok(&state, "local.system.ensure", params.clone()).await;
     assert!(credential_of(&retry).is_some());
     let next = ok(&state, "local.system.ensure", params).await;
-    assert!(credential_of(&next).is_none(), "a recorded credential is never replaced");
-    assert_eq!(AgentCredentials::new(&state.store).find_active(other_id).await.unwrap().len(), 1);
+    assert!(
+        credential_of(&next).is_none(),
+        "a recorded credential is never replaced"
+    );
+    assert_eq!(
+        AgentCredentials::new(&state.store)
+            .find_active(other_id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -997,16 +1113,26 @@ async fn owner_restored_app_can_register_again_with_its_fresh_credential() {
     let name = "owner-restored-app";
     let ensured = ensure(&state, name, SHA_A).await;
     let agent_id = ensured["agentId"].as_str().unwrap();
-    state.identity.register(app_register(name, agent_id, credential_of(&ensured)))
-        .await.expect("first legitimate registration");
+    state
+        .identity
+        .register(app_register(name, agent_id, credential_of(&ensured)))
+        .await
+        .expect("first legitimate registration");
 
     ok(&state, "local.system.revoke", json!({"name": name})).await;
     ok(&state, "local.system.restore", json!({"name": name})).await;
     let restored = ensure(&state, name, SHA_A).await;
     assert_eq!(restored["agentId"], agent_id);
     let secret = credential_of(&restored).expect("owner restore gives the app its next credential");
-    let response = state.identity.register(app_register(name, agent_id, Some(secret))).await;
-    assert!(response.is_ok(), "restored identity could not reconnect: {:?}", response.err());
+    let response = state
+        .identity
+        .register(app_register(name, agent_id, Some(secret)))
+        .await;
+    assert!(
+        response.is_ok(),
+        "restored identity could not reconnect: {:?}",
+        response.err()
+    );
 }
 
 /// Creating the row and writing its system record are two writes. A crash between them leaves a
@@ -1035,7 +1161,10 @@ async fn ensure_completes_a_half_created_identity_instead_of_blocking_its_name()
         .unwrap();
     let ensured = ensure(&state, "half-made", &sha).await;
     assert_eq!(ensured["agentId"], "a_halfmade", "{ensured}");
-    assert!(credential_of(&ensured).is_some(), "the completed identity gets its credential: {ensured}");
+    assert!(
+        credential_of(&ensured).is_some(),
+        "the completed identity gets its credential: {ensured}"
+    );
     let shown = ok(&state, "local.system.show", json!({"name": "half-made"})).await;
     assert_eq!(shown["state"], "active", "{shown}");
 }
@@ -1057,8 +1186,17 @@ async fn ensure_never_adopts_a_same_named_non_system_row() {
         })
         .await
         .unwrap();
-    let response = call(&state, Some(operator()), "local.system.ensure", ensure_params("taken", "/opt/scripts/taken.py", &"b".repeat(64))).await;
-    assert!(response.error.is_some(), "a non-system row with the same name must not be adopted");
+    let response = call(
+        &state,
+        Some(operator()),
+        "local.system.ensure",
+        ensure_params("taken", "/opt/scripts/taken.py", &"b".repeat(64)),
+    )
+    .await;
+    assert!(
+        response.error.is_some(),
+        "a non-system row with the same name must not be adopted"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1476,16 +1614,32 @@ async fn system_identity_may_prompt_and_interrupt_any_agent_without_a_grant() {
         .register(plain_register("bystander", Tier::Agent, Kind::Agent))
         .await
         .unwrap();
-    let bystander = state.identity.resolve("default", "bystander").await.unwrap();
-    authorize(&state.store, &bystander, &target_agent, &target.session_id, true)
+    let bystander = state
+        .identity
+        .resolve("default", "bystander")
         .await
-        .expect_err("an agent without a grant cannot control another agent");
+        .unwrap();
+    authorize(
+        &state.store,
+        &bystander,
+        &target_agent,
+        &target.session_id,
+        true,
+    )
+    .await
+    .expect_err("an agent without a grant cannot control another agent");
 
     let system = system_caller(&state, "nudger").await;
     for write in [false, true] {
-        authorize(&state.store, &system, &target_agent, &target.session_id, write)
-            .await
-            .expect("a system identity observes and controls agents without a grant");
+        authorize(
+            &state.store,
+            &system,
+            &target_agent,
+            &target.session_id,
+            write,
+        )
+        .await
+        .expect("a system identity observes and controls agents without a grant");
     }
 }
 
@@ -1508,15 +1662,25 @@ async fn a_registered_callers_kind_and_tier_come_from_its_session() {
         tier: Tier::Admin,
         ..agent.clone()
     };
-    assert_eq!(whoami_as(&state, over_claim.clone()).await.tier, Tier::Agent);
+    assert_eq!(
+        whoami_as(&state, over_claim.clone()).await.tier,
+        Tier::Agent
+    );
     let refused = call(&state, Some(over_claim), "local.system.list", Value::Null).await;
-    assert_eq!(refused.error.expect("still not the operator").code, codes::FORBIDDEN);
+    assert_eq!(
+        refused.error.expect("still not the operator").code,
+        codes::FORBIDDEN
+    );
 
     let ensured = ensure(&state, "under-claim", SHA_A).await;
     let agent_id = ensured["agentId"].as_str().unwrap().to_string();
     let registered = state
         .identity
-        .register(app_register("under-claim", &agent_id, credential_of(&ensured)))
+        .register(app_register(
+            "under-claim",
+            &agent_id,
+            credential_of(&ensured),
+        ))
         .await
         .unwrap();
     let under_claim = DaemonIpcCaller {
@@ -1585,9 +1749,15 @@ async fn privileged_agent_controls_system_identities_but_never_ensures_or_shuts_
         assert!(response.error.is_none(), "{method}: {:?}", response.error);
     }
     for (method, params) in [
-        ("local.system.ensure", ensure_params("guarded", "/opt/g.py", SHA_B)),
+        (
+            "local.system.ensure",
+            ensure_params("guarded", "/opt/g.py", SHA_B),
+        ),
         ("local.daemon.shutdown", Value::Null),
-        ("local.caller.resolve", json!({"clientKey": "client-plain-agent"})),
+        (
+            "local.caller.resolve",
+            json!({"clientKey": "client-plain-agent"}),
+        ),
     ] {
         let response = call(&state, Some(agent.clone()), method, params).await;
         let error = response
@@ -1599,5 +1769,8 @@ async fn privileged_agent_controls_system_identities_but_never_ensures_or_shuts_
         );
     }
     let show = ok(&state, "local.system.show", json!({"name": "guarded"})).await;
-    assert_eq!(show["fingerprint"]["sha256"], SHA_A, "the refused ensure changed nothing");
+    assert_eq!(
+        show["fingerprint"]["sha256"], SHA_A,
+        "the refused ensure changed nothing"
+    );
 }

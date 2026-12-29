@@ -149,7 +149,11 @@ async fn assert_stop_confirms_within_1s(
         .unwrap(),
     )
     .await;
-    assert!(resp.error.is_none(), "{label}: unexpected error: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "{label}: unexpected error: {:?}",
+        resp.error
+    );
     assert_eq!(
         resp.result.as_ref().unwrap()["interrupted"],
         json!(true),
@@ -273,7 +277,10 @@ async fn headed_claude_stop_confirms_verified_idle_turn_end_and_online() {
         }
     }
 
-    let completion = Arc::new(ClaudeTurnCompletion::new(Some("claude-native-1".into()), None));
+    let completion = Arc::new(ClaudeTurnCompletion::new(
+        Some("claude-native-1".into()),
+        None,
+    ));
     let submit_hook = nexus_harness_claude::native::transcript::parse_hook_record(
         &json!({
             "event": "UserPromptSubmit",
@@ -292,7 +299,15 @@ async fn headed_claude_stop_confirms_verified_idle_turn_end_and_online() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let sid = SessionId("s_t1781_claude".into());
-    seed_agent(&store, "a_t1781_claude", "claude-headed", &sid, "claude", "pty").await;
+    seed_agent(
+        &store,
+        "a_t1781_claude",
+        "claude-headed",
+        &sid,
+        "claude",
+        "pty",
+    )
+    .await;
 
     let publisher = GatewayStreamPublisher::new(16);
     let mut frames = publisher.subscribe();
@@ -390,7 +405,15 @@ async fn headed_antigravity_stop_confirms_verified_idle_turn_end_and_online() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let sid = SessionId("s_t1781_agy".into());
-    seed_agent(&store, "a_t1781_agy", "agy-headed", &sid, "antigravity", "pty").await;
+    seed_agent(
+        &store,
+        "a_t1781_agy",
+        "agy-headed",
+        &sid,
+        "antigravity",
+        "pty",
+    )
+    .await;
 
     let publisher = GatewayStreamPublisher::new(16);
     let mut frames = publisher.subscribe();
@@ -479,7 +502,15 @@ async fn headless_acp_stop_confirms_verified_idle_turn_end_and_online() {
     // live ACP runtime (so the test double's `launch` is not invoked by boot recovery).
     tokio::time::sleep(Duration::from_millis(25)).await;
     let sid = SessionId("s_t1781_headless".into());
-    seed_agent(&store, "a_t1781_headless", "codex-headless", &sid, "codex", "acp").await;
+    seed_agent(
+        &store,
+        "a_t1781_headless",
+        "codex-headless",
+        &sid,
+        "codex",
+        "acp",
+    )
+    .await;
 
     assert_stop_confirms_within_1s(
         &state,

@@ -2197,7 +2197,8 @@ async fn prompt_known_not_admitted_after_entry_returns_to_pending_for_retry() {
 /// that reason, never an unknown outcome and never a silent retry.
 #[tokio::test]
 async fn prompt_that_was_not_sent_reports_its_reason_to_the_caller() {
-    let reason = "model switch to sonnet did not apply (composer_not_writable); the message was not sent";
+    let reason =
+        "model switch to sonnet did not apply (composer_not_writable); the message was not sent";
     let exec = Arc::new(ExactDispatchSpy {
         prompt_error: Some(ContractError {
             code: -32004,
@@ -2227,7 +2228,9 @@ async fn prompt_that_was_not_sent_reports_its_reason_to_the_caller() {
     ))
     .await
     .unwrap();
-    process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap();
+    process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap();
     assert_eq!(exec.calls.lock().unwrap().len(), 1);
     let row = repo.get("unsent").await.unwrap().unwrap();
     assert_eq!(row.status, "error");
@@ -4640,8 +4643,16 @@ async fn busy_deferred_backoff_grows_past_tight_loop_and_idle_retry_hold_stays_n
     .unwrap();
     let mut row = repo.get("cmd_busy_backoff").await.unwrap().unwrap();
     for (attempts, expected_ms) in [
-        (1, 50), (2, 100), (3, 200), (4, 400), (5, 800),
-        (6, 1600), (7, 3200), (8, 5000), (10, 5000), (i64::MAX, 5000),
+        (1, 50),
+        (2, 100),
+        (3, 200),
+        (4, 400),
+        (5, 800),
+        (6, 1600),
+        (7, 3200),
+        (8, 5000),
+        (10, 5000),
+        (i64::MAX, 5000),
     ] {
         row.attempts = attempts;
         assert_eq!(
@@ -4683,7 +4694,12 @@ async fn busy_deferred_backoff_grows_past_tight_loop_and_idle_retry_hold_stays_n
 #[tokio::test]
 async fn native_queued_prompt_closes_on_later_harness_confirmation_for_all_harnesses() {
     struct NativeQueueExec {
-        captured: Mutex<Vec<(Arc<dyn nexus_contracts::EventSink>, nexus_contracts::WsEvent)>>,
+        captured: Mutex<
+            Vec<(
+                Arc<dyn nexus_contracts::EventSink>,
+                nexus_contracts::WsEvent,
+            )>,
+        >,
     }
     #[async_trait::async_trait]
     impl AgentTurnExecutionPort for NativeQueueExec {
@@ -4706,10 +4722,7 @@ async fn native_queued_prompt_closes_on_later_harness_confirmation_for_all_harne
             events: Arc<dyn nexus_contracts::EventSink>,
             accepted_event: nexus_contracts::WsEvent,
         ) -> PortResult<nexus_contracts::OperatorPromptAdmission> {
-            self.captured
-                .lock()
-                .unwrap()
-                .push((events, accepted_event));
+            self.captured.lock().unwrap().push((events, accepted_event));
             Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
         }
     }
@@ -4814,7 +4827,11 @@ async fn native_queued_prompt_closes_on_later_harness_confirmation_for_all_harne
             .await
             .unwrap();
         assert_eq!(queued.commands.len(), 1, "harness={harness}");
-        assert_eq!(queued.commands[0].native_queued, Some(true), "harness={harness}");
+        assert_eq!(
+            queued.commands[0].native_queued,
+            Some(true),
+            "harness={harness}"
+        );
         let seq_before = queued.seq;
 
         // Harness later confirms delivery from its native JSON record.
@@ -5024,7 +5041,10 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
     let repo = CommandIntents::new(&state.store);
     let queue = nexus_store::repos::CommandQueue::new(&state.store);
 
-    daemon_state.set_boot_epoch("boot_before", 100).await.unwrap();
+    daemon_state
+        .set_boot_epoch("boot_before", 100)
+        .await
+        .unwrap();
     let operator = state
         .identity
         .register(human_register("operator", "ck_restart"))
@@ -5040,7 +5060,14 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
         .started_at;
 
     let enqueue = |cmd_id: &str, cm_id: &str, created_at: i64| {
-        let mut intent = prompt_intent(cmd_id, &operator, "operator", "ck_restart", "follow up", created_at);
+        let mut intent = prompt_intent(
+            cmd_id,
+            &operator,
+            "operator",
+            "ck_restart",
+            "follow up",
+            created_at,
+        );
         intent.idempotency_key = Some(cm_id.into());
         intent.request_json = serde_json::to_string(&PromptRequest {
             expected_session_id: Some(SessionId("s_same".into())),
@@ -5053,9 +5080,12 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
         intent
     };
 
-    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_pre", "cm_pre", 200), "boot_before")
-        .await
-        .unwrap();
+    repo.insert_pending_or_resume_with_validated_caller(
+        enqueue("cmd_pre", "cm_pre", 200),
+        "boot_before",
+    )
+    .await
+    .unwrap();
     assert!(process_next(&state).await.unwrap());
 
     // Current-owner positive before restart.
@@ -5066,10 +5096,18 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
     assert_eq!(snap1.commands[0].native_queued, Some(true));
 
     // Daemon restarts into boot_after and adopts the same runtime ID with started_at retained.
-    daemon_state.set_boot_epoch("boot_after", 500).await.unwrap();
+    daemon_state
+        .set_boot_epoch("boot_after", 500)
+        .await
+        .unwrap();
     runtimes.mark_live("s_same").await.unwrap();
     assert_eq!(
-        runtimes.find_by_runtime_id("s_same").await.unwrap().unwrap().started_at,
+        runtimes
+            .find_by_runtime_id("s_same")
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at,
         initial_started_at
     );
 
@@ -5082,33 +5120,54 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
     assert_eq!(
         events2
             .iter()
-            .find(|e| e.command_id == "cmd_pre" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .find(|e| e.command_id == "cmd_pre"
+                && e.state == nexus_contracts::CommandQueueState::Completed)
             .unwrap()
             .native_queued,
         None
     );
     // Persisted result keeps delivered=false (no fabricated delivery).
-    let pre_result: serde_json::Value =
-        serde_json::from_str(repo.get("cmd_pre").await.unwrap().unwrap().result_json.as_deref().unwrap())
-            .unwrap();
+    let pre_result: serde_json::Value = serde_json::from_str(
+        repo.get("cmd_pre")
+            .await
+            .unwrap()
+            .unwrap()
+            .result_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(pre_result["delivered"], false);
     assert_eq!(pre_result["receipt"], "native_queued");
 
     // New prompt under boot_after surfaces native_queued=Some(true).
-    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_post", "cm_post", 600), "boot_after")
-        .await
-        .unwrap();
+    repo.insert_pending_or_resume_with_validated_caller(
+        enqueue("cmd_post", "cm_post", 600),
+        "boot_after",
+    )
+    .await
+    .unwrap();
     assert!(process_next(&state).await.unwrap());
     let snap3 = queue
         .snapshot_with_active_sessions(None, Some(&nexus_contracts::AgentId("a_exact".into())), &[])
         .await
         .unwrap();
     assert_eq!(
-        snap3.commands.iter().find(|c| c.command_id == "cmd_pre").unwrap().native_queued,
+        snap3
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_pre")
+            .unwrap()
+            .native_queued,
         None
     );
     assert_eq!(
-        snap3.commands.iter().find(|c| c.command_id == "cmd_post").unwrap().native_queued,
+        snap3
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_post")
+            .unwrap()
+            .native_queued,
         Some(true)
     );
 
@@ -5116,7 +5175,12 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
     runtimes.stop("s_same").await.unwrap();
     runtimes.set_active("s_same", true).await.unwrap();
     assert_eq!(
-        runtimes.find_by_runtime_id("s_same").await.unwrap().unwrap().started_at,
+        runtimes
+            .find_by_runtime_id("s_same")
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at,
         initial_started_at
     );
     let snap4 = queue
@@ -5124,7 +5188,12 @@ async fn same_id_daemon_restart_and_respawn_fence_old_native_queued_without_muta
         .await
         .unwrap();
     assert_eq!(
-        snap4.commands.iter().find(|c| c.command_id == "cmd_post").unwrap().native_queued,
+        snap4
+            .commands
+            .iter()
+            .find(|c| c.command_id == "cmd_post")
+            .unwrap()
+            .native_queued,
         None
     );
 }
@@ -5206,7 +5275,14 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
         .started_at;
 
     let enqueue = |cmd_id: &str, cm_id: &str, created_at: i64| {
-        let mut intent = prompt_intent(cmd_id, &operator, "operator", "ck_mid", "follow up", created_at);
+        let mut intent = prompt_intent(
+            cmd_id,
+            &operator,
+            "operator",
+            "ck_mid",
+            "follow up",
+            created_at,
+        );
         intent.idempotency_key = Some(cm_id.into());
         intent.request_json = serde_json::to_string(&PromptRequest {
             expected_session_id: Some(SessionId("s_mid".into())),
@@ -5221,12 +5297,20 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
 
     // Prompt 1: runtime stops and reactivates (same ID, started_at retained) MID-admission.
     // Pre-admission ownership capture must fence it under the successor binding.
-    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_mid_old", "cm_mid_old", 200), "boot_mid")
-        .await
-        .unwrap();
+    repo.insert_pending_or_resume_with_validated_caller(
+        enqueue("cmd_mid_old", "cm_mid_old", 200),
+        "boot_mid",
+    )
+    .await
+    .unwrap();
     assert!(process_next(&state).await.unwrap());
     assert_eq!(
-        runtimes.find_by_runtime_id("s_mid").await.unwrap().unwrap().started_at,
+        runtimes
+            .find_by_runtime_id("s_mid")
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at,
         initial_started_at
     );
 
@@ -5247,7 +5331,8 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
     assert_eq!(
         events_after_old
             .iter()
-            .find(|e| e.command_id == "cmd_mid_old" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .find(|e| e.command_id == "cmd_mid_old"
+                && e.state == nexus_contracts::CommandQueueState::Completed)
             .unwrap()
             .native_queued,
         None
@@ -5267,9 +5352,12 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
 
     // Prompt 2: admitted cleanly under the successor binding -> exposes native_queued=Some(true)
     // in both snapshot and transitions.
-    repo.insert_pending_or_resume_with_validated_caller(enqueue("cmd_mid_new", "cm_mid_new", 300), "boot_mid")
-        .await
-        .unwrap();
+    repo.insert_pending_or_resume_with_validated_caller(
+        enqueue("cmd_mid_new", "cm_mid_new", 300),
+        "boot_mid",
+    )
+    .await
+    .unwrap();
     assert!(process_next(&state).await.unwrap());
 
     let snap_after_new = queue
@@ -5298,7 +5386,8 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
     assert_eq!(
         events_after_new
             .iter()
-            .find(|e| e.command_id == "cmd_mid_old" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .find(|e| e.command_id == "cmd_mid_old"
+                && e.state == nexus_contracts::CommandQueueState::Completed)
             .unwrap()
             .native_queued,
         None
@@ -5306,7 +5395,8 @@ async fn mid_admission_stop_and_revive_fences_old_native_queued_and_allows_succe
     assert_eq!(
         events_after_new
             .iter()
-            .find(|e| e.command_id == "cmd_mid_new" && e.state == nexus_contracts::CommandQueueState::Completed)
+            .find(|e| e.command_id == "cmd_mid_new"
+                && e.state == nexus_contracts::CommandQueueState::Completed)
             .unwrap()
             .native_queued,
         Some(true)
@@ -5415,7 +5505,11 @@ async fn harness_compact_retries_headed_pre_entry_deferred_and_fails_on_terminal
     assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
         .await
         .unwrap());
-    let terminal_row = repo.get("cmd_t1089_compact_terminal").await.unwrap().unwrap();
+    let terminal_row = repo
+        .get("cmd_t1089_compact_terminal")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(terminal_row.status, "error", "{terminal_row:?}");
     assert_eq!(terminal_row.attempts, 1);
 }
@@ -5451,11 +5545,7 @@ async fn acp_turn_release_clears_prompt_retry_hold_for_immediate_queued_drain() 
         async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
             unreachable!()
         }
-        async fn inject_turn(
-            &self,
-            _: &SessionId,
-            _: &NexusBatch,
-        ) -> Result<(), ContractError> {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
             Ok(())
         }
         fn is_harness_alive(&self, _: &SessionId) -> Option<bool> {
@@ -5509,7 +5599,14 @@ async fn acp_turn_release_clears_prompt_retry_hold_for_immediate_queued_drain() 
 
     let repo = CommandIntents::new(&state.store);
     let mk_prompt = |id: &str, text: &str, created_at: i64| {
-        let mut row = prompt_intent(id, &operator, "operator", "ck_t1168_drain", text, created_at);
+        let mut row = prompt_intent(
+            id,
+            &operator,
+            "operator",
+            "ck_t1168_drain",
+            text,
+            created_at,
+        );
         row.request_json = serde_json::json!({
             "name": "target",
             "agentId": "a_exact",
@@ -5892,13 +5989,19 @@ async fn stop_cancels_target_despite_bad_pending_rows_and_respects_expected_runt
     state
         .store
         .identity_conn()
-        .execute("DROP INDEX IF EXISTS idx_command_intents_harness_claim_agent", ())
+        .execute(
+            "DROP INDEX IF EXISTS idx_command_intents_harness_claim_agent",
+            (),
+        )
         .await
         .unwrap();
     state
         .store
         .identity_conn()
-        .execute("DROP INDEX IF EXISTS idx_command_intents_harness_claim_name", ())
+        .execute(
+            "DROP INDEX IF EXISTS idx_command_intents_harness_claim_name",
+            (),
+        )
         .await
         .unwrap();
     state
@@ -6978,11 +7081,21 @@ async fn harness_compact_passes_live_background_work_and_waits_for_foreground_tu
         kind,
         data: serde_json::json!({"text": "working"}),
     };
-    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput)).await;
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput))
+        .await;
     assert_eq!(state.ws.is_foreground_turn_active(&session.0), Some(true));
 
     let repo = CommandIntents::new(&state.store);
-    let mut cmd = prompt_intent("cmd_compact_turn", &operator, "operator", "ck_compact_turn", "", 1);
+    let mut cmd = prompt_intent(
+        "cmd_compact_turn",
+        &operator,
+        "operator",
+        "ck_compact_turn",
+        "",
+        1,
+    );
     cmd.kind = command_kinds::harness::COMPACT.into();
     cmd.request_json = serde_json::json!({
         "agentId": "a_exact",
@@ -6993,18 +7106,33 @@ async fn harness_compact_passes_live_background_work_and_waits_for_foreground_tu
     repo.insert_pending(cmd).await.unwrap();
 
     // During the foreground turn: held, nothing sent to the harness, kept pending.
-    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact).await.unwrap());
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
     let held = repo.get("cmd_compact_turn").await.unwrap().unwrap();
     assert_eq!(held.status, "pending", "{held:?}");
     assert!(held.error_json.is_none());
-    assert!(exec.calls.lock().unwrap().iter().all(|(verb, _)| verb != "compact"));
-    assert!(state.compact_retry_held_sessions().iter().any(|s| s == &session.0));
+    assert!(exec
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(verb, _)| verb != "compact"));
+    assert!(state
+        .compact_retry_held_sessions()
+        .iter()
+        .any(|s| s == &session.0));
 
     // Turn ends while the background shell and subagent keep running: compaction is sent once.
-    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd)).await;
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd))
+        .await;
     state.clear_prompt_retry_hold(&session);
     assert!(state.subagents.has_live_for_runtime(&session.0));
-    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact).await.unwrap());
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessCompact)
+        .await
+        .unwrap());
     let done = repo.get("cmd_compact_turn").await.unwrap().unwrap();
     assert_eq!(done.status, "done", "{done:?}");
     let compacts = exec
@@ -7048,7 +7176,10 @@ async fn slash_compact_prompt_waits_for_foreground_turn_then_compacts_once() {
         kind,
         data: serde_json::json!({"text": "working"}),
     };
-    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput)).await;
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::UserInput))
+        .await;
 
     let repo = CommandIntents::new(&state.store);
     repo.insert_pending(prompt_intent(
@@ -7071,25 +7202,37 @@ async fn slash_compact_prompt_waits_for_foreground_turn_then_compacts_once() {
     };
 
     // During the foreground turn: held before entry, kept pending, nothing sent.
-    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
     let held = repo.get("slash_compact").await.unwrap().unwrap();
     assert_eq!(held.status, "pending", "{held:?}");
     assert!(held.error_json.is_none(), "{held:?}");
     assert_eq!(compacts(), 0);
 
     assert!(
-        state.prompt_retry_held_sessions().iter().any(|s| s == &session.0),
+        state
+            .prompt_retry_held_sessions()
+            .iter()
+            .any(|s| s == &session.0),
         "held slash compact must apply per-session prompt retry backoff"
     );
 
     // After the turn ends the same intent compacts exactly once.
-    state.ws.emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd)).await;
+    state
+        .ws
+        .emit(turn_event(nexus_contracts::AgentUpdateKind::TurnEnd))
+        .await;
     state.clear_prompt_retry_hold(&session);
-    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    assert!(process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
     let done = repo.get("slash_compact").await.unwrap().unwrap();
     assert_eq!(done.status, "done", "{done:?}");
     assert_eq!(compacts(), 1);
-    assert!(!process_next_for_lane(&state, WorkerLane::HarnessPrompt).await.unwrap());
+    assert!(!process_next_for_lane(&state, WorkerLane::HarnessPrompt)
+        .await
+        .unwrap());
     assert_eq!(compacts(), 1);
 }
 

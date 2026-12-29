@@ -1221,7 +1221,13 @@ async fn shared_codex_app_server_isolates_threads_refuses_foreign_auth_and_survi
     let codex_home_foreign = root.join("codex-home-foreign");
     let cwd_a = root.join("workspace-alpha");
     let cwd_b = root.join("workspace-beta");
-    for d in [&shared_dir, &codex_home_a, &codex_home_foreign, &cwd_a, &cwd_b] {
+    for d in [
+        &shared_dir,
+        &codex_home_a,
+        &codex_home_foreign,
+        &cwd_a,
+        &cwd_b,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
     let req_log = root.join("requests.jsonl");
@@ -3026,8 +3032,8 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
     let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-r2")
         .await
         .unwrap();
-    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
-        &reconcile_agent_opts(
+    let stale_cfg =
+        nexus_harness_codex::app_server::thread_launch_config_from_opts(&reconcile_agent_opts(
             &shared_dir,
             &codex_home,
             &cwd,
@@ -3037,8 +3043,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
             "bravo",
             "s_bridge_two_bravo",
             "key-old",
-        ),
-    );
+        ));
     stale_client
         .thread_resume_with_config_timeout(
             tid,
@@ -3237,9 +3242,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
     let held_until = tokio::time::Instant::now() + Duration::from_millis(1250);
     let held = loop {
         let row = delivery_row().await;
-        if row.0 == "error"
-            || (tokio::time::Instant::now() >= held_until && row.0 != "injecting")
-        {
+        if row.0 == "error" || (tokio::time::Instant::now() >= held_until && row.0 != "injecting") {
             break row;
         }
         assert!(tokio::time::Instant::now() < held_until + Duration::from_secs(5));
@@ -3340,7 +3343,10 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
                 .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
                 .count();
             if row.0 == "notified" && unarchive_now > unarchive_before {
-                assert_eq!(row.1, 0, "deferred archive retry must not inflate attempt_count");
+                assert_eq!(
+                    row.1, 0,
+                    "deferred archive retry must not inflate attempt_count"
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -3356,7 +3362,10 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
     loop {
         let row = delivery_row().await;
         if row.0 == "delivered" {
-            assert!(row.1 > held.1 && row.2.is_none() && row.3.is_none(), "{row:?}");
+            assert!(
+                row.1 > held.1 && row.2.is_none() && row.3.is_none(),
+                "{row:?}"
+            );
             break;
         }
         assert!(
@@ -3402,10 +3411,12 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
             "the failed unarchive and its retry must both precede delivery"
         );
     }
-    assert!(successor_requests[turn_start_pos]["params"]["input"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("m_t1197_deferred"));
+    assert!(
+        successor_requests[turn_start_pos]["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("m_t1197_deferred")
+    );
     assert!(!methods_on_successor
         .iter()
         .any(|m| matches!(m.as_str(), "turn/steer" | "turn/interrupt")));
@@ -3413,8 +3424,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
     assert_eq!(
-        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-new",
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-new",
         "successor turn/start MUST run with key-new, never key-old: {:?}",
         turn_cfgs[0]
     );
@@ -3706,8 +3716,7 @@ async fn cancelled_launch_while_archive_held_still_completes_unarchive_restorati
 
 #[cfg(unix)]
 #[tokio::test]
-async fn unarchive_failure_retains_obligation_and_recovers_without_duplicate_archive_or_turns(
-) {
+async fn unarchive_failure_retains_obligation_and_recovers_without_duplicate_archive_or_turns() {
     let root = tempdir("t997-r3-unarchive-fail");
     let shared_dir = root.join("codex-app-server");
     let codex_home = root.join("codex-home");
@@ -4179,7 +4188,11 @@ async fn revocation_during_held_deferred_reconciliation_fences_prompt_and_restor
     let prompt_task = tokio::spawn({
         let transport = bridge2.transport();
         let s_peer = s_peer.clone();
-        async move { transport.prompt(&s_peer, "must not start after revoke".into()).await }
+        async move {
+            transport
+                .prompt(&s_peer, "must not start after revoke".into())
+                .await
+        }
     });
 
     // Wait until deferred reconciliation reaches held thread/archive, then revoke the binding!
@@ -4322,8 +4335,8 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
     let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-r2rep")
         .await
         .unwrap();
-    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
-        &reconcile_agent_opts(
+    let stale_cfg =
+        nexus_harness_codex::app_server::thread_launch_config_from_opts(&reconcile_agent_opts(
             &shared_dir,
             &codex_home,
             &cwd,
@@ -4333,8 +4346,7 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
             "bravo",
             "s_bridge_rep_bravo",
             "key-old",
-        ),
-    );
+        ));
     stale_client
         .thread_resume_with_config_timeout(
             tid,
@@ -4476,8 +4488,7 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
     let probe: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
     assert_eq!(
-        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-B",
+        probe["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-B",
         "winner B must have effective shell config key-B, never key-A or key-old: {probe}"
     );
     assert!(
@@ -4503,8 +4514,7 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
     assert_eq!(
-        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-B",
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-B",
         "winner B turn/start must execute with key-B: {:?}",
         turn_cfgs[0]
     );
@@ -4652,12 +4662,18 @@ async fn same_verified_process_reconnect_completes_unarchive_and_reconciles() {
         .filter_map(|v| v["method"].as_str().map(str::to_owned))
         .collect();
     assert_eq!(
-        methods.iter().filter(|m| m.as_str() == "thread/archive").count(),
+        methods
+            .iter()
+            .filter(|m| m.as_str() == "thread/archive")
+            .count(),
         1,
         "must issue exactly one thread/archive: {methods:?}"
     );
     assert_eq!(
-        methods.iter().filter(|m| m.as_str() == "thread/unarchive").count(),
+        methods
+            .iter()
+            .filter(|m| m.as_str() == "thread/unarchive")
+            .count(),
         1,
         "verified same-process reconnect must issue exactly one thread/unarchive: {methods:?}"
     );
@@ -4724,10 +4740,7 @@ async fn replaced_endpoint_reconnect_refused_without_mutating_q_or_clearing_obli
         )
         .await
         .expect("launch P");
-    let pid_p = bridge_p
-        .process_ledger(&s_anchor_p)
-        .expect("P pid")
-        .os_pid;
+    let pid_p = bridge_p.process_ledger(&s_anchor_p).expect("P pid").os_pid;
     let sock = shared_dir.join("codex.sock");
 
     let bare = CodexAppServerClient::connect(&sock, "bare-p")
@@ -4792,10 +4805,7 @@ async fn replaced_endpoint_reconnect_refused_without_mutating_q_or_clearing_obli
         )
         .await
         .expect("launch replacement server Q on same socket path");
-    let pid_q = bridge_q
-        .process_ledger(&s_anchor_q)
-        .expect("Q pid")
-        .os_pid;
+    let pid_q = bridge_q.process_ledger(&s_anchor_q).expect("Q pid").os_pid;
     assert_ne!(pid_p, pid_q);
 
     // Clear Q's request log, then attempt restoration reconnect for P's old obligation.
@@ -4863,12 +4873,27 @@ async fn cancelled_cold_resume_invalidates_prior_digest_so_followup_reloads() {
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_ARCHIVE_ENTERED", archive_entered.to_str().unwrap()),
-                    ("FAKE_CODEX_ARCHIVE_RELEASE", archive_release.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
                     ("FAKE_CODEX_RESUME_GATE_THREAD", tid),
-                    ("FAKE_CODEX_RESUME_ENTERED", resume_entered.to_str().unwrap()),
-                    ("FAKE_CODEX_RESUME_RELEASE", resume_release.to_str().unwrap()),
-                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_RESUME_ENTERED",
+                        resume_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_RESUME_RELEASE",
+                        resume_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -4976,8 +5001,7 @@ async fn cancelled_cold_resume_invalidates_prior_digest_so_followup_reloads() {
     let probe_a: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
     assert_eq!(
-        probe_a["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-A",
+        probe_a["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-A",
         "native server must have already loaded configA before cancellation"
     );
 
@@ -5032,8 +5056,7 @@ async fn cancelled_cold_resume_invalidates_prior_digest_so_followup_reloads() {
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
     assert_eq!(
-        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-B",
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-B",
         "dispatched turn must execute with effective key-B and zero prior A turns: {:?}",
         turn_cfgs[0]
     );
@@ -5094,10 +5117,7 @@ async fn finish_existing_refuses_direct_unarchive_on_rebound_client_while_p_aliv
         )
         .await
         .expect("launch P");
-    let pid_p = bridge_p
-        .process_ledger(&s_anchor_p)
-        .expect("P pid")
-        .os_pid;
+    let pid_p = bridge_p.process_ledger(&s_anchor_p).expect("P pid").os_pid;
     let sock = shared_dir.join("codex.sock");
 
     let bare = CodexAppServerClient::connect(&sock, "bare-p")
@@ -5146,7 +5166,11 @@ async fn finish_existing_refuses_direct_unarchive_on_rebound_client_while_p_aliv
     }
     let child_q = KillOnDrop(
         std::process::Command::new(FAKE_BIN)
-            .args(["app-server", "--listen", &format!("unix://{}", sock.display())])
+            .args([
+                "app-server",
+                "--listen",
+                &format!("unix://{}", sock.display()),
+            ])
             .env("NEXUS_NO_SYSTEMD_SCOPE", "1")
             .env("FAKE_CODEX_REQUEST_LOG", &q_req_log)
             .env("FAKE_CODEX_EFFECTIVE_CONFIG_PROBE", &q_probe)
@@ -5258,12 +5282,27 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_ARCHIVE_ENTERED", archive_entered.to_str().unwrap()),
-                    ("FAKE_CODEX_ARCHIVE_RELEASE", archive_release.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_ARCHIVE_ENTERED",
+                        archive_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_ARCHIVE_RELEASE",
+                        archive_release.to_str().unwrap(),
+                    ),
                     ("FAKE_CODEX_RESUME_GATE_THREAD", tid),
-                    ("FAKE_CODEX_RESUME_ENTERED", resume_entered.to_str().unwrap()),
-                    ("FAKE_CODEX_RESUME_RELEASE", resume_release.to_str().unwrap()),
-                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_RESUME_ENTERED",
+                        resume_entered.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_RESUME_RELEASE",
+                        resume_release.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -5370,8 +5409,7 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
     let probe_a: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
     assert_eq!(
-        probe_a["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-A",
+        probe_a["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-A",
         "native server must have already loaded configA before future drop"
     );
 
@@ -5380,7 +5418,9 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
         .transport()
         .prompt(&s_peer, "must-not-run-mid-resume".into())
         .await
-        .expect_err("prior Binding_B must not dispatch onto native configA while cold resume is blocked");
+        .expect_err(
+            "prior Binding_B must not dispatch onto native configA while cold resume is blocked",
+        );
 
     // 3) Drop/abort the launch future WITHOUT `kill_and_wait` so `AttemptInner::drop` runs
     // `transport.cancel_binding` against the surviving handle.
@@ -5394,7 +5434,9 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
         .transport()
         .prompt(&s_peer, "must-not-use-stale-binding-B-after-drop".into())
         .await
-        .expect_err("post-drop transport MUST NOT leave stale Binding_B callable over native configA");
+        .expect_err(
+            "post-drop transport MUST NOT leave stale Binding_B callable over native configA",
+        );
     assert!(
         read_json_lines(&turn_cfg_log).is_empty(),
         "zero turns may execute on native configA before reconciliation"
@@ -5436,8 +5478,7 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
     let probe_final: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&effective_probe).unwrap()).unwrap();
     assert_eq!(
-        probe_final["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-B",
+        probe_final["loaded"][tid]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-B",
         "follow-up config B must reload over native configA: {probe_final}"
     );
     bridge2
@@ -5448,8 +5489,7 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
     let turn_cfgs = read_json_lines(&turn_cfg_log);
     assert_eq!(turn_cfgs.len(), 1);
     assert_eq!(
-        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"],
-        "key-B",
+        turn_cfgs[0]["config"]["shell_environment_policy"]["set"]["NEXUS_CLIENT_KEY"], "key-B",
         "dispatched turn must execute with effective key-B and zero prior A turns: {:?}",
         turn_cfgs[0]
     );
@@ -5463,9 +5503,7 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
 #[cfg(unix)]
 #[tokio::test]
 async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgrade() {
-    use nexus_contracts::{
-        DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope,
-    };
+    use nexus_contracts::{DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope};
     use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
     use std::time::Duration;
 
@@ -5548,9 +5586,18 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_RESUME_RESPONSE_FILE", resume_file.to_str().unwrap()),
-                    ("FAKE_CODEX_COMPLETE_ACTIVE_FILE", complete_file.to_str().unwrap()),
-                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_COMPLETE_ACTIVE_FILE",
+                        complete_file.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
                     ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
                 ],
                 "anchor",
@@ -5571,8 +5618,8 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
     let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-t1249")
         .await
         .unwrap();
-    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
-        &reconcile_agent_opts(
+    let stale_cfg =
+        nexus_harness_codex::app_server::thread_launch_config_from_opts(&reconcile_agent_opts(
             &shared_dir,
             &codex_home,
             &cwd,
@@ -5582,8 +5629,7 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
             "bravo",
             "s_cyber_bravo",
             "key-old",
-        ),
-    );
+        ));
     stale_client
         .thread_resume_with_config_timeout(
             tid,
@@ -5706,7 +5752,10 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
         let state = row.get::<String>(0).unwrap();
         let attempts = row.get::<i64>(1).unwrap();
         let err = row.get::<Option<String>>(2).unwrap();
-        if state == "delivered" || state == "error" || tokio::time::Instant::now() >= delivered_until {
+        if state == "delivered"
+            || state == "error"
+            || tokio::time::Instant::now() >= delivered_until
+        {
             break (state, attempts, err);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -5734,9 +5783,7 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
 #[cfg(unix)]
 #[tokio::test]
 async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_active_turn() {
-    use nexus_contracts::{
-        DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope,
-    };
+    use nexus_contracts::{DispatchPort, Kind, Message, MessageId, ProjectId, Provenance, Scope};
     use nexus_dispatch::{AgentRegistry, Bell, DispatchService, EventLoop, LoopDeps, ServiceDeps};
     use std::time::Duration;
 
@@ -5822,9 +5869,15 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_RESUME_RESPONSE_FILE", resume_file.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_RESUME_RESPONSE_FILE",
+                        resume_file.to_str().unwrap(),
+                    ),
                     ("FAKE_CODEX_SAVED_READ", saved_read_file.to_str().unwrap()),
-                    ("FAKE_CODEX_TURN_START_CONFIG_LOG", turn_cfg_log.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_TURN_START_CONFIG_LOG",
+                        turn_cfg_log.to_str().unwrap(),
+                    ),
                     ("FAKE_CODEX_THREAD_SCRIPTS", &turn_scripts),
                 ],
                 "anchor",
@@ -5841,11 +5894,12 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
         .expect("launch anchor");
     let server_pid = bridge1.process_ledger(&s_anchor).expect("pid").os_pid;
 
-    let stale_client = CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-t1249b")
-        .await
-        .unwrap();
-    let stale_cfg = nexus_harness_codex::app_server::thread_launch_config_from_opts(
-        &reconcile_agent_opts(
+    let stale_client =
+        CodexAppServerClient::connect(&shared_dir.join("codex.sock"), "stale-t1249b")
+            .await
+            .unwrap();
+    let stale_cfg =
+        nexus_harness_codex::app_server::thread_launch_config_from_opts(&reconcile_agent_opts(
             &shared_dir,
             &codex_home,
             &cwd,
@@ -5855,8 +5909,7 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
             "prism",
             "s_stale_prism",
             "key-old",
-        ),
-    );
+        ));
     stale_client
         .thread_resume_with_config_timeout(
             tid,
@@ -6001,7 +6054,10 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
         let state = row.get::<String>(0).unwrap();
         let attempts = row.get::<i64>(1).unwrap();
         let err = row.get::<Option<String>>(2).unwrap();
-        if state == "delivered" || state == "error" || tokio::time::Instant::now() >= delivered_until {
+        if state == "delivered"
+            || state == "error"
+            || tokio::time::Instant::now() >= delivered_until
+        {
             break (state, attempts, err);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -6274,8 +6330,14 @@ async fn unarchive_not_archived_error_settles_obligation_and_resumes_peer() {
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap()),
-                    ("FAKE_CODEX_UNARCHIVE_NOT_ARCHIVED_FILE", not_archived_file.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                        unarchive_fail.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_NOT_ARCHIVED_FILE",
+                        not_archived_file.to_str().unwrap(),
+                    ),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -6415,8 +6477,14 @@ async fn unarchive_timeout_with_live_rollout_settles_obligation_and_resumes_peer
                 &req_log,
                 &effective_probe,
                 &[
-                    ("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap()),
-                    ("FAKE_CODEX_UNARCHIVE_STALL_FILE", unarchive_stall.to_str().unwrap()),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                        unarchive_fail.to_str().unwrap(),
+                    ),
+                    (
+                        "FAKE_CODEX_UNARCHIVE_STALL_FILE",
+                        unarchive_stall.to_str().unwrap(),
+                    ),
                 ],
                 "anchor",
                 &s_anchor.0,
@@ -6545,7 +6613,10 @@ async fn persistent_unarchive_failure_without_live_rollout_clears_with_terminal_
                 &cwd,
                 &req_log,
                 &effective_probe,
-                &[("FAKE_CODEX_UNARCHIVE_FAIL_FILE", unarchive_fail.to_str().unwrap())],
+                &[(
+                    "FAKE_CODEX_UNARCHIVE_FAIL_FILE",
+                    unarchive_fail.to_str().unwrap(),
+                )],
                 "anchor",
                 &s_anchor.0,
                 "key-anchor-cap",

@@ -23,7 +23,9 @@ use nexus_contracts::{codes, Caller, RpcError, Tier};
 use nexus_store::repos::agents::Agents;
 use nexus_store::repos::inbox::Inbox;
 use nexus_store::repos::messages::{LocalMessagePageQuery, LocalMessageRow, Messages};
-use nexus_store::repos::routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
+use nexus_store::repos::routing_threads::{
+    RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads,
+};
 use nexus_store::repos::topics::Topics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -132,7 +134,12 @@ async fn build_actor_aliases(state: &AppState, project: Option<&str>) -> ActorAl
     if let Ok(agents) = Agents::new(&state.store).list(None, true).await {
         for agent in agents {
             let in_project = project.is_none_or(|p| agent.project == p);
-            if let Some(name) = agent.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(name) = agent
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 id_to_name.insert(agent.agent_id.clone(), name.to_string());
                 if in_project {
                     all_name_to_ids
@@ -165,10 +172,7 @@ fn resolve_actor(raw: &str, explicit_agent_id: bool, aliases: &ActorAliasMap) ->
             legacy_names: Vec::new(),
         };
     }
-    if explicit_agent_id
-        || aliases.id_to_name.contains_key(trimmed)
-        || trimmed.starts_with("a_")
-    {
+    if explicit_agent_id || aliases.id_to_name.contains_key(trimmed) || trimmed.starts_with("a_") {
         let display_name = aliases.id_to_name.get(trimmed).cloned();
         let mut legacy_names = Vec::new();
         if let Some(ref name) = display_name {
@@ -329,10 +333,7 @@ fn format_history_row(row: &LocalMessageRow, viewer: &ResolvedActor) -> Value {
         .or_else(|| prov.get("from").and_then(Value::as_str).map(str::to_string))
         .unwrap_or_default();
     let from_self = actor_matches_side(viewer, Some(&from), row.from_agent_id.as_deref());
-    let from_kind = prov
-        .get("kind")
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let from_kind = prov.get("kind").and_then(Value::as_str).map(str::to_string);
     let auto_reply = meta
         .get("_nexus")
         .and_then(|n| n.get("autoReply"))
@@ -383,10 +384,7 @@ fn format_history_row(row: &LocalMessageRow, viewer: &ResolvedActor) -> Value {
     Value::Object(obj)
 }
 
-async fn load_thread_head(
-    state: &AppState,
-    thread_id: &str,
-) -> (Option<i64>, Option<String>) {
+async fn load_thread_head(state: &AppState, thread_id: &str) -> (Option<i64>, Option<String>) {
     let q = LocalMessagePageQuery {
         kind: Some("thread".to_string()),
         thread_id: Some(thread_id.to_string()),
@@ -395,7 +393,10 @@ async fn load_thread_head(
         ..Default::default()
     };
     let repo = Messages::new(&state.store);
-    let durable = repo.page_durable_thread_messages(&q).await.unwrap_or_default();
+    let durable = repo
+        .page_durable_thread_messages(&q)
+        .await
+        .unwrap_or_default();
     let transport = repo.page_local_messages(&q).await.unwrap_or_default();
     let (merged, _) = merge_dedup_rows(durable, transport, false, 1);
     match merged.first() {
@@ -628,7 +629,12 @@ pub async fn handle_thread_history(
         .limit
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(1, MAX_PAGE_LIMIT);
-    let before = match req.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let before = match req
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_cursor(raw).ok_or_else(|| RpcError {
             code: codes::INVALID_PARAMS,
             message: "invalid thread.history before cursor".to_string(),
@@ -636,7 +642,12 @@ pub async fn handle_thread_history(
         })?),
         None => None,
     };
-    let after = match req.after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let after = match req
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_cursor(raw).ok_or_else(|| RpcError {
             code: codes::INVALID_PARAMS,
             message: "invalid thread.history after cursor".to_string(),
@@ -778,7 +789,12 @@ pub async fn handle_dm_history(
         .limit
         .unwrap_or(DEFAULT_PAGE_LIMIT)
         .clamp(1, MAX_PAGE_LIMIT);
-    let before = match req.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let before = match req
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_cursor(raw).ok_or_else(|| RpcError {
             code: codes::INVALID_PARAMS,
             message: "invalid dm.history before cursor".to_string(),
@@ -786,7 +802,12 @@ pub async fn handle_dm_history(
         })?),
         None => None,
     };
-    let after = match req.after.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let after = match req
+        .after
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_cursor(raw).ok_or_else(|| RpcError {
             code: codes::INVALID_PARAMS,
             message: "invalid dm.history after cursor".to_string(),
@@ -925,28 +946,30 @@ pub async fn handle_dm_recency(
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut peers: Vec<Value> = Vec::new();
     for row in rows {
-        let from_me = actor_matches_side(&viewer, row.from_name.as_deref(), row.from_agent_id.as_deref());
+        let from_me = actor_matches_side(
+            &viewer,
+            row.from_name.as_deref(),
+            row.from_agent_id.as_deref(),
+        );
         let (peer_name_opt, peer_aid_opt) = if from_me {
             (row.to_name.as_deref(), row.to_agent_id.as_deref())
         } else {
             (row.from_name.as_deref(), row.from_agent_id.as_deref())
         };
-        let resolved_aid = peer_aid_opt
-            .map(str::to_string)
-            .or_else(|| {
-                peer_name_opt.and_then(|n| {
-                    aliases
-                        .active_name_to_ids
-                        .get(n)
-                        .and_then(|v| (v.len() == 1).then(|| v[0].clone()))
-                        .or_else(|| {
-                            aliases
-                                .all_name_to_ids
-                                .get(n)
-                                .and_then(|v| (v.len() == 1).then(|| v[0].clone()))
-                        })
-                })
-            });
+        let resolved_aid = peer_aid_opt.map(str::to_string).or_else(|| {
+            peer_name_opt.and_then(|n| {
+                aliases
+                    .active_name_to_ids
+                    .get(n)
+                    .and_then(|v| (v.len() == 1).then(|| v[0].clone()))
+                    .or_else(|| {
+                        aliases
+                            .all_name_to_ids
+                            .get(n)
+                            .and_then(|v| (v.len() == 1).then(|| v[0].clone()))
+                    })
+            })
+        });
         let resolved_name = peer_name_opt
             .filter(|n| !n.trim().is_empty())
             .map(str::to_string)
@@ -1079,15 +1102,12 @@ pub async fn handle_messages_read(
     } else if matches!(row.kind.as_str(), "dm" | "notification") && !is_admin(caller) {
         let aliases = build_actor_aliases(state, None).await;
         let viewer = resolve_viewer(caller, None, &aliases, "messages.read")?;
-        let is_participant = actor_matches_side(
-            &viewer,
-            row.from_name.as_deref(),
-            row.from_agent_id.as_deref(),
-        ) || actor_matches_side(
-            &viewer,
-            row.to_name.as_deref(),
-            row.to_agent_id.as_deref(),
-        );
+        let is_participant =
+            actor_matches_side(
+                &viewer,
+                row.from_name.as_deref(),
+                row.from_agent_id.as_deref(),
+            ) || actor_matches_side(&viewer, row.to_name.as_deref(), row.to_agent_id.as_deref());
         if !is_participant {
             return Err(RpcError {
                 code: codes::FORBIDDEN,
@@ -1336,32 +1356,27 @@ pub async fn handle_messages_search(
 
     // 2. Non-thread messages (DM / topic / notification) when no explicit thread filter was passed.
     if explicit_thread_id.is_none() {
-        let (
-            kind_filter,
-            participant_agent_id,
-            participant_aliases,
-            peer_agent_id,
-            peer_aliases,
-        ) = if let Some(ref w) = with_filter {
-            let peer_actor = resolve_actor(w, false, &aliases);
-            (
-                Some("dm".to_string()),
-                viewer.proven_agent_id.clone(),
-                viewer.legacy_names.clone(),
-                peer_actor.proven_agent_id,
-                peer_actor.legacy_names,
-            )
-        } else if topic_filter.is_some() {
-            (
-                Some("topic".to_string()),
-                None,
-                Vec::new(),
-                None,
-                Vec::new(),
-            )
-        } else {
-            (None, None, Vec::new(), None, Vec::new())
-        };
+        let (kind_filter, participant_agent_id, participant_aliases, peer_agent_id, peer_aliases) =
+            if let Some(ref w) = with_filter {
+                let peer_actor = resolve_actor(w, false, &aliases);
+                (
+                    Some("dm".to_string()),
+                    viewer.proven_agent_id.clone(),
+                    viewer.legacy_names.clone(),
+                    peer_actor.proven_agent_id,
+                    peer_actor.legacy_names,
+                )
+            } else if topic_filter.is_some() {
+                (
+                    Some("topic".to_string()),
+                    None,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            } else {
+                (None, None, Vec::new(), None, Vec::new())
+            };
 
         let (vis_agent_id, vis_aliases) = if !is_admin(caller) && with_filter.is_none() {
             (viewer.proven_agent_id.clone(), viewer.legacy_names.clone())
@@ -1400,9 +1415,8 @@ pub async fn handle_messages_search(
             for kind_name in ["dm", "topic", "notification"] {
                 let mut kind_q = ntq.clone();
                 kind_q.kind = Some(kind_name.to_string());
-                combined_transport.extend(
-                    repo.page_local_messages(&kind_q).await.unwrap_or_default(),
-                );
+                combined_transport
+                    .extend(repo.page_local_messages(&kind_q).await.unwrap_or_default());
             }
         }
     }
@@ -1712,10 +1726,7 @@ fn publish_committed_bus_message_events(
             }
         }
         "topic" => msg.topic.clone().unwrap_or_default(),
-        _ => msg
-            .to_name
-            .clone()
-            .unwrap_or_else(|| msg.from_name.clone()),
+        _ => msg.to_name.clone().unwrap_or_else(|| msg.from_name.clone()),
     };
     if !unread_target.is_empty() {
         let unread_data = json!({

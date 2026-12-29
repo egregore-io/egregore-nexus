@@ -110,7 +110,9 @@ fn revive_seed_extracts_state_dir_from_shared_codex_app_server_socket() {
         runtime_id: runtime.clone(),
         codex_thread_id: Some("thread-shared".into()),
         codex_home: Some(PathBuf::from("/home/user/.codex")),
-        app_server_sock: Some(PathBuf::from("/tmp/nexus-state/codex-app-server/codex.sock")),
+        app_server_sock: Some(PathBuf::from(
+            "/tmp/nexus-state/codex-app-server/codex.sock",
+        )),
         app_server_pid: Some(9001),
         mcp_sidecar_pids_json: None,
         app_server_adopted: false,
@@ -126,7 +128,10 @@ fn revive_seed_extracts_state_dir_from_shared_codex_app_server_socket() {
     let seed = codex_runtime_revive_seed(Path::new("/home/user"), &runtime, Some(&state), None);
     assert_eq!(seed.thread_id.as_deref(), Some("thread-shared"));
     assert_eq!(seed.state_dir, PathBuf::from("/tmp/nexus-state"));
-    assert_eq!(seed.rollout_root, PathBuf::from("/home/user/.codex/sessions"));
+    assert_eq!(
+        seed.rollout_root,
+        PathBuf::from("/home/user/.codex/sessions")
+    );
 }
 
 #[test]

@@ -919,7 +919,10 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
         ),
         &mut state,
     );
-    assert!(reasoning.is_empty(), "reasoning must not emit: {reasoning:?}");
+    assert!(
+        reasoning.is_empty(),
+        "reasoning must not emit: {reasoning:?}"
+    );
 
     // Two growing text updates on the same part must buffer without emitting partial ends.
     let text_partial = translate_event_row(
@@ -938,7 +941,10 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
         ),
         &mut state,
     );
-    assert!(text_partial.is_empty(), "partial text must not emit: {text_partial:?}");
+    assert!(
+        text_partial.is_empty(),
+        "partial text must not emit: {text_partial:?}"
+    );
 
     let text_final = translate_event_row(
         &row(
@@ -956,7 +962,10 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
         ),
         &mut state,
     );
-    assert!(text_final.is_empty(), "streaming text update must wait for finish: {text_final:?}");
+    assert!(
+        text_final.is_empty(),
+        "streaming text update must wait for finish: {text_final:?}"
+    );
 
     // Completion emits exactly one ended event correlated to the parent compaction operationId
     // with only the final summary text.
@@ -976,7 +985,11 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
         ),
         &mut state,
     );
-    assert_eq!(ended.len(), 1, "expected single ended compaction event: {ended:?}");
+    assert_eq!(
+        ended.len(),
+        1,
+        "expected single ended compaction event: {ended:?}"
+    );
     assert_eq!(ended[0].kind, AgentUpdateKind::Compaction);
     assert_eq!(ended[0].data["operationId"], "opencode-msg_parent_1");
     assert_eq!(ended[0].data["phase"], "ended");
@@ -1003,7 +1016,10 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
         ),
         &mut state,
     );
-    assert!(duplicate.is_empty(), "must not duplicate ended event: {duplicate:?}");
+    assert!(
+        duplicate.is_empty(),
+        "must not duplicate ended event: {duplicate:?}"
+    );
 }
 
 #[test]

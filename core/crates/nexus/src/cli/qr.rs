@@ -17,7 +17,10 @@ impl fmt::Display for QrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PayloadTooLarge { len, max } => {
-                write!(f, "QR payload length {len} bytes exceeds max supported capacity ({max} bytes)")
+                write!(
+                    f,
+                    "QR payload length {len} bytes exceeds max supported capacity ({max} bytes)"
+                )
             }
         }
     }
@@ -57,31 +60,231 @@ impl VersionSpec {
 
 /// ISO/IEC 18004 Table 9 — Error Correction Level L block parameters for Versions 1..=25.
 const EC_L_SPECS: [VersionSpec; 25] = [
-    VersionSpec { version: 1, total_data_cw: 19, ec_cw_per_block: 7, g1_blocks: 1, g1_data_cw: 19, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 2, total_data_cw: 34, ec_cw_per_block: 10, g1_blocks: 1, g1_data_cw: 34, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 3, total_data_cw: 55, ec_cw_per_block: 15, g1_blocks: 1, g1_data_cw: 55, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 4, total_data_cw: 80, ec_cw_per_block: 20, g1_blocks: 1, g1_data_cw: 80, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 5, total_data_cw: 108, ec_cw_per_block: 26, g1_blocks: 1, g1_data_cw: 108, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 6, total_data_cw: 136, ec_cw_per_block: 18, g1_blocks: 2, g1_data_cw: 68, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 7, total_data_cw: 156, ec_cw_per_block: 20, g1_blocks: 2, g1_data_cw: 78, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 8, total_data_cw: 194, ec_cw_per_block: 24, g1_blocks: 2, g1_data_cw: 97, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 9, total_data_cw: 232, ec_cw_per_block: 30, g1_blocks: 2, g1_data_cw: 116, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 10, total_data_cw: 274, ec_cw_per_block: 18, g1_blocks: 2, g1_data_cw: 68, g2_blocks: 2, g2_data_cw: 69 },
-    VersionSpec { version: 11, total_data_cw: 324, ec_cw_per_block: 20, g1_blocks: 4, g1_data_cw: 81, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 12, total_data_cw: 370, ec_cw_per_block: 24, g1_blocks: 2, g1_data_cw: 92, g2_blocks: 2, g2_data_cw: 93 },
-    VersionSpec { version: 13, total_data_cw: 428, ec_cw_per_block: 26, g1_blocks: 4, g1_data_cw: 107, g2_blocks: 0, g2_data_cw: 0 },
-    VersionSpec { version: 14, total_data_cw: 461, ec_cw_per_block: 30, g1_blocks: 3, g1_data_cw: 115, g2_blocks: 1, g2_data_cw: 116 },
-    VersionSpec { version: 15, total_data_cw: 523, ec_cw_per_block: 22, g1_blocks: 5, g1_data_cw: 87, g2_blocks: 1, g2_data_cw: 88 },
-    VersionSpec { version: 16, total_data_cw: 589, ec_cw_per_block: 24, g1_blocks: 5, g1_data_cw: 98, g2_blocks: 1, g2_data_cw: 99 },
-    VersionSpec { version: 17, total_data_cw: 647, ec_cw_per_block: 28, g1_blocks: 1, g1_data_cw: 107, g2_blocks: 5, g2_data_cw: 108 },
-    VersionSpec { version: 18, total_data_cw: 721, ec_cw_per_block: 30, g1_blocks: 5, g1_data_cw: 120, g2_blocks: 1, g2_data_cw: 121 },
-    VersionSpec { version: 19, total_data_cw: 795, ec_cw_per_block: 28, g1_blocks: 3, g1_data_cw: 113, g2_blocks: 4, g2_data_cw: 114 },
-    VersionSpec { version: 20, total_data_cw: 861, ec_cw_per_block: 28, g1_blocks: 3, g1_data_cw: 107, g2_blocks: 5, g2_data_cw: 108 },
-    VersionSpec { version: 21, total_data_cw: 932, ec_cw_per_block: 28, g1_blocks: 4, g1_data_cw: 116, g2_blocks: 4, g2_data_cw: 117 },
-    VersionSpec { version: 22, total_data_cw: 1006, ec_cw_per_block: 28, g1_blocks: 2, g1_data_cw: 111, g2_blocks: 7, g2_data_cw: 112 },
-    VersionSpec { version: 23, total_data_cw: 1094, ec_cw_per_block: 30, g1_blocks: 4, g1_data_cw: 121, g2_blocks: 5, g2_data_cw: 122 },
-    VersionSpec { version: 24, total_data_cw: 1174, ec_cw_per_block: 30, g1_blocks: 6, g1_data_cw: 117, g2_blocks: 4, g2_data_cw: 118 },
-    VersionSpec { version: 25, total_data_cw: 1276, ec_cw_per_block: 26, g1_blocks: 8, g1_data_cw: 106, g2_blocks: 4, g2_data_cw: 107 },
+    VersionSpec {
+        version: 1,
+        total_data_cw: 19,
+        ec_cw_per_block: 7,
+        g1_blocks: 1,
+        g1_data_cw: 19,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 2,
+        total_data_cw: 34,
+        ec_cw_per_block: 10,
+        g1_blocks: 1,
+        g1_data_cw: 34,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 3,
+        total_data_cw: 55,
+        ec_cw_per_block: 15,
+        g1_blocks: 1,
+        g1_data_cw: 55,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 4,
+        total_data_cw: 80,
+        ec_cw_per_block: 20,
+        g1_blocks: 1,
+        g1_data_cw: 80,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 5,
+        total_data_cw: 108,
+        ec_cw_per_block: 26,
+        g1_blocks: 1,
+        g1_data_cw: 108,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 6,
+        total_data_cw: 136,
+        ec_cw_per_block: 18,
+        g1_blocks: 2,
+        g1_data_cw: 68,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 7,
+        total_data_cw: 156,
+        ec_cw_per_block: 20,
+        g1_blocks: 2,
+        g1_data_cw: 78,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 8,
+        total_data_cw: 194,
+        ec_cw_per_block: 24,
+        g1_blocks: 2,
+        g1_data_cw: 97,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 9,
+        total_data_cw: 232,
+        ec_cw_per_block: 30,
+        g1_blocks: 2,
+        g1_data_cw: 116,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 10,
+        total_data_cw: 274,
+        ec_cw_per_block: 18,
+        g1_blocks: 2,
+        g1_data_cw: 68,
+        g2_blocks: 2,
+        g2_data_cw: 69,
+    },
+    VersionSpec {
+        version: 11,
+        total_data_cw: 324,
+        ec_cw_per_block: 20,
+        g1_blocks: 4,
+        g1_data_cw: 81,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 12,
+        total_data_cw: 370,
+        ec_cw_per_block: 24,
+        g1_blocks: 2,
+        g1_data_cw: 92,
+        g2_blocks: 2,
+        g2_data_cw: 93,
+    },
+    VersionSpec {
+        version: 13,
+        total_data_cw: 428,
+        ec_cw_per_block: 26,
+        g1_blocks: 4,
+        g1_data_cw: 107,
+        g2_blocks: 0,
+        g2_data_cw: 0,
+    },
+    VersionSpec {
+        version: 14,
+        total_data_cw: 461,
+        ec_cw_per_block: 30,
+        g1_blocks: 3,
+        g1_data_cw: 115,
+        g2_blocks: 1,
+        g2_data_cw: 116,
+    },
+    VersionSpec {
+        version: 15,
+        total_data_cw: 523,
+        ec_cw_per_block: 22,
+        g1_blocks: 5,
+        g1_data_cw: 87,
+        g2_blocks: 1,
+        g2_data_cw: 88,
+    },
+    VersionSpec {
+        version: 16,
+        total_data_cw: 589,
+        ec_cw_per_block: 24,
+        g1_blocks: 5,
+        g1_data_cw: 98,
+        g2_blocks: 1,
+        g2_data_cw: 99,
+    },
+    VersionSpec {
+        version: 17,
+        total_data_cw: 647,
+        ec_cw_per_block: 28,
+        g1_blocks: 1,
+        g1_data_cw: 107,
+        g2_blocks: 5,
+        g2_data_cw: 108,
+    },
+    VersionSpec {
+        version: 18,
+        total_data_cw: 721,
+        ec_cw_per_block: 30,
+        g1_blocks: 5,
+        g1_data_cw: 120,
+        g2_blocks: 1,
+        g2_data_cw: 121,
+    },
+    VersionSpec {
+        version: 19,
+        total_data_cw: 795,
+        ec_cw_per_block: 28,
+        g1_blocks: 3,
+        g1_data_cw: 113,
+        g2_blocks: 4,
+        g2_data_cw: 114,
+    },
+    VersionSpec {
+        version: 20,
+        total_data_cw: 861,
+        ec_cw_per_block: 28,
+        g1_blocks: 3,
+        g1_data_cw: 107,
+        g2_blocks: 5,
+        g2_data_cw: 108,
+    },
+    VersionSpec {
+        version: 21,
+        total_data_cw: 932,
+        ec_cw_per_block: 28,
+        g1_blocks: 4,
+        g1_data_cw: 116,
+        g2_blocks: 4,
+        g2_data_cw: 117,
+    },
+    VersionSpec {
+        version: 22,
+        total_data_cw: 1006,
+        ec_cw_per_block: 28,
+        g1_blocks: 2,
+        g1_data_cw: 111,
+        g2_blocks: 7,
+        g2_data_cw: 112,
+    },
+    VersionSpec {
+        version: 23,
+        total_data_cw: 1094,
+        ec_cw_per_block: 30,
+        g1_blocks: 4,
+        g1_data_cw: 121,
+        g2_blocks: 5,
+        g2_data_cw: 122,
+    },
+    VersionSpec {
+        version: 24,
+        total_data_cw: 1174,
+        ec_cw_per_block: 30,
+        g1_blocks: 6,
+        g1_data_cw: 117,
+        g2_blocks: 4,
+        g2_data_cw: 118,
+    },
+    VersionSpec {
+        version: 25,
+        total_data_cw: 1276,
+        ec_cw_per_block: 26,
+        g1_blocks: 8,
+        g1_data_cw: 106,
+        g2_blocks: 4,
+        g2_data_cw: 107,
+    },
 ];
 
 /// ISO/IEC 18004 Table E.1 — Alignment pattern center coordinates for Versions 1..=25.
@@ -413,7 +616,14 @@ fn build_function_template(version: u8, size: usize) -> (Vec<bool>, Vec<bool>) {
     let mut modules = vec![false; size * size];
     let mut is_fn = vec![false; size * size];
 
-    fn set_fn(modules: &mut [bool], is_fn: &mut [bool], size: usize, r: usize, c: usize, dark: bool) {
+    fn set_fn(
+        modules: &mut [bool],
+        is_fn: &mut [bool],
+        size: usize,
+        r: usize,
+        c: usize,
+        dark: bool,
+    ) {
         let idx = r * size + c;
         modules[idx] = dark;
         is_fn[idx] = true;
@@ -455,9 +665,8 @@ fn build_function_template(version: u8, size: usize) -> (Vec<bool>, Vec<bool>) {
     let centers = alignment_centers(version);
     for &cr in centers {
         for &cc in centers {
-            let overlaps_finder = (cr <= 8 && cc <= 8)
-                || (cr <= 8 && cc >= size - 9)
-                || (cr >= size - 9 && cc <= 8);
+            let overlaps_finder =
+                (cr <= 8 && cc <= 8) || (cr <= 8 && cc >= size - 9) || (cr >= size - 9 && cc <= 8);
             if overlaps_finder {
                 continue;
             }
@@ -502,12 +711,7 @@ fn build_function_template(version: u8, size: usize) -> (Vec<bool>, Vec<bool>) {
     (modules, is_fn)
 }
 
-fn place_data_bits(
-    template: &[bool],
-    is_fn: &[bool],
-    size: usize,
-    codewords: &[u8],
-) -> Vec<bool> {
+fn place_data_bits(template: &[bool], is_fn: &[bool], size: usize, codewords: &[u8]) -> Vec<bool> {
     let mut modules = template.to_vec();
     let total_bits = codewords.len() * 8;
     let mut bit_idx = 0usize;
@@ -738,7 +942,10 @@ mod tests {
 
     #[test]
     fn reed_solomon_codewords_evaluate_to_zero_at_generator_roots() {
-        let payload = [0x40u8, 0x83, 0x03, 0x13, 0x23, 0x33, 0x43, 0x53, 0x63, 0x70, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC, 0x11, 0xEC];
+        let payload = [
+            0x40u8, 0x83, 0x03, 0x13, 0x23, 0x33, 0x43, 0x53, 0x63, 0x70, 0xEC, 0x11, 0xEC, 0x11,
+            0xEC, 0x11, 0xEC, 0x11, 0xEC,
+        ];
         let ec = rs_remainder(&payload, 7);
         assert_eq!(ec.len(), 7);
 
@@ -778,7 +985,11 @@ mod tests {
         })
         .to_string();
         let pair_qr = QrCode::encode_bytes(pairing_json.as_bytes()).unwrap();
-        assert!(pair_qr.version() >= 15 && pair_qr.version() <= 20, "version {}", pair_qr.version());
+        assert!(
+            pair_qr.version() >= 15 && pair_qr.version() <= 20,
+            "version {}",
+            pair_qr.version()
+        );
         assert_qr_structural_invariants(&pair_qr);
     }
 
@@ -798,7 +1009,9 @@ mod tests {
         // Top and bottom quiet-zone rows are solid '█' (positive contrast on dark terminals).
         assert_eq!(lines[0], "█".repeat(25));
         assert_eq!(lines[12], "█".repeat(25));
-        assert!(lines.iter().all(|l| l.starts_with("██") && l.ends_with("██")));
+        assert!(lines
+            .iter()
+            .all(|l| l.starts_with("██") && l.ends_with("██")));
     }
 
     #[test]
@@ -846,10 +1059,16 @@ mod tests {
         assert_eq!(qr.get(8, 8), ((expected_fmt >> 7) & 1) == 1);
         assert_eq!(qr.get(7, 8), ((expected_fmt >> 6) & 1) == 1);
         for offset in 0..7 {
-            assert_eq!(qr.get(n - 1 - offset, 8), ((expected_fmt >> (14 - offset)) & 1) == 1);
+            assert_eq!(
+                qr.get(n - 1 - offset, 8),
+                ((expected_fmt >> (14 - offset)) & 1) == 1
+            );
         }
         for offset in 0..8 {
-            assert_eq!(qr.get(8, n - 8 + offset), ((expected_fmt >> (7 - offset)) & 1) == 1);
+            assert_eq!(
+                qr.get(8, n - 8 + offset),
+                ((expected_fmt >> (7 - offset)) & 1) == 1
+            );
         }
     }
 }

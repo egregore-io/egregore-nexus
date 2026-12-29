@@ -302,7 +302,12 @@ pub fn thread_launch_config_digest(
     ));
     let canonical = serde_json::to_string(&params).unwrap_or_default();
     let pid_str = server_pid.to_string();
-    nexus_common::input_receipt::sha256_hex_parts(&["codex-launch-v1", &pid_str, thread_id, &canonical])
+    nexus_common::input_receipt::sha256_hex_parts(&[
+        "codex-launch-v1",
+        &pid_str,
+        thread_id,
+        &canonical,
+    ])
 }
 
 /// Build params for `turn/start`.

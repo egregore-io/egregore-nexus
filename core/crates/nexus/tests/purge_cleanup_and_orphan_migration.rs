@@ -20,8 +20,7 @@ use nexus_contracts::{AgentId, Caller, GatewayProjectionKind, Locality, SessionI
 use nexus_store::repos::{
     AgentRuntimes, Agents, DeliveryObligations, IdentitySessions, NewAgent, NewAgentRuntime,
     NewDeliveryObligation, NewIdentitySession, NewSession, SessionBindings, Sessions,
-    PURGED_AGENT_ORPHAN_MIGRATION_KEY, RECIPIENT_PURGED_ERROR_CODE,
-    RECIPIENT_PURGED_ERROR_REASON,
+    PURGED_AGENT_ORPHAN_MIGRATION_KEY, RECIPIENT_PURGED_ERROR_CODE, RECIPIENT_PURGED_ERROR_REASON,
 };
 use nexus_store::DaemonStore;
 
@@ -217,8 +216,14 @@ async fn delete_agent_purges_identity_sessions_and_settles_obligations_visible_t
     assert_eq!(
         dead_entries,
         vec![
-            ("m_bus_1".to_string(), RECIPIENT_PURGED_ERROR_CODE.to_string()),
-            ("m_dm_2".to_string(), RECIPIENT_PURGED_ERROR_CODE.to_string()),
+            (
+                "m_bus_1".to_string(),
+                RECIPIENT_PURGED_ERROR_CODE.to_string()
+            ),
+            (
+                "m_dm_2".to_string(),
+                RECIPIENT_PURGED_ERROR_CODE.to_string()
+            ),
         ]
     );
     let mut remaining_positions = store
@@ -229,8 +234,17 @@ async fn delete_agent_purges_identity_sessions_and_settles_obligations_visible_t
         )
         .await
         .unwrap();
-    let pos_count: i64 = remaining_positions.next().await.unwrap().unwrap().get(0).unwrap();
-    assert_eq!(pos_count, 0, "purge must clear bus_positions for purged recipient");
+    let pos_count: i64 = remaining_positions
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        pos_count, 0,
+        "purge must clear bus_positions for purged recipient"
+    );
 
     // Verify Gateway received DeliverySettled(error, recipient_purged) for both messages.
     let mut settled_mids = Vec::new();
@@ -331,9 +345,21 @@ async fn staged_registration_rollback_cleans_identity_sessions_and_obligations()
         .unwrap();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].message_id, "m_staged_1");
-    assert!(Agents::new(&store).find_by_id("a_s_staged").await.unwrap().is_none());
-    assert!(IdentitySessions::new(&store).list().await.unwrap().is_empty());
-    assert!(DeliveryObligations::new(&store).pending().await.unwrap().is_empty());
+    assert!(Agents::new(&store)
+        .find_by_id("a_s_staged")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(IdentitySessions::new(&store)
+        .list()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(DeliveryObligations::new(&store)
+        .pending()
+        .await
+        .unwrap()
+        .is_empty());
 
     // Case B: existing agent with primary runtime + failed sibling runtime rollback.
     // Must remove ONLY the sibling runtime's capsule and preserve the agent & its pending message.
@@ -396,7 +422,11 @@ async fn staged_registration_rollback_cleans_identity_sessions_and_obligations()
         .await
         .unwrap();
     assert!(settled_b.is_empty());
-    assert!(Agents::new(&store).find_by_id("a_s_existing").await.unwrap().is_some());
+    assert!(Agents::new(&store)
+        .find_by_id("a_s_existing")
+        .await
+        .unwrap()
+        .is_some());
     let caps = IdentitySessions::new(&store).list().await.unwrap();
     assert_eq!(caps.len(), 1);
     assert_eq!(caps[0].runtime_id, "s_primary");
@@ -593,7 +623,13 @@ async fn one_time_orphan_migration_cleans_existing_orphans_and_preserves_live_an
         )
         .await
         .unwrap();
-    let val: String = marker.next().await.unwrap().expect("marker row").get(0).unwrap();
+    let val: String = marker
+        .next()
+        .await
+        .unwrap()
+        .expect("marker row")
+        .get(0)
+        .unwrap();
     assert!(val.contains("\"prunedIdentitySessions\":3"));
     assert!(val.contains("\"settledObligations\":2"));
 

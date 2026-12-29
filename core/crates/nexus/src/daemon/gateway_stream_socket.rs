@@ -408,10 +408,7 @@ impl GatewayStreamPublisher {
         self.agent_hook.has_owner()
     }
 
-    pub(crate) fn attach_core_events(
-        &self,
-        hub: Arc<crate::daemon::core_events::CoreEventHub>,
-    ) {
+    pub(crate) fn attach_core_events(&self, hub: Arc<crate::daemon::core_events::CoreEventHub>) {
         self.agent_hook.attach_core_events(hub);
     }
 
@@ -603,7 +600,9 @@ impl GatewayStreamPublisher {
 
     /// Push wake emitted when `command_intent_events` advances to `latest_seq`.
     pub fn publish_queue_changed(&self, latest_seq: i64) {
-        let _ = self.tx.send(GatewayStreamFrame::QueueChanged { latest_seq });
+        let _ = self
+            .tx
+            .send(GatewayStreamFrame::QueueChanged { latest_seq });
     }
 
     /// Best-effort live push when MCP Hub grants or tool catalog actually change (T-1923).
@@ -948,9 +947,7 @@ where
     let (hook_provider, mut hook_requests) = hook_capabilities
         .filter(|capabilities| {
             capabilities.events.iter().any(|event| {
-                event == "before_send"
-                    || event == "after_receipt"
-                    || event == "before_auto_reply"
+                event == "before_send" || event == "after_receipt" || event == "before_auto_reply"
             })
         })
         .map(|capabilities| publisher.hook_bridge.connect(capabilities))
@@ -1211,7 +1208,10 @@ where
 async fn latest_command_queue_seq(store: &Store) -> Result<i64> {
     let mut rows = store
         .identity_conn()
-        .query("SELECT COALESCE(MAX(seq), 0) FROM command_intent_events", ())
+        .query(
+            "SELECT COALESCE(MAX(seq), 0) FROM command_intent_events",
+            (),
+        )
         .await
         .map_err(|e| NexusError::Store(format!("read latest command_intent_events seq: {e}")))?;
     match rows
@@ -1297,7 +1297,8 @@ fn spawn_socket_listener(
                 return;
             }
             let connected = server;
-            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false) {
+            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false)
+            {
                 Ok(next) => next,
                 Err(_) => return,
             };
@@ -1590,7 +1591,10 @@ fn stamp_created_at(data: &mut Value, created_at: i64) {
         let has_ts = object
             .get("createdAt")
             .or_else(|| object.get("created_at"))
-            .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok()))
+            })
             .is_some_and(|v| v > 0);
         if !has_ts {
             object.insert("createdAt".to_string(), json!(created_at));

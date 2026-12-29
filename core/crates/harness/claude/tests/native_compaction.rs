@@ -246,7 +246,10 @@ fn a_prompt_before_a_new_start_does_not_touch_the_new_episode() {
         dir.path(),
         "s_rt",
         CompactionSignals {
-            hook: vec![HookCompactionSignal::Clear { at: None }, start("auto", None)],
+            hook: vec![
+                HookCompactionSignal::Clear { at: None },
+                start("auto", None),
+            ],
             transcript_complete: true,
             ..Default::default()
         },
@@ -467,7 +470,11 @@ fn a_plain_clear_carries_no_detail() {
         },
     );
     assert_eq!(phases(&events)[1].0, "cleared");
-    assert!(events[1].data.get("detail").is_none(), "{:?}", events[1].data);
+    assert!(
+        events[1].data.get("detail").is_none(),
+        "{:?}",
+        events[1].data
+    );
 }
 
 fn pass(
@@ -555,7 +562,10 @@ fn check_completion_beyond_hook_snapshot(refusal: bool) {
     );
     let seen = phases(&second);
     assert_eq!(seen.len(), 3, "{seen:?}");
-    assert_eq!(seen[0], ("cleared".to_string(), phases(&opened)[0].1.clone()));
+    assert_eq!(
+        seen[0],
+        ("cleared".to_string(), phases(&opened)[0].1.clone())
+    );
     assert_no_completion_payload(&second[0]);
     assert_eq!(seen[1].0, "started");
     assert_ne!(seen[1].1, seen[0].1);
@@ -1962,7 +1972,10 @@ fn a_rebind_clears_the_open_episode_and_drops_pending_completions() {
     );
     let seen = phases(&events);
     assert_eq!(seen.len(), 2, "{seen:?}");
-    assert_eq!(seen[0], ("cleared".to_string(), phases(&opened)[0].1.clone()));
+    assert_eq!(
+        seen[0],
+        ("cleared".to_string(), phases(&opened)[0].1.clone())
+    );
     assert_no_completion_payload(&events[0]);
     assert_eq!(seen[1].0, "started");
     let b = assert_started(&events[1], 30);
@@ -2163,10 +2176,9 @@ fn an_untimed_replacement_pass_drops_an_ambiguous_completion() {
 
 #[test]
 fn known_hook_times_can_disambiguate_a_pass_with_legacy_hooks() {
-    for (clear_at, start_b_at, at, belongs_to_b) in [
-        (Some(20), None, 40, true),
-        (None, Some(30), 15, false),
-    ] {
+    for (clear_at, start_b_at, at, belongs_to_b) in
+        [(Some(20), None, 40, true), (None, Some(30), 15, false)]
+    {
         let dir = tempdir();
         let opened = pass(&dir, vec![start("manual", None)], vec![]);
         let events = pass(
@@ -2369,13 +2381,16 @@ fn multiple_episodes_settle_in_transcript_order() {
 #[test]
 fn hook_command_writes_receive_time_as_a_json_number_or_null() {
     let command = hook_command(std::path::Path::new("/bridge"), "PreCompact");
-    let script = command.split_once(" sh -lc ").unwrap().1.replace("'\\''", "'");
+    let script = command
+        .split_once(" sh -lc ")
+        .unwrap()
+        .1
+        .replace("'\\''", "'");
     assert!(script.contains(
         r#"flock 9; at=$(date +%s%3N 2>/dev/null); case "$at" in ''|*[!0-9]*) at=null;; esac"#
     ));
-    assert!(script.contains(
-        r#"printf '{"event":"%s","at":%s,"payload":' "$NEXUS_CLAUDE_HOOK_EVENT" "$at""#
-    ));
+    assert!(script
+        .contains(r#"printf '{"event":"%s","at":%s,"payload":' "$NEXUS_CLAUDE_HOOK_EVENT" "$at""#));
 }
 
 #[test]
@@ -2487,7 +2502,11 @@ async fn queued_prompt_after_session_start_compact_waits_for_boundary_flush() {
         }),
     );
     let pass3 = fixture.pass(&store, prompt_at + 50).await;
-    assert_eq!(pass3.len(), 1, "expected single ended compaction event: {pass3:?}");
+    assert_eq!(
+        pass3.len(),
+        1,
+        "expected single ended compaction event: {pass3:?}"
+    );
     assert_eq!(pass3[0].data["operationId"], op_id);
     assert_eq!(pass3[0].data["phase"], "ended");
     assert_eq!(pass3[0].data["preTokens"], 432449);
@@ -2692,7 +2711,8 @@ fn compact_summary_and_transcript_only_user_rows_are_never_operator_input() {
 async fn same_pass_compact_boundary_and_summary_row_attach_summary_without_user_input() {
     let (fixture, store) = ForwarderFixture::new().await;
     let op_id = fixture.open_a(&store).await;
-    let summary_text = "This session is being continued from a previous conversation: summary body.";
+    let summary_text =
+        "This session is being continued from a previous conversation: summary body.";
     append_record(
         &fixture.transcript,
         &json!({
@@ -2731,7 +2751,11 @@ async fn same_pass_compact_boundary_and_summary_row_attach_summary_without_user_
         }),
     );
     let events = fixture.pass(&store, CUTOFF).await;
-    assert_eq!(events.len(), 1, "expected single ended compaction event: {events:?}");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected single ended compaction event: {events:?}"
+    );
     assert_eq!(events[0].data["operationId"], op_id);
     assert_eq!(events[0].data["phase"], "ended");
     assert_eq!(events[0].data["summary"], summary_text);
@@ -2879,7 +2903,11 @@ async fn split_pass_summary_for_previous_episode_does_not_attach_to_next_episode
         }),
     );
     let pass2 = fixture.pass(&store, CUTOFF + 1000).await;
-    assert_eq!(pass2.len(), 3, "expected A summary + B started + B ended: {pass2:?}");
+    assert_eq!(
+        pass2.len(),
+        3,
+        "expected A summary + B started + B ended: {pass2:?}"
+    );
     assert_eq!(pass2[0].data["operationId"], op_a);
     assert_eq!(pass2[0].data["phase"], "ended");
     assert_eq!(pass2[0].data["summary"], summary_a);
@@ -2967,7 +2995,11 @@ async fn summary_arriving_during_boundary_grace_persists_until_grace_emits_ended
 
     // Poll 2: past boundary grace (>= 5200 ms) — emits ended WITH the persisted summary.
     let after_grace = fixture.pass(&store, CUTOFF + 6000).await;
-    assert_eq!(after_grace.len(), 1, "expected single ended event: {after_grace:?}");
+    assert_eq!(
+        after_grace.len(),
+        1,
+        "expected single ended event: {after_grace:?}"
+    );
     assert_eq!(after_grace[0].data["operationId"], op_id);
     assert_eq!(after_grace[0].data["phase"], "ended");
     assert_eq!(after_grace[0].data["summary"], grace_summary);

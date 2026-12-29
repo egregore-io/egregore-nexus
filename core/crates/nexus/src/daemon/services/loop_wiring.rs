@@ -120,8 +120,7 @@ impl MessageHookPort for GatewayMessageHookPort {
             }),
             Err(GatewayHookBridgeError::NoActiveHooks(_)) => Ok(passthrough_hook_result(retained)),
             Err(
-                GatewayHookBridgeError::Unavailable
-                | GatewayHookBridgeError::UnsupportedEvent(_),
+                GatewayHookBridgeError::Unavailable | GatewayHookBridgeError::UnsupportedEvent(_),
             ) => self.unavailable_or_bypass(retained),
             Err(
                 GatewayHookBridgeError::Backpressure

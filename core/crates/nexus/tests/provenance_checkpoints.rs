@@ -223,8 +223,8 @@ async fn seed_agent_and_session(
 }
 
 #[tokio::test]
-async fn checkpoint_chain_compaction_operator_force_preservation_and_offline_verify_without_archive()
-{
+async fn checkpoint_chain_compaction_operator_force_preservation_and_offline_verify_without_archive(
+) {
     let state = test_state().await;
     let agent_id = "a_runner_ckpt";
 
@@ -303,7 +303,11 @@ async fn checkpoint_chain_compaction_operator_force_preservation_and_offline_ver
         101,
     )
     .await;
-    assert!(resp0.error.is_none(), "checkpoint 0 error: {:?}", resp0.error);
+    assert!(
+        resp0.error.is_none(),
+        "checkpoint 0 error: {:?}",
+        resp0.error
+    );
     let out0: CreateCheckpointOutcome = serde_json::from_value(resp0.result.unwrap()).unwrap();
     assert!(out0.created);
     assert_eq!(out0.archived_count, 6);
@@ -324,7 +328,11 @@ async fn checkpoint_chain_compaction_operator_force_preservation_and_offline_ver
         101,
     )
     .await;
-    assert!(resp1.error.is_none(), "checkpoint 1 error: {:?}", resp1.error);
+    assert!(
+        resp1.error.is_none(),
+        "checkpoint 1 error: {:?}",
+        resp1.error
+    );
     let out1: CreateCheckpointOutcome = serde_json::from_value(resp1.result.unwrap()).unwrap();
     assert!(out1.created);
     assert_eq!(out1.archived_count, 6);
@@ -451,7 +459,11 @@ async fn checkpoint_chain_compaction_operator_force_preservation_and_offline_ver
         assert!(ipc_verify.error.is_none());
         let report: AncestryVerificationReport =
             serde_json::from_value(ipc_verify.result.unwrap()).unwrap();
-        assert!(report.valid, "IPC verify_ancestry failed: {:?}", report.errors);
+        assert!(
+            report.valid,
+            "IPC verify_ancestry failed: {:?}",
+            report.errors
+        );
     }
 
     let chain_verify = verify_agent_chain(&state.store, agent_id).await.unwrap();
@@ -866,5 +878,9 @@ async fn split_authority_daemon_store_migrates_checkpoint_and_archive_tables() {
         .await
         .unwrap();
     let report = verify_ancestry_offline(&bundle, None, None);
-    assert!(report.valid, "split-store offline verify failed: {:?}", report.errors);
+    assert!(
+        report.valid,
+        "split-store offline verify failed: {:?}",
+        report.errors
+    );
 }

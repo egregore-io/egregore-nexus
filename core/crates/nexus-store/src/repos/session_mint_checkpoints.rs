@@ -222,9 +222,7 @@ impl<'a> SessionMintCheckpoints<'a> {
             .store
             .identity_conn()
             .query(
-                &format!(
-                    "{SELECT_CHECKPOINT_COLS} WHERE agent_id = ?1 ORDER BY seq_no ASC"
-                ),
+                &format!("{SELECT_CHECKPOINT_COLS} WHERE agent_id = ?1 ORDER BY seq_no ASC"),
                 params![agent_id],
             )
             .await

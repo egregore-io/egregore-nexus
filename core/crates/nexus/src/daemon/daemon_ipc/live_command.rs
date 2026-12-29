@@ -27,9 +27,9 @@ use crate::daemon::operator_proof::{
     canonical_target_digest, CommandSlot, InFlightCommandResult, OperatorProofError,
     SignedOperatorProof,
 };
-use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutcomes};
 use crate::daemon::routing::{route_request, route_request_with_provenance};
 use crate::daemon::AppState;
+use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutcomes};
 
 const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
     "chat.prompt",
@@ -119,7 +119,11 @@ pub(super) async fn is_managed_agent_process_tree(
     let mut pids = vec![pid];
     let mut cursor = pid;
     for _ in 0..32 {
-        match probe.inspect_process(cursor).ok().and_then(|snap| snap.ppid) {
+        match probe
+            .inspect_process(cursor)
+            .ok()
+            .and_then(|snap| snap.ppid)
+        {
             Some(ppid) if ppid > 1 && ppid != cursor => {
                 pids.push(ppid);
                 cursor = ppid;
@@ -149,9 +153,7 @@ pub(super) async fn handle_register_operator_key(
         return failure(
             request_id,
             codes::FORBIDDEN,
-            format!(
-                "plugin_forbidden: plugin '{plugin}' cannot register a local operator key"
-            ),
+            format!("plugin_forbidden: plugin '{plugin}' cannot register a local operator key"),
         );
     }
     if caller.as_ref().is_some_and(|c| {
@@ -697,11 +699,7 @@ pub(super) async fn handle_live_command(
             ))
             .await
         }
-        "jobs.update"
-        | "jobs.pause"
-        | "jobs.resume"
-        | "jobs.delete"
-        | "jobs.runNow"
+        "jobs.update" | "jobs.pause" | "jobs.resume" | "jobs.delete" | "jobs.runNow"
         | "jobs.set_muted" => {
             Box::pin(dispatch_routed_command(
                 state,
@@ -1374,10 +1372,7 @@ async fn reconcile_persisted_outcome(
     None
 }
 
-async fn reconcile_unrecorded_committed_outcome(
-    state: &AppState,
-    call_id: &str,
-) -> Option<Value> {
+async fn reconcile_unrecorded_committed_outcome(state: &AppState, call_id: &str) -> Option<Value> {
     if let Ok(Some(message_id)) = LiveCommandOutcomes::new(&state.store)
         .find_committed_operator_message_by_idempotency_key(LOCAL_OPERATOR_SESSION_ID, call_id)
         .await
@@ -1663,8 +1658,7 @@ async fn dispatch_chat_stop(
                 }
                 if needs_agent_id {
                     if let Some(agent_id) = row.agent_id.filter(|a| !a.trim().is_empty()) {
-                        interrupt_params
-                            .insert("agentId".to_string(), Value::String(agent_id));
+                        interrupt_params.insert("agentId".to_string(), Value::String(agent_id));
                     }
                 }
             }
@@ -1797,7 +1791,6 @@ async fn dispatch_routed_command(
         }
     }
 }
-
 
 async fn dispatch_question_answer(
     state: &AppState,
@@ -2382,7 +2375,10 @@ async fn dispatch_agent_delete(
         .map(str::trim)
         .unwrap_or("");
 
-    if !confirmed || confirm_name.is_empty() || target_name.is_empty() || confirm_name != target_name
+    if !confirmed
+        || confirm_name.is_empty()
+        || target_name.is_empty()
+        || confirm_name != target_name
     {
         return failure(
             request_id,
@@ -2573,9 +2569,11 @@ async fn dispatch_agent_model(
                     "status": "done",
                     "result": res,
                 });
-                state
-                    .operator_proofs
-                    .record_command_outcome(call_id, target_digest, outcome.clone());
+                state.operator_proofs.record_command_outcome(
+                    call_id,
+                    target_digest,
+                    outcome.clone(),
+                );
                 DaemonIpcResponse::success(request_id, outcome)
             }
             Err(err) => {

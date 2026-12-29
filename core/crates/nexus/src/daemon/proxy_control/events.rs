@@ -202,7 +202,9 @@ fn sanitize_preview_id(raw: Option<&str>) -> Option<&str> {
     let trimmed = raw?.trim();
     if trimmed.is_empty()
         || trimmed.len() > MAX_PREVIEW_ID_LEN
-        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return None;
     }
@@ -406,7 +408,12 @@ async fn resolve_verified_event_harness(
         .find_by_session_id(session_id)
         .await
     {
-        if let Some(h) = row.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(h) = row
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(h.to_string());
         }
     }
@@ -423,7 +430,12 @@ async fn resolve_verified_event_harness(
 }
 
 fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
-    if let Some(reason) = event.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(reason) = event
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         return Some(reason.to_string());
     }
     if is_local_slot_contention(event) {
@@ -432,7 +444,9 @@ fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
             .or(event.wait_ms)
             .map(|ms| ms.div_ceil(1000).max(1))
             .unwrap_or(1);
-        return Some(format!("local account concurrency slot busy; retry in {secs}s"));
+        return Some(format!(
+            "local account concurrency slot busy; retry in {secs}s"
+        ));
     }
     if event.kind == "rate_limit_wait" {
         let secs = event
@@ -522,16 +536,14 @@ pub(crate) async fn update_runtime_account_login_from_proxy(
     account_login_handle: Option<&str>,
     account_login_name: Option<&str>,
 ) {
-    let handle = account_login_handle
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 254
-                && !s.bytes().any(|b| b.is_ascii_control())
-                && !s.eq_ignore_ascii_case("unknown-login")
-                && !s.eq_ignore_ascii_case("This computer's login")
-                && !s.starts_with("acc_")
-        });
+    let handle = account_login_handle.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && s.len() <= 254
+            && !s.bytes().any(|b| b.is_ascii_control())
+            && !s.eq_ignore_ascii_case("unknown-login")
+            && !s.eq_ignore_ascii_case("This computer's login")
+            && !s.starts_with("acc_")
+    });
     let name = account_login_name
         .map(str::trim)
         .filter(|s| {
@@ -647,7 +659,11 @@ pub async fn ingest_proxy_event(
         });
     };
 
-    let default_tier = if kind == "pact_recorded" { "pact" } else { "proxy" };
+    let default_tier = if kind == "pact_recorded" {
+        "pact"
+    } else {
+        "proxy"
+    };
     let tier = event
         .tier
         .as_deref()
@@ -663,12 +679,9 @@ pub async fn ingest_proxy_event(
                 message: "text preview event requires a bounded previewId".into(),
             });
         };
-        let (is_headed_claude, resolved_agent_id) = resolve_headed_claude_preview_target(
-            state,
-            &resolved_session_id,
-            agent_id.as_deref(),
-        )
-        .await;
+        let (is_headed_claude, resolved_agent_id) =
+            resolve_headed_claude_preview_target(state, &resolved_session_id, agent_id.as_deref())
+                .await;
         if !is_headed_claude {
             return Ok(ProxyDeliveryEventAck {
                 accepted: true,
@@ -1759,7 +1772,11 @@ mod tests {
             session_id: Some("s_1".into()),
             client_message_id: Some("cmsg_1".into()),
             provider: Some("anthropic".into()),
-            status: if kind == "proxy_error" { Some(429) } else { None },
+            status: if kind == "proxy_error" {
+                Some(429)
+            } else {
+                None
+            },
             error_kind: if kind == "proxy_error" {
                 Some("rate_limit".into())
             } else {
@@ -1797,10 +1814,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
         let agent_caller = Caller {
             agent_id: Some(AgentId("a_rogue".into())),
             session: SessionId("s_agent".into()),
@@ -1825,10 +1839,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -1846,7 +1857,10 @@ mod tests {
         assert!(ack.accepted);
         assert_eq!(ack.session_id, "s_1");
         assert_eq!(ack.state, "failed");
-        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        let emitted = rx
+            .recv()
+            .await
+            .expect("expected Notification on daemon bus");
         assert_eq!(emitted.method, "agent.update");
         let params = emitted.params.expect("notification params");
         assert_eq!(params["sessionId"], "s_1");
@@ -1862,10 +1876,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -1898,7 +1909,10 @@ mod tests {
         assert_eq!(ack.session_id, "s_1");
         assert_eq!(ack.state, "in_context");
         assert_eq!(ack.confirmed_by, "pact");
-        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        let emitted = rx
+            .recv()
+            .await
+            .expect("expected Notification on daemon bus");
         assert_eq!(emitted.method, "agent.update");
         let params = emitted.params.expect("notification params");
         assert_eq!(params["sessionId"], "s_1");
@@ -1935,13 +1949,74 @@ mod tests {
         };
 
         let cases = [
-            ("a_hl_claude", "s_hl_claude", "claude", "anthropic", "acc_claude_hl", "claude-opus-4-6", 1_000_000u64, 150_000u64, 50_000u64, 20_000u64, 220_000u64, "5h", 35.0, 18_000u64),
-            ("a_hl_agy", "s_hl_agy", "agy", "google", "acc_agy_hl", "gemini-3.1-pro-high", 1_048_576u64, 120_000u64, 30_000u64, 0u64, 120_000u64, "5h", 28.0, 18_000u64),
-            ("a_hl_codex", "s_hl_codex", "codex", "openai", "acc_codex_hl", "gpt-5.4", 272_000u64, 150_000u64, 120_000u64, 0u64, 150_000u64, "primary", 22.0, 18_000u64),
+            (
+                "a_hl_claude",
+                "s_hl_claude",
+                "claude",
+                "anthropic",
+                "acc_claude_hl",
+                "claude-opus-4-6",
+                1_000_000u64,
+                150_000u64,
+                50_000u64,
+                20_000u64,
+                220_000u64,
+                "5h",
+                35.0,
+                18_000u64,
+            ),
+            (
+                "a_hl_agy",
+                "s_hl_agy",
+                "agy",
+                "google",
+                "acc_agy_hl",
+                "gemini-3.1-pro-high",
+                1_048_576u64,
+                120_000u64,
+                30_000u64,
+                0u64,
+                120_000u64,
+                "5h",
+                28.0,
+                18_000u64,
+            ),
+            (
+                "a_hl_codex",
+                "s_hl_codex",
+                "codex",
+                "openai",
+                "acc_codex_hl",
+                "gpt-5.4",
+                272_000u64,
+                150_000u64,
+                120_000u64,
+                0u64,
+                150_000u64,
+                "primary",
+                22.0,
+                18_000u64,
+            ),
         ];
 
         let mut handles = Vec::new();
-        for (aid, sid, harness, provider, acc_ref, model, ctx_win, inp, cache_r, cache_w, expected_used, win_id, used_pct, win_secs) in cases {
+        for (
+            aid,
+            sid,
+            harness,
+            provider,
+            acc_ref,
+            model,
+            ctx_win,
+            inp,
+            cache_r,
+            cache_w,
+            expected_used,
+            win_id,
+            used_pct,
+            win_secs,
+        ) in cases
+        {
             nexus_store::repos::AgentRuntimes::new(&store)
                 .create(nexus_store::repos::NewAgentRuntime {
                     runtime_id: sid.into(),
@@ -1962,7 +2037,9 @@ mod tests {
                 .unwrap();
             assert!(state.model_reporting.commit_claim(&handle).await.unwrap());
             assert!(handle.bind_native_root(&format!("native_{sid}")));
-            assert!(state.model_reporting.activate(&handle, &format!("native_{sid}")));
+            assert!(state
+                .model_reporting
+                .activate(&handle, &format!("native_{sid}")));
 
             ingest_proxy_event(
                 &state,
@@ -2037,10 +2114,14 @@ mod tests {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            let report = report_opt.expect("expected persisted context + quota telemetry for headless runtime");
+            let report = report_opt
+                .expect("expected persisted context + quota telemetry for headless runtime");
             let telemetry = report.telemetry.as_ref().unwrap();
             let ctx = telemetry.context.observation.as_ref().unwrap();
-            assert_eq!(ctx.effective_capacity_tokens.as_ref().unwrap().value.get(), ctx_win);
+            assert_eq!(
+                ctx.effective_capacity_tokens.as_ref().unwrap().value.get(),
+                ctx_win
+            );
             assert_eq!(ctx.used_tokens.as_ref().unwrap().value.get(), expected_used);
             assert!(ctx.remaining_percent.is_some());
             if harness == "codex" {
@@ -2055,11 +2136,12 @@ mod tests {
 
             // Verify subsequent used-only native update preserves effective_capacity_tokens
             if harness == "agy" {
-                let planner_usage = nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
-                    input_tokens: 200_000,
-                    output_tokens: 500,
-                    cache_read_tokens: Some(100_000),
-                };
+                let planner_usage =
+                    nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
+                        input_tokens: 200_000,
+                        output_tokens: 500,
+                        cache_read_tokens: Some(100_000),
+                    };
                 let ctx_upd = planner_usage
                     .context_update(&format!("native_{sid}"), 1_750_000_002_000)
                     .unwrap();
@@ -2072,7 +2154,11 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     if let Some(parsed) = row.model_report {
-                        if let Some(c) = parsed.telemetry.as_ref().and_then(|t| t.context.observation.as_ref()) {
+                        if let Some(c) = parsed
+                            .telemetry
+                            .as_ref()
+                            .and_then(|t| t.context.observation.as_ref())
+                        {
                             if c.used_tokens.as_ref().map(|u| u.value.get()) == Some(300_000) {
                                 assert_eq!(
                                     c.effective_capacity_tokens.as_ref().unwrap().value.get(),
@@ -2122,7 +2208,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             if let Some(parsed) = row.model_report {
-                if let Some(c) = parsed.telemetry.as_ref().and_then(|t| t.context.observation.as_ref()) {
+                if let Some(c) = parsed
+                    .telemetry
+                    .as_ref()
+                    .and_then(|t| t.context.observation.as_ref())
+                {
                     if c.used_tokens.as_ref().map(|u| u.value.get()) == Some(300_000) {
                         assert_eq!(c.remaining_tokens.as_ref().unwrap().value.get(), 0);
                         assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 0.0);
@@ -2133,12 +2223,16 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(clamped_zero, "expected over-full proxy observation to clamp remaining_percent to 0%");
+        assert!(
+            clamped_zero,
+            "expected over-full proxy observation to clamp remaining_percent to 0%"
+        );
         drop(handles);
     }
 
     #[tokio::test]
-    async fn proxy_context_never_clobbers_authoritative_native_observation_and_enriches_missing_capacity() {
+    async fn proxy_context_never_clobbers_authoritative_native_observation_and_enriches_missing_capacity(
+    ) {
         use nexus_contracts::ModelObservationSink;
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
@@ -2178,7 +2272,11 @@ mod tests {
         let profile = nexus_harness_antigravity::native::model_reporting::profile();
         let h_guard = state
             .model_reporting
-            .reserve_native(AgentId("a_native_guard".into()), SessionId("s_native_guard".into()), &profile)
+            .reserve_native(
+                AgentId("a_native_guard".into()),
+                SessionId("s_native_guard".into()),
+                &profile,
+            )
             .unwrap();
         assert!(state.model_reporting.commit_claim(&h_guard).await.unwrap());
         assert!(h_guard.bind_native_root("conv_guard"));
@@ -2196,9 +2294,10 @@ mod tests {
                 }
             }),
         };
-        let obs = nexus_harness_antigravity::native::statusline::decode_context(&snap, "conv_guard")
-            .unwrap()
-            .unwrap();
+        let obs =
+            nexus_harness_antigravity::native::statusline::decode_context(&snap, "conv_guard")
+                .unwrap()
+                .unwrap();
         assert!(h_guard.observe_telemetry(
             nexus_contracts::telemetry::NativeTelemetryUpdate::Context {
                 native_session_id: "conv_guard".into(),
@@ -2235,7 +2334,11 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if let Some(c) = row.model_report.and_then(|r| r.telemetry).and_then(|t| t.context.observation) {
+            if let Some(c) = row
+                .model_report
+                .and_then(|r| r.telemetry)
+                .and_then(|t| t.context.observation)
+            {
                 assert_eq!(c.used_tokens.as_ref().unwrap().value.get(), 160_000);
                 assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 20.0);
                 assert_ne!(c.metadata.source.as_str(), "nexus.proxy.usage");
@@ -2262,18 +2365,25 @@ mod tests {
             .unwrap();
         let h_enrich = state
             .model_reporting
-            .reserve_native(AgentId("a_native_enrich".into()), SessionId("s_native_enrich".into()), &profile)
+            .reserve_native(
+                AgentId("a_native_enrich".into()),
+                SessionId("s_native_enrich".into()),
+                &profile,
+            )
             .unwrap();
         assert!(state.model_reporting.commit_claim(&h_enrich).await.unwrap());
         assert!(h_enrich.bind_native_root("conv_enrich"));
         assert!(state.model_reporting.activate(&h_enrich, "conv_enrich"));
 
-        let planner_usage = nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
-            input_tokens: 200_000,
-            output_tokens: 500,
-            cache_read_tokens: None,
-        };
-        let ctx_upd = planner_usage.context_update("conv_enrich", 1_750_000_002_000).unwrap();
+        let planner_usage =
+            nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
+                input_tokens: 200_000,
+                output_tokens: 500,
+                cache_read_tokens: None,
+            };
+        let ctx_upd = planner_usage
+            .context_update("conv_enrich", 1_750_000_002_000)
+            .unwrap();
         assert!(h_enrich.observe_telemetry(ctx_upd));
 
         // Proxy arrives carrying fetchAvailableModels capacity=1_048_576 alongside a small 2k call:
@@ -2306,19 +2416,32 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if let Some(c) = row.model_report.and_then(|r| r.telemetry).and_then(|t| t.context.observation) {
+            if let Some(c) = row
+                .model_report
+                .and_then(|r| r.telemetry)
+                .and_then(|t| t.context.observation)
+            {
                 if c.effective_capacity_tokens.is_some() {
-                    assert_eq!(c.effective_capacity_tokens.as_ref().unwrap().value.get(), 1_048_576);
+                    assert_eq!(
+                        c.effective_capacity_tokens.as_ref().unwrap().value.get(),
+                        1_048_576
+                    );
                     assert_eq!(c.used_tokens.as_ref().unwrap().value.get(), 200_000);
                     assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 81.0);
-                    assert_eq!(c.metadata.source.as_str(), "antigravity.transcript.planner.context");
+                    assert_eq!(
+                        c.metadata.source.as_str(),
+                        "antigravity.transcript.planner.context"
+                    );
                     verified_enrich = true;
                     break;
                 }
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(verified_enrich, "expected proxy contextWindowTokens to enrich native used-only observation");
+        assert!(
+            verified_enrich,
+            "expected proxy contextWindowTokens to enrich native used-only observation"
+        );
         drop(h_guard);
         drop(h_enrich);
     }
@@ -2327,17 +2450,35 @@ mod tests {
     fn proxy_prompt_occupancy_tokens_respects_provider_cache_inclusivity() {
         // Anthropic: input excludes cache_read and cache_creation -> additive
         assert_eq!(
-            proxy_prompt_occupancy_tokens(Some("anthropic"), Some("claude"), Some(100_000), Some(40_000), Some(10_000)),
+            proxy_prompt_occupancy_tokens(
+                Some("anthropic"),
+                Some("claude"),
+                Some(100_000),
+                Some(40_000),
+                Some(10_000)
+            ),
             150_000
         );
         // OpenAI / Codex: input_tokens already includes cached_tokens -> never double-count
         assert_eq!(
-            proxy_prompt_occupancy_tokens(Some("openai"), Some("codex"), Some(150_000), Some(120_000), Some(0)),
+            proxy_prompt_occupancy_tokens(
+                Some("openai"),
+                Some("codex"),
+                Some(150_000),
+                Some(120_000),
+                Some(0)
+            ),
             150_000
         );
         // Google / Antigravity: promptTokenCount already includes cachedContentTokenCount -> never double-count
         assert_eq!(
-            proxy_prompt_occupancy_tokens(Some("google"), Some("agy"), Some(120_000), Some(30_000), Some(0)),
+            proxy_prompt_occupancy_tokens(
+                Some("google"),
+                Some("agy"),
+                Some(120_000),
+                Some(30_000),
+                Some(0)
+            ),
             120_000
         );
     }
@@ -2387,30 +2528,36 @@ mod tests {
         .unwrap();
         let h_agy = state
             .model_reporting
-            .reserve_native(AgentId("a_rover_side".into()), SessionId("s_rover_side".into()), &profile)
+            .reserve_native(
+                AgentId("a_rover_side".into()),
+                SessionId("s_rover_side".into()),
+                &profile,
+            )
             .unwrap();
         assert!(state.model_reporting.commit_claim(&h_agy).await.unwrap());
         assert!(h_agy.bind_native_root("conv_rover_side"));
         assert!(state.model_reporting.activate(&h_agy, "conv_rover_side"));
-        assert!(h_agy.observe(nexus_contracts::model_report::NativeModelUpdate {
-            native_session_id: "conv_rover_side".into(),
-            field: nexus_contracts::model_report::ModelEvidenceField::Configured,
-            value: nexus_contracts::model_report::ModelEvidenceValue::Observed(
-                nexus_contracts::ModelObservation {
-                    model_id: "gemini-4-neon".into(),
-                    provider_id: None,
-                    source: nexus_contracts::ModelObservationSource::new(
-                        "antigravity.acp.config_options",
-                    )
-                    .unwrap(),
-                    observed_at: 1_750_000_000_000,
-                    native_session_id: Some("conv_rover_side".into()),
-                    native_turn_id: None,
-                    native_message_id: None,
-                    native_reported_at: None,
-                },
-            ),
-        }));
+        assert!(
+            h_agy.observe(nexus_contracts::model_report::NativeModelUpdate {
+                native_session_id: "conv_rover_side".into(),
+                field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                value: nexus_contracts::model_report::ModelEvidenceValue::Observed(
+                    nexus_contracts::ModelObservation {
+                        model_id: "gemini-4-neon".into(),
+                        provider_id: None,
+                        source: nexus_contracts::ModelObservationSource::new(
+                            "antigravity.acp.config_options",
+                        )
+                        .unwrap(),
+                        observed_at: 1_750_000_000_000,
+                        native_session_id: Some("conv_rover_side".into()),
+                        native_turn_id: None,
+                        native_message_id: None,
+                        native_reported_at: None,
+                    },
+                ),
+            })
+        );
 
         // Main selected-model call updates context occupancy (and never stamps obs.model).
         ingest_proxy_event(
@@ -2485,16 +2632,31 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(verified, "expected Neon context preserved and Hydrogen side call ignored");
+        assert!(
+            verified,
+            "expected Neon context preserved and Hydrogen side call ignored"
+        );
 
         // Verify cross-harness model matching helper for agy, Claude, and Codex.
         use crate::daemon::model_reporting::proxy_model_matches_selected;
-        assert!(proxy_model_matches_selected("gemini-4-neon-medium", "gemini-4-neon"));
-        assert!(!proxy_model_matches_selected("gemini-4-neon-medium", "gemini-4-hydrogen"));
+        assert!(proxy_model_matches_selected(
+            "gemini-4-neon-medium",
+            "gemini-4-neon"
+        ));
+        assert!(!proxy_model_matches_selected(
+            "gemini-4-neon-medium",
+            "gemini-4-hydrogen"
+        ));
         assert!(proxy_model_matches_selected("opus", "claude-opus-5-5"));
-        assert!(!proxy_model_matches_selected("claude-opus-5-5", "claude-haiku-4-5"));
+        assert!(!proxy_model_matches_selected(
+            "claude-opus-5-5",
+            "claude-haiku-4-5"
+        ));
         assert!(!proxy_model_matches_selected("opus", "claude-haiku-4-5"));
-        assert!(proxy_model_matches_selected("gpt-6.3-astra", "openai/gpt-6.3-astra"));
+        assert!(proxy_model_matches_selected(
+            "gpt-6.3-astra",
+            "openai/gpt-6.3-astra"
+        ));
         assert!(!proxy_model_matches_selected("gpt-6.3-astra", "gpt-5-mini"));
         assert!(!proxy_model_matches_selected("gpt-5.4", "gpt-5.4-mini"));
         drop(h_agy);
@@ -2519,10 +2681,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
         let mut rx = state.ws.subscribe();
         let operator_caller = Caller {
             agent_id: None,
@@ -2560,7 +2719,10 @@ mod tests {
         assert_eq!(ack.session_id, "s_agy_1");
         assert_eq!(ack.state, "waiting");
 
-        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        let emitted = rx
+            .recv()
+            .await
+            .expect("expected Notification on daemon bus");
         assert_eq!(emitted.method, "agent.update");
         let params = emitted.params.expect("notification params");
         assert_eq!(params["sessionId"], "s_agy_1");
@@ -2580,10 +2742,7 @@ mod tests {
         let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
             .await
             .unwrap();
-        let state = AppState::wire(
-            std::sync::Arc::new(store),
-            &nexus_common::Config::default(),
-        );
+        let state = AppState::wire(std::sync::Arc::new(store), &nexus_common::Config::default());
         let agent_caller = Caller {
             agent_id: Some(AgentId("a_rogue".into())),
             session: SessionId("s_agent".into()),
@@ -2686,7 +2845,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retryable_429_on_self_retrying_harnesses_is_not_failed_not_requeued_not_quota_exhausted() {
+    async fn retryable_429_on_self_retrying_harnesses_is_not_failed_not_requeued_not_quota_exhausted(
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(
             nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
@@ -2715,7 +2875,11 @@ mod tests {
         ] {
             let sid_str = format!(
                 "s_self_retry_{harness}_{transport}_{}",
-                if pass_harness_on_event { "explicit" } else { "db" }
+                if pass_harness_on_event {
+                    "explicit"
+                } else {
+                    "db"
+                }
             );
             let aid_str = format!("a_{sid_str}");
             let cid = format!("cmsg_{sid_str}");
@@ -2814,7 +2978,11 @@ mod tests {
                 "done",
                 "retryable 429 on {harness}/{transport} must not requeue the prompt"
             );
-            let srow = Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap();
+            let srow = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
             assert_ne!(srow.presence.as_deref(), Some("quota_exhausted"));
         }
     }
@@ -2928,7 +3096,10 @@ mod tests {
                 harness: Some("claude".into()),
                 status: Some(429),
                 error_kind: Some("rate_limit".into()),
-                reason: Some("Anthropic 5-hour usage limit reached; quota exhausted, resets at 6:00 PM".into()),
+                reason: Some(
+                    "Anthropic 5-hour usage limit reached; quota exhausted, resets at 6:00 PM"
+                        .into(),
+                ),
                 ts: Some(4_000),
                 ..Default::default()
             },
@@ -2966,15 +3137,7 @@ mod tests {
 
         // 3. Unverified harness (agy) keeps existing upstream 429 behavior unchanged.
         let sid_agy = SessionId("s_agy_upstream_429".into());
-        seed_test_session(
-            &store,
-            "a_agy_429",
-            &sid_agy.0,
-            "agy-429",
-            "agy",
-            "acp",
-        )
-        .await;
+        seed_test_session(&store, "a_agy_429", &sid_agy.0, "agy-429", "agy", "acp").await;
         let ack_agy = ingest_proxy_event(
             &state,
             &operator,

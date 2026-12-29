@@ -518,7 +518,12 @@ fn statusline_captures_and_decodes_model_id_and_effort_level_allowlisted() {
     // Snapshot with model but no effort reports effort = None (no stale effort carried).
     let mut no_effort = sample();
     no_effort["model"] = json!({"id": "claude-haiku-4-5-20251001", "display_name": "Haiku 4.5"});
-    capture(serde_json::to_vec(&no_effort).unwrap().as_slice(), &path, 556).unwrap();
+    capture(
+        serde_json::to_vec(&no_effort).unwrap().as_slice(),
+        &path,
+        556,
+    )
+    .unwrap();
     let snapshot2 = read_snapshot(&path).unwrap().unwrap();
     let decoded2 = decode(&snapshot2.payload, "root-a", 556).unwrap();
     assert_eq!(

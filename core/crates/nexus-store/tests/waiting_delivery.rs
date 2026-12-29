@@ -13,8 +13,7 @@ async fn migrated() -> Store {
 }
 
 #[tokio::test]
-async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_delivers_past_ttl(
-) {
+async fn deferred_waiting_message_never_dead_lettered_by_delivery_timeout_and_delivers_past_ttl() {
     let store = migrated().await;
     let recipient = SessionId("s_wait_agy".into());
     let old_ts = 1_000_i64;

@@ -161,8 +161,7 @@ async fn shutdown_drain_already_expired_deadline_never_double_polls_completed_wo
     let worker = tokio::spawn(async {});
     tokio::task::yield_now().await;
     let expired = tokio::time::Instant::now();
-    let outcome =
-        super::drain_command_worker(worker, std::future::pending::<()>(), expired).await;
+    let outcome = super::drain_command_worker(worker, std::future::pending::<()>(), expired).await;
     assert!(matches!(outcome, super::CommandDrainOutcome::TimedOut));
 }
 

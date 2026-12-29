@@ -39,7 +39,9 @@ use tokio::net::UnixStream;
 
 const NEXUS_BIN: &str = env!("CARGO_BIN_EXE_nexus");
 
-async fn read_gateway_frame(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> GatewayStreamFrame {
+async fn read_gateway_frame(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> GatewayStreamFrame {
     let len = reader.read_u32().await.unwrap() as usize;
     let mut payload = vec![0_u8; len];
     reader.read_exact(&mut payload).await.unwrap();
@@ -193,7 +195,10 @@ fn local_operator_whoami_request(request_id: &str) -> DaemonIpcRequest {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never_deadlocks() {
-    let dir = tempfile::Builder::new().prefix("t1161-boot-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("t1161-boot-")
+        .tempdir()
+        .unwrap();
     let home = dir.path().to_string_lossy().into_owned();
     let _env = TestEnvGuard::new(&[("NEXUS_HOME", Some(home.as_str()))]);
 
@@ -206,7 +211,8 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
         .await
         .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
-    let paths = seed_adopted_claude_runtime(&store, dir.path(), sid, aid, "beacon", native_sid, true).await;
+    let paths =
+        seed_adopted_claude_runtime(&store, dir.path(), sid, aid, "beacon", native_sid, true).await;
 
     // 1. Start real GatewayStreamSocket BEFORE booting AppState so we observe the exact
     //    boot-time `SessionModelState` frame emitted during `adopt_active_pty_runtimes()`.
@@ -245,16 +251,18 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
 
     // 3. Boot adoption MUST complete immediately without self-deadlocking Worker #1 inside
     //    `attach_claude_model_reporting` -> `resolve_model_source` -> `notify_model_state`.
-    tokio::time::timeout(Duration::from_secs(5), state.wait_for_runtime_identity_ready())
-        .await
-        .expect("wait_for_runtime_identity_ready timed out (boot deadlock)")
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.wait_for_runtime_identity_ready(),
+    )
+    .await
+    .expect("wait_for_runtime_identity_ready timed out (boot deadlock)")
+    .unwrap();
 
     // 4. Concurrently exercise `active_turn_sessions()`, real `daemon-ipc.sock` `whoami`,
     //    real `gateway-stream.sock` frame delivery, and `statusline` / `observe_hooks` updates.
-    let (active_turns, ipc_whoami, boot_model_frame) = tokio::time::timeout(
-        Duration::from_secs(5),
-        async {
+    let (active_turns, ipc_whoami, boot_model_frame) =
+        tokio::time::timeout(Duration::from_secs(5), async {
             let active_fut = async {
                 state
                     .pty_supervisor()
@@ -282,10 +290,9 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
                 }
             };
             tokio::join!(active_fut, ipc_fut, gw_fut)
-        },
-    )
-    .await
-    .expect("concurrent active_turn_sessions / IPC whoami / gateway_stream stalled!");
+        })
+        .await
+        .expect("concurrent active_turn_sessions / IPC whoami / gateway_stream stalled!");
 
     assert!(active_turns.is_empty());
     let whoami_resp = ipc_whoami.expect("daemon IPC whoami must succeed immediately");
@@ -349,7 +356,10 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn isolated_nexus_binary_boot_adopts_claude_pty_and_responds_to_whoami() {
-    let dir = tempfile::Builder::new().prefix("t1161-bin-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("t1161-bin-")
+        .tempdir()
+        .unwrap();
     let home = dir.path().join("home");
     let nexus_home = dir.path().join("nexus");
     let tmp_dir = dir.path().join("tmp");
@@ -367,8 +377,16 @@ async fn isolated_nexus_binary_boot_adopts_claude_pty_and_responds_to_whoami() {
             .await
             .unwrap();
         let store = Arc::new(daemon_store.compatibility_store());
-        seed_adopted_claude_runtime(&store, &nexus_home, sid, aid, "bin-beacon", native_sid, false)
-            .await
+        seed_adopted_claude_runtime(
+            &store,
+            &nexus_home,
+            sid,
+            aid,
+            "bin-beacon",
+            native_sid,
+            false,
+        )
+        .await
     };
 
     let log_path = dir.path().join("daemon.log");

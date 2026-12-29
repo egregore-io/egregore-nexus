@@ -140,7 +140,8 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let auto_approve = Arc::new(Mutex::new(true));
     {
         let mode_ref = approval_mode.clone();
-        broker.attach_agent_approval_mode_lookup(Arc::new(move |_| Some(*mode_ref.lock().unwrap())));
+        broker
+            .attach_agent_approval_mode_lookup(Arc::new(move |_| Some(*mode_ref.lock().unwrap())));
         let aa_ref = auto_approve.clone();
         broker.attach_agent_auto_approve_lookup(Arc::new(move |_| Some(*aa_ref.lock().unwrap())));
     }
@@ -169,7 +170,14 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let p_clone = cmd_payload.clone();
     let sid_clone = session.0.clone();
     let out = tokio::task::spawn_blocking(move || {
-        run_hook_pretool(&script_clone, name, &sid_clone, agent_id, Some(&ep_clone), &p_clone)
+        run_hook_pretool(
+            &script_clone,
+            name,
+            &sid_clone,
+            agent_id,
+            Some(&ep_clone),
+            &p_clone,
+        )
     })
     .await
     .unwrap();
@@ -201,7 +209,14 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let ep_clone = ep_file.clone();
     let sid_clone = session.0.clone();
     let out_big = tokio::task::spawn_blocking(move || {
-        run_hook_pretool(&script_clone, name, &sid_clone, agent_id, Some(&ep_clone), &big_write)
+        run_hook_pretool(
+            &script_clone,
+            name,
+            &sid_clone,
+            agent_id,
+            Some(&ep_clone),
+            &big_write,
+        )
     })
     .await
     .unwrap();
@@ -279,7 +294,14 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let p_clone = cmd_payload.clone();
     let sid_clone = session.0.clone();
     let ask_task = tokio::task::spawn_blocking(move || {
-        run_hook_pretool(&script_clone, name, &sid_clone, agent_id, Some(&ep_clone), &p_clone)
+        run_hook_pretool(
+            &script_clone,
+            name,
+            &sid_clone,
+            agent_id,
+            Some(&ep_clone),
+            &p_clone,
+        )
     });
     let ask_req_id = {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -333,7 +355,14 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let p_clone = cmd_payload.clone();
     let sid_clone = session.0.clone();
     let plan_out = tokio::task::spawn_blocking(move || {
-        run_hook_pretool(&script_clone, name, &sid_clone, agent_id, Some(&ep_clone), &p_clone)
+        run_hook_pretool(
+            &script_clone,
+            name,
+            &sid_clone,
+            agent_id,
+            Some(&ep_clone),
+            &p_clone,
+        )
     })
     .await
     .unwrap();
@@ -352,7 +381,14 @@ async fn pretool_hook_auto_approves_lens_decides_respects_deny_plan_and_compacts
     let script_clone = paths.hook_script_path.clone();
     let sid_clone = session.0.clone();
     let fallback_out = tokio::task::spawn_blocking(move || {
-        run_hook_pretool(&script_clone, name, &sid_clone, agent_id, None, &cmd_payload)
+        run_hook_pretool(
+            &script_clone,
+            name,
+            &sid_clone,
+            agent_id,
+            None,
+            &cmd_payload,
+        )
     })
     .await
     .unwrap();

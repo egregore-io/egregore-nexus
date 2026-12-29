@@ -469,7 +469,10 @@ impl Bus {
         let from_here = is_human_owner_caller(caller)
             || (caller.agent_id.is_some()
                 && caller.locality == Locality::Local
-                && !matches!(caller.access.as_deref(), Some("peer" | "peer:owner" | "device"))
+                && !matches!(
+                    caller.access.as_deref(),
+                    Some("peer" | "peer:owner" | "device")
+                )
                 && matches!(provenance.node.as_deref(), None | Some("local")));
         if !from_here || provenance.kind == Some(Kind::Notification) {
             return Audience::default();
@@ -486,7 +489,11 @@ impl Bus {
         req: NotifySendRequest,
     ) -> Result<Ack, NexusError> {
         let prepared = self
-            .prepare_notify_inner(caller, req, nexus_contracts::message::VerifiedMessageProvenance::default())
+            .prepare_notify_inner(
+                caller,
+                req,
+                nexus_contracts::message::VerifiedMessageProvenance::default(),
+            )
             .await?;
         self.commit_prepared_inner(caller, prepared).await
     }
@@ -816,7 +823,10 @@ impl Bus {
         let client_message_id = req
             .metadata
             .as_ref()
-            .and_then(|m| m.get("clientMessageId").or_else(|| m.get("client_message_id")))
+            .and_then(|m| {
+                m.get("clientMessageId")
+                    .or_else(|| m.get("client_message_id"))
+            })
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let committed_meta_snapshot = committed_observer
@@ -825,9 +835,7 @@ impl Bus {
         let committed_summary_snapshot = committed_observer
             .as_ref()
             .and_then(|_| req.summary.clone());
-        let committed_body_snapshot = committed_observer
-            .as_ref()
-            .map(|_| req.body.clone());
+        let committed_body_snapshot = committed_observer.as_ref().map(|_| req.body.clone());
 
         struct CommittedTarget {
             scope: Scope,
@@ -838,7 +846,10 @@ impl Bus {
             to_agent_id: Option<String>,
         }
 
-        let build_committed_push = |target: CommittedTarget| -> Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)> {
+        let build_committed_push = |target: CommittedTarget| -> Option<(
+            Arc<dyn CommittedMessageObserver>,
+            Box<CommittedBusMessage>,
+        )> {
             committed_observer.clone().map(|observer| {
                 (
                     observer,
@@ -1224,7 +1235,10 @@ impl Bus {
         sender_via: Option<String>,
         sender_node: Option<String>,
         explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
-        mut committed_message_push: Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)>,
+        mut committed_message_push: Option<(
+            Arc<dyn CommittedMessageObserver>,
+            Box<CommittedBusMessage>,
+        )>,
         notes: &SendNotes,
     ) -> Result<(MessageId, u32), NexusError> {
         let sender_kind = match sender_kind {
@@ -1375,7 +1389,10 @@ impl Bus {
             .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
         let client_message_id = metadata
             .as_ref()
-            .and_then(|m| m.get("clientMessageId").or_else(|| m.get("client_message_id")))
+            .and_then(|m| {
+                m.get("clientMessageId")
+                    .or_else(|| m.get("client_message_id"))
+            })
             .and_then(serde_json::Value::as_str)
             .map(str::to_string);
         let auto_reply = metadata
@@ -2139,9 +2156,7 @@ impl BusPort for Bus {
         req: SendRequest,
         provenance: nexus_contracts::message::VerifiedMessageProvenance,
     ) -> PortResult<PreparedBusSend> {
-        to_port(
-            self.prepare_send_inner(caller, req, provenance).await,
-        )
+        to_port(self.prepare_send_inner(caller, req, provenance).await)
     }
 
     async fn prepare_notify(

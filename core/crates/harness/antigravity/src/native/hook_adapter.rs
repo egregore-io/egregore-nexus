@@ -291,7 +291,8 @@ fn agy_pre_tool_use_to_acp_records(
     let mut command_preview: Option<String> = None;
     let mut path_preview: Option<String> = None;
     if let Some(args_map) = args {
-        if let Some(cmd) = extract_str_arg(args_map, &["CommandLine", "commandLine", "command", "cmd"])
+        if let Some(cmd) =
+            extract_str_arg(args_map, &["CommandLine", "commandLine", "command", "cmd"])
         {
             let bounded = sanitize_bounded(cmd, MAX_RAW_INPUT_STR_CHARS);
             if !bounded.is_empty() {
@@ -337,7 +338,8 @@ fn agy_pre_tool_use_to_acp_records(
                 raw_input.insert("query".to_string(), Value::String(bounded));
             }
         }
-        if let Some(server) = extract_str_arg(args_map, &["ServerName", "serverName", "server_name"])
+        if let Some(server) =
+            extract_str_arg(args_map, &["ServerName", "serverName", "server_name"])
         {
             let bounded = sanitize_bounded(server, 128);
             if !bounded.is_empty() {

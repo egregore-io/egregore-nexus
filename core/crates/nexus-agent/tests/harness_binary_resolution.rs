@@ -11,7 +11,9 @@ use nexus_agent::{Adapter, LaunchCtx};
 
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 struct EnvRestore(Vec<(&'static str, Option<OsString>)>);
@@ -80,8 +82,7 @@ async fn opencode_adapter_honors_nexus_opencode_bin_ignores_empty_acp_cmd_and_re
     let root = temp_dir("opencode");
     let custom_bin = root.join("custom-opencode");
     write_executable(&custom_bin, "#!/bin/sh\nexit 0\n");
-    let custom_canon =
-        std::fs::canonicalize(&custom_bin).unwrap_or_else(|_| custom_bin.clone());
+    let custom_canon = std::fs::canonicalize(&custom_bin).unwrap_or_else(|_| custom_bin.clone());
 
     // Empty NEXUS_OPENCODE_ACP_CMD is ignored and falls through to NEXUS_OPENCODE_BIN.
     let env = vec![
@@ -118,7 +119,8 @@ async fn opencode_adapter_honors_nexus_opencode_bin_ignores_empty_acp_cmd_and_re
         .await
         .expect_err("relative NEXUS_OPENCODE_BIN must fail closed");
     assert!(
-        err.to_string().contains("must be an absolute executable path"),
+        err.to_string()
+            .contains("must be an absolute executable path"),
         "{err}"
     );
 
@@ -149,8 +151,7 @@ async fn hermes_adapter_honors_nexus_hermes_bin_ignores_empty_acp_cmd_and_fails_
     let root = temp_dir("hermes");
     let custom_bin = root.join("custom-hermes");
     write_executable(&custom_bin, "#!/bin/sh\nexit 0\n");
-    let custom_canon =
-        std::fs::canonicalize(&custom_bin).unwrap_or_else(|_| custom_bin.clone());
+    let custom_canon = std::fs::canonicalize(&custom_bin).unwrap_or_else(|_| custom_bin.clone());
 
     // Empty NEXUS_HERMES_ACP_CMD is ignored and falls through to NEXUS_HERMES_BIN.
     let env = vec![

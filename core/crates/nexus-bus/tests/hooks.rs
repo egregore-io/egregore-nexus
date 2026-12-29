@@ -242,7 +242,10 @@ async fn before_send_transforms_message_and_metadata_in_one_canonical_commit() {
     let meta_obj = metadata.as_object().expect("metadata object");
     assert_eq!(meta_obj.get("reviewed"), Some(&serde_json::json!(true)));
     assert_eq!(meta_obj.get("source"), Some(&serde_json::json!("test")));
-    assert!(meta_obj.get("stepNumber").and_then(|v| v.as_u64()).is_some());
+    assert!(meta_obj
+        .get("stepNumber")
+        .and_then(|v| v.as_u64())
+        .is_some());
     assert!(meta_obj.get("stepId").and_then(|v| v.as_str()).is_some());
     assert!(meta_obj.get("turnId").and_then(|v| v.as_str()).is_some());
     for key in meta_obj.keys() {
@@ -264,7 +267,10 @@ async fn before_send_transforms_message_and_metadata_in_one_canonical_commit() {
         .get("_nexus")
         .and_then(|v| v.get("hooks"))
         .expect("hooks metadata");
-    assert_eq!(hooks_meta.get("bodyChanged"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        hooks_meta.get("bodyChanged"),
+        Some(&serde_json::json!(true))
+    );
     assert_eq!(
         hooks_meta.get("summaryChanged"),
         Some(&serde_json::json!(true))

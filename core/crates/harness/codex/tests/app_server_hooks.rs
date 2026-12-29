@@ -320,7 +320,10 @@ impl RecordingElicitationBroker {
                 return;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for {expected} opened elicitations");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {expected} opened elicitations"
+            );
             let step = remaining.min(Duration::from_millis(10));
             let _ = tokio::time::timeout(step, self.opened_notify.notified()).await;
         }
@@ -333,7 +336,10 @@ impl RecordingElicitationBroker {
                 return;
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for {expected} retired elicitations");
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for {expected} retired elicitations"
+            );
             let step = remaining.min(Duration::from_millis(10));
             let _ = tokio::time::timeout(step, self.retired_notify.notified()).await;
         }
@@ -506,7 +512,8 @@ async fn approval_records_observed_before_offer_and_settled_body_free() {
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let timeline = Arc::new(StdMutex::new(Vec::new()));
     let hook_port = RecordingHookPort::new(timeline.clone());
-    let decision_port = RecordingDecisionPort::new(DecisionScript::Select("allow_once"), timeline.clone());
+    let decision_port =
+        RecordingDecisionPort::new(DecisionScript::Select("allow_once"), timeline.clone());
     let approvals = Arc::new(
         BrokeredApprovals::new(Some(decision_port.clone() as Arc<dyn HookDecisionPort>))
             .with_hook_records(Some(hook_port.clone() as Arc<dyn HookRecordPort>))
@@ -569,9 +576,16 @@ async fn approval_records_observed_before_offer_and_settled_body_free() {
 
     // Record-before-offer invariant (T-209 / T-65).
     let order = timeline.lock().unwrap().clone();
-    assert_eq!(order.len(), 3, "expected observed -> offer -> settled: {order:?}");
+    assert_eq!(
+        order.len(),
+        3,
+        "expected observed -> offer -> settled: {order:?}"
+    );
     assert_eq!(order[0], format!("record:{}", method::CMD_REQUEST_APPROVAL));
-    assert!(order[1].starts_with("offer:codex:s_codex_approve:"), "{order:?}");
+    assert!(
+        order[1].starts_with("offer:codex:s_codex_approve:"),
+        "{order:?}"
+    );
     assert_eq!(
         order[2],
         format!("record:{}.settled", method::CMD_REQUEST_APPROVAL)
@@ -580,7 +594,10 @@ async fn approval_records_observed_before_offer_and_settled_body_free() {
     // Zero command or reason secret leakage in either HookRecord.
     for rec in &records {
         let raw = serde_json::to_string(rec).unwrap();
-        assert!(!raw.contains("SECRET_CMD_TOKEN_99"), "leaked command in {raw}");
+        assert!(
+            !raw.contains("SECRET_CMD_TOKEN_99"),
+            "leaked command in {raw}"
+        );
         assert!(!raw.contains("SECRET_REASON_99"), "leaked reason in {raw}");
     }
 
@@ -857,7 +874,10 @@ async fn elicitation_accept_decline_timeout_and_disconnect_emit_body_free_audits
             "SECRET_PROMPT_77",
             "SECRET_HEADER_77",
         ] {
-            assert!(!raw.contains(secret), "elicitation record leaked {secret}: {raw}");
+            assert!(
+                !raw.contains(secret),
+                "elicitation record leaked {secret}: {raw}"
+            );
         }
     }
 
@@ -991,8 +1011,7 @@ async fn approval_resolved_before_socket_write_retires_without_writing() {
     let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
     let timeline = Arc::new(StdMutex::new(Vec::new()));
     let hook_port = RecordingHookPort::new(timeline.clone());
-    let decision_port =
-        RecordingDecisionPort::new(DecisionScript::Select("allow_once"), timeline);
+    let decision_port = RecordingDecisionPort::new(DecisionScript::Select("allow_once"), timeline);
     let inner = Arc::new(
         BrokeredApprovals::new(Some(decision_port as Arc<dyn HookDecisionPort>))
             .with_hook_records(Some(hook_port.clone() as Arc<dyn HookRecordPort>))

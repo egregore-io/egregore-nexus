@@ -33,12 +33,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod acp_host;
-pub mod agents_doctor;
-pub mod harness_availability;
-pub mod harness_models;
 mod adoption;
+pub mod agents_doctor;
 mod auto_reply;
 mod delivery_recovery;
+pub mod harness_availability;
+pub mod harness_models;
 mod initial_launch;
 mod launch_lifecycle;
 pub use launch_lifecycle::is_presence_durably_offline;
@@ -491,7 +491,8 @@ pub struct AppState {
     /// Per-session Stop epoch and in-flight Stop count fencing `command_worker` claims against Stop.
     stop_fence: Arc<SessionStopFence>,
     /// Unified delivery-confirmation tracker (proxy first, else harness transcript JSON, T-1786).
-    pub delivery_confirmation: Arc<crate::daemon::delivery_confirmation::DeliveryConfirmationTracker>,
+    pub delivery_confirmation:
+        Arc<crate::daemon::delivery_confirmation::DeliveryConfirmationTracker>,
     /// Numbered raw proxy stream hub: caller enrichment, text-in-request matching, reader fan-out.
     pub proxy_raw_stream: Arc<crate::daemon::proxy_control::raw_stream::RawStreamHub>,
     /// Global legacy proxy on/off mode and bounded recovery backoff (`0, 0.5, 1, 2, 4, 8s`).
@@ -578,7 +579,8 @@ pub struct AppState {
     /// mint keys + signed session mint issuance/verification (`T-1917` Slice 1).
     pub session_mints: Arc<crate::daemon::session_mint::SessionMintService>,
     /// Per-gap enforcement switches for T-1241 process identity & provenance (all OFF by default).
-    pub process_identity_policy: Arc<std::sync::RwLock<crate::daemon::process_identity::ProcessIdentityPolicy>>,
+    pub process_identity_policy:
+        Arc<std::sync::RwLock<crate::daemon::process_identity::ProcessIdentityPolicy>>,
     /// Thread-safe structured logger & ring buffer for `auth.identity.would_deny` and
     /// `auth.provenance.would_change` audit telemetry (`T-1241` Slice 1).
     pub process_identity_auditor: Arc<crate::daemon::process_identity::ProcessIdentityAuditor>,
@@ -700,15 +702,12 @@ impl AppState {
             ))
         });
         ws.attach_subagents(subagents.clone());
-        let activity_liveness = Arc::new(
-            crate::daemon::activity_liveness::ActivityLivenessTracker::new(),
-        );
+        let activity_liveness =
+            Arc::new(crate::daemon::activity_liveness::ActivityLivenessTracker::new());
         let core_events = Arc::new(crate::daemon::core_events::CoreEventHub::new());
-        let operator_proofs = Arc::new(
-            crate::daemon::operator_proof::OperatorProofService::new(
-                core_events.boot_id().to_string(),
-            ),
-        );
+        let operator_proofs = Arc::new(crate::daemon::operator_proof::OperatorProofService::new(
+            core_events.boot_id().to_string(),
+        ));
         let account_logins = Arc::new(crate::daemon::account_login::AccountLoginManager::new(
             core_events.clone(),
         ));
@@ -729,9 +728,8 @@ impl AppState {
             Arc::new(ws.clone()),
             transport_registry.clone(),
         );
-        let retention_registry = Arc::new(std::sync::RwLock::new(
-            nexus_store::RetentionRegistry::new(),
-        ));
+        let retention_registry =
+            Arc::new(std::sync::RwLock::new(nexus_store::RetentionRegistry::new()));
         let default_nexus_home = crate::daemon::lifecycle::nexus_home();
         let plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
             default_nexus_home.clone(),
@@ -749,7 +747,9 @@ impl AppState {
             acp_sessions: Arc::new(super::services::acp_session::UnsupportedAcpSessions),
             model_reporting,
             subagents,
-            idle_tracker: Arc::new(crate::daemon::authoritative_idle::SessionIdleTracker::default()),
+            idle_tracker: Arc::new(
+                crate::daemon::authoritative_idle::SessionIdleTracker::default(),
+            ),
             store,
             ws,
             identity,
@@ -854,9 +854,7 @@ impl AppState {
             session_key_proofs: Arc::new(
                 crate::daemon::session_key_proof::SessionKeyProofRegistry::new(),
             ),
-            session_mints: Arc::new(
-                crate::daemon::session_mint::SessionMintService::in_memory(),
-            ),
+            session_mints: Arc::new(crate::daemon::session_mint::SessionMintService::in_memory()),
             process_identity_policy: Arc::new(std::sync::RwLock::new(
                 crate::daemon::process_identity::ProcessIdentityPolicy::load(
                     &crate::daemon::lifecycle::nexus_home(),
@@ -1454,7 +1452,10 @@ impl AppState {
     pub fn clear_prompt_retry_hold(&self, session: &SessionId) {
         clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
         clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
-        self.boot_wait_prompt_holds.lock().unwrap().remove(&session.0);
+        self.boot_wait_prompt_holds
+            .lock()
+            .unwrap()
+            .remove(&session.0);
         let removed_provider_hold = self
             .provider_recovery_holds
             .lock()
@@ -1975,7 +1976,10 @@ impl AppState {
             let mut delay = 250;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                let (Some(store), Some(runtime)) = (weak_store.upgrade(), weak_runtime.upgrade()) else { break; };
+                let (Some(store), Some(runtime)) = (weak_store.upgrade(), weak_runtime.upgrade())
+                else {
+                    break;
+                };
                 delay = match runtime.apply_inbox_receipts(&store).await {
                     Ok(32) => 5,
                     Ok(_) => 250,
@@ -2188,7 +2192,10 @@ impl AppState {
         );
         state.boot_readiness = BootReadiness::pending();
         if let Some(persistent_path) = state.store.persistent_db_path() {
-            if let Some(parent) = persistent_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(parent) = persistent_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 state.nexus_home = parent.to_string_lossy().into_owned();
                 state.session_mints = Arc::new(
                     crate::daemon::session_mint::SessionMintService::with_key_dir(
@@ -2620,8 +2627,13 @@ impl AppState {
         }
         state["version"] = serde_json::json!(1);
         state["binding"] = before;
-        super::services::session_history::enrich_acp_state(self, &req.agent_id, &session, &mut state)
-            .await;
+        super::services::session_history::enrich_acp_state(
+            self,
+            &req.agent_id,
+            &session,
+            &mut state,
+        )
+        .await;
         super::services::session_background::enrich_acp_state(
             self,
             &req.agent_id,
@@ -2723,7 +2735,9 @@ impl AppState {
             let call = self.agent.acp_call(&session, &req.method, req.params);
             MODEL_SWITCH_CHECK.scope(check, call).await?
         } else {
-            self.agent.acp_call(&session, &req.method, req.params).await?
+            self.agent
+                .acp_call(&session, &req.method, req.params)
+                .await?
         };
         let after = binding(&self.store, &req.agent_id, &session).await?;
         if before != after {
@@ -2749,7 +2763,9 @@ impl AppState {
                     }),
             };
             if is_model_pick {
-                if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&session).await
+                if let Ok(Some(row)) = Sessions::new(&self.store)
+                    .find_by_session_id(&session)
+                    .await
                 {
                     if row.agent.as_deref() == Some("codex") {
                         if let Err(err) =

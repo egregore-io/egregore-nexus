@@ -1078,7 +1078,8 @@ async fn command_worker_rejects_mismatched_kind_and_tier_metadata() {
         caller_kind: Some("agent".into()),
         caller_tier: Some("agent".into()),
         idempotency_key: None,
-        request_json: serde_json::json!({ "name": "t1261-created-with-stale-row-tier" }).to_string(),
+        request_json: serde_json::json!({ "name": "t1261-created-with-stale-row-tier" })
+            .to_string(),
         created_at: nexus_common::now(),
     };
     CommandIntents::new(&state.store)

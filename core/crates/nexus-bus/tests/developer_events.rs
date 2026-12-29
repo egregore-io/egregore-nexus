@@ -540,7 +540,10 @@ async fn conditional_thread_delete_rejects_replacement_and_malformed_ids_with_ze
         .unwrap()
         .expect("replacement thread must survive conflicting delete");
     assert_eq!(kept.thread_id, replacement_id);
-    assert_eq!(threads.members(&replacement_id).await.unwrap(), vec!["bravo"]);
+    assert_eq!(
+        threads.members(&replacement_id).await.unwrap(),
+        vec!["bravo"]
+    );
     assert_eq!(
         action_names(&store, "sys.thread.sprint-sync").await,
         vec!["thread.delete"]

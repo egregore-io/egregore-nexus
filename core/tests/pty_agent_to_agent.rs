@@ -275,7 +275,11 @@ async fn raw_pty_dm_is_terminally_rejected_before_write() {
 
     // sender_agent DMs ben through the bus (the same call an agent's MCP `dm` tool makes).
     let ack = d
-        .send_as(&sender_agent, SendTarget::dm_name("ben"), "ping from sender_agent")
+        .send_as(
+            &sender_agent,
+            SendTarget::dm_name("ben"),
+            "ping from sender_agent",
+        )
         .await;
     assert!(
         !wait_for_pty_text(&mut ben_out, "ping from sender_agent", 250).await,
@@ -292,7 +296,8 @@ async fn raw_pty_thread_delivery_is_terminally_rejected_before_write() {
     let ben = d.register_pty_agent("ben").await;
     let mut ben_out = ben.pty_out();
 
-    d.create_thread("standup", &sender_agent, &["sender_agent", "ben"]).await;
+    d.create_thread("standup", &sender_agent, &["sender_agent", "ben"])
+        .await;
 
     // sender_agent posts to the thread → fans out to ben's in_flight → drain → ben's PTY.
     let ack = d

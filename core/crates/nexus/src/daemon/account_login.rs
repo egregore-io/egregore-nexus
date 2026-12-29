@@ -241,10 +241,7 @@ pub(crate) fn validate_proxy_url(raw: &str) -> Result<String, AccountsBridgeErro
             "proxyUrl must be 1..=512 characters",
         ));
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(AccountsBridgeError::invalid_params(
             "proxyUrl must not contain whitespace or control characters",
         ));
@@ -445,9 +442,9 @@ fn is_forbidden_signin_host(host: &str) -> bool {
     if labels.iter().all(|lbl| {
         !lbl.is_empty()
             && (lbl.bytes().all(|b| b.is_ascii_digit())
-                || lbl
-                    .strip_prefix("0x")
-                    .is_some_and(|hex_part| !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())))
+                || lbl.strip_prefix("0x").is_some_and(|hex_part| {
+                    !hex_part.is_empty() && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+                }))
     }) {
         return true;
     }
@@ -837,7 +834,11 @@ fn is_executable_file_for_platform(path: &Path, windows: bool) -> bool {
     }
 }
 
-fn find_env_var<'a>(source_env: &'a [(String, String)], wanted: &str, windows: bool) -> Option<&'a str> {
+fn find_env_var<'a>(
+    source_env: &'a [(String, String)],
+    wanted: &str,
+    windows: bool,
+) -> Option<&'a str> {
     source_env
         .iter()
         .rev()
@@ -860,7 +861,13 @@ fn resolve_on_path_in(
     let path_env = find_env_var(source_env, "PATH", windows).unwrap_or("");
     let mut dirs: Vec<PathBuf> = path_env
         .split(path_sep)
-        .map(|s| if windows { s.trim().trim_matches('"') } else { s })
+        .map(|s| {
+            if windows {
+                s.trim().trim_matches('"')
+            } else {
+                s
+            }
+        })
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .collect();
@@ -1150,7 +1157,11 @@ struct CaptureProcessGuard {
 
 impl CaptureProcessGuard {
     fn disarm(&mut self) -> (Option<tokio::process::Child>, Option<u32>, Option<PathBuf>) {
-        (self.child.take(), self.child_pid.take(), self.shim_dir.take())
+        (
+            self.child.take(),
+            self.child_pid.take(),
+            self.shim_dir.take(),
+        )
     }
 }
 
@@ -1304,7 +1315,9 @@ impl AccountLoginManager {
                 let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 guard
                     .values()
-                    .filter(|s| s.lifecycle == LoginLifecycle::Pending && s.account_id == *target_id)
+                    .filter(|s| {
+                        s.lifecycle == LoginLifecycle::Pending && s.account_id == *target_id
+                    })
                     .map(|s| s.login_id.clone())
                     .collect()
             };
@@ -1397,7 +1410,8 @@ impl AccountLoginManager {
             Ok(id) => id,
             Err(err) => {
                 if prepared.created {
-                    let _ = abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
+                    let _ =
+                        abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
                 }
                 return Err(err);
             }
@@ -1513,7 +1527,8 @@ impl AccountLoginManager {
             }
             Err(err) => {
                 if prepared.created {
-                    let _ = abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
+                    let _ =
+                        abort_pending_login_via_provider(nexus_home, &prepared.account_id).await;
                 }
                 Err(err)
             }
@@ -2844,8 +2859,10 @@ mod tests {
         let fragment_only_url = "https://claude.ai/oauth/authorize?code=true#redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback";
         let local_plus_foreign_encoded_key = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A54321%2Fcallback&redirect%5Furi=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback";
         let valid_encoded_key = "https://claude.ai/oauth/authorize?code=true&redirect%5Furi=http%3A%2F%2Flocalhost%3A54321%2Fcallback";
-        let portless_localhost = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcallback";
-        let port_zero_localhost = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A0%2Fcallback";
+        let portless_localhost =
+            "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%2Fcallback";
+        let port_zero_localhost =
+            "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A0%2Fcallback";
         let non_standard_loopback = "https://claude.ai/oauth/authorize?redirect_uri=http%3A%2F%2F127.0.0.2%3A54321%2Fcallback";
         assert_eq!(
             extract_safe_sign_in_url_for_harness(fragment_only_url, LoginHarness::Claude),
@@ -2905,10 +2922,7 @@ mod tests {
         let claude_cmd = path_bin.join("claude.cmd");
         fs::write(&claude_cmd, "@echo off\r\n").expect("write claude.cmd");
 
-        let env_path_only = vec![(
-            "PATH".to_string(),
-            path_bin.to_string_lossy().into_owned(),
-        )];
+        let env_path_only = vec![("PATH".to_string(), path_bin.to_string_lossy().into_owned())];
         assert_eq!(
             resolve_harness_binary_in(LoginHarness::Claude, &env_path_only, true),
             Some(claude_cmd.clone())
@@ -3048,8 +3062,7 @@ mod tests {
             other => panic!("expected CaptureFailure::Error, got {:?}", other.is_ok()),
         };
         assert!(
-            err.message.contains("local callback address")
-                && err.message.contains("paste-code"),
+            err.message.contains("local callback address") && err.message.contains("paste-code"),
             "unexpected error message: {}",
             err.message
         );

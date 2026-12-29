@@ -233,7 +233,11 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
         ),
     )
     .await;
-    assert!(created.error.is_none(), "jobs.create failed: {:?}", created.error);
+    assert!(
+        created.error.is_none(),
+        "jobs.create failed: {:?}",
+        created.error
+    );
     let job_id = created.result.as_ref().unwrap()["result"]["job"]["id"]
         .as_str()
         .expect("id in jobs.create response")
@@ -265,7 +269,11 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
         json!({}),
     )
     .await;
-    assert!(listed.error.is_none(), "jobs.list failed: {:?}", listed.error);
+    assert!(
+        listed.error.is_none(),
+        "jobs.list failed: {:?}",
+        listed.error
+    );
     assert_eq!(listed.result.unwrap()["jobs"].as_array().unwrap().len(), 1);
 
     let got = send_ipc_query(
@@ -366,7 +374,11 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
         ),
     )
     .await;
-    assert!(paused.error.is_none(), "jobs.pause failed: {:?}", paused.error);
+    assert!(
+        paused.error.is_none(),
+        "jobs.pause failed: {:?}",
+        paused.error
+    );
 
     let resumed = send_ipc_query(
         &sock,
@@ -383,7 +395,11 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
         ),
     )
     .await;
-    assert!(resumed.error.is_none(), "jobs.resume failed: {:?}", resumed.error);
+    assert!(
+        resumed.error.is_none(),
+        "jobs.resume failed: {:?}",
+        resumed.error
+    );
 
     let deleted = send_ipc_query(
         &sock,
@@ -400,7 +416,11 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
         ),
     )
     .await;
-    assert!(deleted.error.is_none(), "jobs.delete failed: {:?}", deleted.error);
+    assert!(
+        deleted.error.is_none(),
+        "jobs.delete failed: {:?}",
+        deleted.error
+    );
 
     let listed_after = send_ipc_query(
         &sock,
@@ -411,7 +431,10 @@ async fn jobs_live_commands_enforce_operator_proof_and_roundtrip_crud() {
     )
     .await;
     assert_eq!(
-        listed_after.result.unwrap()["jobs"].as_array().unwrap().len(),
+        listed_after.result.unwrap()["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
         0
     );
 }

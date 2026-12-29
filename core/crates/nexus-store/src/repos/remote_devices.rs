@@ -247,8 +247,10 @@ impl Store {
         let resources_json = get_text(&row, 6)?;
         let scopes: Vec<String> = serde_json::from_str(&scopes_json)
             .map_err(|e| NexusError::Store(format!("corrupt remote_devices.scopes_json: {e}")))?;
-        let resources: RemoteDeviceResources = serde_json::from_str(&resources_json)
-            .map_err(|e| NexusError::Store(format!("corrupt remote_devices.resources_json: {e}")))?;
+        let resources: RemoteDeviceResources =
+            serde_json::from_str(&resources_json).map_err(|e| {
+                NexusError::Store(format!("corrupt remote_devices.resources_json: {e}"))
+            })?;
         Ok(Some(RemoteDeviceRow {
             device_id: get_text(&row, 0)?,
             label: get_text(&row, 1)?,

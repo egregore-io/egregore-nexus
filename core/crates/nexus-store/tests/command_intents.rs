@@ -2016,7 +2016,8 @@ async fn harness_prompt_agent_id_targets_the_active_runtime_not_a_newer_stale_se
         )
         .await
         .unwrap();
-    insert_durable_agent_with_active_runtime(&store, "a_alpha", "current-alpha", "s_alpha_active").await;
+    insert_durable_agent_with_active_runtime(&store, "a_alpha", "current-alpha", "s_alpha_active")
+        .await;
     let repo = CommandIntents::new(&store);
     let mut prompt = prompt_pending("cmd_active_alpha", "stale-name", 1);
     prompt.project = "caller-metadata".into();
@@ -2630,7 +2631,8 @@ async fn reap_terminal_subscription_next_is_bounded_indexed_and_preserves_active
             plan.push(row.get::<String>(3).unwrap());
         }
         assert!(
-            plan.iter().any(|d| d.contains("idx_command_intents_kind_completed_terminal")),
+            plan.iter()
+                .any(|d| d.contains("idx_command_intents_kind_completed_terminal")),
             "expected idx_command_intents_kind_completed_terminal in plan {plan:?}"
         );
         assert!(

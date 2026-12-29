@@ -38,7 +38,12 @@ async fn spawn_daemon_ipc_with_boot_epoch(
     daemon_ipc::spawn_daemon_ipc(state, boot_epoch.to_string(), home).expect("spawn daemon ipc")
 }
 
-fn peer_caller(access: &str, link_namespace: &str, link_label: &str, sender: &str) -> DaemonIpcCaller {
+fn peer_caller(
+    access: &str,
+    link_namespace: &str,
+    link_label: &str,
+    sender: &str,
+) -> DaemonIpcCaller {
     let identity = format!("peer:{link_namespace}:{sender}");
     DaemonIpcCaller {
         name: Some(format!("{sender}@{link_label}")),
@@ -177,7 +182,10 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_acp_queries() 
     // the daemon only validates boot-token IPC + structural caller attribution.
     let device = device_caller("dev_phone_1", "dvs_session_1");
 
-    for (label, caller) in [("owner_peer", owner.clone()), ("gateway_device", device.clone())] {
+    for (label, caller) in [
+        ("owner_peer", owner.clone()),
+        ("gateway_device", device.clone()),
+    ] {
         let state_res = call_query(
             home.path(),
             caller.clone(),

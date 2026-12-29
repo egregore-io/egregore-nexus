@@ -251,12 +251,14 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
             .opaque_handle,
         None
     );
-    assert!(state
-        .plugin_runtime
-        .dispatch_proxy_request(json!({}))
-        .await
-        .unwrap()
-        .allow);
+    assert!(
+        state
+            .plugin_runtime
+            .dispatch_proxy_request(json!({}))
+            .await
+            .unwrap()
+            .allow
+    );
     assert_eq!(
         state
             .plugin_runtime
@@ -380,9 +382,16 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         provider_protocol: None,
     };
     let pkg_a = build_plugin_pkg(dir.path(), "pkg-ref-a", manifest_a, REFERENCE_PLUGIN_PY);
-    add_plugin(&nexus_home, pkg_a.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
+    add_plugin(
+        &nexus_home,
+        pkg_a.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
     state
         .plugin_manager
         .enable_plugin("ref-a", true, &nexus_bin)
@@ -422,9 +431,16 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         provider_protocol: None,
     };
     let pkg_b = build_plugin_pkg(dir.path(), "pkg-ref-b", manifest_b, REFERENCE_PLUGIN_PY);
-    add_plugin(&nexus_home, pkg_b.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
+    add_plugin(
+        &nexus_home,
+        pkg_b.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
     state
         .plugin_manager
         .enable_plugin("ref-b", true, &nexus_bin)
@@ -463,7 +479,10 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         .plugin_runtime
         .dispatch_session_credentials(json!({ "crash": true }))
         .await;
-    assert!(creds_fail.is_err(), "fail-closed session.credentials must abort on plugin crash");
+    assert!(
+        creds_fail.is_err(),
+        "fail-closed session.credentials must abort on plugin crash"
+    );
 
     // Proxy allow + explicit deny short-circuit
     let proxy_ok = state
@@ -519,7 +538,11 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
     let list_agent_direct = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
-        ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
+        ipc_query(
+            "plugin.mcp.list_tools",
+            json!({}),
+            Some(agent_caller("a_agent1")),
+        ),
     )
     .await;
     assert_eq!(list_agent_direct.error.unwrap().code, codes::FORBIDDEN);
@@ -560,7 +583,10 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         ),
     )
     .await;
-    let tools = list_granted.result.unwrap()["tools"].as_array().unwrap().clone();
+    let tools = list_granted.result.unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["name"], json!("demo__echo"));
     assert_eq!(tools[0]["pluginId"], json!("ref-a"));
@@ -657,7 +683,10 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         .plugin_runtime
         .dispatch_proxy_request(json!({ "hang": true }))
         .await;
-    assert!(hang_res.is_err(), "hung fail-closed proxy.request must time out and error");
+    assert!(
+        hang_res.is_err(),
+        "hung fail-closed proxy.request must time out and error"
+    );
     assert!(
         hang_start.elapsed().as_millis() < 1500,
         "hung plugin must be killed promptly at timeout ceiling, took {} ms",
@@ -706,7 +735,10 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
             let _ = eng_flood
                 .plugin_execute(
                     &tok_flood,
-                    SqlStatement::new("INSERT INTO refa_spam VALUES (?)", vec![SqlParam::Integer(i)]),
+                    SqlStatement::new(
+                        "INSERT INTO refa_spam VALUES (?)",
+                        vec![SqlParam::Integer(i)],
+                    ),
                 )
                 .await;
         }
@@ -721,7 +753,11 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
                     "INSERT OR REPLACE INTO reply_contexts
                      (recipient_key, recipient_session, scope, from_name, message_id, updated_at)
                      VALUES (?1, 's_1', 'dm', 'op', ?2, ?3)",
-                    (format!("rk_s4_{i}"), format!("m_s4_{i}"), 1_700_000_000_000i64 + i),
+                    (
+                        format!("rk_s4_{i}"),
+                        format!("m_s4_{i}"),
+                        1_700_000_000_000i64 + i,
+                    ),
                 )
                 .await
                 .unwrap();

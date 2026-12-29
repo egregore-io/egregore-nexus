@@ -342,8 +342,8 @@ pub fn parse_roster_snapshot(result: &Value) -> Option<RosterSnapshot> {
             .get("backgroundTasks")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let actively_working =
-            !waiting && (presence == "busy" || presence == "working" || turn_active || bg_tasks > 0);
+        let actively_working = !waiting
+            && (presence == "busy" || presence == "working" || turn_active || bg_tasks > 0);
         if actively_working {
             working_agents.push(WorkingAgent {
                 agent_id,
@@ -797,7 +797,12 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            vec!["Open Lens", "Nexus is not running", "Start Nexus", "Show the logs"]
+            vec![
+                "Open Lens",
+                "Nexus is not running",
+                "Start Nexus",
+                "Show the logs"
+            ]
         );
     }
 
@@ -838,7 +843,10 @@ mod tests {
         // Unknown activity never quits silently
         snap.quit_when_done = false;
         snap.activity_known = false;
-        assert!(matches!(evaluate_quit_request(&snap), QuitDecision::Prompt(_)));
+        assert!(matches!(
+            evaluate_quit_request(&snap),
+            QuitDecision::Prompt(_)
+        ));
     }
 
     #[test]

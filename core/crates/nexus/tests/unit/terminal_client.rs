@@ -4,9 +4,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{
-    send_terminal_input, write_raw_mode_enter, write_raw_mode_exit, PolledResize,
-};
+use super::{send_terminal_input, write_raw_mode_enter, write_raw_mode_exit, PolledResize};
 use crate::cli::commands::terminal_viewport::{
     render_clipped_viewport, FocusSequenceFilter, InputActivityClassifier, LocalResizeAction,
     TerminalViewportState, RAW_MODE_ENTER_SEQ, RAW_MODE_EXIT_SEQ,
@@ -223,7 +221,9 @@ fn clipped_viewport_clips_wide_chars_at_right_edge_and_preserves_rightmost_col()
 #[test]
 fn clipped_viewport_round_trips_colors_and_text_attributes() {
     let mut pty = vt100::Parser::new(3, 20, 0);
-    pty.process(b"\x1b[1;1H\x1b[1;3;4;7;31;48;5;208mSTYLED\x1b[0m \x1b[38;2;12;34;56;48;2;90;80;70mRGB");
+    pty.process(
+        b"\x1b[1;1H\x1b[1;3;4;7;31;48;5;208mSTYLED\x1b[0m \x1b[38;2;12;34;56;48;2;90;80;70mRGB",
+    );
 
     let rendered = render_clipped_viewport(pty.screen(), 20, 3);
     let mut local = vt100::Parser::new(3, 20, 0);
@@ -500,9 +500,14 @@ async fn review_equal_size_passive_query_replies_forward_unchanged_without_recla
     let key = focus_filter.feed(b"\x1b[A");
     let has_human = classifier.classify_chunk(&key.forward_bytes);
     assert!(has_human);
-    send_terminal_input(&mut client_write, &mut viewport, key.forward_bytes, has_human)
-        .await
-        .unwrap();
+    send_terminal_input(
+        &mut client_write,
+        &mut viewport,
+        key.forward_bytes,
+        has_human,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         read_terminal_frame(&mut daemon_read).await.unwrap(),
         TerminalFrame::Resize { cols: 90, rows: 35 }
@@ -519,9 +524,14 @@ async fn review_equal_size_passive_query_replies_forward_unchanged_without_recla
     let mixed = focus_filter.feed(b"\x1b[0nx");
     let has_human = classifier.classify_chunk(&mixed.forward_bytes);
     assert!(has_human);
-    send_terminal_input(&mut client_write, &mut viewport, mixed.forward_bytes, has_human)
-        .await
-        .unwrap();
+    send_terminal_input(
+        &mut client_write,
+        &mut viewport,
+        mixed.forward_bytes,
+        has_human,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         read_terminal_frame(&mut daemon_read).await.unwrap(),
         TerminalFrame::Resize { cols: 90, rows: 35 }

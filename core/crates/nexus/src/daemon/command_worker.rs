@@ -228,7 +228,9 @@ enum PromptAttemptOutcome {
     Completed(Value),
     AcceptedByTransport(Value),
     Interrupted,
-    BusyDeferred { setup_hold: bool },
+    BusyDeferred {
+        setup_hold: bool,
+    },
     BootWaitDeferred {
         session_id: SessionId,
         deadline: std::time::Instant,
@@ -402,11 +404,7 @@ fn route_request_for_prompt_attempt_boxed<'a>(
     provenance: nexus_contracts::VerifiedMessageProvenance,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
     Box::pin(routing::route_request_with_provenance(
-        state,
-        caller,
-        request,
-        attempt,
-        provenance,
+        state, caller, request, attempt, provenance,
     ))
 }
 
@@ -1125,9 +1123,8 @@ async fn claim_next_harness_prompt(
 }
 
 async fn reconcile_prompt_steer_dlq(state: &AppState) {
-    let ttl_ms =
-        crate::daemon::retention_policy::OperationalRetentionPolicy::from_state(state)
-            .prompt_steer_dlq_ttl_ms;
+    let ttl_ms = crate::daemon::retention_policy::OperationalRetentionPolicy::from_state(state)
+        .prompt_steer_dlq_ttl_ms;
     if let Err(error) = CommandIntents::new(&state.store)
         .dead_letter_undeliverable_prompt_steers(now(), ttl_ms)
         .await
@@ -1403,7 +1400,9 @@ async fn complete_claimed_row_with_fence(
                 if !already_activated {
                     state.hold_boot_wait_prompt(session_id.0.clone(), deadline, ready_epoch);
                 }
-                let deferred = repo.defer_prompt_claim_known_not_accepted(&row, now()).await?;
+                let deferred = repo
+                    .defer_prompt_claim_known_not_accepted(&row, now())
+                    .await?;
                 drop(defer_guard);
                 if already_activated {
                     state.store.notify_command_intent_inserted();
@@ -1696,7 +1695,9 @@ async fn execute_rpc(
     let daemon_provenance = params
         .as_object_mut()
         .and_then(|obj| obj.remove(super::daemon_ipc::DAEMON_PROVENANCE_PARAM_KEY))
-        .and_then(|val| serde_json::from_value::<nexus_contracts::VerifiedMessageProvenance>(val).ok())
+        .and_then(|val| {
+            serde_json::from_value::<nexus_contracts::VerifiedMessageProvenance>(val).ok()
+        })
         .unwrap_or_default();
     promote_message_post_idempotency_key(&row, &mut params);
     let action_code = nexus_contracts::NonMessageActionCode::from_command_kind(row.kind.as_str());
@@ -1798,22 +1799,23 @@ async fn execute_rpc(
             Err(err) => {
                 if let Some(ref agent_id) = explicit_agent_id {
                     let now = super::jobs::now_ms();
-                    let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
-                        &state.store,
-                    )
-                    .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
-                        source: &notify_source,
-                        agent_id,
-                        kind: notify_kind_label,
-                        from_outside: true,
-                        title: None,
-                        summary: None,
-                        proven_sender,
-                        text: &body_text,
-                        reason: &err.message,
-                        now_ms: now,
-                    })
-                    .await;
+                    let _ =
+                        nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                            .record_failure(
+                                nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                                    source: &notify_source,
+                                    agent_id,
+                                    kind: notify_kind_label,
+                                    from_outside: true,
+                                    title: None,
+                                    summary: None,
+                                    proven_sender,
+                                    text: &body_text,
+                                    reason: &err.message,
+                                    now_ms: now,
+                                },
+                            )
+                            .await;
                     state
                         .core_events
                         .publish_jobs_updated(agent_id, &notify_source, "failed", now);
@@ -1827,22 +1829,21 @@ async fn execute_rpc(
             .await?
             .map(|id| id.0);
         if let Some(ref agent_id) = notify_agent_id {
-            let muted = match nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
-                &state.store,
-            )
-            .is_muted(&notify_source, agent_id)
-            .await
-            {
-                Ok(muted) => muted,
-                Err(e) => {
-                    let _ = state.bus.discard_prepared(caller, prepared).await;
-                    return Err(ContractError {
-                        code: codes::INTERNAL_ERROR,
-                        message: format!("failed to read mute state: {e}"),
+            let muted =
+                match nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                    .is_muted(&notify_source, agent_id)
+                    .await
+                {
+                    Ok(muted) => muted,
+                    Err(e) => {
+                        let _ = state.bus.discard_prepared(caller, prepared).await;
+                        return Err(ContractError {
+                            code: codes::INTERNAL_ERROR,
+                            message: format!("failed to read mute state: {e}"),
+                        }
+                        .into());
                     }
-                    .into());
-                }
-            };
+                };
             if muted {
                 let _ = state.bus.discard_prepared(caller, prepared).await;
                 return Ok(serde_json::json!({
@@ -1861,22 +1862,23 @@ async fn execute_rpc(
             Err(err) => {
                 if let Some(ref agent_id) = notify_agent_id {
                     let now = super::jobs::now_ms();
-                    let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
-                        &state.store,
-                    )
-                    .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
-                        source: &notify_source,
-                        agent_id,
-                        kind: notify_kind_label,
-                        from_outside: true,
-                        title: None,
-                        summary: None,
-                        proven_sender,
-                        text: &body_text,
-                        reason: &err.message,
-                        now_ms: now,
-                    })
-                    .await;
+                    let _ =
+                        nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                            .record_failure(
+                                nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                                    source: &notify_source,
+                                    agent_id,
+                                    kind: notify_kind_label,
+                                    from_outside: true,
+                                    title: None,
+                                    summary: None,
+                                    proven_sender,
+                                    text: &body_text,
+                                    reason: &err.message,
+                                    now_ms: now,
+                                },
+                            )
+                            .await;
                     state
                         .core_events
                         .publish_jobs_updated(agent_id, &notify_source, "failed", now);
@@ -1886,21 +1888,20 @@ async fn execute_rpc(
         };
         if let Some(ref agent_id) = notify_agent_id {
             let now = super::jobs::now_ms();
-            let _ =
-                nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
-                    .record_delivery(nexus_store::repos::job_receiver_prefs::RecordJobDelivery {
-                        source: &notify_source,
-                        agent_id,
-                        kind: notify_kind_label,
-                        from_outside: true,
-                        title: None,
-                        summary: None,
-                        proven_sender,
-                        message_id: Some(&response.message_id.0),
-                        text: &body_text,
-                        now_ms: now,
-                    })
-                    .await;
+            let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                .record_delivery(nexus_store::repos::job_receiver_prefs::RecordJobDelivery {
+                    source: &notify_source,
+                    agent_id,
+                    kind: notify_kind_label,
+                    from_outside: true,
+                    title: None,
+                    summary: None,
+                    proven_sender,
+                    message_id: Some(&response.message_id.0),
+                    text: &body_text,
+                    now_ms: now,
+                })
+                .await;
             state
                 .core_events
                 .publish_jobs_updated(agent_id, &notify_source, "delivered", now);

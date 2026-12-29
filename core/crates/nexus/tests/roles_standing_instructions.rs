@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use nexus_agent::adapter::hermes::skill::prepare_hermes_acp_managed_overlay_with_launch_config;
 use nexus_agent::adapter::opencode::harness::OpenCodeAdapter;
 use nexus_agent::LaunchCtx;
-use nexus_common::{McpHubLaunchConfig, save_launch_config_snapshot};
+use nexus_common::{save_launch_config_snapshot, McpHubLaunchConfig};
 use nexus_contracts::{
     LaunchConfig, LaunchMcpServerSpec, LaunchSkillSpec, LaunchStandingInstructions, SessionId,
     LAUNCH_CONFIG_VERSION, MAX_LAUNCH_INSTRUCTIONS_BYTES,
@@ -114,9 +114,8 @@ fn claude_headed_and_acp_deliver_standing_instructions_without_clobbering() {
         ..Default::default()
     };
     let adapter = ClaudeAdapter::new(ctx.clone());
-    let sp = &adapter
-        .session_meta()
-        .expect("session_meta")["claudeCode"]["options"]["systemPrompt"];
+    let sp =
+        &adapter.session_meta().expect("session_meta")["claudeCode"]["options"]["systemPrompt"];
     assert_eq!(sp["type"], "preset");
     assert_eq!(sp["preset"], "claude_code");
     assert!(sp["append"]
@@ -140,9 +139,8 @@ fn claude_headed_and_acp_deliver_standing_instructions_without_clobbering() {
     );
     ctx.session_meta = Some(meta);
     let adapter2 = ClaudeAdapter::new(ctx);
-    let appended = adapter2
-        .session_meta()
-        .expect("session_meta")["claudeCode"]["options"]["systemPrompt"]["append"]
+    let appended = adapter2.session_meta().expect("session_meta")["claudeCode"]["options"]
+        ["systemPrompt"]["append"]
         .as_str()
         .unwrap();
     assert!(appended.contains("Caller custom note"));
@@ -178,7 +176,10 @@ fn codex_headed_and_acp_concatenate_developer_instructions() {
         .developer_instructions
         .as_deref()
         .expect("developerInstructions present");
-    assert!(dev.contains("vector"), "identity instructions must be preserved: {dev}");
+    assert!(
+        dev.contains("vector"),
+        "identity instructions must be preserved: {dev}"
+    );
     assert!(
         dev.contains("Always run RCA before modifying code."),
         "standing instructions must be appended: {dev}"
@@ -279,7 +280,10 @@ fn opencode_acp_appends_standing_instructions_file_additively() {
     let ctx = LaunchCtx {
         cwd: Some(cwd.to_string_lossy().into_owned()),
         env: vec![
-            ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+            (
+                "NEXUS_HOME".into(),
+                nexus_home.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SESSION_ID".into(), "s_oc_roles_1".into()),
             (
                 "OPENCODE_CONFIG_CONTENT".into(),
@@ -327,7 +331,8 @@ fn hermes_headed_and_acp_deliver_standing_instructions_skills_and_mcp_without_mu
     std::fs::create_dir_all(&nexus_home).unwrap();
     std::fs::create_dir_all(&existing_managed).unwrap();
 
-    let orig_user_yaml = "agent:\n  max_turns: 40\nmodel:\n  provider: anthropic\n  default: claude-sonnet-4-6\n";
+    let orig_user_yaml =
+        "agent:\n  max_turns: 40\nmodel:\n  provider: anthropic\n  default: claude-sonnet-4-6\n";
     std::fs::write(source_home.join("config.yaml"), orig_user_yaml).unwrap();
     std::fs::write(
         existing_managed.join("config.yaml"),
@@ -388,9 +393,15 @@ fn hermes_headed_and_acp_deliver_standing_instructions_skills_and_mcp_without_mu
     let ctx = LaunchCtx {
         cwd: Some(cwd.to_string_lossy().into_owned()),
         env: vec![
-            ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+            (
+                "NEXUS_HOME".into(),
+                nexus_home.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SESSION_ID".into(), "s_hermes_acp_1".into()),
-            ("HERMES_HOME".into(), source_home.to_string_lossy().into_owned()),
+            (
+                "HERMES_HOME".into(),
+                source_home.to_string_lossy().into_owned(),
+            ),
             (
                 "HERMES_MANAGED_DIR".into(),
                 existing_managed.to_string_lossy().into_owned(),
@@ -433,11 +444,7 @@ fn proxy_control_attaches_boot_loaded_standing_instructions_from_snapshot() {
     let mut payload = serde_json::json!({
         "binding": { "bindingId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
     });
-    nexus::daemon::proxy_control::insert_standing_instructions(
-        &mut payload,
-        dir.path(),
-        &sid.0,
-    );
+    nexus::daemon::proxy_control::insert_standing_instructions(&mut payload, dir.path(), &sid.0);
     assert_eq!(payload["standingInstructions"]["roleId"], "builder");
     assert_eq!(payload["standingInstructions"]["projectId"], "proj_nexus");
     assert_eq!(payload["standingInstructions"]["versionTag"], "team-v1");

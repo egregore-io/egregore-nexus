@@ -5,7 +5,8 @@ use nexus_common::NexusError;
 use nexus_contracts::ids::ThreadId;
 use nexus_contracts::ports::Caller;
 use nexus_contracts::{
-    LocalIdentityList, LocalIdentityListRequest, LocalNameMatch, LocalNameMatches, NameKind, ResolveRequest, ResolveSubject,
+    LocalIdentityList, LocalIdentityListRequest, LocalNameMatch, LocalNameMatches, NameKind,
+    ResolveRequest, ResolveSubject,
 };
 use nexus_store::repos::{
     AgentGroups, AgentRuntimes, Agents, SessionBindingStatus, SessionBindings, Threads, Topics,
@@ -68,15 +69,29 @@ pub async fn list(
         }
     }
     if wanted(NameKind::Thread) {
-        identities.extend(Threads::new(store).list().await?.into_iter().map(thread_match));
+        identities.extend(
+            Threads::new(store)
+                .list()
+                .await?
+                .into_iter()
+                .map(thread_match),
+        );
     }
     if wanted(NameKind::Group) {
         let names = AgentGroups::new(store).list_any_project().await?;
-        identities.extend(names.iter().map(|name| named_by_itself(NameKind::Group, name)));
+        identities.extend(
+            names
+                .iter()
+                .map(|name| named_by_itself(NameKind::Group, name)),
+        );
     }
     if wanted(NameKind::Topic) {
         let names = Topics::new(store).list_all().await?;
-        identities.extend(names.iter().map(|name| named_by_itself(NameKind::Topic, name)));
+        identities.extend(
+            names
+                .iter()
+                .map(|name| named_by_itself(NameKind::Topic, name)),
+        );
     }
     Ok(LocalIdentityList { identities })
 }
@@ -89,7 +104,8 @@ fn require_visible_directory(caller: &Caller) -> Result<(), NexusError> {
         Some("device" | "peer" | "peer:owner" | "guest")
     ) {
         return Err(NexusError::Forbidden(
-            "the identity directory is not available to paired devices, linked computers or guests".into(),
+            "the identity directory is not available to paired devices, linked computers or guests"
+                .into(),
         ));
     }
     Ok(())
@@ -126,7 +142,9 @@ async fn caller_identity(store: &Store, caller: &Caller) -> Result<AgentRow, Nex
 }
 
 fn check_length(value: &str) -> Result<(), NexusError> {
-    if value.trim().is_empty() || value.len() > MAX_NAME_BYTES || value.chars().any(char::is_control)
+    if value.trim().is_empty()
+        || value.len() > MAX_NAME_BYTES
+        || value.chars().any(char::is_control)
     {
         return Err(NexusError::Invalid(format!(
             "a name or ID must be 1 to {MAX_NAME_BYTES} bytes without control characters"

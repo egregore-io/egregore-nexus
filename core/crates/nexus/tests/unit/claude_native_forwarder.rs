@@ -64,8 +64,7 @@ fn claude_lifecycle_stats_select_archive_event() {
 
 // T-937: metadata from the real native interruption recorded 66 ms after the Stop request.
 // Identifiers and input/output bodies are minimized; only native relationships/time survive.
-const NATIVE_INTERRUPTION: &str =
-    include_str!("../fixtures/claude-interruption-minimized.jsonl");
+const NATIVE_INTERRUPTION: &str = include_str!("../fixtures/claude-interruption-minimized.jsonl");
 
 struct Modelcapture {
     profile: nexus_contracts::model_report::ModelProfileIdentity,
@@ -296,14 +295,23 @@ fn stop_snapshot_cannot_settle_after_new_native_input_before_its_hook() {
     ];
     write_rows(&path, &rows);
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
-    assert!(owner.has_open_turn(), "the predecessor's submit hook is still the latest hook");
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
+    assert!(
+        owner.has_open_turn(),
+        "the predecessor's submit hook is still the latest hook"
+    );
 
     assert!(
         !owner.close_interrupted_open_turn_returned_to_composer(&stop),
         "a prior Stop snapshot cannot publish idle across a newer native input"
     );
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 }
 
 #[test]
@@ -317,20 +325,32 @@ fn stop_snapshot_cannot_settle_after_distinct_input_in_the_same_millisecond() {
     poll_case(&owner, &path);
     let stop = owner.open_turn_snapshot_for_stop().unwrap();
 
-    write_rows(&path, &[json!({
-        "type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
-        "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":old["timestamp"],
-        "message":{"role":"user", "content":"a distinct queued prompt"}
-    })]);
+    write_rows(
+        &path,
+        &[json!({
+            "type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+            "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":old["timestamp"],
+            "message":{"role":"user", "content":"a distinct queued prompt"}
+        })],
+    );
     poll_case(&owner, &path);
-    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert!(
+        owner.has_open_turn(),
+        "the new submit hook has not arrived yet"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 
     assert!(
         !owner.close_interrupted_open_turn_returned_to_composer(&stop),
         "a distinct native input invalidates the prior Stop even at the same timestamp"
     );
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 }
 
 #[test]
@@ -339,15 +359,24 @@ fn stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot() {
     let path = dir.path().join("native.jsonl");
     std::fs::write(&path, "").unwrap();
     let owner = owner_case(&path);
-    write_rows(&path, &[
-        native_rows()[0].clone(),
-        json!({"type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+    write_rows(
+        &path,
+        &[
+            native_rows()[0].clone(),
+            json!({"type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
             "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":"2026-12-03T02:30:12.813Z",
             "message":{"role":"user", "content":"a distinct queued prompt"}}),
-    ]);
+        ],
+    );
     poll_case(&owner, &path);
-    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert!(
+        owner.has_open_turn(),
+        "the new submit hook has not arrived yet"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 
     if let Some(stop) = owner.open_turn_snapshot_for_stop() {
         assert!(
@@ -355,7 +384,10 @@ fn stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot() {
             "a new Stop snapshot cannot prove idle for a stale hook when native input is ahead"
         );
     }
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 }
 
 #[test]
@@ -368,12 +400,18 @@ fn stop_can_settle_after_first_native_root_for_the_same_open_prompt() {
 
     write_rows(&path, &native_rows()[..1]);
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::NativeOpen
+    );
     assert!(
         owner.close_interrupted_open_turn_returned_to_composer(&stop),
         "a delayed matching native root confirms the captured prompt, not a successor"
     );
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
 }
 
 #[test]
@@ -851,7 +889,11 @@ fn claude_21334_attachment_chain_and_tool_use_interrupt_closes_open_turn() {
 
 #[test]
 fn attachment_chain_rejects_stale_assistant_message_id_and_sidechain_links() {
-    for case in ["stale-earlier-msg", "sidechain-attachment", "backdated-interrupt"] {
+    for case in [
+        "stale-earlier-msg",
+        "sidechain-attachment",
+        "backdated-interrupt",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("native.jsonl");
         std::fs::write(&path, "").unwrap();
@@ -1123,7 +1165,10 @@ fn session_start_compact_clears_open_turn_while_startup_stays_fail_closed() {
         180,
     );
     owner.observe_hooks(&[manual], Some(180), true);
-    assert!(owner.has_open_turn(), "PreCompact alone does not end a turn");
+    assert!(
+        owner.has_open_turn(),
+        "PreCompact alone does not end a turn"
+    );
     let compact = nexus_harness_claude::native::transcript::parse_hook_record(
         &json!({
             "event": "SessionStart",
@@ -1152,9 +1197,8 @@ impl nexus_pty::TurnAcceptanceObserver for Noopobserver {
 #[tokio::test]
 async fn manual_hook_for_other_instructions_cannot_credit_queued_compact() {
     let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
-    let queued = owner.register_accepted_input(
-        "/compact keep the build output", Arc::new(Noopobserver),
-    );
+    let queued =
+        owner.register_accepted_input("/compact keep the build output", Arc::new(Noopobserver));
     let hook = nexus_harness_claude::native::transcript::parse_hook_record(
         &json!({
             "event": "PreCompact", "at": 5_000,
@@ -1186,14 +1230,20 @@ fn delayed_manual_compact_completion_cannot_clear_newer_native_input() {
     owner.observe_hooks(&[pre], Some(200), true);
 
     // The transcript reader observes the successor first, before its submit hook.
-    write_rows(&path, &[
-        native_rows()[0].clone(),
-        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+    write_rows(
+        &path,
+        &[
+            native_rows()[0].clone(),
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
             "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
             "message":{"role":"user","content":"new native prompt"}}),
-    ]);
+        ],
+    );
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 
     // The compact completion was written earlier than the successor input, but
     // reaches the turn tracker later because hooks and transcript have separate readers.
@@ -1233,8 +1283,7 @@ async fn auto_compaction_does_not_credit_pending_manual_compact() {
 fn delayed_manual_compact_completion_cannot_clear_newer_submit_hook() {
     let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
     let mut observe = |offset, payload| {
-        let hook =
-            nexus_harness_claude::native::transcript::parse_hook_record(&payload, offset);
+        let hook = nexus_harness_claude::native::transcript::parse_hook_record(&payload, offset);
         owner.observe_hooks(&[hook], Some(offset), true);
     };
     observe(
@@ -1289,8 +1338,10 @@ fn in_turn_auto_compaction_does_not_end_the_foreground_prompt() {
         let hook = nexus_harness_claude::native::transcript::parse_hook_record(payload, offset);
         owner.observe_hooks(&[hook], Some(offset), true);
         assert_eq!(
-            owner.has_open_turn(), i < 3,
-            "automatic compaction's context replacement is not the foreground Stop (step {})", i
+            owner.has_open_turn(),
+            i < 3,
+            "automatic compaction's context replacement is not the foreground Stop (step {})",
+            i
         );
     }
 }
@@ -1350,10 +1401,12 @@ fn interruption_after_tool_result_on_fresh_inflight_api_call_closes_turn() {
     // Interruption parented to the childless tool_result Link with a fresh unseen API message_id.
     write_rows(
         &path,
-        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int1",
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int1",
             "parentUuid":"tr1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:11.000Z",
             "rowSource":"harness","interruptedMessageId":"msg_second_inflight",
-            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        ],
     );
     poll_case(&owner, &path);
     let obs = owner.observe_turn();
@@ -1378,7 +1431,10 @@ fn interruption_after_tool_result_on_fresh_inflight_api_call_closes_turn() {
     write_rows(&path2, &rows2);
     poll_case(&owner2, &path2);
     assert!(owner2.has_open_turn());
-    assert_ne!(owner2.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_ne!(
+        owner2.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
 }
 
 #[test]
@@ -1401,7 +1457,10 @@ fn interruption_on_first_api_call_before_first_assistant_row_closes_turn() {
         ],
     );
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
     assert!(!owner.has_open_turn());
 }
 
@@ -1432,12 +1491,17 @@ fn transcript_input_before_submit_hook_promotes_ancestry_for_stop() {
     // 1. Transcript Input arrives and is polled BEFORE UserPromptSubmit hook lands.
     write_rows(
         &path,
-        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-early",
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-early",
             "parentUuid":null,"promptId":"prompt-early","timestamp":"2026-12-03T02:30:10.000Z",
-            "message":{"role":"user","content":"hello"}})],
+            "message":{"role":"user","content":"hello"}}),
+        ],
     );
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
 
     // 2. UserPromptSubmit hook arrives 28 ms later and must promote pending_transcript_turn.
     owner.observe_hooks(
@@ -1445,7 +1509,10 @@ fn transcript_input_before_submit_hook_promotes_ancestry_for_stop() {
         Some(100),
         true,
     );
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::NativeOpen
+    );
 
     // 3. Assistant row + structured Interrupted row chain cleanly from the promoted root.
     write_rows(
@@ -1461,7 +1528,10 @@ fn transcript_input_before_submit_hook_promotes_ancestry_for_stop() {
         ],
     );
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
     assert!(!owner.has_open_turn());
 }
 
@@ -1497,7 +1567,10 @@ fn is_meta_user_row_with_same_prompt_id_does_not_exhaust_ancestry() {
     ];
     write_rows(&path, &rows);
     poll_case(&owner, &path);
-    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
     assert!(!owner.has_open_turn());
 }
 
@@ -1542,18 +1615,26 @@ fn pre_hook_duplicate_distinct_inputs_for_same_prompt_fail_closed() {
     );
     write_rows(
         &path,
-        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-dup",
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-dup",
             "parentUuid":"root-2","promptId":"prompt-dup","timestamp":"2026-12-03T02:30:11.000Z",
             "rowSource":"harness","interruptedMessageId":"msg_dup",
-            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        ],
     );
     poll_case(&owner, &path);
     assert!(owner.has_open_turn());
-    assert_ne!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
 }
 
 #[tokio::test]
 async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online() {
+    use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+    use crate::daemon::routing::route_request;
+    use crate::daemon::AppState;
     use async_trait::async_trait;
     use nexus_contracts::ports::StopMode;
     use nexus_contracts::{
@@ -1561,10 +1642,9 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         PortResult, Presence, RemoveRequest, RemoveResponse, SessionId, SpawnRequest,
         SpawnResponse, Tier, TurnObservation, WsEvent,
     };
-    use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
-    use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
-    use crate::daemon::routing::route_request;
-    use crate::daemon::AppState;
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+    };
 
     struct HeadedClaudeStopExec {
         completion: Arc<ClaudeTurnCompletion>,
@@ -1593,10 +1673,12 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 write_rows(
                     &path,
-                    &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-live",
+                    &[
+                        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-live",
                         "parentUuid":"meta-live","promptId":"prompt-live","timestamp":"2026-12-03T02:30:11.000Z",
                         "rowSource":"harness","interruptedMessageId":"msg_fresh_after_meta",
-                        "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+                        "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+                    ],
                 );
                 poll_case(&completion, &path);
             });
@@ -1629,9 +1711,11 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
     // (3) Stop interrupts a fresh in-flight API call right after a Link node.
     write_rows(
         &path,
-        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u-live",
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u-live",
             "parentUuid":null,"promptId":"prompt-live","timestamp":"2026-12-03T02:30:08.500Z",
-            "message":{"role":"user","content":"check status"}})],
+            "message":{"role":"user","content":"check status"}}),
+        ],
     );
     poll_case(&completion, &path);
     completion.observe_hooks(
@@ -1654,7 +1738,10 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         ],
     );
     poll_case(&completion, &path);
-    assert_eq!(completion.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert_eq!(
+        completion.observe_turn().state,
+        nexus_contracts::TurnState::NativeOpen
+    );
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -1687,8 +1774,14 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         })
         .await
         .unwrap();
-    Sessions::new(&store).set_agent_id(&sid, "a_t1781_pa").await.unwrap();
-    Sessions::new(&store).set_presence(&sid, Presence::Online).await.unwrap();
+    Sessions::new(&store)
+        .set_agent_id(&sid, "a_t1781_pa")
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_presence(&sid, Presence::Online)
+        .await
+        .unwrap();
     AgentRuntimes::new(&store)
         .create(NewAgentRuntime {
             runtime_id: sid.0.clone(),
@@ -1708,7 +1801,8 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         completion,
         transcript_path: path,
     });
-    let mut state = AppState::wire_with_turn_exec(store.clone(), &nexus_common::Config::default(), exec);
+    let mut state =
+        AppState::wire_with_turn_exec(store.clone(), &nexus_common::Config::default(), exec);
     state.ws = state.ws.with_gateway_stream(publisher);
     let mut ws_rx = state.ws.subscribe();
 
@@ -1721,7 +1815,13 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         })
         .await;
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("busy")
     );
 
@@ -1765,13 +1865,21 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
     {
         if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(30), ws_rx.recv()).await {
             if notif.method == "agent.update"
-                && notif.params.as_ref().and_then(|p| p.get("kind")).and_then(|v| v.as_str())
+                && notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|v| v.as_str())
                     == Some("turn_end")
             {
                 saw_turn_end = true;
             }
             if notif.method == "agent.status"
-                && notif.params.as_ref().and_then(|p| p.get("presence")).and_then(|v| v.as_str())
+                && notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("presence"))
+                    .and_then(|v| v.as_str())
                     == Some("online")
             {
                 saw_online = true;
@@ -1796,14 +1904,26 @@ async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online()
         }
     }
 
-    assert!(saw_turn_end, "headed Claude Stop must emit definite TurnEnd");
-    assert!(saw_online, "headed Claude Stop must flip Presence::Busy -> Online");
+    assert!(
+        saw_turn_end,
+        "headed Claude Stop must emit definite TurnEnd"
+    );
+    assert!(
+        saw_online,
+        "headed Claude Stop must flip Presence::Busy -> Online"
+    );
     assert!(
         saw_verified_idle_frame,
         "headed Claude Stop must push stamped VerifiedIdle TurnObservation to Gateway"
     );
     assert_eq!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .presence
+            .as_deref(),
         Some("online")
     );
 }
@@ -1827,7 +1947,12 @@ async fn self_started_turn_opens_on_main_tool_hook_and_stop_reaches_it() {
         owner.observe_hooks(&[record], Some(end.get()), true);
     };
 
-    see("UserPromptSubmit", "p1", 10_000, json!({"prompt": "start bg"}));
+    see(
+        "UserPromptSubmit",
+        "p1",
+        10_000,
+        json!({"prompt": "start bg"}),
+    );
     see("Stop", "p1", 11_000, json!({}));
     assert_eq!(owner.observe_turn().state, TurnState::VerifiedIdle);
 
@@ -1859,7 +1984,12 @@ async fn self_started_turn_ends_on_stop() {
         owner.observe_hooks(&[record], Some(end.get()), true);
     };
 
-    see("UserPromptSubmit", "p1", 10_000, json!({"prompt": "start bg"}));
+    see(
+        "UserPromptSubmit",
+        "p1",
+        10_000,
+        json!({"prompt": "start bg"}),
+    );
     see("Stop", "p1", 11_000, json!({}));
     see("PreToolUse", "p-self", 15_000, json!({"tool_name": "Bash"}));
     assert_eq!(owner.observe_turn().state, TurnState::NativeOpen);
@@ -2018,7 +2148,10 @@ fn self_started_turn_closes_on_tool_use_interrupted_transcript_row_without_stop_
     ];
     write_rows(&path, &rows);
     poll_case(&owner, &path);
-    assert!(owner.has_open_turn(), "backdated interruption must not close self-started turn");
+    assert!(
+        owner.has_open_turn(),
+        "backdated interruption must not close self-started turn"
+    );
 
     // Claude interrupts the running tool and writes `[Request interrupted by user for tool use]`
     // with NO Stop hook; timestamp is after the PreToolUse hook.
@@ -2081,7 +2214,8 @@ fn self_started_turn_closes_on_tool_use_interrupted_transcript_row_without_stop_
 }
 
 #[test]
-fn task_notification_self_started_turn_closes_on_tool_use_interruption_and_clears_background_task() {
+fn task_notification_self_started_turn_closes_on_tool_use_interruption_and_clears_background_task()
+{
     use nexus_contracts::{Presence, TurnOrigin, TurnState};
 
     struct ExactRootCapture {
@@ -2572,7 +2706,10 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
         let ws = WsSink::new(64, Some(store));
         ws.attach_core_events(hub.clone());
         let _sub = hub.subscribe(CoreEventFilter {
-            events: ["live.piece"].into_iter().map(str::to_string).collect::<HashSet<_>>(),
+            events: ["live.piece"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<HashSet<_>>(),
             sessions: None,
             agents: None,
         });
@@ -2597,15 +2734,25 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
             (val, rec)
         };
 
-        let emit_stop = |ws: &WsSink, session: &SessionId, owner: &ClaudeTurnCompletion, val: &Value, off: u64| {
+        let emit_stop = |ws: &WsSink,
+                         session: &SessionId,
+                         owner: &ClaudeTurnCompletion,
+                         val: &Value,
+                         off: u64| {
             let decision = owner.stop_hook_decision(off);
             let mut boundary = parse_transcript_value(val).unwrap().boundary.unwrap();
             match decision {
                 ClaudeStopHookDecision::SuppressStale => return None,
                 ClaudeStopHookDecision::EndsTurn { turn_key } => match &mut boundary {
-                    TurnBoundary::Stop { producer_turn_id, .. }
-                    | TurnBoundary::StopFailure { producer_turn_id, .. }
-                    | TurnBoundary::Interrupted { producer_turn_id, .. } => {
+                    TurnBoundary::Stop {
+                        producer_turn_id, ..
+                    }
+                    | TurnBoundary::StopFailure {
+                        producer_turn_id, ..
+                    }
+                    | TurnBoundary::Interrupted {
+                        producer_turn_id, ..
+                    } => {
                         *producer_turn_id = Some(turn_key);
                     }
                 },
@@ -2635,7 +2782,12 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
         owner.observe_hooks(&[r_stop1], Some(200), true);
         if let Some((w, s, ev)) = emit_stop(&ws, &session, &owner, &v_stop1, 200) {
             assert_eq!(ev.data["producerTurnId"], key_a);
-            w.emit(WsEvent::AgentUpdate { session_id: s, kind: ev.kind, data: ev.data }).await;
+            w.emit(WsEvent::AgentUpdate {
+                session_id: s,
+                kind: ev.kind,
+                data: ev.data,
+            })
+            .await;
         }
         assert!(ws.active_foreground_turn_id(&session).is_none());
 
@@ -2643,7 +2795,10 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
         let (_, s2) = mk_submit("13d6773d", 300, 2_014);
         owner.observe_hooks(&[s2], Some(300), true);
         let key_b = owner.submit_turn_key(300).expect("Turn B opaque key");
-        assert_ne!(key_a, key_b, "reused prompt_id must still mint a distinct opaque key");
+        assert_ne!(
+            key_a, key_b,
+            "reused prompt_id must still mint a distinct opaque key"
+        );
         ws.emit(WsEvent::AgentUpdate {
             session_id: session.clone(),
             kind: AgentUpdateKind::UserInput,
@@ -2656,14 +2811,19 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
             data: json!({ "text": "B1" }),
         })
         .await;
-        let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+        let turn_b = ws
+            .active_foreground_turn_id(&session)
+            .expect("Turn B active");
 
         // Optional delayed duplicate Stop(13d6773d, at=2000 < submit_at=2014): must be suppressed
         // and NEVER close B early.
         if with_stale_duplicate {
             let (v_dup, r_dup) = mk_stop("13d6773d", 350, 2_000);
             owner.observe_hooks(&[r_dup], Some(350), true);
-            assert_eq!(owner.stop_hook_decision(350), ClaudeStopHookDecision::SuppressStale);
+            assert_eq!(
+                owner.stop_hook_decision(350),
+                ClaudeStopHookDecision::SuppressStale
+            );
             assert!(emit_stop(&ws, &session, &owner, &v_dup, 350).is_none());
             assert_eq!(
                 ws.active_foreground_turn_id(&session).as_deref(),
@@ -2684,7 +2844,12 @@ async fn recorded_reused_and_renamed_prompt_id_sequence_through_ws_sink() {
         let (w, s, ev) = emit_stop(&ws, &session, &owner, &v_stop2, 400)
             .expect("fresh renamed Stop(a17fa1b1) must emit for B");
         assert_eq!(ev.data["producerTurnId"], key_b);
-        w.emit(WsEvent::AgentUpdate { session_id: s, kind: ev.kind, data: ev.data }).await;
+        w.emit(WsEvent::AgentUpdate {
+            session_id: s,
+            kind: ev.kind,
+            data: ev.data,
+        })
+        .await;
 
         assert!(
             ws.active_foreground_turn_id(&session).is_none(),
@@ -2716,7 +2881,10 @@ async fn single_pass_stop_a_and_submit_b_and_mid_turn_steer_and_generation_reset
     let ws = WsSink::new(64, Some(store));
     ws.attach_core_events(hub.clone());
     let _sub = hub.subscribe(CoreEventFilter {
-        events: ["live.piece"].into_iter().map(str::to_string).collect::<HashSet<_>>(),
+        events: ["live.piece"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<HashSet<_>>(),
         sessions: None,
         agents: None,
     });
@@ -2745,7 +2913,10 @@ async fn single_pass_stop_a_and_submit_b_and_mid_turn_steer_and_generation_reset
     owner.observe_hooks(&[submit_a, steer_a], Some(150), true);
     let key_a = owner.submit_turn_key(100).expect("A key");
     let key_a_steer = owner.submit_turn_key(150).expect("steer key");
-    assert_eq!(key_a, key_a_steer, "mid-answer steer must keep the same opaque key");
+    assert_eq!(
+        key_a, key_a_steer,
+        "mid-answer steer must keep the same opaque key"
+    );
 
     ws.emit(WsEvent::AgentUpdate {
         session_id: session.clone(),
@@ -2759,7 +2930,9 @@ async fn single_pass_stop_a_and_submit_b_and_mid_turn_steer_and_generation_reset
         data: json!({ "text": "A1" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.emit(WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::UserInput,
@@ -2810,7 +2983,9 @@ async fn single_pass_stop_a_and_submit_b_and_mid_turn_steer_and_generation_reset
         data: json!({ "text": "B", "producerTurnId": key_b }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     // 3. Delayed transcript Interrupted(pA) while B is open resolves to EndsTurn { key_a } (so
@@ -2884,5 +3059,8 @@ async fn single_pass_stop_a_and_submit_b_and_mid_turn_steer_and_generation_reset
     // 6. Hook log truncation / offset reset bumps hook_generation so old offsets cannot collide.
     owner.observe_hooks(&[], Some(0), true);
     assert_eq!(owner.submit_turn_key(100), None);
-    assert_eq!(owner.stop_hook_decision(200), ClaudeStopHookDecision::PassThrough);
+    assert_eq!(
+        owner.stop_hook_decision(200),
+        ClaudeStopHookDecision::PassThrough
+    );
 }

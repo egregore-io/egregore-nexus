@@ -141,8 +141,7 @@ async fn setup_state() -> (tempfile::TempDir, AppState) {
     store.migrate().await.unwrap();
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
-    let state = AppState::wire(Arc::new(store), &cfg)
-        .with_nexus_home(dir.path().to_string_lossy());
+    let state = AppState::wire(Arc::new(store), &cfg).with_nexus_home(dir.path().to_string_lossy());
     (dir, state)
 }
 
@@ -226,7 +225,10 @@ async fn auto_adopt_after_death_only_when_exact_continuity_and_mint_checks_pass(
         CopyResolution::AdoptedSuccessor { receipt } => {
             assert_eq!(receipt.outcome.new_head.head_session_id, "s_adopted_2");
             assert_eq!(
-                receipt.outcome.would_retire_predecessor_session_id.as_deref(),
+                receipt
+                    .outcome
+                    .would_retire_predecessor_session_id
+                    .as_deref(),
                 Some("s_orig_1")
             );
             assert_eq!(receipt.outcome.retired_predecessor_session_id, None);
@@ -234,7 +236,9 @@ async fn auto_adopt_after_death_only_when_exact_continuity_and_mint_checks_pass(
         other => panic!("expected AdoptedSuccessor, got {other:?}"),
     }
 
-    let chain = verify_agent_chain(&state.store, "a_orig_adopt").await.unwrap();
+    let chain = verify_agent_chain(&state.store, "a_orig_adopt")
+        .await
+        .unwrap();
     assert!(chain.valid, "chain errors: {:?}", chain.errors);
     assert_eq!(chain.mint_count, 2);
     assert_eq!(chain.head_session_id.as_deref(), Some("s_adopted_2"));
@@ -281,7 +285,10 @@ async fn fork_log_only_and_enforced_inherits_original_tier_and_grants() {
         } => {
             assert_eq!(fork_reason, "original_still_alive");
             assert_eq!(inherited_tier, "privileged");
-            assert_eq!(inherited_scopes, IdentityTierLevel::Privileged.effective_scopes());
+            assert_eq!(
+                inherited_scopes,
+                IdentityTierLevel::Privileged.effective_scopes()
+            );
         }
         other => panic!("expected WouldFork, got {other:?}"),
     }
@@ -332,7 +339,10 @@ async fn fork_log_only_and_enforced_inherits_original_tier_and_grants() {
             assert_eq!(inherited_grants_from_agent_id, "a_orig_fork");
             assert_eq!(fork_reason, "continuity_point_mismatch");
             assert_eq!(inherited_tier, "privileged");
-            assert_eq!(inherited_scopes, IdentityTierLevel::Privileged.effective_scopes());
+            assert_eq!(
+                inherited_scopes,
+                IdentityTierLevel::Privileged.effective_scopes()
+            );
             assert_eq!(mint.reason, MintReason::Fork);
             assert_eq!(mint.forked_from_agent_id.as_deref(), Some("a_orig_fork"));
             assert_eq!(mint.forked_from_session_id.as_deref(), Some("s_orig_live"));
@@ -365,11 +375,18 @@ async fn fork_log_only_and_enforced_inherits_original_tier_and_grants() {
         .unwrap()
         .expect("fork binding created");
     assert_eq!(fork_binding.tier, IdentityTierLevel::Privileged);
-    assert_eq!(fork_binding.scopes, IdentityTierLevel::Privileged.effective_scopes());
+    assert_eq!(
+        fork_binding.scopes,
+        IdentityTierLevel::Privileged.effective_scopes()
+    );
     let fork_chain = verify_agent_chain(&state.store, &fork_agent_id)
         .await
         .unwrap();
-    assert!(fork_chain.valid, "fork chain errors: {:?}", fork_chain.errors);
+    assert!(
+        fork_chain.valid,
+        "fork chain errors: {:?}",
+        fork_chain.errors
+    );
     assert_eq!(fork_chain.mint_count, 1);
 
     // 3. `local.mint.classify_copy` IPC works for operator and forbids agents.
@@ -384,7 +401,12 @@ async fn fork_log_only_and_enforced_inherits_original_tier_and_grants() {
                 "harness": "codex",
                 "originalAlive": true
             }),
-            Some(agent_caller("s_orig_live", "a_orig_fork", "ck_s_orig_live", Tier::Agent)),
+            Some(agent_caller(
+                "s_orig_live",
+                "a_orig_fork",
+                "ck_s_orig_live",
+                Tier::Agent,
+            )),
         ),
     )
     .await;
@@ -408,7 +430,10 @@ async fn fork_log_only_and_enforced_inherits_original_tier_and_grants() {
     )
     .await;
     assert!(op_ok.error.is_none(), "{:?}", op_ok.error);
-    assert_eq!(op_ok.result.as_ref().unwrap()["disposition"], json!("would_fork"));
+    assert_eq!(
+        op_ok.result.as_ref().unwrap()["disposition"],
+        json!("would_fork")
+    );
 }
 
 #[tokio::test]
@@ -520,7 +545,12 @@ async fn unminted_session_starts_at_lowest_tier() {
         ipc_query(
             "whoami",
             json!({}),
-            Some(agent_caller("s_unm_ipc", "a_unm_ipc", "ck_unm_ipc", Tier::Admin)),
+            Some(agent_caller(
+                "s_unm_ipc",
+                "a_unm_ipc",
+                "ck_unm_ipc",
+                Tier::Admin,
+            )),
         ),
         &peer,
         &SimpleProbe,
@@ -528,5 +558,8 @@ async fn unminted_session_starts_at_lowest_tier() {
         None,
     )
     .await;
-    assert!(whoami.error.is_none(), "unminted caller under fork isolation stays alive at lowest tier: {whoami:?}");
+    assert!(
+        whoami.error.is_none(),
+        "unminted caller under fork isolation stays alive at lowest tier: {whoami:?}"
+    );
 }

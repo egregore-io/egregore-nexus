@@ -1286,7 +1286,10 @@ fn detects_agy_1520_long_edit_diff_with_markdown_rules_quotes_and_unclosed_fence
     assert!(!record_json.contains("docs/architecture.md"));
     assert_eq!(perm_req.options.len(), 2);
     assert_eq!(acp_params["toolCall"]["kind"], "edit");
-    assert_eq!(acp_params["toolCall"]["title"], "Edit: docs/architecture.md");
+    assert_eq!(
+        acp_params["toolCall"]["title"],
+        "Edit: docs/architecture.md"
+    );
     assert_eq!(acp_params["toolCall"]["rawInput"]["tool"], "Edit");
     assert_eq!(
         acp_params["toolCall"]["rawInput"]["path"],
@@ -1331,16 +1334,13 @@ fn detects_agy_1520_prefixed_headers_requested_permission_and_elevated_metadata(
     let det_write = detect_agy_approval_screen(write_screen).expect("detect Write: header");
     assert_eq!(det_write.tool, "Write");
     assert_eq!(det_write.command.as_deref(), Some("src/new_module.rs"));
-    let (_, _, write_params) = agy_approval_to_acp_records(
-        &det_write,
-        "s_w",
-        "s_w",
-        "req_w",
-        1_700_000_000_000,
-        None,
-    );
+    let (_, _, write_params) =
+        agy_approval_to_acp_records(&det_write, "s_w", "s_w", "req_w", 1_700_000_000_000, None);
     assert_eq!(write_params["toolCall"]["kind"], "edit");
-    assert_eq!(write_params["toolCall"]["rawInput"]["path"], "src/new_module.rs");
+    assert_eq!(
+        write_params["toolCall"]["rawInput"]["path"],
+        "src/new_module.rs"
+    );
     assert_eq!(
         write_params["toolCall"]["rawInput"]["file_path"],
         "src/new_module.rs"
@@ -1361,17 +1361,14 @@ fn detects_agy_1520_prefixed_headers_requested_permission_and_elevated_metadata(
     let det_read = detect_agy_approval_screen(read_screen).expect("detect Read: header");
     assert_eq!(det_read.tool, "Read");
     assert_eq!(det_read.command.as_deref(), Some("/etc/hosts"));
-    let (_, _, read_params) = agy_approval_to_acp_records(
-        &det_read,
-        "s_r",
-        "s_r",
-        "req_r",
-        1_700_000_000_000,
-        None,
-    );
+    let (_, _, read_params) =
+        agy_approval_to_acp_records(&det_read, "s_r", "s_r", "req_r", 1_700_000_000_000, None);
     assert_eq!(read_params["toolCall"]["kind"], "read");
     assert_eq!(read_params["toolCall"]["rawInput"]["path"], "/etc/hosts");
-    assert_eq!(read_params["toolCall"]["rawInput"]["file_path"], "/etc/hosts");
+    assert_eq!(
+        read_params["toolCall"]["rawInput"]["file_path"],
+        "/etc/hosts"
+    );
 
     // 2. `Requested Permission (Editable):` + `Do you want to proceed?`
     let editable_screen = concat!(
@@ -1387,8 +1384,8 @@ fn detects_agy_1520_prefixed_headers_requested_permission_and_elevated_metadata(
         "  ↑/↓ Navigate · tab Amend\n",
         "esc to cancel\n",
     );
-    let det_editable =
-        detect_agy_approval_screen(editable_screen).expect("detect Requested Permission (Editable)");
+    let det_editable = detect_agy_approval_screen(editable_screen)
+        .expect("detect Requested Permission (Editable)");
     assert_eq!(det_editable.tool, "Bash");
     assert_eq!(det_editable.command.as_deref(), Some("git status --short"));
     let (_, _, cmd_params) = agy_approval_to_acp_records(
@@ -1491,8 +1488,14 @@ fn detects_agy_1520_prefixed_headers_requested_permission_and_elevated_metadata(
         .detect_screen_approval(sandbox_screen)
         .expect("detector trait detects sandbox bypass");
     assert_eq!(generic.elevation_reason.as_deref(), Some("sandbox_bypass"));
-    let (_, _, trait_params) =
-        detector.to_acp_records(&generic, "s_sb", "s_sb", "req_sb_2", 1_700_000_000_000, None);
+    let (_, _, trait_params) = detector.to_acp_records(
+        &generic,
+        "s_sb",
+        "s_sb",
+        "req_sb_2",
+        1_700_000_000_000,
+        None,
+    );
     assert_eq!(trait_params["toolCall"]["rawInput"]["elevated"], true);
     assert_eq!(
         trait_params["toolCall"]["rawInput"]["elevationReason"],

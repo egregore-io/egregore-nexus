@@ -999,9 +999,7 @@ impl HookDecisionBroker {
 
         Ok(Arc::new_cyclic(|weak| Self {
             self_weak: weak.clone(),
-            record_io_permits: Arc::new(tokio::sync::Semaphore::new(
-                MAX_CONCURRENT_RECORD_APPENDS,
-            )),
+            record_io_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RECORD_APPENDS)),
             records_path,
             pending_path,
             audit_path,
@@ -1092,7 +1090,8 @@ impl HookDecisionBroker {
     /// Enable or disable default-ON central auto-approve permissions when an agent has no explicit
     /// `autoApprovePermissions` override stored in metadata.
     pub fn set_auto_approve_default_on(&self, enabled: bool) {
-        self.auto_approve_default_on.store(enabled, Ordering::SeqCst);
+        self.auto_approve_default_on
+            .store(enabled, Ordering::SeqCst);
     }
 
     /// Attach a custom per-agent `autoApprovePermissions` lookup callback (used in tests).
@@ -2616,9 +2615,9 @@ impl HookDecisionBroker {
                         &decision_outcome
                     {
                         if !entry.responder.request().has_offered_option(option_id) {
-                            InitialHookAction::ImmediateReturn(DecisionReplyResult::Invalid(format!(
-                                "optionId '{option_id}' was not offered by request"
-                            )))
+                            InitialHookAction::ImmediateReturn(DecisionReplyResult::Invalid(
+                                format!("optionId '{option_id}' was not offered by request"),
+                            ))
                         } else {
                             let active = guard.open.remove(request_id).expect("checked above");
                             if active.natively_resolved() {
@@ -2669,7 +2668,11 @@ impl HookDecisionBroker {
                                         active_plan_progress: active_plan_progress.clone(),
                                     },
                                 );
-                                InitialHookAction::Proceed(active, cancel_plan, active_plan_progress)
+                                InitialHookAction::Proceed(
+                                    active,
+                                    cancel_plan,
+                                    active_plan_progress,
+                                )
                             }
                         }
                     } else {
@@ -3788,13 +3791,12 @@ impl HookRecordPort for HookDecisionBroker {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| HookPortError::RecordAppendFailed("hook record persistence closed".into()))?;
-        let broker = self
-            .self_weak
-            .upgrade()
-            .ok_or_else(|| {
-                HookPortError::RecordAppendFailed("hook decision broker dropped".into())
+            .map_err(|_| {
+                HookPortError::RecordAppendFailed("hook record persistence closed".into())
             })?;
+        let broker = self.self_weak.upgrade().ok_or_else(|| {
+            HookPortError::RecordAppendFailed("hook decision broker dropped".into())
+        })?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let io_guard = broker.io_lock.lock().unwrap();
@@ -3802,9 +3804,7 @@ impl HookRecordPort for HookDecisionBroker {
         })
         .await
         .map_err(|err| {
-            HookPortError::RecordAppendFailed(format!(
-                "hook record persistence task failed: {err}"
-            ))
+            HookPortError::RecordAppendFailed(format!("hook record persistence task failed: {err}"))
         })?
     }
 }
@@ -4040,7 +4040,9 @@ impl HookDecisionPort for AgentDecisionPort {
         if request.agent_id.is_empty() {
             request.agent_id = self.agent_id.clone();
         }
-        self.broker.request_elicitation_for_agent(request, None).await
+        self.broker
+            .request_elicitation_for_agent(request, None)
+            .await
     }
 }
 
@@ -4091,7 +4093,8 @@ fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Opti
         .as_ref()
         .and_then(Value::as_object)
         .is_some_and(|map| {
-            let Some(server) = raw_input_string_field(map, &["ServerName", "serverName", "server_name"])
+            let Some(server) =
+                raw_input_string_field(map, &["ServerName", "serverName", "server_name"])
             else {
                 return false;
             };
@@ -4258,7 +4261,10 @@ fn agy_permission_settings_decision(
         if deny_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
             return AgySettingsPermissionDecision::Deny;
         }
-        if allow_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
+        if allow_rules
+            .iter()
+            .any(|r| matches_mcp_rule(r, server, tool))
+        {
             return AgySettingsPermissionDecision::Allow(allow_once);
         }
         return AgySettingsPermissionDecision::None;

@@ -222,13 +222,11 @@ fn non_empty_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
 }
 
 fn extract_turn_id(params: &Value) -> Option<&str> {
-    non_empty_str(params.get("turnId"))
-        .or_else(|| non_empty_str(params.pointer("/turn/id")))
+    non_empty_str(params.get("turnId")).or_else(|| non_empty_str(params.pointer("/turn/id")))
 }
 
 fn extract_item_id(params: &Value) -> Option<&str> {
-    non_empty_str(params.get("itemId"))
-        .or_else(|| non_empty_str(params.pointer("/item/id")))
+    non_empty_str(params.get("itemId")).or_else(|| non_empty_str(params.pointer("/item/id")))
 }
 
 fn insert_provenance(map: &mut Map<String, Value>, method_name: &str, params: &Value) {
@@ -337,7 +335,10 @@ pub fn codex_approval_observed_record(
 
     HarnessHookRecord {
         schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
-        occurrence_id: format!("codex:{}:{}:observed", request.runtime_id, request.request_id),
+        occurrence_id: format!(
+            "codex:{}:{}:observed",
+            request.runtime_id, request.request_id
+        ),
         harness: "codex".to_string(),
         mode: HarnessMode::AppServer,
         kind: HookKind::Request,
@@ -366,7 +367,10 @@ pub fn codex_approval_settled_record(
 
     HarnessHookRecord {
         schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
-        occurrence_id: format!("codex:{}:{}:settled", request.runtime_id, request.request_id),
+        occurrence_id: format!(
+            "codex:{}:{}:settled",
+            request.runtime_id, request.request_id
+        ),
         harness: "codex".to_string(),
         mode: HarnessMode::AppServer,
         kind: HookKind::Listener,

@@ -295,10 +295,13 @@ fn sha256_file_hex(path: &Path) -> Result<String, AccountsBridgeError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn verify_safe_owned_path(path: &Path, expect_dir: bool, label: &str) -> Result<(), AccountsBridgeError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| {
-        AccountsBridgeError::unavailable(format!("{label} is unavailable"))
-    })?;
+fn verify_safe_owned_path(
+    path: &Path,
+    expect_dir: bool,
+    label: &str,
+) -> Result<(), AccountsBridgeError> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|_| AccountsBridgeError::unavailable(format!("{label} is unavailable")))?;
     if meta.file_type().is_symlink() {
         return Err(AccountsBridgeError::unavailable(format!(
             "refusing symlink for {label}"
@@ -364,9 +367,7 @@ pub(crate) fn verify_plugin_binary(
     let plugins_dir = plugins_root(nexus_home);
     verify_safe_owned_path(&plugins_dir, true, "plugins directory")?;
     let plugins_root = fs::canonicalize(&plugins_dir).map_err(|_| {
-        AccountsBridgeError::unavailable(format!(
-            "plugin '{safe_id}' install root is unavailable"
-        ))
+        AccountsBridgeError::unavailable(format!("plugin '{safe_id}' install root is unavailable"))
     })?;
     let expected_dir = plugins_root.join(&safe_id);
     verify_safe_owned_path(
@@ -551,13 +552,12 @@ fn require_accounts_provider(
 }
 
 fn require_identities_binary(nexus_home: &Path) -> Result<PathBuf, AccountsBridgeError> {
-    let record = find_enabled_plugin_record(nexus_home, IDENTITIES_CARRIER_CAPABILITY).ok_or_else(
-        || {
+    let record =
+        find_enabled_plugin_record(nexus_home, IDENTITIES_CARRIER_CAPABILITY).ok_or_else(|| {
             AccountsBridgeError::unavailable(format!(
                 "No enabled plugin providing '{IDENTITIES_CARRIER_CAPABILITY}' is installed"
             ))
-        },
-    )?;
+        })?;
     verify_plugin_binary(nexus_home, &record)
 }
 
@@ -744,15 +744,13 @@ fn accounts_bridge_plugin_env_entries(
         "NEXUS_HOME".to_string(),
         nexus_home.to_string_lossy().into_owned(),
     ));
-    let path_val = find_var("PATH")
-        .map(str::to_string)
-        .unwrap_or_else(|| {
-            if windows {
-                String::new()
-            } else {
-                "/usr/local/bin:/usr/bin:/bin".to_string()
-            }
-        });
+    let path_val = find_var("PATH").map(str::to_string).unwrap_or_else(|| {
+        if windows {
+            String::new()
+        } else {
+            "/usr/local/bin:/usr/bin:/bin".to_string()
+        }
+    });
     out.push(("PATH".to_string(), path_val));
     if let Some(home) = find_var("HOME") {
         out.push(("HOME".to_string(), home.to_string()));
@@ -957,7 +955,8 @@ async fn call_identities_cli(
     args: &[String],
 ) -> Result<Value, AccountsBridgeError> {
     let binary = require_identities_binary(nexus_home)?;
-    let mut raw = exec_bounded_json_rpc(&binary, args, None, nexus_home, DEFAULT_RPC_TIMEOUT).await?;
+    let mut raw =
+        exec_bounded_json_rpc(&binary, args, None, nexus_home, DEFAULT_RPC_TIMEOUT).await?;
     scrub_sensitive_fields(&mut raw);
     let valid = raw.get("agentId").and_then(Value::as_str).is_some()
         && raw.get("byHarness").and_then(Value::as_object).is_some();
@@ -1017,7 +1016,10 @@ impl fmt::Debug for PreparedLoginData {
             .field("proxy_url", &self.proxy_url)
             .field("auth_revision", &self.auth_revision)
             .field("created", &self.created)
-            .field("env_overrides_keys", &self.env_overrides.keys().collect::<Vec<_>>())
+            .field(
+                "env_overrides_keys",
+                &self.env_overrides.keys().collect::<Vec<_>>(),
+            )
             .field("env_unset", &self.env_unset)
             .field("host_home", &self.host_home)
             .finish()
@@ -1083,10 +1085,7 @@ pub(crate) async fn prepare_login_via_provider(
         .get("authRevision")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let created = raw
-        .get("created")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let created = raw.get("created").and_then(Value::as_bool).unwrap_or(false);
     let host_home = raw
         .get("hostHome")
         .and_then(Value::as_str)
@@ -1176,13 +1175,9 @@ pub(crate) async fn list_accounts_via_provider(
     if find_enabled_plugin_record(nexus_home, ACCOUNTS_PROVIDER_CAPABILITY).is_none() {
         return Ok((Vec::new(), false, false));
     }
-    let val = call_accounts_rpc_sanitized(
-        nexus_home,
-        "accounts.list",
-        json!({}),
-        DEFAULT_RPC_TIMEOUT,
-    )
-    .await?;
+    let val =
+        call_accounts_rpc_sanitized(nexus_home, "accounts.list", json!({}), DEFAULT_RPC_TIMEOUT)
+            .await?;
     let mut accounts = val
         .get("accounts")
         .and_then(Value::as_array)
@@ -1249,7 +1244,11 @@ async fn enrich_removal_agents(state: &AppState, agents: &mut [Value]) {
         let Some(obj) = entry.as_object_mut() else {
             continue;
         };
-        let Some(agent_id) = obj.get("agentId").and_then(Value::as_str).map(str::to_string) else {
+        let Some(agent_id) = obj
+            .get("agentId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
             continue;
         };
         let cur_name = obj.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1259,10 +1258,7 @@ async fn enrich_removal_agents(state: &AppState, agents: &mut [Value]) {
             }
         }
         if let Some(&is_running) = running_by_id.get(&agent_id) {
-            let prev = obj
-                .get("running")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let prev = obj.get("running").and_then(Value::as_bool).unwrap_or(false);
             obj.insert("running".to_string(), Value::Bool(prev || is_running));
         }
     }
@@ -1317,7 +1313,10 @@ async fn infer_agent_harness(state: &AppState, agent_id: &str) -> Option<String>
     None
 }
 
-async fn resolve_inherited_proxy(nexus_home: &Path, agent_id: &str) -> (Option<String>, Option<String>) {
+async fn resolve_inherited_proxy(
+    nexus_home: &Path,
+    agent_id: &str,
+) -> (Option<String>, Option<String>) {
     if let Ok((accounts, _, _)) = list_accounts_via_provider(nexus_home).await {
         for acc in accounts {
             let archived = acc
@@ -1414,8 +1413,9 @@ async fn query_accounts_get(state: &AppState, params: Value) -> Result<Value, Ac
     struct GetParams {
         id: String,
     }
-    let req: GetParams = serde_json::from_value(params)
-        .map_err(|e| AccountsBridgeError::invalid_params(format!("invalid accounts.get params: {e}")))?;
+    let req: GetParams = serde_json::from_value(params).map_err(|e| {
+        AccountsBridgeError::invalid_params(format!("invalid accounts.get params: {e}"))
+    })?;
     let id = validate_safe_id(&req.id, "account id")?;
     let account = get_account_via_provider(Path::new(state.nexus_home()), &id).await?;
     Ok(json!({ "account": account }))
@@ -1573,7 +1573,10 @@ pub(crate) async fn handle_live_command(
     }
 }
 
-async fn cmd_accounts_rename(state: &AppState, params: Value) -> Result<Value, AccountsBridgeError> {
+async fn cmd_accounts_rename(
+    state: &AppState,
+    params: Value,
+) -> Result<Value, AccountsBridgeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct RenameParams {
@@ -1592,10 +1595,7 @@ async fn cmd_accounts_rename(state: &AppState, params: Value) -> Result<Value, A
         DEFAULT_RPC_TIMEOUT,
     )
     .await?;
-    publish_accounts_event(
-        state,
-        json!({ "reason": "renamed", "accountId": id }),
-    );
+    publish_accounts_event(state, json!({ "reason": "renamed", "accountId": id }));
     Ok(json!({ "account": account }))
 }
 
@@ -1620,7 +1620,10 @@ async fn cmd_accounts_pause(state: &AppState, params: Value) -> Result<Value, Ac
     Ok(json!({ "account": account }))
 }
 
-async fn cmd_accounts_resume(state: &AppState, params: Value) -> Result<Value, AccountsBridgeError> {
+async fn cmd_accounts_resume(
+    state: &AppState,
+    params: Value,
+) -> Result<Value, AccountsBridgeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct IdParams {
@@ -1669,7 +1672,10 @@ async fn cmd_accounts_usage_refresh(
     Ok(json!({ "account": account }))
 }
 
-async fn cmd_accounts_remove(state: &AppState, params: Value) -> Result<Value, AccountsBridgeError> {
+async fn cmd_accounts_remove(
+    state: &AppState,
+    params: Value,
+) -> Result<Value, AccountsBridgeError> {
     if cfg!(windows) {
         return Err(AccountsBridgeError::unavailable(
             "account removal is disabled on Windows",
@@ -1759,14 +1765,14 @@ async fn cmd_accounts_proxy_set(
         DEFAULT_RPC_TIMEOUT,
     )
     .await?;
-    publish_accounts_event(
-        state,
-        json!({ "reason": "proxy_updated", "accountId": id }),
-    );
+    publish_accounts_event(state, json!({ "reason": "proxy_updated", "accountId": id }));
     Ok(json!({ "account": account }))
 }
 
-async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, AccountsBridgeError> {
+async fn cmd_accounts_attach(
+    state: &AppState,
+    params: Value,
+) -> Result<Value, AccountsBridgeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct AttachParams {
@@ -1855,9 +1861,7 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
     }
 
     let raw_account_id = req.account_id.as_deref().ok_or_else(|| {
-        AccountsBridgeError::invalid_params(
-            "accounts.attach requires either accountId or own=true",
-        )
+        AccountsBridgeError::invalid_params("accounts.attach requires either accountId or own=true")
     })?;
     let account_id = validate_safe_id(raw_account_id, "accountId")?;
 
@@ -1905,7 +1909,10 @@ async fn cmd_accounts_attach(state: &AppState, params: Value) -> Result<Value, A
     Ok(json!({ "attachments": attachments }))
 }
 
-async fn cmd_accounts_detach(state: &AppState, params: Value) -> Result<Value, AccountsBridgeError> {
+async fn cmd_accounts_detach(
+    state: &AppState,
+    params: Value,
+) -> Result<Value, AccountsBridgeError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct DetachParams {

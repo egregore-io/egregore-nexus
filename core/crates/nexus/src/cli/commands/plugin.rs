@@ -255,9 +255,7 @@ fn cli_view_from_record(record: PluginRecord) -> PluginListCliView {
     }
 }
 
-fn cli_view_from_entry(
-    entry: crate::daemon::plugin_manager::PluginListEntry,
-) -> PluginListCliView {
+fn cli_view_from_entry(entry: crate::daemon::plugin_manager::PluginListEntry) -> PluginListCliView {
     PluginListCliView {
         record: entry.record,
         desired_state: entry.desired_state,
@@ -291,7 +289,12 @@ fn log_plugin_cli_event(
                 nexus_common::LogLevel::Info,
                 "cli",
                 event,
-                format!("plugin {} {} (v{})", record.id, record.state.as_str(), record.manifest.version),
+                format!(
+                    "plugin {} {} (v{})",
+                    record.id,
+                    record.state.as_str(),
+                    record.manifest.version
+                ),
                 std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into()),
             );
             r.outcome = Some(nexus_common::LogOutcome::Ok);
@@ -365,13 +368,8 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
                     {
                         Some(res) => res,
                         None => {
-                            plugin_registry::enable_plugin(
-                                &nexus_home,
-                                &staged.id,
-                                yes,
-                                &nexus_bin,
-                            )
-                            .await
+                            plugin_registry::enable_plugin(&nexus_home, &staged.id, yes, &nexus_bin)
+                                .await
                         }
                     }
                 }
@@ -515,21 +513,12 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
                             if let Some(ref reason) = view.failure_reason {
                                 render::print_human(&format!(
                                     "{}  v{}  {}  cmd={}  caps=[{}]  error={}",
-                                    rec.id,
-                                    rec.manifest.version,
-                                    status_str,
-                                    cmd_col,
-                                    caps,
-                                    reason
+                                    rec.id, rec.manifest.version, status_str, cmd_col, caps, reason
                                 ));
                             } else {
                                 render::print_human(&format!(
                                     "{}  v{}  {}  cmd={}  caps=[{}]",
-                                    rec.id,
-                                    rec.manifest.version,
-                                    status_str,
-                                    cmd_col,
-                                    caps
+                                    rec.id, rec.manifest.version, status_str, cmd_col, caps
                                 ));
                             }
                         }

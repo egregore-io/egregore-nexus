@@ -101,7 +101,9 @@ async fn packaged_codex_checks_host_cli_before_open_and_resume() {
 #[cfg(unix)]
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 #[cfg(unix)]
@@ -304,10 +306,7 @@ async fn codex_acp_resolves_installed_bridge_without_pinned_npx_and_uses_launch_
     let resolved_appserver =
         resolve_codex_executable_in_context("codex", Some(&agent_cwd), &override_env)
             .expect("app-server honors NEXUS_CODEX_BIN");
-    assert_eq!(
-        PathBuf::from(resolved_appserver),
-        codex_override_canon
-    );
+    assert_eq!(PathBuf::from(resolved_appserver), codex_override_canon);
 
     let override_adapter = CodexAdapter::new(LaunchCtx {
         cwd: Some(agent_cwd.to_string_lossy().into_owned()),

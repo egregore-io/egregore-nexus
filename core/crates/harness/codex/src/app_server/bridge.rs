@@ -35,9 +35,7 @@ use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 use super::approvals::{ApprovalHandler, BrokeredApprovals};
-use super::client::{
-    CapturedProcessIncarnation, CodexAppServerClient, LoadedThreadInventory,
-};
+use super::client::{CapturedProcessIncarnation, CodexAppServerClient, LoadedThreadInventory};
 use super::forwarder::{
     spawn_codex_forwarder_with_hooks, CodexChildObserver, CodexThreadScope,
     CodexToolObservationSink,
@@ -49,8 +47,7 @@ use super::questions::QuestionPort;
 use super::supervisor::{
     canonicalize_codex_home_path, codex_homes_match, is_shared_app_server_dir,
     resolve_machine_codex_home_from_env, thread_launch_config_from_opts_with_launch_config,
-    CodexAppServer,
-    SupervisorOpts,
+    CodexAppServer, SupervisorOpts,
 };
 use super::transport::{CodexAppServerTransport, ConfigReconcileGate, PreStartError};
 use super::turn_completion::CodexTurnTracker;
@@ -933,7 +930,13 @@ impl CodexBridge {
                 server.reap_exited_owned_child();
             }
         }
-        let slots: Vec<_> = self.shared_servers.lock().unwrap().values().cloned().collect();
+        let slots: Vec<_> = self
+            .shared_servers
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
         for slot in slots {
             if let Some(entry) = slot.entry.lock().unwrap().as_ref() {
                 if let Some(server) = entry.server.lock().unwrap().as_mut() {
@@ -1202,7 +1205,8 @@ impl CodexBridge {
                 continue;
             }
             if let Some(mut server) = entry.take_server() {
-                let _ = tokio::time::timeout(Duration::from_secs(7), server.terminate_owner()).await;
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(7), server.terminate_owner()).await;
                 terminated += 1;
             }
         }
@@ -1495,7 +1499,13 @@ impl CodexBridge {
                         before_resume,
                         verified_digest,
                         thread_guard,
-                    } => (resume, before_resume, verified_digest, None, Some(thread_guard)),
+                    } => (
+                        resume,
+                        before_resume,
+                        verified_digest,
+                        None,
+                        Some(thread_guard),
+                    ),
                     ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
                     ReconcileOutcome::DeferredActiveTurn {
                         resume,
@@ -1803,28 +1813,30 @@ impl CodexBridge {
             let desired_thread_id = known_thread_id.clone().or(thread_id);
             let bound_thread_id = self.transport.bound_thread_id(&session);
             let has_thread_config = thread_config.config.as_ref().is_some_and(|c| !c.is_empty());
-            let config_needs_reconcile = match (desired_thread_id.as_deref(), bound_thread_id.as_deref()) {
-                (Some(tid), Some(bound)) if tid == bound => {
-                    let stored = stored_launch_config_digest(
-                        &self.loaded_config_digests,
-                        runtime_store.as_deref(),
-                        Some(&session),
-                        known_pid,
-                        tid,
-                    )
-                    .await;
-                    if has_thread_config {
-                        let expected = known_pid
-                            .map(|pid| thread_launch_config_digest(pid, tid, policy, &thread_config));
-                        self.transport.config_reconcile_pending(&session)
-                            || expected.is_none()
-                            || stored != expected
-                    } else {
-                        self.transport.config_reconcile_pending(&session) || stored.is_some()
+            let config_needs_reconcile =
+                match (desired_thread_id.as_deref(), bound_thread_id.as_deref()) {
+                    (Some(tid), Some(bound)) if tid == bound => {
+                        let stored = stored_launch_config_digest(
+                            &self.loaded_config_digests,
+                            runtime_store.as_deref(),
+                            Some(&session),
+                            known_pid,
+                            tid,
+                        )
+                        .await;
+                        if has_thread_config {
+                            let expected = known_pid.map(|pid| {
+                                thread_launch_config_digest(pid, tid, policy, &thread_config)
+                            });
+                            self.transport.config_reconcile_pending(&session)
+                                || expected.is_none()
+                                || stored != expected
+                        } else {
+                            self.transport.config_reconcile_pending(&session) || stored.is_some()
+                        }
                     }
-                }
-                _ => false,
-            };
+                    _ => false,
+                };
             let needs_bind = config_needs_reconcile
                 || match desired_thread_id.as_deref() {
                     Some(thread_id) => bound_thread_id.as_deref() != Some(thread_id),
@@ -2182,7 +2194,11 @@ impl CodexBridge {
             socket: socket.to_path_buf(),
             thread_id: thread_id.to_string(),
         };
-        match self.restorations.retry_unresolved_via_reconnect(&key).await? {
+        match self
+            .restorations
+            .retry_unresolved_via_reconnect(&key)
+            .await?
+        {
             Some(RestorationResult::RestoredCold) | None => Ok(()),
             Some(RestorationResult::ArchiveRefused { code, message }) => Err(CodexRpcError::Rpc {
                 code,
@@ -2477,7 +2493,9 @@ async fn restore_archived_thread_via_verified_reconnect(
         match fresh.thread_unarchive(&key.thread_id).await {
             Ok(_) => Ok(()),
             Err(err) => {
-                if let Some(reason) = should_settle_unarchive_error(&err, codex_home, &key.thread_id) {
+                if let Some(reason) =
+                    should_settle_unarchive_error(&err, codex_home, &key.thread_id)
+                {
                     tracing::warn!(
                         target: "nexus::codex_bridge",
                         thread_id = %key.thread_id,
@@ -3007,7 +3025,8 @@ impl DeferredConfigReconcile {
     }
 
     fn is_superseded(&self, session: Option<&SessionId>, tracker: &CodexTurnTracker) -> bool {
-        tracker.is_revoked() || session.is_some_and(|sid| !self.transport.owns_binding(sid, tracker))
+        tracker.is_revoked()
+            || session.is_some_and(|sid| !self.transport.owns_binding(sid, tracker))
     }
 }
 
@@ -3080,9 +3099,7 @@ impl ConfigReconcileGate for DeferredConfigReconcile {
                 res = probe_fut => res,
             };
             if let Ok(Ok(read)) = probe_result {
-                let matching_thread = read
-                    .pointer("/thread/id")
-                    .and_then(Value::as_str)
+                let matching_thread = read.pointer("/thread/id").and_then(Value::as_str)
                     == Some(self.thread_id.as_str());
                 let status = read.pointer("/thread/status/type").and_then(Value::as_str);
                 if matching_thread
@@ -3241,7 +3258,11 @@ async fn resume_with_config_reconciliation(
     let thread_guard = restorations.lock_thread_reconcile(&restoration_key).await;
 
     if let Some(restored) = restorations
-        .finish_existing(&restoration_key, client.clone(), codex_home.map(Path::to_path_buf))
+        .finish_existing(
+            &restoration_key,
+            client.clone(),
+            codex_home.map(Path::to_path_buf),
+        )
         .await?
     {
         match restored {
@@ -3819,7 +3840,13 @@ async fn bind_thread(
             before_resume,
             verified_digest,
             thread_guard,
-        } => (resume, before_resume, verified_digest, None, Some(thread_guard)),
+        } => (
+            resume,
+            before_resume,
+            verified_digest,
+            None,
+            Some(thread_guard),
+        ),
         ReconcileOutcome::ArchiveRestorationPending(error) => return Err(error),
         ReconcileOutcome::DeferredActiveTurn {
             resume,

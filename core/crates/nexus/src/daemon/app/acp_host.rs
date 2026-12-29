@@ -58,20 +58,18 @@ impl AcpHostFactory for DaemonAcpHost {
                     NexusError::Invalid("ACP agent identity is absent".into()).to_contract_error()
                 })?;
             if agent.disabled_at.is_some() {
-                return Err(
-                    NexusError::Invalid("ACP agent identity is disabled".into())
-                        .to_contract_error(),
-                );
+                return Err(NexusError::Invalid("ACP agent identity is disabled".into())
+                    .to_contract_error());
             }
             let current = AgentRuntimes::new(&self.store)
                 .find_by_runtime_id(&runtime.0)
                 .await
                 .map_err(|e| e.to_contract_error())?;
             if current.as_ref().map(|row| row.agent_id.as_str()) != Some(aid) {
-                return Err(
-                    NexusError::Invalid("ACP runtime identity changed before capture".into())
-                        .to_contract_error(),
-                );
+                return Err(NexusError::Invalid(
+                    "ACP runtime identity changed before capture".into(),
+                )
+                .to_contract_error());
             }
             (aid.to_string(), row.agent.unwrap_or_default())
         };

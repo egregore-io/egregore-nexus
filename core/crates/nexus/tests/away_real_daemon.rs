@@ -16,9 +16,7 @@ use nexus::daemon::routing::route_request;
 use nexus_common::Config;
 use nexus_contracts::rpc::Request;
 use nexus_contracts::{Caller, SendRequest, SendTarget, SessionId, ThreadId, Tier};
-use nexus_store::repos::{
-    agent_away_status, AgentAwayStatus, NewSession, Sessions, Threads,
-};
+use nexus_store::repos::{agent_away_status, AgentAwayStatus, NewSession, Sessions, Threads};
 use nexus_store::Store;
 
 struct StandInAgentInput {
@@ -145,9 +143,13 @@ async fn killed_stand_in_agent_ignores_unaddressed_thread_posts_and_gets_direct_
         .unwrap()
         .expect("worker session row");
     assert_eq!(
-        agent_away_status(&state.store, worker_row.agent_id.as_deref(), &worker_session)
-            .await
-            .unwrap(),
+        agent_away_status(
+            &state.store,
+            worker_row.agent_id.as_deref(),
+            &worker_session
+        )
+        .await
+        .unwrap(),
         AgentAwayStatus::Away,
         "killed agent must be classified Away by single authoritative helper"
     );
@@ -253,7 +255,11 @@ async fn killed_stand_in_agent_ignores_unaddressed_thread_posts_and_gets_direct_
         },
     )
     .await;
-    assert!(dm_resp.error.is_none(), "DM send failed: {:?}", dm_resp.error);
+    assert!(
+        dm_resp.error.is_none(),
+        "DM send failed: {:?}",
+        dm_resp.error
+    );
 
     // Bring the stand-in agent back live and let the real EventLoop drain its inbox.
     let revived_input = Arc::new(StandInAgentInput {
@@ -279,7 +285,8 @@ async fn killed_stand_in_agent_ignores_unaddressed_thread_posts_and_gets_direct_
         .await;
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while revived_input.received.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline
+    while revived_input.received.lock().unwrap().is_empty()
+        && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -371,8 +378,8 @@ async fn active_binding_to_live_session_is_live_even_when_checked_with_stale_ses
 }
 
 #[tokio::test]
-async fn away_agent_wakes_for_wake_job_notify_and_delivery_failure_but_counts_quiet_job_and_quiet_notify()
-{
+async fn away_agent_wakes_for_wake_job_notify_and_delivery_failure_but_counts_quiet_job_and_quiet_notify(
+) {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("nexus.db");
     let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.unwrap());
@@ -487,7 +494,11 @@ async fn away_agent_wakes_for_wake_job_notify_and_delivery_failure_but_counts_qu
         },
     )
     .await;
-    assert!(resp.error.is_none(), "quiet job send failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "quiet job send failed: {:?}",
+        resp.error
+    );
     assert_eq!(
         count_in_flight().await,
         0,
@@ -546,7 +557,11 @@ async fn away_agent_wakes_for_wake_job_notify_and_delivery_failure_but_counts_qu
         },
     )
     .await;
-    assert!(resp.error.is_none(), "wake job send failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "wake job send failed: {:?}",
+        resp.error
+    );
     assert_eq!(
         count_in_flight().await,
         1,

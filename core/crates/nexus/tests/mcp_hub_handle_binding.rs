@@ -21,7 +21,10 @@ struct SyntheticProbe {
 impl SyntheticProbe {
     fn new(entries: Vec<(ProcessSnapshot, Option<PathBuf>)>) -> Self {
         Self {
-            procs: entries.into_iter().map(|(p, exe)| (p.pid, (p, exe))).collect(),
+            procs: entries
+                .into_iter()
+                .map(|(p, exe)| (p.pid, (p, exe)))
+                .collect(),
         }
     }
 }
@@ -110,12 +113,30 @@ fn mcp_hub_forwarder_requires_live_lock_exe_argv_and_exact_cgroup() {
     let nexus_bin = Path::new("/opt/nexus/bin/nexus");
     let probe = SyntheticProbe::new(vec![
         snap(1, 0, &["systemd"], None, Some("/sbin/init")),
-        snap(4000, 1, &["nexus", "mux-host"], None, Some("/opt/nexus/bin/nexus")),
-        snap(4050, 4000, &["agy", "--mode", "auto"], None, Some("/usr/local/bin/agy")),
+        snap(
+            4000,
+            1,
+            &["nexus", "mux-host"],
+            None,
+            Some("/opt/nexus/bin/nexus"),
+        ),
+        snap(
+            4050,
+            4000,
+            &["agy", "--mode", "auto"],
+            None,
+            Some("/usr/local/bin/agy"),
+        ),
         snap(
             7000,
             1,
-            &["/opt/nexus/bin/nexus", "mcp-hub", "run", "--bind", "127.0.0.1:4102"],
+            &[
+                "/opt/nexus/bin/nexus",
+                "mcp-hub",
+                "run",
+                "--bind",
+                "127.0.0.1:4102",
+            ],
             None,
             Some("/opt/nexus/bin/nexus"),
         ),
@@ -123,7 +144,9 @@ fn mcp_hub_forwarder_requires_live_lock_exe_argv_and_exact_cgroup() {
             7001,
             1,
             &["/opt/nexus/bin/nexus", "mcp-hub", "run"],
-            Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-mcp-hub.service"),
+            Some(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-mcp-hub.service",
+            ),
             Some("/opt/nexus/bin/nexus"),
         ),
         snap(9000, 1, &["bash", "-c", "curl"], None, Some("/bin/bash")),
@@ -191,7 +214,13 @@ fn mcp_hub_forwarder_requires_live_lock_exe_argv_and_exact_cgroup() {
     //    (d) spoofed argv `["nexus", "mcp-hub"]` from non-nexus `/proc/<pid>/exe` (`/tmp/evil`)
     let bypass_probe = SyntheticProbe::new(vec![
         snap(1, 0, &["systemd"], None, Some("/sbin/init")),
-        snap(4000, 1, &["nexus", "mux-host"], None, Some("/opt/nexus/bin/nexus")),
+        snap(
+            4000,
+            1,
+            &["nexus", "mux-host"],
+            None,
+            Some("/opt/nexus/bin/nexus"),
+        ),
         snap(
             8001,
             1,
@@ -215,7 +244,12 @@ fn mcp_hub_forwarder_requires_live_lock_exe_argv_and_exact_cgroup() {
             Some("/tmp/evil"),
         ),
     ]);
-    for (pid, hub) in [(8001, None), (8002, Some(8002)), (8003, Some(8003)), (8004, Some(8004))] {
+    for (pid, hub) in [
+        (8001, None),
+        (8002, Some(8002)),
+        (8003, Some(8003)),
+        (8004, Some(8004)),
+    ] {
         assert_eq!(
             verify_handle_binding_with_mcp_hub(
                 &unix_peer(pid),

@@ -202,7 +202,14 @@ async fn daemon_memory_and_signed_memory_settings_enforce_auth() {
         "local.settings.agentMemory.setAgent",
         "local.settings.agentMemory.deleteAgent",
     ] {
-        let denied = send_ipc_query(&sock, &token, Some(admin_agent_ipc.clone()), method, json!({})).await;
+        let denied = send_ipc_query(
+            &sock,
+            &token,
+            Some(admin_agent_ipc.clone()),
+            method,
+            json!({}),
+        )
+        .await;
         assert!(
             denied.error.is_some(),
             "admin-tier agent must be refused on {method}"
@@ -220,7 +227,11 @@ async fn daemon_memory_and_signed_memory_settings_enforce_auth() {
         json!({}),
     )
     .await;
-    assert!(op_mem.error.is_none(), "daemon.memory failed: {:?}", op_mem.error);
+    assert!(
+        op_mem.error.is_none(),
+        "daemon.memory failed: {:?}",
+        op_mem.error
+    );
 
     let op_store = send_ipc_query(
         &sock,

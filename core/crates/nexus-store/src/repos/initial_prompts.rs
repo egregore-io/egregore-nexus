@@ -181,7 +181,16 @@ impl<'a> InitialPromptDeliveries<'a> {
         }
         drop(rows);
         let inbox = crate::repos::Inbox::new(self.store);
-        for (runtime_id, agent_id, session_id, harness, rendered_prompt, client_message_id, created_at_ms) in &orphaned {
+        for (
+            runtime_id,
+            agent_id,
+            session_id,
+            harness,
+            rendered_prompt,
+            client_message_id,
+            created_at_ms,
+        ) in &orphaned
+        {
             let details = serde_json::json!({
                 "dlqSource": "initial_prompt",
                 "runtimeId": runtime_id,
@@ -210,7 +219,9 @@ impl<'a> InitialPromptDeliveries<'a> {
                     dead_lettered_at_ms: failed_at_ms,
                     attempt_count: 0,
                     error_code: "runtime_stopped".into(),
-                    error_reason: "Initial prompt could not be delivered because the target runtime stopped.".into(),
+                    error_reason:
+                        "Initial prompt could not be delivered because the target runtime stopped."
+                            .into(),
                     error_details_json: details,
                 })
                 .await;
@@ -224,7 +235,10 @@ impl<'a> InitialPromptDeliveries<'a> {
 
     /// Count orphaned `status = 'pending'` initial prompts for `agent_id` whose runtime is no
     /// longer active in `agent_runtimes`.
-    pub async fn orphaned_pending_count_for_agent(&self, agent_id: &str) -> Result<u64, NexusError> {
+    pub async fn orphaned_pending_count_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<u64, NexusError> {
         if agent_id.is_empty() {
             return Ok(0);
         }

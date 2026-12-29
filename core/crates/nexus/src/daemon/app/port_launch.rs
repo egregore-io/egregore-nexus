@@ -15,10 +15,11 @@ impl AppState {
             .await
             .map_err(|e| e.to_contract_error())?;
         let pre_synced_agent_id = if let Some(cfg) = req.launch_config.as_ref() {
-            cfg.validate(&[]).map_err(|msg| nexus_contracts::ContractError {
-                code: nexus_contracts::codes::INVALID_PARAMS,
-                message: msg,
-            })?;
+            cfg.validate(&[])
+                .map_err(|msg| nexus_contracts::ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: msg,
+                })?;
             // Sync Hub grants strictly before spawning whenever the durable agent_id is already
             // known (existing agent identity); for brand-new mock-port identities whose agent_id
             // derives from the returned session_id, sync right after spawn with full rollback.
@@ -60,11 +61,13 @@ impl AppState {
                     code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("persist launch config snapshot: {e}"),
                 })?;
-                Some(crate::daemon::launch_config::LaunchConfigSnapshotGuard::new_armed(
-                    std::path::Path::new(&self.nexus_home),
-                    &resp.session_id,
-                    previous,
-                ))
+                Some(
+                    crate::daemon::launch_config::LaunchConfigSnapshotGuard::new_armed(
+                        std::path::Path::new(&self.nexus_home),
+                        &resp.session_id,
+                        previous,
+                    ),
+                )
             } else {
                 Some(
                     crate::daemon::launch_config::apply_launch_config_before_spawn(

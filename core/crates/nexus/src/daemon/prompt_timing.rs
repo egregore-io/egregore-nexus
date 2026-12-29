@@ -155,18 +155,11 @@ impl PromptTiming {
 
     /// Compute the step-by-step latency snapshot using `fallback_now` if confirmation was not set.
     pub fn snapshot_at(&self, fallback_now: Instant) -> PromptTimingSnapshot {
-        let queue_wait_ms = u64::try_from(
-            self.claimed_at_ms
-                .saturating_sub(self.queued_at_ms)
-                .max(0),
-        )
-        .unwrap_or(0);
-        let claim_to_start_ms = u64::try_from(
-            self.started_at_ms
-                .saturating_sub(self.claimed_at_ms)
-                .max(0),
-        )
-        .unwrap_or(0);
+        let queue_wait_ms =
+            u64::try_from(self.claimed_at_ms.saturating_sub(self.queued_at_ms).max(0)).unwrap_or(0);
+        let claim_to_start_ms =
+            u64::try_from(self.started_at_ms.saturating_sub(self.claimed_at_ms).max(0))
+                .unwrap_or(0);
 
         let paste_us = read_slot_us(&self.paste_written_us);
         let composer_us = read_slot_us(&self.composer_verified_us);

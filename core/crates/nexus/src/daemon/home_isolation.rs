@@ -129,7 +129,9 @@ pub async fn enforce_daemon_home_isolation(store: &Store, nexus_home: &Path) -> 
             let active_runtimes = AgentRuntimes::new(store)
                 .list_active_or_pid_runtime_ids()
                 .await
-                .map_err(|e| format!("failed to list active runtimes for home isolation check: {e}"))?;
+                .map_err(|e| {
+                    format!("failed to list active runtimes for home isolation check: {e}")
+                })?;
             if !active_runtimes.is_empty() {
                 violations.push(format!(
                     "nexus.db belongs to NEXUS_HOME '{}' and still has {} un-scrubbed active/PID runtime(s) (e.g. {})",

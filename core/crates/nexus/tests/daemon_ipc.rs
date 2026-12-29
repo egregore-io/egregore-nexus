@@ -1087,7 +1087,10 @@ async fn pact_recorder_requires_operator_session_and_preserves_event_target() {
     legacy.caller.as_mut().unwrap().session_id = None;
     legacy.request_id = "pact-missing-session".into();
     let denied = daemon_ipc::handle_request(&state, "boot-token", legacy).await;
-    assert_eq!(denied.error.unwrap().code, nexus_contracts::codes::UNAUTHORIZED);
+    assert_eq!(
+        denied.error.unwrap().code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
 
     let response = daemon_ipc::handle_request(&state, "boot-token", request).await;
     assert!(response.error.is_none(), "{:?}", response.error);

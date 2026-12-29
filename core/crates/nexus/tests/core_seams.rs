@@ -22,9 +22,7 @@ use nexus::daemon::daemon_ipc::handle_request;
 use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::model_report::ModelEvidenceCapability;
-use nexus_contracts::telemetry::{
-    AccountQuotaSlot, TelemetryAvailability, TokenUsageSlot,
-};
+use nexus_contracts::telemetry::{AccountQuotaSlot, TelemetryAvailability, TokenUsageSlot};
 use nexus_contracts::{
     codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
     DAEMON_IPC_PROTOCOL_VERSION,
@@ -301,7 +299,9 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
     let unattached_err = resolve_launch_account_binding(&store, &nexus_home, "agt_01B", "claude")
         .await
         .unwrap_err();
-    assert!(unattached_err.to_string().contains("no attached claude account"));
+    assert!(unattached_err
+        .to_string()
+        .contains("no attached claude account"));
 
     // 7b) Offline `plugins disable`: re-sync an `active` row for agt_01A/claude in SQLite,
     // verify it launches while Enabled, then flip registry.json to `Disabled` WITHOUT touching
@@ -334,7 +334,10 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
         resolve_launch_account_binding(&store, &nexus_home, "agt_01A", "claude")
             .await
             .unwrap();
-    assert_eq!(active_while_enabled.account_ref.as_deref(), Some("acc_claude_2"));
+    assert_eq!(
+        active_while_enabled.account_ref.as_deref(),
+        Some("acc_claude_2")
+    );
 
     let mut reg_disabled = reg.clone();
     reg_disabled.plugins.get_mut("accounts").unwrap().state = PluginState::Disabled;
@@ -374,7 +377,13 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
         json!({}),
     )
     .await;
-    assert_eq!(after_clear.result.unwrap()["bindings"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        after_clear.result.unwrap()["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 
     // 8) Telemetry account_ref round-trip validation.
     let usage_slot = TokenUsageSlot {

@@ -18,9 +18,7 @@ use nexus::cli::commands::desktop::{
     write_codex_thread_binding, BridgeLoopConfig, CodexThreadBinding,
 };
 use nexus::cli::commands::listen::{ack_subscription_batch, split_ack};
-use nexus::cli::commands::mcp::{
-    mcp_identity, run_mcp_io, should_auto_register_mcp, McpArgs,
-};
+use nexus::cli::commands::mcp::{mcp_identity, run_mcp_io, should_auto_register_mcp, McpArgs};
 use nexus::cli::read_client::ReadClient;
 use nexus::cli::store_client::StoreClient;
 use nexus::daemon::{command_worker, AppState};
@@ -155,9 +153,7 @@ async fn send_dm_once_registered(sender: &StoreClient, to: &str, body: &str) -> 
             }
         }
     }
-    panic!(
-        "timed out waiting for {to} to auto-register before DM send; last_err={last_err:?}"
-    );
+    panic!("timed out waiting for {to} to auto-register before DM send; last_err={last_err:?}");
 }
 
 async fn in_flight_state(state: &AppState, message_id: &str) -> Option<String> {
@@ -173,7 +169,10 @@ async fn in_flight_state(state: &AppState, message_id: &str) -> Option<String> {
         )
         .await
         .unwrap();
-    rows.next().await.unwrap().map(|r| r.get::<String>(0).unwrap())
+    rows.next()
+        .await
+        .unwrap()
+        .map(|r| r.get::<String>(0).unwrap())
 }
 
 async fn assert_not_settled(state: &AppState, message_id: &str, context: &str) {
@@ -274,7 +273,12 @@ fn mcp_auto_register_policy_never_hijacks_managed_agent() {
         no_auto_register: false,
         channel: false,
     };
-    assert!(!should_auto_register_mcp(&managed_harness, None, None, None));
+    assert!(!should_auto_register_mcp(
+        &managed_harness,
+        None,
+        None,
+        None
+    ));
 }
 
 trait CloneMcpArgs {
@@ -388,7 +392,11 @@ async fn mcp_auto_registers_external_session_appears_in_members_and_round_trips_
     )
     .await;
     let dm_resp = read_json_line(&mut srv_out).await;
-    assert_eq!(dm_resp["result"]["isError"], json!(false), "dm failed: {dm_resp}");
+    assert_eq!(
+        dm_resp["result"]["isError"],
+        json!(false),
+        "dm failed: {dm_resp}"
+    );
 
     let peer_batch: NexusBatch = peer
         .command(
@@ -664,8 +672,7 @@ async fn watch_fallback_auto_registers_delivers_dm_and_acks() {
         .await
     });
 
-    let msg_id =
-        send_dm_once_registered(&peer, "desk-watch", "hello claude desktop watcher").await;
+    let msg_id = send_dm_once_registered(&peer, "desk-watch", "hello claude desktop watcher").await;
 
     let line = read_json_line(&mut reader).await;
     assert!(line["text"]
@@ -753,8 +760,15 @@ async fn watch_fallback_retries_transient_ack_error_without_re_emitting_output()
     // Writer is dropped once `watch_task` exits; next read must be EOF (no duplicate line written).
     let mut extra = String::new();
     let n = reader.read_line(&mut extra).await.unwrap();
-    assert_eq!(n, 0, "expected single emitted line, got duplicate: {extra:?}");
-    assert_eq!(*ack_attempts.lock().unwrap(), 2, "expected 1 transient failure + 1 successful ack");
+    assert_eq!(
+        n, 0,
+        "expected single emitted line, got duplicate: {extra:?}"
+    );
+    assert_eq!(
+        *ack_attempts.lock().unwrap(),
+        2,
+        "expected 1 transient failure + 1 successful ack"
+    );
     wait_for_acked(&state, &msg_id).await;
     worker.abort();
 }

@@ -2496,7 +2496,9 @@ fn contract_should_hold_for_revival(error: &nexus_contracts::ContractError) -> b
         return false;
     }
     let message = error.message.to_ascii_lowercase();
-    if message.contains("delivery outcome unknown") || message.contains("while the input was queued") {
+    if message.contains("delivery outcome unknown")
+        || message.contains("while the input was queued")
+    {
         return false;
     }
     message.contains("native binding was replaced")
@@ -2541,17 +2543,35 @@ mod quota_and_backoff_tests {
         let prompt_err = "headed raw PTY input prompt never rendered within 30s (Antigravity, agy_unknown_footer)";
 
         tracker.consecutive_deferrals = 1;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(5)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(5))
+        );
         tracker.consecutive_deferrals = 3;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(5)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(5))
+        );
         tracker.consecutive_deferrals = 4;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(15)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(15))
+        );
         tracker.consecutive_deferrals = 5;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(60)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(60))
+        );
         tracker.consecutive_deferrals = 6;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(300)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(300))
+        );
         tracker.consecutive_deferrals = 54;
-        assert_eq!(tracker.recheck_delay(base, prompt_err), Some(Duration::from_secs(300)));
+        assert_eq!(
+            tracker.recheck_delay(base, prompt_err),
+            Some(Duration::from_secs(300))
+        );
 
         // Timed quota_exhausted parks completely (None) so zero polling occurs before reset time.
         assert_eq!(

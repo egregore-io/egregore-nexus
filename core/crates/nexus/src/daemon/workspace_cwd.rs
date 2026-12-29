@@ -777,7 +777,9 @@ pub async fn migrate_legacy_workspace_cwds(
             (),
         )
         .await
-        .map_err(|e| nexus_common::NexusError::Store(format!("t1865 migration scan runtimes: {e}")))?;
+        .map_err(|e| {
+            nexus_common::NexusError::Store(format!("t1865 migration scan runtimes: {e}"))
+        })?;
 
     struct Candidate {
         runtime_id: String,
@@ -866,22 +868,20 @@ pub async fn migrate_legacy_workspace_cwds(
 
         let harness_lower = cand.harness.to_ascii_lowercase();
         if harness_lower == "agy" || harness_lower == "antigravity" {
-            let promoted = agy_add_dirs
-                .get(&cand.runtime_id)
-                .and_then(|dirs| {
-                    dirs.iter().find_map(|d| {
-                        let trimmed = d.trim();
-                        if trimmed.is_empty() {
-                            return None;
-                        }
-                        let exp = expand_tilde(trimmed, home_dir);
-                        if is_inside_nexus_storage(&exp, nexus_home) {
-                            None
-                        } else {
-                            Some(trimmed.to_string())
-                        }
-                    })
-                });
+            let promoted = agy_add_dirs.get(&cand.runtime_id).and_then(|dirs| {
+                dirs.iter().find_map(|d| {
+                    let trimmed = d.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    let exp = expand_tilde(trimmed, home_dir);
+                    if is_inside_nexus_storage(&exp, nexus_home) {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                })
+            });
             if let Some(ws) = promoted {
                 report.promoted += 1;
                 db_updates.push((cand.runtime_id.clone(), Some(ws.clone())));
@@ -935,8 +935,9 @@ pub async fn migrate_legacy_workspace_cwds(
         }
     }
 
-    let snapshot_json = serde_json::to_string(&report)
-        .map_err(|e| nexus_common::NexusError::Store(format!("serialize t1865 migration snapshot: {e}")))?;
+    let snapshot_json = serde_json::to_string(&report).map_err(|e| {
+        nexus_common::NexusError::Store(format!("serialize t1865 migration snapshot: {e}"))
+    })?;
     let now_ms = nexus_common::now();
 
     // Atomic commit on identity store (re-checking marker inside transaction for concurrency safety).
@@ -950,7 +951,9 @@ pub async fn migrate_legacy_workspace_cwds(
             libsql::params![WORKSPACE_CWD_MIGRATION_STATE_KEY],
         )
         .await
-        .map_err(|e| nexus_common::NexusError::Store(format!("t1865 migration marker check: {e}")))?;
+        .map_err(|e| {
+            nexus_common::NexusError::Store(format!("t1865 migration marker check: {e}"))
+        })?;
     if existing
         .next()
         .await
@@ -970,7 +973,9 @@ pub async fn migrate_legacy_workspace_cwds(
             libsql::params![new_cwd.clone(), runtime_id.clone()],
         )
         .await
-        .map_err(|e| nexus_common::NexusError::Store(format!("t1865 migration update runtime: {e}")))?;
+        .map_err(|e| {
+            nexus_common::NexusError::Store(format!("t1865 migration update runtime: {e}"))
+        })?;
     }
     txn.execute(
         "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",

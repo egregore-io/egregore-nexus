@@ -191,12 +191,18 @@ async fn copied_db_with_foreign_grant_runtime_and_socket_refuses_boot_until_scru
             .expect("re-read live core_epoch"),
         live_epoch_before
     );
-    assert!(live_sock.exists(), "live terminal socket must remain untouched");
+    assert!(
+        live_sock.exists(),
+        "live terminal socket must remain untouched"
+    );
 
     // 3. Scrub foreign state in bench_home -> startup guard now allows bench_home to boot cleanly.
     bench_store
         .identity_conn()
-        .execute("DELETE FROM daemon_state WHERE key = 'proxy_grants_state'", ())
+        .execute(
+            "DELETE FROM daemon_state WHERE key = 'proxy_grants_state'",
+            (),
+        )
         .await
         .expect("scrub foreign proxy grants");
     AgentRuntimes::new(&bench_store)
@@ -294,7 +300,8 @@ fn route_recovery_classifies_epoch_stale_and_control_auth_failures() {
 }
 
 #[tokio::test]
-async fn second_nexus_daemon_run_on_copied_db_exits_nonzero_and_leaves_live_proxy_and_socket_untouched() {
+async fn second_nexus_daemon_run_on_copied_db_exits_nonzero_and_leaves_live_proxy_and_socket_untouched(
+) {
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;

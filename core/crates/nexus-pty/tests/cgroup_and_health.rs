@@ -7,8 +7,8 @@ use nexus_pty::systemd_scope::{
     build_systemd_user_scope_command, wrap_in_systemd_user_scope, NO_SYSTEMD_SCOPE_ENV,
 };
 use nexus_pty::{
-    InputHealth, PtySession, RepaintWitness, ScreenModelBackend,
-    TerminalAttachment, TerminalBackend, TerminalWriter, TuiSubmitStrategy,
+    InputHealth, PtySession, RepaintWitness, ScreenModelBackend, TerminalAttachment,
+    TerminalBackend, TerminalWriter, TuiSubmitStrategy,
 };
 use portable_pty::{CommandBuilder, PtySize};
 use tokio::sync::broadcast;
@@ -132,7 +132,11 @@ fn terminal_scope_orders_daemon_stop_first_without_lifecycle_coupling() {
     for kind in ["tmux", "pty"] {
         let (_, args) = build_systemd_user_scope_command(kind, "private", "/bin/true", &[]);
         let boundary = args.iter().position(|arg| arg == "--").unwrap();
-        assert!(args[..boundary].iter().any(|arg| arg == "--property=Before=nexus-daemon.service"));
-        assert!(!args.iter().any(|arg| arg.contains("PartOf=") || arg.contains("Requires=") || arg.contains("BindsTo=")));
+        assert!(args[..boundary]
+            .iter()
+            .any(|arg| arg == "--property=Before=nexus-daemon.service"));
+        assert!(!args.iter().any(|arg| arg.contains("PartOf=")
+            || arg.contains("Requires=")
+            || arg.contains("BindsTo=")));
     }
 }

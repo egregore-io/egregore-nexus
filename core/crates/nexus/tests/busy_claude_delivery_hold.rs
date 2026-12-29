@@ -491,12 +491,18 @@ struct NativeSteerAcpAdapter {
     second_started: Arc<Notify>,
     release_first_turn: Arc<Semaphore>,
     steer_supported: std::sync::atomic::AtomicBool,
-    scripted_outcomes: Mutex<std::collections::VecDeque<Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError>>>,
+    scripted_outcomes: Mutex<
+        std::collections::VecDeque<
+            Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError>,
+        >,
+    >,
 }
 
 impl NativeSteerAcpAdapter {
     fn new(
-        scripted_outcomes: Vec<Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError>>,
+        scripted_outcomes: Vec<
+            Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError>,
+        >,
     ) -> Self {
         Self {
             prompts: Mutex::new(Vec::new()),
@@ -683,7 +689,11 @@ async fn native_steer_acp_settles_on_first_event_and_delivers_mid_turn_without_i
     );
 
     // Turn 1: long-running turn settles immediately on first model event and outlives completion_timeout.
-    let mut first = dm("m_t1085_first", "Operator User@workstation", "start long build");
+    let mut first = dm(
+        "m_t1085_first",
+        "Operator User@workstation",
+        "start long build",
+    );
     first.provenance.kind = Kind::Human;
     Messages::new(&store).insert(&first).await.unwrap();
     service.enqueue(&session, &first.id).await.unwrap();
@@ -702,7 +712,8 @@ async fn native_steer_acp_settles_on_first_event_and_delivers_mid_turn_without_i
     let prompts = adapter.prompts();
     assert_eq!(prompts.len(), 1);
     assert!(
-        prompts[0].contains("<nexus-batch") && prompts[0].contains("from=\"Operator User@workstation\""),
+        prompts[0].contains("<nexus-batch")
+            && prompts[0].contains("from=\"Operator User@workstation\""),
         "remote human DM must keep <nexus-batch> envelope: {}",
         prompts[0]
     );
@@ -716,7 +727,11 @@ async fn native_steer_acp_settles_on_first_event_and_delivers_mid_turn_without_i
     );
 
     // Mid-turn DM arrives while Turn 1 is still active -> delivered immediately via _session/steering.
-    let mut mid = dm("m_t1085_mid", "Operator User@workstation", "urgent mid-turn note");
+    let mut mid = dm(
+        "m_t1085_mid",
+        "Operator User@workstation",
+        "urgent mid-turn note",
+    );
     mid.provenance.kind = Kind::Human;
     Messages::new(&store).insert(&mid).await.unwrap();
     service.enqueue(&session, &mid.id).await.unwrap();

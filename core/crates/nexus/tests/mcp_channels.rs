@@ -135,10 +135,22 @@ async fn mcp_channel_enabled_consumer_wakes_confirms_replies_and_advances_queue(
 
     state
         .identity
-        .register(register_req("alice", "ck_alice", "other", Tier::Admin, Kind::Human))
+        .register(register_req(
+            "alice",
+            "ck_alice",
+            "other",
+            Tier::Admin,
+            Kind::Human,
+        ))
         .await
         .unwrap();
-    let ext_reg = register_req("ext-claude", "ck_ext_claude", "other", Tier::Agent, Kind::Agent);
+    let ext_reg = register_req(
+        "ext-claude",
+        "ck_ext_claude",
+        "other",
+        Tier::Agent,
+        Kind::Agent,
+    );
     state.identity.register(ext_reg.clone()).await.unwrap();
 
     let ext_store = StoreClient::from_store_with_identity_for_tests_resolving(
@@ -238,8 +250,14 @@ async fn mcp_channel_enabled_consumer_wakes_confirms_replies_and_advances_queue(
     assert_eq!(pushed1["jsonrpc"], json!("2.0"));
     assert!(pushed1.get("id").is_none());
     assert_eq!(pushed1["method"], json!("notifications/claude/channel"));
-    assert_eq!(pushed1["params"]["content"], json!("ping 1 over claude channel"));
-    assert_eq!(pushed1["params"]["meta"]["message_id"], json!(dm1.message_id.0));
+    assert_eq!(
+        pushed1["params"]["content"],
+        json!("ping 1 over claude channel")
+    );
+    assert_eq!(
+        pushed1["params"]["meta"]["message_id"],
+        json!(dm1.message_id.0)
+    );
     assert_eq!(pushed1["params"]["meta"]["from"], json!("alice"));
     assert_eq!(pushed1["params"]["meta"]["kind"], json!("human"));
     assert_eq!(pushed1["params"]["meta"]["scope"], json!("dm"));
@@ -284,8 +302,14 @@ async fn mcp_channel_enabled_consumer_wakes_confirms_replies_and_advances_queue(
 
     // 5. Confirming DM 1 released the push loop to deliver DM 2; confirm DM 2 via channel_ack.
     assert_eq!(pushed2["method"], json!("notifications/claude/channel"));
-    assert_eq!(pushed2["params"]["content"], json!("ping 2 over claude channel"));
-    assert_eq!(pushed2["params"]["meta"]["message_id"], json!(dm2.message_id.0));
+    assert_eq!(
+        pushed2["params"]["content"],
+        json!("ping 2 over claude channel")
+    );
+    assert_eq!(
+        pushed2["params"]["meta"]["message_id"],
+        json!(dm2.message_id.0)
+    );
 
     send_json_line(
         &mut client_to_server,
@@ -332,7 +356,13 @@ async fn mcp_channel_policy_disabled_no_handler_cannot_ack_and_leaves_dm_deliver
 
     state
         .identity
-        .register(register_req("alice", "ck_alice", "other", Tier::Admin, Kind::Human))
+        .register(register_req(
+            "alice",
+            "ck_alice",
+            "other",
+            Tier::Admin,
+            Kind::Human,
+        ))
         .await
         .unwrap();
     let ext_reg = register_req(
@@ -411,7 +441,10 @@ async fn mcp_channel_policy_disabled_no_handler_cannot_ack_and_leaves_dm_deliver
     // Policy-disabled host reads and discards the notification on stdout without a channel handler.
     let discarded = read_json_line(&mut server_out).await;
     assert_eq!(discarded["method"], json!("notifications/claude/channel"));
-    assert_eq!(discarded["params"]["meta"]["message_id"], json!(dm.message_id.0));
+    assert_eq!(
+        discarded["params"]["meta"]["message_id"],
+        json!(dm.message_id.0)
+    );
 
     // Unrelated tool calls — including a manual DM to alice without ack_message_id and a wrong
     // channel_ack id — must NEVER acknowledge the unseen DM.
@@ -513,7 +546,13 @@ async fn mcp_channel_does_not_ack_when_stdout_breaks_before_delivery() {
 
     state
         .identity
-        .register(register_req("alice", "ck_alice", "other", Tier::Admin, Kind::Human))
+        .register(register_req(
+            "alice",
+            "ck_alice",
+            "other",
+            Tier::Admin,
+            Kind::Human,
+        ))
         .await
         .unwrap();
     let ext_reg = register_req("ext-drop", "ck_ext_drop", "other", Tier::Agent, Kind::Agent);
@@ -571,7 +610,10 @@ async fn mcp_channel_does_not_ack_when_stdout_breaks_before_delivery() {
         {
             break;
         }
-        assert!(Instant::now() < sub_deadline, "timed out waiting for subscription");
+        assert!(
+            Instant::now() < sub_deadline,
+            "timed out waiting for subscription"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     drop(server_out);
@@ -600,12 +642,17 @@ async fn mcp_channel_does_not_ack_when_stdout_breaks_before_delivery() {
         {
             break;
         }
-        assert!(Instant::now() < unsub_deadline, "channel loop should exit after broken stdout");
+        assert!(
+            Instant::now() < unsub_deadline,
+            "channel loop should exit after broken stdout"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     assert_ne!(
-        in_flight_state(&state, &dm_ack.message_id.0).await.as_deref(),
+        in_flight_state(&state, &dm_ack.message_id.0)
+            .await
+            .as_deref(),
         Some("acked"),
         "message must remain unacked when writing notifications/claude/channel fails"
     );
@@ -712,10 +759,22 @@ async fn mcp_default_ordinary_client_leaves_dm_pending() {
 
     state
         .identity
-        .register(register_req("alice", "ck_alice", "other", Tier::Admin, Kind::Human))
+        .register(register_req(
+            "alice",
+            "ck_alice",
+            "other",
+            Tier::Admin,
+            Kind::Human,
+        ))
         .await
         .unwrap();
-    let ext_reg = register_req("ext-quiet", "ck_ext_quiet", "other", Tier::Agent, Kind::Agent);
+    let ext_reg = register_req(
+        "ext-quiet",
+        "ck_ext_quiet",
+        "other",
+        Tier::Agent,
+        Kind::Agent,
+    );
     state.identity.register(ext_reg.clone()).await.unwrap();
 
     let ext_store = StoreClient::from_store_with_identity_for_tests_resolving(
@@ -754,7 +813,9 @@ async fn mcp_default_ordinary_client_leaves_dm_pending() {
     )
     .await;
     let init_resp = read_json_line(&mut server_out).await;
-    assert!(init_resp["result"]["capabilities"].get("experimental").is_none());
+    assert!(init_resp["result"]["capabilities"]
+        .get("experimental")
+        .is_none());
     assert!(init_resp["result"]["instructions"]
         .as_str()
         .is_none_or(|s| !s.contains("<channel") && !s.contains("channel_ack")));
@@ -803,7 +864,9 @@ async fn mcp_default_ordinary_client_leaves_dm_pending() {
         "ordinary default MCP client must never open an inbox subscription"
     );
     assert_eq!(
-        in_flight_state(&state, &dm_ack.message_id.0).await.as_deref(),
+        in_flight_state(&state, &dm_ack.message_id.0)
+            .await
+            .as_deref(),
         Some("pending"),
         "DM must remain strictly pending when --channel opt-in is not set"
     );

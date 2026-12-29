@@ -234,7 +234,10 @@ fn producer_records_decode_to_a_wire_kind_core_accepts() {
 fn text_event_with_item_id_omits_empty_ids_and_validates_under_processing_schema() {
     let with_id = text_event_with_item_id("hello", Some("msg_abc"));
     assert_eq!(with_id.kind, AgentUpdateKind::Text);
-    assert_eq!(with_id.data, json!({ "text": "hello", "itemId": "msg_abc" }));
+    assert_eq!(
+        with_id.data,
+        json!({ "text": "hello", "itemId": "msg_abc" })
+    );
     validate_as_gateway_output(with_id.kind, &with_id.data)
         .expect("text_event_with_item_id with id passes nexus.processing/v1 validation");
 
@@ -249,7 +252,10 @@ fn text_event_with_item_id_omits_empty_ids_and_validates_under_processing_schema
     for (label, event) in [
         ("none", text_event_with_item_id("hello", None)),
         ("empty", text_event_with_item_id("hello", Some(""))),
-        ("whitespace", text_event_with_item_id("hello", Some(" \t\n "))),
+        (
+            "whitespace",
+            text_event_with_item_id("hello", Some(" \t\n ")),
+        ),
         ("text_event", text_event("hello")),
     ] {
         assert_eq!(event.kind, AgentUpdateKind::Text, "{label}");

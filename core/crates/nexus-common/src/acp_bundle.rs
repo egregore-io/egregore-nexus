@@ -116,7 +116,9 @@ pub fn validate_version(harness: &str, output: &str) -> Result<(), String> {
                 return Ok(());
             }
             let observed = version.map_or_else(|| "unknown".into(), |v| v.to_string());
-            Err(format!("cannot parse reported {harness} CLI version ({observed})"))
+            Err(format!(
+                "cannot parse reported {harness} CLI version ({observed})"
+            ))
         }
     }
 }
@@ -196,8 +198,7 @@ pub async fn check_native_command_with_timeout(
         );
         return Ok(());
     };
-    let (_, _, status) =
-        result.map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
+    let (_, _, status) = result.map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
     if !status.success() || out.len() > 8192 || err.len() > 8192 {
         return Err(format!(
             "cannot determine installed {harness} CLI version (--version: {status})"

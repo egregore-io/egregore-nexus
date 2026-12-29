@@ -95,7 +95,10 @@ fn extract_latest_user_message_text(val: &serde_json::Value) -> Option<String> {
             .iter()
             .rev()
             .find(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("user"))?;
-        let text = last_user.get("content").map(flatten_json_text).unwrap_or_default();
+        let text = last_user
+            .get("content")
+            .map(flatten_json_text)
+            .unwrap_or_default();
         return (!text.trim().is_empty()).then_some(text);
     }
     if let Some(input) = obj.get("input") {
@@ -135,7 +138,10 @@ fn extract_latest_user_message_text(val: &serde_json::Value) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .is_none_or(|r| r == "user")
         })?;
-        let text = last_user.get("parts").map(flatten_json_text).unwrap_or_default();
+        let text = last_user
+            .get("parts")
+            .map(flatten_json_text)
+            .unwrap_or_default();
         return (!text.trim().is_empty()).then_some(text);
     }
     for key in ["prompt", "message", "text"] {
@@ -417,7 +423,10 @@ impl DeliveryConfirmationTracker {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .or_else(|| head.map(|d| d.command.as_str()).filter(|s| !s.trim().is_empty()))
+            .or_else(|| {
+                head.map(|d| d.command.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
             .map(str::to_owned)
             .unwrap_or_else(nexus_common::new_trace_id);
         if let (Some(id), Some(d)) = (explicit, head) {
@@ -530,7 +539,10 @@ mod tests {
         assert!(!request_contains_text(&req, "1"));
 
         // Partial JSON streaming chunk must wait instead of raw-scanning system prompt.
-        assert!(!request_contains_text(br#"{"system":"ok yes 1","messages":["#, "ok"));
+        assert!(!request_contains_text(
+            br#"{"system":"ok yes 1","messages":["#,
+            "ok"
+        ));
     }
 
     #[test]

@@ -165,24 +165,22 @@ pub async fn run_retention_sweep_once(
     if !store.has_split_authority() {
         return Ok(RetentionSweepOutcome::default());
     }
-    let pact_samples = match crate::repos::pact_sampling::run_presweep_pact_samples_if_needed(
-        store, now,
-    )
-    .await
-    {
-        Ok(reports) => reports,
-        Err(err) => {
-            let category =
-                crate::repos::pact_sampling::EvidenceLookupError::classify_raw(&err.to_string())
-                    .category();
-            tracing::warn!(
-                target: "nexus_store::retention",
-                failure_category = category,
-                "history.pact_sample.presweep_failed"
-            );
-            Vec::new()
-        }
-    };
+    let pact_samples =
+        match crate::repos::pact_sampling::run_presweep_pact_samples_if_needed(store, now).await {
+            Ok(reports) => reports,
+            Err(err) => {
+                let category = crate::repos::pact_sampling::EvidenceLookupError::classify_raw(
+                    &err.to_string(),
+                )
+                .category();
+                tracing::warn!(
+                    target: "nexus_store::retention",
+                    failure_category = category,
+                    "history.pact_sample.presweep_failed"
+                );
+                Vec::new()
+            }
+        };
 
     let config = store.delivery_retention();
     let pruned = crate::repos::thread_history::prune(
@@ -378,7 +376,8 @@ mod queue_tests {
     }
 
     #[tokio::test]
-    async fn presweep_pact_sampling_runs_before_first_prune_permits_warnings_and_preserves_undelivered_dms() {
+    async fn presweep_pact_sampling_runs_before_first_prune_permits_warnings_and_preserves_undelivered_dms(
+    ) {
         let db = DaemonStore::open(":memory:").await.unwrap();
         let store = db.compatibility_store();
         let now = 20 * 24 * HOUR_MS;

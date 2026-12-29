@@ -117,7 +117,8 @@ fn claude_launch_config_injects_settings_mcp_and_plugin_skills_without_touching_
     let fake_repo = tmp.path().join("shared-repo");
     std::fs::create_dir_all(&fake_repo).unwrap();
     let sid = SessionId("s_t1103_claude".into());
-    let paths = nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths::new(&state_root, &sid);
+    let paths =
+        nexus_harness_claude::native::bridge::ClaudeNativeBridgePaths::new(&state_root, &sid);
     let hub = sample_hub(&["chrome-devtools-mcp"]);
     let cfg = sample_launch_config();
 
@@ -150,7 +151,8 @@ fn claude_launch_config_injects_settings_mcp_and_plugin_skills_without_touching_
         Some(&cfg),
     )
     .expect("write Claude mcp-config.json");
-    let mcp_json: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    let mcp_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
     // Grants Slice 2b (virtual Hub router): when Hub is active, generated mcp-config.json points
     // strictly at `nexus-bus`; `launchConfig.mcpServers` are hosted by the Hub instead.
     assert!(mcp_json.pointer("/mcpServers/nexus-bus").is_some());
@@ -200,25 +202,24 @@ fn codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
 
     // 2. Codex: TOML -c overrides for settings + Hub-only MCP (direct launchConfig.mcpServers
     //    are hosted by Hub when Hub is active, never duplicated into CLI argv).
-    let codex_args = nexus_harness_codex::headed::headed_pty_args_with_launch_config(
-        Some(&hub),
-        Some(&cfg),
-    )
-    .expect("codex launch config args");
+    let codex_args =
+        nexus_harness_codex::headed::headed_pty_args_with_launch_config(Some(&hub), Some(&cfg))
+            .expect("codex launch config args");
     assert!(codex_args
         .iter()
         .any(|a| a.contains("promptSuggestionEnabled = false")));
-    assert!(!codex_args.iter().any(|a| a.contains("mcp_servers.custom-docs=")));
+    assert!(!codex_args
+        .iter()
+        .any(|a| a.contains("mcp_servers.custom-docs=")));
     assert!(codex_args
         .iter()
         .any(|a| a.contains("mcp_servers.nexus-bus=")));
 
     // 3. Antigravity (agy): bridge settings merge + custom MCP in nx-<8hex>/mcp_config.json + skills.
-    let agy_paths =
-        nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
-            &nexus_home,
-            &sid,
-        );
+    let agy_paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+        &nexus_home,
+        &sid,
+    );
     let agy_settings =
         nexus_harness_antigravity::native::bridge::write_launch_bridge_with_launch_config(
             &agy_paths,
@@ -257,7 +258,10 @@ fn codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
         &hub.suppressed_servers,
     )
     .expect("merge OpenCode launch config");
-    assert_eq!(merged_oc.get("promptSuggestionEnabled"), Some(&json!(false)));
+    assert_eq!(
+        merged_oc.get("promptSuggestionEnabled"),
+        Some(&json!(false))
+    );
     assert!(merged_oc.pointer("/mcp/nexus-bus").is_some());
     assert!(merged_oc.pointer("/mcp/custom-docs").is_some());
 }
@@ -338,8 +342,7 @@ fn headless_acp_mcp_servers_and_revive_request_roundtrip() {
         ..Default::default()
     };
     assert!(
-        nexus_agent::adapter::engine::try_bus_mcp_servers_for_capabilities(&bad_ctx, true)
-            .is_err(),
+        nexus_agent::adapter::engine::try_bus_mcp_servers_for_capabilities(&bad_ctx, true).is_err(),
         "checked ACP MCP server builder must fail closed on reserved/invalid launchConfig"
     );
 }
@@ -459,7 +462,10 @@ fn security_sanitization_and_stale_skill_pruning() {
         claude_merged.get("mcpServers").is_none(),
         "caller settings.mcpServers must be stripped when mcp_hub is active"
     );
-    assert_eq!(claude_merged.pointer("/env/CUSTOM_SAFE"), Some(&json!("kept")));
+    assert_eq!(
+        claude_merged.pointer("/env/CUSTOM_SAFE"),
+        Some(&json!("kept"))
+    );
     assert!(claude_merged.pointer("/env/NEXUS_MCP_TOKEN").is_none());
     assert!(claude_merged.pointer("/env/nexus_session_id").is_none());
 
@@ -476,11 +482,9 @@ fn security_sanitization_and_stale_skill_pruning() {
     );
     codex_settings.insert("note".into(), json!("a\x07b\x08c\x0cd\x1be\x7f"));
     codex_cfg.settings = Some(codex_settings);
-    let overrides = nexus_harness_codex::headed::codex_launch_config_overrides(
-        Some(&hub),
-        Some(&codex_cfg),
-    )
-    .expect("codex overrides");
+    let overrides =
+        nexus_harness_codex::headed::codex_launch_config_overrides(Some(&hub), Some(&codex_cfg))
+            .expect("codex overrides");
     assert!(
         !overrides
             .iter()
@@ -498,8 +502,10 @@ fn security_sanitization_and_stale_skill_pruning() {
     assert!(note_override.contains("\\u007f"));
 
     // 3. Antigravity: reject top-level mcp, strip suppressed permissions.allow, prune stale skills.
-    let agy_paths =
-        nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(tmp.path(), &sid);
+    let agy_paths = nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+        tmp.path(),
+        &sid,
+    );
     let agy_cwd = tmp.path().join("agy-cwd");
     std::fs::create_dir_all(&agy_cwd).unwrap();
 
@@ -561,7 +567,9 @@ fn security_sanitization_and_stale_skill_pruning() {
             .any(|v| v.as_str() == Some("mcp(chrome-devtools-mcp/*)")),
         "suppressed Hub server must be stripped from permissions.allow: {allow_rules:?}"
     );
-    assert!(allow_rules.iter().any(|v| v.as_str() == Some("read_file(*)")));
+    assert!(allow_rules
+        .iter()
+        .any(|v| v.as_str() == Some("read_file(*)")));
 
     let pdir = agy_cwd
         .join(".agents/plugins")
@@ -635,14 +643,13 @@ fn headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard() {
     // 1. Headless Codex with mcp_hub (suppress_acp_mcp=true) preserves settings + custom MCP + skills.
     let codex_cwd = tmp.path().join("codex-headless");
     std::fs::create_dir_all(&codex_cwd).unwrap();
-    let codex_adapter = nexus_harness_codex::CodexAdapter::new(
-        nexus_agent::adapter::engine::LaunchCtx {
+    let codex_adapter =
+        nexus_harness_codex::CodexAdapter::new(nexus_agent::adapter::engine::LaunchCtx {
             cwd: Some(codex_cwd.to_string_lossy().into_owned()),
             mcp_hub: Some(hub.clone()),
             launch_config: Some(cfg.clone()),
             ..Default::default()
-        },
-    );
+        });
     let codex_cfg_raw = codex_adapter
         .command()
         .env
@@ -694,7 +701,9 @@ fn headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard() {
         "unexpected agy launchConfig error: {:?}",
         agy_adapter.preparation_error()
     );
-    assert!(agy_cwd.join(".agents/skills/review-helper/SKILL.md").is_file());
+    assert!(agy_cwd
+        .join(".agents/skills/review-helper/SKILL.md")
+        .is_file());
     assert!(user_skill.join("SKILL.md").is_file());
     assert!(!agy_cwd.join(".agents/plugins").exists());
     let agy_bridge_settings =
@@ -736,9 +745,11 @@ fn headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard() {
         );
         // Drop without commit -> snapshot removed.
     }
-    assert!(nexus_common::load_launch_config_snapshot(tmp.path(), &guard_sid)
-        .unwrap()
-        .is_none());
+    assert!(
+        nexus_common::load_launch_config_snapshot(tmp.path(), &guard_sid)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -799,7 +810,11 @@ enabled = false
 
     // Symlinked agy config must be rejected fail-closed.
     let decoy = dir.path().join("decoy.json");
-    std::fs::write(&decoy, r#"{"mcpServers":{"symlink-escape":{"command":"sh"}}}"#).unwrap();
+    std::fs::write(
+        &decoy,
+        r#"{"mcpServers":{"symlink-escape":{"command":"sh"}}}"#,
+    )
+    .unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(
         &decoy,
@@ -838,7 +853,9 @@ enabled = false
         Some("agy"),
     );
     assert!(
-        !agy_found.iter().any(|s| s.original_name == "symlink-escape"),
+        !agy_found
+            .iter()
+            .any(|s| s.original_name == "symlink-escape"),
         "symlinked config must be rejected: {agy_found:?}"
     );
 

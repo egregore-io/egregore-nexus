@@ -605,11 +605,20 @@ impl<'a> DeliveryObligations<'a> {
 
     /// A transport commit failed: unlike an ACK this also cancels the admission receipt.
     pub async fn abort_admission(&self, message: &str, recipient: &str) -> Result<(), NexusError> {
-        let tx = self.store.begin_identity_write_txn("abort_admission").await?;
-        tx.execute("DELETE FROM bus_receipts WHERE fingerprint='native' AND result=?1",
-            params![message]).await?;
-        tx.execute("DELETE FROM delivery_obligations WHERE message_id=?1 AND recipient_agent_id=?2",
-            params![message, recipient]).await?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("abort_admission")
+            .await?;
+        tx.execute(
+            "DELETE FROM bus_receipts WHERE fingerprint='native' AND result=?1",
+            params![message],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM delivery_obligations WHERE message_id=?1 AND recipient_agent_id=?2",
+            params![message, recipient],
+        )
+        .await?;
         tx.commit().await
     }
 

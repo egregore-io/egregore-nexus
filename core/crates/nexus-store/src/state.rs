@@ -300,7 +300,8 @@ pub enum StoreOpenProfile {
 /// anonymous memory. An explicit `NEXUS_STREAM_DB_PATH` opts nonstandard deployments into a named
 /// cross-process stream file.
 pub struct Store {
-    pub(crate) delivery_policy: Arc<std::sync::RwLock<crate::delivery_retention::DeliveryRetention>>,
+    pub(crate) delivery_policy:
+        Arc<std::sync::RwLock<crate::delivery_retention::DeliveryRetention>>,
     /// The live libSQL connection. Public so repos (and the migration test) can issue queries.
     pub conn: StoreConnection,
     /// Canonical path to the file-backed SQLite database when opened on disk (`None` for `:memory:`).
@@ -460,8 +461,7 @@ impl Store {
                 }
                 StoreOpenProfile::Transport => {
                     let cache_kib = env_positive_i64("NEXUS_TRANSPORT_DB_CACHE_KIB", 32_768);
-                    let mmap_bytes =
-                        env_positive_i64("NEXUS_TRANSPORT_DB_MMAP_BYTES", 134_217_728);
+                    let mmap_bytes = env_positive_i64("NEXUS_TRANSPORT_DB_MMAP_BYTES", 134_217_728);
                     pragmas.push(format!("PRAGMA cache_size=-{cache_kib}"));
                     #[cfg(target_pointer_width = "64")]
                     pragmas.push(format!("PRAGMA mmap_size={mmap_bytes}"));

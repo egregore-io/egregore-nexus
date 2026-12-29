@@ -158,11 +158,7 @@ fn sign_live_command(
 
 async fn start_test_daemon(
     boot_id: &str,
-) -> (
-    tempfile::TempDir,
-    daemon_ipc::DaemonIpcHandle,
-    AppState,
-) {
+) -> (tempfile::TempDir, daemon_ipc::DaemonIpcHandle, AppState) {
     let home = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(Store::open(":memory:").await.expect("open memory store"));
     store.migrate().await.expect("migrate");
@@ -410,7 +406,10 @@ async fn lifecycle_live_commands_enforce_operator_proof_and_idempotency() {
         ),
     )
     .await;
-    assert_eq!(unconfirmed_del.error.as_ref().unwrap().code, codes::FORBIDDEN);
+    assert_eq!(
+        unconfirmed_del.error.as_ref().unwrap().code,
+        codes::FORBIDDEN
+    );
     assert!(
         Agents::new(&state.store)
             .find_by_id("a_beta")
@@ -435,7 +434,10 @@ async fn lifecycle_live_commands_enforce_operator_proof_and_idempotency() {
         ),
     )
     .await;
-    assert_eq!(mismatched_del.error.as_ref().unwrap().code, codes::FORBIDDEN);
+    assert_eq!(
+        mismatched_del.error.as_ref().unwrap().code,
+        codes::FORBIDDEN
+    );
     assert!(
         Agents::new(&state.store)
             .find_by_id("a_beta")
@@ -544,7 +546,10 @@ async fn doctor_and_harness_queries_enforce_access_checks() {
         },
     )
     .await;
-    assert_eq!(avail_agent.error.as_ref().unwrap().code, codes::UNAUTHORIZED);
+    assert_eq!(
+        avail_agent.error.as_ref().unwrap().code,
+        codes::UNAUTHORIZED
+    );
 
     let models_agent = nexus::daemon::routing::route_request(
         &state,
@@ -606,7 +611,10 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     stream.flush().await.unwrap();
 
     let ack = read_ipc_frame(&mut stream).await;
-    assert!(ack.get("error").is_none() || ack["error"].is_null(), "subscribe ack failed: {ack}");
+    assert!(
+        ack.get("error").is_none() || ack["error"].is_null(),
+        "subscribe ack failed: {ack}"
+    );
 
     let snap = read_ipc_frame(&mut stream).await;
     assert_eq!(snap["event"], "live.snapshot");

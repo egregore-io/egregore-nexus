@@ -102,8 +102,8 @@ fn resolve_verified_lens_caller(
 
     let is_local_operator = c.locality == Locality::Local;
     if !is_local_operator {
-        let is_owner_passkey = c.tier == Tier::Admin
-            || caller_has_scope(c.access.as_deref(), &["owner"]);
+        let is_owner_passkey =
+            c.tier == Tier::Admin || caller_has_scope(c.access.as_deref(), &["owner"]);
         if !is_owner_passkey {
             if is_write {
                 if !caller_has_scope(c.access.as_deref(), &["operate", "message"]) {

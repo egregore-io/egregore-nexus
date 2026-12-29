@@ -253,24 +253,21 @@ async fn cli_resume_by_headed_opencode_session_keeps_that_exact_identity() {
     let store = store_client(state.store.clone());
     let read = read_client(state.store.clone());
     let target = registered.session_id.0.clone();
-    let task =
-        tokio::spawn(
-            async move {
-                resume::resume(
-                    &store,
-                    &read,
-                    ResumeArgs {
-                        target,
-                        headless: false,
-                        headed: false,
-                        launch_config_file: None,
-                        stop_conflicting: false,
-                    },
-                    false,
-                )
-                .await
+    let task = tokio::spawn(async move {
+        resume::resume(
+            &store,
+            &read,
+            ResumeArgs {
+                target,
+                headless: false,
+                headed: false,
+                launch_config_file: None,
+                stop_conflicting: false,
             },
-        );
+            false,
+        )
+        .await
+    });
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
         .mark_done(
@@ -299,24 +296,21 @@ async fn cli_resume_rejects_a_daemon_success_that_replaces_the_selected_session(
     let store = store_client(state.store.clone());
     let read = read_client(state.store.clone());
     let target = original.0.clone();
-    let task =
-        tokio::spawn(
-            async move {
-                resume::resume(
-                    &store,
-                    &read,
-                    ResumeArgs {
-                        target,
-                        headless: false,
-                        headed: false,
-                        launch_config_file: None,
-                        stop_conflicting: false,
-                    },
-                    true,
-                )
-                .await
+    let task = tokio::spawn(async move {
+        resume::resume(
+            &store,
+            &read,
+            ResumeArgs {
+                target,
+                headless: false,
+                headed: false,
+                launch_config_file: None,
+                stop_conflicting: false,
             },
-        );
+            true,
+        )
+        .await
+    });
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
         .mark_done(
@@ -571,10 +565,9 @@ async fn daemon_resume_preserves_headless_acp_codex_without_flipping_to_appserve
     std::fs::create_dir_all(&project_cwd).unwrap();
     let cwd_str = project_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(ResumeCallLog::default()));
@@ -690,10 +683,9 @@ async fn daemon_resume_preserves_headless_acp_opencode_and_acp_pure_harnesses() 
     let oc_cwd_str = oc_cwd.to_string_lossy().into_owned();
     let pi_cwd_str = pi_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(ResumeCallLog::default()));
@@ -800,10 +792,7 @@ async fn daemon_resume_preserves_headless_acp_opencode_and_acp_pure_harnesses() 
     assert_eq!(recorded.new_session_only_calls, 0);
     assert_eq!(
         recorded.resumed_keys,
-        vec![
-            "oc-acp-conv-158".to_string(),
-            "pi-acp-conv-158".to_string()
-        ]
+        vec!["oc-acp-conv-158".to_string(), "pi-acp-conv-158".to_string()]
     );
     assert_eq!(recorded.cwds, vec![Some(oc_cwd_str), Some(pi_cwd_str)]);
 }
@@ -815,10 +804,9 @@ async fn daemon_headless_resume_fails_closed_when_unmatched_instead_of_fresh_ses
     std::fs::create_dir_all(&project_cwd).unwrap();
     let cwd_str = project_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(ResumeCallLog::default()));
@@ -901,10 +889,9 @@ async fn resume_plan_reads_split_authority_capsule_key_rejects_conflicts_and_res
     std::fs::create_dir_all(&project_cwd).unwrap();
     let cwd_str = project_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
     let state = AppState::wire(store.clone(), &Config::default());
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1014,10 +1001,9 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
     let acp_cwd_str = acp_cwd.to_string_lossy().into_owned();
     let pty_cwd_str = pty_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(ResumeCallLog::default()));
@@ -1182,7 +1168,9 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
         .await
         .unwrap_err();
     assert_eq!(wrong_transport.code, codes::INVALID_PARAMS);
-    assert!(wrong_transport.message.contains("does not match active runtime transport"));
+    assert!(wrong_transport
+        .message
+        .contains("does not match active runtime transport"));
 
     {
         let recorded = log.lock().unwrap();
@@ -1290,10 +1278,9 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
     std::fs::create_dir_all(&project_cwd).unwrap();
     let cwd_str = project_cwd.to_string_lossy().into_owned();
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(ResumeCallLog::default()));

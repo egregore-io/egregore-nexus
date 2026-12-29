@@ -2461,8 +2461,7 @@ fn user_input_events(events: &[WsEvent]) -> Vec<serde_json::Value> {
 /// preserving distinct consecutive turns with different `parentUuid` (even with identical text)
 /// and leaving the Claude JSONL file completely untouched.
 #[tokio::test]
-async fn replay_captured_rewind_cases_emit_one_active_user_bubble()
-{
+async fn replay_captured_rewind_cases_emit_one_active_user_bubble() {
     let cases: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
         // (parent_uuid, uuid_a, pid_a, text_a, uuid_b, pid_b, text_b)
         (
@@ -2632,9 +2631,15 @@ async fn replay_captured_rewind_cases_emit_one_active_user_bubble()
             "case {idx} must emit exactly 1 active-branch user_input (got {inputs:?})"
         );
         assert_eq!(inputs.len(), 1, "case {idx}: {inputs:?}");
-        assert_eq!(inputs[0]["text"], text_b, "case {idx} must keep active sibling B");
+        assert_eq!(
+            inputs[0]["text"], text_b,
+            "case {idx} must keep active sibling B"
+        );
         assert_eq!(inputs[0]["promptId"], pid_b, "case {idx} promptId");
-        assert_eq!(inputs[0]["parentUuid"], parent_uuid, "case {idx} parentUuid");
+        assert_eq!(
+            inputs[0]["parentUuid"], parent_uuid,
+            "case {idx} parentUuid"
+        );
         // Nothing is ever deleted or modified in the JSONL file.
         assert_eq!(
             std::fs::read_to_string(&transcript).unwrap(),
@@ -2689,14 +2694,22 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         ),
     )
     .unwrap();
-    let pass1 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
-        .await
-        .unwrap();
+    let pass1 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(pass1.user_input_events, 1);
 
     // Pass 2 (7.5s later): L24210 arrives with identical text & same parentUuid -> MUST suppress.
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
         writeln!(
             f,
             "{}",
@@ -2711,7 +2724,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
             })
         )
         .unwrap();
-        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        let mut h = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
         writeln!(
             h,
             "{}",
@@ -2728,9 +2744,14 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         )
         .unwrap();
     }
-    let pass2 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
-        .await
-        .unwrap();
+    let pass2 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pass2.user_input_events, 0,
         "identical-text rewind on same parentUuid must not emit a duplicate user_input"
@@ -2738,7 +2759,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
 
     // Pass 3: Edited rewind case (L22254 emitted live, then L22267 replaces it in Pass 4).
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
         writeln!(
             f,
             "{}",
@@ -2753,7 +2777,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
             })
         )
         .unwrap();
-        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        let mut h = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
         writeln!(
             h,
             "{}",
@@ -2770,9 +2797,14 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         )
         .unwrap();
     }
-    let pass3 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
-        .await
-        .unwrap();
+    let pass3 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(pass3.user_input_events, 1);
     let pass3_cid = user_input_events(&sink.events.lock().unwrap())
         .last()
@@ -2783,7 +2815,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
 
     // Pass 4: Edited sibling on the same parentUuid stamps supersedesClientMessageId = pass3_cid.
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
         writeln!(
             f,
             "{}",
@@ -2798,7 +2833,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
             })
         )
         .unwrap();
-        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        let mut h = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
         writeln!(
             h,
             "{}",
@@ -2815,9 +2853,14 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         )
         .unwrap();
     }
-    let pass4 = forward_once(store.clone(), session.clone(), paths.clone(), Arc::new(sink.clone()))
-        .await
-        .unwrap();
+    let pass4 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(pass4.user_input_events, 1);
     let inputs = user_input_events(&sink.events.lock().unwrap());
     let replacement = inputs.last().unwrap();
@@ -2825,12 +2868,18 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         replacement["text"],
         "that is bullshit, lens should autot rust anything under there"
     );
-    assert_eq!(replacement["parentUuid"], "eda1b5db-b290-4327-97e7-999e7d43bab2");
+    assert_eq!(
+        replacement["parentUuid"],
+        "eda1b5db-b290-4327-97e7-999e7d43bab2"
+    );
     assert_eq!(replacement["supersedesClientMessageId"], pass3_cid);
 
     // Pass 5: A genuinely new turn with a DIFFERENT parentUuid (even with identical text!) emits.
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&transcript).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
         writeln!(
             f,
             "{}",
@@ -2845,7 +2894,10 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
             })
         )
         .unwrap();
-        let mut h = std::fs::OpenOptions::new().append(true).open(&paths.hook_log_path).unwrap();
+        let mut h = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
         writeln!(
             h,
             "{}",
@@ -2872,7 +2924,8 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
 }
 
 #[tokio::test]
-async fn fresh_session_start_captures_first_assistant_reply_written_before_discovery_exactly_once() {
+async fn fresh_session_start_captures_first_assistant_reply_written_before_discovery_exactly_once()
+{
     let (store, session, paths, sink) = setup("fresh-first-turn-before-discovery").await;
     let real_transcript = paths.bridge_dir.join("claude-fresh-session.jsonl");
     std::fs::write(
@@ -3066,9 +3119,13 @@ async fn clear_session_start_starts_at_zero_even_after_prior_session() {
             + "\n",
     )
     .unwrap();
-    repo.set_claude_session(&session, "claude-before-clear", Some(old_transcript.clone()))
-        .await
-        .unwrap();
+    repo.set_claude_session(
+        &session,
+        "claude-before-clear",
+        Some(old_transcript.clone()),
+    )
+    .await
+    .unwrap();
     repo.set_transcript_path_and_cursor(&session, old_transcript, 0)
         .await
         .unwrap();

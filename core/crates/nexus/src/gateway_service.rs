@@ -289,13 +289,7 @@ pub fn launchd_restart_with(
     definition: &str,
     mut run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
 ) -> Result<(), String> {
-    launchd_restart_with_sleep(
-        domain,
-        label,
-        definition,
-        &mut run,
-        &mut std::thread::sleep,
-    )
+    launchd_restart_with_sleep(domain, label, definition, &mut run, &mut std::thread::sleep)
 }
 
 #[doc(hidden)]

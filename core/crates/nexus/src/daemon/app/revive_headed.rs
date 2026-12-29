@@ -470,7 +470,10 @@ impl AppState {
                     Some(Some(false)) => nexus_contracts::RecoveryStatus::Exited,
                     Some(None)
                         if confirmed_absent
-                            && self.agent_concrete.as_ref().is_some_and(|agent| !agent.has_session(sid)) =>
+                            && self
+                                .agent_concrete
+                                .as_ref()
+                                .is_some_and(|agent| !agent.has_session(sid)) =>
                     {
                         nexus_contracts::RecoveryStatus::Exited
                     }
@@ -1281,13 +1284,12 @@ impl AppState {
             mcp_hub: None,
             mcp_hub_guard: None,
         };
-        let effective_transport =
-            crate::daemon::preferred_mode::resolve_effective_transport(
-                std::path::Path::new(&self.nexus_home),
-                row.agent_id.as_deref(),
-                row.transport.as_deref(),
-                row.agent.as_deref(),
-            );
+        let effective_transport = crate::daemon::preferred_mode::resolve_effective_transport(
+            std::path::Path::new(&self.nexus_home),
+            row.agent_id.as_deref(),
+            row.transport.as_deref(),
+            row.agent.as_deref(),
+        );
         match revive_route(effective_transport.as_deref()) {
             ReviveRoute::Acp => {
                 // Reload compatibility row and identity capsule strictly UNDER the lifecycle
@@ -2787,8 +2789,7 @@ impl AppState {
                             }
                         }
                         if pi_proxy_attached {
-                            if let Some(route) =
-                                supervisor.detach_pi_proxy_route(&m.row.session_id)
+                            if let Some(route) = supervisor.detach_pi_proxy_route(&m.row.session_id)
                             {
                                 let _ = route.retire().await;
                             }
@@ -3163,7 +3164,8 @@ impl AppState {
                 {
                     let same_owner =
                         observation.is_some_and(|observed| observed.owns_runtime_observer(&fresh));
-                    let telemetry_bumped = fresh.model_report_revision != runtime.model_report_revision
+                    let telemetry_bumped = fresh.model_report_revision
+                        != runtime.model_report_revision
                         || fresh.model_observer_sequence != runtime.model_observer_sequence;
                     if same_owner && telemetry_bumped {
                         if let Some(fc) = nexus_store::repos::IdentitySessions::new(&self.store)
@@ -3586,9 +3588,8 @@ impl AppState {
                         )
                         .is_some();
                     if !adopted_key {
-                        if let Err(error) = self
-                            .session_key_proofs
-                            .mint_session_key_from_stored_handle(
+                        if let Err(error) =
+                            self.session_key_proofs.mint_session_key_from_stored_handle(
                                 std::path::Path::new(&self.nexus_home),
                                 &m.row.session_id.0,
                                 stored_key,

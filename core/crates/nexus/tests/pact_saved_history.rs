@@ -323,7 +323,11 @@ impl PactTestFixture {
             }
         });
         let reg_path = nexus_home.join("plugins").join("registry.json");
-        fs::write(&reg_path, serde_json::to_vec_pretty(&registry_json).unwrap()).unwrap();
+        fs::write(
+            &reg_path,
+            serde_json::to_vec_pretty(&registry_json).unwrap(),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -338,7 +342,9 @@ impl PactTestFixture {
     }
 
     fn write_pact_rows(&self, agent_id: &str, session_id: &str, rows: &[Value]) {
-        let p = self.hooks_root.join(format!("{agent_id}__{session_id}.json"));
+        let p = self
+            .hooks_root
+            .join(format!("{agent_id}__{session_id}.json"));
         fs::write(p, serde_json::to_vec(rows).unwrap()).unwrap();
     }
 
@@ -707,15 +713,51 @@ async fn pact_history_prunes_rewound_branches_including_assistant_replies_across
     insert_session(&store, "sess_rewind", "ag_rewind", "rewinder").await;
 
     let rows = vec![
-        mk_row(1, 0, "rec_u_alpha", "user_input", json!({ "text": "first prompt", "clientMessageId": "cm_alpha" })),
-        mk_row(1, 1, "rec_a_alpha", "text", json!({ "text": "first answer" })),
+        mk_row(
+            1,
+            0,
+            "rec_u_alpha",
+            "user_input",
+            json!({ "text": "first prompt", "clientMessageId": "cm_alpha" }),
+        ),
+        mk_row(
+            1,
+            1,
+            "rec_a_alpha",
+            "text",
+            json!({ "text": "first answer" }),
+        ),
         mk_row(1, 2, "rec_e_alpha", "turn_end", json!({ "ok": true })),
         // Two turns that will be rewound:
-        mk_row(2, 0, "rec_u_beta_old", "user_input", json!({ "text": "rewound prompt beta", "clientMessageId": "cm_beta_old", "parentUuid": "cm_alpha" })),
-        mk_row(2, 1, "rec_a_beta_old", "text", json!({ "text": "rewound answer beta" })),
+        mk_row(
+            2,
+            0,
+            "rec_u_beta_old",
+            "user_input",
+            json!({ "text": "rewound prompt beta", "clientMessageId": "cm_beta_old", "parentUuid": "cm_alpha" }),
+        ),
+        mk_row(
+            2,
+            1,
+            "rec_a_beta_old",
+            "text",
+            json!({ "text": "rewound answer beta" }),
+        ),
         mk_row(2, 2, "rec_e_beta_old", "turn_end", json!({ "ok": true })),
-        mk_row(3, 0, "rec_u_gamma_old", "user_input", json!({ "text": "rewound prompt gamma", "clientMessageId": "cm_gamma_old", "parentUuid": "cm_beta_old" })),
-        mk_row(3, 1, "rec_a_gamma_old", "text", json!({ "text": "rewound answer gamma" })),
+        mk_row(
+            3,
+            0,
+            "rec_u_gamma_old",
+            "user_input",
+            json!({ "text": "rewound prompt gamma", "clientMessageId": "cm_gamma_old", "parentUuid": "cm_beta_old" }),
+        ),
+        mk_row(
+            3,
+            1,
+            "rec_a_gamma_old",
+            "text",
+            json!({ "text": "rewound answer gamma" }),
+        ),
         mk_row(3, 2, "rec_e_gamma_old", "turn_end", json!({ "ok": true })),
         // Replacement branch superseding both rewound turns:
         mk_row(
@@ -731,10 +773,28 @@ async fn pact_history_prunes_rewound_branches_including_assistant_replies_across
                 "supersedesClientMessageIds": ["cm_beta_old", "cm_gamma_old"],
             }),
         ),
-        mk_row(4, 1, "rec_a_beta_new", "text", json!({ "text": "replacement answer beta" })),
+        mk_row(
+            4,
+            1,
+            "rec_a_beta_new",
+            "text",
+            json!({ "text": "replacement answer beta" }),
+        ),
         mk_row(4, 2, "rec_e_beta_new", "turn_end", json!({ "ok": true })),
-        mk_row(5, 0, "rec_u_delta", "user_input", json!({ "text": "latest active prompt", "clientMessageId": "cm_delta", "parentUuid": "cm_beta_new" })),
-        mk_row(5, 1, "rec_a_delta", "text", json!({ "text": "latest active answer" })),
+        mk_row(
+            5,
+            0,
+            "rec_u_delta",
+            "user_input",
+            json!({ "text": "latest active prompt", "clientMessageId": "cm_delta", "parentUuid": "cm_beta_new" }),
+        ),
+        mk_row(
+            5,
+            1,
+            "rec_a_delta",
+            "text",
+            json!({ "text": "latest active answer" }),
+        ),
         mk_row(5, 2, "rec_e_delta", "turn_end", json!({ "ok": true })),
     ];
     fx.write_pact_rows("ag_rewind", "sess_rewind", &rows);
@@ -750,8 +810,14 @@ async fn pact_history_prunes_rewound_branches_including_assistant_replies_across
         };
         let res = call_rpc(&state, "session.history", params).await;
         for t in res["turns"].as_array().unwrap() {
-            let u = t["messages"][0]["blocks"][0]["text"].as_str().unwrap().to_string();
-            let a = t["messages"][1]["blocks"][0]["text"].as_str().unwrap().to_string();
+            let u = t["messages"][0]["blocks"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let a = t["messages"][1]["blocks"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
             // Ensure no rewound assistant reply leaked onto an earlier turn.
             assert_eq!(t["messages"][1]["blocks"].as_array().unwrap().len(), 1);
             collected.push((u, a));
@@ -766,7 +832,10 @@ async fn pact_history_prunes_rewound_branches_including_assistant_replies_across
         collected,
         vec![
             ("latest active prompt".into(), "latest active answer".into()),
-            ("replacement prompt beta".into(), "replacement answer beta".into()),
+            (
+                "replacement prompt beta".into(),
+                "replacement answer beta".into()
+            ),
             ("first prompt".into(), "first answer".into()),
         ]
     );
@@ -781,14 +850,50 @@ async fn pact_history_keeps_legacy_steps_null_and_fetches_truncated_blocks_in_o1
     let big_answer = "A".repeat(24 * 1024);
     let big_tool_output = "T".repeat(20 * 1024);
     let rows = vec![
-        mk_row(1, 0, "rec_leg_u", "user_input", json!({ "text": "old unnumbered prompt", "clientMessageId": "cm_leg" })),
-        mk_row(1, 1, "rec_leg_t_start", "tool_call", json!({ "id": "call_big", "tool": "Read", "input": { "path": "big.txt" }, "status": "running" })),
-        mk_row(1, 2, "rec_leg_t_done", "tool_call", json!({ "id": "call_big", "tool": "Read", "output": big_tool_output, "status": "completed" })),
+        mk_row(
+            1,
+            0,
+            "rec_leg_u",
+            "user_input",
+            json!({ "text": "old unnumbered prompt", "clientMessageId": "cm_leg" }),
+        ),
+        mk_row(
+            1,
+            1,
+            "rec_leg_t_start",
+            "tool_call",
+            json!({ "id": "call_big", "tool": "Read", "input": { "path": "big.txt" }, "status": "running" }),
+        ),
+        mk_row(
+            1,
+            2,
+            "rec_leg_t_done",
+            "tool_call",
+            json!({ "id": "call_big", "tool": "Read", "output": big_tool_output, "status": "completed" }),
+        ),
         mk_row(1, 3, "rec_leg_a", "text", json!({ "text": big_answer })),
         // Paired compaction kept; orphan ended compaction dropped fail-closed.
-        mk_row(1, 4, "rec_leg_c_start", "compaction", json!({ "operationId": "cmp_ok", "phase": "started", "source": "seen", "startedAt": 1000 })),
-        mk_row(1, 5, "rec_leg_c_end", "compaction", json!({ "operationId": "cmp_ok", "phase": "ended", "source": "seen", "startedAt": 1000, "endedAt": 1500, "summary": "context compacted" })),
-        mk_row(1, 6, "rec_leg_c_orphan", "compaction", json!({ "operationId": "cmp_orphan", "phase": "ended", "source": "seen", "endedAt": 1600 })),
+        mk_row(
+            1,
+            4,
+            "rec_leg_c_start",
+            "compaction",
+            json!({ "operationId": "cmp_ok", "phase": "started", "source": "seen", "startedAt": 1000 }),
+        ),
+        mk_row(
+            1,
+            5,
+            "rec_leg_c_end",
+            "compaction",
+            json!({ "operationId": "cmp_ok", "phase": "ended", "source": "seen", "startedAt": 1000, "endedAt": 1500, "summary": "context compacted" }),
+        ),
+        mk_row(
+            1,
+            6,
+            "rec_leg_c_orphan",
+            "compaction",
+            json!({ "operationId": "cmp_orphan", "phase": "ended", "source": "seen", "endedAt": 1600 }),
+        ),
         mk_row(1, 7, "rec_leg_end", "turn_end", json!({ "ok": true })),
     ];
     fx.write_pact_rows("ag_legacy_pact", "sess_legacy_pact", &rows);
@@ -909,10 +1014,28 @@ async fn pact_history_discovers_recording_from_alternate_gateway_port_when_gatew
 
     let big_body = "G".repeat(20 * 1024);
     let rows = vec![
-        mk_row(1, 0, "rec_alt_u_one", "user_input", json!({ "text": "alt port turn one", "clientMessageId": "cm_alt_one" })),
-        mk_row(1, 1, "rec_alt_a_one", "text", json!({ "text": "alt port reply one" })),
+        mk_row(
+            1,
+            0,
+            "rec_alt_u_one",
+            "user_input",
+            json!({ "text": "alt port turn one", "clientMessageId": "cm_alt_one" }),
+        ),
+        mk_row(
+            1,
+            1,
+            "rec_alt_a_one",
+            "text",
+            json!({ "text": "alt port reply one" }),
+        ),
         mk_row(1, 2, "rec_alt_e_one", "turn_end", json!({ "ok": true })),
-        mk_row(2, 0, "rec_alt_u_two", "user_input", json!({ "text": "alt port turn two", "clientMessageId": "cm_alt_two" })),
+        mk_row(
+            2,
+            0,
+            "rec_alt_u_two",
+            "user_input",
+            json!({ "text": "alt port turn two", "clientMessageId": "cm_alt_two" }),
+        ),
         mk_row(2, 1, "rec_alt_a_two", "text", json!({ "text": big_body })),
         mk_row(2, 2, "rec_alt_e_two", "turn_end", json!({ "ok": true })),
     ];
@@ -935,7 +1058,10 @@ async fn pact_history_discovers_recording_from_alternate_gateway_port_when_gatew
     )
     .await;
     assert_eq!(p_one["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(p_one["turns"][0]["messages"][0]["blocks"][0]["text"], "alt port turn two");
+    assert_eq!(
+        p_one["turns"][0]["messages"][0]["blocks"][0]["text"],
+        "alt port turn two"
+    );
     assert_eq!(p_one["hasMore"], true);
 
     // Fetch oversized block in full via session.history.block using the carried gateway origin.
@@ -961,7 +1087,10 @@ async fn pact_history_discovers_recording_from_alternate_gateway_port_when_gatew
     .await;
     assert_eq!(p_two["hasMore"], false);
     assert_eq!(p_two["turns"].as_array().unwrap().len(), 1);
-    assert_eq!(p_two["turns"][0]["messages"][0]["blocks"][0]["text"], "alt port turn one");
+    assert_eq!(
+        p_two["turns"][0]["messages"][0]["blocks"][0]["text"],
+        "alt port turn one"
+    );
 }
 
 #[tokio::test]
@@ -986,7 +1115,13 @@ async fn pact_history_halves_chunk_limit_on_frame_too_large_for_dense_chats() {
             "text",
             json!({ "text": format!("dense answer {turn}") }),
         ));
-        rows.push(mk_row(turn, 2, &format!("rec_de_{turn}"), "turn_end", json!({ "ok": true })));
+        rows.push(mk_row(
+            turn,
+            2,
+            &format!("rec_de_{turn}"),
+            "turn_end",
+            json!({ "ok": true }),
+        ));
     }
     let fixture_path = fx.hooks_root.join("ag_dense__sess_dense.json");
     fs::write(
@@ -1010,7 +1145,12 @@ async fn pact_history_halves_chunk_limit_on_frame_too_large_for_dense_chats() {
         .collect();
     assert_eq!(
         prompts,
-        vec!["dense prompt 6", "dense prompt 5", "dense prompt 4", "dense prompt 3"]
+        vec![
+            "dense prompt 6",
+            "dense prompt 5",
+            "dense prompt 4",
+            "dense prompt 3"
+        ]
     );
     assert_eq!(page["hasMore"], true);
 }
@@ -1118,7 +1258,11 @@ async fn pact_history_opens_offline_runtime_after_restart_without_sessions_row()
         },
     )
     .await;
-    assert!(resp.error.is_none(), "offline runtime block fetch failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "offline runtime block fetch failed: {:?}",
+        resp.error
+    );
     let block = &resp.result.unwrap()["block"];
     assert_eq!(block["truncated"], false);
     assert_eq!(block["output"].as_str().unwrap().len(), 22 * 1024);
@@ -1228,9 +1372,19 @@ async fn pact_history_works_on_real_split_daemon_store_for_recent_sql_and_older_
     .await;
     assert_eq!(page["agentId"], "ag_split");
     let turns = page["turns"].as_array().unwrap();
-    assert_eq!(turns.len(), 2, "expected 1 recent SQL turn + 1 older PACT turn without duplicate");
-    assert_eq!(turns[0]["messages"][0]["blocks"][0]["text"], "recent turn prompt");
-    assert_eq!(turns[1]["messages"][0]["blocks"][0]["text"], "older pact prompt");
+    assert_eq!(
+        turns.len(),
+        2,
+        "expected 1 recent SQL turn + 1 older PACT turn without duplicate"
+    );
+    assert_eq!(
+        turns[0]["messages"][0]["blocks"][0]["text"],
+        "recent turn prompt"
+    );
+    assert_eq!(
+        turns[1]["messages"][0]["blocks"][0]["text"],
+        "older pact prompt"
+    );
     let older_blk = &turns[1]["messages"][1]["blocks"][0];
     assert_eq!(older_blk["truncated"], true);
 
@@ -1245,7 +1399,8 @@ async fn pact_history_works_on_real_split_daemon_store_for_recent_sql_and_older_
 }
 
 #[tokio::test]
-async fn full_last_sql_page_with_over_32x60_overlapping_pact_records_still_pages_older_pact_turns() {
+async fn full_last_sql_page_with_over_32x60_overlapping_pact_records_still_pages_older_pact_turns()
+{
     let fx = PactTestFixture::create();
     let store = migrated().await;
     let sid = SessionId("sess_deep_overlap".into());
@@ -1321,11 +1476,35 @@ async fn full_last_sql_page_with_over_32x60_overlapping_pact_records_still_pages
     // PACT holds 2 older turns (steps 1..4) followed by > 32 * 60 (= 1,980) raw records
     // that all belong to the 2 overlapping SQL turns (steps 10..13).
     let mut pact_rows = vec![
-        mk_row(1, 0, "rec_old_u1", "user_input", json!({ "text": "older prompt 1", "clientMessageId": "cm_old_1", "stepNumber": 1 })),
-        mk_row(1, 1, "rec_old_a1", "text", json!({ "text": "older answer 1", "stepNumber": 2 })),
+        mk_row(
+            1,
+            0,
+            "rec_old_u1",
+            "user_input",
+            json!({ "text": "older prompt 1", "clientMessageId": "cm_old_1", "stepNumber": 1 }),
+        ),
+        mk_row(
+            1,
+            1,
+            "rec_old_a1",
+            "text",
+            json!({ "text": "older answer 1", "stepNumber": 2 }),
+        ),
         mk_row(1, 2, "rec_old_e1", "turn_end", json!({ "ok": true })),
-        mk_row(2, 0, "rec_old_u2", "user_input", json!({ "text": "older prompt 2", "clientMessageId": "cm_old_2", "stepNumber": 3 })),
-        mk_row(2, 1, "rec_old_a2", "text", json!({ "text": "older answer 2", "stepNumber": 4 })),
+        mk_row(
+            2,
+            0,
+            "rec_old_u2",
+            "user_input",
+            json!({ "text": "older prompt 2", "clientMessageId": "cm_old_2", "stepNumber": 3 }),
+        ),
+        mk_row(
+            2,
+            1,
+            "rec_old_a2",
+            "text",
+            json!({ "text": "older answer 2", "stepNumber": 4 }),
+        ),
         mk_row(2, 2, "rec_old_e2", "turn_end", json!({ "ok": true })),
     ];
 
@@ -1450,8 +1629,20 @@ async fn pact_probe_reader_error_does_not_report_eof_and_propagates_when_paging_
     // Configure fake hook-service to fail reads transiently.
     let fixture_path = fx.hooks_root.join("ag_err__sess_err_probe.json");
     let older_rows = vec![
-        mk_row(1, 0, "rec_ep_old_u", "user_input", json!({ "text": "older recovered prompt", "clientMessageId": "cm_ep_old", "stepNumber": 1 })),
-        mk_row(1, 1, "rec_ep_old_a", "text", json!({ "text": "older recovered answer", "stepNumber": 2 })),
+        mk_row(
+            1,
+            0,
+            "rec_ep_old_u",
+            "user_input",
+            json!({ "text": "older recovered prompt", "clientMessageId": "cm_ep_old", "stepNumber": 1 }),
+        ),
+        mk_row(
+            1,
+            1,
+            "rec_ep_old_a",
+            "text",
+            json!({ "text": "older recovered answer", "stepNumber": 2 }),
+        ),
         mk_row(1, 2, "rec_ep_old_e", "turn_end", json!({ "ok": true })),
     ];
     fs::write(
@@ -1504,7 +1695,8 @@ async fn pact_probe_reader_error_does_not_report_eof_and_propagates_when_paging_
 }
 
 #[tokio::test]
-async fn unstamped_sql_and_pact_pagination_with_limit_one_preserves_order_and_deduplicates_earlier_sql_pages() {
+async fn unstamped_sql_and_pact_pagination_with_limit_one_preserves_order_and_deduplicates_earlier_sql_pages(
+) {
     let fx = PactTestFixture::create();
     let store = migrated().await;
     let sid = SessionId("sess_unstamped_seq".into());
@@ -1576,14 +1768,50 @@ async fn unstamped_sql_and_pact_pagination_with_limit_one_preserves_order_and_de
         "ag_unstamped",
         "sess_unstamped_seq",
         &[
-            mk_row(1, 0, "rec_c_u", "user_input", json!({ "text": "turn C", "clientMessageId": "cm_turn_c" })),
-            mk_row(1, 1, "rec_c_a", "text", json!({ "text": "reply turn C", "stepId": "st_turn_c" })),
+            mk_row(
+                1,
+                0,
+                "rec_c_u",
+                "user_input",
+                json!({ "text": "turn C", "clientMessageId": "cm_turn_c" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_c_a",
+                "text",
+                json!({ "text": "reply turn C", "stepId": "st_turn_c" }),
+            ),
             mk_row(1, 2, "rec_c_e", "turn_end", json!({ "ok": true })),
-            mk_row(2, 0, "rec_a_u", "user_input", json!({ "text": "turn A", "clientMessageId": "cm_turn_a" })),
-            mk_row(2, 1, "rec_a_a", "text", json!({ "text": "reply turn A", "stepId": "st_turn_a" })),
+            mk_row(
+                2,
+                0,
+                "rec_a_u",
+                "user_input",
+                json!({ "text": "turn A", "clientMessageId": "cm_turn_a" }),
+            ),
+            mk_row(
+                2,
+                1,
+                "rec_a_a",
+                "text",
+                json!({ "text": "reply turn A", "stepId": "st_turn_a" }),
+            ),
             mk_row(2, 2, "rec_a_e", "turn_end", json!({ "ok": true })),
-            mk_row(3, 0, "rec_b_u", "user_input", json!({ "text": "turn B", "clientMessageId": "cm_turn_b" })),
-            mk_row(3, 1, "rec_b_a", "text", json!({ "text": "reply turn B", "stepId": "st_turn_b" })),
+            mk_row(
+                3,
+                0,
+                "rec_b_u",
+                "user_input",
+                json!({ "text": "turn B", "clientMessageId": "cm_turn_b" }),
+            ),
+            mk_row(
+                3,
+                1,
+                "rec_b_a",
+                "text",
+                json!({ "text": "reply turn B", "stepId": "st_turn_b" }),
+            ),
             mk_row(3, 2, "rec_b_e", "turn_end", json!({ "ok": true })),
         ],
     );
@@ -1623,16 +1851,19 @@ async fn unstamped_sql_and_pact_pagination_with_limit_one_preserves_order_and_de
         ],
         "limit=1 across unstamped SQL [A,B] + PACT [C,A,B] must return B, A, C without duplicating B"
     );
-    assert!(before.is_none(), "pagination should terminate at EOF after C");
+    assert!(
+        before.is_none(),
+        "pagination should terminate at EOF after C"
+    );
 }
 
 #[tokio::test]
 async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
-    use std::time::Duration;
     use nexus::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
     use nexus::daemon::services::ws_sink::WsSink;
     use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
     use nexus_store::DaemonStore;
+    use std::time::Duration;
 
     let tmp = tempfile::tempdir().unwrap();
     let daemon_store = DaemonStore::open_with_transport(
@@ -1682,7 +1913,8 @@ async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
     );
 
     let mut saw_turn_recorded = false;
-    while let Ok(delivery) = tokio::time::timeout(Duration::from_millis(50), live_sub.next()).await {
+    while let Ok(delivery) = tokio::time::timeout(Duration::from_millis(50), live_sub.next()).await
+    {
         if let SubscriberDelivery::Frame { frame, .. } = delivery {
             if frame.event == "live.turn_recorded" {
                 saw_turn_recorded = true;
@@ -1905,9 +2137,7 @@ async fn mid_session_recorder_origin_switch_merges_one_canonical_recording_per_t
             ],
         }
     });
-    let p = fx
-        .hooks_root
-        .join("ag_multi_orig__sess_multi_orig.json");
+    let p = fx.hooks_root.join("ag_multi_orig__sess_multi_orig.json");
     fs::write(p, serde_json::to_vec(&fixture).unwrap()).unwrap();
 
     let state = fx.state_with(store);
@@ -1964,7 +2194,13 @@ async fn non_contiguous_duplicate_in_sql_never_drops_unemitted_intervening_turn(
     let repo = AgentSessionMessages::new(&store);
     for (suffix, ev, ts, cid, text) in [
         ("s3", 10i64, 1_700_000_001_500i64, "cm_nc_3", "dup turn 3"),
-        ("smid", 20i64, 1_700_000_002_000i64, "cm_nc_mid", "middle sql turn"),
+        (
+            "smid",
+            20i64,
+            1_700_000_002_000i64,
+            "cm_nc_mid",
+            "middle sql turn",
+        ),
     ] {
         let turn = repo
             .begin_or_get_open_turn(&sid, ev, ts)
@@ -1990,7 +2226,9 @@ async fn non_contiguous_duplicate_in_sql_never_drops_unemitted_intervening_turn(
         })
         .await
         .unwrap();
-        repo.finalize_turn(&sid, ev, ts + 50, "final").await.unwrap();
+        repo.finalize_turn(&sid, ev, ts + 50, "final")
+            .await
+            .unwrap();
     }
 
     fx.write_pact_rows(
@@ -2064,7 +2302,13 @@ async fn giant_single_turn_over_32x60_records_returns_intact_without_splitting_m
             json!({ "text": format!("c{i} "), "stepId": "st_giant_a", "stepNumber": 2 }),
         ));
     }
-    rows.push(mk_row(1, 1926, "rec_giant_end", "turn_end", json!({ "ok": true })));
+    rows.push(mk_row(
+        1,
+        1926,
+        "rec_giant_end",
+        "turn_end",
+        json!({ "ok": true }),
+    ));
     fx.write_pact_rows("ag_giant", "sess_giant", &rows);
 
     let state = fx.state_with(store);
@@ -2081,10 +2325,7 @@ async fn giant_single_turn_over_32x60_records_returns_intact_without_splitting_m
         "1925-chunk single turn must stay one whole turn, never split mid-answer"
     );
     assert_eq!(page["hasMore"], false);
-    assert_eq!(
-        turns[0]["messages"][0]["blocks"][0]["text"],
-        "giant prompt"
-    );
+    assert_eq!(turns[0]["messages"][0]["blocks"][0]["text"], "giant prompt");
     let assistant_text = turns[0]["messages"][1]["blocks"][0]["text"]
         .as_str()
         .expect("assistant text");
@@ -2162,7 +2403,13 @@ async fn legacy_sql_tail_stamped_1ms_later_never_displaces_full_pact_turn() {
                 "user_input",
                 json!({ "text": "prompt skew", "clientMessageId": "cm_skew_1" }),
             ),
-            mk_row(2, 1, "rec_sk_a", "text", json!({ "text": "full pact answer" })),
+            mk_row(
+                2,
+                1,
+                "rec_sk_a",
+                "text",
+                json!({ "text": "full pact answer" }),
+            ),
             mk_row(2, 2, "rec_sk_e", "turn_end", json!({ "ok": true })),
         ],
     );
@@ -2177,8 +2424,7 @@ async fn legacy_sql_tail_stamped_1ms_later_never_displaces_full_pact_turn() {
     let turns = page["turns"].as_array().unwrap();
     assert_eq!(turns.len(), 1);
     assert_eq!(
-        turns[0]["messages"][1]["blocks"][0]["text"],
-        "full pact answer",
+        turns[0]["messages"][1]["blocks"][0]["text"], "full pact answer",
         "full PACT recording must always win over a 1ms-newer legacy SQL tail"
     );
 }
@@ -2195,12 +2441,16 @@ async fn unrelated_turns_at_rev_1_ord_0_across_origins_have_unique_turn_and_mess
     fs::create_dir_all(&dir_b).unwrap();
     fs::write(
         dir_a.join("manifest.json"),
-        serde_json::to_vec(&json!({ "agentId": "ag_orig_ids", "gateway": "http://127.0.0.1:4100" })).unwrap(),
+        serde_json::to_vec(
+            &json!({ "agentId": "ag_orig_ids", "gateway": "http://127.0.0.1:4100" }),
+        )
+        .unwrap(),
     )
     .unwrap();
     fs::write(
         dir_b.join("manifest.json"),
-        serde_json::to_vec(&json!({ "agentId": "ag_orig_ids", "gateway": "nexus://local" })).unwrap(),
+        serde_json::to_vec(&json!({ "agentId": "ag_orig_ids", "gateway": "nexus://local" }))
+            .unwrap(),
     )
     .unwrap();
 
@@ -2333,12 +2583,16 @@ async fn multi_origin_same_turn_id_prefers_complete_recording_over_incomplete() 
     fs::create_dir_all(&dir_b).unwrap();
     fs::write(
         dir_a.join("manifest.json"),
-        serde_json::to_vec(&json!({ "agentId": "ag_pref_comp", "gateway": "http://127.0.0.1:4100" })).unwrap(),
+        serde_json::to_vec(
+            &json!({ "agentId": "ag_pref_comp", "gateway": "http://127.0.0.1:4100" }),
+        )
+        .unwrap(),
     )
     .unwrap();
     fs::write(
         dir_b.join("manifest.json"),
-        serde_json::to_vec(&json!({ "agentId": "ag_pref_comp", "gateway": "nexus://local" })).unwrap(),
+        serde_json::to_vec(&json!({ "agentId": "ag_pref_comp", "gateway": "nexus://local" }))
+            .unwrap(),
     )
     .unwrap();
 
@@ -2374,13 +2628,16 @@ async fn multi_origin_same_turn_id_prefers_complete_recording_over_incomplete() 
     assert_eq!(turns.len(), 1);
     assert_eq!(turns[0]["turnId"], "turn_shared");
     assert_eq!(turns[0]["complete"], true);
-    assert_eq!(turns[0]["messages"][1]["blocks"][0]["text"], "complete answer");
+    assert_eq!(
+        turns[0]["messages"][1]["blocks"][0]["text"],
+        "complete answer"
+    );
 }
 
 #[test]
 fn randomized_multi_source_paging_emits_exact_set_once_in_order_or_fails() {
-    use std::collections::HashSet;
     use nexus::daemon::pact_history::{merge_k_way_page, MergeStreamEntry};
+    use std::collections::HashSet;
 
     struct Rng(u64);
     impl Rng {
@@ -2742,9 +2999,27 @@ async fn identical_piece_seq_retry_never_doubles_text_and_incomplete_flag_marks_
         "ag_retry_dedup",
         "sess_retry_dedup",
         &[
-            mk_row(3, 0, "r3_1", "text", json!({ "turnId": "turn_long_merged", "pieceSeq": 1, "text": chunk_a })),
-            mk_row(3, 1, "r3_2", "text", json!({ "turnId": "turn_long_merged", "pieceSeq": 2, "text": chunk_b })),
-            mk_row(3, 2, "r3_3", "turn_end", json!({ "turnId": "turn_long_merged", "pieceSeq": 3, "pieceCount": 3, "ok": true })),
+            mk_row(
+                3,
+                0,
+                "r3_1",
+                "text",
+                json!({ "turnId": "turn_long_merged", "pieceSeq": 1, "text": chunk_a }),
+            ),
+            mk_row(
+                3,
+                1,
+                "r3_2",
+                "text",
+                json!({ "turnId": "turn_long_merged", "pieceSeq": 2, "text": chunk_b }),
+            ),
+            mk_row(
+                3,
+                2,
+                "r3_3",
+                "turn_end",
+                json!({ "turnId": "turn_long_merged", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+            ),
         ],
     );
     let long_page = call_rpc(
@@ -2773,7 +3048,13 @@ async fn identical_piece_seq_retry_never_doubles_text_and_incomplete_flag_marks_
 async fn stopped_turn_end_reason_stop_reason_and_outcome_preserve_aborted_status() {
     let fx = PactTestFixture::create();
     let store = migrated().await;
-    insert_session(&store, "sess_stopped_kinds", "ag_stopped_kinds", "stoppedkinds").await;
+    insert_session(
+        &store,
+        "sess_stopped_kinds",
+        "ag_stopped_kinds",
+        "stoppedkinds",
+    )
+    .await;
 
     fx.write_pact_rows(
         "ag_stopped_kinds",
@@ -2976,8 +3257,8 @@ async fn numbered_delivery_status_and_started_completed_tool_preserve_all_pieces
 }
 
 #[tokio::test]
-async fn scrolling_back_two_thousand_turns_across_multi_origin_and_sql_keeps_cursor_bounded_and_reaches_first_turn()
-{
+async fn scrolling_back_two_thousand_turns_across_multi_origin_and_sql_keeps_cursor_bounded_and_reaches_first_turn(
+) {
     let fx = PactTestFixture::create();
     let store = migrated().await;
     let agent_id = "ag_two_thousand_turns";
@@ -3190,5 +3471,8 @@ async fn scrolling_back_two_thousand_turns_across_multi_origin_and_sql_keeps_cur
         TOTAL_TURNS,
         "must scroll back through all 2,000 turns without early EOF or duplicates (max_cursor_len={max_cursor_len})"
     );
-    assert_eq!(collected_prompts, expected, "turns must be strictly ordered #2000 down to #1");
+    assert_eq!(
+        collected_prompts, expected,
+        "turns must be strictly ordered #2000 down to #1"
+    );
 }

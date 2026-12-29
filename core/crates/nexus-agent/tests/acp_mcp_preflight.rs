@@ -105,7 +105,9 @@ async fn spawn_mock_mcp_hub(
     expected_token: String,
     tool_count: usize,
 ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock hub");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock hub");
     let port = listener.local_addr().expect("mock hub addr").port();
     let init_calls = Arc::new(AtomicUsize::new(0));
     let list_calls = Arc::new(AtomicUsize::new(0));
@@ -353,7 +355,10 @@ async fn session_open_verifies_tools_in_background_without_reloading() {
     };
     assert!(status.connected, "expected tools connected: {status:?}");
     assert_eq!(status.tool_count, 2);
-    assert!(!status.retried, "background check must never reload the session: {status:?}");
+    assert!(
+        !status.retried,
+        "background check must never reload the session: {status:?}"
+    );
     assert!(status.warning.is_none());
     assert_eq!(init_calls.load(Ordering::SeqCst), 1);
     assert_eq!(list_calls.load(Ordering::SeqCst), 1);
@@ -394,9 +399,15 @@ async fn session_open_reports_plain_warning_in_background_when_hub_stays_unavail
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert!(!status.connected, "expected disconnected status: {status:?}");
+    assert!(
+        !status.connected,
+        "expected disconnected status: {status:?}"
+    );
     assert_eq!(status.tool_count, 0);
-    assert!(!status.retried, "background check must not reload session: {status:?}");
+    assert!(
+        !status.retried,
+        "background check must not reload session: {status:?}"
+    );
     let warning = status.warning.expect("plain-words warning must be set");
     assert!(
         warning.contains("without its Nexus tools"),
@@ -445,7 +456,10 @@ async fn slow_20s_session_load_succeeds_even_when_tools_hub_never_answers() {
         elapsed >= Duration::from_secs(19) && elapsed < Duration::from_secs(26),
         "load_session should reflect only the 20s load (no preflight delay, no reload), took {elapsed:?}"
     );
-    assert!(engine.is_connected().await, "loaded session must remain alive");
+    assert!(
+        engine.is_connected().await,
+        "loaded session must remain alive"
+    );
 
     // Background tools check finishes after open and records warning without touching the session.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -462,7 +476,10 @@ async fn slow_20s_session_load_succeeds_even_when_tools_hub_never_answers() {
     assert!(!status.connected);
     assert!(!status.retried);
     assert!(status.warning.is_some());
-    assert!(engine.is_connected().await, "session must stay alive after background check warning");
+    assert!(
+        engine.is_connected().await,
+        "session must stay alive after background check warning"
+    );
     engine.kill().await;
 }
 

@@ -37,8 +37,8 @@ fn unattached_opencode_keeps_other_providers_on_proxy_and_leaves_opencode_direct
     );
 
     // Exercise real serve.mjs with NEXUS_PROXY_OPENCODE_PROVIDERS = unattached vs attached.
-    let serve_mjs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../harness/opencode/src/serve.mjs");
+    let serve_mjs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../harness/opencode/src/serve.mjs");
     let run_probe = |providers_env: &str| -> serde_json::Value {
         let script = format!(
             r#"
@@ -179,5 +179,8 @@ async fn native_plugin_bridge_forwards_429_rate_limit_as_quota_exhausted_update(
     assert_eq!(quota_event["harness"].as_str(), Some("opencode"));
     assert_eq!(quota_event["provider"].as_str(), Some("opencode"));
     assert_eq!(quota_event["model"].as_str(), Some("big-pickle"));
-    assert_eq!(quota_event["source"].as_str(), Some("opencode_plugin_bridge"));
+    assert_eq!(
+        quota_event["source"].as_str(),
+        Some("opencode_plugin_bridge")
+    );
 }

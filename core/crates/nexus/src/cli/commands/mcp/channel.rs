@@ -279,8 +279,7 @@ pub(crate) async fn run_channel_push_loop<W>(
 ) where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let Some(mut subscription_id) =
-        subscribe_until_ready(&client, &mut shutdown_rx, &config).await
+    let Some(mut subscription_id) = subscribe_until_ready(&client, &mut shutdown_rx, &config).await
     else {
         return;
     };

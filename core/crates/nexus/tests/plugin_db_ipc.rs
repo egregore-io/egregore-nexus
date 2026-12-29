@@ -9,9 +9,7 @@ use std::sync::Arc;
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
 use nexus_common::Config;
-use nexus_contracts::{
-    codes, DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{codes, DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 use nexus_store::{DaemonStore, PluginDbPolicy, PluginStorageTier};
 use serde_json::json;
 
@@ -147,9 +145,14 @@ async fn plugin_db_ipc_routes_to_nexus_db_and_enforces_authorizer() {
         ),
     )
     .await;
-    let err = denied_resp.error.expect("expected FORBIDDEN on agents read");
+    let err = denied_resp
+        .error
+        .expect("expected FORBIDDEN on agents read");
     assert_eq!(err.code, codes::FORBIDDEN);
-    assert_eq!(err.data.as_ref().unwrap()["kind"], json!("authorizer_denied"));
+    assert_eq!(
+        err.data.as_ref().unwrap()["kind"],
+        json!("authorizer_denied")
+    );
 
     // 5. Revoked token immediately returns UNAUTHORIZED over IPC
     engine.revoke_credential("demo");

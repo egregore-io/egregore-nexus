@@ -109,17 +109,17 @@ pub mod topics;
 
 // Flat re-export surface: downstream writes `nexus_contracts::SendRequest`.
 pub use ack::{AckRequest, AckResponse, AckThreadsRequest};
-pub use actions::{
-    extract_action_id_from_params, normalize_action_id, normalize_slash_command_name,
-    resolve_action_id, ActionOutcome, ActionOutcomeStatus, ClearActionRequest, ModelActionRequest,
-    NonMessageActionCode, SlashCommandActionRequest, MAX_ACTION_ID_LEN,
-};
 pub use acp_ports::{
     AcpAttachment, AcpBootstrapAttachment, AcpBootstrapPromotion, AcpBootstrapPromotionGuard,
     AcpCapabilityProfile, AcpContextDescriptor, AcpContextSeam, AcpDriverMessage, AcpInboundEvent,
     AcpInboundMessage, AcpMessageReceiver, AcpMessageSender, AcpPortError, AcpPortResult,
     AcpRequestResponder, AcpRequestTicket, AcpSender, AcpSessionBackend, AcpSessionPort,
     AcpSessionTarget,
+};
+pub use actions::{
+    extract_action_id_from_params, normalize_action_id, normalize_slash_command_name,
+    resolve_action_id, ActionOutcome, ActionOutcomeStatus, ClearActionRequest, ModelActionRequest,
+    NonMessageActionCode, SlashCommandActionRequest, MAX_ACTION_ID_LEN,
 };
 pub use admin::{
     AdminAssignRequest, AdminAssignResponse, AdminGroupAssignRequest, AdminGroupAssignResponse,
@@ -133,12 +133,11 @@ pub use admin::{
     McpGrantListResponse, McpGrantMigrateAuthorityRequest, McpGrantMigrateAuthorityResponse,
     McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse,
     McpGrantSetGlobalRequest, McpGrantSetGlobalResponse, McpGrantSetRequest,
-    McpNonHubServerInventoryEntry, McpOverriddenDenyRecord,
-    MonitorRequest, RecoverRequest, RecoveryDesired, RecoverySnapshot, RecoverySnapshotRequest,
-    RecoveryStatus, RemoveRequest, RemoveResponse, RestartRequest, ReviveRequest,
-    RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
-    StartupReviveCandidateSummary, StartupReviveStatus, StopRequest, SwitchModeRequest,
-    SwitchModeResponse,
+    McpNonHubServerInventoryEntry, McpOverriddenDenyRecord, MonitorRequest, RecoverRequest,
+    RecoveryDesired, RecoverySnapshot, RecoverySnapshotRequest, RecoveryStatus, RemoveRequest,
+    RemoveResponse, RestartRequest, ReviveRequest, RouteForwardRequest, SpawnIdentityPolicy,
+    SpawnRequest, SpawnResponse, StartupReviveCandidateSummary, StartupReviveStatus, StopRequest,
+    SwitchModeRequest, SwitchModeResponse,
 };
 pub use agents::{
     AgentAccessGrantRequest, AgentAccessGrantResponse, AgentAccessRevokeRequest,
@@ -146,10 +145,8 @@ pub use agents::{
     AgentCredentialCreateRequest, AgentCredentialCreateResponse, AgentCredentialRevokeRequest,
     AgentCredentialRevokeResponse, AgentListRequest, AgentListResponse, AgentOwnerTransferRequest,
     AgentOwnerTransferResponse, AgentRuntimeListRequest, AgentRuntimeListResponse,
-    AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary, RuntimeSubagentKind,
-    RecentSubagentStatus,
-    RecentSubagentSummary,
-    RuntimeSubagentSummary,
+    AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary, RecentSubagentStatus,
+    RecentSubagentSummary, RuntimeSubagentKind, RuntimeSubagentSummary,
 };
 pub use batch::{
     BatchCounts, BatchMessage, ConsumeRequest, InboxSubscribeRequest, InboxSubscribeResponse,
@@ -166,7 +163,8 @@ pub use daemon_ipc::{
     DAEMON_IPC_PROTOCOL_VERSION,
 };
 pub use enums::{
-    AgentAccessRole, ApprovalMode, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
+    AgentAccessRole, ApprovalMode, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope,
+    Tier,
 };
 pub use events::{
     AgentUpdateKind, ChildResolution, ChildStream, DeveloperEventEnvelope, DeveloperEventKind,
@@ -211,12 +209,13 @@ pub use notify::{
     RouteRule, NOTIFY_SIGNATURE_HEADER, NOTIFY_TIMESTAMP_HEADER,
 };
 pub use ports::{
-    AcceptedMessageListeners, AdminPort, AgentTurnExecutionPort, BusPort, BusTurnCompletionObserver, BusTurnOutcome,
-    BusTurnToken, BusyInputBehavior, Caller, CommittedExplicitSend, CompletedBusTurn,
-    ContractError, DispatchPort, EventSink, ExplicitSendObserver, ExplicitSendTarget, IdentityPort,
-    InjectError, InjectResult, InputHealth, NotifyPort, OperatorAction, PortResult,
-    PreparedBusSend, PromptReadiness, ProviderError, ProviderLimit, ProviderLimitReason,
-    RealtimePort, ResetHint, SearchPort, SendContext, MAX_ANSWERED_MESSAGES,
+    AcceptedMessageListeners, AdminPort, AgentTurnExecutionPort, BusPort,
+    BusTurnCompletionObserver, BusTurnOutcome, BusTurnToken, BusyInputBehavior, Caller,
+    CommittedExplicitSend, CompletedBusTurn, ContractError, DispatchPort, EventSink,
+    ExplicitSendObserver, ExplicitSendTarget, IdentityPort, InjectError, InjectResult, InputHealth,
+    NotifyPort, OperatorAction, PortResult, PreparedBusSend, PromptReadiness, ProviderError,
+    ProviderLimit, ProviderLimitReason, RealtimePort, ResetHint, SearchPort, SendContext,
+    MAX_ANSWERED_MESSAGES,
 };
 pub use project::{Project, RegisterProjectRequest, RegisterProjectResponse};
 pub use prompt::{
@@ -235,8 +234,9 @@ pub use register::{
     StatusResponse, StatusState, Whoami,
 };
 pub use resolve::{
-    IdentityList, LocalIdentityList, LocalIdentityListRequest, LocalNameMatch, LocalNameMatches, NameKind, NameNode, NameNotChecked,
-    NameNotCheckedReason, NameResolution, NameResolutionStatus, NameRoute, ResolveRequest, ResolveSubject,
+    IdentityList, LocalIdentityList, LocalIdentityListRequest, LocalNameMatch, LocalNameMatches,
+    NameKind, NameNode, NameNotChecked, NameNotCheckedReason, NameResolution, NameResolutionStatus,
+    NameRoute, ResolveRequest, ResolveSubject,
 };
 pub use rpc::{codes, Notification, Request, RequestId, Response, RpcError, JSONRPC_VERSION};
 pub use runtime_snapshot::{

@@ -112,8 +112,8 @@ mod unix_tests {
             .expect("chmod parent 0755");
         std::fs::set_permissions(&sup, std::fs::Permissions::from_mode(0o755))
             .expect("chmod sup 0755");
-        let leaf_diag =
-            diagnose_proxy_supervisor_paths(&nexus_home, Some(&cfg)).expect("must detect 0755 leaf");
+        let leaf_diag = diagnose_proxy_supervisor_paths(&nexus_home, Some(&cfg))
+            .expect("must detect 0755 leaf");
         assert_eq!(leaf_diag.code, "proxy_leaf_permissions_unsafe");
         assert_eq!(leaf_diag.path, sup);
         assert_eq!(leaf_diag.mode_octal, "0755");

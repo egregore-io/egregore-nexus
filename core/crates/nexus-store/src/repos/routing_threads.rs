@@ -256,10 +256,7 @@ impl<'a> RoutingThreads<'a> {
     }
 
     /// Look up a durable thread strictly by public `name` (never falls back to `thread_id`).
-    pub async fn find_by_name(
-        &self,
-        name: &str,
-    ) -> Result<Option<RoutingThreadRow>, NexusError> {
+    pub async fn find_by_name(&self, name: &str) -> Result<Option<RoutingThreadRow>, NexusError> {
         let key = name.trim();
         if key.is_empty() {
             return Ok(None);

@@ -561,16 +561,24 @@ async fn admin_agent_reaches_protected_agents_and_system_identity_stops_on_the_d
     // A system identity reaches the ordinary agent but not the protected one.
     let mut system = caller.clone();
     system.tier = nexus_contracts::Tier::System;
-    assert!(dispatch(&state, Some(system.clone()), request("agent.acp.state", ordinary))
+    assert!(dispatch(
+        &state,
+        Some(system.clone()),
+        request("agent.acp.state", ordinary)
+    )
+    .await
+    .error
+    .is_none());
+    assert_eq!(
+        dispatch(
+            &state,
+            Some(system),
+            request("agent.acp.state", protected.clone())
+        )
         .await
         .error
-        .is_none());
-    assert_eq!(
-        dispatch(&state, Some(system), request("agent.acp.state", protected.clone()))
-            .await
-            .error
-            .unwrap()
-            .code,
+        .unwrap()
+        .code,
         codes::UNAUTHORIZED
     );
     // The local operator (a human admin) reaches it.

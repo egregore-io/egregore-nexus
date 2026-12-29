@@ -17,9 +17,8 @@ use nexus_store::repos::daemon_state::{
     StartupReviveState,
 };
 use nexus_store::repos::{
-    AgentRuntimes, Agents, DaemonState, HarnessDesiredState, HarnessSupervision, IdentitySessions, Inbox,
-    NewAgent, NewAgentRuntime,
-    NewIdentitySession, NewSession, Sessions,
+    AgentRuntimes, Agents, DaemonState, HarnessDesiredState, HarnessSupervision, IdentitySessions,
+    Inbox, NewAgent, NewAgentRuntime, NewIdentitySession, NewSession, Sessions,
 };
 
 fn unique_split_path(label: &str) -> std::path::PathBuf {
@@ -90,7 +89,10 @@ async fn seed_live_runtime(
         .await
         .expect("create agent");
 
-    seed_additional_runtime(store, agent_id, name, runtime_id, harness, transport, presence).await;
+    seed_additional_runtime(
+        store, agent_id, name, runtime_id, harness, transport, presence,
+    )
+    .await;
 }
 
 async fn seed_additional_runtime(
@@ -1047,7 +1049,11 @@ fn supervised_candidate(
             generation: 7,
             report: RuntimeSupervisionReport {
                 revision: 11,
-                state: if capped { RuntimeSupervisionState::Capped } else { RuntimeSupervisionState::Watching },
+                state: if capped {
+                    RuntimeSupervisionState::Capped
+                } else {
+                    RuntimeSupervisionState::Watching
+                },
                 restart_attempts: if capped { 3 } else { 2 },
                 attempt_limit: 3,
                 updated_at_ms: 1_000,
@@ -1064,14 +1070,22 @@ async fn capture_boot_without_launches(
     epoch: &str,
 ) -> StartupReviveState {
     DaemonState::new(&store)
-        .set_boot_epoch(epoch, now()).await.expect("set capture boot epoch");
+        .set_boot_epoch(epoch, now())
+        .await
+        .expect("set capture boot epoch");
     let state = AppState::wire_with_registry(store.clone(), &test_config(enabled), mock_registry());
     // Preserve the production pre-ingress capture path, but cancel coordinator
     // admission before it can open any adapters or consume a retained budget.
     state.shutdown_startup_revive_coordinator().await;
-    state.wait_for_runtime_identity_ready().await.expect("capture boot ready");
-    let plan = DaemonState::new(&store).startup_revive_state().await
-        .expect("read captured plan").expect("boot capture persisted");
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("capture boot ready");
+    let plan = DaemonState::new(&store)
+        .startup_revive_state()
+        .await
+        .expect("read captured plan")
+        .expect("boot capture persisted");
     assert_eq!(plan.boot_epoch, epoch);
     plan
 }
@@ -1079,15 +1093,40 @@ async fn capture_boot_without_launches(
 #[tokio::test]
 async fn failed_cap_survives_disabled_then_enabled_boot_without_a_live_witness() {
     let path = unique_split_path("t636-cap-config-toggle");
-    let original = supervised_candidate("s_capped", "a_capped", StartupReviveCandidateState::Failed, true);
+    let original = supervised_candidate(
+        "s_capped",
+        "a_capped",
+        StartupReviveCandidateState::Failed,
+        true,
+    );
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("open split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split store");
         let store = daemon.compatibility_store();
-        seed_live_runtime(&store, "a_capped", "capped-agent", "s_capped", "other", "acp", "online").await;
-        AgentRuntimes::new(&store).stop("s_capped").await.expect("retire failed witness");
-        DaemonState::new(&store).update_startup_revive_state("t636_seed_cap", now(), |plan| {
-            *plan = Some(StartupReviveState { boot_epoch: "before_toggle".into(), candidates: vec![original.clone()] });
-        }).await.expect("persist legacy capped episode");
+        seed_live_runtime(
+            &store,
+            "a_capped",
+            "capped-agent",
+            "s_capped",
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
+        AgentRuntimes::new(&store)
+            .stop("s_capped")
+            .await
+            .expect("retire failed witness");
+        DaemonState::new(&store)
+            .update_startup_revive_state("t636_seed_cap", now(), |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "before_toggle".into(),
+                    candidates: vec![original.clone()],
+                });
+            })
+            .await
+            .expect("persist legacy capped episode");
     }
     let mut migrated = None;
     for (enabled, epoch) in [
@@ -1096,44 +1135,74 @@ async fn failed_cap_survives_disabled_then_enabled_boot_without_a_live_witness()
         (false, "disabled_boot_again"),
         (true, "enabled_boot_again"),
     ] {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("reopen split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split store");
         let store = Arc::new(daemon.compatibility_store());
         // This helper fences coordinator admission before boot capture: configuration
         // changes may migrate evidence, but must not launch an adapter in this control.
         let plan = capture_boot_without_launches(store.clone(), enabled, epoch).await;
         assert_eq!(plan.candidates.len(), 1);
         let candidate = &plan.candidates[0];
-        let supervision = candidate.supervision.as_ref().expect("failed episode retains supervision");
+        let supervision = candidate
+            .supervision
+            .as_ref()
+            .expect("failed episode retains supervision");
         assert_eq!(candidate.state, StartupReviveCandidateState::Failed);
         assert_eq!(candidate.attempts, original.attempts);
-        assert_eq!(supervision.generation, original.supervision.as_ref().unwrap().generation);
+        assert_eq!(
+            supervision.generation,
+            original.supervision.as_ref().unwrap().generation
+        );
         assert_eq!(supervision.desired, HarnessDesiredState::Running);
         assert_eq!(supervision.report.state, RuntimeSupervisionState::Backoff);
         assert_eq!(supervision.report.restart_attempts, original.attempts);
-        assert_eq!(supervision.report.reason, Some(RuntimeSupervisionReason::RetryLimit));
-        let deadline = supervision.report.next_retry_at_ms.expect("transient failed cap gets a durable retry deadline");
+        assert_eq!(
+            supervision.report.reason,
+            Some(RuntimeSupervisionReason::RetryLimit)
+        );
+        let deadline = supervision
+            .report
+            .next_retry_at_ms
+            .expect("transient failed cap gets a durable retry deadline");
         if let Some(expected) = &migrated {
             assert_eq!(candidate, expected,
                 "subsequent disabled/enabled boots must retain the exact migrated report and deadline without renewing the budget");
         } else {
             let previous = &original.supervision.as_ref().unwrap().report;
-            assert_eq!(supervision.report.revision, previous.revision + 1,
-                "legacy Capped evidence migrates once");
+            assert_eq!(
+                supervision.report.revision,
+                previous.revision + 1,
+                "legacy Capped evidence migrates once"
+            );
             assert_eq!(supervision.report.attempt_limit, previous.attempt_limit);
             assert!(supervision.report.updated_at_ms > previous.updated_at_ms);
             assert!(deadline > supervision.report.updated_at_ms);
-            assert!(deadline > now(), "initial cap migration must schedule a future retry");
+            assert!(
+                deadline > now(),
+                "initial cap migration must schedule a future retry"
+            );
             let mut expected = original.clone();
             expected.supervision.as_mut().unwrap().report = supervision.report.clone();
             assert_eq!(candidate, &expected,
                 "the first migration changes only the report, retaining failed state, intent, generation and attempts");
             migrated = Some(expected);
         }
-        let runtime = AgentRuntimes::new(&store).find_by_runtime_id("s_capped").await
-            .expect("read retained runtime").expect("retained runtime descriptor");
-        assert!(!runtime.active && runtime.stopped_at.is_some(),
-            "boot evidence migration must not reactivate an adapter/runtime witness");
-        assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.expect("read stops").entries.is_empty());
+        let runtime = AgentRuntimes::new(&store)
+            .find_by_runtime_id("s_capped")
+            .await
+            .expect("read retained runtime")
+            .expect("retained runtime descriptor");
+        assert!(
+            !runtime.active && runtime.stopped_at.is_some(),
+            "boot evidence migration must not reactivate an adapter/runtime witness"
+        );
+        assert!(DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .expect("read stops")
+            .entries
+            .is_empty());
     }
     cleanup_db(&path);
 }
@@ -1143,28 +1212,83 @@ async fn enrolled_operator_stop_retains_exact_disabled_episode_across_boots() {
     let path = unique_split_path("t636-stop-retention");
     let expected;
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("open split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split store");
         let store = daemon.compatibility_store();
-        seed_live_runtime(&store, "a_stopped_enrolled", "stopped-enrolled", "s_stopped_enrolled", "other", "acp", "online").await;
-        let enrolled = supervised_candidate("s_stopped_enrolled", "a_stopped_enrolled", StartupReviveCandidateState::Adopted, false);
-        DaemonState::new(&store).update_startup_revive_state("t636_seed_enrolled", now(), |plan| {
-            *plan = Some(StartupReviveState { boot_epoch: "before_stop".into(), candidates: vec![enrolled] });
-        }).await.expect("persist enrolled episode");
-        DaemonState::new(&store).record_startup_revive_operator_stop("s_stopped_enrolled", Some("a_stopped_enrolled"), 2_000)
-            .await.expect("record authoritative stop");
-        AgentRuntimes::new(&store).stop("s_stopped_enrolled").await.expect("stop witness");
-        expected = DaemonState::new(&store).startup_revive_state().await.expect("read stopped plan").unwrap().candidates.remove(0);
-        let supervision = expected.supervision.as_ref().expect("enrolled stop retained report");
+        seed_live_runtime(
+            &store,
+            "a_stopped_enrolled",
+            "stopped-enrolled",
+            "s_stopped_enrolled",
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
+        let enrolled = supervised_candidate(
+            "s_stopped_enrolled",
+            "a_stopped_enrolled",
+            StartupReviveCandidateState::Adopted,
+            false,
+        );
+        DaemonState::new(&store)
+            .update_startup_revive_state("t636_seed_enrolled", now(), |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "before_stop".into(),
+                    candidates: vec![enrolled],
+                });
+            })
+            .await
+            .expect("persist enrolled episode");
+        DaemonState::new(&store)
+            .record_startup_revive_operator_stop(
+                "s_stopped_enrolled",
+                Some("a_stopped_enrolled"),
+                2_000,
+            )
+            .await
+            .expect("record authoritative stop");
+        AgentRuntimes::new(&store)
+            .stop("s_stopped_enrolled")
+            .await
+            .expect("stop witness");
+        expected = DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .expect("read stopped plan")
+            .unwrap()
+            .candidates
+            .remove(0);
+        let supervision = expected
+            .supervision
+            .as_ref()
+            .expect("enrolled stop retained report");
         assert_eq!(supervision.desired, HarnessDesiredState::OperatorStopped);
         assert_eq!(supervision.report.state, RuntimeSupervisionState::Disabled);
-        assert_eq!(supervision.report.reason, Some(RuntimeSupervisionReason::OperatorStop));
+        assert_eq!(
+            supervision.report.reason,
+            Some(RuntimeSupervisionReason::OperatorStop)
+        );
     }
-    for (enabled, epoch) in [(false, "stopped_disabled_boot"), (true, "stopped_enabled_boot")] {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("reopen split store");
+    for (enabled, epoch) in [
+        (false, "stopped_disabled_boot"),
+        (true, "stopped_enabled_boot"),
+    ] {
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split store");
         let store = Arc::new(daemon.compatibility_store());
         let plan = capture_boot_without_launches(store.clone(), enabled, epoch).await;
-        assert_eq!(plan.candidates, vec![expected.clone()], "already-enrolled stopped health must not disappear or reset");
-        assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.expect("read stops")
+        assert_eq!(
+            plan.candidates,
+            vec![expected.clone()],
+            "already-enrolled stopped health must not disappear or reset"
+        );
+        assert!(DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .expect("read stops")
             .contains("s_stopped_enrolled", "a_stopped_enrolled"));
     }
     cleanup_db(&path);
@@ -1174,122 +1298,264 @@ async fn enrolled_operator_stop_retains_exact_disabled_episode_across_boots() {
 async fn newer_runtime_owns_revival_without_inheriting_historical_cap_on_next_boot() {
     let path = unique_split_path("t636-replacement-cap");
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("open split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split store");
         let store = daemon.compatibility_store();
-        seed_live_runtime(&store, "a_replaced", "old-instance", "s_old_capped", "other", "acp", "online").await;
-        let old = supervised_candidate("s_old_capped", "a_replaced", StartupReviveCandidateState::Failed, true);
-        DaemonState::new(&store).update_startup_revive_state("t636_seed_replaced_cap", now(), |plan| {
-            *plan = Some(StartupReviveState { boot_epoch: "before_replacement".into(), candidates: vec![old] });
-        }).await.expect("persist old cap");
-        seed_additional_runtime(&store, "a_replaced", "new-instance", "s_new_replacement", "other", "acp", "online").await;
+        seed_live_runtime(
+            &store,
+            "a_replaced",
+            "old-instance",
+            "s_old_capped",
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
+        let old = supervised_candidate(
+            "s_old_capped",
+            "a_replaced",
+            StartupReviveCandidateState::Failed,
+            true,
+        );
+        DaemonState::new(&store)
+            .update_startup_revive_state("t636_seed_replaced_cap", now(), |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "before_replacement".into(),
+                    candidates: vec![old],
+                });
+            })
+            .await
+            .expect("persist old cap");
+        seed_additional_runtime(
+            &store,
+            "a_replaced",
+            "new-instance",
+            "s_new_replacement",
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
     }
     for epoch in ["replacement_boot", "replacement_second_boot"] {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("reopen split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split store");
         let store = Arc::new(daemon.compatibility_store());
         let plan = capture_boot_without_launches(store.clone(), true, epoch).await;
-        let old = plan.candidates.iter().find(|c| c.runtime_id == "s_old_capped").expect("historical cap retained");
+        let old = plan
+            .candidates
+            .iter()
+            .find(|c| c.runtime_id == "s_old_capped")
+            .expect("historical cap retained");
         assert_eq!(old.state, StartupReviveCandidateState::Skipped);
         assert_eq!(old.reason_code.as_deref(), Some("replaced"));
-        assert_eq!(old.attempts, 3, "replacement does not erase the old audit budget");
+        assert_eq!(
+            old.attempts, 3,
+            "replacement does not erase the old audit budget"
+        );
         let current = plan.candidates.iter().find(|c| c.runtime_id == "s_new_replacement")
             .expect("new runtime must retain the agent's revival slot even after live inventory disappears");
         assert_eq!(current.agent_id, "a_replaced");
         assert_eq!(current.state, StartupReviveCandidateState::Pending);
-        assert_eq!(current.attempts, 0, "new runtime must not inherit its predecessor's exhausted attempts");
-        let fresh = current.supervision.as_ref().expect("replacement has its own health episode");
-        assert_eq!(fresh.generation, 1, "capture must not copy old runtime generation");
+        assert_eq!(
+            current.attempts, 0,
+            "new runtime must not inherit its predecessor's exhausted attempts"
+        );
+        let fresh = current
+            .supervision
+            .as_ref()
+            .expect("replacement has its own health episode");
+        assert_eq!(
+            fresh.generation, 1,
+            "capture must not copy old runtime generation"
+        );
         assert_eq!(fresh.report.restart_attempts, 0);
-        assert!(fresh.report.revision < old.supervision.as_ref().unwrap().report.revision, "revision is per exact runtime, not inherited from the predecessor");
+        assert!(
+            fresh.report.revision < old.supervision.as_ref().unwrap().report.revision,
+            "revision is per exact runtime, not inherited from the predecessor"
+        );
         // A crash after pre-ingress presume-dead leaves no active witness for
         // either runtime. The next merge must still choose the newer candidate.
-        AgentRuntimes::new(&store).stop("s_new_replacement").await.expect("simulate post-capture presume-dead");
+        AgentRuntimes::new(&store)
+            .stop("s_new_replacement")
+            .await
+            .expect("simulate post-capture presume-dead");
     }
     cleanup_db(&path);
 }
 
 #[tokio::test]
-async fn first_enabled_boot_discovers_offline_exact_runtime_without_mail_but_respects_operator_stop() {
+async fn first_enabled_boot_discovers_offline_exact_runtime_without_mail_but_respects_operator_stop(
+) {
     let path = unique_split_path("t636-offline-first-discovery");
     let offline = SessionId("s_offline_discovery_exact".into());
     let stopped = SessionId("s_offline_operator_stop".into());
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("open split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split store");
         let store = daemon.compatibility_store();
-        seed_live_runtime(&store, "a_offline_discovery", "offline-managed-agent", &offline.0, "other", "acp", "online").await;
-        seed_live_runtime(&store, "a_offline_stopped", "offline-stopped-agent", &stopped.0, "other", "acp", "online").await;
+        seed_live_runtime(
+            &store,
+            "a_offline_discovery",
+            "offline-managed-agent",
+            &offline.0,
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
+        seed_live_runtime(
+            &store,
+            "a_offline_stopped",
+            "offline-stopped-agent",
+            &stopped.0,
+            "other",
+            "acp",
+            "online",
+        )
+        .await;
         for session in [&offline, &stopped] {
-            AgentRuntimes::new(&store).stop(&session.0).await.expect("retire prior active runtime");
-            Sessions::new(&store).set_presence(session, nexus_contracts::Presence::Offline).await.expect("materialize offline session");
-            assert!(Inbox::new(&store).pending_for(session, "proj", 1).await.expect("read empty inbox").is_empty());
+            AgentRuntimes::new(&store)
+                .stop(&session.0)
+                .await
+                .expect("retire prior active runtime");
+            Sessions::new(&store)
+                .set_presence(session, nexus_contracts::Presence::Offline)
+                .await
+                .expect("materialize offline session");
+            assert!(Inbox::new(&store)
+                .pending_for(session, "proj", 1)
+                .await
+                .expect("read empty inbox")
+                .is_empty());
         }
-        DaemonState::new(&store).record_startup_revive_operator_stop(&stopped.0, Some("a_offline_stopped"), now())
-            .await.expect("record counterpart operator stop");
-        assert!(DaemonState::new(&store).startup_revive_state().await.expect("read absent prior plan").is_none());
-        let tombstones = DaemonState::new(&store).startup_revive_operator_stopped().await.expect("read tombstones");
+        DaemonState::new(&store)
+            .record_startup_revive_operator_stop(&stopped.0, Some("a_offline_stopped"), now())
+            .await
+            .expect("record counterpart operator stop");
+        assert!(DaemonState::new(&store)
+            .startup_revive_state()
+            .await
+            .expect("read absent prior plan")
+            .is_none());
+        let tombstones = DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .expect("read tombstones");
         assert!(!tombstones.contains(&offline.0, "a_offline_discovery"));
         assert!(tombstones.contains(&stopped.0, "a_offline_stopped"));
     }
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("reopen split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split store");
         let store = Arc::new(daemon.compatibility_store());
-        let plan = capture_boot_without_launches(store.clone(), true, "offline_discovery_boot").await;
-        assert_eq!(plan.candidates.len(), 1, "empty mail is no barrier to first discovery, but an operator stop is");
+        let plan =
+            capture_boot_without_launches(store.clone(), true, "offline_discovery_boot").await;
+        assert_eq!(
+            plan.candidates.len(),
+            1,
+            "empty mail is no barrier to first discovery, but an operator stop is"
+        );
         let current = &plan.candidates[0];
         assert_eq!(current.runtime_id, offline.0);
         assert_eq!(current.session_id, offline.0);
         assert_eq!(current.agent_id, "a_offline_discovery");
         assert_eq!(current.transport, "acp");
         assert_eq!(current.state, StartupReviveCandidateState::Pending);
-        assert_eq!(current.attempts, 0, "discovery must not charge an unopened attempt");
-        let supervision = current.supervision.as_ref().expect("new exact-runtime supervision episode");
+        assert_eq!(
+            current.attempts, 0,
+            "discovery must not charge an unopened attempt"
+        );
+        let supervision = current
+            .supervision
+            .as_ref()
+            .expect("new exact-runtime supervision episode");
         assert_eq!(supervision.desired, HarnessDesiredState::Running);
         assert_eq!(supervision.generation, 1);
-        assert_eq!(supervision.report.state, RuntimeSupervisionState::Restarting);
+        assert_eq!(
+            supervision.report.state,
+            RuntimeSupervisionState::Restarting
+        );
         assert_eq!(supervision.report.restart_attempts, 0);
-        assert!(plan.candidates.iter().all(|candidate| candidate.runtime_id != stopped.0));
-        let stopped_runtime = AgentRuntimes::new(&store).find_by_runtime_id(&stopped.0).await.expect("read stopped counterpart").expect("retained stopped runtime");
+        assert!(plan
+            .candidates
+            .iter()
+            .all(|candidate| candidate.runtime_id != stopped.0));
+        let stopped_runtime = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&stopped.0)
+            .await
+            .expect("read stopped counterpart")
+            .expect("retained stopped runtime");
         assert_eq!(stopped_runtime.agent_id, "a_offline_stopped");
         assert!(!stopped_runtime.active);
         assert!(stopped_runtime.stopped_at.is_some());
         assert_eq!(stopped_runtime.presence.as_deref(), Some("offline"));
-        assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.expect("read retained stop")
+        assert!(DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .expect("read retained stop")
             .contains(&stopped.0, "a_offline_stopped"));
         for session in [&offline, &stopped] {
-            assert!(Inbox::new(&store).pending_for(session, "proj", 1).await.expect("inbox remains empty").is_empty());
+            assert!(Inbox::new(&store)
+                .pending_for(session, "proj", 1)
+                .await
+                .expect("inbox remains empty")
+                .is_empty());
         }
     }
     cleanup_db(&path);
 }
 
-
 #[tokio::test]
 async fn short_adoption_keeps_failed_attempts_across_repeated_boot_and_config_changes() {
     let path = unique_split_path("t636-short-adoption-budget");
     let mut adopted = supervised_candidate(
-        "s_short_adoption", "a_short_adoption", StartupReviveCandidateState::Adopted, false,
+        "s_short_adoption",
+        "a_short_adoption",
+        StartupReviveCandidateState::Adopted,
+        false,
     );
     // Native adoption has just been observed; no supervisor stability interval
     // has certified a new budget before this process exits/reboots.
     adopted.supervision.as_mut().unwrap().report.updated_at_ms = now();
     let stable = supervised_candidate(
-        "s_certified_stable", "a_certified_stable", StartupReviveCandidateState::Respawned, false,
+        "s_certified_stable",
+        "a_certified_stable",
+        StartupReviveCandidateState::Respawned,
+        false,
     );
     {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("open split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("open split store");
         let store = daemon.compatibility_store();
         for (aid, name, sid) in [
             ("a_short_adoption", "short-adoption", "s_short_adoption"),
-            ("a_certified_stable", "certified-stable", "s_certified_stable"),
+            (
+                "a_certified_stable",
+                "certified-stable",
+                "s_certified_stable",
+            ),
         ] {
             seed_live_runtime(&store, aid, name, sid, "other", "acp", "online").await;
-            AgentRuntimes::new(&store).stop(sid).await.expect("retire departed runtime witness");
+            AgentRuntimes::new(&store)
+                .stop(sid)
+                .await
+                .expect("retire departed runtime witness");
         }
-        DaemonState::new(&store).update_startup_revive_state("t636_seed_short_adoption", now(), |plan| {
-            *plan = Some(StartupReviveState {
-                boot_epoch: "before_short_adoption_reboot".into(),
-                candidates: vec![adopted.clone(), stable.clone()],
-            });
-        }).await.expect("persist adoption and certified-stability counterparts");
+        DaemonState::new(&store)
+            .update_startup_revive_state("t636_seed_short_adoption", now(), |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "before_short_adoption_reboot".into(),
+                    candidates: vec![adopted.clone(), stable.clone()],
+                });
+            })
+            .await
+            .expect("persist adoption and certified-stability counterparts");
     }
     for (enabled, epoch) in [
         (true, "adopted_enabled_boot"),
@@ -1298,43 +1564,72 @@ async fn short_adoption_keeps_failed_attempts_across_repeated_boot_and_config_ch
         (true, "adopted_reenabled_boot"),
         (true, "adopted_final_enabled_boot"),
     ] {
-        let daemon = DaemonStore::open(path.to_string_lossy().as_ref()).await.expect("reopen split store");
+        let daemon = DaemonStore::open(path.to_string_lossy().as_ref())
+            .await
+            .expect("reopen split store");
         let store = Arc::new(daemon.compatibility_store());
         // Coordinator admission is canceled before capture: neither budget
         // preservation nor a config toggle is permission to launch an adapter.
         let plan = capture_boot_without_launches(store.clone(), enabled, epoch).await;
         assert_eq!(plan.candidates.len(), 2);
         for (expected, expected_attempts) in [(&adopted, adopted.attempts), (&stable, 0)] {
-            let current = plan.candidates.iter().find(|candidate| candidate.runtime_id == expected.runtime_id)
+            let current = plan
+                .candidates
+                .iter()
+                .find(|candidate| candidate.runtime_id == expected.runtime_id)
                 .expect("exact retained candidate");
             assert_eq!(current.agent_id, expected.agent_id);
             assert_eq!(current.session_id, expected.session_id);
             assert_eq!(current.harness, expected.harness);
             assert_eq!(current.transport, expected.transport);
-            assert_eq!(current.attempts, expected_attempts,
-                "epoch={epoch}: only certified Respawned may renew the crash-loop budget");
-            assert_eq!(current.state, if enabled {
-                StartupReviveCandidateState::Pending
-            } else {
-                StartupReviveCandidateState::Skipped
-            });
+            assert_eq!(
+                current.attempts, expected_attempts,
+                "epoch={epoch}: only certified Respawned may renew the crash-loop budget"
+            );
+            assert_eq!(
+                current.state,
+                if enabled {
+                    StartupReviveCandidateState::Pending
+                } else {
+                    StartupReviveCandidateState::Skipped
+                }
+            );
             assert_eq!(current.notice_status, StartupReviveNoticeStatus::None);
-            let supervision = current.supervision.as_ref().expect("typed episode retained");
+            let supervision = current
+                .supervision
+                .as_ref()
+                .expect("typed episode retained");
             let original_supervision = expected.supervision.as_ref().unwrap();
-            assert_eq!(supervision.generation, original_supervision.generation,
-                "boot/config capture must not create another supervision episode");
+            assert_eq!(
+                supervision.generation, original_supervision.generation,
+                "boot/config capture must not create another supervision episode"
+            );
             assert_eq!(supervision.desired, original_supervision.desired);
-            assert_eq!(supervision.report.restart_attempts, expected_attempts,
-                "the report must preserve the same native-attempt accounting");
-            let runtime = AgentRuntimes::new(&store).find_by_runtime_id(&expected.runtime_id).await
-                .expect("read retained runtime").expect("runtime descriptor retained");
-            assert!(!runtime.active && runtime.stopped_at.is_some(),
-                "boot capture must not launch or reactivate a native runtime");
-            assert!(Inbox::new(&store).pending_for(&SessionId(expected.session_id.clone()), "proj", 1)
-                .await.expect("read empty mailbox").is_empty());
+            assert_eq!(
+                supervision.report.restart_attempts, expected_attempts,
+                "the report must preserve the same native-attempt accounting"
+            );
+            let runtime = AgentRuntimes::new(&store)
+                .find_by_runtime_id(&expected.runtime_id)
+                .await
+                .expect("read retained runtime")
+                .expect("runtime descriptor retained");
+            assert!(
+                !runtime.active && runtime.stopped_at.is_some(),
+                "boot capture must not launch or reactivate a native runtime"
+            );
+            assert!(Inbox::new(&store)
+                .pending_for(&SessionId(expected.session_id.clone()), "proj", 1)
+                .await
+                .expect("read empty mailbox")
+                .is_empty());
         }
-        assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.expect("read operator stops")
-            .entries.is_empty());
+        assert!(DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .expect("read operator stops")
+            .entries
+            .is_empty());
     }
     cleanup_db(&path);
 }

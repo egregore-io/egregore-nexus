@@ -135,11 +135,7 @@ pub fn session_context(
                         let rem = cap_val.saturating_sub(u_val);
                         let used_p = (u_val as f64 / cap_val as f64) * 100.0;
                         let rem_p = ((rem as f64 / cap_val as f64) * 100.0).clamp(0.0, 100.0);
-                        (
-                            derived_tokens(rem),
-                            derived_pct(used_p),
-                            derived_pct(rem_p),
-                        )
+                        (derived_tokens(rem), derived_pct(used_p), derived_pct(rem_p))
                     }
                     _ => (None, None, None),
                 };

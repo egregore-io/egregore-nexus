@@ -654,15 +654,30 @@ fn store_client_idempotency_scope_hashes_client_key_without_leaking_credential()
     let home = tempfile::tempdir().unwrap();
     let client_a = StoreClient::from_daemon_with_identity_for_tests(
         home.path().to_path_buf(),
-        mcp_identity("alpha", "default", Some("ck_secret_alpha_123"), Some("claude")),
+        mcp_identity(
+            "alpha",
+            "default",
+            Some("ck_secret_alpha_123"),
+            Some("claude"),
+        ),
     );
     let client_a_repeat = StoreClient::from_daemon_with_identity_for_tests(
         home.path().to_path_buf(),
-        mcp_identity("alpha", "default", Some("ck_secret_alpha_123"), Some("claude")),
+        mcp_identity(
+            "alpha",
+            "default",
+            Some("ck_secret_alpha_123"),
+            Some("claude"),
+        ),
     );
     let client_b = StoreClient::from_daemon_with_identity_for_tests(
         home.path().to_path_buf(),
-        mcp_identity("alpha", "default", Some("ck_secret_alpha_456"), Some("claude")),
+        mcp_identity(
+            "alpha",
+            "default",
+            Some("ck_secret_alpha_456"),
+            Some("claude"),
+        ),
     );
 
     let scope_a = client_a.idempotency_scope();
@@ -836,7 +851,8 @@ fn mcp_post_and_reply_forward_to_gateway_propagate_503_and_fallback_when_gateway
 
 async fn run_gateway_post_and_reply_forward(identity: nexus_contracts::RegisterRequest) {
     let home = tempfile::tempdir().unwrap();
-    let (state_p1, daemon_ipc_p1, worker_p1) = setup_sender_agent_daemon(home.path(), "boot_test_p1").await;
+    let (state_p1, daemon_ipc_p1, worker_p1) =
+        setup_sender_agent_daemon(home.path(), "boot_test_p1").await;
     let daemon_secret_p1 = daemon_ipc_p1.endpoint().token.clone();
 
     let operator_p1 = StoreClient::from_daemon_for_tests(home.path().to_path_buf());
@@ -922,7 +938,10 @@ async fn run_gateway_post_and_reply_forward(identity: nexus_contracts::RegisterR
             Some(daemon_secret_p1.as_str())
         );
         assert_eq!(posts[0].client_key.as_deref(), Some("ck_alpha"));
-        assert_eq!(posts[0].idempotency_key.as_deref(), Some("mcp:alpha:post-1"));
+        assert_eq!(
+            posts[0].idempotency_key.as_deref(),
+            Some("mcp:alpha:post-1")
+        );
         assert_eq!(posts[0].body["to"]["verb"], "post");
         assert_eq!(posts[0].body["to"]["thread"], "proj");
         assert_eq!(posts[0].body["body"], "hello shared thread");
@@ -933,7 +952,10 @@ async fn run_gateway_post_and_reply_forward(identity: nexus_contracts::RegisterR
             Some(daemon_secret_p1.as_str())
         );
         assert_eq!(posts[1].client_key.as_deref(), Some("ck_alpha"));
-        assert_eq!(posts[1].idempotency_key.as_deref(), Some("mcp:alpha:reply-1"));
+        assert_eq!(
+            posts[1].idempotency_key.as_deref(),
+            Some("mcp:alpha:reply-1")
+        );
         assert_eq!(posts[1].body["to"]["verb"], "post");
         assert_eq!(posts[1].body["to"]["thread"], "proj");
         assert_eq!(posts[1].body["body"], "reply via mcp");

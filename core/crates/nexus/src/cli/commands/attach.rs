@@ -144,7 +144,9 @@ pub fn exec_pty_attach(descriptor: &PtyAttachDescriptor) -> ExitCode {
 }
 
 pub(super) fn attach_banner(backend: &str) -> String {
-    format!("[attach] attaching via {backend} (close terminal/pane to detach; agent keeps running) ...")
+    format!(
+        "[attach] attaching via {backend} (close terminal/pane to detach; agent keeps running) ..."
+    )
 }
 
 fn attach_lifecycle_error_message(session: &SessionId, error: &ContractError) -> String {

@@ -520,8 +520,7 @@ fn headed_codex_session_directory_is_private_under_shared_umask() {
         let case_state = state.join(name);
         std::fs::create_dir_all(&case_state).unwrap();
         std::fs::set_permissions(&case_state, std::fs::Permissions::from_mode(0o775)).unwrap();
-        let leaf =
-            nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(&case_state);
+        let leaf = nexus_harness_codex::CodexAppServer::shared_dir_for_state_dir(&case_state);
         if let Some(mode) = existing_mode {
             std::fs::create_dir(&leaf).unwrap();
             std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(mode)).unwrap();

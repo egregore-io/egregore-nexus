@@ -49,7 +49,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
-fn register_mcp_hub_plugin(nexus_home: &Path, plugin_id: &str, state_dir_name: &str) -> (PathBuf, PathBuf) {
+fn register_mcp_hub_plugin(
+    nexus_home: &Path,
+    plugin_id: &str,
+    state_dir_name: &str,
+) -> (PathBuf, PathBuf) {
     let install_dir = nexus_home.join("plugins").join(plugin_id);
     let bin_dir = install_dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -233,8 +237,8 @@ async fn app_state_mcp_grants_route_strictly_over_plugin_ipc_and_enforce_acl() {
         .await
         .unwrap();
 
-    let state = AppState::wire(store, &Config::default())
-        .with_nexus_home(dir.path().display().to_string());
+    let state =
+        AppState::wire(store, &Config::default()).with_nexus_home(dir.path().display().to_string());
 
     // Non-operator agent caller MUST be refused with FORBIDDEN before touching IPC.
     let denied = state
@@ -295,7 +299,10 @@ async fn app_state_mcp_grants_route_strictly_over_plugin_ipc_and_enforce_acl() {
     assert_eq!(eff_res.providers.len(), 1);
     assert_eq!(eff_res.providers[0].provider_id, "memory");
     assert_eq!(eff_res.providers[0].source.as_deref(), Some("plugin"));
-    assert_eq!(eff_res.providers[0].plugin_id.as_deref(), Some("pact-memory"));
+    assert_eq!(
+        eff_res.providers[0].plugin_id.as_deref(),
+        Some("pact-memory")
+    );
     assert_eq!(
         eff_res.providers[0].plugin_display_name.as_deref(),
         Some("PACT Memory")
@@ -373,7 +380,10 @@ fn handle_binding_verifies_capability_plugin_binary_and_cli_is_external() {
     // Without live flock on `hub.lock`, PID is None (fail closed against stale hub.json!).
     let unlocked = mcp_hub_peer_identity(dir.path()).expect("plugin registered");
     assert_eq!(unlocked.pid, None);
-    assert_eq!(unlocked.systemd_unit.as_deref(), Some("nexus-custom-hub.service"));
+    assert_eq!(
+        unlocked.systemd_unit.as_deref(),
+        Some("nexus-custom-hub.service")
+    );
 
     // Hold exclusive flock on `hub.lock` (simulating live plugin process).
     let lock_file = OpenOptions::new()
@@ -401,14 +411,8 @@ fn handle_binding_verifies_capability_plugin_binary_and_cli_is_external() {
         pid: Some(4242),
         uid: Some(1000),
     };
-    verify_handle_binding_with_mcp_hub_identity(
-        &hub_prov,
-        Some(9001),
-        None,
-        Some(&locked),
-        &probe,
-    )
-    .expect("verified mcp.hub plugin binary must be admitted");
+    verify_handle_binding_with_mcp_hub_identity(&hub_prov, Some(9001), None, Some(&locked), &probe)
+        .expect("verified mcp.hub plugin binary must be admitted");
 
     // Wrong PID is refused!
     let rogue_prov = PeerProvenance::UnixSocket {
@@ -530,10 +534,7 @@ print(json.dumps({
         None,
         Arc::new(std::sync::RwLock::new(RetentionRegistry::default())),
     );
-    let runtime = PluginRuntime::new(
-        Arc::clone(&pm),
-        PluginWorkerPool::new(),
-    );
+    let runtime = PluginRuntime::new(Arc::clone(&pm), PluginWorkerPool::new());
     let fake_nexus = dir.path().join("fake-nexus");
     std::fs::write(&fake_nexus, b"#!/bin/sh\nexit 0\n").unwrap();
 
@@ -561,9 +562,8 @@ print(json.dumps({
     assert!(tools.iter().any(|t| t.name == "memory__search"));
     assert!(tools.iter().any(|t| t.name == "memory__get"));
     assert!(
-        tools
-            .iter()
-            .all(|t| t.plugin_id == "pact-mem" && t.plugin_display_name.as_deref() == Some("PACT Memory")),
+        tools.iter().all(|t| t.plugin_id == "pact-mem"
+            && t.plugin_display_name.as_deref() == Some("PACT Memory")),
         "plugin tools must carry pluginId and pluginDisplayName: {tools:?}"
     );
 
@@ -586,7 +586,10 @@ print(json.dumps({
         .list_granted_mcp_tools(None, true)
         .await
         .expect("list after disable");
-    assert!(after.is_empty(), "disabled plugin tools must disappear: {after:?}");
+    assert!(
+        after.is_empty(),
+        "disabled plugin tools must disappear: {after:?}"
+    );
 
     srv.abort();
 }
@@ -693,10 +696,7 @@ print(json.dumps({{
         Some(Arc::clone(&db_engine)),
         Arc::new(std::sync::RwLock::new(RetentionRegistry::default())),
     );
-    let runtime = PluginRuntime::new(
-        Arc::clone(&pm),
-        PluginWorkerPool::new(),
-    );
+    let runtime = PluginRuntime::new(Arc::clone(&pm), PluginWorkerPool::new());
     let legacy_running = Arc::new(AtomicBool::new(true));
     let retire_calls = Arc::new(AtomicUsize::new(0));
     let fail_retire = Arc::new(AtomicBool::new(true));
@@ -732,7 +732,10 @@ print(json.dumps({{
         .enable_plugin("pact", true, &fake_nexus)
         .await
         .unwrap_err();
-    assert!(err.message.contains("simulated migration failure"), "{err:?}");
+    assert!(
+        err.message.contains("simulated migration failure"),
+        "{err:?}"
+    );
     assert_eq!(retire_calls.load(Ordering::SeqCst), 0);
     assert!(legacy_running.load(Ordering::SeqCst));
     assert!(!pm.is_enabled("pact"));
@@ -746,12 +749,16 @@ print(json.dumps({{
         .await
         .unwrap_err();
     assert!(
-        err.message.contains("rolled back") && err.message.contains("simulated systemctl stop failure"),
+        err.message.contains("rolled back")
+            && err.message.contains("simulated systemctl stop failure"),
         "expected rollback error on retirement failure, got: {err:?}"
     );
     assert_eq!(retire_calls.load(Ordering::SeqCst), 1);
     assert!(legacy_running.load(Ordering::SeqCst));
-    assert!(!pm.is_enabled("pact"), "rolled-back plugin must not remain active");
+    assert!(
+        !pm.is_enabled("pact"),
+        "rolled-back plugin must not remain active"
+    );
     assert_eq!(
         load_registry(dir.path()).unwrap().plugins["pact"].state,
         PluginState::Disabled,
@@ -785,8 +792,7 @@ print(json.dumps({{
 }
 
 #[tokio::test]
-async fn plugin_mcp_ipc_blocks_direct_agent_and_forwards_grants_and_startup_migration_to_hub()
-{
+async fn plugin_mcp_ipc_blocks_direct_agent_and_forwards_grants_and_startup_migration_to_hub() {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
@@ -937,7 +943,10 @@ async fn plugin_mcp_ipc_blocks_direct_agent_and_forwards_grants_and_startup_migr
         make_req("plugin.mcp.list_tools", json!({}), agent_caller.clone()),
     )
     .await;
-    assert_eq!(list_agent.error.unwrap().code, nexus_contracts::codes::FORBIDDEN);
+    assert_eq!(
+        list_agent.error.unwrap().code,
+        nexus_contracts::codes::FORBIDDEN
+    );
 
     let call_agent = daemon_ipc::handle_request(
         &state,
@@ -949,7 +958,10 @@ async fn plugin_mcp_ipc_blocks_direct_agent_and_forwards_grants_and_startup_migr
         ),
     )
     .await;
-    assert_eq!(call_agent.error.unwrap().code, nexus_contracts::codes::FORBIDDEN);
+    assert_eq!(
+        call_agent.error.unwrap().code,
+        nexus_contracts::codes::FORBIDDEN
+    );
 
     // 2. Operator `plugin.mcp.grant` / `revoke` / `grants` forward directly to `hub.sock`
     // and push `mcp_hub.changed` ONLY when state actually changed (no-op pushes nothing).
@@ -1038,7 +1050,9 @@ async fn plugin_mcp_ipc_blocks_direct_agent_and_forwards_grants_and_startup_migr
 
     let calls = recorded_hub_calls.lock().unwrap().clone();
     assert!(
-        calls.iter().any(|(m, p)| m == "grants.set" && p["target"] == json!("memory")),
+        calls
+            .iter()
+            .any(|(m, p)| m == "grants.set" && p["target"] == json!("memory")),
         "plugin.mcp.grant must translate memory__* -> memory and forward to Hub: {calls:?}"
     );
     assert!(

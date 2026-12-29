@@ -2,7 +2,6 @@
 //! native conversation (`agy` first, fail-closed for unqualified harnesses).
 
 #![recursion_limit = "256"]
-
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -70,7 +69,10 @@ struct EnvGuard {
 impl EnvGuard {
     async fn set(nexus_home: &Path, fake_agy: &Path) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let lock = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let previous = ["NEXUS_HOME", "NEXUS_AGY_BIN"].map(|key| (key, std::env::var_os(key)));
         std::env::set_var("NEXUS_HOME", nexus_home);
         std::env::set_var("NEXUS_AGY_BIN", fake_agy);
@@ -196,7 +198,14 @@ struct RecordingAgyAcpAdapter {
     busy_turn: Arc<AtomicBool>,
     turn_state_override: Arc<Mutex<Option<TurnState>>>,
     turn_lock: Arc<tokio::sync::Mutex<()>>,
-    inject_hold: Arc<Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>>,
+    inject_hold: Arc<
+        Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
+    >,
 }
 
 impl RecordingAgyAcpAdapter {
@@ -220,7 +229,12 @@ impl RecordingAgyAcpAdapter {
         busy_turn: Arc<AtomicBool>,
         turn_state_override: Arc<Mutex<Option<TurnState>>>,
         inject_hold: Arc<
-            Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+            Mutex<
+                Option<(
+                    tokio::sync::oneshot::Sender<()>,
+                    tokio::sync::oneshot::Receiver<()>,
+                )>,
+            >,
         >,
     ) -> Self {
         Self {
@@ -245,7 +259,11 @@ impl Adapter for RecordingAgyAcpAdapter {
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
-        self.log.lock().unwrap().resumes.push(resume_key.to_string());
+        self.log
+            .lock()
+            .unwrap()
+            .resumes
+            .push(resume_key.to_string());
         if self.fail_resume.load(Ordering::SeqCst) {
             return Err(NexusError::Adapter(
                 "simulated agy acp session/resume failure".into(),
@@ -381,10 +399,9 @@ async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -494,7 +511,11 @@ async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_
         json!({ "sessionId": sid.0, "headless": true }),
     )
     .await;
-    assert!(resp.error.is_none(), "headed->headless failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "headed->headless failed: {:?}",
+        resp.error
+    );
     let switched: SwitchModeResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
     assert_eq!(switched.session_id, sid);
     assert_eq!(switched.agent_id.0, agent_id);
@@ -510,7 +531,10 @@ async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_
         let guard = log.lock().unwrap();
         assert_eq!(guard.opens, 0, "switch must never open a fresh ACP session");
         assert_eq!(guard.resumes, vec![native_key.to_string()]);
-        assert_eq!(guard.extra_workspace_dirs, vec![vec![workspace_str.clone()]]);
+        assert_eq!(
+            guard.extra_workspace_dirs,
+            vec![vec![workspace_str.clone()]]
+        );
         assert_eq!(guard.initial_session_modes, vec![Some("auto".into())]);
     }
     // Split-authority tables must all agree on headless ACP + preserved identity/conversation.
@@ -687,10 +711,9 @@ async fn agy_bidirectional_switch_preserves_identity_conversation_workspace_and_
 #[tokio::test]
 async fn auth_payload_and_fail_closed_negative_controls() {
     let root = tempfile::tempdir().unwrap();
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -829,7 +852,11 @@ async fn auth_payload_and_fail_closed_negative_controls() {
         json!({ "sessionId": stopped_acp_sid.0, "headless": true }),
     )
     .await;
-    assert!(revive_same.error.is_none(), "error: {:?}", revive_same.error);
+    assert!(
+        revive_same.error.is_none(),
+        "error: {:?}",
+        revive_same.error
+    );
     let revive_same_resp: SwitchModeResponse =
         serde_json::from_value(revive_same.result.unwrap()).unwrap();
     assert_eq!(revive_same_resp.session_id, stopped_acp_sid);
@@ -1112,10 +1139,9 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -1123,7 +1149,12 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
     let busy_turn = Arc::new(AtomicBool::new(false));
     let turn_state_override: Arc<Mutex<Option<TurnState>>> = Arc::new(Mutex::new(None));
     let inject_hold: Arc<
-        Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+        Mutex<
+            Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
     > = Arc::new(Mutex::new(None));
 
     let mut registry = AdapterRegistry::new();
@@ -1222,9 +1253,17 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
             .error
             .expect("Unknown/Unavailable turn state must refuse mode switch");
         assert_eq!(err.code, codes::CONFLICT);
-        assert_eq!(log.lock().unwrap().kills, 0, "must not kill on {state_val:?}");
         assert_eq!(
-            repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
+            log.lock().unwrap().kills,
+            0,
+            "must not kill on {state_val:?}"
+        );
+        assert_eq!(
+            repo.find_by_runtime_id(&sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .transcript_cursor,
             5,
             "must not advance transcript cursor on refused switch"
         );
@@ -1327,7 +1366,11 @@ async fn acp_readiness_barrier_refuses_concurrent_owned_turn_and_unknown_state()
         "headless"
     );
     assert_eq!(
-        repo.find_by_runtime_id(&sid).await.unwrap().unwrap().transcript_cursor,
+        repo.find_by_runtime_id(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .transcript_cursor,
         5,
         "refused switch must not advance transcript cursor"
     );
@@ -1366,10 +1409,9 @@ async fn headed_readiness_barrier_refuses_human_draft_and_live_subagent() {
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -1428,7 +1470,10 @@ async fn headed_readiness_barrier_refuses_human_draft_and_live_subagent() {
     wait_for_headed_composer_ready(&state, &sid_draft).await;
 
     // 0. Before SessionStart establishes VerifiedIdle, headed TurnState::Unknown MUST fail closed!
-    assert_eq!(state.agent.observe_turn(&sid_draft).state, TurnState::Unknown);
+    assert_eq!(
+        state.agent.observe_turn(&sid_draft).state,
+        TurnState::Unknown
+    );
     let unknown_headed = invoke_switch(
         &state,
         Some(operator()),
@@ -1739,7 +1784,9 @@ async fn split_store_forward_projection_trigger_and_zero_row_reconcile_and_resum
         "partial-commit projection fault must not masquerade as unchanged CONFLICT: {trig_err:?}"
     );
     assert!(
-        trig_err.message.contains("simulated_sessions_projection_fault"),
+        trig_err
+            .message
+            .contains("simulated_sessions_projection_fault"),
         "must surface exact projection failure: {}",
         trig_err.message
     );
@@ -1804,11 +1851,22 @@ async fn split_store_forward_projection_trigger_and_zero_row_reconcile_and_resum
     // Direct repo-level verification of `IdentityCommittedSessionProjectionFailed { missing_session_row: true }`.
     store
         .conn
-        .execute("DELETE FROM sessions WHERE session_id = 's_r2_fwd_zero'", ())
+        .execute(
+            "DELETE FROM sessions WHERE session_id = 's_r2_fwd_zero'",
+            (),
+        )
         .await
         .unwrap();
     let repo_zero = AgentRuntimes::new(&store)
-        .switch_transport_mode(&sid_b.0, "a_r2_fwd_zero", "agy", "acp", "headless", "acp", key_b)
+        .switch_transport_mode(
+            &sid_b.0,
+            "a_r2_fwd_zero",
+            "agy",
+            "acp",
+            "headless",
+            "acp",
+            key_b,
+        )
         .await
         .unwrap();
     assert!(
@@ -1823,10 +1881,21 @@ async fn split_store_forward_projection_trigger_and_zero_row_reconcile_and_resum
     );
     // Reconcile identity back to headed and rehydrate sessions so we also test end-to-end zero-row in switch_mode!
     let _ = AgentRuntimes::new(&store)
-        .switch_transport_mode(&sid_b.0, "a_r2_fwd_zero", "agy", "pty", "headed", "mux", key_b)
+        .switch_transport_mode(
+            &sid_b.0,
+            "a_r2_fwd_zero",
+            "agy",
+            "pty",
+            "headed",
+            "mux",
+            key_b,
+        )
         .await
         .unwrap();
-    state.restore_runtime_identity_sessions_once().await.unwrap();
+    state
+        .restore_runtime_identity_sessions_once()
+        .await
+        .unwrap();
     // BEFORE UPDATE trigger deletes the row so SQLite `UPDATE sessions` returns Ok(0) rows!
     store
         .conn
@@ -2065,7 +2134,8 @@ async fn split_store_rollback_second_store_failure_surfaces_error_and_restart_ag
         .expect("failed resume + rollback projection fault must return error");
     assert_eq!(err.code, codes::INTERNAL_ERROR);
     assert!(
-        err.message.contains("simulated agy acp session/resume failure"),
+        err.message
+            .contains("simulated agy acp session/resume failure"),
         "must preserve original revive error: {}",
         err.message
     );
@@ -2293,10 +2363,9 @@ async fn headed_agy_idle_subagent_hook_does_not_poison_mode_switch() {
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -2408,10 +2477,9 @@ async fn mode_switch_waits_for_busy_turn_to_reach_idle_in_both_directions() {
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -2551,10 +2619,9 @@ async fn headed_to_headless_switch_cleans_stale_managed_plugin_and_preserves_use
     let fake_agy = write_fake_agy_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, &fake_agy).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -2607,9 +2674,16 @@ async fn headed_to_headless_switch_cleans_stale_managed_plugin_and_preserves_use
         .join("a_t1178_plugin_cleanup")
         .join("sessions")
         .join("s_t1178_plugin_cleanup");
-    let user_plugin_dir = private_cwd.join(".agents").join("plugins").join("user-custom");
+    let user_plugin_dir = private_cwd
+        .join(".agents")
+        .join("plugins")
+        .join("user-custom");
     std::fs::create_dir_all(&user_plugin_dir).unwrap();
-    std::fs::write(user_plugin_dir.join("plugin.json"), r#"{"name":"user-custom"}"#).unwrap();
+    std::fs::write(
+        user_plugin_dir.join("plugin.json"),
+        r#"{"name":"user-custom"}"#,
+    )
+    .unwrap();
 
     // Start headed agy -> creates Nexus's managed `.agents/plugins/nx-<8hex>/` in private_cwd.
     let start_headed = invoke_switch(
@@ -2623,14 +2697,20 @@ async fn headed_to_headless_switch_cleans_stale_managed_plugin_and_preserves_use
 
     let managed_name =
         nexus_harness_antigravity::native::bridge::plugin_name_for_session(Some(&sid));
-    let managed_dir = private_cwd.join(".agents").join("plugins").join(&managed_name);
+    let managed_dir = private_cwd
+        .join(".agents")
+        .join("plugins")
+        .join(&managed_name);
     assert!(
         managed_dir.join("mcp_config.json").exists(),
         "headed agy launch must create managed plugin {}",
         managed_dir.display()
     );
     // Also seed a stale managed plugin copy in agent_cwd to verify both locations are cleaned.
-    let cwd_managed_dir = agent_cwd.join(".agents").join("plugins").join(&managed_name);
+    let cwd_managed_dir = agent_cwd
+        .join(".agents")
+        .join("plugins")
+        .join(&managed_name);
     std::fs::create_dir_all(&cwd_managed_dir).unwrap();
     std::fs::write(cwd_managed_dir.join("mcp_config.json"), "{}").unwrap();
 
@@ -2879,7 +2959,11 @@ async fn register_privileged_agent(state: &AppState, name: &str) -> Caller {
         .unwrap(),
     )
     .await;
-    assert!(registered.error.is_none(), "register failed: {:?}", registered.error);
+    assert!(
+        registered.error.is_none(),
+        "register failed: {:?}",
+        registered.error
+    );
     let granted = invoke_method(
         state,
         Some(operator()),
@@ -2887,10 +2971,17 @@ async fn register_privileged_agent(state: &AppState, name: &str) -> Caller {
         json!({ "name": name, "tier": "admin" }),
     )
     .await;
-    assert!(granted.error.is_none(), "grantTier failed: {:?}", granted.error);
+    assert!(
+        granted.error.is_none(),
+        "grantTier failed: {:?}",
+        granted.error
+    );
     let caller = state.identity.resolve("default", name).await.unwrap();
     assert_eq!(caller.tier, Tier::Admin);
-    assert!(caller.agent_id.is_some(), "a privileged agent uses its own agent identity");
+    assert!(
+        caller.agent_id.is_some(),
+        "a privileged agent uses its own agent identity"
+    );
     caller
 }
 
@@ -2952,7 +3043,13 @@ async fn privileged_agent_restarts_live_runtime_keeping_its_session() {
     let mut spoof = operator();
     spoof.agent_id = Some(AgentId("a_t1296_spoof".into()));
     spoof.session = SessionId::from("s_t1296_spoof");
-    let refused = invoke_method(&state, Some(spoof), "restart", json!({ "sessionId": sid.0 })).await;
+    let refused = invoke_method(
+        &state,
+        Some(spoof),
+        "restart",
+        json!({ "sessionId": sid.0 }),
+    )
+    .await;
     assert_eq!(refused.error.map(|e| e.code), Some(codes::UNAUTHORIZED));
 
     // The privileged agent brings the runtime live (mode switch), then restarts it.
@@ -2962,7 +3059,11 @@ async fn privileged_agent_restarts_live_runtime_keeping_its_session() {
         json!({ "sessionId": sid.0, "headless": true }),
     )
     .await;
-    assert!(live.error.is_none(), "privileged switch failed: {:?}", live.error);
+    assert!(
+        live.error.is_none(),
+        "privileged switch failed: {:?}",
+        live.error
+    );
     let (resumes_before, kills_before) = {
         let log = log.lock().unwrap();
         (log.resumes.len(), log.kills)
@@ -2974,15 +3075,26 @@ async fn privileged_agent_restarts_live_runtime_keeping_its_session() {
         json!({ "sessionId": sid.0 }),
     )
     .await;
-    assert!(restarted.error.is_none(), "privileged restart failed: {:?}", restarted.error);
+    assert!(
+        restarted.error.is_none(),
+        "privileged restart failed: {:?}",
+        restarted.error
+    );
     let restarted: SwitchModeResponse = serde_json::from_value(restarted.result.unwrap()).unwrap();
     assert!(restarted.switched, "restart must cycle a live runtime");
     assert_eq!(restarted.session_id, sid, "restart keeps the session");
-    assert_eq!(restarted.native_session_id, key, "restart keeps the native conversation");
+    assert_eq!(
+        restarted.native_session_id, key,
+        "restart keeps the native conversation"
+    );
     {
         let log = log.lock().unwrap();
         assert_eq!(log.kills, kills_before + 1, "old runtime torn down");
-        assert_eq!(log.resumes.len(), resumes_before + 1, "same conversation resumed");
+        assert_eq!(
+            log.resumes.len(),
+            resumes_before + 1,
+            "same conversation resumed"
+        );
         assert_eq!(log.resumes.last().map(String::as_str), Some(key));
         assert_eq!(log.opens, 0, "restart never opens a fresh conversation");
     }
@@ -3008,10 +3120,17 @@ async fn privileged_agent_restarts_live_runtime_keeping_its_session() {
         .await;
         let error = refused.error.expect("agent remove/delete must be refused");
         assert_eq!(error.code, codes::UNAUTHORIZED, "{method}: {error:?}");
-        assert!(error.message.contains("reserved to the human operator"), "{method}: {error:?}");
+        assert!(
+            error.message.contains("reserved to the human operator"),
+            "{method}: {error:?}"
+        );
     }
     assert!(
-        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().is_some(),
+        Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .is_some(),
         "the refused delete left the target in place"
     );
 
@@ -3152,8 +3271,7 @@ async fn returning_agent_recreates_missing_runtime_row_headed_and_headless() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn resume_fails_and_failed_switch_leaves_running_program_alone_when_runtime_recovery_fails()
-{
+async fn resume_fails_and_failed_switch_leaves_running_program_alone_when_runtime_recovery_fails() {
     let root = tempfile::tempdir().unwrap();
     let nexus_home = root.path().join("nexus-home");
     std::fs::create_dir_all(&nexus_home).unwrap();
@@ -3207,7 +3325,11 @@ async fn resume_fails_and_failed_switch_leaves_running_program_alone_when_runtim
         json!({ "sessionId": sid.0 }),
     )
     .await;
-    assert!(live.error.is_none(), "initial resume failed: {:?}", live.error);
+    assert!(
+        live.error.is_none(),
+        "initial resume failed: {:?}",
+        live.error
+    );
     assert_eq!(
         state.agent.is_harness_alive(&sid),
         Some(true),

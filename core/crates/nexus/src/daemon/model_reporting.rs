@@ -27,8 +27,7 @@ use nexus_contracts::telemetry::{
     AccountQuotaObservation, AccountQuotaSlot, ContextObservation, ContextPercentageValue,
     ContextSlot, ContextTokenValue, NativeTelemetryUpdate, NativeTelemetryValue, QuotaWindow,
     RuntimeTelemetryReport, TelemetryAvailability, TelemetryCounter, TelemetryId,
-    TelemetryMetadata, TelemetryProvenance, TelemetryQuantity, TelemetryTimestamp,
-    TokenUsageSlot,
+    TelemetryMetadata, TelemetryProvenance, TelemetryQuantity, TelemetryTimestamp, TokenUsageSlot,
 };
 use nexus_contracts::{ports::EventSink, AgentId, SessionId};
 use nexus_identity::{
@@ -147,7 +146,11 @@ fn telemetry_changed_immediately(
 }
 
 fn selected_model_id(report: &RuntimeModelReport) -> Option<&str> {
-    for slot in [&report.configured, &report.turn_selected, &report.response_reported] {
+    for slot in [
+        &report.configured,
+        &report.turn_selected,
+        &report.response_reported,
+    ] {
         if let ModelEvidenceSlot::Observed { observation, .. } = slot {
             let id = observation.model_id.trim();
             if !id.is_empty() {
@@ -969,16 +972,22 @@ impl ModelObservationSink for ModelObserverHandle {
                 // PLANNER_RESPONSE after proxy fetchAvailableModels or statusLine established capacity).
                 if let Some(obs) = observation.as_mut() {
                     if obs.effective_capacity_tokens.is_none() {
-                        if let Some(prev_obs) = current.context.observation.as_ref().filter(|prev| {
-                            prev.metadata.native_session_id == obs.metadata.native_session_id
-                        }) {
+                        if let Some(prev_obs) =
+                            current.context.observation.as_ref().filter(|prev| {
+                                prev.metadata.native_session_id == obs.metadata.native_session_id
+                            })
+                        {
                             if let Some(prev_cap) = prev_obs.effective_capacity_tokens.clone() {
                                 let cap_val = prev_cap.value.get();
                                 obs.effective_capacity_tokens = Some(prev_cap);
-                                if let Some(used_val) = obs.used_tokens.as_ref().map(|u| u.value.get()) {
+                                if let Some(used_val) =
+                                    obs.used_tokens.as_ref().map(|u| u.value.get())
+                                {
                                     if cap_val > 0 {
                                         let rem = cap_val.saturating_sub(used_val);
-                                        let basis = TelemetryId::new("nexus.context.preserved-capacity").ok();
+                                        let basis =
+                                            TelemetryId::new("nexus.context.preserved-capacity")
+                                                .ok();
                                         if obs.remaining_tokens.is_none() {
                                             if let Ok(counter) = TelemetryCounter::new(rem) {
                                                 obs.remaining_tokens = Some(ContextTokenValue {
@@ -993,11 +1002,12 @@ impl ModelObservationSink for ModelObserverHandle {
                                                 .clamp(0.0, 100.0)
                                                 .round();
                                             if let Ok(qty) = TelemetryQuantity::new(pct) {
-                                                obs.remaining_percent = Some(ContextPercentageValue {
-                                                    value: qty,
-                                                    provenance: TelemetryProvenance::Derived,
-                                                    basis,
-                                                });
+                                                obs.remaining_percent =
+                                                    Some(ContextPercentageValue {
+                                                        value: qty,
+                                                        provenance: TelemetryProvenance::Derived,
+                                                        basis,
+                                                    });
                                             }
                                         }
                                     }
@@ -1602,8 +1612,7 @@ impl ModelReporting {
         if state.closed {
             return false;
         }
-        if let (Some(proxy_model), Some(selected_model)) =
-            (model, selected_model_id(&state.report))
+        if let (Some(proxy_model), Some(selected_model)) = (model, selected_model_id(&state.report))
         {
             if !proxy_model_matches_selected(selected_model, proxy_model) {
                 return false;
@@ -1731,51 +1740,56 @@ impl ModelReporting {
         };
 
         let effective_capacity_tokens = cap_opt.and_then(|cap| {
-            TelemetryCounter::new(cap).ok().map(|value| ContextTokenValue {
-                value,
-                provenance: TelemetryProvenance::Native,
-                basis: None,
-            })
+            TelemetryCounter::new(cap)
+                .ok()
+                .map(|value| ContextTokenValue {
+                    value,
+                    provenance: TelemetryProvenance::Native,
+                    basis: None,
+                })
         });
         let used_token_val = effective_used.and_then(|u| {
-            TelemetryCounter::new(u).ok().map(|value| ContextTokenValue {
-                value,
-                provenance: TelemetryProvenance::Estimated,
-                basis: Some(basis.clone()),
-            })
+            TelemetryCounter::new(u)
+                .ok()
+                .map(|value| ContextTokenValue {
+                    value,
+                    provenance: TelemetryProvenance::Estimated,
+                    basis: Some(basis.clone()),
+                })
         });
-        let (remaining_tokens, used_percent, remaining_percent) =
-            match (effective_used, cap_opt) {
-                (Some(used), Some(cap)) if cap > 0 => {
-                    let rem = cap.saturating_sub(used);
-                    let used_p = ((used as f64 / cap as f64) * 100.0).round();
-                    let rem_p = ((rem as f64 / cap as f64) * 100.0)
-                        .clamp(0.0, 100.0)
-                        .round();
-                    (
-                        TelemetryCounter::new(rem).ok().map(|value| ContextTokenValue {
+        let (remaining_tokens, used_percent, remaining_percent) = match (effective_used, cap_opt) {
+            (Some(used), Some(cap)) if cap > 0 => {
+                let rem = cap.saturating_sub(used);
+                let used_p = ((used as f64 / cap as f64) * 100.0).round();
+                let rem_p = ((rem as f64 / cap as f64) * 100.0)
+                    .clamp(0.0, 100.0)
+                    .round();
+                (
+                    TelemetryCounter::new(rem)
+                        .ok()
+                        .map(|value| ContextTokenValue {
                             value,
                             provenance: TelemetryProvenance::Derived,
                             basis: Some(basis.clone()),
                         }),
-                        TelemetryQuantity::new(used_p)
-                            .ok()
-                            .map(|value| ContextPercentageValue {
-                                value,
-                                provenance: TelemetryProvenance::Derived,
-                                basis: Some(basis.clone()),
-                            }),
-                        TelemetryQuantity::new(rem_p)
-                            .ok()
-                            .map(|value| ContextPercentageValue {
-                                value,
-                                provenance: TelemetryProvenance::Derived,
-                                basis: Some(basis.clone()),
-                            }),
-                    )
-                }
-                _ => (None, None, None),
-            };
+                    TelemetryQuantity::new(used_p)
+                        .ok()
+                        .map(|value| ContextPercentageValue {
+                            value,
+                            provenance: TelemetryProvenance::Derived,
+                            basis: Some(basis.clone()),
+                        }),
+                    TelemetryQuantity::new(rem_p)
+                        .ok()
+                        .map(|value| ContextPercentageValue {
+                            value,
+                            provenance: TelemetryProvenance::Derived,
+                            basis: Some(basis.clone()),
+                        }),
+                )
+            }
+            _ => (None, None, None),
+        };
 
         let obs = ContextObservation {
             metadata: TelemetryMetadata {

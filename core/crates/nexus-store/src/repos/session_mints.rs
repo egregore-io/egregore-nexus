@@ -1155,7 +1155,10 @@ impl<'a> SessionMints<'a> {
         owner_pubkey: Option<&str>,
         now_ms: i64,
     ) -> Result<(), NexusError> {
-        let tx = self.store.begin_identity_write_txn("set_owner_state").await?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("set_owner_state")
+            .await?;
         let res = tx
             .execute(
                 "INSERT INTO identity_owner_state (singleton, storage_mode, owner_pubkey, created_at_ms, updated_at_ms) \
@@ -1414,9 +1417,8 @@ impl<'a> SessionMints<'a> {
         let Some(row) = rows.next().await.map_err(store_err)? else {
             return Ok(MintLedgerSummary::default());
         };
-        let to_u64 = |idx: i32| -> Result<u64, NexusError> {
-            Ok(get_i64(&row, idx)?.max(0) as u64)
-        };
+        let to_u64 =
+            |idx: i32| -> Result<u64, NexusError> { Ok(get_i64(&row, idx)?.max(0) as u64) };
         Ok(MintLedgerSummary {
             identity_key_count: to_u64(0)?,
             session_mint_count: to_u64(1)?,

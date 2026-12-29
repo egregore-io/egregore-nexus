@@ -94,11 +94,7 @@ impl PendingApprovalWriteAudit {
 
     /// Retire a write-authorized approval that was refused before any bytes were written (e.g.
     /// native `serverRequest/resolved` or runtime revocation arrived before socket submission).
-    pub async fn retire_before_write(
-        self,
-        cancel_reason: DecisionCancelReason,
-        answered_by: &str,
-    ) {
+    pub async fn retire_before_write(self, cancel_reason: DecisionCancelReason, answered_by: &str) {
         let _ = self.one_shot.retire_pre_write_refusal();
         let cancelled = PermissionDecisionOutcome::Cancelled {
             reason: cancel_reason,

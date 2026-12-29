@@ -105,7 +105,9 @@ async fn packaged_claude_checks_host_cli_before_open_and_resume() {
 #[cfg(unix)]
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
 }
 
 #[cfg(unix)]
@@ -173,31 +175,16 @@ fn parses_claude_code_version_and_semver_requirements() {
     assert_eq!(parse_claude_code_version(""), None);
 
     // Semver minimum requirements from adapter package.json metadata.
-    assert_eq!(
-        parse_min_semver_requirement(">=2.1.290"),
-        Some((2, 1, 290))
-    );
+    assert_eq!(parse_min_semver_requirement(">=2.1.290"), Some((2, 1, 290)));
     assert_eq!(
         parse_min_semver_requirement(">= 2.1.290"),
         Some((2, 1, 290))
     );
-    assert_eq!(
-        parse_min_semver_requirement("^2.1.290"),
-        Some((2, 1, 290))
-    );
-    assert_eq!(
-        parse_min_semver_requirement("~2.1.290"),
-        Some((2, 1, 290))
-    );
+    assert_eq!(parse_min_semver_requirement("^2.1.290"), Some((2, 1, 290)));
+    assert_eq!(parse_min_semver_requirement("~2.1.290"), Some((2, 1, 290)));
     assert_eq!(parse_min_semver_requirement("2.1.290"), Some((2, 1, 290)));
-    assert_eq!(
-        parse_min_semver_requirement("v2.1.290"),
-        Some((2, 1, 290))
-    );
-    assert_eq!(
-        parse_min_semver_requirement(">2.1.290"),
-        Some((2, 1, 291))
-    );
+    assert_eq!(parse_min_semver_requirement("v2.1.290"), Some((2, 1, 290)));
+    assert_eq!(parse_min_semver_requirement(">2.1.290"), Some((2, 1, 291)));
     assert_eq!(parse_min_semver_requirement(">=2.1"), Some((2, 1, 0)));
     assert_eq!(parse_min_semver_requirement(">=2"), Some((2, 0, 0)));
     assert_eq!(
@@ -376,14 +363,10 @@ async fn resolves_and_verifies_host_claude_with_and_without_declared_floor() {
 
         // Without a declared minimum, 2.1.205 is accepted as-is (no hard-coded version floor).
         let env_old = vec![("PATH".to_string(), bin_old.display().to_string())];
-        let (old_resolved, old_ver) = resolve_and_verify_claude_code_executable(
-            None,
-            &env_old,
-            None,
-            Duration::from_secs(2),
-        )
-        .await
-        .expect("2.1.205 passes when no minimum is declared");
+        let (old_resolved, old_ver) =
+            resolve_and_verify_claude_code_executable(None, &env_old, None, Duration::from_secs(2))
+                .await
+                .expect("2.1.205 passes when no minimum is declared");
         assert_eq!(old_resolved, old_claude_canon);
         assert_eq!(old_ver, (2, 1, 205));
 
@@ -475,13 +458,10 @@ async fn resolves_and_verifies_host_claude_with_and_without_declared_floor() {
     }
 
     // Hanging --version times out boundedly and kills the child.
-    let timeout_err = verify_claude_code_executable(
-        &hang_claude,
-        Some(">=2.1.290"),
-        Duration::from_millis(200),
-    )
-    .await
-    .expect_err("hanging version check must time out");
+    let timeout_err =
+        verify_claude_code_executable(&hang_claude, Some(">=2.1.290"), Duration::from_millis(200))
+            .await
+            .expect_err("hanging version check must time out");
     assert!(timeout_err.to_string().contains("timed out"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -613,336 +593,339 @@ async fn claude_adapter_uses_installed_claude_as_is_and_enforces_adapter_declare
         ),
     );
 
-    let (ok_claude_canon, old_claude_canon) = {
-        let _lock = env_lock().await;
-        let _restore = EnvRestore::capture(&[
-            "NEXUS_CLAUDE_ACP_CMD",
-            "NEXUS_CLAUDE_ACP_ARGS",
-            "NEXUS_CLAUDE_ACP_PACKAGE",
-            NEXUS_CLAUDE_BIN_ENV,
-            CLAUDE_CODE_EXECUTABLE_ENV,
-            "PATH",
-            "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL",
-            "NEXUS_SKIP_AGENT_HOOK_INSTALL",
-        ]);
-        for key in [
-            "NEXUS_CLAUDE_ACP_CMD",
-            "NEXUS_CLAUDE_ACP_ARGS",
-            "NEXUS_CLAUDE_ACP_PACKAGE",
-            NEXUS_CLAUDE_BIN_ENV,
-            CLAUDE_CODE_EXECUTABLE_ENV,
-        ] {
-            std::env::remove_var(key);
-        }
-        std::env::set_var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1");
-        std::env::set_var("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1");
+    let (ok_claude_canon, old_claude_canon) =
+        {
+            let _lock = env_lock().await;
+            let _restore = EnvRestore::capture(&[
+                "NEXUS_CLAUDE_ACP_CMD",
+                "NEXUS_CLAUDE_ACP_ARGS",
+                "NEXUS_CLAUDE_ACP_PACKAGE",
+                NEXUS_CLAUDE_BIN_ENV,
+                CLAUDE_CODE_EXECUTABLE_ENV,
+                "PATH",
+                "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL",
+                "NEXUS_SKIP_AGENT_HOOK_INSTALL",
+            ]);
+            for key in [
+                "NEXUS_CLAUDE_ACP_CMD",
+                "NEXUS_CLAUDE_ACP_ARGS",
+                "NEXUS_CLAUDE_ACP_PACKAGE",
+                NEXUS_CLAUDE_BIN_ENV,
+                CLAUDE_CODE_EXECUTABLE_ENV,
+            ] {
+                std::env::remove_var(key);
+            }
+            std::env::set_var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1");
+            std::env::set_var("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1");
 
-        let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
-        let ok_path = format!("{}:{base_path}", bin_ok.display());
-        let old_path = format!("{}:{base_path}", bin_old.display());
-        let no_bridge_path = bin_no_bridge.display().to_string();
-        let req_with_old_claude_path = format!(
-            "{}:{}:{base_path}",
-            bin_req_engines.display(),
-            bin_old.display()
-        );
-        let req_with_ok_claude_path = format!(
-            "{}:{}:{base_path}",
-            bin_req_engines.display(),
-            bin_ok.display()
-        );
+            let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
+            let ok_path = format!("{}:{base_path}", bin_ok.display());
+            let old_path = format!("{}:{base_path}", bin_old.display());
+            let no_bridge_path = bin_no_bridge.display().to_string();
+            let req_with_old_claude_path = format!(
+                "{}:{}:{base_path}",
+                bin_req_engines.display(),
+                bin_old.display()
+            );
+            let req_with_ok_claude_path = format!(
+                "{}:{}:{base_path}",
+                bin_req_engines.display(),
+                bin_ok.display()
+            );
 
-        let ok_bridge_canon =
-            std::fs::canonicalize(&ok_bridge).unwrap_or_else(|_| ok_bridge.clone());
-        let ok_claude_canon =
-            std::fs::canonicalize(&ok_claude).unwrap_or_else(|_| ok_claude.clone());
-        let old_claude_canon =
-            std::fs::canonicalize(&old_claude).unwrap_or_else(|_| old_claude.clone());
+            let ok_bridge_canon =
+                std::fs::canonicalize(&ok_bridge).unwrap_or_else(|_| ok_bridge.clone());
+            let ok_claude_canon =
+                std::fs::canonicalize(&ok_claude).unwrap_or_else(|_| ok_claude.clone());
+            let old_claude_canon =
+                std::fs::canonicalize(&old_claude).unwrap_or_else(|_| old_claude.clone());
 
-        // 1) Missing `claude-agent-acp` on PATH fails clearly without invoking npx -y.
-        let missing_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), no_bridge_path)],
-            ..Default::default()
-        });
-        let missing_err = missing_adapter
-            .open_session()
-            .await
-            .expect_err("missing claude-agent-acp must fail clearly");
-        let missing_msg = missing_err.to_string();
-        assert!(missing_msg.contains("claude-agent-acp"), "{missing_msg}");
-        assert!(missing_msg.contains("NEXUS_CLAUDE_ACP_CMD"), "{missing_msg}");
-
-        // 2) When the adapter declares NO minimum, installed `claude 2.1.205` succeeds as-is on
-        //    open_session, resume, and custom `NEXUS_CLAUDE_ACP_CMD` open/resume, injecting
-        //    canonical CLAUDE_CODE_EXECUTABLE every time.
-        let old_as_is_open = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), old_path.clone())],
-            ..Default::default()
-        });
-        old_as_is_open
-            .open_session()
-            .await
-            .expect("installed claude 2.1.205 succeeds as-is when adapter declares no minimum");
-        old_as_is_open.kill().await;
-
-        let old_as_is_resume = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), old_path.clone())],
-            ..Default::default()
-        });
-        old_as_is_resume
-            .resume("fake-session")
-            .await
-            .expect("resume succeeds as-is with 2.1.205 when adapter declares no minimum");
-        old_as_is_resume.kill().await;
-
-        let old_custom_open = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), old_path.clone()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    no_floor_entry.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        old_custom_open
-            .open_session()
-            .await
-            .expect("custom NEXUS_CLAUDE_ACP_CMD without declared minimum uses 2.1.205 as-is");
-        old_custom_open.kill().await;
-
-        let old_custom_resume = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), old_path.clone()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    no_floor_entry.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        old_custom_resume
-            .resume("fake-session")
-            .await
-            .expect("custom NEXUS_CLAUDE_ACP_CMD resume without declared minimum uses 2.1.205 as-is");
-        old_custom_resume.kill().await;
-
-        // 3) Empty NEXUS_CLAUDE_ACP_CMD is ignored, resolves user-installed claude-agent-acp, and
-        //    injects canonical CLAUDE_CODE_EXECUTABLE for 2.1.334 on open and resume.
-        let ok_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), ok_path.clone()),
-                ("NEXUS_CLAUDE_ACP_CMD".to_string(), "   ".to_string()),
-            ],
-            ..Default::default()
-        });
-        assert_eq!(ok_adapter.command().program, ok_bridge_canon.to_string_lossy());
-        assert!(ok_adapter.command().args.is_empty());
-        assert!(ok_adapter.command().env.contains(&(
-            CLAUDE_CODE_EXECUTABLE_ENV.to_string(),
-            ok_claude_canon.to_string_lossy().into_owned(),
-        )));
-        ok_adapter
-            .open_session()
-            .await
-            .expect("open_session succeeds with installed claude-agent-acp + claude 2.1.334");
-        ok_adapter.kill().await;
-
-        let resume_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), ok_path.clone())],
-            ..Default::default()
-        });
-        resume_adapter
-            .resume("fake-session")
-            .await
-            .expect("resume succeeds with 2.1.334");
-        resume_adapter.kill().await;
-
-        // 4a) When PATH adapter's package.json declares `engines["claude-code"] = ">=2.1.290"`,
-        //     2.1.205 fails closed before spawning the bridge with a clear diagnostic, while
-        //     2.1.334 succeeds and receives canonical CLAUDE_CODE_EXECUTABLE.
-        let req_old_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), req_with_old_claude_path)],
-            ..Default::default()
-        });
-        for req_err in [
-            req_old_adapter
+            // 1) Missing `claude-agent-acp` on PATH fails clearly without invoking npx -y.
+            let missing_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), no_bridge_path)],
+                ..Default::default()
+            });
+            let missing_err = missing_adapter
                 .open_session()
                 .await
-                .expect_err("2.1.205 must fail closed against adapter engines >=2.1.290 on open"),
-            req_old_adapter
-                .resume("s_prev")
-                .await
-                .expect_err("2.1.205 must fail closed against adapter engines >=2.1.290 on resume"),
-        ] {
-            let msg = req_err.to_string();
+                .expect_err("missing claude-agent-acp must fail clearly");
+            let missing_msg = missing_err.to_string();
+            assert!(missing_msg.contains("claude-agent-acp"), "{missing_msg}");
             assert!(
-                msg.contains("Claude Code 2.1.205 is installed"),
-                "unexpected declared-min error: {msg}"
+                missing_msg.contains("NEXUS_CLAUDE_ACP_CMD"),
+                "{missing_msg}"
             );
-            assert!(
-                msg.contains("the adapter needs >=2.1.290"),
-                "unexpected declared-min error: {msg}"
-            );
-        }
-        assert!(
-            !req_trap_flag.exists(),
-            "outdated claude must be rejected before spawning claude-agent-acp"
-        );
 
-        let req_ok_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![("PATH".to_string(), req_with_ok_claude_path)],
-            ..Default::default()
-        });
-        req_ok_adapter
-            .open_session()
-            .await
-            .expect("2.1.334 passes adapter declared engines >=2.1.290");
-        req_ok_adapter.kill().await;
-
-        // 4b) When custom NEXUS_CLAUDE_ACP_CMD adapter's package.json declares
-        //     `peerDependencies["@anthropic-ai/claude-code"] = "^2.1.290"`, 2.1.205 fails closed
-        //     on open and resume, while 2.1.334 succeeds on open and resume.
-        let custom_req_old = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), old_path.clone()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    custom_req_entry.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        for custom_req_err in [
-            custom_req_old
+            // 2) When the adapter declares NO minimum, installed `claude 2.1.205` succeeds as-is on
+            //    open_session, resume, and custom `NEXUS_CLAUDE_ACP_CMD` open/resume, injecting
+            //    canonical CLAUDE_CODE_EXECUTABLE every time.
+            let old_as_is_open = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), old_path.clone())],
+                ..Default::default()
+            });
+            old_as_is_open
                 .open_session()
                 .await
-                .expect_err("custom adapter with ^2.1.290 must reject 2.1.205 on open"),
-            custom_req_old
-                .resume("s_prev")
+                .expect("installed claude 2.1.205 succeeds as-is when adapter declares no minimum");
+            old_as_is_open.kill().await;
+
+            let old_as_is_resume = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), old_path.clone())],
+                ..Default::default()
+            });
+            old_as_is_resume
+                .resume("fake-session")
                 .await
-                .expect_err("custom adapter with ^2.1.290 must reject 2.1.205 on resume"),
-        ] {
-            let msg = custom_req_err.to_string();
-            assert!(
-                msg.contains("Claude Code 2.1.205 is installed"),
-                "unexpected custom declared-min error: {msg}"
+                .expect("resume succeeds as-is with 2.1.205 when adapter declares no minimum");
+            old_as_is_resume.kill().await;
+
+            let old_custom_open = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), old_path.clone()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        no_floor_entry.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            old_custom_open
+                .open_session()
+                .await
+                .expect("custom NEXUS_CLAUDE_ACP_CMD without declared minimum uses 2.1.205 as-is");
+            old_custom_open.kill().await;
+
+            let old_custom_resume = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), old_path.clone()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        no_floor_entry.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            old_custom_resume.resume("fake-session").await.expect(
+                "custom NEXUS_CLAUDE_ACP_CMD resume without declared minimum uses 2.1.205 as-is",
             );
-            assert!(
-                msg.contains("the adapter needs ^2.1.290"),
-                "unexpected custom declared-min error: {msg}"
+            old_custom_resume.kill().await;
+
+            // 3) Empty NEXUS_CLAUDE_ACP_CMD is ignored, resolves user-installed claude-agent-acp, and
+            //    injects canonical CLAUDE_CODE_EXECUTABLE for 2.1.334 on open and resume.
+            let ok_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), ok_path.clone()),
+                    ("NEXUS_CLAUDE_ACP_CMD".to_string(), "   ".to_string()),
+                ],
+                ..Default::default()
+            });
+            assert_eq!(
+                ok_adapter.command().program,
+                ok_bridge_canon.to_string_lossy()
             );
-        }
-        assert!(
+            assert!(ok_adapter.command().args.is_empty());
+            assert!(ok_adapter.command().env.contains(&(
+                CLAUDE_CODE_EXECUTABLE_ENV.to_string(),
+                ok_claude_canon.to_string_lossy().into_owned(),
+            )));
+            ok_adapter
+                .open_session()
+                .await
+                .expect("open_session succeeds with installed claude-agent-acp + claude 2.1.334");
+            ok_adapter.kill().await;
+
+            let resume_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), ok_path.clone())],
+                ..Default::default()
+            });
+            resume_adapter
+                .resume("fake-session")
+                .await
+                .expect("resume succeeds with 2.1.334");
+            resume_adapter.kill().await;
+
+            // 4a) When PATH adapter's package.json declares `engines["claude-code"] = ">=2.1.290"`,
+            //     2.1.205 fails closed before spawning the bridge with a clear diagnostic, while
+            //     2.1.334 succeeds and receives canonical CLAUDE_CODE_EXECUTABLE.
+            let req_old_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), req_with_old_claude_path)],
+                ..Default::default()
+            });
+            for req_err in [
+                req_old_adapter.open_session().await.expect_err(
+                    "2.1.205 must fail closed against adapter engines >=2.1.290 on open",
+                ),
+                req_old_adapter.resume("s_prev").await.expect_err(
+                    "2.1.205 must fail closed against adapter engines >=2.1.290 on resume",
+                ),
+            ] {
+                let msg = req_err.to_string();
+                assert!(
+                    msg.contains("Claude Code 2.1.205 is installed"),
+                    "unexpected declared-min error: {msg}"
+                );
+                assert!(
+                    msg.contains("the adapter needs >=2.1.290"),
+                    "unexpected declared-min error: {msg}"
+                );
+            }
+            assert!(
+                !req_trap_flag.exists(),
+                "outdated claude must be rejected before spawning claude-agent-acp"
+            );
+
+            let req_ok_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PATH".to_string(), req_with_ok_claude_path)],
+                ..Default::default()
+            });
+            req_ok_adapter
+                .open_session()
+                .await
+                .expect("2.1.334 passes adapter declared engines >=2.1.290");
+            req_ok_adapter.kill().await;
+
+            // 4b) When custom NEXUS_CLAUDE_ACP_CMD adapter's package.json declares
+            //     `peerDependencies["@anthropic-ai/claude-code"] = "^2.1.290"`, 2.1.205 fails closed
+            //     on open and resume, while 2.1.334 succeeds on open and resume.
+            let custom_req_old = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), old_path.clone()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        custom_req_entry.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            for custom_req_err in [
+                custom_req_old
+                    .open_session()
+                    .await
+                    .expect_err("custom adapter with ^2.1.290 must reject 2.1.205 on open"),
+                custom_req_old
+                    .resume("s_prev")
+                    .await
+                    .expect_err("custom adapter with ^2.1.290 must reject 2.1.205 on resume"),
+            ] {
+                let msg = custom_req_err.to_string();
+                assert!(
+                    msg.contains("Claude Code 2.1.205 is installed"),
+                    "unexpected custom declared-min error: {msg}"
+                );
+                assert!(
+                    msg.contains("the adapter needs ^2.1.290"),
+                    "unexpected custom declared-min error: {msg}"
+                );
+            }
+            assert!(
             !custom_req_trap_flag.exists(),
             "custom ACP bridge must not spawn when host claude violates declared peerDependencies"
         );
 
-        let custom_req_ok_open = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), ok_path.clone()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    custom_req_entry.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        custom_req_ok_open
-            .open_session()
-            .await
-            .expect("custom adapter with ^2.1.290 succeeds on open with 2.1.334");
-        custom_req_ok_open.kill().await;
-
-        let custom_req_ok_resume = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), ok_path.clone()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    custom_req_entry.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        custom_req_ok_resume
-            .resume("fake-session")
-            .await
-            .expect("custom adapter with ^2.1.290 succeeds on resume with 2.1.334");
-        custom_req_ok_resume.kill().await;
-
-        // 5a) Missing host `claude` fails closed on both open_session and resume for custom
-        //     NEXUS_CLAUDE_ACP_CMD even when the adapter declares no minimum.
-        let custom_missing_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), bin_empty.display().to_string()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    custom_trap_bridge.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        let custom_missing_open = custom_missing_adapter
-            .open_session()
-            .await
-            .expect_err("NEXUS_CLAUDE_ACP_CMD with missing host claude must fail closed on open");
-        assert!(
-            custom_missing_open
-                .to_string()
-                .contains(CLAUDE_CODE_EXECUTABLE_ENV),
-            "unexpected missing-host error: {custom_missing_open}"
-        );
-        let custom_missing_resume = custom_missing_adapter
-            .resume("s_prev")
-            .await
-            .expect_err("NEXUS_CLAUDE_ACP_CMD with missing host claude must fail closed on resume");
-        assert!(
-            custom_missing_resume
-                .to_string()
-                .contains(CLAUDE_CODE_EXECUTABLE_ENV),
-            "unexpected missing-host resume error: {custom_missing_resume}"
-        );
-        assert!(
-            !custom_trap_flag.exists(),
-            "custom ACP bridge must not spawn when host claude is missing"
-        );
-
-        // 5b) Relative NEXUS_CLAUDE_BIN fails closed on both open_session and resume for custom
-        //     NEXUS_CLAUDE_ACP_CMD.
-        let custom_rel_adapter = ClaudeAdapter::new(LaunchCtx {
-            cwd: Some(dir.to_string_lossy().into_owned()),
-            env: vec![
-                ("PATH".to_string(), ok_path.clone()),
-                (NEXUS_CLAUDE_BIN_ENV.to_string(), "./bin-ok/claude".to_string()),
-                (
-                    "NEXUS_CLAUDE_ACP_CMD".to_string(),
-                    custom_trap_bridge.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-        for custom_rel_err in [
-            custom_rel_adapter
+            let custom_req_ok_open = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), ok_path.clone()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        custom_req_entry.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            custom_req_ok_open
                 .open_session()
                 .await
-                .expect_err("NEXUS_CLAUDE_ACP_CMD with relative NEXUS_CLAUDE_BIN must fail closed on open"),
-            custom_rel_adapter
-                .resume("s_prev")
+                .expect("custom adapter with ^2.1.290 succeeds on open with 2.1.334");
+            custom_req_ok_open.kill().await;
+
+            let custom_req_ok_resume = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), ok_path.clone()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        custom_req_entry.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            custom_req_ok_resume
+                .resume("fake-session")
                 .await
-                .expect_err("NEXUS_CLAUDE_ACP_CMD with relative NEXUS_CLAUDE_BIN must fail closed on resume"),
+                .expect("custom adapter with ^2.1.290 succeeds on resume with 2.1.334");
+            custom_req_ok_resume.kill().await;
+
+            // 5a) Missing host `claude` fails closed on both open_session and resume for custom
+            //     NEXUS_CLAUDE_ACP_CMD even when the adapter declares no minimum.
+            let custom_missing_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), bin_empty.display().to_string()),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        custom_trap_bridge.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            let custom_missing_open = custom_missing_adapter.open_session().await.expect_err(
+                "NEXUS_CLAUDE_ACP_CMD with missing host claude must fail closed on open",
+            );
+            assert!(
+                custom_missing_open
+                    .to_string()
+                    .contains(CLAUDE_CODE_EXECUTABLE_ENV),
+                "unexpected missing-host error: {custom_missing_open}"
+            );
+            let custom_missing_resume = custom_missing_adapter.resume("s_prev").await.expect_err(
+                "NEXUS_CLAUDE_ACP_CMD with missing host claude must fail closed on resume",
+            );
+            assert!(
+                custom_missing_resume
+                    .to_string()
+                    .contains(CLAUDE_CODE_EXECUTABLE_ENV),
+                "unexpected missing-host resume error: {custom_missing_resume}"
+            );
+            assert!(
+                !custom_trap_flag.exists(),
+                "custom ACP bridge must not spawn when host claude is missing"
+            );
+
+            // 5b) Relative NEXUS_CLAUDE_BIN fails closed on both open_session and resume for custom
+            //     NEXUS_CLAUDE_ACP_CMD.
+            let custom_rel_adapter = ClaudeAdapter::new(LaunchCtx {
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![
+                    ("PATH".to_string(), ok_path.clone()),
+                    (
+                        NEXUS_CLAUDE_BIN_ENV.to_string(),
+                        "./bin-ok/claude".to_string(),
+                    ),
+                    (
+                        "NEXUS_CLAUDE_ACP_CMD".to_string(),
+                        custom_trap_bridge.to_string_lossy().into_owned(),
+                    ),
+                ],
+                ..Default::default()
+            });
+            for custom_rel_err in [
+            custom_rel_adapter.open_session().await.expect_err(
+                "NEXUS_CLAUDE_ACP_CMD with relative NEXUS_CLAUDE_BIN must fail closed on open",
+            ),
+            custom_rel_adapter.resume("s_prev").await.expect_err(
+                "NEXUS_CLAUDE_ACP_CMD with relative NEXUS_CLAUDE_BIN must fail closed on resume",
+            ),
         ] {
             assert!(
                 custom_rel_err
@@ -951,33 +934,33 @@ async fn claude_adapter_uses_installed_claude_as_is_and_enforces_adapter_declare
                 "unexpected relative override error: {custom_rel_err}"
             );
         }
-        assert!(
-            !custom_trap_flag.exists(),
-            "custom ACP bridge must not spawn on relative NEXUS_CLAUDE_BIN"
-        );
+            assert!(
+                !custom_trap_flag.exists(),
+                "custom ACP bridge must not spawn on relative NEXUS_CLAUDE_BIN"
+            );
 
-        // 6) Explicit opt-in NEXUS_CLAUDE_ACP_PACKAGE uses npx -y <package> (no hardcoded default).
-        let pkg_cmd = claude_command_in_context(
-            None,
-            &[(
-                "NEXUS_CLAUDE_ACP_PACKAGE".to_string(),
-                "@agentclientprotocol/claude-agent-acp".to_string(),
-            )],
-        )
-        .expect("explicit opt-in package resolves via npx");
-        assert_eq!(
-            pkg_cmd.program,
-            nexus_harness_core::native_npm_runner(
-                nexus_harness_core::NativeProcessPlatform::current()
+            // 6) Explicit opt-in NEXUS_CLAUDE_ACP_PACKAGE uses npx -y <package> (no hardcoded default).
+            let pkg_cmd = claude_command_in_context(
+                None,
+                &[(
+                    "NEXUS_CLAUDE_ACP_PACKAGE".to_string(),
+                    "@agentclientprotocol/claude-agent-acp".to_string(),
+                )],
             )
-        );
-        assert_eq!(
-            pkg_cmd.args,
-            vec!["-y", "@agentclientprotocol/claude-agent-acp"]
-        );
+            .expect("explicit opt-in package resolves via npx");
+            assert_eq!(
+                pkg_cmd.program,
+                nexus_harness_core::native_npm_runner(
+                    nexus_harness_core::NativeProcessPlatform::current()
+                )
+            );
+            assert_eq!(
+                pkg_cmd.args,
+                vec!["-y", "@agentclientprotocol/claude-agent-acp"]
+            );
 
-        (ok_claude_canon, old_claude_canon)
-    };
+            (ok_claude_canon, old_claude_canon)
+        };
 
     let ok_claude_str = ok_claude_canon.to_string_lossy();
     let old_claude_str = old_claude_canon.to_string_lossy();
@@ -1055,7 +1038,10 @@ async fn refuses_relative_override_and_resolves_relative_path_in_agent_launch_co
     write_executable(&daemon_claude, "#!/bin/sh\necho '2.1.334 (Claude Code)'\n");
 
     let agent_old_claude = agent_rel_bin.join("claude");
-    write_executable(&agent_old_claude, "#!/bin/sh\necho '2.1.205 (Claude Code)'\n");
+    write_executable(
+        &agent_old_claude,
+        "#!/bin/sh\necho '2.1.205 (Claude Code)'\n",
+    );
 
     let _lock = env_lock().await;
     let _restore = EnvRestore::capture(&[NEXUS_CLAUDE_BIN_ENV, CLAUDE_CODE_EXECUTABLE_ENV]);
@@ -1100,7 +1086,9 @@ async fn refuses_relative_override_and_resolves_relative_path_in_agent_launch_co
     )
     .await
     .expect_err("agent cwd's 2.1.205 binary must be rejected against declared >=2.1.290");
-    assert!(old_err.to_string().contains("Claude Code 2.1.205 is installed"));
+    assert!(old_err
+        .to_string()
+        .contains("Claude Code 2.1.205 is installed"));
     assert!(old_err.to_string().contains("the adapter needs >=2.1.290"));
 
     // 4) Wrapper script verifies probe runs in exact agent launch cwd + launch env.
@@ -1230,7 +1218,10 @@ async fn abort_before_budget_and_pipe_holding_timeout_kill_entire_process_group(
     )
     .await
     .expect_err("pipe-holding descendant must trigger bounded timeout");
-    assert!(err.to_string().contains("timed out"), "unexpected err: {err}");
+    assert!(
+        err.to_string().contains("timed out"),
+        "unexpected err: {err}"
+    );
 
     let (pipe_root, pipe_child) = read_two_pids(&pid_file_pipe)
         .expect("pipe-holder fixture must have recorded root + descendant pids");
@@ -1589,21 +1580,19 @@ fn npx_package_mode_discovers_local_and_cached_manifests_without_spawning() {
         }
         out
     }
-    let seed_npx_dir = |hash_name: &str,
-                        pkg_name: &str,
-                        root_pkg_json: Option<&str>,
-                        installed_pkg_json: &str| {
-        let hash_dir = cache_dir.join("_npx").join(hash_name);
-        let mut pkg_dir = hash_dir.join("node_modules");
-        for seg in pkg_name.split('/') {
-            pkg_dir.push(seg);
-        }
-        std::fs::create_dir_all(&pkg_dir).unwrap();
-        if let Some(root_json) = root_pkg_json {
-            std::fs::write(hash_dir.join("package.json"), root_json).unwrap();
-        }
-        std::fs::write(pkg_dir.join("package.json"), installed_pkg_json).unwrap();
-    };
+    let seed_npx_dir =
+        |hash_name: &str, pkg_name: &str, root_pkg_json: Option<&str>, installed_pkg_json: &str| {
+            let hash_dir = cache_dir.join("_npx").join(hash_name);
+            let mut pkg_dir = hash_dir.join("node_modules");
+            for seg in pkg_name.split('/') {
+                pkg_dir.push(seg);
+            }
+            std::fs::create_dir_all(&pkg_dir).unwrap();
+            if let Some(root_json) = root_pkg_json {
+                std::fs::write(hash_dir.join("package.json"), root_json).unwrap();
+            }
+            std::fs::write(pkg_dir.join("package.json"), installed_pkg_json).unwrap();
+        };
 
     let earlier_spec = "@agentclientprotocol/cached-acp@0.58.1";
     let newer_spec = "@agentclientprotocol/cached-acp@0.59.0";

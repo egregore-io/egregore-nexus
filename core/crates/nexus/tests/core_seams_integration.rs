@@ -149,9 +149,7 @@ impl ProcessProvenanceProbe for CleanOperatorProbe {
                 ppid: Some(1),
                 comm: Some("nexus-identities".into()),
                 cmdline: vec!["nexus-identities".into()],
-                cgroup_text: Some(
-                    "0::/user.slice/user-1000.slice/session-1.scope\n".into(),
-                ),
+                cgroup_text: Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
             });
         }
         Ok(ProcessSnapshot {
@@ -164,7 +162,12 @@ impl ProcessProvenanceProbe for CleanOperatorProbe {
     }
 }
 
-async fn setup_isolated_daemon() -> (tempfile::TempDir, DaemonStore, AppState, daemon_ipc::DaemonIpcHandle) {
+async fn setup_isolated_daemon() -> (
+    tempfile::TempDir,
+    DaemonStore,
+    AppState,
+    daemon_ipc::DaemonIpcHandle,
+) {
     let temp = tempfile::tempdir().unwrap();
     let id_db = temp.path().join("nexus.db");
     let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
@@ -239,19 +242,37 @@ async fn seed_agent_session(
 async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_lifecycle() {
     let (temp, _ds, state, _ipc) = setup_isolated_daemon().await;
     let op_sk = SigningKey::from_bytes(&[42u8; 32]);
-    let agent_pk = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
+    let agent_pk = URL_SAFE_NO_PAD.encode(
+        SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
     write_operator_pub(temp.path(), &op_sk);
 
     let agent_id = "agt_01JFX9K2M4N6P8Q0R2S4T6V8W0";
     let sender_id = "agt_01JFX9K2M4N6P8Q0R2S4T6V8W9";
     seed_agent_session(&state, agent_id, "alpha", "s_a1", "ck_alpha", "admin").await;
-    seed_agent_session(&state, sender_id, "sender", "s_sender", "ck_sender", "agent").await;
+    seed_agent_session(
+        &state,
+        sender_id,
+        "sender",
+        "s_sender",
+        "ck_sender",
+        "agent",
+    )
+    .await;
 
     // 1. Privileged (Tier::Admin) agent MUST NOT call any mutating session_binding.* verb
     let priv_caller = agent_ipc_caller(agent_id, "s_a1", "ck_alpha", Tier::Admin, None);
     for (method, params) in [
-        ("session_binding.set", json!({ "agentId": agent_id, "sessionId": "s_hijack" })),
-        ("session_binding.detach", json!({ "agentId": agent_id, "sessionId": "s_a1" })),
+        (
+            "session_binding.set",
+            json!({ "agentId": agent_id, "sessionId": "s_hijack" }),
+        ),
+        (
+            "session_binding.detach",
+            json!({ "agentId": agent_id, "sessionId": "s_a1" }),
+        ),
         ("session_binding.archive", json!({ "agentId": agent_id })),
         (
             "session_binding.update_auth",
@@ -280,7 +301,10 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
         json!({ "agentId": sender_id }),
     )
     .await;
-    assert_eq!(cross_get.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        cross_get.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     // 2. Local operator binds s_a1 then detaches (offline)
     let set1 = ipc_query(
@@ -381,14 +405,15 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
     )
     .await;
     assert!(arch.error.is_none(), "{:?}", arch.error);
-    assert_eq!(arch.result.as_ref().unwrap()["binding"]["status"], "archived");
-    assert!(
-        DeliveryObligations::new(&state.store)
-            .pending_for_agent(agent_id)
-            .await
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        arch.result.as_ref().unwrap()["binding"]["status"],
+        "archived"
     );
+    assert!(DeliveryObligations::new(&state.store)
+        .pending_for_agent(agent_id)
+        .await
+        .unwrap()
+        .is_empty());
     let mut dead_rows = state
         .store
         .identity_conn()
@@ -398,7 +423,11 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
         )
         .await
         .unwrap();
-    let dead_row = dead_rows.next().await.unwrap().expect("bus_dead row exists");
+    let dead_row = dead_rows
+        .next()
+        .await
+        .unwrap()
+        .expect("bus_dead row exists");
     let reason: String = dead_row.get(0).unwrap();
     assert_eq!(reason, "recipient_archived");
 
@@ -446,7 +475,13 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
         )
         .await
         .unwrap();
-    let dead2_reason: String = dead2_rows.next().await.unwrap().expect("bus_dead row for archived send").get(0).unwrap();
+    let dead2_reason: String = dead2_rows
+        .next()
+        .await
+        .unwrap()
+        .expect("bus_dead row for archived send")
+        .get(0)
+        .unwrap();
     assert_eq!(dead2_reason, "recipient_archived");
     let _ = Inbox::new(&state.store);
 }
@@ -455,8 +490,16 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
 async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     let (temp, _ds, state, _ipc) = setup_isolated_daemon().await;
     let op_sk = SigningKey::from_bytes(&[55u8; 32]);
-    let pk1 = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[1u8; 32]).verifying_key().to_bytes());
-    let pk2 = URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[2u8; 32]).verifying_key().to_bytes());
+    let pk1 = URL_SAFE_NO_PAD.encode(
+        SigningKey::from_bytes(&[1u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let pk2 = URL_SAFE_NO_PAD.encode(
+        SigningKey::from_bytes(&[2u8; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
     write_operator_pub(temp.path(), &op_sk);
 
     let agent_id = "agt_01JFX9K2M4N6P8Q0R2S4T6V8W1";
@@ -494,7 +537,9 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert_eq!(r1["senderKind"], "agent");
     let r1_scopes = r1["scopes"].as_array().unwrap();
     assert!(
-        !r1_scopes.iter().any(|s| s == "mcp:policy" || s == "admin:*"),
+        !r1_scopes
+            .iter()
+            .any(|s| s == "mcp:policy" || s == "admin:*"),
         "privileged agent scopes must never include mcp:policy or admin:*"
     );
 
@@ -541,7 +586,10 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
         json!({ "agentId": agent_id }),
     )
     .await;
-    assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        denied.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     // Upgrade back restricted (v2) -> agent (v3) via daemon IPC update_auth
     let up3 = ipc_query(
@@ -574,7 +622,14 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     })
     .to_string();
     DeveloperEvents::new(&state.store)
-        .append_agent_lifecycle_with_data("beta", &SessionId("s_b1".into()), "started", None, Some(&data), ts)
+        .append_agent_lifecycle_with_data(
+            "beta",
+            &SessionId("s_b1".into()),
+            "started",
+            None,
+            Some(&data),
+            ts,
+        )
         .await
         .unwrap();
     DeveloperEvents::new(&state.store)
@@ -592,12 +647,18 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert!(cursor.error.is_none(), "{:?}", cursor.error);
     let events = cursor.result.unwrap()["events"].as_array().unwrap().clone();
     assert!(events.len() >= 2);
-    let started = events.iter().find(|e| e["phase"] == "started").expect("started event");
+    let started = events
+        .iter()
+        .find(|e| e["phase"] == "started")
+        .expect("started event");
     assert_eq!(started["agentId"], agent_id);
     assert_eq!(started["sessionId"], "s_b1");
     assert_eq!(started["harness"], "claude");
     assert_eq!(started["mode"], "headless");
-    let ended = events.iter().find(|e| e["phase"] == "ended").expect("normalized ended event");
+    let ended = events
+        .iter()
+        .find(|e| e["phase"] == "ended")
+        .expect("normalized ended event");
     assert_eq!(ended["agentId"], agent_id);
     assert_eq!(ended["sessionId"], "s_b1");
 }

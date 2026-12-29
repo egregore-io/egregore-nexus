@@ -899,11 +899,13 @@ async fn correlation_owned(
             && caller.caller_client_key.is_none());
     }
     if is_owner_peer {
-        return Ok(Some(caller.caller_name.as_str()) == requester.name.as_deref()
-            && caller.caller_session_id == requester.session_id
-            && caller.caller_runtime_id == requester.runtime_id
-            && caller.caller_principal_id == requester.principal_id
-            && caller.caller_client_key.is_none());
+        return Ok(
+            Some(caller.caller_name.as_str()) == requester.name.as_deref()
+                && caller.caller_session_id == requester.session_id
+                && caller.caller_runtime_id == requester.runtime_id
+                && caller.caller_principal_id == requester.principal_id
+                && caller.caller_client_key.is_none(),
+        );
     }
     Ok(requester.tier == Tier::Admin
         && requester.session_id.as_deref() == Some("local-operator")

@@ -258,13 +258,12 @@ async fn upgraded_daemon_boot_resets_transient_failed_revive_budget_and_resumes_
     .unwrap();
 
     // Boot 2: same binary (NO upgrade marker) -> crash-loop cap MUST remain intact.
-    ds.set_boot_epoch("boot_2_same_binary", now()).await.unwrap();
+    ds.set_boot_epoch("boot_2_same_binary", now())
+        .await
+        .unwrap();
     let rec2 = ResumeRecorder::default();
-    let state2 = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_recorder(rec2.clone()),
-    );
+    let state2 =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_recorder(rec2.clone()));
     state2.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(4), || async {
         ds.startup_revive_state()
@@ -300,11 +299,8 @@ async fn upgraded_daemon_boot_resets_transient_failed_revive_budget_and_resumes_
         .await
         .unwrap();
     let rec3 = ResumeRecorder::default();
-    let state3 = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_recorder(rec3.clone()),
-    );
+    let state3 =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_recorder(rec3.clone()));
     state3.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(5), || async {
         ds.startup_revive_state()
@@ -348,11 +344,8 @@ async fn upgraded_daemon_boot_resets_transient_failed_revive_budget_and_resumes_
         .await
         .unwrap();
     let rec4 = ResumeRecorder::default();
-    let state4 = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_recorder(rec4.clone()),
-    );
+    let state4 =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_recorder(rec4.clone()));
     state4.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(5), || async {
         ds.startup_revive_state()

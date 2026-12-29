@@ -1238,7 +1238,10 @@ impl CodexAppServerTransport {
         use std::sync::atomic::Ordering;
 
         if self.owned_process_alive(session) == Some(false) {
-            return Err(format!("headed Codex runtime {} is no longer alive", session.0));
+            return Err(format!(
+                "headed Codex runtime {} is no longer alive",
+                session.0
+            ));
         }
         let binding = self
             .sessions
@@ -1258,12 +1261,16 @@ impl CodexAppServerTransport {
             return Err("headed Codex binding changed before teardown admission".into());
         }
         if binding.is_teardown_fenced() {
-            return Err("a mode switch teardown is already in progress for this Codex runtime".into());
+            return Err(
+                "a mode switch teardown is already in progress for this Codex runtime".into(),
+            );
         }
         if binding.client.check_raw_start_settled().is_err()
             || binding.client.check_queued_start_settled().is_err()
         {
-            return Err("a Codex turn start is still settling; wait until the agent is idle".into());
+            return Err(
+                "a Codex turn start is still settling; wait until the agent is idle".into(),
+            );
         }
         if binding.tracker.active_turn_id(&binding.thread_id).is_some() {
             return Err("an active Codex turn is in flight; wait until the agent is idle".into());
@@ -2256,7 +2263,10 @@ impl CodexAppServerTransport {
     /// blocked on launch-config reconciliation, and owned process not dead). A live PID without a
     /// bound channel returns [`nexus_contracts::PromptReadiness::Unknown`] so `AlreadyLive`,
     /// same-mode resume, and `agents doctor` never report false readiness or cycle a healthy owner.
-    pub fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+    pub fn check_prompt_readiness(
+        &self,
+        recipient: &SessionId,
+    ) -> nexus_contracts::PromptReadiness {
         if self.owned_process_alive(recipient) == Some(false) {
             return nexus_contracts::PromptReadiness::NotReady("app_server_dead".into());
         }

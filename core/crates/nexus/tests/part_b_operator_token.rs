@@ -10,9 +10,7 @@ use nexus::cli::commands::device::{self, DeviceCmd};
 use nexus::cli::commands::gateway::{self, GatewayCmd, GatewayHooksCmd};
 use nexus::cli::commands::link::{self, LinkCmd};
 use nexus::daemon::{command_worker, daemon_ipc, AppState};
-use nexus::operator_provenance::{
-    PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot,
-};
+use nexus::operator_provenance::{PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot};
 use nexus_common::Config;
 use nexus_contracts::{
     codes, Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DeviceCallerAuthority,
@@ -209,7 +207,11 @@ fn gateway_service_probe() -> Arc<dyn ProcessProvenanceProbe> {
                 "node".into(),
                 vec!["node".into(), "/usr/lib/nexus-gateway/dist/index.js".into()],
             ),
-            (1414, "systemd".into(), vec!["/lib/systemd/systemd".into(), "--user".into()]),
+            (
+                1414,
+                "systemd".into(),
+                vec!["/lib/systemd/systemd".into(), "--user".into()],
+            ),
             (1, "systemd".into(), vec!["/sbin/init".into()]),
         ],
     })
@@ -244,11 +246,7 @@ async fn ipc_query(
     }
 }
 
-async fn register_headed_agent(
-    state: &AppState,
-    name: &str,
-    client_key: &str,
-) -> (String, String) {
+async fn register_headed_agent(state: &AppState, name: &str, client_key: &str) -> (String, String) {
     let reg = state
         .identity
         .register(RegisterRequest {
@@ -357,7 +355,8 @@ async fn non_agent_operator_gets_ephemeral_token_and_boot_id_from_local_operator
 }
 
 #[tokio::test]
-async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_child_keyring_isolated() {
+async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_child_keyring_isolated(
+) {
     let my_pid = std::process::id();
     let my_uid = current_euid();
 
@@ -371,7 +370,11 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-mux-s_alpha-1.scope\n"
                 .into(),
         ancestors: vec![
-            (my_pid, "nexus".into(), vec!["nexus".into(), "status".into()]),
+            (
+                my_pid,
+                "nexus".into(),
+                vec!["nexus".into(), "status".into()],
+            ),
             (1, "systemd".into(), vec!["/sbin/init".into()]),
         ],
     });
@@ -404,7 +407,11 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
             "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
                 .into(),
         ancestors: vec![
-            (my_pid, "nexus".into(), vec!["nexus".into(), "status".into()]),
+            (
+                my_pid,
+                "nexus".into(),
+                vec!["nexus".into(), "status".into()],
+            ),
             (9001, "claude".into(), vec!["claude".into()]),
             (1, "systemd".into(), vec!["/sbin/init".into()]),
         ],
@@ -505,8 +512,15 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
             assert!(status.success());
             let observed = std::fs::read_to_string(&out_file).unwrap();
             let (child_ses, child_read) = observed.split_once(':').expect("child probe format");
-            assert_ne!(child_ses, parent_ses.to_string(), "child must have distinct _ses keyring");
-            assert_eq!(child_read, "NONE", "isolated child must not read parent @s secret");
+            assert_ne!(
+                child_ses,
+                parent_ses.to_string(),
+                "child must have distinct _ses keyring"
+            );
+            assert_eq!(
+                child_read, "NONE",
+                "isolated child must not read parent @s secret"
+            );
         }
     }
 
@@ -549,9 +563,11 @@ fn isolated_keyring_child_probe() {
 }
 
 #[tokio::test]
-async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_talk_and_untrusted_stay_denied() {
+async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_talk_and_untrusted_stay_denied(
+) {
     let state = test_state().await;
-    let (_alpha_id, alpha_session) = register_headed_agent(&state, "alpha", "ck_alpha_owner_test").await;
+    let (_alpha_id, alpha_session) =
+        register_headed_agent(&state, "alpha", "ck_alpha_owner_test").await;
     let temp = tempfile::tempdir().unwrap();
     let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
         state.clone(),
@@ -685,7 +701,10 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
     );
     let send_result = send_resp.result.expect("owner-passkey DM send result");
     assert!(
-        send_result.get("messageId").and_then(Value::as_str).is_some(),
+        send_result
+            .get("messageId")
+            .and_then(Value::as_str)
+            .is_some(),
         "expected messageId in owner-passkey DM send result: {send_result}"
     );
 
@@ -781,7 +800,10 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
     )
     .await;
     assert_eq!(
-        untrusted_resp.error.expect("untrusted socket must fail").code,
+        untrusted_resp
+            .error
+            .expect("untrusted socket must fail")
+            .code,
         codes::UNAUTHORIZED
     );
 
@@ -795,10 +817,7 @@ struct CapturedHeaders {
     operator_tokens: Arc<Mutex<Vec<Option<String>>>>,
 }
 
-async fn mock_ok_json(
-    State(captured): State<CapturedHeaders>,
-    headers: HeaderMap,
-) -> Json<Value> {
+async fn mock_ok_json(State(captured): State<CapturedHeaders>, headers: HeaderMap) -> Json<Value> {
     let tok = headers
         .get("x-nexus-operator-token")
         .and_then(|v| v.to_str().ok())
@@ -965,9 +984,8 @@ async fn reparented_nexus_acp_descendant_is_denied_on_local_operator_token() {
     use nexus::operator_provenance::classify_managed_scope_from_cgroup;
 
     const LIVE_ACP_SCOPE: &str = "nexus-acp-a_s_55555555555555555555555555555555-2285789-2.scope";
-    let live_cgroup = format!(
-        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{LIVE_ACP_SCOPE}\n"
-    );
+    let live_cgroup =
+        format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{LIVE_ACP_SCOPE}\n");
     assert_eq!(
         classify_managed_scope_from_cgroup(&live_cgroup).as_deref(),
         Some(LIVE_ACP_SCOPE)
@@ -983,7 +1001,11 @@ async fn reparented_nexus_acp_descendant_is_denied_on_local_operator_token() {
         cgroup_text: live_cgroup,
         // Reparented directly to PID 1 / systemd --user with zero AI harness ancestors.
         ancestors: vec![
-            (my_pid, "sh".into(), vec!["sh".into(), "-c".into(), "nexus status".into()]),
+            (
+                my_pid,
+                "sh".into(),
+                vec!["sh".into(), "-c".into(), "nexus status".into()],
+            ),
             (1, "systemd".into(), vec!["/sbin/init".into()]),
         ],
     });

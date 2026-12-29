@@ -87,7 +87,11 @@ pub async fn sync_launch_config_hub_grants(
     config: &LaunchConfig,
 ) -> Result<(), ContractError> {
     if !config.hub_grants.is_empty() {
-        let targets: Vec<&str> = config.hub_grants.iter().map(|g| g.target.as_str()).collect();
+        let targets: Vec<&str> = config
+            .hub_grants
+            .iter()
+            .map(|g| g.target.as_str())
+            .collect();
         tracing::warn!(
             target: nexus_common::STRUCTURED_EVENT_TARGET,
             event = "launch_config.hub_grants.ignored_deprecated",
@@ -403,9 +407,7 @@ pub fn scan_preexisting_non_hub_mcp_servers(
     let include_agy = h
         .as_deref()
         .is_none_or(|x| x == "agy" || x == "antigravity");
-    let include_cwd_mcp_json = h
-        .as_deref()
-        .is_none_or(|x| x != "codex");
+    let include_cwd_mcp_json = h.as_deref().is_none_or(|x| x != "codex");
 
     if let Some(dir) = cwd {
         if include_cwd_mcp_json {
@@ -601,9 +603,7 @@ pub struct LaunchConfigAuthorityInventory {
 
 /// Read-only scan of `$NEXUS_HOME/launch-configs/*.json` (rejecting symlinks) returning all
 /// legacy `hubGrants` and configured non-Hub `mcpServers` keyed by session ID.
-pub fn scan_persisted_launch_configs(
-    nexus_home: &Path,
-) -> LaunchConfigAuthorityInventory {
+pub fn scan_persisted_launch_configs(nexus_home: &Path) -> LaunchConfigAuthorityInventory {
     let mut out = LaunchConfigAuthorityInventory::default();
     let dir = nexus_home.join("launch-configs");
     let Ok(meta) = std::fs::symlink_metadata(&dir) else {
@@ -674,13 +674,13 @@ pub async fn apply_launch_config_before_spawn(
     agent_id: &str,
     config: &LaunchConfig,
 ) -> Result<LaunchConfigSnapshotGuard, ContractError> {
-    config
-        .validate(&[])
-        .map_err(|msg| ContractError {
-            code: nexus_contracts::codes::INVALID_PARAMS,
-            message: msg,
-        })?;
-    let previous = load_launch_config_snapshot(nexus_home, session).ok().flatten();
+    config.validate(&[]).map_err(|msg| ContractError {
+        code: nexus_contracts::codes::INVALID_PARAMS,
+        message: msg,
+    })?;
+    let previous = load_launch_config_snapshot(nexus_home, session)
+        .ok()
+        .flatten();
     save_launch_config_snapshot(nexus_home, session, config).map_err(|e| ContractError {
         code: nexus_contracts::codes::INTERNAL_ERROR,
         message: format!("persist launch config snapshot: {e}"),

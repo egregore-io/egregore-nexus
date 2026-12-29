@@ -64,7 +64,8 @@ fn trims_at_last_compaction_archives_losslessly_and_reads_latest_model() {
     fs::write(&rollout_path, &original).expect("write rollout");
 
     let expected_discarded = format!("{line_old_tc}\n{line_first_compact}\n{line_filler}\n");
-    let expected_kept = format!("{line_meta}\n{line_last_compact}\n{line_latest_tc}\n{line_tail}\n");
+    let expected_kept =
+        format!("{line_meta}\n{line_last_compact}\n{line_latest_tc}\n{line_tail}\n");
 
     // Verify lookup & latest model reader before trim.
     let found = find_codex_rollout_path(dir.path(), thread_id).expect("find rollout");

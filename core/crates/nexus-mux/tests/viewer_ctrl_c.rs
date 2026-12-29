@@ -24,15 +24,13 @@ fn plain_shell_passes_ctrl_c_unchanged() {
 fn agent_terminal_clears_typed_text_and_drops_empty_or_repeated_ctrl_c() {
     let mut has_typed = false;
     // Empty input box: Ctrl+C is dropped completely.
-    assert!(
-        filter_viewer_ctrl_c(
-            ViewerCtrlCRule::DropOrClearInput,
-            Some(b"\x15"),
-            &mut has_typed,
-            b"\x03"
-        )
-        .is_empty()
-    );
+    assert!(filter_viewer_ctrl_c(
+        ViewerCtrlCRule::DropOrClearInput,
+        Some(b"\x15"),
+        &mut has_typed,
+        b"\x03"
+    )
+    .is_empty());
     assert!(!has_typed);
 
     // Typed text followed by Ctrl+C emits the configured clear sequence instead of 0x03.
@@ -46,15 +44,13 @@ fn agent_terminal_clears_typed_text_and_drops_empty_or_repeated_ctrl_c() {
     assert!(!has_typed);
 
     // Repeated Ctrl+C right after clearing does nothing.
-    assert!(
-        filter_viewer_ctrl_c(
-            ViewerCtrlCRule::DropOrClearInput,
-            Some(b"\x15"),
-            &mut has_typed,
-            b"\x03\x03"
-        )
-        .is_empty()
-    );
+    assert!(filter_viewer_ctrl_c(
+        ViewerCtrlCRule::DropOrClearInput,
+        Some(b"\x15"),
+        &mut has_typed,
+        b"\x03\x03"
+    )
+    .is_empty());
 
     // Submitting with Enter resets the typed-text state so a following Ctrl+C is dropped.
     let submitted = filter_viewer_ctrl_c(

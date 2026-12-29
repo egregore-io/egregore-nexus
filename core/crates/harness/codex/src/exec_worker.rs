@@ -121,7 +121,10 @@ fn codex_arg_start(argv: &[String]) -> Option<usize> {
         }
         let script = argv.get(idx)?.as_str();
         let script_name = basename(script)?;
-        if matches!(script_name, "codex" | "codex.js" | "codex.mjs" | "codex.cjs") {
+        if matches!(
+            script_name,
+            "codex" | "codex.js" | "codex.mjs" | "codex.cjs"
+        ) {
             return Some(idx + 1);
         }
     }
@@ -138,12 +141,7 @@ fn basename(token: &str) -> Option<&str> {
         .and_then(|name| name.to_str())
 }
 
-fn parse_flag_value(
-    arg: &str,
-    names: &[&str],
-    argv: &[String],
-    idx: &mut usize,
-) -> Option<String> {
+fn parse_flag_value(arg: &str, names: &[&str], argv: &[String], idx: &mut usize) -> Option<String> {
     for &name in names {
         if arg == name {
             if *idx < argv.len() {

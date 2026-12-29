@@ -33,7 +33,10 @@ zai/glm-4.7\n\
     assert_eq!(suggested.as_deref(), Some("opencode/big-pickle"));
     assert!(models.iter().any(|m| m.id == "opencode/big-pickle"));
 
-    let big = models.iter().find(|m| m.id == "opencode/big-pickle").unwrap();
+    let big = models
+        .iter()
+        .find(|m| m.id == "opencode/big-pickle")
+        .unwrap();
     assert_eq!(big.name, "Big Pickle");
     assert_eq!(big.provider.as_deref(), Some("opencode"));
     assert_eq!(big.free, Some(true));
@@ -56,7 +59,8 @@ zai/glm-4.7\n\
     assert_eq!(zai.requires_sign_in, Some(false));
 
     // Fallback when big-pickle is absent picks another free model in `models`.
-    let (_, fallback_suggested) = parse_opencode_models_output("opencode/iceman-free\nzai/glm-4.7\n");
+    let (_, fallback_suggested) =
+        parse_opencode_models_output("opencode/iceman-free\nzai/glm-4.7\n");
     assert_eq!(fallback_suggested.as_deref(), Some("opencode/iceman-free"));
 
     // No free model -> suggestedModel is None.
@@ -148,9 +152,13 @@ fn launch_model_and_effort_validation_uses_structured_error_prefixes() {
         .expect_err("blank model must fail");
     assert!(blank_model.message.starts_with("model_refused: "));
 
-    let headed_oc_effort =
-        validate_launch_model_and_effort("opencode", false, Some("opencode/big-pickle"), Some("high"))
-            .expect_err("headed opencode effort must fail");
+    let headed_oc_effort = validate_launch_model_and_effort(
+        "opencode",
+        false,
+        Some("opencode/big-pickle"),
+        Some("high"),
+    )
+    .expect_err("headed opencode effort must fail");
     assert!(headed_oc_effort.message.starts_with("effort_unsupported: "));
 
     let agy_effort_only = validate_launch_model_and_effort("agy", false, None, Some("high"))
@@ -228,7 +236,8 @@ fn configured_defaults_and_disk_cache_roundtrip() {
     };
     write_cached_entry(&path, key.clone(), entry.clone());
     invalidate_harness_models_cache(&nexus_home);
-    let reloaded = read_cached_entry(&path, &key).expect("disk cache must reload after invalidation");
+    let reloaded =
+        read_cached_entry(&path, &key).expect("disk cache must reload after invalidation");
     assert_eq!(reloaded, entry);
 }
 
@@ -373,13 +382,14 @@ fn cold_cache_agy_invalid_effort_reports_effort_unsupported_not_model_refused() 
     ];
 
     // Valid effort resolves to the combined advertised slug and marks effort consumed.
-    let (resolved, consumed) = crate::daemon::app::launch_orchestration::resolve_agy_advertised_model_value(
-        "gemini-4-neon",
-        Some("high"),
-        "gemini-4-neon-high",
-        &advertised,
-    )
-    .expect("valid agy effort should resolve");
+    let (resolved, consumed) =
+        crate::daemon::app::launch_orchestration::resolve_agy_advertised_model_value(
+            "gemini-4-neon",
+            Some("high"),
+            "gemini-4-neon-high",
+            &advertised,
+        )
+        .expect("valid agy effort should resolve");
     assert_eq!(resolved, "gemini-4-neon-high");
     assert!(consumed);
 
@@ -574,7 +584,10 @@ fn opencode_suggested_by_provider_filters_chat_tools_paid_and_is_deterministic()
 
     assert_eq!(suggested_a.as_deref(), Some("opencode/big-pickle"));
     assert_eq!(suggested_a, suggested_b);
-    assert_eq!(by_provider_a, by_provider_b, "suggestedByProvider must be deterministic regardless of input order");
+    assert_eq!(
+        by_provider_a, by_provider_b,
+        "suggestedByProvider must be deterministic regardless of input order"
+    );
     assert_eq!(
         by_provider_a.get("opencode").map(String::as_str),
         Some("opencode/claude-sonnet-5-5")

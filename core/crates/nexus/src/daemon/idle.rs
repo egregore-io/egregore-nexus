@@ -53,7 +53,9 @@ pub fn foreground_turn_hold_error(reason: &str) -> String {
 
 /// Extract the plain reason if `error` is a foreground-turn hold.
 pub fn parse_foreground_turn_hold(error: &str) -> Option<&str> {
-    error.strip_prefix(FOREGROUND_TURN_HOLD_PREFIX).map(str::trim)
+    error
+        .strip_prefix(FOREGROUND_TURN_HOLD_PREFIX)
+        .map(str::trim)
 }
 
 /// Optional `backgroundTasks` count for wire summaries (`None` when zero).

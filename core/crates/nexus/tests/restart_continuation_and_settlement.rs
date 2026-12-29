@@ -240,7 +240,9 @@ async fn headed_claude_core_restart_between_chunks_marks_tail_incomplete() {
         .expect("trailing TurnEnd must reach Gateway");
 
     assert_eq!(
-        gw_text.get("incompleteContinuation").and_then(Value::as_bool),
+        gw_text
+            .get("incompleteContinuation")
+            .and_then(Value::as_bool),
         Some(true),
         "post-restart trailing chunk must carry incompleteContinuation=true: {gw_text}"
     );
@@ -342,7 +344,9 @@ async fn headed_claude_core_restart_with_end_only_delivers_incomplete_turn_end()
         .map(|(_, data)| data)
         .expect("lone post-restart Stop on an adopted in-flight turn must not be dropped");
     assert_eq!(
-        gw_end.get("incompleteContinuation").and_then(Value::as_bool),
+        gw_end
+            .get("incompleteContinuation")
+            .and_then(Value::as_bool),
         Some(true),
         "lone post-restart TurnEnd must be marked incompleteContinuation=true: {gw_end}"
     );
@@ -522,11 +526,15 @@ async fn headed_claude_core_restart_with_seeded_sidecar_cursors_marks_tail_incom
         .map(|(_, data)| data)
         .expect("tail TurnEnd must reach Gateway");
     assert_eq!(
-        gw_text.get("incompleteContinuation").and_then(Value::as_bool),
+        gw_text
+            .get("incompleteContinuation")
+            .and_then(Value::as_bool),
         Some(true)
     );
     assert_eq!(
-        gw_end.get("incompleteContinuation").and_then(Value::as_bool),
+        gw_end
+            .get("incompleteContinuation")
+            .and_then(Value::as_bool),
         Some(true)
     );
 }

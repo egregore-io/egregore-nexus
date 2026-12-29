@@ -128,12 +128,14 @@ pub fn is_expired_reset_screen(session_id: &SessionId, reset_at: Option<&str>) -
         };
         now_ms.saturating_sub(*ts) < grace
     });
-    guard.get(&session_id.0).is_some_and(|(kind, _)| match kind {
-        ExpiredResetMatch::Hint(expired_key) => {
-            expired_key == &key || (expired_key.is_some() && key.is_none())
-        }
-        ExpiredResetMatch::AnyBanner => true,
-    })
+    guard
+        .get(&session_id.0)
+        .is_some_and(|(kind, _)| match kind {
+            ExpiredResetMatch::Hint(expired_key) => {
+                expired_key == &key || (expired_key.is_some() && key.is_none())
+            }
+            ExpiredResetMatch::AnyBanner => true,
+        })
 }
 
 /// True when an event-driven one-shot reset timer is currently armed for `session_id`.
@@ -292,7 +294,8 @@ fn parse_optional_month_day_prefix(s: &mut &str) -> Option<(u32, u32)> {
         "dec" | "december" => 12,
         _ => return None,
     };
-    let rest_after_mon = trimmed[mon_tok.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '.');
+    let rest_after_mon =
+        trimmed[mon_tok.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '.');
     let day_end = rest_after_mon
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest_after_mon.len());
@@ -702,11 +705,13 @@ pub fn classify_proxy_quota_error(
     // Google CloudCode / Gemini sometimes surfaces model capacity/quota exhaustion as 503/529
     // overload with no extra error_kind beyond `overload` or `provider_error` when reason mentions
     // capacity/credits/limit.
-    let is_google = provider
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case("google") || p.to_ascii_lowercase().starts_with("google."));
+    let is_google = provider.map(str::trim).is_some_and(|p| {
+        p.eq_ignore_ascii_case("google") || p.to_ascii_lowercase().starts_with("google.")
+    });
     if is_google
-        && (reason_lower.contains("capacity") || reason_lower.contains("quota") || reason_lower.contains("credits"))
+        && (reason_lower.contains("capacity")
+            || reason_lower.contains("quota")
+            || reason_lower.contains("credits"))
     {
         return Some("quota_exhausted");
     }
@@ -756,9 +761,12 @@ pub async fn resolve_session_attribution(
             } else {
                 harness
             };
-            account_ref =
-                crate::daemon::account_launch::lookup_account_ref(&state.store, aid, lookup_harness)
-                    .await;
+            account_ref = crate::daemon::account_launch::lookup_account_ref(
+                &state.store,
+                aid,
+                lookup_harness,
+            )
+            .await;
             if account_ref.is_none() && lookup_harness != harness {
                 account_ref =
                     crate::daemon::account_launch::lookup_account_ref(&state.store, aid, harness)
@@ -1157,10 +1165,7 @@ pub async fn reconcile_persisted_quota(state: &AppState) {
                 expired_resets()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(
-                        sid.0.clone(),
-                        (ExpiredResetMatch::Hint(reset_key), now_ms),
-                    );
+                    .insert(sid.0.clone(), (ExpiredResetMatch::Hint(reset_key), now_ms));
                 clear_quota_exhausted_if_active(state, &sid, "quota_reset_time_passed").await;
                 wake_session_after_quota_lift(state, &sid);
             }
@@ -1233,7 +1238,10 @@ mod tests {
             .unwrap()
             .timestamp_millis();
 
-        assert_eq!(parse_reset_delay_ms(None, Some(45_000), now_ms), Some(45_000));
+        assert_eq!(
+            parse_reset_delay_ms(None, Some(45_000), now_ms),
+            Some(45_000)
+        );
         assert_eq!(
             parse_reset_delay_ms(Some("in 3h 45m"), None, now_ms),
             Some((3 * 3600 + 45 * 60) * 1000)

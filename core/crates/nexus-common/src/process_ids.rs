@@ -309,7 +309,9 @@ pub fn process_cpu_ticks(pid: u32) -> Option<u64> {
             dwHighDateTime: 0,
         };
         let (mut creation, mut exit, mut kernel, mut user) = (zero(), zero(), zero(), zero());
-        let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+        let ok =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }
+                != 0;
         unsafe {
             CloseHandle(handle);
         }

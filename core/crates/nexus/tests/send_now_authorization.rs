@@ -30,18 +30,25 @@ fn send_now() -> nexus_contracts::rpc::Request {
         jsonrpc: "2.0".into(),
         id: None,
         method: "send_now".into(),
-        params: Some(serde_json::json!({ "name": "osprey", "expectedSessionId": "s_osprey", "agentId": "a_osprey" })),
+        params: Some(
+            serde_json::json!({ "name": "osprey", "expectedSessionId": "s_osprey", "agentId": "a_osprey" }),
+        ),
     }
 }
 
 fn is_unauthorized(resp: &nexus_contracts::rpc::Response) -> bool {
-    resp.error.as_ref().is_some_and(|e| e.message.contains("operator control"))
+    resp.error
+        .as_ref()
+        .is_some_and(|e| e.message.contains("operator control"))
 }
 
 #[tokio::test]
 async fn agents_and_non_operator_admins_cannot_send_now() {
     let state = test_state().await;
-    for c in [caller("s_agent", Tier::Agent), caller("s_admin_agent", Tier::Admin)] {
+    for c in [
+        caller("s_agent", Tier::Agent),
+        caller("s_admin_agent", Tier::Admin),
+    ] {
         let resp = route_request(&state, Some(c), send_now()).await;
         assert!(is_unauthorized(&resp), "{resp:?}");
     }
@@ -52,7 +59,12 @@ async fn agents_and_non_operator_admins_cannot_send_now() {
 #[tokio::test]
 async fn the_local_operator_passes_the_authorization_check() {
     let state = test_state().await;
-    let resp = route_request(&state, Some(caller("local-operator", Tier::Admin)), send_now()).await;
+    let resp = route_request(
+        &state,
+        Some(caller("local-operator", Tier::Admin)),
+        send_now(),
+    )
+    .await;
     // The target does not exist here, so it fails later — but never on authorization.
     assert!(!is_unauthorized(&resp), "{resp:?}");
 }

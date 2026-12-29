@@ -182,7 +182,10 @@ fn spawn_child_case(test_name: &str, case: &str) {
     if std::env::var_os(ENV_ROOT).is_some() {
         return;
     }
-    let root = tempfile::Builder::new().prefix("nx-t1155-").tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("nx-t1155-")
+        .tempdir()
+        .unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())

@@ -3,9 +3,7 @@
 use nexus_harness_claude::native::catalog_cache::{
     parse_claude_version_output, ClaudeCatalogCache, HOST_ACCOUNT_KEY,
 };
-use nexus_harness_claude::native::model_catalog::{
-    EffortAvailability, ModelCatalog, ModelOption,
-};
+use nexus_harness_claude::native::model_catalog::{EffortAvailability, ModelCatalog, ModelOption};
 
 fn sample_catalog(model_id: &str, name: &str) -> ModelCatalog {
     ModelCatalog {
@@ -51,22 +49,46 @@ fn cache_persists_atomically_isolates_accounts_and_pins_launch_version() {
     let cat_355_pro = sample_catalog("claude-sonnet-5-6", "Sonnet 5.6");
 
     cache
-        .put("2.1.354", HOST_ACCOUNT_KEY, Some("/usr/bin/claude"), cat_354_host.clone())
+        .put(
+            "2.1.354",
+            HOST_ACCOUNT_KEY,
+            Some("/usr/bin/claude"),
+            cat_354_host.clone(),
+        )
         .unwrap();
     cache
-        .put("2.1.355", HOST_ACCOUNT_KEY, Some("/usr/bin/claude"), cat_355_host.clone())
+        .put(
+            "2.1.355",
+            HOST_ACCOUNT_KEY,
+            Some("/usr/bin/claude"),
+            cat_355_host.clone(),
+        )
         .unwrap();
     cache
-        .put("2.1.355", "acc_pro", Some("/usr/bin/claude"), cat_355_pro.clone())
+        .put(
+            "2.1.355",
+            "acc_pro",
+            Some("/usr/bin/claude"),
+            cat_355_pro.clone(),
+        )
         .unwrap();
 
     // Reload from disk into a fresh cache instance (simulates daemon restart).
     let reloaded = ClaudeCatalogCache::load_or_new(cache_path);
 
     // 1. Exact version + account lookup.
-    assert_eq!(reloaded.get("2.1.354", HOST_ACCOUNT_KEY), Some(cat_354_host.clone()));
-    assert_eq!(reloaded.get("2.1.355", HOST_ACCOUNT_KEY), Some(cat_355_host.clone()));
-    assert_eq!(reloaded.get("2.1.355", "acc_pro"), Some(cat_355_pro.clone()));
+    assert_eq!(
+        reloaded.get("2.1.354", HOST_ACCOUNT_KEY),
+        Some(cat_354_host.clone())
+    );
+    assert_eq!(
+        reloaded.get("2.1.355", HOST_ACCOUNT_KEY),
+        Some(cat_355_host.clone())
+    );
+    assert_eq!(
+        reloaded.get("2.1.355", "acc_pro"),
+        Some(cat_355_pro.clone())
+    );
     assert_eq!(reloaded.get("2.1.354", "acc_pro"), None);
 
     // 2. Older running session launched on 2.1.354 stays pinned to its 2.1.354 catalog even
@@ -86,6 +108,9 @@ fn cache_persists_atomically_isolates_accounts_and_pins_launch_version() {
     let removed = reloaded.invalidate(Some("acc_pro")).unwrap();
     assert_eq!(removed, 1);
     assert_eq!(reloaded.get("2.1.355", "acc_pro"), None);
-    assert_eq!(reloaded.get("2.1.355", HOST_ACCOUNT_KEY), Some(cat_355_host));
+    assert_eq!(
+        reloaded.get("2.1.355", HOST_ACCOUNT_KEY),
+        Some(cat_355_host)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

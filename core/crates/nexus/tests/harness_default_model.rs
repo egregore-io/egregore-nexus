@@ -18,9 +18,7 @@ use nexus_harness_codex::app_server::supervisor::{
 };
 use nexus_harness_codex::storage::CodexRuntimeStateRepo;
 use nexus_harness_codex::CodexAdapter;
-use nexus_store::repos::{
-    AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
-};
+use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
 use nexus_store::Store;
 
 fn unique_db_path(label: &str) -> PathBuf {
@@ -375,9 +373,9 @@ fn fresh_codex_acp_launch_does_not_inject_model_or_effort() {
     let adapter = CodexAdapter::new(LaunchCtx::default());
     let cmd = adapter.command();
     assert!(
-        !cmd.args
-            .iter()
-            .any(|a| a == "--model" || a.starts_with("--model=") || a.contains("model_reasoning_effort")),
+        !cmd.args.iter().any(|a| a == "--model"
+            || a.starts_with("--model=")
+            || a.contains("model_reasoning_effort")),
         "fresh Codex ACP launch must not inject model/effort CLI flags: {:?}",
         cmd.args
     );
@@ -400,8 +398,14 @@ fn headed_claude_revive_respects_default_and_explicit_pick() {
         build_revive_tail, effort_flag_from_tail, model_flag_from_tail,
     };
 
-    assert_eq!(model_flag_from_tail(&["--resume".into(), "id-1".into()]), None);
-    assert_eq!(effort_flag_from_tail(&["--resume".into(), "id-1".into()]), None);
+    assert_eq!(
+        model_flag_from_tail(&["--resume".into(), "id-1".into()]),
+        None
+    );
+    assert_eq!(
+        effort_flag_from_tail(&["--resume".into(), "id-1".into()]),
+        None
+    );
     assert_eq!(
         build_revive_tail("native-123", None, None),
         vec!["--resume", "native-123"],

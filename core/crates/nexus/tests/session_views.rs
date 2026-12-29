@@ -10,9 +10,7 @@ use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::{AgentUpdateKind, Caller, Request, Tier, JSONRPC_VERSION};
-use nexus_store::repos::{
-    AgentSessionMessages, NewAgentSessionMessage, StreamEvents,
-};
+use nexus_store::repos::{AgentSessionMessages, NewAgentSessionMessage, StreamEvents};
 use nexus_store::Store;
 use serde_json::{json, Value};
 
@@ -280,8 +278,7 @@ async fn reload_mid_tool_call_then_completion_replaces_by_call_and_step_id() {
     assert_eq!(mid["turns"].as_array().unwrap().len(), 0);
     assert_eq!(mid["openTurn"]["frames"].as_array().unwrap().len(), 1);
     assert_eq!(
-        mid["openTurn"]["frames"][0]["data"]["payload"]["callId"],
-        "tc_mid",
+        mid["openTurn"]["frames"][0]["data"]["payload"]["callId"], "tc_mid",
         "openTurn={}",
         mid["openTurn"]
     );
@@ -328,8 +325,13 @@ async fn reload_mid_tool_call_then_completion_replaces_by_call_and_step_id() {
     // Reload after completion: saved block has matching callId + stepId + finished=true + output!
     let after = call_rpc(&state, "session.history", json!({ "sessionId": "s_tool" })).await;
     assert_eq!(after["openTurn"], Value::Null);
-    assert_eq!(after["contiguousFinishedStep"].as_u64(), Some(1_000_000_010));
-    let blocks = after["turns"][0]["messages"][0]["blocks"].as_array().unwrap();
+    assert_eq!(
+        after["contiguousFinishedStep"].as_u64(),
+        Some(1_000_000_010)
+    );
+    let blocks = after["turns"][0]["messages"][0]["blocks"]
+        .as_array()
+        .unwrap();
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0]["callId"], "tc_mid");
     assert_eq!(blocks[0]["stepId"], "st_tc_mid");
@@ -378,20 +380,42 @@ async fn daemon_restart_mid_answer_changes_boot_id_and_preserves_saved_history()
     .await
     .unwrap();
 
-    let before = call_rpc(&state1, "session.history", json!({ "sessionId": "s_restart" })).await;
-    let boot1 = before["livePosition"]["bootId"].as_str().unwrap().to_string();
-    assert_eq!(before["turns"][0]["messages"][0]["blocks"][0]["finished"], false);
+    let before = call_rpc(
+        &state1,
+        "session.history",
+        json!({ "sessionId": "s_restart" }),
+    )
+    .await;
+    let boot1 = before["livePosition"]["bootId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        before["turns"][0]["messages"][0]["blocks"][0]["finished"],
+        false
+    );
 
     // Simulate daemon restart: new AppState (new CoreEventHub bootId) + offline reconcile aborts open turn.
     let _ = abort_open_turns_for_offline_sessions(&store, 3100)
         .await
         .unwrap();
     let state2 = AppState::wire(store.clone(), &Config::default());
-    let after = call_rpc(&state2, "session.history", json!({ "sessionId": "s_restart" })).await;
-    let boot2 = after["livePosition"]["bootId"].as_str().unwrap().to_string();
+    let after = call_rpc(
+        &state2,
+        "session.history",
+        json!({ "sessionId": "s_restart" }),
+    )
+    .await;
+    let boot2 = after["livePosition"]["bootId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_ne!(boot1, boot2);
     assert_eq!(after["turns"][0]["status"], "aborted");
-    assert_eq!(after["turns"][0]["messages"][0]["blocks"][0]["finished"], true);
+    assert_eq!(
+        after["turns"][0]["messages"][0]["blocks"][0]["finished"],
+        true
+    );
     assert_eq!(
         after["turns"][0]["messages"][0]["blocks"][0]["text"],
         "partial answer before restart"
@@ -553,7 +577,10 @@ async fn roster_and_history_enforce_caller_authorization_and_cross_project_listi
     // Operator (omitting project) sees both non-default project agent and human entry with metadata.
     let roster = call_rpc(&state, "agents.roster", json!({})).await;
     let agents = roster["agents"].as_array().unwrap();
-    let gamma = agents.iter().find(|a| a["agentId"] == "a_other").expect("non-default agent");
+    let gamma = agents
+        .iter()
+        .find(|a| a["agentId"] == "a_other")
+        .expect("non-default agent");
     assert_eq!(gamma["kind"], "agent");
     assert_eq!(gamma["project"], "custom-proj");
     assert_eq!(gamma["role"], "builder");
@@ -561,7 +588,10 @@ async fn roster_and_history_enforce_caller_authorization_and_cross_project_listi
     assert_eq!(gamma["metadata"]["jobRole"], "backend");
     assert_eq!(gamma["computer"], "linked");
     assert_eq!(gamma["computerName"], "box-2");
-    let owner_entry = agents.iter().find(|a| a["agentId"] == "h_owner").expect("human entry");
+    let owner_entry = agents
+        .iter()
+        .find(|a| a["agentId"] == "h_owner")
+        .expect("human entry");
     assert_eq!(owner_entry["kind"], "human");
 
     // Non-admin agent caller is refused on agents.roster, another agent's session.history, and session.history.block.
@@ -595,7 +625,11 @@ async fn roster_and_history_enforce_caller_authorization_and_cross_project_listi
         )
         .await;
         let err = resp.error.expect("non-admin caller must be refused");
-        assert_eq!(err.code, nexus_contracts::codes::FORBIDDEN, "method={method}");
+        assert_eq!(
+            err.code,
+            nexus_contracts::codes::FORBIDDEN,
+            "method={method}"
+        );
     }
 }
 
@@ -655,7 +689,12 @@ async fn daemon_store_split_keeps_materialized_turns_and_serves_session_history_
     .expect("reopen split daemon store");
     let store2 = Arc::new(ds2.compatibility_store());
     let state2 = AppState::wire(store2, &Config::default());
-    let page2 = call_rpc(&state2, "session.history", json!({ "sessionId": "s_split" })).await;
+    let page2 = call_rpc(
+        &state2,
+        "session.history",
+        json!({ "sessionId": "s_split" }),
+    )
+    .await;
     assert_eq!(page2["turns"].as_array().unwrap().len(), 1);
     assert_eq!(
         page2["turns"][0]["messages"][0]["blocks"][0]["text"],
@@ -665,7 +704,9 @@ async fn daemon_store_split_keeps_materialized_turns_and_serves_session_history_
 
 #[tokio::test]
 async fn replacement_model_report_without_valid_model_clears_snapshot_and_matches_roster() {
-    use nexus::daemon::core_events::{CoreEventFilter, SubscriberDelivery, EVENT_LIVE_AGENT_STATUS};
+    use nexus::daemon::core_events::{
+        CoreEventFilter, SubscriberDelivery, EVENT_LIVE_AGENT_STATUS,
+    };
     use nexus_contracts::{EventSink, Presence, WsEvent};
     use std::collections::HashSet;
 
@@ -1012,7 +1053,12 @@ async fn recording_state_reports_not_recording_when_gateway_hook_absent() {
         "This chat is not being recorded"
     );
 
-    let history = call_rpc(&state, "session.history", json!({ "sessionId": "s_rec_state" })).await;
+    let history = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": "s_rec_state" }),
+    )
+    .await;
     assert_eq!(history["recordingState"]["recording"], false);
     assert_eq!(history["recordingState"]["mode"], "none");
     assert_eq!(

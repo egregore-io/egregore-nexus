@@ -323,7 +323,14 @@ async fn channels_threads_history_search_and_unread_events_over_split_store() {
         call_seq += 1;
         let call_id = format!("call-{call_seq}");
         let method_owned = method.to_string();
-        let body = sign_live_command(&op_key, &attestation, boot_id, &call_id, &method_owned, &params);
+        let body = sign_live_command(
+            &op_key,
+            &attestation,
+            boot_id,
+            &call_id,
+            &method_owned,
+            &params,
+        );
         let sock = sock.clone();
         let token = token.clone();
         async move {
@@ -344,15 +351,31 @@ async fn channels_threads_history_search_and_unread_events_over_split_store() {
         }
     };
 
-    run_cmd("thread.new", json!({ "name": "ops", "members": ["agent-alpha"] })).await;
+    run_cmd(
+        "thread.new",
+        json!({ "name": "ops", "members": ["agent-alpha"] }),
+    )
+    .await;
     run_cmd(
         "thread.metadata.set",
         json!({ "name": "ops", "metadata": { "description": "Operations channel", "topic": "deployments" } }),
     )
     .await;
-    run_cmd("thread.addMember", json!({ "name": "ops", "member": "agent-beta" })).await;
-    run_cmd("thread.removeMember", json!({ "name": "ops", "member": "agent-beta" })).await;
-    run_cmd("thread.rename", json!({ "name": "ops", "newName": "ops-room" })).await;
+    run_cmd(
+        "thread.addMember",
+        json!({ "name": "ops", "member": "agent-beta" }),
+    )
+    .await;
+    run_cmd(
+        "thread.removeMember",
+        json!({ "name": "ops", "member": "agent-beta" }),
+    )
+    .await;
+    run_cmd(
+        "thread.rename",
+        json!({ "name": "ops", "newName": "ops-room" }),
+    )
+    .await;
 
     let thread_evs = read_events_until(&mut sub_stream, 5, |f| f["event"] == "live.thread").await;
     let actions: Vec<&str> = thread_evs
@@ -361,7 +384,13 @@ async fn channels_threads_history_search_and_unread_events_over_split_store() {
         .collect();
     assert_eq!(
         actions,
-        vec!["created", "metadata_updated", "member_added", "member_removed", "renamed"]
+        vec![
+            "created",
+            "metadata_updated",
+            "member_added",
+            "member_removed",
+            "renamed"
+        ]
     );
     assert_eq!(thread_evs[4]["data"]["oldName"], "ops");
     assert_eq!(thread_evs[4]["data"]["name"], "ops-room");
@@ -723,7 +752,10 @@ async fn messaging_views_enforce_strict_access_control_and_operator_proof() {
         ("thread.metadata.get", json!({ "name": "secret-room" })),
         ("messages.read", json!({ "id": thread_mid })),
         ("messages.read", json!({ "id": dm_mid })),
-        ("dm.history", json!({ "with": "operator", "me": "agent-member" })),
+        (
+            "dm.history",
+            json!({ "with": "operator", "me": "agent-member" }),
+        ),
         ("dm.recency", json!({ "me": "agent-member" })),
     ] {
         let resp = route_request(
@@ -873,7 +905,10 @@ async fn messaging_views_enforce_strict_access_control_and_operator_proof() {
     )
     .await;
     assert!(mem_hist.error.is_none());
-    assert_eq!(mem_hist.result.unwrap()["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        mem_hist.result.unwrap()["items"].as_array().unwrap().len(),
+        1
+    );
 
     let mem_search = route_request(
         &state,
@@ -910,7 +945,10 @@ async fn messaging_views_enforce_strict_access_control_and_operator_proof() {
         }),
     )
     .await;
-    assert_eq!(agent_attempt.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        agent_attempt.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     let op_key = generate_signing_key();
     let reg = send_ipc_query(
@@ -930,7 +968,14 @@ async fn messaging_views_enforce_strict_access_control_and_operator_proof() {
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "idem-call-1", "message.post", &post_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "idem-call-1",
+            "message.post",
+            &post_params,
+        ),
     )
     .await
     .result
@@ -940,7 +985,14 @@ async fn messaging_views_enforce_strict_access_control_and_operator_proof() {
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "idem-call-1", "message.post", &post_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "idem-call-1",
+            "message.post",
+            &post_params,
+        ),
     )
     .await
     .result
@@ -985,11 +1037,23 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         .unwrap();
     let rt_repo = nexus_store::repos::RoutingThreads::new(&state.store);
     rt_repo
-        .upsert_thread(&nexus_contracts::ThreadId("th_collide".into()), "alpha", "default", None, Some(1000))
+        .upsert_thread(
+            &nexus_contracts::ThreadId("th_collide".into()),
+            "alpha",
+            "default",
+            None,
+            Some(1000),
+        )
         .await
         .unwrap();
     rt_repo
-        .upsert_thread(&nexus_contracts::ThreadId("th_other".into()), "th_collide", "default", None, Some(1001))
+        .upsert_thread(
+            &nexus_contracts::ThreadId("th_other".into()),
+            "th_collide",
+            "default",
+            None,
+            Some(1001),
+        )
         .await
         .unwrap();
 
@@ -1037,10 +1101,21 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "meta-by-name", "thread.metadata.set", &by_name_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "meta-by-name",
+            "thread.metadata.set",
+            &by_name_params,
+        ),
     )
     .await;
-    assert!(by_name_resp.error.is_none(), "by_name failed: {:?}", by_name_resp.error);
+    assert!(
+        by_name_resp.error.is_none(),
+        "by_name failed: {:?}",
+        by_name_resp.error
+    );
     let ev_by_name = read_events_until(&mut sub_stream, 1, |v| {
         v["event"] == "live.thread" && v["data"]["action"] == "metadata_updated"
     })
@@ -1058,7 +1133,10 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         async move {
             let mut rows = store
                 .conn
-                .query("SELECT metadata_json FROM threads WHERE thread_id = ?1", libsql::params![tid])
+                .query(
+                    "SELECT metadata_json FROM threads WHERE thread_id = ?1",
+                    libsql::params![tid],
+                )
                 .await
                 .unwrap();
             let row = rows.next().await.unwrap().unwrap();
@@ -1077,10 +1155,21 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "meta-by-id", "thread.metadata.set", &by_id_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "meta-by-id",
+            "thread.metadata.set",
+            &by_id_params,
+        ),
     )
     .await;
-    assert!(by_id_resp.error.is_none(), "by_id failed: {:?}", by_id_resp.error);
+    assert!(
+        by_id_resp.error.is_none(),
+        "by_id failed: {:?}",
+        by_id_resp.error
+    );
     let ev_by_id = read_events_until(&mut sub_stream, 1, |v| {
         v["event"] == "live.thread" && v["data"]["action"] == "metadata_updated"
     })
@@ -1102,10 +1191,21 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "meta-wrong-id", "thread.metadata.set", &wrong_id_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "meta-wrong-id",
+            "thread.metadata.set",
+            &wrong_id_params,
+        ),
     )
     .await;
-    assert!(wrong_id_resp.error.is_some(), "threadId must not fall back to name: {:?}", wrong_id_resp);
+    assert!(
+        wrong_id_resp.error.is_some(),
+        "threadId must not fall back to name: {:?}",
+        wrong_id_resp
+    );
 
     // 4. Conflicting `threadId` + `name` MUST be refused.
     let conflict_params = json!({ "threadId": "th_collide", "name": "th_collide", "metadata": { "tag": "conflict" } });
@@ -1114,10 +1214,21 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "meta-conflict", "thread.metadata.set", &conflict_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "meta-conflict",
+            "thread.metadata.set",
+            &conflict_params,
+        ),
     )
     .await;
-    assert!(conflict_resp.error.is_some(), "conflicting threadId + name must be refused: {:?}", conflict_resp);
+    assert!(
+        conflict_resp.error.is_some(),
+        "conflicting threadId + name must be refused: {:?}",
+        conflict_resp
+    );
 
     // 5. Untyped `id: "th_collide"` MUST be refused as ambiguous.
     let ambig_params = json!({ "id": "th_collide", "metadata": { "tag": "ambig" } });
@@ -1126,10 +1237,21 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         &token,
         Some(local_operator_ipc_caller()),
         "live.command",
-        sign_live_command(&op_key, &att, boot_id, "meta-ambig", "thread.metadata.set", &ambig_params),
+        sign_live_command(
+            &op_key,
+            &att,
+            boot_id,
+            "meta-ambig",
+            "thread.metadata.set",
+            &ambig_params,
+        ),
     )
     .await;
-    assert!(ambig_resp.error.is_some(), "ambiguous untyped id must be refused: {:?}", ambig_resp);
+    assert!(
+        ambig_resp.error.is_some(),
+        "ambiguous untyped id must be refused: {:?}",
+        ambig_resp
+    );
 
     // 6. Reading by explicit `threadId` MUST return Thread A (`by-id`) even when Thread B has `name == A.id`.
     let op = operator_caller();
@@ -1144,8 +1266,15 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(get_by_id.error.is_none(), "explicit threadId read failed: {:?}", get_by_id.error);
-    assert_eq!(get_by_id.result.unwrap()["metadata"], json!({ "tag": "by-id" }));
+    assert!(
+        get_by_id.error.is_none(),
+        "explicit threadId read failed: {:?}",
+        get_by_id.error
+    );
+    assert_eq!(
+        get_by_id.result.unwrap()["metadata"],
+        json!({ "tag": "by-id" })
+    );
 
     // 7. Reading by explicit `name` MUST return Thread B (`by-name`).
     let get_by_name = route_request(
@@ -1159,8 +1288,15 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(get_by_name.error.is_none(), "explicit name read failed: {:?}", get_by_name.error);
-    assert_eq!(get_by_name.result.unwrap()["metadata"], json!({ "tag": "by-name" }));
+    assert!(
+        get_by_name.error.is_none(),
+        "explicit name read failed: {:?}",
+        get_by_name.error
+    );
+    assert_eq!(
+        get_by_name.result.unwrap()["metadata"],
+        json!({ "tag": "by-name" })
+    );
 
     // 8. Reading with `threadId: "alpha"` (a name, not an id) MUST NOT fall back to name.
     let get_wrong_id = route_request(
@@ -1174,7 +1310,11 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(get_wrong_id.error.is_some(), "threadId read must not fall back to name: {:?}", get_wrong_id);
+    assert!(
+        get_wrong_id.error.is_some(),
+        "threadId read must not fall back to name: {:?}",
+        get_wrong_id
+    );
 
     // 9. Reading with both `threadId` and `name`, or untyped colliding `id`, MUST be refused.
     let get_both = route_request(
@@ -1188,7 +1328,11 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(get_both.error.is_some(), "multiple selectors on read must be refused: {:?}", get_both);
+    assert!(
+        get_both.error.is_some(),
+        "multiple selectors on read must be refused: {:?}",
+        get_both
+    );
 
     let get_ambig = route_request(
         &state,
@@ -1201,7 +1345,11 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(get_ambig.error.is_some(), "ambiguous untyped id read must be refused: {:?}", get_ambig);
+    assert!(
+        get_ambig.error.is_some(),
+        "ambiguous untyped id read must be refused: {:?}",
+        get_ambig
+    );
 
     // 10. `channels.list` MUST still surface Thread A's metadata despite B.name == A.id.
     let listed = route_request(
@@ -1215,10 +1363,23 @@ async fn thread_metadata_set_keeps_selector_kind_and_refuses_ambiguous_collision
         },
     )
     .await;
-    assert!(listed.error.is_none(), "channels.list failed: {:?}", listed.error);
-    let threads = listed.result.unwrap()["threads"].as_array().cloned().unwrap();
-    let th_a = threads.iter().find(|t| t["threadId"] == "th_collide").expect("Thread A listed");
-    let th_b = threads.iter().find(|t| t["threadId"] == "th_other").expect("Thread B listed");
+    assert!(
+        listed.error.is_none(),
+        "channels.list failed: {:?}",
+        listed.error
+    );
+    let threads = listed.result.unwrap()["threads"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    let th_a = threads
+        .iter()
+        .find(|t| t["threadId"] == "th_collide")
+        .expect("Thread A listed");
+    let th_b = threads
+        .iter()
+        .find(|t| t["threadId"] == "th_other")
+        .expect("Thread B listed");
     assert_eq!(th_a["metadata"], json!({ "tag": "by-id" }));
     assert_eq!(th_b["metadata"], json!({ "tag": "by-name" }));
 }

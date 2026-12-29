@@ -283,10 +283,7 @@ async fn live_start_is_idempotent_but_still_ensures_daemon() {
 
     start_with(&backend).await.unwrap();
 
-    assert_eq!(
-        backend.operations(),
-        ["resolve", "ensure_daemon", "status"]
-    );
+    assert_eq!(backend.operations(), ["resolve", "ensure_daemon", "status"]);
 }
 
 #[tokio::test]
@@ -341,10 +338,7 @@ async fn restart_requires_force_before_signalling_a_degraded_discovery_pid() {
     let error = restart_with(&backend, false).await.unwrap_err();
 
     assert!(error.message().contains("--force"));
-    assert_eq!(
-        backend.operations(),
-        ["resolve", "ensure_daemon", "status"]
-    );
+    assert_eq!(backend.operations(), ["resolve", "ensure_daemon", "status"]);
 }
 
 #[tokio::test]
@@ -565,10 +559,7 @@ fn persist_allow_talk_links_updates_nexus_toml_without_clobbering_existing_setti
     let parsed: toml::Table = updated.parse().unwrap();
     assert_eq!(parsed["drain_limit"].as_integer(), Some(77));
     assert_eq!(parsed["reap_interval"].as_str(), Some("weekly"));
-    assert_eq!(
-        parsed["peer"]["allow_talk_links"].as_bool(),
-        Some(true)
-    );
+    assert_eq!(parsed["peer"]["allow_talk_links"].as_bool(), Some(true));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -944,8 +935,9 @@ fn windows_gateway_cmd_shim_unwraps_directly_to_node_exe() {
     )
     .unwrap();
 
-    let resolved = resolve_gateway_installation(None, Some(npm_dir.as_os_str().to_os_string()), true)
-        .expect("must unwrap nexus-gateway.cmd directly to node.exe");
+    let resolved =
+        resolve_gateway_installation(None, Some(npm_dir.as_os_str().to_os_string()), true)
+            .expect("must unwrap nexus-gateway.cmd directly to node.exe");
     assert_eq!(
         fs::canonicalize(&resolved.executable).unwrap(),
         fs::canonicalize(&node_exe).unwrap()
@@ -970,8 +962,8 @@ fn bundled_node_near_exe_is_resolved_for_standalone_windows_bundles() {
     // 1. `<runtime>/node/node.exe` when no sibling `bin/node.exe` exists.
     let nested_node = node_dir.join("node.exe");
     fs::write(&nested_node, b"MZnode").unwrap();
-    let found_nested = resolve_bundled_node_near_exe(Some(&nexus_exe), true)
-        .expect("must find ../node/node.exe");
+    let found_nested =
+        resolve_bundled_node_near_exe(Some(&nexus_exe), true).expect("must find ../node/node.exe");
     assert!(found_nested.ends_with(Path::new("node").join("node.exe")));
 
     // 2. Sibling `<runtime>/bin/node.exe` takes precedence over `../node/node.exe`.

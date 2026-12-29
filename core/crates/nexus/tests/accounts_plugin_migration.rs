@@ -148,8 +148,7 @@ fn package_accounts_plugin(root: &Path, bin_src: &Path, template_src: &Path) -> 
         fs::set_permissions(&bin_dst, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let digest = hex::encode(Sha256::digest(fs::read(&bin_dst).unwrap()));
-    let mut manifest: Value =
-        serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
     manifest["files"]["bin/nexus-accounts"] = json!(digest);
     fs::write(
         pkg.join(PLUGIN_MANIFEST_FILENAME),
@@ -398,7 +397,9 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
     // Verify legacy registry archived & Days14 retention registered
     assert!(
         !legacy_sqlite_path.exists()
-            && legacy_acc_dir.join("registry.sqlite3.migrated.bak").is_file()
+            && legacy_acc_dir
+                .join("registry.sqlite3.migrated.bak")
+                .is_file()
     );
     {
         let reg = state.retention_registry.read().unwrap();
@@ -474,7 +475,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
     .await;
     assert!(ref_read.error.is_none(), "{:?}", ref_read.error);
     // 4 adopted host defaults + 1 migrated isolated work Antigravity = 5 accounts!
-    assert_eq!(ref_read.result.unwrap()["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        ref_read.result.unwrap()["rows"].as_array().unwrap().len(),
+        5
+    );
 
     let cred_steal = daemon_ipc::handle_request(
         &state,
@@ -530,7 +534,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         }))
         .await
         .unwrap();
-    assert_eq!(agy_launch.credential_scope_id.as_deref(), Some("acc_work_agy"));
+    assert_eq!(
+        agy_launch.credential_scope_id.as_deref(),
+        Some("acc_work_agy")
+    );
     assert!(!agy_launch.env_overrides.contains_key("HOME"));
     let agy_shim = PathBuf::from(agy_launch.env_overrides.get("XDG_CONFIG_HOME").unwrap());
     assert!(agy_shim.join("antigravity/credential-user-scope").is_file());
@@ -545,7 +552,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         .await
         .unwrap();
     assert_eq!(cleaned_cnt, 1);
-    assert!(!agy_shim.exists(), "ephemeral shim MUST be swept on session stop");
+    assert!(
+        !agy_shim.exists(),
+        "ephemeral shim MUST be swept on session stop"
+    );
 
     // 3) Proxy-routed `session.credentials` gives placeholder ONLY, while `proxy.request` injects real secret!
     let codex_proxy_launch = state
@@ -560,7 +570,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         }))
         .await
         .unwrap();
-    let placeholder = codex_proxy_launch.env_overrides.get("OPENAI_API_KEY").unwrap();
+    let placeholder = codex_proxy_launch
+        .env_overrides
+        .get("OPENAI_API_KEY")
+        .unwrap();
     assert!(placeholder.starts_with("nx_proxy_placeholder_"));
     assert!(!placeholder.contains(secret_codex));
 
@@ -579,7 +592,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         Some(format!("Bearer {secret_codex}").as_str())
     );
     assert_eq!(
-        codex_req.headers.get("ChatGPT-Account-ID").map(String::as_str),
+        codex_req
+            .headers
+            .get("ChatGPT-Account-ID")
+            .map(String::as_str),
         Some("acct_codex_host")
     );
 
@@ -695,7 +711,11 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         ),
     )
     .await;
-    assert!(unsub.error.is_none(), "bus.unsubscribe failed: {:?}", unsub.error);
+    assert!(
+        unsub.error.is_none(),
+        "bus.unsubscribe failed: {:?}",
+        unsub.error
+    );
     assert_eq!(unsub.result.unwrap()["unsubscribed"], json!(true));
 
     // 7) Hot disable -> Plain Nexus fallback + tables preserved on re-enable
@@ -758,7 +778,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         .await
         .unwrap();
     assert_eq!(
-        after_reenable.headers.get("Authorization").map(String::as_str),
+        after_reenable
+            .headers
+            .get("Authorization")
+            .map(String::as_str),
         Some(format!("Bearer {secret_agy_host}").as_str())
     );
 
@@ -903,7 +926,11 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
     };
 
     for (label, req_params, req_caller) in [
-        ("caller: None without pluginToken", eval_params.clone(), None),
+        (
+            "caller: None without pluginToken",
+            eval_params.clone(),
+            None,
+        ),
         (
             "caller: None with non-proxy.routing pluginToken",
             json!({
@@ -914,9 +941,21 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
             }),
             None,
         ),
-        ("normal local agent", eval_params.clone(), Some(normal_agent_caller)),
-        ("local Tier::Admin agent", eval_params.clone(), Some(admin_agent_caller)),
-        ("spoofed local Tier::System", eval_params.clone(), Some(spoofed_system_caller)),
+        (
+            "normal local agent",
+            eval_params.clone(),
+            Some(normal_agent_caller),
+        ),
+        (
+            "local Tier::Admin agent",
+            eval_params.clone(),
+            Some(admin_agent_caller),
+        ),
+        (
+            "spoofed local Tier::System",
+            eval_params.clone(),
+            Some(spoofed_system_caller),
+        ),
     ] {
         let denied = daemon_ipc::handle_request(
             &state,
@@ -942,7 +981,10 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         ),
     )
     .await;
-    assert!(op_ok.error.is_none(), "strict local operator should be allowed: {op_ok:?}");
+    assert!(
+        op_ok.error.is_none(),
+        "strict local operator should be allowed: {op_ok:?}"
+    );
 
     // Re-enable `proxymock` (declares `proxy.routing` capability) to obtain a live proxy pluginToken
     // for the real `nexus-proxy` HTTP header-swap E2E test over live Unix daemon IPC!
@@ -956,14 +998,17 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         ),
     )
     .await;
-    assert!(reen_proxy.error.is_none(), "re-enable proxymock failed: {:?}", reen_proxy.error);
+    assert!(
+        reen_proxy.error.is_none(),
+        "re-enable proxymock failed: {:?}",
+        reen_proxy.error
+    );
     let proxy_tok_e2e = state
         .plugin_manager
         .db_token_for("proxymock")
         .expect("proxymock live db token");
 
-    let proxy_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../nexus-proxy");
+    let proxy_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../nexus-proxy");
     let proxy_repo = fs::canonicalize(&proxy_repo).unwrap_or(proxy_repo);
     let node_bin = std::env::var_os("NEXUS_NODE_BIN")
         .map(PathBuf::from)
@@ -1033,7 +1078,9 @@ await new Promise(r => model.close(r));
 await new Promise(r => up.close(r));
 "#,
             model_http = proxy_repo.join("src/model-http.mjs").to_string_lossy(),
-            plugin_db = proxy_repo.join("src/plugin-db-client.mjs").to_string_lossy(),
+            plugin_db = proxy_repo
+                .join("src/plugin-db-client.mjs")
+                .to_string_lossy(),
             nexus_home = nexus_home.to_string_lossy(),
             proxy_tok_e2e = proxy_tok_e2e,
             secret_claude = secret_claude,
@@ -1083,8 +1130,7 @@ fn package_identities_plugin(root: &Path, bin_src: &Path, template_src: &Path) -
         fs::set_permissions(&bin_dst, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let digest = hex::encode(Sha256::digest(fs::read(&bin_dst).unwrap()));
-    let mut manifest: Value =
-        serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
     manifest["files"]["bin/nexus-identities"] = json!(digest);
     fs::write(
         pkg.join(PLUGIN_MANIFEST_FILENAME),
@@ -1146,12 +1192,26 @@ async fn first_boot_transition_gates_launch_and_identities_until_migration_compl
     let nexus_bin = PathBuf::from("nexus");
     let acc_pkg = package_accounts_plugin(tmp.path(), &accounts_bin, &acc_tpl);
     let id_pkg = package_identities_plugin(tmp.path(), &identities_bin, &id_tpl);
-    add_plugin(&nexus_home, acc_pkg.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
-    add_plugin(&nexus_home, id_pkg.to_str().unwrap(), None, true, true, &nexus_bin)
-        .await
-        .unwrap();
+    add_plugin(
+        &nexus_home,
+        acc_pkg.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
+    add_plugin(
+        &nexus_home,
+        id_pkg.to_str().unwrap(),
+        None,
+        true,
+        true,
+        &nexus_bin,
+    )
+    .await
+    .unwrap();
     {
         let reg_path = nexus_home.join("plugins/registry.json");
         let mut reg_json: Value = serde_json::from_slice(&fs::read(&reg_path).unwrap()).unwrap();
@@ -1193,7 +1253,16 @@ async fn first_boot_transition_gates_launch_and_identities_until_migration_compl
         )
         .await
         .unwrap();
-    assert_eq!(pre_tbl.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+    assert_eq!(
+        pre_tbl
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap(),
+        0
+    );
     drop(pre_tbl);
 
     // Grant `inbox__*` to `agt_alpha` so MCP Hub listing verifies identities migration too.
@@ -1245,7 +1314,9 @@ async fn first_boot_transition_gates_launch_and_identities_until_migration_compl
 
     let rt_mcp = state.plugin_runtime.clone();
     let mcp_task = tokio::spawn(async move {
-        rt_mcp.list_granted_mcp_tools(Some("agt_alpha"), false).await
+        rt_mcp
+            .list_granted_mcp_tools(Some("agt_alpha"), false)
+            .await
     });
 
     // Give tasks a window to hit the barrier — launch MUST stay held (neither failing with
@@ -1260,7 +1331,9 @@ async fn first_boot_transition_gates_launch_and_identities_until_migration_compl
     let post_rep = state.plugin_manager.boot_reconcile().await.unwrap();
     state.plugin_manager.mark_boot_migrations_settled();
     assert!(post_rep.migrated_plugins.contains(&"accounts".to_string()));
-    assert!(post_rep.migrated_plugins.contains(&"identities".to_string()));
+    assert!(post_rep
+        .migrated_plugins
+        .contains(&"identities".to_string()));
 
     // Verify `accounts_bindings` NOW exists in `nexus.db`!
     let mut post_tbl = store
@@ -1271,7 +1344,16 @@ async fn first_boot_transition_gates_launch_and_identities_until_migration_compl
         )
         .await
         .unwrap();
-    assert_eq!(post_tbl.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    assert_eq!(
+        post_tbl
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap(),
+        1
+    );
     drop(post_tbl);
 
     // All three concurrent waiters MUST unblock cleanly and succeed with migrated plugin state!

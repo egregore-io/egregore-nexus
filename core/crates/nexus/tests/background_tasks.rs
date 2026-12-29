@@ -18,9 +18,7 @@ use nexus_contracts::{
     RemoveResponse, RpcError, RuntimeSubagentKind, RuntimeSubagentSummary, SessionId, SpawnRequest,
     SpawnResponse, Tier,
 };
-use nexus_store::repos::{
-    AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
-};
+use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
 use nexus_store::Store;
 use serde_json::{json, Value};
 

@@ -25,12 +25,12 @@ use nexus_contracts::enums::{Kind, Locality, Presence, Tier};
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort, PortResult};
-use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
 use nexus_contracts::register::{
     HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary, RegisterRequest,
     RegisterResponse, RenameRequest, RenameResponse, StatusRequest, StatusResponse, StatusState,
     Whoami,
 };
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind};
 use nexus_store::repos::agent_runtimes::{
     RuntimeActivationCommitState, RuntimeActivationFailure, SelectedRuntimeActivation,
     SelectedRuntimeResidueCleanup,
@@ -1362,7 +1362,9 @@ impl Identity {
         if let Some(session_id) = session_id.as_ref() {
             let _publish_guard = sync_handle.state().publish_lock.lock().await;
             if sync_handle.state().version.load(Ordering::SeqCst) == committed_version {
-                if let Ok(Some(current_agent)) = Agents::new(&self.store).find_by_id(&agent_id.0).await {
+                if let Ok(Some(current_agent)) =
+                    Agents::new(&self.store).find_by_id(&agent_id.0).await
+                {
                     self.events
                         .emit(WsEvent::AgentSpawned {
                             session_id: SessionId(session_id.0.clone()),

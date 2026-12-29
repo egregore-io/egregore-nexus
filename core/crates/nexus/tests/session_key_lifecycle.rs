@@ -362,7 +362,11 @@ fn identity_audit(
             params: json!({ "limit": 100 }),
         },
     );
-    assert!(resp.error.is_none(), "identity_audit failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "identity_audit failed: {:?}",
+        resp.error
+    );
     resp.result.unwrap()
 }
 
@@ -428,7 +432,10 @@ fn real_nexus_binary_session_key_lifecycle_adopt_enforce_and_revoke() {
     let keys_dir = env.nexus_home.join("run").join("session-keys");
     let agy_key_path = keys_dir.join(format!("{agy_sid}.key"));
     let codex_key_path = keys_dir.join(format!("{codex_sid}.key"));
-    assert!(agy_key_path.is_file(), "agy key file missing: {agy_key_path:?}");
+    assert!(
+        agy_key_path.is_file(),
+        "agy key file missing: {agy_key_path:?}"
+    );
     assert!(
         codex_key_path.is_file(),
         "codex key file missing: {codex_key_path:?}"
@@ -542,8 +549,11 @@ fn real_nexus_binary_session_key_lifecycle_adopt_enforce_and_revoke() {
     //    - Orphan key file is swept cleanly on boot.
     //    - All 4 policy switches default to false.
     let orphan_path = keys_dir.join("s_dead_orphan_t1241.key");
-    fs::write(&orphan_path, "0000000000000000000000000000000000000000000000000000000000000000")
-        .unwrap();
+    fs::write(
+        &orphan_path,
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    )
+    .unwrap();
     env.stop_latest_daemon();
 
     start_scratch_daemon_with_env(&mut env, "daemon2.log", &[]);
@@ -562,9 +572,7 @@ fn real_nexus_binary_session_key_lifecycle_adopt_enforce_and_revoke() {
 
     let adopt_deadline = Instant::now() + Duration::from_secs(15);
     let mut audit2 = identity_audit(&env, &rt);
-    while Instant::now() < adopt_deadline
-        && audit2["activeSessionKeys"].as_u64().unwrap_or(0) < 1
-    {
+    while Instant::now() < adopt_deadline && audit2["activeSessionKeys"].as_u64().unwrap_or(0) < 1 {
         std::thread::sleep(Duration::from_millis(150));
         audit2 = identity_audit(&env, &rt);
     }

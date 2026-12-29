@@ -80,7 +80,15 @@ pub async fn resume(store: &StoreClient, read: &ReadClient, a: ResumeArgs, json:
         None => None,
     };
     render::finish_with(
-        resume_target(store, read, &a.target, launch_config, a.stop_conflicting, json).await,
+        resume_target(
+            store,
+            read,
+            &a.target,
+            launch_config,
+            a.stop_conflicting,
+            json,
+        )
+        .await,
         json,
         render_resume,
     )
@@ -230,8 +238,10 @@ async fn resume_target(
             let Some(conflict) = conflict else {
                 return Err(err);
             };
-            let should_stop =
-                stop_conflicting || (!json && io::stdin().is_terminal() && confirm_stop_held_conversation(&conflict));
+            let should_stop = stop_conflicting
+                || (!json
+                    && io::stdin().is_terminal()
+                    && confirm_stop_held_conversation(&conflict));
             if !should_stop {
                 return Err(ContractError {
                     code: codes::CONFLICT,
@@ -278,7 +288,10 @@ async fn resume_target(
 pub fn render_resume(resp: &ResumeResponse) -> String {
     let mut lines = Vec::new();
     if let Some(acct) = &resp.auto_linked_account {
-        lines.push(format!("linked {} to account {} automatically", resp.name, acct));
+        lines.push(format!(
+            "linked {} to account {} automatically",
+            resp.name, acct
+        ));
     }
     if let Some(ext_id) = &resp.stopped_conflicting_session {
         lines.push(format!("stopped conflicting background copy ({ext_id})"));

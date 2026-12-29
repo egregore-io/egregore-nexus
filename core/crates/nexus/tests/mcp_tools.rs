@@ -227,7 +227,11 @@ async fn dispatch_unknown_tool_returns_not_found_error() {
 #[tokio::test]
 async fn dispatch_members_end_to_end() {
     let state = state().await;
-    let sender_agent = state.identity.register(reg("alpha", "alpha")).await.unwrap();
+    let sender_agent = state
+        .identity
+        .register(reg("alpha", "alpha"))
+        .await
+        .unwrap();
     state.identity.register(reg("ben", "ben")).await.unwrap();
     let read = read_client(state.store.clone(), "alpha", sender_agent.session_id.0);
 
@@ -243,7 +247,11 @@ async fn dispatch_members_end_to_end() {
 #[tokio::test]
 async fn dispatch_threads_end_to_end() {
     let state = state().await;
-    let sender_agent = state.identity.register(reg("alpha", "alpha")).await.unwrap();
+    let sender_agent = state
+        .identity
+        .register(reg("alpha", "alpha"))
+        .await
+        .unwrap();
     let caller = state.identity.resolve("egregore", "alpha").await.unwrap();
     state
         .bus
@@ -271,7 +279,11 @@ async fn dispatch_threads_end_to_end() {
 async fn dispatch_read_returns_full_message_by_id() {
     let state = state().await;
     let ben = state.identity.register(reg("ben", "ck_ben")).await.unwrap();
-    state.identity.register(reg("alpha", "ck_alpha")).await.unwrap();
+    state
+        .identity
+        .register(reg("alpha", "ck_alpha"))
+        .await
+        .unwrap();
     let caller = state.identity.resolve("egregore", "ben").await.unwrap();
     let ack = state
         .bus

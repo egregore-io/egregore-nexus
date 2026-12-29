@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::daemon::lifecycle;
 #[cfg(target_os = "macos")]
 use crate::gateway_service;
-use crate::daemon::lifecycle;
 
 pub const SYSTEMD_SERVICE: &str = "nexus-pact-memory-mcp.service";
 pub const LAUNCHD_LABEL: &str = "io.egregore.nexus.pact-memory-mcp";
@@ -37,9 +37,7 @@ impl PactMemoryServiceSpec {
         let exe = self.executable.to_string_lossy();
         let home = self.home.to_string_lossy();
         if exe.trim().is_empty() || home.trim().is_empty() {
-            return Err(
-                "PACT memory service executable and nexus_home must be non-empty".into(),
-            );
+            return Err("PACT memory service executable and nexus_home must be non-empty".into());
         }
         if [exe.as_ref(), home.as_ref(), self.path.as_str()]
             .iter()
@@ -113,7 +111,8 @@ pub fn resolve_binary(nexus_binary: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    let local_bin = PathBuf::from(nexus_common::config::expand_tilde("~/.local/bin")).join(bin_name);
+    let local_bin =
+        PathBuf::from(nexus_common::config::expand_tilde("~/.local/bin")).join(bin_name);
     if local_bin.is_file() {
         return Some(local_bin);
     }
@@ -183,10 +182,11 @@ pub fn retire_for_home(home: &Path) -> Result<bool, String> {
         // systemd error (other than "not loaded"), propagate so callers roll back instead of
         // risking two live memory providers.
         if let Err(stop_err) = run_cmd("systemctl", &["--user", "stop", SYSTEMD_SERVICE]) {
-            let active_now = run_cmd("systemctl", &["--user", "is-active", SYSTEMD_SERVICE]).is_ok();
+            let active_now =
+                run_cmd("systemctl", &["--user", "is-active", SYSTEMD_SERVICE]).is_ok();
             let lower = stop_err.to_ascii_lowercase();
-            let benign_not_loaded =
-                !active_now && (lower.contains("not loaded") || lower.contains("could not be found"));
+            let benign_not_loaded = !active_now
+                && (lower.contains("not loaded") || lower.contains("could not be found"));
             if !benign_not_loaded {
                 return Err(format!("failed stopping {SYSTEMD_SERVICE}: {stop_err}"));
             }
@@ -394,11 +394,17 @@ fn replace_definition(dest: &Path, content: &[u8]) -> Result<(), String> {
         .and_then(|_| file.set_permissions(fs::Permissions::from_mode(0o644)))
     {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("failed writing service file {}: {err}", tmp.display()));
+        return Err(format!(
+            "failed writing service file {}: {err}",
+            tmp.display()
+        ));
     }
     if let Err(err) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("failed replacing service definition {}: {err}", dest.display()));
+        return Err(format!(
+            "failed replacing service definition {}: {err}",
+            dest.display()
+        ));
     }
     Ok(())
 }

@@ -45,7 +45,10 @@ fn opencode_headed_hook_capabilities_are_honest_and_standard_acp_only() {
             }
             other => panic!("expected Unavailable for OpenCode headed {event}, got {other:?}"),
         }
-        assert_eq!(caps.acp_mapping_for(HookKind::Request, event), expected_mapping);
+        assert_eq!(
+            caps.acp_mapping_for(HookKind::Request, event),
+            expected_mapping
+        );
     }
 
     assert_eq!(

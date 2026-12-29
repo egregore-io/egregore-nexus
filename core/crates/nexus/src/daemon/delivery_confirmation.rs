@@ -133,10 +133,13 @@ pub fn decide_delivery_confirmation(
         }
         return None;
     }
-    input.transcript_seen.clone().map(|pos| DeliveryConfirmation {
-        confirmed_by: DeliveryConfirmationSource::Transcript,
-        native_position: pos,
-    })
+    input
+        .transcript_seen
+        .clone()
+        .map(|pos| DeliveryConfirmation {
+            confirmed_by: DeliveryConfirmationSource::Transcript,
+            native_position: pos,
+        })
 }
 
 /// Canonical normalized order key produced by the harness ordering provider hierarchy (`T-1803`).
@@ -637,8 +640,8 @@ struct TranscriptLineCountCacheEntry {
 
 mod correlation;
 mod typed;
-pub(crate) use typed::{SharedTracker, TypedInputs};
 pub(crate) use correlation::Correlation;
+pub(crate) use typed::{SharedTracker, TypedInputs};
 
 /// Shared daemon-owned tracker for per-session proxy routing, compaction-safe proxy position
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
@@ -751,7 +754,8 @@ impl DeliveryConfirmationTracker {
                     (Some(_), None) => raw,
                 };
                 state.last_raw_index = Some(raw);
-                state.high_water_index = Some(state.high_water_index.map_or(next, |hw| hw.max(next)));
+                state.high_water_index =
+                    Some(state.high_water_index.map_or(next, |hw| hw.max(next)));
                 next
             }
             None => {
@@ -768,7 +772,9 @@ impl DeliveryConfirmationTracker {
             if state.assigned_by_client_id.len() >= MAX_CONFIRMED_DEDUPE {
                 state.assigned_by_client_id.clear();
             }
-            state.assigned_by_client_id.insert(id.to_string(), pos.clone());
+            state
+                .assigned_by_client_id
+                .insert(id.to_string(), pos.clone());
         }
         pos
     }
@@ -819,7 +825,9 @@ impl DeliveryConfirmationTracker {
                 entry.byte_offset <= len
                     && match (entry.identity, identity) {
                         (Some(a), Some(b)) => a == b,
-                        (None, None) => !entry.head_sample.is_empty() && entry.head_sample == head_sample,
+                        (None, None) => {
+                            !entry.head_sample.is_empty() && entry.head_sample == head_sample
+                        }
                         _ => false,
                     }
             });
@@ -1233,7 +1241,10 @@ impl DeliveryConfirmationTracker {
 
 /// Normalize prompt text for exact/substring delivery matching across harnesses.
 pub fn normalize_match_text(raw: &str) -> String {
-    raw.replace("\r\n", "\n").replace('\r', "\n").trim().to_string()
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
 }
 
 /// Best-effort fallback when `set_session_proxy_routed` was not recorded yet (e.g. a session
@@ -1287,9 +1298,7 @@ fn newest_jsonl_under(root: &Path, max_depth: usize) -> Option<PathBuf> {
             }
             if meta.is_dir() && depth < max_depth {
                 stack.push((path, depth + 1));
-            } else if meta.is_file()
-                && path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-            {
+            } else if meta.is_file() && path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                 if let Ok(mtime) = meta.modified() {
                     if best.as_ref().is_none_or(|(b, _)| mtime > *b) {
                         best = Some((mtime, path));
@@ -1441,7 +1450,8 @@ fn read_bounded_from_offset_with_line_offset(
     if skipped_partial {
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let text_start = start + pos as u64 + 1;
-            let skipped_lines = count_newlines_in_file_range(&mut file, after_byte_offset, text_start)?;
+            let skipped_lines =
+                count_newlines_in_file_range(&mut file, after_byte_offset, text_start)?;
             let text = String::from_utf8_lossy(&buf[pos + 1..]).into_owned();
             return Some((text, skipped_lines));
         }
@@ -1480,7 +1490,11 @@ pub fn find_user_message_in_transcript_json_after(
         return None;
     }
     let (tail, skipped_lines) = if after_byte_offset > 0 {
-        read_bounded_from_offset_with_line_offset(path, after_byte_offset, MAX_TRANSCRIPT_TAIL_BYTES)?
+        read_bounded_from_offset_with_line_offset(
+            path,
+            after_byte_offset,
+            MAX_TRANSCRIPT_TAIL_BYTES,
+        )?
     } else {
         read_bounded_tail_with_line_offset(path, MAX_TRANSCRIPT_TAIL_BYTES, true)?
     };
@@ -1491,7 +1505,10 @@ pub fn find_user_message_in_transcript_json_after(
     }
 
     // Handle single-document JSON array transcripts (e.g. OpenCode/Hermes/pi JSON exports).
-    if after_byte_offset == 0 && skipped_lines == 0 && (trimmed.starts_with('[') || trimmed.starts_with("{\"messages\"")) {
+    if after_byte_offset == 0
+        && skipped_lines == 0
+        && (trimmed.starts_with('[') || trimmed.starts_with("{\"messages\""))
+    {
         if let Ok(doc) = serde_json::from_str::<Value>(trimmed) {
             let items = doc
                 .as_array()
@@ -1499,13 +1516,9 @@ pub fn find_user_message_in_transcript_json_after(
             if let Some(arr) = items {
                 let mut found: Option<NativeDeliveryPosition> = None;
                 for (idx, item) in arr.iter().enumerate() {
-                    if let Some(pos) = match_user_row_value(
-                        harness,
-                        item,
-                        idx as u64,
-                        &clean_needle,
-                        min_ts_ms,
-                    ) {
+                    if let Some(pos) =
+                        match_user_row_value(harness, item, idx as u64, &clean_needle, min_ts_ms)
+                    {
                         found = Some(pos);
                     }
                 }
@@ -1648,7 +1661,11 @@ fn parse_timestamp_ms(value: Option<&Value>) -> Option<i64> {
 fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     // Expected: YYYY-MM-DDTHH:MM:SS(.frac)?(Z|+HH:MM|-HH:MM)
     let bytes = raw.as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b' ') {
+    if bytes.len() < 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b' ')
+    {
         return None;
     }
     let year: i64 = raw.get(0..4)?.parse().ok()?;
@@ -1668,10 +1685,7 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     let mut rest = raw.get(19..)?;
     let mut ms: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let frac_len = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
         if frac_len == 0 {
             return None;
         }
@@ -1685,7 +1699,10 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
     }
     let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
         0
-    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':' {
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
         let sign = if rest.starts_with('+') { 1 } else { -1 };
         let th: i64 = rest[1..3].parse().ok()?;
         let tm: i64 = rest[4..6].parse().ok()?;

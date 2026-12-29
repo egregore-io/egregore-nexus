@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 
 use nexus_harness_core::{
     native_harness_program, resolve_executable_in_context_with_roots,
-    resolve_explicit_override_in_context, HostUserRoots, NativeProcessPlatform,
-    CODEX_BIN_ENV_VARS,
+    resolve_explicit_override_in_context, HostUserRoots, NativeProcessPlatform, CODEX_BIN_ENV_VARS,
 };
 
 /// Return the relative `@openai/codex` native Windows binary subpaths for a target architecture
@@ -28,7 +27,10 @@ pub fn windows_codex_package_subpaths(target_arch: &str) -> [PathBuf; 2] {
     } else {
         ("codex-win32-x64", "x86_64-pc-windows-msvc")
     };
-    let relative = Path::new("vendor").join(triple).join("bin").join("codex.exe");
+    let relative = Path::new("vendor")
+        .join(triple)
+        .join("bin")
+        .join("codex.exe");
     [
         Path::new("node_modules")
             .join("@openai")
@@ -87,8 +89,7 @@ pub fn resolve_codex_executable_in_context_with_roots(
         return Ok(requested.to_string());
     }
 
-    if let Some(explicit) =
-        resolve_explicit_override_in_context("Codex", CODEX_BIN_ENV_VARS, env)?
+    if let Some(explicit) = resolve_explicit_override_in_context("Codex", CODEX_BIN_ENV_VARS, env)?
     {
         return Ok(explicit.to_string_lossy().into_owned());
     }
@@ -149,9 +150,8 @@ pub fn resolve_codex_executable_in_context_with_roots(
                 for dir in &path_dirs {
                     package_roots.push(dir.join("node_modules").join("@openai").join("codex"));
                     if let Some(parent) = dir.parent() {
-                        package_roots.push(
-                            parent.join("node_modules").join("@openai").join("codex"),
-                        );
+                        package_roots
+                            .push(parent.join("node_modules").join("@openai").join("codex"));
                     }
                 }
                 if let Some(app_data) = host_roots.app_data.as_ref() {

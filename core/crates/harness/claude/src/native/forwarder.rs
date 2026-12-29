@@ -23,8 +23,8 @@ use serde_json::{json, Value};
 
 use crate::native::bridge::ClaudeNativeBridgePaths;
 use crate::native::codec::{
-    text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
-    text_alias_event, unresolved_text_pairing_event, user_input_event, user_input_event_with_lineage,
+    text_alias_event, text_event_with_item_id, tool_event, tool_observation, turn_boundary_event,
+    unresolved_text_pairing_event, user_input_event, user_input_event_with_lineage,
     ClaudeNativeEvent,
 };
 use crate::native::compaction::{
@@ -294,7 +294,12 @@ impl SessionUserBranchState {
 
     fn observe_root_row(&mut self, row: RootUserBranchRow) {
         if let Some(pid) = row.prompt_id.clone() {
-            Self::insert_bounded(&mut self.by_prompt_id, &mut self.prompt_id_order, pid, row.clone());
+            Self::insert_bounded(
+                &mut self.by_prompt_id,
+                &mut self.prompt_id_order,
+                pid,
+                row.clone(),
+            );
         }
         Self::insert_bounded(
             &mut self.latest_by_parent,
@@ -339,7 +344,11 @@ impl SessionUserBranchState {
         );
     }
 
-    fn resolve_origin_marks(&self, prompt_text: &str, prompt_id: Option<&str>) -> UserInputOriginMarks {
+    fn resolve_origin_marks(
+        &self,
+        prompt_text: &str,
+        prompt_id: Option<&str>,
+    ) -> UserInputOriginMarks {
         if let Some(pid) = prompt_id.map(str::trim).filter(|s| !s.is_empty()) {
             return self
                 .origin_marks_by_prompt_id
@@ -526,7 +535,11 @@ impl UserBranchRegistry {
         self.order.retain(|candidate| candidate != session);
     }
 
-    fn entry_mut(&mut self, session: &SessionId, transcript_path: &Path) -> &mut SessionUserBranchState {
+    fn entry_mut(
+        &mut self,
+        session: &SessionId,
+        transcript_path: &Path,
+    ) -> &mut SessionUserBranchState {
         if !self.sessions.contains_key(session) {
             self.sessions.insert(
                 session.clone(),
@@ -669,12 +682,9 @@ fn apply_adopted_continuation(
 }
 
 fn adopted_record_timestamp_ms(value: &Value) -> Option<u64> {
-    value
-        .get("at")
-        .and_then(Value::as_u64)
-        .or_else(|| {
-            parse_transcript_value(value).and_then(|rec| rec.hook_at_ms.or(rec.timestamp_ms))
-        })
+    value.get("at").and_then(Value::as_u64).or_else(|| {
+        parse_transcript_value(value).and_then(|rec| rec.hook_at_ms.or(rec.timestamp_ms))
+    })
 }
 
 fn detect_adopted_open_turn_before_cursors(
@@ -1760,17 +1770,17 @@ async fn forward_pass(
     } else {
         u64::try_from(transcript_start_cursor.max(0)).unwrap_or(0)
     };
-    let seed_values = if seed_before_offset > 0 && needs_user_branch_seed(&session, &transcript_path)
-    {
-        let tpath_for_seed = transcript_path.clone();
-        tokio::task::spawn_blocking(move || {
-            read_transcript_tail_before(&tpath_for_seed, seed_before_offset)
-        })
-        .await
-        .ok()
-    } else {
-        None
-    };
+    let seed_values =
+        if seed_before_offset > 0 && needs_user_branch_seed(&session, &transcript_path) {
+            let tpath_for_seed = transcript_path.clone();
+            tokio::task::spawn_blocking(move || {
+                read_transcript_tail_before(&tpath_for_seed, seed_before_offset)
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
     observe_user_branch_transcript(
         &session,
         &transcript_path,
@@ -2862,9 +2872,10 @@ fn collect_ordered_message_deltas(
                 finished_ids.push(message_id.clone());
             }
             let first_piece = !piece_text.is_empty()
-                && session_buf.messages.get(&message_id).is_some_and(|msg| {
-                    msg.repeats.is_none() && !msg.gave_text_out
-                });
+                && session_buf
+                    .messages
+                    .get(&message_id)
+                    .is_some_and(|msg| msg.repeats.is_none() && !msg.gave_text_out);
             if first_piece {
                 if let Some(early) = session_buf.take_early_text(&piece_text, now) {
                     aliases.push((early.item_id.clone(), message_id.clone()));
@@ -2922,7 +2933,9 @@ fn collect_ordered_message_deltas(
         for message_id in finished_ids {
             if let Some(msg) = session_buf.messages.remove(&message_id) {
                 if msg.gave_text_out {
-                    session_buf.given_texts.push_back((message_id.clone(), msg.given));
+                    session_buf
+                        .given_texts
+                        .push_back((message_id.clone(), msg.given));
                     while session_buf.given_texts.len() > MAX_FALLBACK_TEXTS_PER_SESSION {
                         session_buf.given_texts.pop_front();
                     }
@@ -3573,8 +3586,7 @@ async fn emit_transcript_record_slice(
             }
             true
         } else {
-            false
-                || Some(text.as_str()) == streamed_text
+            false || Some(text.as_str()) == streamed_text
         };
         let group_timestamp_ms = group.iter().find_map(|(record, _)| record.timestamp_ms);
         if !text.is_empty() && !suppressed {
@@ -3596,7 +3608,14 @@ async fn emit_transcript_record_slice(
                 note_user_branch_response(session);
             }
             publish_tool_observations(session, tool_observations, &admitted_updates);
-            emit_tool_updates(session, events, &admitted_updates, record.timestamp_ms, stats).await;
+            emit_tool_updates(
+                session,
+                events,
+                &admitted_updates,
+                record.timestamp_ms,
+                stats,
+            )
+            .await;
             if let Some(marker) = record.compaction.as_ref() {
                 match marker.phase {
                     CompactionPhase::Boundary => compaction
@@ -3642,7 +3661,10 @@ async fn emit_transcript_record_slice(
         // record with the same model message id later; Stop remains authoritative for streamed
         // completions, while unmatched transcript-only text retains one fallback boundary.
         if !suppressed && (!text.is_empty() || message_id.is_none()) {
-            if let Some(boundary) = group.iter().find_map(|(record, _)| record.boundary.as_ref()) {
+            if let Some(boundary) = group
+                .iter()
+                .find_map(|(record, _)| record.boundary.as_ref())
+            {
                 if let Some(resolved) = resolve_boundary_with_hooks(boundary, None, hooks) {
                     for ready in defer_or_ready_turn_boundary(
                         session,
@@ -3711,7 +3733,8 @@ async fn emit_hook_prefix(
                 continue;
             }
             if let Some(hooks) = hooks {
-                if let Some(matched_cmsg_id) = hooks.accept_input_client_message_id(provenance).await
+                if let Some(matched_cmsg_id) =
+                    hooks.accept_input_client_message_id(provenance).await
                 {
                     if let (Some(cmsg_id), Some(turn_key)) = (
                         matched_cmsg_id.as_deref(),
@@ -3978,7 +4001,12 @@ async fn emit_tool_updates(
     stats: &mut ClaudeForwarderStats,
 ) {
     for update in updates {
-        emit_claude_event(session, events, tool_event(update).with_created_at(created_at_ms)).await;
+        emit_claude_event(
+            session,
+            events,
+            tool_event(update).with_created_at(created_at_ms),
+        )
+        .await;
         stats.tool_call_events += 1;
     }
 }
@@ -4252,7 +4280,9 @@ fn read_child_records(
     let start = u64::try_from(cursor.max(0)).unwrap_or(0);
     file.seek(SeekFrom::Start(start))
         .map_err(|e| NexusError::Internal(format!("seek claude child file: {e}")))?;
-    let prealloc = usize::try_from(max_bytes).unwrap_or(64 * 1024).min(64 * 1024);
+    let prealloc = usize::try_from(max_bytes)
+        .unwrap_or(64 * 1024)
+        .min(64 * 1024);
     let mut buf = Vec::with_capacity(prealloc);
     file.by_ref()
         .take(max_bytes)
@@ -4659,7 +4689,12 @@ fn child_stat_from_metadata(meta: &std::fs::Metadata) -> Option<ChildFileStat> {
     })
 }
 
-fn is_settled_unchanged(entry: &ChildStatEntry, stat: &ChildFileStat, epoch: &str, cursor: i64) -> bool {
+fn is_settled_unchanged(
+    entry: &ChildStatEntry,
+    stat: &ChildFileStat,
+    epoch: &str,
+    cursor: i64,
+) -> bool {
     if entry.epoch != epoch || entry.cursor != cursor || entry.stat != *stat {
         return false;
     }
@@ -4763,7 +4798,9 @@ fn inspect_and_read_child_file_blocking(
                 "source_replaced",
                 json!({ "previous_generation": cursor.generation, "current_generation": current }),
             )),
-            Generation::Ready(_) if consumed && !anchor_intact(&mut file, cursor, Some(&counters))? => {
+            Generation::Ready(_)
+                if consumed && !anchor_intact(&mut file, cursor, Some(&counters))? =>
+            {
                 Some((
                     "source_rewritten",
                     json!({ "anchor_offset": cursor.anchor_offset, "anchor_uuid": cursor.anchor_uuid }),
@@ -5040,10 +5077,16 @@ async fn serve_child_file(
             cursor.halt_reason = reason.to_string();
         }
     }
-    if !cursor.halted && cursor.cursor > 0 && !cursor.generation.is_empty() && read.malformed_at.is_none() {
+    if !cursor.halted
+        && cursor.cursor > 0
+        && !cursor.generation.is_empty()
+        && read.malformed_at.is_none()
+    {
         if let Some(stat) = post_stat {
             let reached_eof = read.records.len() < MAX_CHILD_RECORDS_PER_FILE_PASS
-                && stat.file_len.saturating_sub(u64::try_from(initial_cursor.cursor.max(0)).unwrap_or(0))
+                && stat
+                    .file_len
+                    .saturating_sub(u64::try_from(initial_cursor.cursor.max(0)).unwrap_or(0))
                     < MAX_CHILD_BYTES_PER_FILE_PASS;
             if reached_eof {
                 child_stat_registry()
@@ -5505,18 +5548,14 @@ pub fn read_transcript_records_bounded(
     // A replaced or truncated transcript resyncs display to the new EOF so historical content is
     // not replayed, while returning the new OS handle so model reporting revokes authority.
     if replaced_or_truncated {
-        let source = ClaudeTranscriptRead::open_tail_counted(
-            path,
-            file_len,
-            0,
-            Some(Arc::clone(&counters)),
-        )
-        .map_err(|e| {
-            NexusError::Internal(format!(
-                "read claude native bridge file {}: {e}",
-                path.display()
-            ))
-        })?;
+        let source =
+            ClaudeTranscriptRead::open_tail_counted(path, file_len, 0, Some(Arc::clone(&counters)))
+                .map_err(|e| {
+                    NexusError::Internal(format!(
+                        "read claude native bridge file {}: {e}",
+                        path.display()
+                    ))
+                })?;
         return Ok(transcript_reset_read(
             session,
             start_cursor,

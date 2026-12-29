@@ -452,9 +452,12 @@ fn is_titled_rule(trimmed: &str, right_cap: &str) -> bool {
     }
     let title = inner.trim();
     if title.is_empty()
-        || title
-            .chars()
-            .any(|ch| matches!(ch, '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '❯'))
+        || title.chars().any(|ch| {
+            matches!(
+                ch,
+                '│' | '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' | '❯'
+            )
+        })
     {
         return false;
     }

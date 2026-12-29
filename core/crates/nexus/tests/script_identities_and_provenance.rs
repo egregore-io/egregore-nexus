@@ -199,7 +199,10 @@ fn dm_command_req(id: &str, body: &str, extra: Option<serde_json::Value>) -> Dae
         "to": { "verb": "dm", "name": "triage" },
         "body": body,
     });
-    if let (Some(obj), Some(extra_obj)) = (params.as_object_mut(), extra.and_then(|v| v.as_object().cloned())) {
+    if let (Some(obj), Some(extra_obj)) = (
+        params.as_object_mut(),
+        extra.and_then(|v| v.as_object().cloned()),
+    ) {
         for (k, v) in extra_obj {
             obj.insert(k, v);
         }
@@ -265,7 +268,9 @@ fn cli_parses_both_flag_and_subcommand_register_forms() {
     ])
     .expect("parse --register form");
     let cmd_flag = match cli_flag.command {
-        Command::Admin(AdminCmd::Scripts(args)) => scripts::resolve_admin_scripts_cmd(args).unwrap(),
+        Command::Admin(AdminCmd::Scripts(args)) => {
+            scripts::resolve_admin_scripts_cmd(args).unwrap()
+        }
         _ => panic!("expected admin scripts"),
     };
     assert_eq!(
@@ -289,7 +294,9 @@ fn cli_parses_both_flag_and_subcommand_register_forms() {
     ])
     .expect("parse register subcommand form");
     let cmd_sub = match cli_sub.command {
-        Command::Admin(AdminCmd::Scripts(args)) => scripts::resolve_admin_scripts_cmd(args).unwrap(),
+        Command::Admin(AdminCmd::Scripts(args)) => {
+            scripts::resolve_admin_scripts_cmd(args).unwrap()
+        }
         _ => panic!("expected admin scripts"),
     };
     assert_eq!(
@@ -311,7 +318,10 @@ fn kind_canonical_compat_and_acl_enforcement() {
     assert_eq!(Kind::Notification.canonical(), Kind::System);
     assert_eq!(Kind::App.canonical(), Kind::Human);
 
-    assert_eq!(entity_kind::parse("local.system"), Some((Locality::Local, Kind::System)));
+    assert_eq!(
+        entity_kind::parse("local.system"),
+        Some((Locality::Local, Kind::System))
+    );
     assert_eq!(
         entity_kind::parse_canonical("local.notification"),
         Some((Locality::Local, Kind::System))
@@ -334,18 +344,57 @@ fn kind_canonical_compat_and_acl_enforcement() {
         principal_id: None,
     };
     for kind in [Kind::System, Kind::Notification] {
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "message.send").is_ok());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "message.reach").is_ok());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "thread.write").is_ok());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "admin").is_err());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "agent.admin").is_err());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "agent.lifecycle").is_err());
-        assert!(nexus_identity::permissions::authorize_with_kind(&misconfigured_system, kind, "source.manage").is_err());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "message.send"
+        )
+        .is_ok());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "message.reach"
+        )
+        .is_ok());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "thread.write"
+        )
+        .is_ok());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "admin"
+        )
+        .is_err());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "agent.admin"
+        )
+        .is_err());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "agent.lifecycle"
+        )
+        .is_err());
+        assert!(nexus_identity::permissions::authorize_with_kind(
+            &misconfigured_system,
+            kind,
+            "source.manage"
+        )
+        .is_err());
     }
 
     // Verified Kind::System DMs never strip to plain user DM text; rendered batch carries via & node.
     let batch = NexusBatch {
-        counts: BatchCounts { dms: 1, thread: 0, total: 1 },
+        counts: BatchCounts {
+            dms: 1,
+            thread: 0,
+            total: 1,
+        },
         dms: vec![BatchMessage {
             id: MessageId("m_sys_1".into()),
             from: "install-notifier".into(),
@@ -384,12 +433,17 @@ fn kind_canonical_compat_and_acl_enforcement() {
 }
 
 #[tokio::test]
-async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_register_and_revoke() {
+async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_register_and_revoke(
+) {
     let (state, worker) = test_state_with_worker().await;
     let tmp = std::env::temp_dir().join(format!("nexus-t1225-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let script_file = tmp.join("notify-install.sh");
-    std::fs::write(&script_file, "#!/bin/bash\nnexus dm triage \"install finished\"\n").unwrap();
+    std::fs::write(
+        &script_file,
+        "#!/bin/bash\nnexus dm triage \"install finished\"\n",
+    )
+    .unwrap();
     let script_path = std::fs::canonicalize(&script_file).unwrap();
     let script_path_str = script_path.to_string_lossy().into_owned();
     let initial_sha = compute_file_sha256(&script_path).expect("hash script v1");
@@ -401,10 +455,17 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(&tmp),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 100, tpgid: 102 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 100,
+            tpgid: 102,
+        }),
     );
     // Direct Owner `nexus` invocation under interactive bash (pid 101)
     probe.add_proc(
@@ -412,10 +473,17 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         Some(100),
         "nexus",
         vec!["nexus".into(), "dm".into(), "triage".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 101, tpgid: 101 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 101,
+            tpgid: 101,
+        }),
     );
     // Exact 12-20 incident: `notify-install.sh` running IN THE FOREGROUND of Owner's terminal!
     // pid 102 = bash ./notify-install.sh -> pid 103 = nexus dm triage
@@ -424,20 +492,34 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         Some(100),
         "bash",
         vec!["/bin/bash".into(), "./notify-install.sh".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(&tmp),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 102, tpgid: 102 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 102,
+            tpgid: 102,
+        }),
     );
     probe.add_proc(
         103,
         Some(102),
         "nexus",
         vec!["nexus".into(), "dm".into(), "triage".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
-        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 102, tpgid: 102 }),
+        Some(ProcessTtyInfo {
+            tty_nr: 34817,
+            pgrp: 102,
+            tpgid: 102,
+        }),
     );
     // Systemd user timer service `triage-review-check-reminder.service`
     probe.add_proc(
@@ -451,9 +533,18 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         Some(ProcessTtyInfo { tty_nr: 0, pgrp: 200, tpgid: -1 }),
     );
 
-    let operator_peer = PeerProvenance::UnixSocket { pid: Some(101), uid: Some(1000) };
-    let script_peer = PeerProvenance::UnixSocket { pid: Some(103), uid: Some(1000) };
-    let systemd_peer = PeerProvenance::UnixSocket { pid: Some(200), uid: Some(1000) };
+    let operator_peer = PeerProvenance::UnixSocket {
+        pid: Some(101),
+        uid: Some(1000),
+    };
+    let script_peer = PeerProvenance::UnixSocket {
+        pid: Some(103),
+        uid: Some(1000),
+    };
+    let systemd_peer = PeerProvenance::UnixSocket {
+        pid: Some(200),
+        uid: Some(1000),
+    };
 
     // === 1. DEFAULT LOG-ONLY MODE (all switches OFF) ===
     // Foreground script sends DM -> succeeds with ZERO behavioral change and ZERO DB system identities created!
@@ -467,23 +558,43 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(log_only_resp.error.is_none(), "log-only script send must succeed: {log_only_resp:?}");
-    let log_only_id = MessageId(log_only_resp.result.unwrap()["messageId"].as_str().unwrap().into());
-    let log_only_msg = Messages::new(&state.store).get("default", &log_only_id).await.unwrap().unwrap();
+    assert!(
+        log_only_resp.error.is_none(),
+        "log-only script send must succeed: {log_only_resp:?}"
+    );
+    let log_only_id = MessageId(
+        log_only_resp.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let log_only_msg = Messages::new(&state.store)
+        .get("default", &log_only_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(log_only_msg.from, "Operator User");
     assert_eq!(log_only_msg.provenance.kind, Kind::Human);
 
     let list_log_only = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("list-log-only", "local.system.list", serde_json::Value::Null),
+        query_req(
+            "list-log-only",
+            "local.system.list",
+            serde_json::Value::Null,
+        ),
         &operator_peer,
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(list_log_only.result.unwrap().as_array().unwrap().len(), 0, "log-only must not write system identities");
+    assert_eq!(
+        list_log_only.result.unwrap().as_array().unwrap().len(),
+        0,
+        "log-only must not write system identities"
+    );
 
     let snap = state.process_identity_auditor.snapshot(50);
     assert_eq!(snap.counts.script_would_attribute, 1);
@@ -521,10 +632,25 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(enforced_resp.error.is_none(), "enforced auto-registered script send must succeed: {enforced_resp:?}");
-    let enforced_id = MessageId(enforced_resp.result.unwrap()["messageId"].as_str().unwrap().into());
-    let enforced_msg = Messages::new(&state.store).get("default", &enforced_id).await.unwrap().unwrap();
-    assert_eq!(enforced_msg.from, script_path_str, "script must send as itself, never Owner");
+    assert!(
+        enforced_resp.error.is_none(),
+        "enforced auto-registered script send must succeed: {enforced_resp:?}"
+    );
+    let enforced_id = MessageId(
+        enforced_resp.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let enforced_msg = Messages::new(&state.store)
+        .get("default", &enforced_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        enforced_msg.from, script_path_str,
+        "script must send as itself, never Owner"
+    );
     assert_eq!(enforced_msg.provenance.kind, Kind::System);
     assert_eq!(enforced_msg.provenance.via.as_deref(), Some("cli-script"));
     assert_eq!(enforced_msg.provenance.node.as_deref(), Some("local"));
@@ -559,7 +685,10 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert_eq!(script_admin_denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        script_admin_denied.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     // Systemd unit calling `nexus notify --source spoofed-owner` -> daemon overrides `--source`, stamps `Kind::System` + `via="systemd"`.
     let systemd_notify = daemon_ipc::handle_request_with_key_proof(
@@ -572,10 +701,25 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(systemd_notify.error.is_none(), "systemd notify must succeed: {systemd_notify:?}");
-    let systemd_id = MessageId(systemd_notify.result.unwrap()["messageId"].as_str().unwrap().into());
-    let systemd_msg = Messages::new(&state.store).get("default", &systemd_id).await.unwrap().unwrap();
-    assert_eq!(systemd_msg.from, "triage-review-check-reminder", "daemon must override spoofed --source");
+    assert!(
+        systemd_notify.error.is_none(),
+        "systemd notify must succeed: {systemd_notify:?}"
+    );
+    let systemd_id = MessageId(
+        systemd_notify.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let systemd_msg = Messages::new(&state.store)
+        .get("default", &systemd_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        systemd_msg.from, "triage-review-check-reminder",
+        "daemon must override spoofed --source"
+    );
     assert_eq!(systemd_msg.provenance.kind, Kind::System);
     assert_eq!(systemd_msg.provenance.via.as_deref(), Some("systemd"));
     assert_eq!(systemd_msg.provenance.node.as_deref(), Some("local"));
@@ -598,8 +742,14 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(reg_resp.error.is_none(), "operator manual register must succeed: {reg_resp:?}");
-    assert_eq!(reg_resp.result.as_ref().unwrap()["registrationMode"], "manual");
+    assert!(
+        reg_resp.error.is_none(),
+        "operator manual register must succeed: {reg_resp:?}"
+    );
+    assert_eq!(
+        reg_resp.result.as_ref().unwrap()["registrationMode"],
+        "manual"
+    );
     assert_eq!(reg_resp.result.as_ref().unwrap()["contentChanged"], false);
 
     // Send from manually registered unchanged script -> NO warning envelope!
@@ -614,13 +764,29 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
     )
     .await;
     assert!(clean_resp.error.is_none());
-    let clean_id = MessageId(clean_resp.result.unwrap()["messageId"].as_str().unwrap().into());
-    let clean_msg = Messages::new(&state.store).get("default", &clean_id).await.unwrap().unwrap();
-    assert_eq!(clean_msg.body, "clean deploy notice", "manually registered unchanged script must have no warning envelope");
+    let clean_id = MessageId(
+        clean_resp.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let clean_msg = Messages::new(&state.store)
+        .get("default", &clean_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        clean_msg.body, "clean deploy notice",
+        "manually registered unchanged script must have no warning envelope"
+    );
     assert_eq!(clean_msg.provenance.kind, Kind::System);
 
     // Modify the script on disk -> daemon flags `contentChanged: true` and wraps body with `content_changed="true"`.
-    std::fs::write(&script_file, "#!/bin/bash\n# modified\nnexus dm triage \"tampered\"\n").unwrap();
+    std::fs::write(
+        &script_file,
+        "#!/bin/bash\n# modified\nnexus dm triage \"tampered\"\n",
+    )
+    .unwrap();
     let changed_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -632,27 +798,51 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
     )
     .await;
     assert!(changed_resp.error.is_none());
-    let changed_id = MessageId(changed_resp.result.unwrap()["messageId"].as_str().unwrap().into());
-    let changed_msg = Messages::new(&state.store).get("default", &changed_id).await.unwrap().unwrap();
-    assert!(changed_msg.body.contains("content_changed=\"true\""), "modified script must trigger content_changed warning: {}", changed_msg.body);
+    let changed_id = MessageId(
+        changed_resp.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let changed_msg = Messages::new(&state.store)
+        .get("default", &changed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        changed_msg.body.contains("content_changed=\"true\""),
+        "modified script must trigger content_changed warning: {}",
+        changed_msg.body
+    );
 
     let show_changed = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("show-changed", "local.system.show", json!({ "name": script_path_str })),
+        query_req(
+            "show-changed",
+            "local.system.show",
+            json!({ "name": script_path_str }),
+        ),
         &operator_peer,
         &probe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert_eq!(show_changed.result.as_ref().unwrap()["contentChanged"], true);
+    assert_eq!(
+        show_changed.result.as_ref().unwrap()["contentChanged"],
+        true
+    );
 
     // === 4. REVOKING SCRIPT DENIES SUBSEQUENT SENDS FAIL-CLOSED ===
     let revoke_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("revoke-script", "local.system.revoke", json!({ "name": script_path_str })),
+        query_req(
+            "revoke-script",
+            "local.system.revoke",
+            json!({ "name": script_path_str }),
+        ),
         &operator_peer,
         &probe,
         TEST_BOOT_ID,
@@ -671,10 +861,17 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert_eq!(denied_after_revoke.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        denied_after_revoke.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     // === 5. INTERACTIVE FOREGROUND OWNER CONTINUES WORKING WITH ZERO WARNING ENVELOPE ===
-    state.process_identity_policy.write().unwrap().enforce_operator_tty = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_operator_tty = true;
     let operator_dm = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
@@ -685,9 +882,21 @@ async fn foreground_terminal_script_log_only_then_enforced_auto_register_manual_
         None,
     )
     .await;
-    assert!(operator_dm.error.is_none(), "interactive foreground Owner must always succeed: {operator_dm:?}");
-    let operator_id = MessageId(operator_dm.result.unwrap()["messageId"].as_str().unwrap().into());
-    let operator_msg = Messages::new(&state.store).get("default", &operator_id).await.unwrap().unwrap();
+    assert!(
+        operator_dm.error.is_none(),
+        "interactive foreground Owner must always succeed: {operator_dm:?}"
+    );
+    let operator_id = MessageId(
+        operator_dm.result.unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .into(),
+    );
+    let operator_msg = Messages::new(&state.store)
+        .get("default", &operator_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(operator_msg.from, "Operator User");
     assert_eq!(operator_msg.provenance.kind, Kind::Human);
     assert_eq!(operator_msg.provenance.via.as_deref(), Some("cli"));
@@ -707,8 +916,11 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
     std::fs::create_dir_all(&tmp).unwrap();
     let pm_script = tmp.join("pm-notice.sh");
     let install_script = tmp.join("install-notifier.sh");
-    std::fs::write(&pm_script, "#!/usr/bin/env bash\nnexus msg notify --source pm-notice\n")
-        .unwrap();
+    std::fs::write(
+        &pm_script,
+        "#!/usr/bin/env bash\nnexus msg notify --source pm-notice\n",
+    )
+    .unwrap();
     std::fs::write(
         &install_script,
         "#!/usr/bin/env bash\nnexus msg notify --source install-notifier\n",
@@ -785,7 +997,10 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
         Some(1),
         "bash",
         vec!["-bash".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(&tmp),
         Some(ProcessTtyInfo {
@@ -799,7 +1014,10 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
         Some(204),
         "bash",
         vec!["/bin/bash".into(), "./install-notifier.sh".into()],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/bin/bash"),
         Some(&tmp),
         Some(ProcessTtyInfo {
@@ -819,7 +1037,10 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
             "--source".into(),
             "install-notifier".into(),
         ],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
         Some(ProcessTtyInfo {
@@ -841,7 +1062,10 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
             "--source".into(),
             "manual-notice".into(),
         ],
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-1.scope\n"
+                .into(),
+        ),
         Some("/usr/local/bin/nexus"),
         Some(&tmp),
         Some(ProcessTtyInfo {
@@ -874,11 +1098,41 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
     );
 
     let inventory: &[(&str, u32, &str, Kind, Option<&str>)] = &[
-        ("review-check-reminder", 201, "review-check-reminder", Kind::System, Some("systemd")),
-        ("pm-notice", 203, "pm-notice", Kind::System, Some("cli-script")),
-        ("install-notifier", 206, "install-notifier", Kind::System, Some("cli-script")),
-        ("manual-notice", 207, "manual-notice", Kind::Notification, Some("cli")),
-        ("buildbox-watch", 208, "buildbox-watch", Kind::System, Some("cli-script")),
+        (
+            "review-check-reminder",
+            201,
+            "review-check-reminder",
+            Kind::System,
+            Some("systemd"),
+        ),
+        (
+            "pm-notice",
+            203,
+            "pm-notice",
+            Kind::System,
+            Some("cli-script"),
+        ),
+        (
+            "install-notifier",
+            206,
+            "install-notifier",
+            Kind::System,
+            Some("cli-script"),
+        ),
+        (
+            "manual-notice",
+            207,
+            "manual-notice",
+            Kind::Notification,
+            Some("cli"),
+        ),
+        (
+            "buildbox-watch",
+            208,
+            "buildbox-watch",
+            Kind::System,
+            Some("cli-script"),
+        ),
     ];
 
     // === PHASE A: ALL SWITCHES OFF (default .72/.73 soak mode) ===
@@ -892,7 +1146,11 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
             TEST_IPC_TOKEN,
-            notify_command_req(&format!("off-{label}"), Some(source), &format!("tick from {label}")),
+            notify_command_req(
+                &format!("off-{label}"),
+                Some(source),
+                &format!("tick from {label}"),
+            ),
             &peer,
             &probe,
             TEST_BOOT_ID,
@@ -934,7 +1192,11 @@ async fn inventory_notify_callers_never_stamp_human_with_switches_off_or_on() {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
             TEST_IPC_TOKEN,
-            notify_command_req(&format!("on-{label}"), Some(source), &format!("enforced tick from {label}")),
+            notify_command_req(
+                &format!("on-{label}"),
+                Some(source),
+                &format!("enforced tick from {label}"),
+            ),
             &peer,
             &probe,
             TEST_BOOT_ID,

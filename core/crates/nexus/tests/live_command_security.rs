@@ -542,7 +542,11 @@ async fn operator_proof_security_and_reverse_commands_over_real_socket() {
         }),
     )
     .await;
-    assert!(send_resp.error.is_none(), "valid chat.send failed: {:?}", send_resp.error);
+    assert!(
+        send_resp.error.is_none(),
+        "valid chat.send failed: {:?}",
+        send_resp.error
+    );
     let send_res = send_resp.result.expect("send result");
     assert_eq!(send_res["status"], "checking");
     assert_eq!(send_res["message"], "being checked");
@@ -691,7 +695,11 @@ async fn operator_proof_security_and_reverse_commands_over_real_socket() {
         }),
     )
     .await;
-    assert!(stop_resp.error.is_none(), "chat.stop mismatch failed: {:?}", stop_resp.error);
+    assert!(
+        stop_resp.error.is_none(),
+        "chat.stop mismatch failed: {:?}",
+        stop_resp.error
+    );
     let stop_res = stop_resp.result.expect("stop result");
     assert_eq!(stop_res["status"], "turn_mismatch");
     assert_eq!(stop_res["activeTurnId"], "turn-active-99");
@@ -954,7 +962,11 @@ async fn operator_proof_security_and_reverse_commands_over_real_socket() {
         json!({}),
     )
     .await;
-    assert!(op_q.error.is_none(), "questions.pending failed: {:?}", op_q.error);
+    assert!(
+        op_q.error.is_none(),
+        "questions.pending failed: {:?}",
+        op_q.error
+    );
     let op_q_res = op_q.result.expect("questions.pending result");
     assert_eq!(op_q_res["ok"], true);
     assert!(op_q_res["items"].is_array());
@@ -1016,7 +1028,10 @@ async fn operator_proof_security_and_reverse_commands_over_real_socket() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(saw_pending, "pending permission must appear in questions.pending");
+        assert!(
+            saw_pending,
+            "pending permission must appear in questions.pending"
+        );
 
         let qa_params = json!({
             "sessionId": "s_target",
@@ -1054,7 +1069,11 @@ async fn operator_proof_security_and_reverse_commands_over_real_socket() {
             }),
         )
         .await;
-        assert!(qa_resp.error.is_none(), "question.answer failed: {:?}", qa_resp.error);
+        assert!(
+            qa_resp.error.is_none(),
+            "question.answer failed: {:?}",
+            qa_resp.error
+        );
         let qa_res = qa_resp.result.expect("question.answer result");
         assert_eq!(qa_res["status"], "done");
         assert_eq!(qa_res["result"]["requestId"], req_id);

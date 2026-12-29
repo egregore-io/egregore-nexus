@@ -68,8 +68,10 @@ pub fn resolve_runtime_sizing(
     let cpus = available_parallelism.max(1);
     match mode {
         ProcessRuntimeMode::Daemon => {
-            let default_workers = cpus.clamp(DEFAULT_DAEMON_MIN_WORKERS, DEFAULT_DAEMON_MAX_WORKERS);
-            let worker_threads = parse_clamped_usize(worker_override, 1, 64).unwrap_or(default_workers);
+            let default_workers =
+                cpus.clamp(DEFAULT_DAEMON_MIN_WORKERS, DEFAULT_DAEMON_MAX_WORKERS);
+            let worker_threads =
+                parse_clamped_usize(worker_override, 1, 64).unwrap_or(default_workers);
             let max_blocking_threads = parse_clamped_usize(blocking_override, 2, 128)
                 .unwrap_or(DEFAULT_DAEMON_MAX_BLOCKING_THREADS);
             RuntimeSizing {
@@ -119,7 +121,10 @@ pub fn resolve_malloc_arena_max(raw: Option<&str>) -> i32 {
 /// Resolve `NEXUS_MEMORY_TRIM_INTERVAL_MS`. Unset/invalid uses [`DEFAULT_MEMORY_TRIM_INTERVAL_MS`];
 /// an explicit `<= 0` disables periodic trimming.
 pub fn memory_trim_interval_ms_from_env(raw: Option<&str>) -> i64 {
-    match raw.map(str::trim).and_then(|value| value.parse::<i64>().ok()) {
+    match raw
+        .map(str::trim)
+        .and_then(|value| value.parse::<i64>().ok())
+    {
         Some(ms) if ms <= 0 => 0,
         Some(ms) => ms,
         None => DEFAULT_MEMORY_TRIM_INTERVAL_MS,
@@ -297,18 +302,8 @@ pub fn read_process_memory() -> DaemonProcessMemory {
 pub async fn collect_daemon_memory_report(state: &AppState) -> DaemonMemoryReport {
     let process = read_process_memory();
 
-    let transport_db_bytes = state
-        .store
-        .transport_db_size_bytes()
-        .await
-        .ok()
-        .flatten();
-    let identity_db_bytes = state
-        .store
-        .identity_db_size_bytes()
-        .await
-        .ok()
-        .flatten();
+    let transport_db_bytes = state.store.transport_db_size_bytes().await.ok().flatten();
+    let identity_db_bytes = state.store.identity_db_size_bytes().await.ok().flatten();
     let stream_stats = StreamEvents::new(&state.store)
         .stats()
         .await
@@ -379,11 +374,7 @@ pub fn format_memory_report_lines(report: &DaemonMemoryReport) -> Vec<String> {
             .map(format_memory_bytes)
             .unwrap_or_else(|| "n/a".into())
     };
-    let opt_u32 = |value: Option<u32>| {
-        value
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "n/a".into())
-    };
+    let opt_u32 = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_else(|| "n/a".into());
 
     let mut lines = Vec::with_capacity(4);
     let mut process_line = format!(

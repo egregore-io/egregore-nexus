@@ -132,10 +132,7 @@ fn sign_live_command(
     })
 }
 
-async fn register_operator(
-    sock: &Path,
-    token: &str,
-) -> (SigningKey, OperatorKeyAttestation) {
+async fn register_operator(sock: &Path, token: &str) -> (SigningKey, OperatorKeyAttestation) {
     let key = generate_signing_key();
     let pub_b64 = B64_STD.encode(key.verifying_key().to_bytes());
     let reg = send_ipc_query(
@@ -204,7 +201,11 @@ async fn jobs_create_overlapping_retries_create_single_reminder() {
     let mut job_ids = Vec::new();
     for handle in handles {
         let resp = handle.await.expect("join concurrent caller");
-        assert!(resp.error.is_none(), "overlapping jobs.create failed: {:?}", resp.error);
+        assert!(
+            resp.error.is_none(),
+            "overlapping jobs.create failed: {:?}",
+            resp.error
+        );
         let result = resp.result.expect("jobs.create outcome");
         assert_eq!(result["ok"], true);
         let job_id = result["result"]["job"]["id"]
@@ -239,14 +240,8 @@ async fn jobs_create_overlapping_retries_create_single_reminder() {
         "scheduleKind": "interval",
         "intervalSecs": 3600,
     });
-    let mismatch_req = sign_live_command(
-        &key,
-        &att,
-        boot_id,
-        call_id,
-        "jobs.create",
-        &mutated_params,
-    );
+    let mismatch_req =
+        sign_live_command(&key, &att, boot_id, call_id, "jobs.create", &mutated_params);
     let mismatch = send_ipc_query(
         &sock,
         &token,
@@ -308,7 +303,11 @@ async fn jobs_create_and_thread_new_survive_lost_reply_across_restart() {
             job_req,
         )
         .await;
-        assert!(job_resp.error.is_none(), "boot 1 jobs.create failed: {:?}", job_resp.error);
+        assert!(
+            job_resp.error.is_none(),
+            "boot 1 jobs.create failed: {:?}",
+            job_resp.error
+        );
         let job_id = job_resp.result.unwrap()["result"]["job"]["id"]
             .as_str()
             .expect("boot 1 job id")
@@ -591,7 +590,11 @@ async fn split_store_upgrade_from_legacy_transport_creates_outcomes_and_deduplic
         );
 
         let jobs = ScheduledJobs::new(&store).list().await.unwrap();
-        assert_eq!(jobs.len(), 2, "pre-existing + newly created job must both be present");
+        assert_eq!(
+            jobs.len(),
+            2,
+            "pre-existing + newly created job must both be present"
+        );
         assert!(jobs.iter().any(|j| j.id == "job_preexisting"));
         assert!(jobs.iter().any(|j| j.id == jid));
         drop(ipc);
@@ -623,7 +626,11 @@ async fn split_store_upgrade_from_legacy_transport_creates_outcomes_and_deduplic
             sign_live_command(&key, &att, boot_id, call_id, "jobs.create", &job_params),
         )
         .await;
-        assert!(retry.error.is_none(), "split retry failed: {:?}", retry.error);
+        assert!(
+            retry.error.is_none(),
+            "split retry failed: {:?}",
+            retry.error
+        );
         assert_eq!(
             retry.result.unwrap()["result"]["job"]["id"].as_str(),
             Some(created_job_id.as_str())
@@ -776,8 +783,15 @@ async fn chat_send_persists_terminal_outcome_and_reconciles_checking_across_rest
                 sign_live_command_status(&key, &att, boot_id, ok_call_id),
             )
             .await;
-            if st_ok.result.as_ref().and_then(|v| v["outcome"]["status"].as_str()) == Some("done") {
-                msg_id = st_ok.result.as_ref()
+            if st_ok
+                .result
+                .as_ref()
+                .and_then(|v| v["outcome"]["status"].as_str())
+                == Some("done")
+            {
+                msg_id = st_ok
+                    .result
+                    .as_ref()
                     .and_then(|v| v["outcome"]["result"]["messageId"].as_str())
                     .map(str::to_string);
             }
@@ -789,7 +803,10 @@ async fn chat_send_persists_terminal_outcome_and_reconciles_checking_across_rest
                 sign_live_command_status(&key, &att, boot_id, rej_call_id),
             )
             .await;
-            if st_rej.result.as_ref().and_then(|v| v["outcome"]["status"].as_str())
+            if st_rej
+                .result
+                .as_ref()
+                .and_then(|v| v["outcome"]["status"].as_str())
                 == Some("rejected")
             {
                 saw_rejected = true;
@@ -800,7 +817,10 @@ async fn chat_send_persists_terminal_outcome_and_reconciles_checking_across_rest
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(msg_id.is_some(), "boot 1 chat.send must finish with done");
-        assert!(saw_rejected, "boot 1 invalid chat.send must finish with rejected");
+        assert!(
+            saw_rejected,
+            "boot 1 invalid chat.send must finish with rejected"
+        );
 
         // Plant a stale non-terminal "checking" row (simulating crash before send committed).
         let stale_digest = canonical_target_digest(&json!({

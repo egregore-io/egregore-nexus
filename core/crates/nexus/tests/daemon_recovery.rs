@@ -225,7 +225,10 @@ async fn daemon_crash_mid_injection_zero_redelivery_and_no_double_restore() {
         ..Config::default()
     };
     let state = AppState::wire_with_registry(store.clone(), &cfg, AdapterRegistry::new());
-    state.restore_runtime_identity_sessions_once().await.unwrap();
+    state
+        .restore_runtime_identity_sessions_once()
+        .await
+        .unwrap();
     // Re-register legacy session (has no identity_sessions capsule) before obligation restore.
     Sessions::new(&store)
         .create(NewSession {
@@ -274,7 +277,9 @@ async fn daemon_crash_mid_injection_zero_redelivery_and_no_double_restore() {
         .await
         .unwrap();
     assert!(
-        !pending_for_worker.iter().any(|(_, m)| m.id.0 == "m_crash_inj"),
+        !pending_for_worker
+            .iter()
+            .any(|(_, m)| m.id.0 == "m_crash_inj"),
         "crashed mid-injection message MUST NEVER be redelivered"
     );
 
@@ -505,7 +510,8 @@ async fn retention_policy_reaps_surviving_transport_rows_at_24h_including_dead_l
         delivery_timeout_ttl_ms: 30 * 60 * 1_000,
         delivery_sweep_interval_ms: 60_000,
         subscription_next_retention_ms: 0,
-        prompt_steer_dlq_ttl_ms: nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+        prompt_steer_dlq_ttl_ms:
+            nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
     };
     let sweep = reap_operational_tables_with_registry(
         &state.store,
@@ -517,7 +523,10 @@ async fn retention_policy_reaps_surviving_transport_rows_at_24h_including_dead_l
     .expect("reap operational tables");
 
     assert_eq!(sweep.in_flight, 1, "expired error in_flight must be reaped");
-    assert_eq!(sweep.developer_events, 1, "expired developer_events must be reaped");
+    assert_eq!(
+        sweep.developer_events, 1,
+        "expired developer_events must be reaped"
+    );
     assert_eq!(
         sweep.registered_days14_rows, 1,
         "wired RetentionRegistry must prune expired Days14 rows"
@@ -527,7 +536,10 @@ async fn retention_policy_reaps_surviving_transport_rows_at_24h_including_dead_l
     let mut rc = daemon
         .transport()
         .conn
-        .query("SELECT recipient_key FROM reply_contexts ORDER BY recipient_key", ())
+        .query(
+            "SELECT recipient_key FROM reply_contexts ORDER BY recipient_key",
+            (),
+        )
         .await
         .unwrap();
     let mut rc_keys = Vec::new();
@@ -692,7 +704,10 @@ async fn probe_crash_after_transport_claim_before_identity_fence() {
         ..Config::default()
     };
     let state = AppState::wire_with_registry(store.clone(), &cfg, AdapterRegistry::new());
-    state.restore_runtime_identity_sessions_once().await.unwrap();
+    state
+        .restore_runtime_identity_sessions_once()
+        .await
+        .unwrap();
     state
         .restore_unsettled_delivery_obligations_once()
         .await
@@ -846,7 +861,10 @@ async fn probe_null_session_pending_row_heals_on_restart_like_8358() {
         ..Config::default()
     };
     let state = AppState::wire_with_registry(store.clone(), &cfg, AdapterRegistry::new());
-    state.restore_runtime_identity_sessions_once().await.unwrap();
+    state
+        .restore_runtime_identity_sessions_once()
+        .await
+        .unwrap();
     state
         .restore_unsettled_delivery_obligations_once()
         .await

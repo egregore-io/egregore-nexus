@@ -63,8 +63,11 @@ fn claude_pty_slash_injects_verbatim() {
         Some(PromptSlashAction::NativeCompact(None))
     );
     assert_eq!(
-        prompt_slash_action(&row(Some("claude"), Some("pty")), "/compact keep auth decisions")
-            .unwrap(),
+        prompt_slash_action(
+            &row(Some("claude"), Some("pty")),
+            "/compact keep auth decisions"
+        )
+        .unwrap(),
         Some(PromptSlashAction::NativeCompact(Some(
             "keep auth decisions".into()
         )))

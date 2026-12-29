@@ -343,10 +343,7 @@ pub fn standard_user_harness_bin_dirs_with_roots(
 
 /// Standard per-user vendor installation directories using the current process's real user roots
 /// plus any distinct home/user folders present in `env`.
-pub fn standard_user_harness_bin_dirs(
-    harness: &str,
-    env: &[(String, String)],
-) -> Vec<PathBuf> {
+pub fn standard_user_harness_bin_dirs(harness: &str, env: &[(String, String)]) -> Vec<PathBuf> {
     standard_user_harness_bin_dirs_with_roots(
         harness,
         env,
@@ -889,7 +886,9 @@ pub fn resolve_harness_executable_in_context_with_roots(
     }
     let candidates = native_harness_program_candidates(harness, NativeProcessPlatform::current());
     if candidates.is_empty() {
-        return Err(format!("harness `{harness}` has no built-in native executable"));
+        return Err(format!(
+            "harness `{harness}` has no built-in native executable"
+        ));
     }
     let overrides = harness_bin_env_vars(harness);
     resolve_executable_in_context_with_roots(harness, &candidates, overrides, cwd, env, host_roots)
@@ -1308,7 +1307,10 @@ mod windows_cmd_tests {
     fn npm_cmd_shim_unwraps_directly_to_node_exe_without_shell() {
         let dir = std::env::temp_dir().join(format!("nexus-cmd-shim-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let cli_dir = dir.join("node_modules").join("@anthropic-ai").join("claude-code");
+        let cli_dir = dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code");
         std::fs::create_dir_all(&cli_dir).unwrap();
         let cli_js = cli_dir.join("cli.js");
         std::fs::write(&cli_js, "console.log('ok');\n").unwrap();
@@ -1322,14 +1324,9 @@ mod windows_cmd_tests {
         .unwrap();
 
         let args = vec!["--version".to_string(), "a & calc %TEMP%".to_string()];
-        let (prog, resolved_args) = resolve_windows_cmd_launch(
-            &shim.to_string_lossy(),
-            &args,
-            None,
-            &[],
-            true,
-        )
-        .expect("npm shim must unwrap directly to node.exe");
+        let (prog, resolved_args) =
+            resolve_windows_cmd_launch(&shim.to_string_lossy(), &args, None, &[], true)
+                .expect("npm shim must unwrap directly to node.exe");
         assert!(prog.ends_with("node.exe"), "prog={prog}");
         assert_eq!(resolved_args.len(), 3);
         assert!(resolved_args[0].ends_with("cli.js"));
@@ -1347,10 +1344,17 @@ mod windows_cmd_tests {
 
     #[test]
     fn non_npm_cmd_fallback_quotes_safely_and_refuses_shell_injection() {
-        let env = vec![("COMSPEC".to_string(), r"C:\Windows\System32\cmd.exe".to_string())];
+        let env = vec![(
+            "COMSPEC".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        )];
         let (prog, args) = resolve_windows_cmd_launch(
             r"C:\Tools\agy.cmd",
-            &["acp".to_string(), "--cwd".to_string(), r"C:\My Projects\demo".to_string()],
+            &[
+                "acp".to_string(),
+                "--cwd".to_string(),
+                r"C:\My Projects\demo".to_string(),
+            ],
             None,
             &env,
             true,
@@ -1394,10 +1398,8 @@ mod windows_cmd_tests {
 
     #[test]
     fn opencode_discovery_prefers_scoped_opencode_cli_over_legacy_opencode_ai() {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-opencode-scoped-cli-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nexus-opencode-scoped-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         // Windows npm global layout: `%APPDATA%\npm` on PATH with `opencode.cmd` shim and
@@ -1485,10 +1487,8 @@ mod windows_cmd_tests {
     #[test]
     fn resolves_newly_installed_per_user_harness_bins_with_path_only_env_and_isolated_account_home()
     {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-user-bin-discovery-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nexus-user-bin-discovery-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let fake_path = dir.join("empty-path");
         std::fs::create_dir_all(&fake_path).unwrap();
@@ -1628,14 +1628,22 @@ mod windows_cmd_tests {
 
         let opencode_dirs =
             standard_user_harness_bin_dirs_with_roots("opencode", &isolated_env, &host_roots, true);
-        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user").join(".opencode").join("bin")));
-        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
+        assert!(opencode_dirs.contains(
+            &PathBuf::from(r"C:\Users\user")
+                .join(".opencode")
+                .join("bin")
+        ));
+        assert!(
+            opencode_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm"))
+        );
         assert!(opencode_dirs.contains(
             &PathBuf::from(r"C:\Users\user\AppData\Local")
                 .join("Programs")
                 .join("opencode")
         ));
-        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user").join("scoop").join("shims")));
+        assert!(
+            opencode_dirs.contains(&PathBuf::from(r"C:\Users\user").join("scoop").join("shims"))
+        );
         assert!(opencode_dirs.contains(&PathBuf::from(r"D:\Scoop").join("shims")));
         assert!(opencode_dirs.contains(&PathBuf::from(r"D:\GlobalScoop").join("shims")));
         assert!(opencode_dirs.contains(&PathBuf::from(r"D:\Chocolatey").join("bin")));
@@ -1644,11 +1652,9 @@ mod windows_cmd_tests {
                 .join("chocolatey")
                 .join("bin")
         ));
-        assert!(opencode_dirs.contains(
-            &PathBuf::from(r"C:\ProgramData")
-                .join("scoop")
-                .join("shims")
-        ));
+        assert!(
+            opencode_dirs.contains(&PathBuf::from(r"C:\ProgramData").join("scoop").join("shims"))
+        );
         assert!(opencode_dirs.contains(
             &PathBuf::from(r"C:\Users\user\.nexus\accounts\acc_1")
                 .join(".opencode")
@@ -1656,21 +1662,33 @@ mod windows_cmd_tests {
         ));
 
         // Unix hosts must not include Windows Scoop/Chocolatey directories.
-        let unix_dirs =
-            standard_user_harness_bin_dirs_with_roots("opencode", &isolated_env, &host_roots, false);
+        let unix_dirs = standard_user_harness_bin_dirs_with_roots(
+            "opencode",
+            &isolated_env,
+            &host_roots,
+            false,
+        );
         assert!(!unix_dirs.iter().any(|dir| {
             let text = dir.to_string_lossy();
             text.contains("scoop") || text.contains("chocolatey") || text.contains("Chocolatey")
         }));
 
         // Empty host roots stay completely isolated when launch env sets no package-manager dirs.
-        let empty_dirs =
-            standard_user_harness_bin_dirs_with_roots("opencode", &[], &HostUserRoots::empty(), true);
+        let empty_dirs = standard_user_harness_bin_dirs_with_roots(
+            "opencode",
+            &[],
+            &HostUserRoots::empty(),
+            true,
+        );
         assert!(empty_dirs.is_empty());
 
         let agy_dirs =
             standard_user_harness_bin_dirs_with_roots("agy", &isolated_env, &host_roots, true);
-        assert!(agy_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Local").join("agy").join("bin")));
+        assert!(agy_dirs.contains(
+            &PathBuf::from(r"C:\Users\user\AppData\Local")
+                .join("agy")
+                .join("bin")
+        ));
         assert!(agy_dirs.contains(
             &PathBuf::from(r"C:\Users\user\AppData\Local")
                 .join("Programs")

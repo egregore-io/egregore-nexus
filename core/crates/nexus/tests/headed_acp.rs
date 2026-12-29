@@ -1653,19 +1653,38 @@ async fn correlated_terminal_follows_already_published_text() {
         HeadedUpdateSource::from_publisher_with_feed(&publisher, &tgt.session_id.0, feed),
     )
     .unwrap();
-    let mut rig = Rig { fake, tx: publisher, attachment };
-    tokio::time::timeout(Duration::from_secs(2), parked.notified()).await.unwrap();
+    let mut rig = Rig {
+        fake,
+        tx: publisher,
+        attachment,
+    };
+    tokio::time::timeout(Duration::from_secs(2), parked.notified())
+        .await
+        .unwrap();
     rig.send(PROMPT).await;
-    assert_eq!(rig.next().await.value()["params"]["stage"], "terminal_received");
+    assert_eq!(
+        rig.next().await.value()["params"]["stage"],
+        "terminal_received"
+    );
     let observer = rig.observer().await;
     observer.accepted().await;
     assert_eq!(rig.next().await.value()["params"]["stage"], "api_accepted");
 
-    update(&rig.tx, "s_headed", AgentUpdateKind::Text, json!({"text":"final text"}));
-    observer.native_result(nexus_pty::NativeTurnResult::Completed).await;
+    update(
+        &rig.tx,
+        "s_headed",
+        AgentUpdateKind::Text,
+        json!({"text":"final text"}),
+    );
+    observer
+        .native_result(nexus_pty::NativeTurnResult::Completed)
+        .await;
     gate.store(false, Ordering::SeqCst);
     release.notify_one();
-    assert_eq!(rig.next().await.value()["params"]["update"]["content"]["text"], "final text");
+    assert_eq!(
+        rig.next().await.value()["params"]["update"]["content"]["text"],
+        "final text"
+    );
     assert_eq!(rig.next().await.value()["result"]["stopReason"], "end_turn");
 }
 

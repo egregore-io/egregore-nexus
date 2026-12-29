@@ -1205,7 +1205,10 @@ async fn ws_sink_projects_spawn_and_removal_without_a_duplicate_fleet_lane() {
         })
         .await
         .unwrap();
-    Sessions::new(&store).set_agent_id(&session, agent_id).await.unwrap();
+    Sessions::new(&store)
+        .set_agent_id(&session, agent_id)
+        .await
+        .unwrap();
     AgentRuntimes::new(&store)
         .create(NewAgentRuntime {
             runtime_id: session.0.clone(),
@@ -1273,7 +1276,9 @@ mod observation_tests;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn opencode_bridge_model_state_publisher_with_gateway_stream_and_reentrancy() {
-    use nexus::daemon::opencode_plugin_bridge::{OpenCodePluginBridge, OpenCodePluginBridgeOptions};
+    use nexus::daemon::opencode_plugin_bridge::{
+        OpenCodePluginBridge, OpenCodePluginBridgeOptions,
+    };
     use nexus_pty::HarnessInput;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1487,7 +1492,9 @@ async fn hermes_bridge_model_state_publisher_with_gateway_stream_and_reentrancy(
                 state,
             } = read_gateway_stream_frame_named(&mut client_read, "hermes model_binding").await
             {
-                if state["nativeSessionId"] == "hermes-native-1" && state["modelCatalog"].is_object() {
+                if state["nativeSessionId"] == "hermes-native-1"
+                    && state["modelCatalog"].is_object()
+                {
                     break (session_id, agent_id, state);
                 }
             }
@@ -1623,7 +1630,8 @@ async fn pushes_queue_changed_frames_on_command_intent_transitions_without_polli
 }
 
 #[tokio::test]
-async fn queue_epoch_captured_before_ready_does_not_absorb_commits_during_replay_and_propagates_read_errors() {
+async fn queue_epoch_captured_before_ready_does_not_absorb_commits_during_replay_and_propagates_read_errors(
+) {
     use nexus_store::repos::{CommandIntents, NewCommandIntent};
 
     // Part A: commit landing immediately after Ready (while hello catch-up replay runs) MUST NOT

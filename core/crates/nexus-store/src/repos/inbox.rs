@@ -693,7 +693,8 @@ impl<'a> Inbox<'a> {
             return Ok(0);
         }
         let ids_json = serde_json::to_string(&ids).map_err(store_msg)?;
-        let changed = self.store
+        let changed = self
+            .store
             .conn
             .execute(
                 "UPDATE in_flight SET state = 'delivered', \
@@ -859,11 +860,13 @@ impl<'a> Inbox<'a> {
             .get(agent_id)
             .await?
         {
-            return Ok(binding.status == crate::repos::SessionBindingStatus::Archived
-                || binding
-                    .active_session_id
-                    .as_deref()
-                    .is_some_and(|sid| sid != recipient.0));
+            return Ok(
+                binding.status == crate::repos::SessionBindingStatus::Archived
+                    || binding
+                        .active_session_id
+                        .as_deref()
+                        .is_some_and(|sid| sid != recipient.0),
+            );
         }
         Ok(AgentRuntimes::new(self.store)
             .active_for_agent(agent_id)
@@ -1079,13 +1082,18 @@ impl<'a> Inbox<'a> {
             .await?;
         let result = async {
             // Hold the queue while durable history, delivery proof, or quarantined evidence is outstanding.
-            let mut held = txn.query(
-                "SELECT 1 FROM history_outbox WHERE message_id=?1
+            let mut held = txn
+                .query(
+                    "SELECT 1 FROM history_outbox WHERE message_id=?1
                  UNION ALL SELECT 1 FROM history_outbox_quarantine WHERE message_id=?1
                  UNION ALL SELECT 1 FROM messages WHERE message_id=?1 AND kind='dm' AND ?2=0
                  LIMIT 1",
-                params![message_id, i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)],
-            ).await?;
+                    params![
+                        message_id,
+                        i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)
+                    ],
+                )
+                .await?;
             if held.next().await.map_err(store_err)?.is_some() {
                 return Ok(false);
             }
@@ -1195,13 +1203,18 @@ impl<'a> Inbox<'a> {
             .await?;
         let result = async {
             // Hold the queue while durable history, delivery proof, or quarantined evidence is outstanding.
-            let mut held = txn.query(
-                "SELECT 1 FROM history_outbox WHERE message_id=?1
+            let mut held = txn
+                .query(
+                    "SELECT 1 FROM history_outbox WHERE message_id=?1
                  UNION ALL SELECT 1 FROM history_outbox_quarantine WHERE message_id=?1
                  UNION ALL SELECT 1 FROM messages WHERE message_id=?1 AND kind='dm' AND ?2=0
                  LIMIT 1",
-                params![message.0.as_str(), i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)],
-            ).await?;
+                    params![
+                        message.0.as_str(),
+                        i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)
+                    ],
+                )
+                .await?;
             if held.next().await.map_err(store_err)?.is_some() {
                 return Ok(false);
             }

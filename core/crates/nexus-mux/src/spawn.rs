@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::client::{MuxClient, MuxHello, MuxInitialSnapshot, MuxStreamEvent};
 use crate::host::MuxHostConfig;
-use crate::manifest::{mux_manifest_dir, mux_socket_path, read_manifest, safe_session_id, MuxManifest};
+use crate::manifest::{
+    mux_manifest_dir, mux_socket_path, read_manifest, safe_session_id, MuxManifest,
+};
 use crate::protocol::ClientRole;
 use crate::{
     MuxError, DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK_LINES,
@@ -207,7 +209,10 @@ pub async fn spawn_detached_mux_host(
         clear_input_bytes: None,
     };
 
-    let spec_path = dir.join(format!(".launch-{safe}-{}-{nonce}.json", std::process::id()));
+    let spec_path = dir.join(format!(
+        ".launch-{safe}-{}-{nonce}.json",
+        std::process::id()
+    ));
     write_ephemeral_spec(&spec_path, &config)?;
 
     let scope_limits = nexus_common::ScopeMemoryLimits {
@@ -298,8 +303,8 @@ pub async fn spawn_detached_mux_host(
                 )));
             }
         }
-        let sleep_for = Duration::from_millis(25)
-            .min(deadline.saturating_duration_since(Instant::now()));
+        let sleep_for =
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
         if sleep_for.is_zero() {
             break;
         }
@@ -313,8 +318,7 @@ pub async fn spawn_detached_mux_host(
 }
 
 fn write_ephemeral_spec(path: &PathBuf, config: &MuxHostConfig) -> Result<(), MuxError> {
-    let bytes = serde_json::to_vec(config)
-        .map_err(|e| MuxError::InvalidManifest(e.to_string()))?;
+    let bytes = serde_json::to_vec(config).map_err(|e| MuxError::InvalidManifest(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -363,10 +367,9 @@ pub fn build_detached_command_args_with_limits(
     limits: &nexus_common::ScopeMemoryLimits,
 ) -> Result<(String, Vec<String>), MuxError> {
     if let Some(unit) = scope_unit {
-        let mut args = nexus_common::systemd_scope::systemd_scope_prefix_args_with_limits(
-            unit, true, limits,
-        )
-        .map_err(MuxError::Spawn)?;
+        let mut args =
+            nexus_common::systemd_scope::systemd_scope_prefix_args_with_limits(unit, true, limits)
+                .map_err(MuxError::Spawn)?;
         args.push(nexus_bin.to_string_lossy().into_owned());
         args.push("mux-host".to_string());
         args.push("--spec".to_string());
@@ -421,10 +424,9 @@ fn build_detached_command(
     #[cfg(target_os = "linux")]
     if let Some(unit) = scope_unit {
         use std::os::unix::process::CommandExt;
-        let prefix_args = nexus_common::systemd_scope::systemd_scope_prefix_args_with_limits(
-            unit, true, limits,
-        )
-        .map_err(MuxError::Spawn)?;
+        let prefix_args =
+            nexus_common::systemd_scope::systemd_scope_prefix_args_with_limits(unit, true, limits)
+                .map_err(MuxError::Spawn)?;
         let mut cmd = Command::new("systemd-run");
         cmd.args(&prefix_args);
         cmd.arg(nexus_bin);
@@ -471,9 +473,7 @@ fn build_detached_command(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-        };
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
     }
 

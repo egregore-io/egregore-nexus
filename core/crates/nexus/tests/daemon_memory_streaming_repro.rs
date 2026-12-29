@@ -220,7 +220,10 @@ fn antigravity_adopted_baseline_streams_large_hook_log_in_bounded_memory() {
     });
 
     assert_eq!(state.antigravity_session_id.as_deref(), Some(conv_id));
-    assert_eq!(state.transcript_path.as_deref(), Some(transcript_path.as_path()));
+    assert_eq!(
+        state.transcript_path.as_deref(),
+        Some(transcript_path.as_path())
+    );
     assert_eq!(state.hook_cursor, hook_len as i64);
     eprintln!(
         "MEASURED antigravity_adopted_baseline: peak_live={:.3} MiB ({} B), total_alloc={:.3} MiB on {:.1} MiB hooks.jsonl",
@@ -253,7 +256,10 @@ fn claude_resume_harvest_streams_large_hook_log_in_bounded_memory() {
     let (harvest, stats) = measure_heap(|| harvest_claude_hook_resume_id(&hook_path).unwrap());
 
     assert_eq!(harvest.session_id, session_id);
-    assert_eq!(harvest.transcript_path.as_deref(), Some(transcript_path.as_path()));
+    assert_eq!(
+        harvest.transcript_path.as_deref(),
+        Some(transcript_path.as_path())
+    );
     eprintln!(
         "MEASURED claude_resume_harvest: peak_live={:.3} MiB ({} B), total_alloc={:.3} MiB on {:.1} MiB hooks.jsonl",
         stats.peak_live_delta as f64 / (1024.0 * 1024.0),

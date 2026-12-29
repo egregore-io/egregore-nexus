@@ -481,7 +481,10 @@ async fn multi_select_1_of_2_advances_to_2_of_2_and_completes_both_pages() {
     tracker.poll_once().await;
     let first_event = read_event(&mut lens_in).await;
     assert_eq!(first_event["method"], "elicitation/create");
-    assert_eq!(first_event["params"]["requestedSchema"]["title"], "Question 1/2");
+    assert_eq!(
+        first_event["params"]["requestedSchema"]["title"],
+        "Question 1/2"
+    );
     let req1 = first_event["requestId"].as_str().unwrap().to_string();
 
     // Accept page 1/2 with options 1 and 3 -> writes '1', '3', '\r'.
@@ -510,7 +513,10 @@ async fn multi_select_1_of_2_advances_to_2_of_2_and_completes_both_pages() {
     tracker.poll_once().await;
     let second_event = read_event(&mut lens_in).await;
     assert_eq!(second_event["method"], "elicitation/create");
-    assert_eq!(second_event["params"]["requestedSchema"]["title"], "Question 2/2");
+    assert_eq!(
+        second_event["params"]["requestedSchema"]["title"],
+        "Question 2/2"
+    );
     let req2 = second_event["requestId"].as_str().unwrap().to_string();
     assert_ne!(req1, req2);
 

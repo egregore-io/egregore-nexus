@@ -123,9 +123,18 @@ async fn agents_doctor_reports_null_pid_stale_busy_and_stalled_deliveries() {
     let entry = &report.agents[0];
     assert_eq!(entry.name, "rover-sim");
     assert!(entry.registry_os_pid.is_none());
-    assert!(entry.discrepancies.iter().any(|d| d == "active_with_null_os_pid"));
-    assert!(entry.discrepancies.iter().any(|d| d == "busy_without_active_turn"));
-    assert!(entry.discrepancies.iter().any(|d| d == "active_with_unbound_backend"));
+    assert!(entry
+        .discrepancies
+        .iter()
+        .any(|d| d == "active_with_null_os_pid"));
+    assert!(entry
+        .discrepancies
+        .iter()
+        .any(|d| d == "busy_without_active_turn"));
+    assert!(entry
+        .discrepancies
+        .iter()
+        .any(|d| d == "active_with_unbound_backend"));
 
     // Periodic activity liveness pass must clear stale busy across BOTH sessions and agent_runtimes.
     state.reconcile_activity_liveness_once().await;
@@ -265,7 +274,8 @@ fn mux_manifest_tracks_owning_build_and_falls_back_to_proc_exe() {
 }
 
 #[tokio::test]
-async fn prompt_readiness_rejects_blocking_dialog_accepts_busy_tray_and_reports_unknown_without_cycling() {
+async fn prompt_readiness_rejects_blocking_dialog_accepts_busy_tray_and_reports_unknown_without_cycling(
+) {
     use nexus_contracts::PromptReadiness;
     use nexus_pty::TuiSubmitStrategy;
 
@@ -427,7 +437,10 @@ async fn prompt_readiness_rejects_blocking_dialog_accepts_busy_tray_and_reports_
         .ensure_alive_agent("a_t1864_prompt_truth")
         .await
         .expect_err("unknown prompt readiness must not claim wake ready");
-    assert_eq!(resume_unknown.code, nexus_contracts::codes::PRECONDITION_FAILED);
+    assert_eq!(
+        resume_unknown.code,
+        nexus_contracts::codes::PRECONDITION_FAILED
+    );
     assert!(
         sup.transport().is_bound(&sid),
         "unknown prompt readiness must NOT destructively cycle or detach a healthy owner"
@@ -445,7 +458,10 @@ async fn prompt_readiness_rejects_blocking_dialog_accepts_busy_tray_and_reports_
     assert!(doc_ready.agents[0].prompt_ready);
     assert_eq!(doc_ready.agents[0].prompt_readiness, "ready");
     assert_eq!(
-        state.ensure_alive_agent("a_t1864_prompt_truth").await.unwrap(),
+        state
+            .ensure_alive_agent("a_t1864_prompt_truth")
+            .await
+            .unwrap(),
         sid
     );
 
@@ -613,11 +629,7 @@ async fn reconcile_routes_dead_unbound_pty_through_fenced_recovery_and_respects_
         .await
         .unwrap();
     DaemonState::new(&store)
-        .record_startup_revive_operator_stop(
-            &sid_stop.0,
-            Some(aid_stop),
-            nexus_common::now(),
-        )
+        .record_startup_revive_operator_stop(&sid_stop.0, Some(aid_stop), nexus_common::now())
         .await
         .unwrap();
 
@@ -876,7 +888,10 @@ async fn real_routing_codex_pid_only_acp_same_mode_resume_and_worker_agent_unrec
         .await
         .unwrap();
     nexus_store::repos::Inbox::new(&store)
-        .enqueue(&nexus_contracts::MessageId("m_stalled_composer_tail".into()), &sid_worker_agent)
+        .enqueue(
+            &nexus_contracts::MessageId("m_stalled_composer_tail".into()),
+            &sid_worker_agent,
+        )
         .await
         .unwrap();
     DeveloperEvents::new(&store)
@@ -1135,10 +1150,7 @@ async fn agy_quota_screen_reports_quota_exhausted_never_busy_in_doctor_and_clear
             saw_status_quota = true;
         } else if ev.method == "agent.update"
             && params.get("sessionId").and_then(|v| v.as_str()) == Some(sid.0.as_str())
-            && params
-                .pointer("/data/kind")
-                .and_then(|v| v.as_str())
-                == Some("quota_exhausted")
+            && params.pointer("/data/kind").and_then(|v| v.as_str()) == Some("quota_exhausted")
         {
             assert_eq!(
                 params.pointer("/data/resetAt").and_then(|v| v.as_str()),
@@ -1482,7 +1494,10 @@ async fn google_proxy_errors_attribute_quota_exhausted_with_account_and_model_ne
         doc2.agents[0].quota_account_ref.as_deref(),
         Some("acc_01ROOKGOOGLE")
     );
-    assert_eq!(doc2.agents[0].quota_model.as_deref(), Some("gemini-2.5-pro"));
+    assert_eq!(
+        doc2.agents[0].quota_model.as_deref(),
+        Some("gemini-2.5-pro")
+    );
 
     // Case 3: Google 403 provider_error with explicit quota message, account_ref, and model.
     ingest_proxy_event(
@@ -1520,7 +1535,10 @@ async fn google_proxy_errors_attribute_quota_exhausted_with_account_and_model_ne
         doc3.agents[0].quota_model.as_deref(),
         Some("gemini-2.5-flash")
     );
-    assert_eq!(doc3.agents[0].quota_reset_at.as_deref(), Some("at 11:00 PM"));
+    assert_eq!(
+        doc3.agents[0].quota_reset_at.as_deref(),
+        Some("at 11:00 PM")
+    );
 
     state.teardown_owned_transports_for_shutdown().await;
 }
@@ -1685,9 +1703,14 @@ async fn headed_claude_active_turn_and_streaming_no_prompt_anchor_never_false_we
         .await
         .unwrap();
     let e1 = &doc1.agents[0];
-    assert!(e1.active_turn, "Claude footer `esc to interrupt` must count as active_turn: {e1:?}");
     assert!(
-        !e1.discrepancies.iter().any(|d| d == "busy_without_active_turn"),
+        e1.active_turn,
+        "Claude footer `esc to interrupt` must count as active_turn: {e1:?}"
+    );
+    assert!(
+        !e1.discrepancies
+            .iter()
+            .any(|d| d == "busy_without_active_turn"),
         "headed Claude mid-turn must never report busy_without_active_turn: {:?}",
         e1.discrepancies
     );

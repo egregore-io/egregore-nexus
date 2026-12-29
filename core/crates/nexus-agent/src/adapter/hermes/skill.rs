@@ -298,8 +298,8 @@ fn reject_existing_symlink(path: &Path) -> Result<(), String> {
 }
 
 fn resolve_source_hermes_home(ctx: &LaunchCtx) -> PathBuf {
-    if let Some(h) = ctx_env_value(ctx, "NEXUS_HERMES_SOURCE_HOME")
-        .or_else(|| ctx_env_value(ctx, "HERMES_HOME"))
+    if let Some(h) =
+        ctx_env_value(ctx, "NEXUS_HERMES_SOURCE_HOME").or_else(|| ctx_env_value(ctx, "HERMES_HOME"))
     {
         return PathBuf::from(h);
     }
@@ -492,10 +492,7 @@ pub fn link_source_hermes_state_and_auth(
                             }
                         }
                         std::fs::remove_file(&dest_path).map_err(|e| {
-                            format!(
-                                "replace stale Hermes symlink {}: {e}",
-                                dest_path.display()
-                            )
+                            format!("replace stale Hermes symlink {}: {e}", dest_path.display())
                         })?;
                     } else if dest_meta.file_type().is_file() {
                         // Never overwrite an existing regular file (e.g. an already-created
@@ -559,7 +556,8 @@ pub fn prepare_isolated_hermes_acp_home(
     write_isolated_hermes_acp_config(Some(&source_home), &isolated_home, nexus_exe)?;
     link_source_hermes_state_and_auth(&source_home, &isolated_home)?;
 
-    if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL") && !env_flag("NEXUS_SKIP_AGENT_SKILL_INSTALL")
+    if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+        && !env_flag("NEXUS_SKIP_AGENT_SKILL_INSTALL")
     {
         let _ = install_bus_skill_in_home(&isolated_home);
     }
@@ -646,9 +644,7 @@ pub fn write_hermes_acp_managed_overlay_with_launch_config(
     if let Some(hub) = hub {
         hub.validate()?;
     }
-    let suppressed = hub
-        .map(|h| h.suppressed_servers.as_slice())
-        .unwrap_or(&[]);
+    let suppressed = hub.map(|h| h.suppressed_servers.as_slice()).unwrap_or(&[]);
     if let Some(cfg) = launch_config {
         cfg.validate(suppressed)?;
     }
@@ -667,8 +663,9 @@ pub fn write_hermes_acp_managed_overlay_with_launch_config(
     if let Some(existing) = existing_managed_dir {
         let existing_cfg = existing.join("config.yaml");
         if existing_cfg.is_file() {
-            let raw = std::fs::read_to_string(&existing_cfg)
-                .map_err(|e| format!("read existing Hermes managed config.yaml {existing_cfg:?}: {e}"))?;
+            let raw = std::fs::read_to_string(&existing_cfg).map_err(|e| {
+                format!("read existing Hermes managed config.yaml {existing_cfg:?}: {e}")
+            })?;
             if !raw.trim().is_empty() {
                 let parsed: serde_yaml::Value = serde_yaml::from_str(&raw).map_err(|e| {
                     format!("parse existing Hermes managed config.yaml {existing_cfg:?}: {e}")
@@ -692,9 +689,13 @@ pub fn write_hermes_acp_managed_overlay_with_launch_config(
                 let dest_env = overlay_dir.join(".env");
                 match std::fs::symlink_metadata(&dest_env) {
                     Ok(meta) if meta.file_type().is_symlink() => {
-                        if std::fs::read_link(&dest_env).ok().as_deref() != Some(abs_env.as_path()) {
+                        if std::fs::read_link(&dest_env).ok().as_deref() != Some(abs_env.as_path())
+                        {
                             std::fs::remove_file(&dest_env).map_err(|e| {
-                                format!("replace stale Hermes managed .env symlink {}: {e}", dest_env.display())
+                                format!(
+                                    "replace stale Hermes managed .env symlink {}: {e}",
+                                    dest_env.display()
+                                )
                             })?;
                             std::os::unix::fs::symlink(&abs_env, &dest_env).map_err(|e| {
                                 format!("symlink Hermes managed .env {}: {e}", dest_env.display())
@@ -781,8 +782,8 @@ pub fn write_hermes_acp_managed_overlay_with_launch_config(
             nexus_entry,
         );
         for suppressed in hub.suppressed_servers_for_launch() {
-            let disabled = serde_yaml::to_value(serde_json::json!({ "enabled": false }))
-                .map_err(|e| {
+            let disabled =
+                serde_yaml::to_value(serde_json::json!({ "enabled": false })).map_err(|e| {
                     format!("build Hermes managed suppression YAML for {suppressed}: {e}")
                 })?;
             mcp_overlay.insert(serde_yaml::Value::String(suppressed), disabled);

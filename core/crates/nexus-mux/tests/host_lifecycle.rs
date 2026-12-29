@@ -11,10 +11,7 @@ mod unix_host_tests {
     };
     use tempfile::TempDir;
 
-    async fn wait_for_manifest(
-        home: &std::path::Path,
-        session_id: &str,
-    ) -> nexus_mux::MuxManifest {
+    async fn wait_for_manifest(home: &std::path::Path, session_id: &str) -> nexus_mux::MuxManifest {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if let Ok(Some(m)) = read_manifest(home, session_id) {
@@ -44,8 +41,8 @@ mod unix_host_tests {
         assert_eq!(manifest.rows, 40);
 
         // Unauthorized token must be rejected.
-        let bad = MuxClient::connect(&manifest.socket_path, "wrong-token", ClientRole::Observer)
-            .await;
+        let bad =
+            MuxClient::connect(&manifest.socket_path, "wrong-token", ClientRole::Observer).await;
         assert!(matches!(bad, Err(MuxError::Unauthorized(_))));
 
         // Connect as Daemon, send input, verify output + QueryScreen.
@@ -190,7 +187,9 @@ mod unix_host_tests {
 
         let listener = MuxListener::bind(&sock_str).unwrap();
         // Second bind against a live listener must fail with AddrInUse and leave socket intact.
-        let err = MuxListener::bind(&sock_str).err().expect("second bind must fail");
+        let err = MuxListener::bind(&sock_str)
+            .err()
+            .expect("second bind must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
         assert!(sock.exists());
 
@@ -203,7 +202,9 @@ mod unix_host_tests {
         assert_eq!(std::fs::read(&sock).unwrap(), b"replacement");
 
         // Non-socket file at path must also be refused on bind.
-        let err = MuxListener::bind(&sock_str).err().expect("non-socket must fail");
+        let err = MuxListener::bind(&sock_str)
+            .err()
+            .expect("non-socket must fail");
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
 
@@ -442,8 +443,8 @@ mod unix_host_tests {
     }
 
     #[tokio::test]
-    async fn current_client_against_mock_legacy_host_decodes_full_seed_and_fails_closed_fenced_input()
-    {
+    async fn current_client_against_mock_legacy_host_decodes_full_seed_and_fails_closed_fenced_input(
+    ) {
         let tmp = TempDir::new().unwrap();
         let sock = tmp.path().join("v1host.sock");
         let sock_str = sock.to_string_lossy().into_owned();
@@ -678,7 +679,10 @@ mod unix_host_tests {
                 }
             }
         }
-        assert!(saw_marker, "child must remain alive after protocol refusals");
+        assert!(
+            saw_marker,
+            "child must remain alive after protocol refusals"
+        );
 
         daemon.kill().await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), host_task).await;
@@ -830,7 +834,12 @@ mod portable_reaper_tests {
         );
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["kill_unblocked", "wait_done", "reaped_true", "handle_dropped"]
+            vec![
+                "kill_unblocked",
+                "wait_done",
+                "reaped_true",
+                "handle_dropped"
+            ]
         );
     }
 }

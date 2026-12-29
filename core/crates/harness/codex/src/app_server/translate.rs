@@ -189,7 +189,10 @@ pub fn translate_codex(method: &str, params: &Value) -> Option<StreamEvent> {
                         return None;
                     }
                     let mut data = json!({ "text": sanitize_str(&text) });
-                    if let Some(id) = item["id"].as_str().map(str::trim).filter(|id| !id.is_empty())
+                    if let Some(id) = item["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
                     {
                         data["clientMessageId"] = Value::String(format!("codex_user:{id}"));
                     }

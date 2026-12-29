@@ -115,8 +115,8 @@ impl DispatchPort for DispatchService {
         )
         .await
         .map_err(into_contract)?;
-        let _ = InboxDrainer::attach_away_summary(&self.deps.store, &caller.session, &mut second)
-            .await;
+        let _ =
+            InboxDrainer::attach_away_summary(&self.deps.store, &caller.session, &mut second).await;
         Ok(second)
     }
 

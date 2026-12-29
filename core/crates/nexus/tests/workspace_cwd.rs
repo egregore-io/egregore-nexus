@@ -126,7 +126,10 @@ fn workspace_vs_process_cwd_tilde_symlink_guard_and_resume_fail_loud() {
         true,
     )
     .expect_err("direct Nexus storage path must be rejected");
-    assert_eq!(direct_err.reason, WorkspaceCwdRejectReason::NexusStoragePath);
+    assert_eq!(
+        direct_err.reason,
+        WorkspaceCwdRejectReason::NexusStoragePath
+    );
 
     let symlink_err = resolve_new_launch_cwd(
         Some(outside_symlink_to_nexus.to_str().unwrap()),
@@ -139,8 +142,14 @@ fn workspace_vs_process_cwd_tilde_symlink_guard_and_resume_fail_loud() {
         true,
     )
     .expect_err("symlink alias resolving inside Nexus storage must be rejected");
-    assert_eq!(symlink_err.reason, WorkspaceCwdRejectReason::NexusStoragePath);
-    assert!(is_inside_nexus_storage(&outside_symlink_to_nexus, &nexus_home));
+    assert_eq!(
+        symlink_err.reason,
+        WorkspaceCwdRejectReason::NexusStoragePath
+    );
+    assert!(is_inside_nexus_storage(
+        &outside_symlink_to_nexus,
+        &nexus_home
+    ));
 
     // 5. Relative, nonexistent, and non-directory paths are rejected cleanly.
     assert_eq!(
@@ -232,7 +241,10 @@ fn workspace_vs_process_cwd_tilde_symlink_guard_and_resume_fail_loud() {
         true,
     )
     .expect_err("conflicting override on resume must be rejected");
-    assert_eq!(conflict_err.reason, WorkspaceCwdRejectReason::ResumeWorkspaceConflict);
+    assert_eq!(
+        conflict_err.reason,
+        WorkspaceCwdRejectReason::ResumeWorkspaceConflict
+    );
 
     // Delete X -> resume MUST fail loudly, never falling back to $HOME.
     fs::remove_dir_all(&project_x).unwrap();
@@ -298,14 +310,20 @@ fn generation_fenced_internal_storage_prevents_overlapping_cleanup_clobber() {
     // Older generation exits while newer generation is active: ONLY gen-1 is deleted, gen-2 survives!
     fence.release_and_cleanup(&gen1).unwrap();
     assert!(!gen1.dir.exists(), "gen-1 dir must be removed");
-    assert!(g2_file.is_file(), "gen-2 active mechanical files must remain untouched");
+    assert!(
+        g2_file.is_file(),
+        "gen-2 active mechanical files must remain untouched"
+    );
     assert_eq!(fence.live_generation_count("s_overlap", "agy-plugin"), 1);
 
     // Newer generation exits (zero live generations remaining): gen-2 AND parent session dir removed!
     let parent_dir = gen2.dir.parent().unwrap().to_path_buf();
     fence.release_and_cleanup(&gen2).unwrap();
     assert!(!gen2.dir.exists());
-    assert!(!parent_dir.exists(), "parent session dir must be cleaned when 0 generations remain");
+    assert!(
+        !parent_dir.exists(),
+        "parent session dir must be cleaned when 0 generations remain"
+    );
     assert_eq!(fence.live_generation_count("s_overlap", "agy-plugin"), 0);
 }
 
@@ -328,15 +346,27 @@ async fn ws_projection_sanitizes_legacy_nexus_storage_cwd() {
     );
 
     let db_path = nexus_home.join("nexus.db");
-    let store = Arc::new(Store::open(db_path.to_str().unwrap()).await.expect("open store"));
+    let store = Arc::new(
+        Store::open(db_path.to_str().unwrap())
+            .await
+            .expect("open store"),
+    );
     store.migrate().await.expect("migrate store");
     let publisher = GatewayStreamPublisher::new(32);
     let mut rx = publisher.subscribe();
     let ws = WsSink::new(32, Some(store.clone())).with_gateway_stream(publisher);
 
     for (aid, rid, cwd) in [
-        ("agt_legacy", "rt_legacy", legacy_dir.to_string_lossy().into_owned()),
-        ("agt_real", "rt_real", real_workspace.to_string_lossy().into_owned()),
+        (
+            "agt_legacy",
+            "rt_legacy",
+            legacy_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "agt_real",
+            "rt_real",
+            real_workspace.to_string_lossy().into_owned(),
+        ),
     ] {
         Agents::new(&store)
             .create(NewAgent {
@@ -373,8 +403,11 @@ async fn ws_projection_sanitizes_legacy_nexus_storage_cwd() {
             .unwrap();
     }
 
-    ws.project_runtime_binding(&SessionId("rt_legacy".into()), &AgentId("agt_legacy".into()))
-        .await;
+    ws.project_runtime_binding(
+        &SessionId("rt_legacy".into()),
+        &AgentId("agt_legacy".into()),
+    )
+    .await;
     ws.project_runtime_binding(&SessionId("rt_real".into()), &AgentId("agt_real".into()))
         .await;
 
@@ -400,6 +433,12 @@ async fn ws_projection_sanitizes_legacy_nexus_storage_cwd() {
             }
         }
     }
-    assert!(seen_legacy_null, "legacy Nexus storage cwd must be sanitized to null on RuntimeUpserted");
-    assert!(seen_real_ws, "real workspace cwd must be preserved on RuntimeUpserted");
+    assert!(
+        seen_legacy_null,
+        "legacy Nexus storage cwd must be sanitized to null on RuntimeUpserted"
+    );
+    assert!(
+        seen_real_ws,
+        "real workspace cwd must be preserved on RuntimeUpserted"
+    );
 }

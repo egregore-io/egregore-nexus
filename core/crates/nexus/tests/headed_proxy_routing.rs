@@ -101,14 +101,15 @@ async fn headed_auto_mode_falls_back_direct_and_strict_mode_fails_closed() {
 
     for harness in ["agy", "claude", "codex", "hermes", "pi"] {
         assert_eq!(route_mode_for_harness(harness), ProxyRouteMode::Auto);
-        let fallback = try_prepare_route::<String, _, _>(harness, "agt_headed", "s_headed", || async {
-            Err(ContractError {
-                code: -32004,
-                message: "proxy_unavailable: simulated down".into(),
+        let fallback =
+            try_prepare_route::<String, _, _>(harness, "agt_headed", "s_headed", || async {
+                Err(ContractError {
+                    code: -32004,
+                    message: "proxy_unavailable: simulated down".into(),
+                })
             })
-        })
-        .await
-        .expect("Auto mode must fall back cleanly instead of failing headed launch");
+            .await
+            .expect("Auto mode must fall back cleanly instead of failing headed launch");
         assert!(fallback.is_none());
     }
 
@@ -169,9 +170,18 @@ async fn headed_routes_persist_restore_across_proxy_restart_and_skip_legacy_sess
 
     // Legacy pre-proxy headed sessions must report false on every has_persisted_* guard.
     assert!(!has_persisted_agy_proxy_route(&home_str, "s_legacy_agy"));
-    assert!(!has_persisted_claude_proxy_route(&home_str, "s_legacy_claude"));
-    assert!(!has_persisted_codex_proxy_route(&home_str, "s_legacy_codex"));
-    assert!(!has_persisted_hermes_proxy_route(&home_str, "s_legacy_hermes"));
+    assert!(!has_persisted_claude_proxy_route(
+        &home_str,
+        "s_legacy_claude"
+    ));
+    assert!(!has_persisted_codex_proxy_route(
+        &home_str,
+        "s_legacy_codex"
+    ));
+    assert!(!has_persisted_hermes_proxy_route(
+        &home_str,
+        "s_legacy_hermes"
+    ));
     assert!(!has_persisted_pi_proxy_route(&home_str, "s_legacy_pi"));
 
     // 1. Start first supervised nexus-proxy and prepare headed agy, claude, codex routes.
@@ -240,10 +250,9 @@ async fn headed_routes_persist_restore_across_proxy_restart_and_skip_legacy_sess
         .expect("proxy #2 ready");
 
     // Restoring adopted headed routes must succeed across the new proxy instance_id.
-    let restored_agy =
-        restore_agy_proxy_route(&state2, "a_headed_agy", &agy_sid.0, &agy_sid.0)
-            .await
-            .expect("restore adopted headed agy route across proxy restart");
+    let restored_agy = restore_agy_proxy_route(&state2, "a_headed_agy", &agy_sid.0, &agy_sid.0)
+        .await
+        .expect("restore adopted headed agy route across proxy restart");
     let restored_claude =
         restore_proxy_route(&state2, "a_headed_claude", &claude_sid.0, &claude_sid.0)
             .await
@@ -288,7 +297,11 @@ async fn codex_revive_appserver_passes_proxy_overrides_to_spawned_server() {
     let argv_dump = tmp.path().join("argv.txt");
     let session_dir = tmp.path().join("codex-sessions").join("s_t1660_revive");
     let codex_home = tmp.path().join("codex-home");
-    let rollout_dir = codex_home.join("sessions").join("2026").join("12").join("16");
+    let rollout_dir = codex_home
+        .join("sessions")
+        .join("2026")
+        .join("12")
+        .join("16");
     std::fs::create_dir_all(&session_dir).unwrap();
     std::fs::create_dir_all(&rollout_dir).unwrap();
     std::fs::write(

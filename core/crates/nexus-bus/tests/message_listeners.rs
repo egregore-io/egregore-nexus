@@ -342,12 +342,16 @@ async fn accepted_message_notices_carry_monotonic_step_numbers_before_listeners_
     assert_eq!(due.len(), 2);
     assert_eq!(due[0].payload["messageId"].as_str(), Some(m1.as_str()));
     assert_eq!(due[0].payload["stepNumber"].as_i64(), Some(1_000_000_000));
-    assert!(due[0].payload["stepId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(due[0].payload["stepId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
     assert_eq!(due[0].payload["turnId"].as_str(), Some(m1.as_str()));
 
     assert_eq!(due[1].payload["messageId"].as_str(), Some(m2.as_str()));
     assert_eq!(due[1].payload["stepNumber"].as_i64(), Some(1_000_000_001));
-    assert!(due[1].payload["stepId"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(due[1].payload["stepId"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
     assert_ne!(due[0].payload["stepId"], due[1].payload["stepId"]);
     assert_eq!(due[1].payload["turnId"].as_str(), Some(m2.as_str()));
 }
@@ -411,6 +415,9 @@ async fn bus_message_delivers_when_step_table_is_unavailable_or_slow() {
         .execute("DROP TABLE conversation_steps", ())
         .await
         .unwrap();
-    let broken_mid = scene.send_body("deliver when step table missing").await.unwrap();
+    let broken_mid = scene
+        .send_body("deliver when step table missing")
+        .await
+        .unwrap();
     assert!(!broken_mid.is_empty());
 }

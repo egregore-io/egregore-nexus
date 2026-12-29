@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use nexus_common::Config;
 use nexus::daemon::app::AppState;
 use nexus::daemon::jobs::{execute_due_job, now_ms};
 use nexus::daemon::routing;
+use nexus_common::Config;
 use nexus_contracts::{Caller, Locality, Request, RequestId, SessionId, Tier};
 use nexus_store::repos::scheduled_jobs::ScheduledJobs;
 use nexus_store::Store;
@@ -78,7 +78,11 @@ async fn scheduled_reminder_persists_across_reopen_and_enforces_misfire_and_auth
         ),
     )
     .await;
-    assert!(created.error.is_none(), "jobs.create failed: {:?}", created.error);
+    assert!(
+        created.error.is_none(),
+        "jobs.create failed: {:?}",
+        created.error
+    );
     let job_id = created.result.unwrap()["job"]["id"]
         .as_str()
         .unwrap()
@@ -164,7 +168,11 @@ async fn due_reminder_reaches_the_thread_as_a_message() {
         ),
     )
     .await;
-    assert!(created.error.is_none(), "jobs.create failed: {:?}", created.error);
+    assert!(
+        created.error.is_none(),
+        "jobs.create failed: {:?}",
+        created.error
+    );
     let job_id = created.result.unwrap()["job"]["id"]
         .as_str()
         .unwrap()
@@ -176,7 +184,11 @@ async fn due_reminder_reaches_the_thread_as_a_message() {
     let status = execute_due_job(&state, &job, due, false).await.unwrap();
 
     let runs = jobs.list_runs(&job_id, 10).await.unwrap();
-    assert_eq!(status, "ok", "the reminder was not sent: {:?}", runs[0].error);
+    assert_eq!(
+        status, "ok",
+        "the reminder was not sent: {:?}",
+        runs[0].error
+    );
     assert_eq!(runs.len(), 1);
     assert!(runs[0].message_id.is_some());
 }

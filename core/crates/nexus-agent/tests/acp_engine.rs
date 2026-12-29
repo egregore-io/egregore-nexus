@@ -2852,7 +2852,9 @@ async fn generic_acp_owner_liveness_tracks_live_exit_and_failed_open_cleanup() {
     use nexus_agent::adapter::SpawnSpecAdapter;
     use std::time::Duration;
     let adapter = SpawnSpecAdapter::new(
-        HarnessId::new("other").unwrap(), fake_command(), LaunchCtx::default(),
+        HarnessId::new("other").unwrap(),
+        fake_command(),
+        LaunchCtx::default(),
     );
     assert_eq!(adapter.native_owner_alive(), Some(false));
     adapter.open_session().await.unwrap();
@@ -2865,25 +2867,43 @@ async fn generic_acp_owner_liveness_tracks_live_exit_and_failed_open_cleanup() {
         while adapter.native_owner_alive() != Some(false) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("owned child exit and group cleanup must be retained");
+    })
+    .await
+    .expect("owned child exit and group cleanup must be retained");
     assert!(!adapter.is_alive());
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
 
     let engine = AcpEngine::new().with_session_open_timeout(Duration::from_millis(100));
     let mut command = fake_command();
-    command.env.push(("FAKE_ACP_FAIL_SESSION_NEW".into(), "1".into()));
+    command
+        .env
+        .push(("FAKE_ACP_FAIL_SESSION_NEW".into(), "1".into()));
     engine.spawn_and_initialize(&command).await.unwrap();
     assert_eq!(engine.native_owner_alive(), Some(true));
-    assert!(engine.new_session(None, &LaunchCtx::default()).await.is_err());
-    assert_eq!(engine.native_owner_alive(), Some(false), "completed failed-open cleanup is affirmative absence");
+    assert!(engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .is_err());
+    assert_eq!(
+        engine.native_owner_alive(),
+        Some(false),
+        "completed failed-open cleanup is affirmative absence"
+    );
 
     let never_spawned = SpawnSpecAdapter::new(
         HarnessId::new("other").unwrap(),
-        HarnessCommand { program: "/t636-missing-private-fixture".into(), ..Default::default() },
+        HarnessCommand {
+            program: "/t636-missing-private-fixture".into(),
+            ..Default::default()
+        },
         LaunchCtx::default(),
     );
     assert!(never_spawned.open_session().await.is_err());
-    assert_eq!(never_spawned.native_owner_alive(), Some(false), "failed OS spawn created no owner");
+    assert_eq!(
+        never_spawned.native_owner_alive(),
+        Some(false),
+        "failed OS spawn created no owner"
+    );
 }
 
 /// `AcpEngine::kill()` terminates a real spawned child process group.
@@ -3370,7 +3390,10 @@ async fn session_steering_discovers_capability_and_steers_active_turn_over_stdio
 
     // Release active turn and confirm idle steer returns PromptRequired (zero side effect).
     std::fs::write(format!("{}.release", gate.display()), b"go").unwrap();
-    turn_task.await.unwrap().expect("active turn finishes cleanly");
+    turn_task
+        .await
+        .unwrap()
+        .expect("active turn finishes cleanly");
 
     let idle_res = engine
         .steer_active_turn("idle steer".into())

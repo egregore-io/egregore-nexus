@@ -178,7 +178,11 @@ fn merge_codex_home_skills_delivers_extra_skills_and_preserves_user_skill() {
     let moved_copy = copy_synth.join("moved-copy");
     std::fs::rename(copy_synth.join("skills/lens-pages"), &moved_copy).unwrap();
     std::fs::create_dir_all(copy_synth.join("skills/lens-pages")).unwrap();
-    std::fs::write(copy_synth.join("skills/lens-pages/SKILL.md"), "personal-replacement").unwrap();
+    std::fs::write(
+        copy_synth.join("skills/lens-pages/SKILL.md"),
+        "personal-replacement",
+    )
+    .unwrap();
     nexus_harness_codex::skill::merge_codex_home_skills_copy(&copy_synth, Some(&real_codex), &[])
         .unwrap();
     assert_eq!(
@@ -194,7 +198,11 @@ fn merge_codex_home_skills_delivers_extra_skills_and_preserves_user_skill() {
         &[extra.as_path()],
     )
     .unwrap();
-    std::fs::write(edit_synth.join("skills/lens-pages/SKILL.md"), "personal-edit").unwrap();
+    std::fs::write(
+        edit_synth.join("skills/lens-pages/SKILL.md"),
+        "personal-edit",
+    )
+    .unwrap();
     nexus_harness_codex::skill::merge_codex_home_skills_copy(&edit_synth, Some(&real_codex), &[])
         .unwrap();
     assert_eq!(
@@ -231,8 +239,11 @@ fn merge_codex_home_skills_delivers_extra_skills_and_preserves_user_skill() {
         let moved_link = link_synth.join("moved-link");
         std::fs::rename(link_synth.join("skills/lens-pages"), &moved_link).unwrap();
         std::fs::create_dir_all(link_synth.join("skills/lens-pages")).unwrap();
-        std::fs::write(link_synth.join("skills/lens-pages/SKILL.md"), "personal-dir-over-link")
-            .unwrap();
+        std::fs::write(
+            link_synth.join("skills/lens-pages/SKILL.md"),
+            "personal-dir-over-link",
+        )
+        .unwrap();
         nexus_harness_codex::skill::merge_codex_home_skills(&link_synth, Some(&real_codex), &[])
             .unwrap();
         assert_eq!(
@@ -285,7 +296,8 @@ fn merge_codex_home_skills_tracks_and_preserves_all_sources_copy_and_link() {
     let nexus_home = temp_dir("merge-matrix-home");
     std::env::set_var("NEXUS_HOME", &nexus_home);
 
-    type MergeFn = fn(&std::path::Path, Option<&std::path::Path>, &[&std::path::Path]) -> std::io::Result<()>;
+    type MergeFn =
+        fn(&std::path::Path, Option<&std::path::Path>, &[&std::path::Path]) -> std::io::Result<()>;
     let mut modes: Vec<(&str, MergeFn)> = vec![(
         "copy",
         nexus_harness_codex::skill::merge_codex_home_skills_copy,
@@ -329,14 +341,16 @@ fn merge_codex_home_skills_tracks_and_preserves_all_sources_copy_and_link() {
             std::fs::write(source_dir.join("SKILL.md"), "v1").unwrap();
             run_merge(&synth, true);
             assert_eq!(
-                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md")).unwrap(),
+                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md"))
+                    .unwrap(),
                 "v1",
                 "{mode_name}/{source_kind} fresh"
             );
             std::fs::write(source_dir.join("SKILL.md"), "v2").unwrap();
             run_merge(&synth, true);
             assert_eq!(
-                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md")).unwrap(),
+                std::fs::read_to_string(synth.join("skills").join(skill_name).join("SKILL.md"))
+                    .unwrap(),
                 "v2",
                 "{mode_name}/{source_kind} update"
             );
@@ -362,7 +376,10 @@ fn merge_codex_home_skills_tracks_and_preserves_all_sources_copy_and_link() {
                 "personal-note",
                 "{mode_name}/{source_kind} untracked preserved"
             );
-            assert!(!dst.join("SKILL.md").exists(), "{mode_name}/{source_kind} incoming skipped");
+            assert!(
+                !dst.join("SKILL.md").exists(),
+                "{mode_name}/{source_kind} incoming skipped"
+            );
 
             // 3. Managed entry moved aside and replaced with personal directory -> preserved.
             let replaced = temp_dir(&format!("mx-replaced-{mode_name}-{source_kind}"));
@@ -544,8 +561,14 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
         expected_script.display(),
         expected_script.display()
     );
-    assert!(!dir.join(".codex").exists(), "workspace .codex must never be created");
-    assert!(!dir.join(".nexus").exists(), "workspace .nexus must never be created");
+    assert!(
+        !dir.join(".codex").exists(),
+        "workspace .codex must never be created"
+    );
+    assert!(
+        !dir.join(".nexus").exists(),
+        "workspace .nexus must never be created"
+    );
     assert!(hooks.contains("\"SessionStart\""));
     assert!(hooks.contains("startup|resume"));
     assert_eq!(
@@ -554,7 +577,10 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
     );
     assert!(!hooks.contains("./.nexus/bootstrap-register.sh"));
 
-    assert!(script.exists(), "internal bootstrap script should be written");
+    assert!(
+        script.exists(),
+        "internal bootstrap script should be written"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -730,7 +756,10 @@ fn prune_legacy_global_nexus_session_start_hook_removes_only_legacy_entries() {
     assert_eq!(session_start[0]["matcher"], "startup");
     assert_eq!(session_start[0]["hooks"].as_array().unwrap().len(), 1);
     assert_eq!(session_start[0]["hooks"][0]["command"], "echo keep-custom");
-    assert_eq!(updated["hooks"]["PostToolUse"], initial["hooks"]["PostToolUse"]);
+    assert_eq!(
+        updated["hooks"]["PostToolUse"],
+        initial["hooks"]["PostToolUse"]
+    );
     assert_eq!(updated["hooks"]["Stop"], initial["hooks"]["Stop"]);
 
     // Second call is an idempotent no-op and does not rewrite the file.
@@ -849,7 +878,10 @@ fn prune_legacy_global_nexus_session_start_hook_preserves_0600_mode_and_other_ho
     let updated: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&hooks_path).unwrap()).unwrap();
     assert!(updated["hooks"].get("SessionStart").is_none());
-    assert_eq!(updated["hooks"]["PostToolUse"], initial["hooks"]["PostToolUse"]);
+    assert_eq!(
+        updated["hooks"]["PostToolUse"],
+        initial["hooks"]["PostToolUse"]
+    );
     assert_eq!(updated["hooks"]["Stop"], initial["hooks"]["Stop"]);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -901,7 +933,11 @@ fn prune_legacy_global_nexus_session_start_hook_refuses_symlink_target() {
         "symlink target file must remain unmodified"
     );
     assert_eq!(
-        std::fs::metadata(&target_path).unwrap().permissions().mode() & 0o777,
+        std::fs::metadata(&target_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o600
     );
 

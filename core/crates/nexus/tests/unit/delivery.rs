@@ -2131,8 +2131,7 @@ async fn deliver_as(
 // to paint, clears ONLY our untouched bus paste, releases the gate so Owner's typing lands in an
 // empty composer, and returns `headed_pre_entry_deferred` for safe bus retry.
 #[tokio::test]
-async fn gated_operator_typing_right_after_bus_paste_clears_paste_and_yields_unmixed_composer()
-{
+async fn gated_operator_typing_right_after_bus_paste_clears_paste_and_yields_unmixed_composer() {
     let rig = make_rig(OnEnter::Accept, false, &[]).await;
     let fake_for_paste = Arc::downgrade(&rig.fake);
     let screen_for_paste = Arc::downgrade(&rig.screen);
@@ -3508,7 +3507,8 @@ async fn controls_never_wait_out_a_held_input_lane() {
     let mut stop = Box::pin(native.harness.interrupt_active_turn());
     assert!(futures::poll!(stop.as_mut()).is_pending());
     assert_eq!(
-        native.rig.fake.snapshot(|s| s.other_writes), 1,
+        native.rig.fake.snapshot(|s| s.other_writes),
+        1,
         "T937: Escape must be written on the first poll, without the old 100ms test-lane wait",
     );
     tokio::time::timeout(Duration::from_secs(2), stop)
@@ -4184,8 +4184,7 @@ async fn claude_stop_waits_across_absent_and_incoherent_redraw_until_exact_compo
     for incoherent in [false, true] {
         let mut native = native_rig(OnEnter::Accept, &["owned queued input"]).await;
         let epoch_control = if incoherent {
-            let (screen, epoch, tx) =
-                epoch_screen(native.rig.fake.clone(), claude_frame(&native));
+            let (screen, epoch, tx) = epoch_screen(native.rig.fake.clone(), claude_frame(&native));
             wait_for("epoch seed", || screen.input_screen_available()).await;
             native.rig.screen = screen.clone();
             native.harness.input = Arc::new(ClaudeRawPtyInput {
@@ -5201,7 +5200,10 @@ async fn r1b_headed_delivery_mux_fenced_enter_controls_non_saturated_saturated_a
                 let (driver, _, _, _ev) = MuxClient::connect(&sock, &token, ClientRole::Driver)
                     .await
                     .unwrap();
-                driver.send_input(b"DRIVER_NONSAT\n".to_vec()).await.unwrap();
+                driver
+                    .send_input(b"DRIVER_NONSAT\n".to_vec())
+                    .await
+                    .unwrap();
                 assert!(
                     wait_for_cond(Duration::from_secs(3), || {
                         std::fs::read_to_string(&capture)
@@ -5406,8 +5408,7 @@ async fn transcript_queue_operation_confirms_native_queued_without_screen_queue_
     use std::io::Write;
 
     let native = native_rig(OnEnter::ClearOnly, &[]).await;
-    let (_tmp, store, session, paths, transcript_path) =
-        setup_bridge("s_t1165_2a_queued").await;
+    let (_tmp, store, session, paths, transcript_path) = setup_bridge("s_t1165_2a_queued").await;
 
     // Initial forward pass binds the live transcript source to `native.completion`.
     forward_once_with_observations(
@@ -5483,8 +5484,7 @@ async fn transcript_queue_operation_drives_send_now_ready_without_screen_queue_r
     use std::io::Write;
 
     let native = native_rig(OnEnter::ClearOnly, &[]).await;
-    let (_tmp, store, session, paths, transcript_path) =
-        setup_bridge("s_t1165_2a_send_now").await;
+    let (_tmp, store, session, paths, transcript_path) = setup_bridge("s_t1165_2a_send_now").await;
 
     let append_and_forward = |record: serde_json::Value| {
         let mut f = std::fs::OpenOptions::new()
@@ -5692,7 +5692,8 @@ async fn unreadable_hold_timeout_clears_own_paste_clears_stuck_and_requeues() {
         "once our unsent paste is cleared on unreadable_hold timeout, delivery must requeue (pre-entry deferred), not fail uncertain: {err}"
     );
     assert_eq!(
-        rig.fake.snapshot(|s| (s.pastes, s.enters, s.composer.clone())),
+        rig.fake
+            .snapshot(|s| (s.pastes, s.enters, s.composer.clone())),
         (1, 0, String::new()),
         "paste must be cleared and Enter never pressed"
     );

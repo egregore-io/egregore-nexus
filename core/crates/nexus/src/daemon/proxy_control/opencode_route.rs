@@ -121,9 +121,7 @@ fn save_route_record(
     })?;
     let tmp = parent.join(format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("route"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("route"),
         new_proxy_opaque_id()
     ));
     #[cfg(unix)]
@@ -390,7 +388,8 @@ fn spawn_route_background_task(
                                 Ok(_) => {
                                     consecutive_renew_failures = 0;
                                     record.ownership_revision = next_revision;
-                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                    if let Err(save_err) = save_route_record(&record_path, &record)
+                                    {
                                         tracing::warn!(
                                             target: "nexus::proxy",
                                             event = "proxy.route.persist_failed",
@@ -478,8 +477,7 @@ pub async fn prepare_opencode_proxy_route(
     let native_digest = sha256_hex(session_id.as_bytes());
     let now_ms = system_clock_ms();
     let account_ref =
-        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "opencode")
-            .await;
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "opencode").await;
     let has_attached_account = account_ref.is_some();
     if !has_attached_account {
         tracing::info!(
@@ -556,7 +554,10 @@ pub async fn prepare_opencode_proxy_route(
         base_url: base_url.clone(),
     };
     save_route_record(&record_path, &record)?;
-    state.record_session_proxy_slot(&nexus_contracts::SessionId(session_id.to_owned()), proxy_slot);
+    state.record_session_proxy_slot(
+        &nexus_contracts::SessionId(session_id.to_owned()),
+        proxy_slot,
+    );
 
     let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
 
@@ -652,10 +653,7 @@ async fn rebind_opencode_route_inner(
     record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
-    if let Some(witness_id) = reply
-        .get("firstRequestWitnessId")
-        .and_then(|v| v.as_str())
-    {
+    if let Some(witness_id) = reply.get("firstRequestWitnessId").and_then(|v| v.as_str()) {
         record.first_request_witness_id = Some(witness_id.to_owned());
     }
     save_route_record(&record_path, &record)?;

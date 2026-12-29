@@ -357,9 +357,15 @@ async fn cross_plugin_isolation_derived_read_grants_and_view_smuggling_defense()
         .plugin_batch(
             &tok_a,
             vec![
-                SqlStatement::new("CREATE TABLE plga_secret (k TEXT PRIMARY KEY, v TEXT)", vec![]),
+                SqlStatement::new(
+                    "CREATE TABLE plga_secret (k TEXT PRIMARY KEY, v TEXT)",
+                    vec![],
+                ),
                 SqlStatement::new("INSERT INTO plga_secret VALUES ('s1', 'topsecret')", vec![]),
-                SqlStatement::new("CREATE TABLE plga_public (id TEXT PRIMARY KEY, label TEXT)", vec![]),
+                SqlStatement::new(
+                    "CREATE TABLE plga_public (id TEXT PRIMARY KEY, label TEXT)",
+                    vec![],
+                ),
                 SqlStatement::new("INSERT INTO plga_public VALUES ('p1', 'visible')", vec![]),
                 SqlStatement::new(
                     "CREATE VIEW plga_public_v1 AS SELECT id, label FROM plga_public",
@@ -457,7 +463,11 @@ async fn cross_plugin_isolation_derived_read_grants_and_view_smuggling_defense()
     // B STILL cannot directly read `agents`
     assert!(matches!(
         engine
-            .plugin_query(&tok_b, SqlStatement::new("SELECT * FROM agents", vec![]), None)
+            .plugin_query(
+                &tok_b,
+                SqlStatement::new("SELECT * FROM agents", vec![]),
+                None
+            )
             .await,
         Err(PluginDbError::AuthorizerDenied { .. })
     ));
@@ -486,7 +496,11 @@ async fn cross_plugin_isolation_derived_read_grants_and_view_smuggling_defense()
     // B CANNOT read plga_secret (not granted)
     assert!(matches!(
         engine
-            .plugin_query(&tok_b, SqlStatement::new("SELECT * FROM plga_secret", vec![]), None)
+            .plugin_query(
+                &tok_b,
+                SqlStatement::new("SELECT * FROM plga_secret", vec![]),
+                None
+            )
             .await,
         Err(PluginDbError::AuthorizerDenied { .. })
     ));
@@ -545,7 +559,11 @@ async fn credentials_revocation_and_migration_mode_enforcement() {
     // Forged token rejected
     assert!(matches!(
         engine
-            .plugin_query("nx_plg_fake_123", SqlStatement::new("SELECT 1", vec![]), None)
+            .plugin_query(
+                "nx_plg_fake_123",
+                SqlStatement::new("SELECT 1", vec![]),
+                None
+            )
             .await,
         Err(PluginDbError::Unauthorized(_))
     ));
@@ -570,7 +588,10 @@ async fn credentials_revocation_and_migration_mode_enforcement() {
 
     // Enable migration hook -> elevated statement limit (e.g. 40 > normal 32) succeeds
     engine.set_migration_mode("mig", true).unwrap();
-    let mut stmts = vec![SqlStatement::new("CREATE TABLE mig_t (id INT PRIMARY KEY)", vec![])];
+    let mut stmts = vec![SqlStatement::new(
+        "CREATE TABLE mig_t (id INT PRIMARY KEY)",
+        vec![],
+    )];
     for i in 0..40 {
         stmts.push(SqlStatement::new(
             "INSERT INTO mig_t (id) VALUES (?)",
@@ -587,7 +608,10 @@ async fn credentials_revocation_and_migration_mode_enforcement() {
     let denied_again = engine
         .plugin_batch(
             &token,
-            vec![SqlStatement::new("INSERT INTO mig_t (id) VALUES (999)", vec![])],
+            vec![SqlStatement::new(
+                "INSERT INTO mig_t (id) VALUES (999)",
+                vec![],
+            )],
             PluginBatchMode::Migration,
         )
         .await;
@@ -597,7 +621,11 @@ async fn credentials_revocation_and_migration_mode_enforcement() {
     engine.revoke_credential("mig");
     assert!(matches!(
         engine
-            .plugin_query(&token, SqlStatement::new("SELECT count(*) FROM mig_t", vec![]), None)
+            .plugin_query(
+                &token,
+                SqlStatement::new("SELECT count(*) FROM mig_t", vec![]),
+                None
+            )
             .await,
         Err(PluginDbError::Unauthorized(_))
     ));
@@ -670,7 +698,11 @@ async fn runaway_recursive_cte_interrupted_on_read_and_write_without_wedging() {
         .await
         .unwrap();
     let q = engine
-        .plugin_query(&token, SqlStatement::new("SELECT n FROM run_nums", vec![]), None)
+        .plugin_query(
+            &token,
+            SqlStatement::new("SELECT n FROM run_nums", vec![]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(q.rows, vec![vec![json!(42)]]);
@@ -734,15 +766,24 @@ async fn per_plugin_budgets_and_cross_file_isolation_with_transport_db() {
         .await
         .unwrap();
     engine
-        .plugin_execute(&tok_noisy, SqlStatement::new("INSERT INTO noisy_log VALUES (1)", vec![]))
+        .plugin_execute(
+            &tok_noisy,
+            SqlStatement::new("INSERT INTO noisy_log VALUES (1)", vec![]),
+        )
         .await
         .unwrap();
     engine
-        .plugin_execute(&tok_noisy, SqlStatement::new("INSERT INTO noisy_log VALUES (2)", vec![]))
+        .plugin_execute(
+            &tok_noisy,
+            SqlStatement::new("INSERT INTO noisy_log VALUES (2)", vec![]),
+        )
         .await
         .unwrap();
     let rate_hit = engine
-        .plugin_execute(&tok_noisy, SqlStatement::new("INSERT INTO noisy_log VALUES (3)", vec![]))
+        .plugin_execute(
+            &tok_noisy,
+            SqlStatement::new("INSERT INTO noisy_log VALUES (3)", vec![]),
+        )
         .await;
     assert!(matches!(rate_hit, Err(PluginDbError::RateLimited(_))));
 
@@ -783,7 +824,10 @@ async fn per_plugin_budgets_and_cross_file_isolation_with_transport_db() {
         engine
             .plugin_execute(
                 &tok_quiet,
-                SqlStatement::new("INSERT INTO quiet_ok VALUES (?)", vec![SqlParam::Integer(i)]),
+                SqlStatement::new(
+                    "INSERT INTO quiet_ok VALUES (?)",
+                    vec![SqlParam::Integer(i)],
+                ),
             )
             .await
             .unwrap();
@@ -798,9 +842,7 @@ async fn drop_plugin_prefix_and_clear_volatile_prefix_only_affect_target_prefix(
     let _daemon = DaemonStore::open(db_path.to_str().unwrap()).await.unwrap();
     let engine = PluginDbEngine::open(&db_path).unwrap();
 
-    let tok_v = engine
-        .issue_credential(make_policy("vol", "vol_"))
-        .unwrap();
+    let tok_v = engine.issue_credential(make_policy("vol", "vol_")).unwrap();
     let tok_k = engine
         .issue_credential(make_policy("keep", "keep_"))
         .unwrap();
@@ -809,9 +851,15 @@ async fn drop_plugin_prefix_and_clear_volatile_prefix_only_affect_target_prefix(
         .plugin_batch(
             &tok_v,
             vec![
-                SqlStatement::new("CREATE TABLE vol_cache (id INT PRIMARY KEY, v TEXT)", vec![]),
+                SqlStatement::new(
+                    "CREATE TABLE vol_cache (id INT PRIMARY KEY, v TEXT)",
+                    vec![],
+                ),
                 SqlStatement::new("CREATE INDEX idx_vol_cache_v ON vol_cache (v)", vec![]),
-                SqlStatement::new("CREATE VIEW vol_cache_v AS SELECT id, v FROM vol_cache", vec![]),
+                SqlStatement::new(
+                    "CREATE VIEW vol_cache_v AS SELECT id, v FROM vol_cache",
+                    vec![],
+                ),
                 SqlStatement::new("INSERT INTO vol_cache VALUES (1, 'a'), (2, 'b')", vec![]),
             ],
             PluginBatchMode::Normal,
@@ -835,12 +883,20 @@ async fn drop_plugin_prefix_and_clear_volatile_prefix_only_affect_target_prefix(
     let cleared = engine.clear_volatile_prefix("vol_").await.unwrap();
     assert_eq!(cleared, 2);
     let q_v = engine
-        .plugin_query(&tok_v, SqlStatement::new("SELECT count(*) FROM vol_cache", vec![]), None)
+        .plugin_query(
+            &tok_v,
+            SqlStatement::new("SELECT count(*) FROM vol_cache", vec![]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(q_v.rows, vec![vec![json!(0)]]);
     let q_k = engine
-        .plugin_query(&tok_k, SqlStatement::new("SELECT id FROM keep_data", vec![]), None)
+        .plugin_query(
+            &tok_k,
+            SqlStatement::new("SELECT id FROM keep_data", vec![]),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(q_k.rows, vec![vec![json!(99)]]);
@@ -877,7 +933,9 @@ async fn trigger_escalation_denied_at_creation_and_under_volatile_clear() {
         .await
         .unwrap();
 
-    let tok = engine.issue_credential(make_policy("trgp", "trgp_")).unwrap();
+    let tok = engine
+        .issue_credential(make_policy("trgp", "trgp_"))
+        .unwrap();
     engine
         .plugin_batch(
             &tok,
@@ -934,7 +992,10 @@ async fn trigger_escalation_denied_at_creation_and_under_volatile_clear() {
         )
         .await
         .unwrap();
-    assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 1);
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -1015,7 +1076,10 @@ async fn prefix_overlap_rejected_and_global_write_budget_protects_core_writes() 
         engine
             .core_write_batch(vec![SqlStatement::new(
                 "INSERT OR REPLACE INTO daemon_state (key, value, updated_at) VALUES (?, 'ok', ?)",
-                vec![SqlParam::Text(format!("core_flood_{i}")), SqlParam::Integer(i)],
+                vec![
+                    SqlParam::Text(format!("core_flood_{i}")),
+                    SqlParam::Integer(i),
+                ],
             )])
             .await
             .unwrap();
@@ -1096,8 +1160,12 @@ async fn reindex_verifies_owning_table_and_blocks_core_indexes() {
     let engine = PluginDbEngine::open(&db_path).unwrap();
 
     // `idx_` and `trg_` prefixes must be rejected at credential issuance too.
-    assert!(engine.issue_credential(make_policy("bad_idx", "idx_")).is_err());
-    assert!(engine.issue_credential(make_policy("bad_trg", "trg_")).is_err());
+    assert!(engine
+        .issue_credential(make_policy("bad_idx", "idx_"))
+        .is_err());
+    assert!(engine
+        .issue_credential(make_policy("bad_trg", "trg_"))
+        .is_err());
 
     // Create a core index on `agents` whose name matches `idx_reidxp_*` to test tbl_name defense
     // even when index name matches the plugin's own naming pattern!
@@ -1213,7 +1281,8 @@ async fn privileged_plugin_concurrent_read_burst_queues_without_spurious_rate_li
 }
 
 #[tokio::test]
-async fn migration_mode_exempt_from_normal_rate_and_global_budgets_and_table_digest_verifies_content() {
+async fn migration_mode_exempt_from_normal_rate_and_global_budgets_and_table_digest_verifies_content(
+) {
     let dir = TempDir::new("migration-budget-and-digest");
     let db_path = dir.path().join("nexus.db");
     let _daemon = DaemonStore::open(db_path.to_str().unwrap()).await.unwrap();
@@ -1252,16 +1321,14 @@ async fn migration_mode_exempt_from_normal_rate_and_global_budgets_and_table_dig
         engine
             .plugin_batch(&tok, stmts, PluginBatchMode::Migration)
             .await
-            .unwrap_or_else(|err| panic!("migration batch #{batch_idx} must not be rate limited: {err:?}"));
+            .unwrap_or_else(|err| {
+                panic!("migration batch #{batch_idx} must not be rate limited: {err:?}")
+            });
     }
 
     // Verify deterministic table digest across row order and cross-prefix isolation.
     let digest_a = engine
-        .plugin_table_digest(
-            &tok,
-            "gateway_mig_rows",
-            vec!["id".into(), "body".into()],
-        )
+        .plugin_table_digest(&tok, "gateway_mig_rows", vec!["id".into(), "body".into()])
         .await
         .unwrap();
     assert_eq!(digest_a.row_count, 1600);
@@ -1271,7 +1338,10 @@ async fn migration_mode_exempt_from_normal_rate_and_global_budgets_and_table_dig
     let denied = engine
         .plugin_table_digest(&tok, "agents", vec!["agent_id".into()])
         .await;
-    assert!(matches!(denied, Err(PluginDbError::AuthorizerDenied { .. })));
+    assert!(matches!(
+        denied,
+        Err(PluginDbError::AuthorizerDenied { .. })
+    ));
 
     // Create a second table with the exact same rows inserted in reverse order -> identical digest.
     engine
@@ -1361,7 +1431,8 @@ fn privileged_write_budget_allows_post_boot_wal_headroom_while_keeping_standard_
 }
 
 #[tokio::test]
-async fn concurrent_daemon_store_write_batches_and_plugin_writes_have_zero_busy_or_spurious_timeout_errors() {
+async fn concurrent_daemon_store_write_batches_and_plugin_writes_have_zero_busy_or_spurious_timeout_errors(
+) {
     let dir = TempDir::new("rc72_lock_contention");
     let db_path = dir.path().join("nexus.db");
     let daemon = std::sync::Arc::new(
@@ -1461,7 +1532,9 @@ async fn concurrent_daemon_store_write_batches_and_plugin_writes_have_zero_busy_
                     .execute_write_batch("delivery_obligation_upsert_probe", &sql)
                     .await
                     .unwrap_or_else(|err| {
-                        panic!("core execute_write_batch #{i} failed under plugin contention: {err:?}")
+                        panic!(
+                            "core execute_write_batch #{i} failed under plugin contention: {err:?}"
+                        )
                     });
             }
             for i in 62..=101i64 {
@@ -1581,7 +1654,10 @@ async fn sequential_reads_reuse_bounded_pool_and_close_on_shutdown() {
         opened >= 1 && opened <= 16,
         "200 sequential reads must open at most 16 connections (opened {opened})"
     );
-    assert_eq!(opened, 1, "sequential reads should reuse one pooled connection");
+    assert_eq!(
+        opened, 1,
+        "sequential reads should reuse one pooled connection"
+    );
     assert!(engine.idle_read_connections() <= 16);
     assert_eq!(engine.idle_read_connections(), 1);
 
@@ -1715,11 +1791,17 @@ async fn shared_read_pool_isolates_per_plugin_rights_and_denial_attribution() {
         )
         .await
         .expect_err("alpha must not inherit beta authorizer rights on pooled connection");
-    assert!(matches!(alpha_denied, PluginDbError::AuthorizerDenied { .. }));
+    assert!(matches!(
+        alpha_denied,
+        PluginDbError::AuthorizerDenied { .. }
+    ));
     assert_eq!(engine.read_connections_opened(), 2);
     assert_eq!(engine.idle_read_connections(), 0);
     assert!(
-        engine.recent_denials().iter().any(|d| d.plugin_id == "alpha"),
+        engine
+            .recent_denials()
+            .iter()
+            .any(|d| d.plugin_id == "alpha"),
         "alpha denial must be recorded under alpha"
     );
 }
@@ -2059,7 +2141,10 @@ async fn wal_checkpoint_after_pooled_read_on_plain_store_fixture_diagnostics() {
     // before PluginDbEngine writes, matching real nexus.db initialization.
     store
         .conn
-        .execute("CREATE TABLE IF NOT EXISTS core_wal_probe (id INTEGER PRIMARY KEY)", ())
+        .execute(
+            "CREATE TABLE IF NOT EXISTS core_wal_probe (id INTEGER PRIMARY KEY)",
+            (),
+        )
         .await
         .expect("initialize WAL page 1");
     let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
@@ -2069,7 +2154,10 @@ async fn wal_checkpoint_after_pooled_read_on_plain_store_fixture_diagnostics() {
     engine
         .plugin_execute(
             &tok,
-            SqlStatement::new("CREATE TABLE walcheck_t (id INTEGER PRIMARY KEY, v TEXT)", vec![]),
+            SqlStatement::new(
+                "CREATE TABLE walcheck_t (id INTEGER PRIMARY KEY, v TEXT)",
+                vec![],
+            ),
         )
         .await
         .expect("create table");
@@ -2081,7 +2169,11 @@ async fn wal_checkpoint_after_pooled_read_on_plain_store_fixture_diagnostics() {
         .await
         .expect("insert row");
     let res = engine
-        .plugin_query(&tok, SqlStatement::new("SELECT v FROM walcheck_t", vec![]), None)
+        .plugin_query(
+            &tok,
+            SqlStatement::new("SELECT v FROM walcheck_t", vec![]),
+            None,
+        )
         .await
         .expect("pooled read");
     assert_eq!(res.rows[0][0], json!("a"));

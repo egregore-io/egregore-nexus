@@ -163,7 +163,8 @@ pub fn decide_agent_access(
     {
         return AgentAccessDecision::Grant(index);
     }
-    let owned = present(target.owner_agent_id).is_some() || present(target.owner_session_id).is_some();
+    let owned =
+        present(target.owner_agent_id).is_some() || present(target.owner_session_id).is_some();
     if !owned && mode == AgentAccessMode::Observe {
         return AgentAccessDecision::Unowned;
     }

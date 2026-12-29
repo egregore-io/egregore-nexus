@@ -132,7 +132,10 @@ fn model_picker_and_confirmation_dialog_match_lowercase_2_1_354_hints() {
         "    2. No, go back\n\n",
         "  ↑/↓ to navigate · enter to confirm · esc to cancel\n",
     );
-    assert_eq!(command_surface(confirm_dialog), CommandSurface::Confirmation);
+    assert_eq!(
+        command_surface(confirm_dialog),
+        CommandSurface::Confirmation
+    );
     let mut confirm_bytes = vec![];
     assert_eq!(
         SlashCommandStep::Confirm.write_if_matching(confirm_dialog, "/model sonnet", |bytes| {
@@ -313,7 +316,10 @@ fn queued_switch_blocked_on_unproved_native_boundary_expires_visibly_and_release
         .take_not_confirmed_fallback()
         .expect("timed-out queued switch must emit typed fallback outcome");
     assert_eq!(fallback.requested_model, "opus");
-    assert_eq!(fallback.resolved_model_id.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(
+        fallback.resolved_model_id.as_deref(),
+        Some("claude-opus-4-6")
+    );
     assert_eq!(fallback.requested_effort.as_deref(), Some("high"));
     assert_eq!(fallback.reason, "model_command_not_sent");
     assert_eq!(fallback.stage_guard, Some("native_turn_unknown"));
@@ -339,7 +345,10 @@ fn redraw_tolerant_single_detector_accepts_unlisted_footers_and_dim_placeholders
         "────────────────────────────────────────\n",
         "  Custom status · 42% context · 2 subagents active\n",
     );
-    assert_eq!(command_surface(future_footer), CommandSurface::EmptyComposer);
+    assert_eq!(
+        command_surface(future_footer),
+        CommandSurface::EmptyComposer
+    );
 
     // Dimmed placeholder in `full` pane classified as Empty (`Some("")`) by inspect_composer_draft.
     let dim_placeholder_screen = concat!(
@@ -439,7 +448,10 @@ fn confirmation_dialog_tolerates_border_wrapping_and_footer_changes_on_captured_
         "  ❯ 1. Yes, switch to high\n",
         "    2. No, go back\n",
     );
-    assert_eq!(command_surface(effort_variant), CommandSurface::Confirmation);
+    assert_eq!(
+        command_surface(effort_variant),
+        CommandSurface::Confirmation
+    );
     let mut effort_bytes = Vec::new();
     assert_eq!(
         SlashCommandStep::Confirm.write_if_matching(effort_variant, "/effort high", |b| {
@@ -455,7 +467,10 @@ fn confirmation_dialog_tolerates_border_wrapping_and_footer_changes_on_captured_
         (captured, "/model sonnet"),
         (cropped_no_footer, "/model haiku"),
         (
-            captured.replace("❯ 1.", "  1.").replace("2.", "❯ 2.").as_str(),
+            captured
+                .replace("❯ 1.", "  1.")
+                .replace("2.", "❯ 2.")
+                .as_str(),
             "/model opus",
         ),
         (effort_variant, "/effort low"),
@@ -531,7 +546,10 @@ fn post_timeout_late_dialog_watch_tracks_mid_turn_dialog_without_blocking_prompt
     // appears on screen (e.g. turn finished at 11s).
     let after_hold = Instant::now() + HOLD_TIMEOUT + Duration::from_millis(50);
     assert!(ctrl.expire_holding_state_if_due(after_hold));
-    assert!(!ctrl.blocks_prompt(), "delivery queue must be released at 8s");
+    assert!(
+        !ctrl.blocks_prompt(),
+        "delivery queue must be released at 8s"
+    );
     assert!(!ctrl.blocked_by_old_command());
     assert!(
         ctrl.has_active_late_dialog_watch(after_hold),
@@ -544,7 +562,9 @@ fn post_timeout_late_dialog_watch_tracks_mid_turn_dialog_without_blocking_prompt
     assert!(hints.iter().any(|h| h == "Opus"));
     assert_eq!(gen, Some(42));
     assert!(authorized);
-    assert!(ctrl.late_dialog_command("other-session", after_hold).is_none());
+    assert!(ctrl
+        .late_dialog_command("other-session", after_hold)
+        .is_none());
 
     // One-shot claim prevents double Enter/Esc.
     assert!(ctrl.claim_late_dialog_cleanup());
@@ -602,7 +622,10 @@ fn post_timeout_late_dialog_watch_tracks_mid_turn_dialog_without_blocking_prompt
     mismatch.staged();
     mismatch.sent_once(6);
     mismatch.mark_confirmation_canceled();
-    assert_eq!(mismatch.reason(), Some("model_switch_confirmation_mismatch"));
+    assert_eq!(
+        mismatch.reason(),
+        Some("model_switch_confirmation_mismatch")
+    );
     assert!(!mismatch.blocks_prompt());
     assert!(!mismatch.blocked_by_old_command());
     assert!(!mismatch.has_active_late_dialog_watch(Instant::now()));
@@ -616,7 +639,8 @@ fn post_timeout_late_dialog_watch_tracks_mid_turn_dialog_without_blocking_prompt
 fn prompt_gutter_is_not_part_of_the_typed_command() {
     use nexus_harness_claude::native::model_catalog::command_surface_with_draft;
     let rule = "─".repeat(40);
-    let screen = |draft: &str| format!("{rule}\n❯\u{a0}{draft}\n{rule}\n  ⏵⏵ bypass permissions on");
+    let screen =
+        |draft: &str| format!("{rule}\n❯\u{a0}{draft}\n{rule}\n  ⏵⏵ bypass permissions on");
     let wrote = |step: SlashCommandStep, draft: &str| {
         let mut wrote = Vec::new();
         step.write_if_matching_with_draft(
@@ -639,8 +663,14 @@ fn prompt_gutter_is_not_part_of_the_typed_command() {
     assert_eq!(wrote(SlashCommandStep::Submit, "/model sonnet"), b"\r");
     assert_eq!(wrote(SlashCommandStep::Retract, "/model sonnet"), b"\x15");
     for other in ["", "/model sonnet please", "\u{a0}/model sonnet"] {
-        assert!(wrote(SlashCommandStep::Submit, other).is_empty(), "{other:?}");
-        assert!(wrote(SlashCommandStep::Retract, other).is_empty(), "{other:?}");
+        assert!(
+            wrote(SlashCommandStep::Submit, other).is_empty(),
+            "{other:?}"
+        );
+        assert!(
+            wrote(SlashCommandStep::Retract, other).is_empty(),
+            "{other:?}"
+        );
     }
 }
 

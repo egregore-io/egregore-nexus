@@ -250,10 +250,8 @@ fn numbers_beyond_js_safe_integer_and_exact_decimals_are_not_rounded() {
 #[test]
 fn pinned_artifacts_match_upstream_hashes_and_are_local_only() {
     use nexus_contracts::acp::{ACP_SCHEMA, ACP_SCHEMA_SHA256};
-    let provenance: Value = serde_json::from_str(include_str!(
-        "../../../../sdk/fixtures/acp/provenance.json"
-    ))
-    .unwrap();
+    let provenance: Value =
+        serde_json::from_str(include_str!("../../../../sdk/fixtures/acp/provenance.json")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(ACP_SCHEMA.as_bytes())),
         ACP_SCHEMA_SHA256

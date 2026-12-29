@@ -71,10 +71,17 @@ async fn restarted_mem_stream_ids_do_not_drop_resumed_turn_or_collide_turn_ids()
         .await
         .expect("append assistant");
     let end_id = streams
-        .append(&sid, "turn_end", &json!({ "outcome": "completed" }).to_string())
+        .append(
+            &sid,
+            "turn_end",
+            &json!({ "outcome": "completed" }).to_string(),
+        )
         .await
         .expect("append turn_end");
-    assert!(end_id < 100, "new boot stream_event_id must be < old cursor");
+    assert!(
+        end_id < 100,
+        "new boot stream_event_id must be < old cursor"
+    );
 
     materialize_agent_update(
         &store,
@@ -131,12 +138,20 @@ async fn turn_exceeding_2000_rows_still_materializes_and_does_not_wedge_subseque
     // Emit 2,015 chunks on a split-authority store (default cap 2,000 rows) so earliest rows evict before TurnEnd.
     for i in 0..2015 {
         streams
-            .append(&sid, "text", &json!({ "text": format!("chunk-{i} ") }).to_string())
+            .append(
+                &sid,
+                "text",
+                &json!({ "text": format!("chunk-{i} ") }).to_string(),
+            )
             .await
             .expect("append chunk");
     }
     let end1 = streams
-        .append(&sid, "turn_end", &json!({ "outcome": "completed" }).to_string())
+        .append(
+            &sid,
+            "turn_end",
+            &json!({ "outcome": "completed" }).to_string(),
+        )
         .await
         .expect("append turn 1 end");
 
@@ -152,11 +167,19 @@ async fn turn_exceeding_2000_rows_still_materializes_and_does_not_wedge_subseque
 
     // Subsequent turn must also materialize cleanly without staying wedged.
     streams
-        .append(&sid, "text", &json!({ "text": "second turn ok" }).to_string())
+        .append(
+            &sid,
+            "text",
+            &json!({ "text": "second turn ok" }).to_string(),
+        )
         .await
         .expect("append turn 2 chunk");
     let end2 = streams
-        .append(&sid, "turn_end", &json!({ "outcome": "completed" }).to_string())
+        .append(
+            &sid,
+            "turn_end",
+            &json!({ "outcome": "completed" }).to_string(),
+        )
         .await
         .expect("append turn 2 end");
 
@@ -175,15 +198,25 @@ async fn turn_exceeding_2000_rows_still_materializes_and_does_not_wedge_subseque
         .turns_page_for_session(&sid, None, 10)
         .await
         .expect("list turns");
-    assert_eq!(turns.len(), 2, "both the >2000-row turn and the next turn must be saved");
+    assert_eq!(
+        turns.len(),
+        2,
+        "both the >2000-row turn and the next turn must be saved"
+    );
     let turn_ids: Vec<String> = turns.iter().map(|t| t.id.clone()).collect();
     let msgs = repo
         .messages_for_turns(&turn_ids)
         .await
         .expect("list messages");
     let combined: String = msgs.iter().map(|m| m.content_json.as_str()).collect();
-    assert!(combined.contains("chunk-2014"), "tail of long turn must survive");
-    assert!(combined.contains("second turn ok"), "subsequent turn must be saved");
+    assert!(
+        combined.contains("chunk-2014"),
+        "tail of long turn must survive"
+    );
+    assert!(
+        combined.contains("second turn ok"),
+        "subsequent turn must be saved"
+    );
 }
 
 #[tokio::test]
@@ -214,7 +247,11 @@ async fn split_store_materializer_preserves_raw_stream_events_for_gateway_replay
         .await
         .expect("append chunk");
     let end_id = streams
-        .append(&sid, "turn_end", &json!({ "outcome": "completed" }).to_string())
+        .append(
+            &sid,
+            "turn_end",
+            &json!({ "outcome": "completed" }).to_string(),
+        )
         .await
         .expect("append turn_end");
 
@@ -293,9 +330,7 @@ async fn existing_name_only_job_grants_remain_visible_and_manageable() {
         principal_id: None,
     };
 
-    let listed = rpc_jobs_list(&state, &caller)
-        .await
-        .expect("rpc_jobs_list");
+    let listed = rpc_jobs_list(&state, &caller).await.expect("rpc_jobs_list");
     let jobs = listed["jobs"].as_array().expect("jobs array");
     assert_eq!(
         jobs.len(),

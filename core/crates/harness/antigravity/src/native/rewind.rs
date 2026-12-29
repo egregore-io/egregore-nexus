@@ -46,8 +46,13 @@ pub enum AgyRewindError {
     NotIdle(String),
     HumanDraftPresent,
     NoUserMessages,
-    PickerTimeout { captured_screen: String },
-    TargetMismatch { expected: String, captured_screen: String },
+    PickerTimeout {
+        captured_screen: String,
+    },
+    TargetMismatch {
+        expected: String,
+        captured_screen: String,
+    },
     Transport(String),
 }
 
@@ -96,7 +101,9 @@ impl ScreenRewindDriver {
                 "Antigravity prompt is not idle".to_string(),
             ));
         }
-        let has_draft = driver.has_human_draft().map_err(AgyRewindError::Transport)?;
+        let has_draft = driver
+            .has_human_draft()
+            .map_err(AgyRewindError::Transport)?;
         if has_draft {
             return Err(AgyRewindError::HumanDraftPresent);
         }
@@ -116,7 +123,12 @@ impl ScreenRewindDriver {
             if lower.contains("no user messages to rewind to") {
                 return Err(AgyRewindError::NoUserMessages);
             }
-            if lower.contains("rewind") && (lower.contains("checkpoint") || lower.contains("select") || lower.contains("❯") || lower.contains(">")) {
+            if lower.contains("rewind")
+                && (lower.contains("checkpoint")
+                    || lower.contains("select")
+                    || lower.contains("❯")
+                    || lower.contains(">"))
+            {
                 picker_ready = true;
                 break;
             }

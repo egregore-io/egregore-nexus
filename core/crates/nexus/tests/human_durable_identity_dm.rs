@@ -300,7 +300,10 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     );
     let (reply_op_from, reply_op_to) =
         message_agent_ids(&state.store, &reply_op_ack.message_id.0).await;
-    assert_eq!(reply_op_from.as_deref(), Some(coordinator_agent_id.0.as_str()));
+    assert_eq!(
+        reply_op_from.as_deref(),
+        Some(coordinator_agent_id.0.as_str())
+    );
     assert_eq!(reply_op_to.as_deref(), Some(owner_id.as_str()));
 
     // 4. Agent reply via `nexus dm "Local Owner"` resolves to the same durable id with 0 fanout.
@@ -416,10 +419,7 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
         .await
         .expect("list_agent_identities");
     assert!(
-        !agent_list
-            .agents
-            .iter()
-            .any(|a| a.agent_id.0 == owner_id),
+        !agent_list.agents.iter().any(|a| a.agent_id.0 == owner_id),
         "human owner must not appear in list_agent_identities: {:?}",
         agent_list.agents
     );
