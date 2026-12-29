@@ -987,3 +987,182 @@ fn claude_receipt_tolerates_tab_expansion_but_preserves_line_boundaries() {
         assert!(!matches("run task next"));
     }
 }
+
+#[tokio::test]
+async fn headless_inferred_proxy_falls_back_to_transcript_and_deduplicates_with_proxy() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    let mut ws_rx = state.ws.subscribe();
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = nexus_common::now();
+
+    // Session A: headless, inferred_proxy=true (supervisor_has_proxy_route=true, explicit=None),
+    // no proxy input_seen ever arrives -> must confirm via transcript fallback after grace window.
+    let fallback_transcript = dir.path().join("headless_fallback.jsonl");
+    std::fs::write(&fallback_transcript, "").unwrap();
+    state
+        .delivery_confirmation
+        .set_session_transcript_path("s_headless_fallback", fallback_transcript.clone());
+    let fallback_baseline = state.delivery_confirmation.capture_transcript_baseline(
+        "",
+        "claude",
+        "s_headless_fallback",
+        None,
+    );
+    state.delivery_confirmation.spawn_transcript_watch_if_needed(
+        state.ws.clone(),
+        String::new(),
+        "claude".into(),
+        "s_headless_fallback".into(),
+        Some("a_fallback".into()),
+        None,
+        false, // headless
+        true,  // inferred proxy route
+        fallback_baseline,
+        Some("cm_headless_fallback".into()),
+        "fallback delivery check".into(),
+    );
+    std::fs::write(
+        &fallback_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "isMeta": false,
+                "timestamp": now_ms,
+                "message": { "role": "user", "content": "fallback delivery check" }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Session B: headless, inferred_proxy=true, proxy input_seen fires before grace expires ->
+    // proxy wins cleanly and transcript watcher must never emit a second event.
+    let proxy_wins_transcript = dir.path().join("headless_proxy_wins.jsonl");
+    std::fs::write(&proxy_wins_transcript, "").unwrap();
+    state
+        .delivery_confirmation
+        .set_session_transcript_path("s_headless_proxy_wins", proxy_wins_transcript.clone());
+    let proxy_wins_baseline = state.delivery_confirmation.capture_transcript_baseline(
+        "",
+        "claude",
+        "s_headless_proxy_wins",
+        None,
+    );
+    state.delivery_confirmation.spawn_transcript_watch_if_needed(
+        state.ws.clone(),
+        String::new(),
+        "claude".into(),
+        "s_headless_proxy_wins".into(),
+        Some("a_proxy_wins".into()),
+        None,
+        false, // headless
+        true,  // inferred proxy route
+        proxy_wins_baseline,
+        Some("cm_headless_proxy_wins".into()),
+        "proxy wins delivery check".into(),
+    );
+    std::fs::write(
+        &proxy_wins_transcript,
+        format!(
+            "{}\n",
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "isMeta": false,
+                "timestamp": now_ms,
+                "message": { "role": "user", "content": "proxy wins delivery check" }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Proxy confirms Session B first (well within the fallback grace window).
+    let proxy_input = DeliveryConfirmationInput {
+        harness: "claude",
+        session_id: "s_headless_proxy_wins",
+        agent_id: Some("a_proxy_wins"),
+        client_message_id: Some("cm_headless_proxy_wins"),
+        provider: Some("anthropic"),
+        proxy_routed: true,
+        headed: false,
+        proxy_input_seen: Some(NativeDeliveryPosition {
+            index: Some(0),
+            ts_ms: Some(now_ms),
+        }),
+        transcript_seen: None,
+    };
+    state
+        .delivery_confirmation
+        .confirm_and_emit(&state.ws, &proxy_input)
+        .await
+        .expect("proxy input_seen must confirm session B");
+
+    let mut fallback_events: Vec<serde_json::Value> = Vec::new();
+    let mut proxy_wins_events: Vec<serde_json::Value> = Vec::new();
+    let mut sent_late_proxy = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await {
+            if notif.method != "agent.update" {
+                continue;
+            }
+            let Some(params) = notif.params.as_ref() else {
+                continue;
+            };
+            if params.get("kind").and_then(|v| v.as_str()) != Some("delivery_status") {
+                continue;
+            }
+            let data = params["data"].clone();
+            match data["clientMessageId"].as_str() {
+                Some("cm_headless_fallback") => {
+                    fallback_events.push(data);
+                    if !sent_late_proxy {
+                        sent_late_proxy = true;
+                        let late_proxy = DeliveryConfirmationInput {
+                            harness: "claude",
+                            session_id: "s_headless_fallback",
+                            agent_id: Some("a_fallback"),
+                            client_message_id: Some("cm_headless_fallback"),
+                            provider: Some("anthropic"),
+                            proxy_routed: true,
+                            headed: false,
+                            proxy_input_seen: Some(NativeDeliveryPosition {
+                                index: Some(0),
+                                ts_ms: Some(now_ms),
+                            }),
+                            transcript_seen: None,
+                        };
+                        let _ = state
+                            .delivery_confirmation
+                            .confirm_and_emit(&state.ws, &late_proxy)
+                            .await;
+                    }
+                }
+                Some("cm_headless_proxy_wins") => proxy_wins_events.push(data),
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(
+        fallback_events.len(),
+        1,
+        "headless inferred-proxy session must emit exactly one DeliveryStatus (even after late proxy input_seen)"
+    );
+    assert_eq!(fallback_events[0]["confirmed"], json!(true));
+    assert_eq!(fallback_events[0]["confirmedBy"], json!("transcript"));
+    assert_eq!(fallback_events[0]["proxyRouted"], json!(true));
+    assert_eq!(fallback_events[0]["nativePosition"]["index"], json!(0));
+
+    assert_eq!(
+        proxy_wins_events.len(),
+        1,
+        "proxy-confirmed headless session must not double-emit from transcript fallback"
+    );
+    assert_eq!(proxy_wins_events[0]["confirmed"], json!(true));
+    assert_eq!(proxy_wins_events[0]["confirmedBy"], json!("proxy"));
+}
