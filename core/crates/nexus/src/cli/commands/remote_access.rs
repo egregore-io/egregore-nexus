@@ -435,6 +435,7 @@ mod tests {
     #[tokio::test]
     async fn remote_access_status_enable_disable_hit_gateway_and_surface_errors() {
         let dir = TempDir::new().unwrap();
+        let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
         let (url, state, _server) = spawn_mock_remote_access_gateway().await;
         std::fs::write(
             dir.path().join("gateway.json"),
@@ -528,6 +529,7 @@ mod tests {
         assert!(notice.contains("nexus remote-access disable"));
 
         let dir = TempDir::new().unwrap();
+        let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
         let (url, state, _server) = spawn_mock_remote_access_gateway().await;
         {
             let mut guard = state.lock().unwrap();

@@ -306,6 +306,7 @@ fn ttl_and_url_parsers_validate_inputs() {
 #[tokio::test]
 async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, state, _server) = spawn_mock_gateway(false).await;
     std::fs::write(
         dir.path().join("gateway.json"),
@@ -428,6 +429,7 @@ async fn accept_and_invite_talk_persist_setting_and_restart_on_501() {
 #[tokio::test]
 async fn accept_bootstraps_gateway_with_talk_when_missing() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, _state, _server) = spawn_mock_gateway(true).await;
 
     struct MissingGatewayBootstrap {
@@ -491,6 +493,7 @@ async fn accept_bootstraps_gateway_with_talk_when_missing() {
 #[tokio::test]
 async fn list_shows_short_node_id_show_prints_full_ids_and_rename_calls_api() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, state, _server) = spawn_mock_gateway(true).await;
     std::fs::write(
         dir.path().join("gateway.json"),
@@ -632,6 +635,7 @@ fn visibility_cli_parses_opaque_strings_and_help_has_no_side_effects() {
 #[tokio::test]
 async fn invite_visibility_is_optional_and_passed_unchanged_to_existing_api() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, state, server) = spawn_mock_gateway(true).await;
     std::fs::write(
         dir.path().join("gateway.json"),
@@ -679,6 +683,7 @@ async fn invite_visibility_is_optional_and_passed_unchanged_to_existing_api() {
 #[tokio::test]
 async fn visibility_update_posts_raw_selector_and_keeps_gateway_version_error_actionable() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, state, server) = spawn_mock_gateway(true).await;
     std::fs::write(
         dir.path().join("gateway.json"),
@@ -857,6 +862,7 @@ fn invite_formatting_shows_human_expiry_relay_and_accept_command() {
 #[tokio::test]
 async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token() {
     let dir = TempDir::new().unwrap();
+    let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
     let (url, state, _server) = spawn_mock_gateway(true).await;
     std::fs::write(
         dir.path().join("gateway.json"),
