@@ -312,3 +312,68 @@ fn detect_codex_rollout_model_provider_reads_session_meta_from_codex_home() {
         None
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unattached_codex_home_symlinks_host_auth_and_clears_stale_placeholder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host_codex = dir.path().join("host-codex");
+    std::fs::create_dir_all(&host_codex).expect("mkdir host codex");
+    let real_auth = json!({
+        "tokens": { "access_token": "real-chatgpt-token-keep-me", "account_id": "acct_host" }
+    })
+    .to_string();
+    std::fs::write(host_codex.join("auth.json"), &real_auth).expect("write host auth.json");
+
+    let server_dir = dir.path().join("server");
+    let proxied_dir = server_dir.join("codex-home-proxied");
+    std::fs::create_dir_all(&proxied_dir).expect("mkdir proxied dir");
+    std::fs::write(
+        proxied_dir.join("auth.json"),
+        json!({ "OPENAI_API_KEY": "nx_proxy_placeholder_stale_agent" }).to_string(),
+    )
+    .expect("seed stale placeholder auth.json");
+
+    let out =
+        nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+            &server_dir,
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("prepare unattached codex home");
+    let auth_path = out.join("auth.json");
+    assert!(
+        std::fs::symlink_metadata(&auth_path)
+            .expect("auth metadata")
+            .file_type()
+            .is_symlink(),
+        "unattached proxied CODEX_HOME must symlink host auth.json"
+    );
+    let resolved = std::fs::read_to_string(&auth_path).expect("read linked auth.json");
+    assert_eq!(resolved, real_auth);
+    assert!(!resolved.contains("nx_proxy_placeholder_"));
+
+    // Switching back to an attached account MUST replace the symlink with a placeholder-only file.
+    let attached =
+        nexus::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+            &server_dir,
+            "nx_proxy_placeholder_attached_acct",
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("prepare attached codex home");
+    let attached_auth_path = attached.join("auth.json");
+    assert!(
+        !std::fs::symlink_metadata(&attached_auth_path)
+            .expect("attached auth metadata")
+            .file_type()
+            .is_symlink(),
+        "attached proxied CODEX_HOME must never symlink host auth.json"
+    );
+    let attached_auth =
+        std::fs::read_to_string(&attached_auth_path).expect("read attached auth.json");
+    assert!(attached_auth.contains("nx_proxy_placeholder_attached_acct"));
+    assert!(!attached_auth.contains("real-chatgpt-token-keep-me"));
+}

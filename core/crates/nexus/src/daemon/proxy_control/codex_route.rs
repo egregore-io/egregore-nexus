@@ -128,6 +128,33 @@ pub async fn prepare_proxied_codex_home_for_session(
     source_codex_home: Option<&Path>,
     target_thread_id: Option<&str>,
 ) -> Result<PathBuf, String> {
+    prepare_proxied_codex_home_inner(
+        server_dir,
+        Some(placeholder_api_key),
+        source_codex_home,
+        target_thread_id,
+    )
+    .await
+}
+
+/// Prepare an owner-only (`0o700`) proxy-routed `CODEX_HOME` for an unattached Codex session
+/// (no Nexus account binding or `OPENAI_API_KEY` override). Symlinks host `~/.codex/auth.json`
+/// instead of writing a placeholder token so pass-through proxy requests carry the machine's real
+/// Codex sign-in instead of triggering upstream HTTP 401.
+pub async fn prepare_unattached_codex_home_for_session(
+    server_dir: &Path,
+    source_codex_home: Option<&Path>,
+    target_thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    prepare_proxied_codex_home_inner(server_dir, None, source_codex_home, target_thread_id).await
+}
+
+async fn prepare_proxied_codex_home_inner(
+    server_dir: &Path,
+    placeholder_api_key: Option<&str>,
+    source_codex_home: Option<&Path>,
+    target_thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
     let proxied_dir = server_dir.join("codex-home-proxied");
     if let Ok(meta) = std::fs::symlink_metadata(&proxied_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -201,8 +228,54 @@ pub async fn prepare_proxied_codex_home_for_session(
         }
     }
 
-    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     let auth_path = proxied_dir.join("auth.json");
+    let Some(placeholder_api_key) = placeholder_api_key else {
+        // Unattached pass-through session: never leave a stale `nx_proxy_placeholder_*` auth.json
+        // behind; link the machine's real `auth.json` when present so ChatGPT/OpenAI auth succeeds.
+        if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
+            if !meta.file_type().is_symlink() {
+                let is_stale_placeholder = std::fs::read_to_string(&auth_path)
+                    .ok()
+                    .is_some_and(|raw| raw.contains("nx_proxy_placeholder_"));
+                if is_stale_placeholder {
+                    std::fs::remove_file(&auth_path).map_err(|e| {
+                        format!(
+                            "remove stale placeholder auth.json in proxied CODEX_HOME {}: {e}",
+                            auth_path.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        if let Some(real_codex) = real_codex_home.as_deref() {
+            if real_codex != proxied_dir.as_path() {
+                let src_auth = real_codex.join("auth.json");
+                if src_auth.exists() && std::fs::symlink_metadata(&auth_path).is_err() {
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&src_auth, &auth_path).map_err(|e| {
+                            format!(
+                                "symlink host auth.json into unattached proxied CODEX_HOME {}: {e}",
+                                auth_path.display()
+                            )
+                        })?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::fs::copy(&src_auth, &auth_path).map_err(|e| {
+                            format!(
+                                "copy host auth.json into unattached proxied CODEX_HOME {}: {e}",
+                                auth_path.display()
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        return Ok(proxied_dir);
+    };
+
+    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(&auth_path).map_err(|e| {

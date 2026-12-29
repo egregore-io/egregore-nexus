@@ -732,21 +732,51 @@ impl AppState {
                             }
                         }
                     }
-                    // Provision an isolated proxied CODEX_HOME that symlinks sessions/config (never
-                    // auth.json) and carries a WAL-safe state_*.sqlite snapshot so headless
-                    // codex-acp starts in <1s without backfilling gigabytes of rollouts.
+                    // Provision a single proxied CODEX_HOME that symlinks sessions/config and
+                    // carries a WAL-safe state_*.sqlite snapshot so headless codex-acp starts in
+                    // <1s without backfilling gigabytes of rollouts.
+                    // - When an account is attached in Nexus (or `OPENAI_API_KEY` was supplied),
+                    //   write a placeholder-only `auth.json` (proxy injects the real credential).
+                    // - When unattached (no Nexus account binding or key), symlink machine
+                    //   `~/.codex/auth.json` so pass-through proxy requests do not send a bogus
+                    //   `nx_proxy_placeholder_*` bearer token and fail with HTTP 401.
                     let server_dir = std::path::Path::new(self.nexus_home())
                         .join("codex-sessions")
                         .join(&session.0);
-                    let placeholder_key = format!("nx_proxy_placeholder_{agent_id}");
-                    match crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
-                        &server_dir,
-                        &placeholder_key,
-                        Some(store_home),
-                        resume_key,
-                    )
-                    .await
-                    {
+                    let account_ref =
+                        crate::daemon::account_launch::lookup_account_ref(
+                            &self.store,
+                            agent_id,
+                            "codex",
+                        )
+                        .await;
+                    let has_env_api_key = env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "OPENAI_API_KEY")
+                        .is_some_and(|(_, v)| !v.trim().is_empty());
+                    let use_placeholder_auth = account_ref
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+                        || has_env_api_key;
+                    let prep_res = if use_placeholder_auth {
+                        let placeholder_key = format!("nx_proxy_placeholder_{agent_id}");
+                        crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+                            &server_dir,
+                            &placeholder_key,
+                            Some(store_home),
+                            resume_key,
+                        )
+                        .await
+                    } else {
+                        crate::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+                            &server_dir,
+                            Some(store_home),
+                            resume_key,
+                        )
+                        .await
+                    };
+                    match prep_res {
                         Ok(proxied_home) => {
                             env.retain(|(k, _)| k != "CODEX_HOME");
                             env.push((
