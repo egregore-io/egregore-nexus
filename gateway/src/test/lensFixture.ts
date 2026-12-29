@@ -95,7 +95,9 @@ export async function expectIdleLens(connect: () => WebSocket, dropPongs = false
     expect(ws.readyState).toBe(WebSocket.OPEN);
     if (dropPongs) {
       healthy = false;
-      await vi.advanceTimersByTimeAsync(60_000);
+      for (let i = 0; i < 4; i++) {
+        await vi.advanceTimersByTimeAsync(20_000);
+      }
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED));
     }
     return ws;

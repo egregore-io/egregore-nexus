@@ -29,7 +29,7 @@ describe("gateway/webconsole package split", () => {
     expect(job).toContain(install);
     expect(job.indexOf("pnpm/action-setup@v4")).toBeLessThan(job.indexOf(install));
     expect(job.indexOf("actions/setup-node@v4")).toBeLessThan(job.indexOf(install));
-    expect(job.indexOf(install)).toBeLessThan(job.indexOf("scripts/check rust -p egregore-nexus"));
+    expect(job.indexOf(install)).toBeLessThan(job.indexOf("scripts/check rust-test -p egregore-nexus"));
   });
 
   it("builds packed webconsole assets before the Gateway regression gate", () => {

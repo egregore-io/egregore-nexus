@@ -1717,6 +1717,11 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
 
   it("rate-limits public device-auth POST routes and repeated invalid confirmation codes", async () => {
     const env = await createTestEnv();
+    await updateRemoteAccessPolicy(env.db, {
+      enabled: true,
+      carrierMode: "direct",
+      now: env.getClock(),
+    });
 
     // Issue and claim an enrollment so confirmation code checks execute.
     const issuedRes = await env.dispatch(
@@ -1738,8 +1743,8 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           pairingCode: issued.pairingCode,
-          label: "Rate Limit Phone",
-          deviceKind: "phone",
+          label: "Rate Limit Desktop",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(
@@ -1795,6 +1800,11 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
 
   it("tracks pending owner-peer revocations durably until each approved owner peer confirms sync", async () => {
     const env = await createTestEnv();
+    await updateRemoteAccessPolicy(env.db, {
+      enabled: true,
+      carrierMode: "direct",
+      now: env.getClock(),
+    });
     await env.db.execute({
       sql: `INSERT INTO gateway_peer_links
               (node_name, link_id, direction, mode, approval_state, token_hash, status, created_at, updated_at)
@@ -1821,8 +1831,8 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           pairingCode: enrolled.pairingCode,
-          label: "Phone",
-          deviceKind: "phone",
+          label: "Desktop",
+          deviceKind: "desktop",
           authKind: "ed25519",
           publicKeySpkiB64: key.spkiB64,
           proofSignatureB64: key.sign(
@@ -1863,7 +1873,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     ]);
     expect(beforeSync.devices.find((d) => d.deviceId === device.deviceId)?.pendingRevocationPeers).toEqual(["peer_b"]);
 
-    const caller = { node: "home", kind: "human" as const, tier: "admin" as const, principalId: "local-operator" };
+    const caller = { name: "operator", node: "home", kind: "human" as const, tier: "admin" as const, principalId: "local-operator" };
     const failingManager = {
       localNodeName: "home",
       currentLinkMode: () => "owner" as const,
@@ -1915,8 +1925,8 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
             pairingCode: enrolled2.pairingCode,
-            label: "Tablet",
-            deviceKind: "phone",
+            label: "Desktop 2",
+            deviceKind: "desktop",
             authKind: "ed25519",
             publicKeySpkiB64: key2.spkiB64,
             proofSignatureB64: key2.sign(
