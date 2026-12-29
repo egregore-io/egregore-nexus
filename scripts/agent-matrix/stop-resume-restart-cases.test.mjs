@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  classifyPromptOutcome,
   cleanDiagnosticStderr,
+  evaluateCase5MessageOutcome,
   evaluateIncarnationTransition,
   evaluateTerminalAttachOutput,
   isPooledCodexAppServerArgv,
@@ -194,4 +196,124 @@ test('parseRestartCliJson parses clean and prefixed JSON payloads from nexus res
     { sessionId: 's_2', scheduled: false },
   );
   assert.equal(parseRestartCliJson('not json'), null);
+});
+
+function validCase5Input(overrides = {}) {
+  return {
+    beforeOk: true,
+    beforeCount: 1,
+    restartOk: true,
+    restartReason: '',
+    sentWhileRestartInFlight: true,
+    duringOutcome: 'accepted',
+    duringReplyOk: true,
+    duringCount: 1,
+    stopOk: true,
+    stopWaitTimedOut: false,
+    durableStopped: true,
+    stoppedOutcome: 'refused',
+    stoppedErrorMessage: 'Message moved to dead-letter queue because the target runtime is offline',
+    stoppedCount: 0,
+    expectedStoppedPolicy: 'refused',
+    resumeOk: true,
+    afterOk: true,
+    afterCount: 1,
+    ...overrides,
+  };
+}
+
+test('classifyPromptOutcome distinguishes transport errors, RPC refusals, and acceptances', () => {
+  assert.equal(classifyPromptOutcome(null), 'transport_error');
+  assert.equal(classifyPromptOutcome({ transportError: 'ECONNRESET' }), 'transport_error');
+  assert.equal(classifyPromptOutcome({ error: { message: 'dead-letter' } }), 'refused');
+  assert.equal(classifyPromptOutcome({ result: { ok: true } }), 'accepted');
+});
+
+test('evaluateCase5MessageOutcome passes consistent refused/0 and accepted/1 outcomes', () => {
+  assert.equal(evaluateCase5MessageOutcome(validCase5Input()).ok, true);
+  assert.equal(
+    evaluateCase5MessageOutcome(
+      validCase5Input({
+        expectedStoppedPolicy: 'accepted',
+        stoppedOutcome: 'accepted',
+        stoppedErrorMessage: '',
+        stoppedCount: 1,
+      }),
+    ).ok,
+    true,
+  );
+});
+
+test('evaluateCase5MessageOutcome rejects stop errors, stop timeouts, and non-stopped durable state', () => {
+  const stopErr = evaluateCase5MessageOutcome(validCase5Input({ stopOk: false }));
+  assert.equal(stopErr.ok, false);
+  assert.match(stopErr.reason, /stop.*error/i);
+
+  const stopTimeout = evaluateCase5MessageOutcome(validCase5Input({ stopWaitTimedOut: true }));
+  assert.equal(stopTimeout.ok, false);
+  assert.match(stopTimeout.reason, /timed out/i);
+
+  const notDurable = evaluateCase5MessageOutcome(validCase5Input({ durableStopped: false }));
+  assert.equal(notDurable.ok, false);
+  assert.match(notDurable.reason, /durable/i);
+});
+
+test('evaluateCase5MessageOutcome rejects missed in-flight restart window and transport errors', () => {
+  const missedWindow = evaluateCase5MessageOutcome(validCase5Input({ sentWhileRestartInFlight: false }));
+  assert.equal(missedWindow.ok, false);
+  assert.match(missedWindow.reason, /in flight/i);
+
+  const duringTransport = evaluateCase5MessageOutcome(validCase5Input({ duringOutcome: 'transport_error' }));
+  assert.equal(duringTransport.ok, false);
+  assert.match(duringTransport.reason, /transport error/i);
+
+  const stoppedTransport = evaluateCase5MessageOutcome(
+    validCase5Input({ stoppedOutcome: 'transport_error', stoppedErrorMessage: 'EPIPE', stoppedCount: 0 }),
+  );
+  assert.equal(stoppedTransport.ok, false);
+  assert.match(stoppedTransport.reason, /transport error/i);
+});
+
+test('evaluateCase5MessageOutcome rejects accepted-but-lost, refused-but-delivered, and doubled deliveries', () => {
+  const acceptedButLost = evaluateCase5MessageOutcome(
+    validCase5Input({
+      expectedStoppedPolicy: 'accepted',
+      stoppedOutcome: 'accepted',
+      stoppedErrorMessage: '',
+      stoppedCount: 0,
+    }),
+  );
+  assert.equal(acceptedButLost.ok, false);
+  assert.match(acceptedButLost.reason, /accepted but lost/i);
+
+  const acceptedUnderRefusedPolicy = evaluateCase5MessageOutcome(
+    validCase5Input({
+      expectedStoppedPolicy: 'refused',
+      stoppedOutcome: 'accepted',
+      stoppedErrorMessage: '',
+      stoppedCount: 0,
+    }),
+  );
+  assert.equal(acceptedUnderRefusedPolicy.ok, false);
+  assert.match(acceptedUnderRefusedPolicy.reason, /expected refusal/i);
+
+  const refusedButDelivered = evaluateCase5MessageOutcome(
+    validCase5Input({ stoppedOutcome: 'refused', stoppedCount: 1 }),
+  );
+  assert.equal(refusedButDelivered.ok, false);
+  assert.match(refusedButDelivered.reason, /refused but still delivered/i);
+
+  const doubledDuring = evaluateCase5MessageOutcome(validCase5Input({ duringCount: 2 }));
+  assert.equal(doubledDuring.ok, false);
+
+  const doubledStopped = evaluateCase5MessageOutcome(
+    validCase5Input({
+      expectedStoppedPolicy: 'accepted',
+      stoppedOutcome: 'accepted',
+      stoppedErrorMessage: '',
+      stoppedCount: 2,
+    }),
+  );
+  assert.equal(doubledStopped.ok, false);
+  assert.match(doubledStopped.reason, /delivered 2 times/i);
 });

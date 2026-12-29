@@ -828,9 +828,21 @@ export async function runLifecycleCase3Restart(ctx) {
         }
         const selfParsed = selfEntry ? parseRestartCliJson(selfEntry.stdout) : null;
         const gone = await waitPidsGone(oldPids, 10_000);
+        // Wait for the detached respawn to actually launch the new stand-in process(es)
+        // before snapshotting newPids (presence can still read 'online' right as oldPid exits).
+        let newPids = [];
+        const spawnDeadline = Date.now() + 10_000;
+        while (Date.now() < spawnDeadline) {
+          const curPids = findLiveStandinPids(harness, mode);
+          if (curPids.length >= wantPids && curPids.every((pid) => !oldPids.includes(pid))) {
+            newPids = curPids;
+            break;
+          }
+          await sleep(40);
+        }
+        if (newPids.length === 0) newPids = findLiveStandinPids(harness, mode);
         const after = (await waitMemberPresence(name, 'online', 10_000)).member;
         const selfMs = Date.now() - tSelf;
-        const newPids = findLiveStandinPids(harness, mode);
         const inc = evaluateIncarnationTransition({
           beforePids: oldPids,
           afterPids: newPids,
@@ -1116,27 +1128,56 @@ export async function runLifecycleCase5Messages(ctx) {
       // 1. BEFORE restart.
       const beforeP = await verifyPromptRoundTrip(member, harness, mode, `c5before-${tag}`);
 
-      // 2. DURING restart (send prompt concurrently while restart is in flight).
+      // 2. DURING restart (synchronize with daemon entering restart / tearing down old PID).
       const duringTok = `tok_c5during_${tag}_${crypto.randomBytes(3).toString('hex')}`;
       const duringWatch = waitForSessionReply(member.sessionId, '', duringTok, {
         nexusHome,
         timeoutMs: 18_000,
       });
-      const rstPromise = restartAgent(member, `c5rst_${tag}`);
-      await sleep(80);
+      const sharedExempt =
+        harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
+      const oldPids = findLiveStandinPids(harness, mode);
+      const nonSharedOld = oldPids.filter((pid) => !sharedExempt.includes(pid));
+      const logOffBefore = ctx.daemonLogSize();
+      let rstSettled = false;
+      const rstPromise = restartAgent(member, `c5rst_${tag}`).finally(() => {
+        rstSettled = true;
+      });
+      const syncDeadline = Date.now() + 4_000;
+      while (!rstSettled && Date.now() < syncDeadline) {
+        const logChunk = ctx.readDaemonLogSince(logOffBefore);
+        const daemonSawRestart = logChunk.includes('runtime restart requested');
+        const oldExited = nonSharedOld.some((pid) => !pidAlive(pid));
+        if (daemonSawRestart || oldExited) break;
+        await sleep(5);
+      }
+      const sentWhileRestartInFlight = !rstSettled;
       const duringRes = await sendPromptFire(member, duringTok, `c5during_${tag}`).catch((e) => ({
-        error: { message: String(e?.message || e) },
+        transportError: String(e?.message || e),
       }));
-      const { res: rstRes } = await rstPromise;
+      const { res: rstRes, elapsedMs: rstMs } = await rstPromise;
       await waitMemberPresence(name, 'online', 8_000);
+      await waitPidsGone(nonSharedOld, 4_000);
+      const newPids = findLiveStandinPids(harness, mode);
+      const rstInc = evaluateIncarnationTransition({
+        beforePids: oldPids,
+        afterPids: newPids,
+        expectedCount: expectedStandinCount(harness, mode),
+        elapsedMs: rstMs,
+        maxMs: 15_000,
+        sharedServerPids: sharedExempt,
+      });
       const duringReply = await duringWatch;
 
-      // 3. WHILE STOPPED (record exact behavior today — queued vs refused — and verify after resume).
-      await stopAgent(member, `c5stop_${tag}`);
-      await waitMemberStopped(name, 8_000);
+      // 3. WHILE STOPPED (require clean stop + verify exact outcome and matching delivery count).
+      const { res: stopRes } = await stopAgent(member, `c5stop_${tag}`).catch((e) => ({
+        res: { transportError: String(e?.message || e) },
+      }));
+      const stopWait = await waitMemberStopped(name, 8_000);
+      const durableStopped = checkDurableStoppedState(ctx, name);
       const stoppedTok = `tok_c5stopped_${tag}_${crypto.randomBytes(3).toString('hex')}`;
       const stoppedRes = await sendPromptFire(member, stoppedTok, `c5stopped_${tag}`).catch((e) => ({
-        error: { message: String(e?.message || e) },
+        transportError: String(e?.message || e),
       }));
 
       // 4. AFTER resume.
@@ -1154,26 +1195,37 @@ export async function runLifecycleCase5Messages(ctx) {
         ? countJournalPromptsContaining(readJournalSince, harness, tCase - 500, afterP.token)
         : 0;
 
-      // Before, during, and after must each arrive exactly once (never lost, never doubled).
-      // While stopped: record exact behavior today (0 if refused or 1 if queued & delivered on resume; never >1).
-      const ok =
-        beforeP.ok &&
-        beforeCount === 1 &&
-        !rstRes.error &&
-        duringCount === 1 &&
-        resCmd.status === 0 &&
-        afterP.ok &&
-        afterCount === 1 &&
-        stoppedCount <= 1;
+      const duringOutcome = classifyPromptOutcome(duringRes);
+      const stoppedOutcome = classifyPromptOutcome(stoppedRes);
+      const evalRes = evaluateCase5MessageOutcome({
+        beforeOk: beforeP.ok,
+        beforeCount,
+        restartOk: !rstRes?.error && !rstRes?.transportError && rstInc.ok,
+        restartReason: rstRes?.error?.message || rstRes?.transportError || (rstInc.ok ? '' : rstInc.reason),
+        sentWhileRestartInFlight,
+        duringOutcome,
+        duringReplyOk: duringReply.ok,
+        duringCount,
+        stopOk: !stopRes?.error && !stopRes?.transportError,
+        stopWaitTimedOut: stopWait.timedOut,
+        durableStopped: durableStopped.ok,
+        stoppedOutcome,
+        stoppedErrorMessage: String(stoppedRes?.error?.message || stoppedRes?.transportError || ''),
+        stoppedCount,
+        expectedStoppedPolicy: 'refused',
+        resumeOk: resCmd.status === 0 && resumed?.presence === 'online',
+        afterOk: afterP.ok,
+        afterCount,
+      });
 
       recordResult(
         caseName,
         `${tag}:messages`,
-        ok,
+        evalRes.ok,
         Date.now() - tCase,
-        ok
-          ? `before=1 during=1(err=${duringRes?.error ? 'yes' : 'no'},reply=${duringReply.ok}) whileStopped=${stoppedCount}(err=${stoppedRes?.error ? stoppedRes.error.message?.slice(0, 60) : 'none'}) after=1`
-          : `before=${beforeCount}(ok=${beforeP.ok}) rstErr=${JSON.stringify(rstRes.error || null)} during=${duringCount}(err=${JSON.stringify(duringRes?.error || null)}) whileStopped=${stoppedCount}(err=${JSON.stringify(stoppedRes?.error || null)}) resumeRc=${resCmd.status} after=${afterCount}(ok=${afterP.ok})`,
+        evalRes.ok
+          ? `before=1 during=1(inFlight=true,reply=true) stop=clean whileStopped=${stoppedOutcome}/${stoppedCount}(${String(stoppedRes?.error?.message || 'none').slice(0, 60)}) after=1`
+          : `${evalRes.reason} (before=${beforeCount} during=${duringOutcome}/${duringCount} stopErr=${JSON.stringify(stopRes?.error || stopRes?.transportError || null)} stopTimedOut=${stopWait.timedOut} durable=${durableStopped.state} whileStopped=${stoppedOutcome}/${stoppedCount} err=${JSON.stringify(stoppedRes?.error || stoppedRes?.transportError || null)} resumeRc=${resCmd.status} after=${afterCount})`,
       );
 
       if (resumed?.sessionId) {
@@ -1363,6 +1415,110 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
 // ---------------------------------------------------------------------------
 // Pure verification helpers (unit-tested in stop-resume-restart-cases.test.mjs)
 // ---------------------------------------------------------------------------
+export function classifyPromptOutcome(res) {
+  if (!res || typeof res !== 'object' || res.transportError) {
+    return 'transport_error';
+  }
+  if (res.error) {
+    return 'refused';
+  }
+  return 'accepted';
+}
+
+export function evaluateCase5MessageOutcome({
+  beforeOk,
+  beforeCount,
+  restartOk,
+  restartReason = '',
+  sentWhileRestartInFlight,
+  duringOutcome,
+  duringReplyOk,
+  duringCount,
+  stopOk,
+  stopWaitTimedOut,
+  durableStopped,
+  stoppedOutcome,
+  stoppedErrorMessage = '',
+  stoppedCount,
+  expectedStoppedPolicy = 'refused',
+  resumeOk,
+  afterOk,
+  afterCount,
+}) {
+  if (!beforeOk || beforeCount !== 1) {
+    return { ok: false, reason: `before-restart message failed (ok=${beforeOk}, count=${beforeCount})` };
+  }
+  if (!restartOk) {
+    return { ok: false, reason: `restart failed (${restartReason || 'error'})` };
+  }
+  if (!sentWhileRestartInFlight) {
+    return { ok: false, reason: 'during-restart prompt was not sent while restart was in flight' };
+  }
+  if (duringOutcome === 'transport_error') {
+    return { ok: false, reason: 'during-restart prompt hit a transport error' };
+  }
+  if (duringOutcome !== 'accepted' || !duringReplyOk || duringCount !== 1) {
+    return {
+      ok: false,
+      reason: `during-restart message failed (outcome=${duringOutcome}, replyOk=${duringReplyOk}, count=${duringCount})`,
+    };
+  }
+  if (!stopOk) {
+    return { ok: false, reason: 'stop before while-stopped send returned an error' };
+  }
+  if (stopWaitTimedOut) {
+    return { ok: false, reason: 'waitMemberStopped timed out before while-stopped send' };
+  }
+  if (!durableStopped) {
+    return { ok: false, reason: 'durable state did not reach stopped/offline before while-stopped send' };
+  }
+  if (stoppedOutcome === 'transport_error') {
+    return { ok: false, reason: `while-stopped prompt hit a transport error (${stoppedErrorMessage})` };
+  }
+  if (expectedStoppedPolicy === 'refused') {
+    if (stoppedOutcome !== 'refused') {
+      return {
+        ok: false,
+        reason: `while-stopped prompt expected refusal but got ${stoppedOutcome} (count=${stoppedCount})`,
+      };
+    }
+    if (!/dead-letter|stopped|offline|unavailable|not running|inactive/i.test(stoppedErrorMessage)) {
+      return {
+        ok: false,
+        reason: `while-stopped refusal lacked stopped/dead-letter reason (${stoppedErrorMessage})`,
+      };
+    }
+    if (stoppedCount !== 0) {
+      return {
+        ok: false,
+        reason: `while-stopped prompt was refused but still delivered (count=${stoppedCount})`,
+      };
+    }
+  } else if (expectedStoppedPolicy === 'accepted') {
+    if (stoppedOutcome !== 'accepted') {
+      return {
+        ok: false,
+        reason: `while-stopped prompt expected acceptance but got ${stoppedOutcome} (count=${stoppedCount})`,
+      };
+    }
+    if (stoppedCount === 0) {
+      return { ok: false, reason: 'while-stopped prompt was accepted but lost after resume (count=0)' };
+    }
+    if (stoppedCount !== 1) {
+      return { ok: false, reason: `while-stopped prompt was accepted and delivered ${stoppedCount} times` };
+    }
+  } else {
+    return { ok: false, reason: `unknown expectedStoppedPolicy: ${expectedStoppedPolicy}` };
+  }
+  if (!resumeOk) {
+    return { ok: false, reason: 'resume after while-stopped send failed' };
+  }
+  if (!afterOk || afterCount !== 1) {
+    return { ok: false, reason: `after-resume message failed (ok=${afterOk}, count=${afterCount})` };
+  }
+  return { ok: true, reason: 'ok' };
+}
+
 export function cleanDiagnosticStderr(raw, maxLen = 200) {
   const cleaned = String(raw || '')
     .split(/\r?\n/)
