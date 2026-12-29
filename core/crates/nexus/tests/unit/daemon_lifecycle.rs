@@ -713,15 +713,10 @@ fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
 
 #[test]
 fn nexus_home_expands_tilde_and_matches_config_db_parent() {
-    let prev = std::env::var_os("NEXUS_HOME");
-    std::env::set_var("NEXUS_HOME", "~/custom-nexus-home");
+    let _env = TestEnvGuard::new(&[("NEXUS_HOME", Some("~/custom-nexus-home"))]);
     let resolved = nexus_home();
     let cfg = Config::default();
     let db_parent = Path::new(&cfg.db_path).parent().map(Path::to_path_buf);
-    match prev {
-        Some(v) => std::env::set_var("NEXUS_HOME", v),
-        None => std::env::remove_var("NEXUS_HOME"),
-    }
     assert_eq!(Some(resolved.clone()), db_parent);
     assert!(
         !resolved.to_string_lossy().starts_with("~/"),
