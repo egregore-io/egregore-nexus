@@ -1713,4 +1713,82 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       expect(verifyRes.status).toBe(200);
     }
   });
+
+  it("rate-limits public device-auth POST routes and repeated invalid confirmation codes", async () => {
+    const env = await createTestEnv();
+
+    // Issue and claim an enrollment so confirmation code checks execute.
+    const issuedRes = await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    const issued = (await issuedRes.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const key = generateEd25519Device();
+    const claimRes = await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairingCode: issued.pairingCode,
+          label: "Rate Limit Phone",
+          deviceKind: "phone",
+          authKind: "ed25519",
+          publicKeySpkiB64: key.spkiB64,
+          proofSignatureB64: key.sign(
+            canonicalEnrollmentProofPayload({
+              nodeId: env.signing.nodeId,
+              enrollmentCode: issued.pairingCode,
+              publicKeyFingerprint: key.fingerprint,
+            }),
+          ),
+        }),
+      }),
+    );
+    expect(claimRes.status).toBe(202);
+
+    // 5 wrong confirmation codes return 403; the 6th locks out with 429 even with the right code.
+    for (let i = 0; i < 5; i += 1) {
+      const badRes = await env.dispatch(
+        new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ confirmationCode: "000-000" }),
+        }),
+      );
+      expect(badRes.status).toBe(403);
+    }
+    const blockedRes = await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${issued.enrollmentId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmationCode: issued.confirmationCode }),
+      }),
+    );
+    expect(blockedRes.status).toBe(429);
+
+    // Public POST route limit: 1 claim already consumed slot 1 of 60; 59 more pass, 61st gets 429.
+    let saw429: Response | undefined;
+    for (let i = 0; i < 60; i += 1) {
+      const res = await env.dispatch(
+        new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ deviceId: "dev_missing" }),
+        }),
+      );
+      if (res.status === 429) {
+        saw429 = res;
+        break;
+      }
+    }
+    expect(saw429?.status).toBe(429);
+    expect(Number(saw429?.headers.get("retry-after") ?? 0)).toBeGreaterThanOrEqual(1);
+  });
 });

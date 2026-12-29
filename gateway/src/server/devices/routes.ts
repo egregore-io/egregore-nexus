@@ -237,6 +237,109 @@ export interface DeviceRoutesDeps {
   isLocalAdmin: (request: Request, caller: GatewayCallerIdentity | undefined) => boolean;
 }
 
+const DEVICE_AUTH_WINDOW_MS = 60_000;
+const DEVICE_AUTH_MAX_PER_KEY = 60;
+const DEVICE_AUTH_MAX_GLOBAL = 300;
+const DEVICE_AUTH_MAX_TRACKED_KEYS = 4_096;
+const ENROLLMENT_MAX_CONFIRM_FAILURES = 5;
+
+interface RateWindowEntry {
+  count: number;
+  resetAt: number;
+}
+
+class DeviceAuthRateLimiter {
+  private readonly byKey = new Map<string, RateWindowEntry>();
+  private readonly globalWindow: RateWindowEntry = { count: 0, resetAt: 0 };
+  private readonly confirmFailures = new Map<string, number>();
+
+  private pruneExpired(now: number): void {
+    for (const [k, entry] of this.byKey) {
+      if (entry.resetAt <= now) this.byKey.delete(k);
+    }
+  }
+
+  checkPublicRequest(key: string, now: number): { allowed: true } | { allowed: false; retryAfterSec: number } {
+    if (this.globalWindow.resetAt <= now) {
+      this.globalWindow.count = 0;
+      this.globalWindow.resetAt = now + DEVICE_AUTH_WINDOW_MS;
+    }
+    if (this.globalWindow.count >= DEVICE_AUTH_MAX_GLOBAL) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((this.globalWindow.resetAt - now) / 1000)),
+      };
+    }
+    let entry = this.byKey.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (this.byKey.size >= DEVICE_AUTH_MAX_TRACKED_KEYS) {
+        this.pruneExpired(now);
+      }
+      if (this.byKey.size >= DEVICE_AUTH_MAX_TRACKED_KEYS) {
+        return {
+          allowed: false,
+          retryAfterSec: Math.max(1, Math.ceil(DEVICE_AUTH_WINDOW_MS / 1000)),
+        };
+      }
+      entry = { count: 0, resetAt: now + DEVICE_AUTH_WINDOW_MS };
+      this.byKey.set(key, entry);
+    }
+    if (entry.count >= DEVICE_AUTH_MAX_PER_KEY) {
+      return {
+        allowed: false,
+        retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)),
+      };
+    }
+    entry.count += 1;
+    this.globalWindow.count += 1;
+    return { allowed: true };
+  }
+
+  isConfirmBlocked(enrollmentId: string): boolean {
+    return (this.confirmFailures.get(enrollmentId) ?? 0) >= ENROLLMENT_MAX_CONFIRM_FAILURES;
+  }
+
+  recordConfirmFailure(enrollmentId: string): void {
+    const next = (this.confirmFailures.get(enrollmentId) ?? 0) + 1;
+    if (this.confirmFailures.size >= DEVICE_AUTH_MAX_TRACKED_KEYS && !this.confirmFailures.has(enrollmentId)) {
+      const oldest = this.confirmFailures.keys().next().value;
+      if (oldest !== undefined) this.confirmFailures.delete(oldest);
+    }
+    this.confirmFailures.set(enrollmentId, next);
+  }
+
+  clearConfirmFailures(enrollmentId: string): void {
+    this.confirmFailures.delete(enrollmentId);
+  }
+}
+
+const deviceAuthLimitersByDb = new WeakMap<Client, DeviceAuthRateLimiter>();
+
+function getDeviceAuthRateLimiter(db: Client): DeviceAuthRateLimiter {
+  let limiter = deviceAuthLimitersByDb.get(db);
+  if (!limiter) {
+    limiter = new DeviceAuthRateLimiter();
+    deviceAuthLimitersByDb.set(db, limiter);
+  }
+  return limiter;
+}
+
+function deviceAuthClientKey(request: Request): string {
+  const cf = request.headers.get("cf-connecting-ip")?.trim();
+  if (cf) return `ip:${cf}`;
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return `ip:${realIp}`;
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (forwarded) return `ip:${forwarded}`;
+  return "ip:local";
+}
+
+function rateLimitResponse(code: string, message: string, retryAfterSec?: number): Response {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (retryAfterSec !== undefined) headers["retry-after"] = String(retryAfterSec);
+  return new Response(JSON.stringify({ error: { code, message } }), { status: 429, headers });
+}
+
 export function isDeviceAuthPublicRoute(method: string, path: string): boolean {
   const clean = path.replace(/\/+$/, "") || "/";
   const upper = method.toUpperCase();
@@ -646,17 +749,33 @@ async function dispatchLocalDeviceAdmin(
         403,
       );
     }
-    const result = await approveDeviceEnrollment(db, {
-      enrollmentId,
-      confirmationCode: body.confirmationCode,
-      keyEpoch: signing.keyEpoch,
-      role: body.role,
-      ownerAgentId: body.role === "owner" ? ((await resolveLocalOwnerAgentId(db)) ?? undefined) : undefined,
-      ownerName: body.ownerName,
-      actorId,
-      now,
-      sync: deps.syncDeviceAuthority,
-    });
+    const limiter = getDeviceAuthRateLimiter(db);
+    if (limiter.isConfirmBlocked(enrollmentId)) {
+      return rateLimitResponse(
+        "too_many_attempts",
+        "too many invalid confirmation code attempts for this enrollment",
+      );
+    }
+    let result: Awaited<ReturnType<typeof approveDeviceEnrollment>>;
+    try {
+      result = await approveDeviceEnrollment(db, {
+        enrollmentId,
+        confirmationCode: body.confirmationCode,
+        keyEpoch: signing.keyEpoch,
+        role: body.role,
+        ownerAgentId: body.role === "owner" ? ((await resolveLocalOwnerAgentId(db)) ?? undefined) : undefined,
+        ownerName: body.ownerName,
+        actorId,
+        now,
+        sync: deps.syncDeviceAuthority,
+      });
+    } catch (error) {
+      if (error instanceof DeviceStoreError && error.code === "confirmation_code_mismatch") {
+        limiter.recordConfirmFailure(enrollmentId);
+      }
+      throw error;
+    }
+    limiter.clearConfirmFailures(enrollmentId);
     const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
     if (peerManager) {
       void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
@@ -676,6 +795,7 @@ async function dispatchLocalDeviceAdmin(
       actorId,
       now,
     });
+    getDeviceAuthRateLimiter(db).clearConfirmFailures(enrollmentId);
     return json({ ok: true, ...result });
   }
 
@@ -801,6 +921,16 @@ async function dispatchRemoteDeviceAuth(
   }
 
   const now = (deps.now ?? Date.now)();
+  if (method === "POST" && isDeviceAuthPublicRoute(method, path)) {
+    const gate = getDeviceAuthRateLimiter(db).checkPublicRequest(deviceAuthClientKey(request), now);
+    if (!gate.allowed) {
+      return rateLimitResponse(
+        "rate_limited",
+        "too many device authentication requests; retry later",
+        gate.retryAfterSec,
+      );
+    }
+  }
   const allowedOrigins = resolveAllowedWebAuthnOrigins(
     request,
     policy,
