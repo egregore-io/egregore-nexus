@@ -1166,3 +1166,138 @@ async fn headless_inferred_proxy_falls_back_to_transcript_and_deduplicates_with_
     assert_eq!(proxy_wins_events[0]["confirmed"], json!(true));
     assert_eq!(proxy_wins_events[0]["confirmedBy"], json!("proxy"));
 }
+
+#[tokio::test]
+async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    let mut ws_rx = state.ws.subscribe();
+    let dir = tempfile::tempdir().unwrap();
+    let now_ms = nexus_common::now();
+
+    let setup_session = |sid: &str, text: &str| {
+        let transcript = dir.path().join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript, "").unwrap();
+        state
+            .delivery_confirmation
+            .set_session_transcript_path(sid, transcript.clone());
+        let baseline =
+            state
+                .delivery_confirmation
+                .capture_transcript_baseline("", "claude", sid, None);
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "user",
+                    "isSidechain": false,
+                    "isMeta": false,
+                    "timestamp": now_ms,
+                    "message": { "role": "user", "content": text }
+                })
+            ),
+        )
+        .unwrap();
+        baseline
+    };
+
+    // Order A: transcript watcher starts before proxy input_seen arrives.
+    let baseline_a = setup_session("s_unkeyed_transcript_first", "unkeyed transcript first");
+    state.delivery_confirmation.spawn_transcript_watch_if_needed(
+        state.ws.clone(),
+        String::new(),
+        "claude".into(),
+        "s_unkeyed_transcript_first".into(),
+        Some("a_unkeyed_a".into()),
+        None,
+        false,
+        true,
+        baseline_a,
+        None,
+        "unkeyed transcript first".into(),
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let proxy_a = DeliveryConfirmationInput {
+        harness: "claude",
+        session_id: "s_unkeyed_transcript_first",
+        agent_id: Some("a_unkeyed_a"),
+        client_message_id: None,
+        provider: Some("anthropic"),
+        proxy_routed: true,
+        headed: false,
+        proxy_input_seen: Some(NativeDeliveryPosition {
+            index: Some(0),
+            ts_ms: Some(now_ms),
+        }),
+        transcript_seen: None,
+    };
+    state
+        .delivery_confirmation
+        .confirm_and_emit(&state.ws, &proxy_a)
+        .await
+        .expect("proxy input_seen confirms unkeyed order A");
+
+    // Order B: proxy input_seen arrives before transcript watcher runs.
+    let baseline_b = setup_session("s_unkeyed_proxy_first", "unkeyed proxy first");
+    let proxy_b = DeliveryConfirmationInput {
+        harness: "claude",
+        session_id: "s_unkeyed_proxy_first",
+        agent_id: Some("a_unkeyed_b"),
+        client_message_id: None,
+        provider: Some("anthropic"),
+        proxy_routed: true,
+        headed: false,
+        proxy_input_seen: Some(NativeDeliveryPosition {
+            index: Some(0),
+            ts_ms: Some(now_ms),
+        }),
+        transcript_seen: None,
+    };
+    state
+        .delivery_confirmation
+        .confirm_and_emit(&state.ws, &proxy_b)
+        .await
+        .expect("proxy input_seen confirms unkeyed order B");
+    state.delivery_confirmation.spawn_transcript_watch_if_needed(
+        state.ws.clone(),
+        String::new(),
+        "claude".into(),
+        "s_unkeyed_proxy_first".into(),
+        Some("a_unkeyed_b".into()),
+        None,
+        false,
+        true,
+        baseline_b,
+        None,
+        "unkeyed proxy first".into(),
+    );
+
+    let mut order_a_events = Vec::new();
+    let mut order_b_events = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await {
+            if notif.method != "agent.update" {
+                continue;
+            }
+            let Some(params) = notif.params.as_ref() else {
+                continue;
+            };
+            if params.get("kind").and_then(|v| v.as_str()) != Some("delivery_status") {
+                continue;
+            }
+            match params.get("sessionId").and_then(|v| v.as_str()) {
+                Some("s_unkeyed_transcript_first") => order_a_events.push(params["data"].clone()),
+                Some("s_unkeyed_proxy_first") => order_b_events.push(params["data"].clone()),
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(order_a_events.len(), 1, "unkeyed order A must emit once via proxy only");
+    assert_eq!(order_a_events[0]["confirmedBy"], json!("proxy"));
+    assert_eq!(order_b_events.len(), 1, "unkeyed order B must emit once via proxy only");
+    assert_eq!(order_b_events[0]["confirmedBy"], json!("proxy"));
+}

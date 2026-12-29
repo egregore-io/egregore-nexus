@@ -1170,6 +1170,22 @@ impl DeliveryConfirmationTracker {
                         return;
                     }
                     if proxy_routed && !headed {
+                        // Without a stable client_message_id, mark_confirmed_once cannot dedupe
+                        // a delayed transcript fallback against proxy input_seen. Keep proxy-only
+                        // confirmation for unkeyed headless proxy dispatches.
+                        if !client_message_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            tracing::debug!(
+                                target: "nexus::delivery",
+                                event = "delivery.transcript.fallback_skipped_unkeyed",
+                                session_id = %session_id,
+                                harness = %harness,
+                                "headless proxy-routed dispatch lacks client_message_id; keeping proxy-only confirmation"
+                            );
+                            return;
+                        }
                         let fallback_at = match pending_fallback {
                             Some((_, deadline)) => deadline,
                             None => {
