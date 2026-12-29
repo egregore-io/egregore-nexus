@@ -1224,8 +1224,8 @@ backup_pre_switch_state() {
   if [[ -e "${bdir}" ]]; then
     bdir="${bdir}.$$"
   fi
-  mkdir -p "${bdir}"
-  chmod 700 "${bdir}"
+  mkdir -p "${bdir}" || return $?
+  chmod 700 "${bdir}" || return $?
 
   local copied=0
   local rel=""
@@ -1239,10 +1239,10 @@ backup_pre_switch_state() {
     "plugins/registry.json"; do
     if [[ -f "${NEXUS_HOME_DIR}/${rel}" ]]; then
       dst_dir="$(dirname -- "${bdir}/${rel}")"
-      mkdir -p "${dst_dir}"
-      chmod 700 "${dst_dir}"
-      cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}"
-      chmod 600 "${bdir}/${rel}"
+      mkdir -p "${dst_dir}" || return $?
+      chmod 700 "${dst_dir}" || return $?
+      cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}" || return $?
+      chmod 600 "${bdir}/${rel}" || return $?
       copied=$((copied + 1))
     fi
   done
@@ -1253,8 +1253,8 @@ backup_pre_switch_state() {
   fi
 
   if (( copied > 0 )); then
-    (cd "${bdir}" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
-    chmod 600 "${bdir}/SHA256SUMS"
+    (cd "${bdir}" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS) || return $?
+    chmod 600 "${bdir}/SHA256SUMS" || return $?
   fi
   echo "  pre-switch backup: ${bdir} (${copied} file(s); existing backups preserved; not auto-restored on --rollback)"
   log_step "pre_switch_backup:files=${copied}:dir=$(basename -- "${bdir}")" 0

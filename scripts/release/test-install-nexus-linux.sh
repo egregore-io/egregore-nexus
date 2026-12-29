@@ -128,4 +128,35 @@ grep -q 'critical_abort_recover_start' "$B3/output.log" || { echo "FAIL case3: m
 grep -q 'RECOVERED:rel-new' "$B3/output.log" || { echo "FAIL case3: did not recover previous target rel-new"; cat "$B3/output.log"; exit 1; }
 echo "PASS case3: manual rollback backup failure recovers previous services"
 
+# Case 4: Manual --rollback using REAL backup_pre_switch_state when cp fails (exit 42)
+# only on nexus.db-wal must abort before switching current symlink and recover previous services.
+B4="$(make_fixture case4)"
+printf 'db\n' > "$B4/home/nexus.db"
+printf 'wal\n' > "$B4/home/nexus.db-wal"
+printf 'shm\n' > "$B4/home/nexus.db-shm"
+cat > "$B4/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    *nexus.db-wal) echo "mock cp failure on $a" >&2; exit 42 ;;
+  esac
+done
+exec /bin/cp "$@"
+EOF
+chmod +x "$B4/bin/cp"
+RC4="$(run_harness case4 "$B4" '
+  confirm_warning() { :; }
+  start_and_wait_stack() { echo "RECOVERED:$1"; return 0; }
+  do_rollback
+')"
+[[ "$RC4" -eq 42 ]] || { echo "FAIL case4: expected rc=42, got $RC4"; cat "$B4/output.log"; exit 1; }
+[[ "$(readlink -f -- "$B4/state/current")" == "$B4/state/rel-new" ]] || {
+  echo "FAIL case4: current symlink switched despite WAL copy failure: $(readlink -f -- "$B4/state/current")"
+  cat "$B4/output.log"
+  exit 1
+}
+grep -q 'critical_abort_recover_start' "$B4/output.log" || { echo "FAIL case4: missing critical_abort_recover_start"; cat "$B4/output.log"; exit 1; }
+grep -q 'RECOVERED:rel-new' "$B4/output.log" || { echo "FAIL case4: did not recover previous target rel-new"; cat "$B4/output.log"; exit 1; }
+echo "PASS case4: real backup_pre_switch_state WAL copy failure aborts switch and recovers services"
+
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
