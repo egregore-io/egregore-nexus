@@ -14,7 +14,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use nexus_common::now;
-use nexus_contracts::ids::SessionId;
+use nexus_contracts::events::WsEvent;
+use nexus_contracts::ids::{SessionId, ThreadId};
+use nexus_contracts::ports::EventSink as _;
 use nexus_contracts::{codes, Caller, Kind, Request, Tier, JSONRPC_VERSION};
 
 use super::{
@@ -30,6 +32,34 @@ use crate::daemon::operator_proof::{
 use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutcomes};
 use crate::daemon::routing::{route_request, route_request_with_provenance};
 use crate::daemon::AppState;
+
+struct LiveSpawnOutcomeCtx {
+    call_id: String,
+    target_digest: String,
+    reserved_session_id: std::sync::Mutex<Option<SessionId>>,
+}
+
+tokio::task_local! {
+    static LIVE_SPAWN_OUTCOME_CTX: LiveSpawnOutcomeCtx;
+}
+
+pub(crate) fn take_reserved_live_spawn_session() -> Option<SessionId> {
+    LIVE_SPAWN_OUTCOME_CTX
+        .try_with(|ctx| {
+            ctx.reserved_session_id
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn current_live_spawn_outcome_ctx() -> Option<(String, String)> {
+    LIVE_SPAWN_OUTCOME_CTX
+        .try_with(|ctx| (ctx.call_id.clone(), ctx.target_digest.clone()))
+        .ok()
+}
 
 const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
     "chat.prompt",
@@ -409,8 +439,22 @@ pub(super) async fn handle_live_command(
         if persisted.target_digest != expected_digest {
             return proof_failure(request_id, OperatorProofError::TargetDigestMismatch);
         }
-        if let Some(resolved) = reconcile_persisted_outcome(state, &persisted).await {
-            _flight_guard.complete(expected_digest, resolved.clone());
+        // Pass ignore_in_flight=true because `_flight_guard` belongs to this replay inspection,
+        // not to an actively executing initial command.
+        if let Some(resolved) = reconcile_persisted_outcome(state, &persisted, true).await {
+            if !is_unresolved_outcome(&resolved) {
+                _flight_guard.complete(expected_digest, resolved.clone());
+                return DaemonIpcResponse::success(request_id, resolved);
+            }
+            if persisted.method == "thread.new"
+                && resolved.get("status").and_then(Value::as_str) == Some("syncing")
+            {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    "thread creation is still syncing routing state; retry after recovery",
+                );
+            }
             return DaemonIpcResponse::success(request_id, resolved);
         }
     }
@@ -605,13 +649,12 @@ pub(super) async fn handle_live_command(
             .await
         }
         "agent.spawn" => {
-            let resp = Box::pin(dispatch_routed_command(
+            let resp = Box::pin(dispatch_agent_spawn(
                 state,
                 request_id,
                 op_caller,
                 call_id,
                 expected_digest,
-                "admin.spawn",
                 req.params,
             ))
             .await;
@@ -915,7 +958,7 @@ pub(super) async fn handle_live_command_status(
     }
 
     if let Ok(Some(persisted)) = LiveCommandOutcomes::new(&state.store).get(&call_id).await {
-        if let Some(outcome) = reconcile_persisted_outcome(state, &persisted).await {
+        if let Some(outcome) = reconcile_persisted_outcome(state, &persisted, false).await {
             return DaemonIpcResponse::success(
                 request_id,
                 json!({
@@ -926,6 +969,22 @@ pub(super) async fn handle_live_command_status(
                 }),
             );
         }
+    }
+
+    if state.operator_proofs.is_command_in_flight(&call_id) {
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "ok": true,
+                "callId": call_id,
+                "found": true,
+                "outcome": {
+                    "ok": true,
+                    "callId": call_id,
+                    "status": "running",
+                },
+            }),
+        );
     }
 
     // Reconcile committed operator sends or durable prompt intents if the daemon crashed after
@@ -1255,6 +1314,13 @@ async fn dispatch_chat_send(
         Ok(p) => p,
         Err(msg) => return failure(request_id, codes::INVALID_PARAMS, msg),
     };
+    let effective_idem_key = send_params
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&call_id)
+        .to_string();
 
     let checking = json!({
         "ok": true,
@@ -1262,6 +1328,25 @@ async fn dispatch_chat_send(
         "status": "checking",
         "message": "being checked",
     });
+    let persisted_checking = json!({
+        "ok": true,
+        "callId": call_id,
+        "status": "checking",
+        "message": "being checked",
+        "idempotencyKey": effective_idem_key,
+    });
+    if let Ok(checking_json) = serde_json::to_string(&persisted_checking) {
+        let _ = LiveCommandOutcomes::new(&state.store)
+            .record_if_absent(&LiveCommandOutcomeRow {
+                call_id: call_id.clone(),
+                method: "chat.send".to_string(),
+                target_digest: target_digest.clone(),
+                resource_id: Some(effective_idem_key),
+                outcome_json: checking_json,
+                created_at_ms: now(),
+            })
+            .await;
+    }
     state.operator_proofs.record_command_outcome(
         call_id.clone(),
         target_digest.clone(),
@@ -1330,48 +1415,308 @@ async fn dispatch_chat_send(
     DaemonIpcResponse::success(request_id, checking)
 }
 
-/// Resolve a persisted `live_command_outcomes` row, ensuring a non-terminal `"checking"` row
-/// left behind by a crash or older build can never wedge `live.command` / `live.command.status`.
+/// Resolve a persisted `live_command_outcomes` row, ensuring:
+/// - split-store `thread.new` rows finish syncing `routing_threads` / `routing_thread_members`,
+/// - non-terminal `"checking"` `chat.send` rows reconcile via `callId`, `metadata.liveCommandCallId`,
+///   or the distinct `idempotencyKey` / `clientMessageId`, and
+/// - non-terminal `"spawning"` `agent.spawn` rows reconcile against `sessions` / `agent_runtimes`.
+fn is_unresolved_outcome(outcome: &Value) -> bool {
+    matches!(
+        outcome.get("status").and_then(Value::as_str),
+        Some("syncing" | "spawning" | "checking")
+    )
+}
+
 async fn reconcile_persisted_outcome(
     state: &AppState,
     persisted: &LiveCommandOutcomeRow,
+    ignore_in_flight: bool,
 ) -> Option<Value> {
     let parsed = serde_json::from_str::<Value>(&persisted.outcome_json).ok()?;
-    if parsed.get("status").and_then(Value::as_str) != Some("checking") {
+    let status = parsed.get("status").and_then(Value::as_str);
+
+    if persisted.method == "thread.new" {
+        let mut sync_incomplete = false;
+        if let Some(tid) = persisted.resource_id.as_deref() {
+            match nexus_store::repos::Threads::new(&state.store)
+                .sync_thread_to_split_routing(&ThreadId(tid.to_string()))
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        call_id = %persisted.call_id,
+                        thread_id = %tid,
+                        "thread.new row missing during split routing sync; keeping syncing status"
+                    );
+                    sync_incomplete = true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        call_id = %persisted.call_id,
+                        thread_id = %tid,
+                        error = %err,
+                        "thread.new split routing sync failed during reconcile; keeping syncing status"
+                    );
+                    sync_incomplete = true;
+                }
+            }
+        } else if status == Some("syncing") {
+            sync_incomplete = true;
+        }
+        if status == Some("syncing") {
+            if sync_incomplete {
+                return Some(parsed);
+            }
+            let done = json!({
+                "ok": true,
+                "callId": persisted.call_id,
+                "status": "done",
+                "result": Value::Null,
+            });
+            if let Ok(done_json) = serde_json::to_string(&done) {
+                let _ = LiveCommandOutcomes::new(&state.store)
+                    .upsert(&LiveCommandOutcomeRow {
+                        call_id: persisted.call_id.clone(),
+                        method: persisted.method.clone(),
+                        target_digest: persisted.target_digest.clone(),
+                        resource_id: persisted.resource_id.clone(),
+                        outcome_json: done_json,
+                        created_at_ms: now(),
+                    })
+                    .await;
+            }
+            return Some(done);
+        }
         return Some(parsed);
     }
+
+    if persisted.method == "agent.spawn" && status == Some("spawning") {
+        // Never delete or reconcile away an active same-boot spawn guard while the command is
+        // still executing (`admin.spawn` can take seconds before registering the session).
+        if !ignore_in_flight && state.operator_proofs.is_command_in_flight(&persisted.call_id) {
+            return Some(parsed);
+        }
+        let repo = LiveCommandOutcomes::new(&state.store);
+        if let Some(sid) = persisted.resource_id.as_deref() {
+            let session_exists = match nexus_store::repos::Sessions::new(&state.store)
+                .find_by_session_id(&SessionId(sid.to_string()))
+                .await
+            {
+                Ok(found) => found.is_some(),
+                Err(err) => {
+                    tracing::warn!(
+                        call_id = %persisted.call_id,
+                        session_id = %sid,
+                        error = %err,
+                        "agent.spawn session lookup failed during reconcile; preserving spawning guard"
+                    );
+                    return Some(parsed);
+                }
+            };
+            let runtime_exists = if session_exists {
+                true
+            } else {
+                match nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(sid)
+                    .await
+                {
+                    Ok(found) => found.is_some(),
+                    Err(err) => {
+                        tracing::warn!(
+                            call_id = %persisted.call_id,
+                            runtime_id = %sid,
+                            error = %err,
+                            "agent.spawn runtime lookup failed during reconcile; preserving spawning guard"
+                        );
+                        return Some(parsed);
+                    }
+                }
+            };
+            if session_exists || runtime_exists {
+                let terminal = json!({
+                    "ok": true,
+                    "callId": persisted.call_id,
+                    "status": "done",
+                    "result": { "sessionId": sid },
+                });
+                if let Ok(outcome_json) = serde_json::to_string(&terminal) {
+                    let _ = repo
+                        .upsert(&LiveCommandOutcomeRow {
+                            call_id: persisted.call_id.clone(),
+                            method: persisted.method.clone(),
+                            target_digest: persisted.target_digest.clone(),
+                            resource_id: Some(sid.to_string()),
+                            outcome_json,
+                            created_at_ms: now(),
+                        })
+                        .await;
+                }
+                return Some(terminal);
+            }
+        }
+        let _ = repo.delete(&persisted.call_id).await;
+        return None;
+    }
+
+    if status != Some("checking") {
+        return Some(parsed);
+    }
+
+    if !ignore_in_flight && state.operator_proofs.is_command_in_flight(&persisted.call_id) {
+        return Some(parsed);
+    }
+
     let repo = LiveCommandOutcomes::new(&state.store);
-    if let Ok(Some(message_id)) = repo
-        .find_committed_operator_message_by_idempotency_key(
+    let extra_key = parsed
+        .get("idempotencyKey")
+        .and_then(Value::as_str)
+        .or(persisted.resource_id.as_deref());
+    match repo
+        .find_committed_operator_message_by_call_or_key(
             LOCAL_OPERATOR_SESSION_ID,
             &persisted.call_id,
+            extra_key,
         )
         .await
     {
-        let terminal = json!({
-            "ok": true,
-            "callId": persisted.call_id,
-            "status": "done",
-            "result": { "messageId": message_id },
-        });
-        if let Ok(outcome_json) = serde_json::to_string(&terminal) {
-            let _ = repo
-                .upsert(&LiveCommandOutcomeRow {
-                    call_id: persisted.call_id.clone(),
-                    method: persisted.method.clone(),
-                    target_digest: persisted.target_digest.clone(),
-                    resource_id: Some(message_id),
-                    outcome_json,
-                    created_at_ms: now(),
-                })
-                .await;
+        Ok(Some(message_id)) => {
+            let terminal = json!({
+                "ok": true,
+                "callId": persisted.call_id,
+                "status": "done",
+                "result": { "messageId": message_id },
+            });
+            if let Ok(outcome_json) = serde_json::to_string(&terminal) {
+                let _ = repo
+                    .upsert(&LiveCommandOutcomeRow {
+                        call_id: persisted.call_id.clone(),
+                        method: persisted.method.clone(),
+                        target_digest: persisted.target_digest.clone(),
+                        resource_id: Some(message_id),
+                        outcome_json,
+                        created_at_ms: now(),
+                    })
+                    .await;
+            }
+            Some(terminal)
         }
-        return Some(terminal);
+        Ok(None) => {
+            // No committed message exists for this non-terminal "checking" row (crashed before send
+            // committed): clear the stale row so status reports found=false and a retry can proceed.
+            let _ = repo.delete(&persisted.call_id).await;
+            None
+        }
+        Err(err) => {
+            tracing::warn!(
+                call_id = %persisted.call_id,
+                error = %err,
+                "chat.send message lookup failed during reconcile; preserving checking guard"
+            );
+            Some(parsed)
+        }
     }
-    // No committed message exists for this non-terminal "checking" row (crashed before send
-    // committed): clear the stale row so status reports found=false and a retry can proceed.
-    let _ = repo.delete(&persisted.call_id).await;
-    None
+}
+
+async fn dispatch_agent_spawn(
+    state: &AppState,
+    request_id: String,
+    op_caller: Caller,
+    call_id: String,
+    target_digest: String,
+    params: Value,
+) -> DaemonIpcResponse {
+    let reserved_session = nexus_common::new_session_id();
+    let spawning_json = json!({
+        "ok": true,
+        "callId": call_id,
+        "status": "spawning",
+        "resourceId": reserved_session.0,
+    })
+    .to_string();
+    let _ = LiveCommandOutcomes::new(&state.store)
+        .record_if_absent(&LiveCommandOutcomeRow {
+            call_id: call_id.clone(),
+            method: "agent.spawn".to_string(),
+            target_digest: target_digest.clone(),
+            resource_id: Some(reserved_session.0.clone()),
+            outcome_json: spawning_json,
+            created_at_ms: now(),
+        })
+        .await;
+
+    let ctx = LiveSpawnOutcomeCtx {
+        call_id: call_id.clone(),
+        target_digest: target_digest.clone(),
+        reserved_session_id: std::sync::Mutex::new(Some(reserved_session.clone())),
+    };
+    let resp = LIVE_SPAWN_OUTCOME_CTX
+        .scope(ctx, async {
+            Box::pin(dispatch_routed_command_inner(
+                state,
+                request_id,
+                op_caller,
+                call_id.clone(),
+                target_digest.clone(),
+                "admin.spawn",
+                params,
+                false,
+            ))
+            .await
+        })
+        .await;
+
+    if let Some(ref err) = resp.error {
+        let session_state = nexus_store::repos::Sessions::new(&state.store)
+            .find_by_session_id(&reserved_session)
+            .await;
+        let runtime_state = match &session_state {
+            Ok(Some(_)) => Ok(None),
+            Ok(None) => nexus_store::repos::AgentRuntimes::new(&state.store)
+                .find_by_runtime_id(&reserved_session.0)
+                .await,
+            Err(_) => Ok(None),
+        };
+        // Only clear the spawning guard and cache terminal failure when BOTH lookups confirm
+        // absence (`Ok(None)`). Preserve the guard and skip memory caching on lookup errors or
+        // present rows so a committed spawn stays reconcilable on the same boot.
+        match (&session_state, &runtime_state) {
+            (Ok(None), Ok(None)) => {
+                let _ = LiveCommandOutcomes::new(&state.store)
+                    .delete(&call_id)
+                    .await;
+                let outcome = json!({
+                    "ok": false,
+                    "callId": call_id,
+                    "status": "failed",
+                    "code": err.code,
+                    "message": err.message,
+                });
+                state
+                    .operator_proofs
+                    .record_command_outcome(call_id, target_digest, outcome);
+            }
+            (Err(lookup_err), _) => {
+                tracing::warn!(
+                    call_id = %call_id,
+                    session_id = %reserved_session.0,
+                    error = %lookup_err,
+                    "agent.spawn session lookup failed on dispatch error; preserving spawning guard"
+                );
+            }
+            (_, Err(lookup_err)) => {
+                tracing::warn!(
+                    call_id = %call_id,
+                    runtime_id = %reserved_session.0,
+                    error = %lookup_err,
+                    "agent.spawn runtime lookup failed on dispatch error; preserving spawning guard"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    resp
 }
 
 async fn reconcile_unrecorded_committed_outcome(
@@ -1450,12 +1795,45 @@ async fn dispatch_thread_new(
         .await
     {
         Ok(nexus_store::repos::threads::ThreadIdempotentCreate::Created) => {
+            let members = threads.members(&thread_id).await.unwrap_or_default();
+            let _ = nexus_store::repos::DeveloperEvents::new(&state.store)
+                .append_action(
+                    &format!("sys.thread.{}", req.name),
+                    "thread.create",
+                    Some(&op_caller.name),
+                    Some(&req.name),
+                    op_caller.agent_id.as_ref().map(|id| id.0.as_str()),
+                    Some(op_caller.session.0.as_str()),
+                    json!({
+                        "thread": req.name.clone(),
+                        "members": members.clone(),
+                    }),
+                    now(),
+                )
+                .await;
+            if let Ok(Some(thread_row)) = threads.find_any_by_name(&req.name).await {
+                if let Ok(effects) =
+                    nexus_bus::service::thread_projection_effects(&state.store, &thread_row).await
+                {
+                    for effect in effects {
+                        state.ws.project(effect).await;
+                    }
+                }
+            }
+            state
+                .ws
+                .emit(WsEvent::ThreadCreated {
+                    thread: req.name.clone(),
+                    members,
+                })
+                .await;
             Box::pin(
-                crate::daemon::messaging_views::publish_thread_lifecycle_event(
+                crate::daemon::messaging_views::publish_thread_lifecycle_event_with_id(
                     state,
                     "created",
                     &req.name,
-                    Some(&thread_id.0),
+                    Some(thread_id.0.clone()),
+                    None,
                     None,
                 ),
             )
@@ -1478,14 +1856,78 @@ async fn dispatch_thread_new(
             if stored_digest != target_digest {
                 return proof_failure(request_id, OperatorProofError::TargetDigestMismatch);
             }
-            let parsed = serde_json::from_str::<Value>(&outcome_json).unwrap_or_else(|_| {
-                json!({
-                    "ok": true,
-                    "callId": call_id,
-                    "status": "done",
-                    "result": Value::Null,
-                })
-            });
+            let existing_parsed = serde_json::from_str::<Value>(&outcome_json).ok();
+            let was_syncing = existing_parsed
+                .as_ref()
+                .and_then(|v| v.get("status"))
+                .and_then(Value::as_str)
+                == Some("syncing");
+            let thread_row = match threads.find_any_by_name(&req.name).await {
+                Ok(row) => row,
+                Err(err) => {
+                    if was_syncing {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!("thread routing lookup failed; retry required: {err}"),
+                        );
+                    }
+                    None
+                }
+            };
+            let synced_thread_id = if let Some(row) = thread_row {
+                match threads.sync_thread_to_split_routing(&row.thread_id).await {
+                    Ok(true) => {}
+                    Ok(false) if was_syncing => {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            "thread row missing while finalizing routing sync; retry required",
+                        );
+                    }
+                    Err(err) if was_syncing => {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!("thread routing sync failed; retry required: {err}"),
+                        );
+                    }
+                    Ok(false) | Err(_) => {}
+                }
+                Some(row.thread_id.0)
+            } else if was_syncing {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    "thread row missing while finalizing routing sync; retry required",
+                );
+            } else {
+                None
+            };
+            let parsed = existing_parsed
+                .filter(|v| v.get("status").and_then(Value::as_str) != Some("syncing"))
+                .unwrap_or_else(|| {
+                    json!({
+                        "ok": true,
+                        "callId": call_id,
+                        "status": "done",
+                        "result": Value::Null,
+                    })
+                });
+            if was_syncing {
+                if let Ok(done_json) = serde_json::to_string(&parsed) {
+                    let _ = LiveCommandOutcomes::new(&state.store)
+                        .upsert(&LiveCommandOutcomeRow {
+                            call_id: call_id.clone(),
+                            method: "thread.new".to_string(),
+                            target_digest: target_digest.clone(),
+                            resource_id: synced_thread_id,
+                            outcome_json: done_json,
+                            created_at_ms: now(),
+                        })
+                        .await;
+                }
+            }
             state
                 .operator_proofs
                 .record_command_outcome(call_id, target_digest, parsed.clone());
@@ -1493,16 +1935,33 @@ async fn dispatch_thread_new(
         }
         Err(err) => {
             let contract_err = err.to_contract_error();
-            let outcome = json!({
-                "ok": false,
-                "callId": call_id,
-                "status": "failed",
-                "code": contract_err.code,
-                "message": contract_err.message,
-            });
-            state
-                .operator_proofs
-                .record_command_outcome(call_id, target_digest, outcome);
+            // Cache terminal "failed" ONLY when absence of a durable outcome row is confirmed
+            // (`Ok(None)`). On `Ok(Some(_))` or lookup `Err(_)`, leave retries uncached so a
+            // durable "syncing" row stays retryable on the same boot.
+            let confirmed_absent = match LiveCommandOutcomes::new(&state.store).get(&call_id).await {
+                Ok(None) => true,
+                Ok(Some(_)) => false,
+                Err(lookup_err) => {
+                    tracing::warn!(
+                        call_id = %call_id,
+                        error = %lookup_err,
+                        "thread.new outcome lookup failed on error path; skipping terminal failure cache"
+                    );
+                    false
+                }
+            };
+            if confirmed_absent {
+                let outcome = json!({
+                    "ok": false,
+                    "callId": call_id,
+                    "status": "failed",
+                    "code": contract_err.code,
+                    "message": contract_err.message,
+                });
+                state
+                    .operator_proofs
+                    .record_command_outcome(call_id, target_digest, outcome);
+            }
             failure(request_id, contract_err.code, contract_err.message)
         }
     }
@@ -1524,6 +1983,16 @@ fn normalize_chat_send_params(call_id: &str, params: Value) -> Result<Value, Str
             .to_string();
         obj.entry("idempotencyKey".to_string())
             .or_insert_with(|| Value::String(fallback_idem));
+        let mut metadata = obj
+            .get("metadata")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        metadata.insert(
+            "liveCommandCallId".to_string(),
+            Value::String(call_id.to_string()),
+        );
+        obj.insert("metadata".to_string(), Value::Object(metadata));
         return Ok(Value::Object(obj));
     }
     // Shorthand chat shape: `{ name | agentId | threadId, text, clientMessageId?, metadata? }`.
@@ -1557,6 +2026,10 @@ fn normalize_chat_send_params(call_id: &str, params: Value) -> Result<Value, Str
             Value::String(cmid.to_string()),
         );
     }
+    metadata.insert(
+        "liveCommandCallId".to_string(),
+        Value::String(call_id.to_string()),
+    );
 
     let idem_key = obj
         .get("clientMessageId")
@@ -1758,6 +2231,30 @@ async fn dispatch_routed_command(
     route_method: &str,
     params: Value,
 ) -> DaemonIpcResponse {
+    dispatch_routed_command_inner(
+        state,
+        request_id,
+        op_caller,
+        call_id,
+        target_digest,
+        route_method,
+        params,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_routed_command_inner(
+    state: &AppState,
+    request_id: String,
+    op_caller: Caller,
+    call_id: String,
+    target_digest: String,
+    route_method: &str,
+    params: Value,
+    cache_error_outcome: bool,
+) -> DaemonIpcResponse {
     let resp = Box::pin(route_request(
         state,
         Some(op_caller),
@@ -1783,16 +2280,18 @@ async fn dispatch_routed_command(
             DaemonIpcResponse::success(request_id, outcome)
         }
         Some(err) => {
-            let outcome = json!({
-                "ok": false,
-                "callId": call_id,
-                "status": "failed",
-                "code": err.code,
-                "message": err.message,
-            });
-            state
-                .operator_proofs
-                .record_command_outcome(call_id, target_digest, outcome);
+            if cache_error_outcome {
+                let outcome = json!({
+                    "ok": false,
+                    "callId": call_id,
+                    "status": "failed",
+                    "code": err.code,
+                    "message": err.message,
+                });
+                state
+                    .operator_proofs
+                    .record_command_outcome(call_id, target_digest, outcome);
+            }
             failure(request_id, err.code, err.message)
         }
     }

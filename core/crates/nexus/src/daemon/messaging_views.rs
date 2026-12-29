@@ -24,6 +24,7 @@ use nexus_store::repos::agents::Agents;
 use nexus_store::repos::inbox::Inbox;
 use nexus_store::repos::messages::{LocalMessagePageQuery, LocalMessageRow, Messages};
 use nexus_store::repos::routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
+use nexus_store::repos::threads::Threads;
 use nexus_store::repos::topics::Topics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -409,6 +410,9 @@ async fn load_all_threads(
     include_archived: bool,
     project: Option<&str>,
 ) -> Result<Vec<RoutingThreadRow>, RpcError> {
+    if state.store.has_split_authority() {
+        let _ = Threads::new(&state.store).sync_pending_split_threads().await;
+    }
     let sql = if include_archived {
         "SELECT thread_id, name, project, created_by, created_at, archived_at
          FROM routing_threads ORDER BY created_at, thread_id"

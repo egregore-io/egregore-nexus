@@ -1086,6 +1086,27 @@ impl AppState {
                 )
                 .await;
                 transition.materialize_online(session).await?;
+                if let Some((call_id, target_digest)) =
+                    crate::daemon::daemon_ipc::live_command::current_live_spawn_outcome_ctx()
+                {
+                    let outcome_json = serde_json::json!({
+                        "ok": true,
+                        "callId": call_id,
+                        "status": "done",
+                        "result": { "sessionId": session.0.as_str() },
+                    })
+                    .to_string();
+                    let _ = nexus_store::repos::scheduled_jobs::LiveCommandOutcomes::new(&self.store)
+                        .upsert(&nexus_store::repos::scheduled_jobs::LiveCommandOutcomeRow {
+                            call_id,
+                            method: "agent.spawn".to_string(),
+                            target_digest,
+                            resource_id: Some(session.0.clone()),
+                            outcome_json,
+                            created_at_ms: now(),
+                        })
+                        .await;
+                }
                 drop(transition);
                 self.ws
                     .emit(WsEvent::AgentSpawned {
@@ -1098,13 +1119,25 @@ impl AppState {
             }
         }
 
-        repo.create(new).await?;
-        repo.set_agent_id(session, agent_id).await?;
-        let agent_id = self
-            .bind_stable_agent_runtime(
+        let agent_id = if let Some((call_id, target_digest)) =
+            crate::daemon::daemon_ipc::live_command::current_live_spawn_outcome_ctx()
+        {
+            let bound_agent_id = self
+                .bind_stable_agent_runtime(
+                    session, agent_id, name, project, kind, role, cwd, transport, owner,
+                )
+                .await?;
+            repo.create_with_live_command_outcome(new, &bound_agent_id, &call_id, &target_digest)
+                .await?;
+            bound_agent_id
+        } else {
+            repo.create(new).await?;
+            repo.set_agent_id(session, agent_id).await?;
+            self.bind_stable_agent_runtime(
                 session, agent_id, name, project, kind, role, cwd, transport, owner,
             )
-            .await?;
+            .await?
+        };
         if let Some(name) = name {
             self.append_agent_lifecycle_best_effort(name, session, "register", "new bind_member")
                 .await;
