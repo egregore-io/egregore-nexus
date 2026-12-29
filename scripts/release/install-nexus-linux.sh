@@ -1319,17 +1319,32 @@ if os.path.exists(target):
     with open(target, "r", encoding="utf-8") as fh:
         existing_text = fh.read()
 
-if tomllib is None:
-    pass  # Fallback multiline-string-aware TOML parser handles Python 3.10 without tomli.
-
-existing_doc = {}
 if existing_text:
-    if tomllib is not None:
-        try:
-            existing_doc = tomllib.loads(existing_text)
-        except Exception as exc:
-            print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
+    if tomllib is None:
+        print(
+            f"ERROR: Python tomllib (3.11+) or tomli is required to parse existing {target}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    try:
+        existing_doc = tomllib.loads(existing_text)
+    except Exception as exc:
+        print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
+        sys.exit(1)
+    existing_recording = existing_doc.get("recording")
+    if existing_recording is not None:
+        if not isinstance(existing_recording, dict):
+            print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
             sys.exit(1)
+        if "root" in existing_recording:
+            print("preserved")
+            sys.exit(0)
+elif tomllib is None:
+    print(
+        f"ERROR: Python tomllib (3.11+) or tomli is required to validate {target}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 def scan_toml_top_level(text: str):
     """Yield (line_idx, kind, data) while tracking TOML single/multiline strings & comments.
@@ -1363,8 +1378,15 @@ def scan_toml_top_level(text: str):
                 while p < L and s[p] != '"':
                     if s[p] == '\\' and p + 1 < L:
                         esc = s[p + 1]
-                        out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\': '\\'}.get(esc, esc))
-                        p += 2
+                        if esc == 'u' and p + 6 <= L:
+                            out.append(chr(int(s[p + 2:p + 6], 16)))
+                            p += 6
+                        elif esc == 'U' and p + 10 <= L:
+                            out.append(chr(int(s[p + 2:p + 10], 16)))
+                            p += 10
+                        else:
+                            out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\': '\\'}.get(esc, esc))
+                            p += 2
                     else:
                         out.append(s[p])
                         p += 1
@@ -1555,49 +1577,6 @@ def scan_toml_top_level(text: str):
     item = emit_statement()
     if item is not None:
         yield item
-
-if tomllib is None and existing_text:
-    try:
-        tokens = list(scan_toml_top_level(existing_text))
-    except Exception as exc:
-        print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
-        sys.exit(1)
-    cur_table = []
-    rec_root_present = False
-    rec_conflict = False
-    for _, kind, data in tokens:
-        if kind == "table":
-            cur_table = data
-        elif kind == "array_table":
-            cur_table = data
-            if data == ["recording"]:
-                rec_conflict = True
-        elif kind == "keyval":
-            keys, rhs = data
-            full = cur_table + keys
-            if full == ["recording", "root"]:
-                rec_root_present = True
-            elif full == ["recording"]:
-                if rhs.startswith("{") and rhs.endswith("}"):
-                    if re.search(r'(?:^|[,{\s])(?:"root"|\'root\'|root)\s*=', rhs):
-                        rec_root_present = True
-                else:
-                    rec_conflict = True
-    if rec_conflict:
-        print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
-        sys.exit(1)
-    if rec_root_present:
-        print("preserved")
-        sys.exit(0)
-else:
-    existing_recording = existing_doc.get("recording")
-    if existing_recording is not None:
-        if not isinstance(existing_recording, dict):
-            print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
-            sys.exit(1)
-        if "root" in existing_recording:
-            print("preserved")
-            sys.exit(0)
 
 def expand_specifiers(val: str) -> str:
     return val.replace("%%", "\x00").replace("%h", home_dir).replace("\x00", "%")
@@ -1803,8 +1782,7 @@ def insert_recording_root(text: str) -> str:
                 lines[ln] = f"{prefix} {new_rhs}{eol}"
                 return "".join(lines)
             if len(keys) >= 2 and keys[0] == "recording":
-                newline = "" if lines[ln].endswith("\n") else "\n"
-                lines[ln] = lines[ln] + newline + f"recording.root = {escaped_root}\n"
+                lines[ln] = f"recording.root = {escaped_root}\n" + lines[ln]
                 return "".join(lines)
 
     # 3. Otherwise [recording] does not exist yet — safely append a new standard table.
@@ -1817,22 +1795,15 @@ def insert_recording_root(text: str) -> str:
 
 updated_text = insert_recording_root(existing_text)
 
-# Always validate the updated TOML document before replacing nexus.toml.
-if tomllib is not None:
-    try:
-        updated_doc = tomllib.loads(updated_text)
-    except Exception as exc:
-        print(f"ERROR: updated {target} failed TOML validation: {exc}", file=sys.stderr)
-        sys.exit(1)
-    if updated_doc.get("recording", {}).get("root") != root:
-        print(f"ERROR: updated {target} did not preserve expected [recording].root", file=sys.stderr)
-        sys.exit(1)
-else:
-    updated_tokens = list(scan_toml_top_level(updated_text))
-    rec_tables = sum(1 for _, k, d in updated_tokens if k == "table" and d == ["recording"])
-    if rec_tables > 1:
-        print(f"ERROR: updated {target} contains duplicate [recording] tables", file=sys.stderr)
-        sys.exit(1)
+# Always validate the updated TOML document with a real parser before replacing nexus.toml.
+try:
+    updated_doc = tomllib.loads(updated_text)
+except Exception as exc:
+    print(f"ERROR: updated {target} failed TOML validation: {exc}", file=sys.stderr)
+    sys.exit(1)
+if updated_doc.get("recording", {}).get("root") != root:
+    print(f"ERROR: updated {target} did not preserve expected [recording].root", file=sys.stderr)
+    sys.exit(1)
 
 os.makedirs(nexus_home, mode=0o700, exist_ok=True)
 
