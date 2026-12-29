@@ -390,12 +390,10 @@ describe("agent-session fanout", () => {
         fireRaw();
       }
 
-      expect(received).toHaveBeenCalledTimes(1);
-      expect(received).toHaveBeenCalledWith(expect.objectContaining({
-        lane: "gap",
-        epoch: "boot-a",
-        reason: "stale_cursor",
-      }));
+      expect(received.mock.calls.map(([frame]) => [frame.lane, frame.epoch, frame.reason])).toEqual([
+        ["gap", "boot-a", "empty_ring"],
+        ["gap", "boot-a", "stale_cursor"],
+      ]);
 
       reconnect.close();
       keeper.close();
