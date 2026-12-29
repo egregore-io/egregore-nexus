@@ -3102,3 +3102,138 @@ async fn legacy_peer_delivery_failure_recovers_existing_command_across_upgrade_a
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn failed_notification_retries_on_same_idempotency_key_and_success_is_replayed() {
+    let store = migrated().await;
+    let repo = CommandIntents::new(&store);
+
+    let make_notify = |command_id: &str, created_at: i64| NewCommandIntent {
+        command_id: command_id.to_string(),
+        kind: command_kinds::notification::SEND.to_string(),
+        project: "default".to_string(),
+        caller_name: "notice-job".to_string(),
+        caller_session_id: Some("s_notice".to_string()),
+        caller_agent_id: None,
+        caller_runtime_id: Some("s_notice".to_string()),
+        caller_client_key: Some("ck_notice".to_string()),
+        caller_principal_id: None,
+        caller_kind: Some("notification".to_string()),
+        caller_tier: Some("agent".to_string()),
+        idempotency_key: Some("notice:job:1".to_string()),
+        request_json: serde_json::json!({
+            "target": { "kind": "agent", "agentId": "a_target" },
+            "source": "notice-job",
+            "body": "scheduled check",
+            "idempotencyKey": "notice:job:1"
+        })
+        .to_string(),
+        created_at,
+    };
+
+    // 1. First attempt fails definitively (e.g. "not found: agent id" while agents were absent).
+    assert_eq!(
+        repo.insert_pending_idempotent(make_notify("cmd_n1", 100))
+            .await
+            .unwrap(),
+        "cmd_n1"
+    );
+    let claim1 = repo.claim_next(101, 5_000).await.unwrap().unwrap();
+    assert_eq!(claim1.command_id, "cmd_n1");
+    assert_eq!(claim1.attempts, 1);
+    assert!(repo
+        .mark_error_for_claim(
+            "cmd_n1",
+            claim1.claimed_at.unwrap(),
+            r#"{"code":-32004,"message":"not found: agent id"}"#,
+            102,
+        )
+        .await
+        .unwrap());
+
+    // 2. Retrying with the same idempotency key requeues the row and preserves attempts.
+    assert_eq!(
+        repo.insert_pending_idempotent(make_notify("cmd_n2", 200))
+            .await
+            .unwrap(),
+        "cmd_n1"
+    );
+    let requeued = repo.get("cmd_n1").await.unwrap().unwrap();
+    assert_eq!(requeued.status, "pending");
+    assert!(requeued.error_json.is_none());
+    assert!(requeued.completed_at.is_none());
+    assert_eq!(requeued.attempts, 1);
+
+    // 3. Second attempt succeeds and increments attempts to 2.
+    let claim2 = repo.claim_next(201, 5_000).await.unwrap().unwrap();
+    assert_eq!(claim2.command_id, "cmd_n1");
+    assert_eq!(claim2.attempts, 2);
+    assert!(repo
+        .mark_done_for_claim(
+            "cmd_n1",
+            claim2.claimed_at.unwrap(),
+            r#"{"delivered":true,"messageId":"m_ok"}"#,
+            202,
+        )
+        .await
+        .unwrap());
+
+    // 4. Retrying after success returns the stored success without requeuing.
+    assert_eq!(
+        repo.insert_pending_idempotent(make_notify("cmd_n3", 300))
+            .await
+            .unwrap(),
+        "cmd_n1"
+    );
+    let done = repo.get("cmd_n1").await.unwrap().unwrap();
+    assert_eq!(done.status, "done");
+    assert_eq!(
+        done.result_json.as_deref(),
+        Some(r#"{"delivered":true,"messageId":"m_ok"}"#)
+    );
+    assert_eq!(done.attempts, 2);
+
+    // 5. Same-key retry with mismatched body is still rejected without touching the row.
+    let mut bad_retry = make_notify("cmd_n4", 400);
+    bad_retry.request_json = serde_json::json!({
+        "target": { "kind": "agent", "agentId": "a_target" },
+        "source": "notice-job",
+        "body": "different body",
+        "idempotencyKey": "notice:job:1"
+    })
+    .to_string();
+    assert!(repo.insert_pending_idempotent(bad_retry).await.is_err());
+
+    // 6. Uncertain delivery errors must NOT auto-requeue on same-key retry.
+    let mut uncertain = make_notify("cmd_nu", 500);
+    uncertain.idempotency_key = Some("notice:job:uncertain".to_string());
+    uncertain.request_json = serde_json::json!({
+        "target": { "kind": "agent", "agentId": "a_target" },
+        "source": "notice-job",
+        "body": "uncertain notice",
+        "idempotencyKey": "notice:job:uncertain"
+    })
+    .to_string();
+    assert_eq!(
+        repo.insert_pending_idempotent(uncertain.clone())
+            .await
+            .unwrap(),
+        "cmd_nu"
+    );
+    let claim_u = repo.claim_next(501, 5_000).await.unwrap().unwrap();
+    let uncertain_err = format!(
+        r#"{{"code":{},"message":"delivery outcome uncertain"}}"#,
+        nexus_contracts::codes::DELIVERY_UNCERTAIN
+    );
+    assert!(repo
+        .mark_error_for_claim("cmd_nu", claim_u.claimed_at.unwrap(), &uncertain_err, 502)
+        .await
+        .unwrap());
+    uncertain.command_id = "cmd_nu_retry".to_string();
+    uncertain.created_at = 600;
+    assert_eq!(
+        repo.insert_pending_idempotent(uncertain).await.unwrap(),
+        "cmd_nu"
+    );
+    assert_eq!(repo.get("cmd_nu").await.unwrap().unwrap().status, "error");
+}

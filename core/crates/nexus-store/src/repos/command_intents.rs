@@ -841,13 +841,14 @@ impl<'a> CommandIntents<'a> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
         if let Some(existing) = self.get(&command_id).await? {
-            return matching_existing_command_with_validation(
+            matching_existing_command_with_validation(
                 &existing,
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
                 caller_device_authority_json,
-            );
+            )?;
+            return self.requeue_failed_notification(&existing, &row).await;
         }
         if row.idempotency_key.is_some() {
             return self
@@ -869,13 +870,16 @@ impl<'a> CommandIntents<'a> {
         {
             Ok(()) => Ok(command_id),
             Err(err) if is_unique_constraint(&err) => match self.get(&command_id).await? {
-                Some(existing) => matching_existing_command_with_validation(
-                    &existing,
-                    &row,
-                    "command id",
-                    caller_validated_boot_epoch.is_some(),
-                    caller_device_authority_json,
-                ),
+                Some(existing) => {
+                    matching_existing_command_with_validation(
+                        &existing,
+                        &row,
+                        "command id",
+                        caller_validated_boot_epoch.is_some(),
+                        caller_device_authority_json,
+                    )?;
+                    self.requeue_failed_notification(&existing, &row).await
+                }
                 None => Err(err),
             },
             Err(err) => Err(err),
@@ -1006,6 +1010,43 @@ impl<'a> CommandIntents<'a> {
             .await
     }
 
+    async fn requeue_failed_notification(
+        &self,
+        existing: &CommandIntentRow,
+        requested: &NewCommandIntent,
+    ) -> Result<String, NexusError> {
+        if existing.kind != crate::command_kinds::notification::SEND
+            || existing.status != "error"
+            || is_delivery_uncertain_error(existing.error_json.as_deref())
+        {
+            return Ok(existing.command_id.clone());
+        }
+        // Keep `attempts` intact so retries remain observable; only a definite non-uncertain
+        // failure is requeued, while `done` successes are always returned verbatim.
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE command_intents \
+                 SET status = 'pending', error_json = NULL, result_json = NULL, \
+                     completed_at = NULL, claimed_at = NULL, started_at = NULL, \
+                     lease_until = NULL, created_at = ?2, revision = revision + 1 \
+                 WHERE command_id = ?1 AND kind = ?3 AND status = 'error' AND revision = ?4",
+                params![
+                    existing.command_id.as_str(),
+                    requested.created_at,
+                    crate::command_kinds::notification::SEND,
+                    existing.revision
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated == 1 {
+            self.store.events().command_intent_inserted().signal();
+        }
+        Ok(existing.command_id.clone())
+    }
+
     async fn requeue_failed_prompt(
         &self,
         existing: &CommandIntentRow,
@@ -1118,13 +1159,14 @@ impl<'a> CommandIntents<'a> {
                 let existing = self.get(&existing_id).await?.ok_or_else(|| {
                     store_msg(format!("idempotent command disappeared: {existing_id}"))
                 })?;
-                return matching_existing_command_with_validation(
+                matching_existing_command_with_validation(
                     &existing,
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
                     caller_device_authority_json,
-                );
+                )?;
+                return self.requeue_failed_notification(&existing, &row).await;
             }
         }
         match self
@@ -1161,7 +1203,8 @@ impl<'a> CommandIntents<'a> {
             "idempotency key",
             caller_validated_boot_epoch.is_some(),
             caller_device_authority_json,
-        )
+        )?;
+        self.requeue_failed_notification(&existing, &row).await
     }
 
     async fn find_idempotent_command(
@@ -3087,5 +3130,90 @@ fn same_optional_handle(a: Option<&str>, b: Option<&str>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => crate::client_key::same_handle(a, b),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_notification_retry_does_not_clear_intervening_uncertain_error() {
+        let store = Store::open(":memory:").await.unwrap();
+        store.migrate().await.unwrap();
+        let repo = CommandIntents::new(&store);
+
+        let make_notify = |command_id: &str, created_at: i64| NewCommandIntent {
+            command_id: command_id.to_string(),
+            kind: crate::command_kinds::notification::SEND.to_string(),
+            project: "default".to_string(),
+            caller_name: "notice-job".to_string(),
+            caller_session_id: Some("s_notice".to_string()),
+            caller_agent_id: None,
+            caller_runtime_id: Some("s_notice".to_string()),
+            caller_client_key: Some("ck_notice".to_string()),
+            caller_principal_id: None,
+            caller_kind: Some("notification".to_string()),
+            caller_tier: Some("agent".to_string()),
+            idempotency_key: Some("notice:cas:1".to_string()),
+            request_json: serde_json::json!({
+                "target": { "kind": "agent", "agentId": "a_target" },
+                "source": "notice-job",
+                "body": "cas race check",
+                "idempotencyKey": "notice:cas:1"
+            })
+            .to_string(),
+            created_at,
+        };
+
+        assert_eq!(
+            repo.insert_pending_idempotent(make_notify("cmd_cas", 100))
+                .await
+                .unwrap(),
+            "cmd_cas"
+        );
+        let claim1 = repo.claim_next(101, 5_000).await.unwrap().unwrap();
+        assert!(repo
+            .mark_error_for_claim(
+                "cmd_cas",
+                claim1.claimed_at.unwrap(),
+                r#"{"code":-32004,"message":"not found: agent id"}"#,
+                102,
+            )
+            .await
+            .unwrap());
+
+        // Both concurrent retries read the same definite-error snapshot.
+        let stale_snapshot = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert_eq!(stale_snapshot.status, "error");
+        let stale_rev = stale_snapshot.revision;
+
+        // Winner A requeues, claims, and settles with DELIVERY_UNCERTAIN.
+        let retry_a = make_notify("cmd_cas_a", 200);
+        repo.requeue_failed_notification(&stale_snapshot, &retry_a)
+            .await
+            .unwrap();
+        let claim2 = repo.claim_next(201, 5_000).await.unwrap().unwrap();
+        let uncertain_err = format!(
+            r#"{{"code":{},"message":"delivery outcome uncertain"}}"#,
+            nexus_contracts::codes::DELIVERY_UNCERTAIN
+        );
+        assert!(repo
+            .mark_error_for_claim("cmd_cas", claim2.claimed_at.unwrap(), &uncertain_err, 202)
+            .await
+            .unwrap());
+        let after_a = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert!(after_a.revision > stale_rev);
+
+        // Stale retry B still holds the earlier definite-error snapshot and must NOT clear it.
+        let retry_b = make_notify("cmd_cas_b", 203);
+        repo.requeue_failed_notification(&stale_snapshot, &retry_b)
+            .await
+            .unwrap();
+        let after_b = repo.get("cmd_cas").await.unwrap().unwrap();
+        assert_eq!(after_b.status, "error");
+        assert_eq!(after_b.revision, after_a.revision);
+        assert_eq!(after_b.attempts, 2);
+        assert_eq!(after_b.error_json.as_deref(), Some(uncertain_err.as_str()));
     }
 }
