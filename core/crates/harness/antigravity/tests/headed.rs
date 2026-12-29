@@ -6612,7 +6612,8 @@ fn legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
 async fn drain_after_teardown_exceeds_eight_passes_and_reaches_verified_eof() {
     use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
 
-    let root = temp_dir("drain-over-eight-passes");
+    let root_guard = tempfile::tempdir().unwrap();
+    let root = root_guard.path().to_path_buf();
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -6734,15 +6735,14 @@ async fn drain_after_teardown_exceeds_eight_passes_and_reaches_verified_eof() {
         sink.events.lock().unwrap().is_empty(),
         "next live poll must not replay the killed tail PreInvocation"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn drain_after_teardown_propagates_read_failure() {
     use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
 
-    let root = temp_dir("drain-read-failure");
+    let root_guard = tempfile::tempdir().unwrap();
+    let root = root_guard.path().to_path_buf();
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -6781,15 +6781,14 @@ async fn drain_after_teardown_propagates_read_failure() {
         result.is_err(),
         "post-teardown drain must propagate hook read failure instead of silently returning Ok"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn drain_after_teardown_fails_on_rotation_with_unreadable_old_tail() {
     use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
 
-    let root = temp_dir("drain-rotation-unreadable-old-tail");
+    let root_guard = tempfile::tempdir().unwrap();
+    let root = root_guard.path().to_path_buf();
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -6879,7 +6878,7 @@ async fn drain_after_teardown_fails_on_rotation_with_unreadable_old_tail() {
 
     // Also verify a regular file with an incomplete trailing JSON line on the outgoing root
     // stalls rotation explicitly rather than verifying the new root alone.
-    std::fs::remove_dir_all(&old_transcript).unwrap();
+    std::fs::remove_dir(&old_transcript).unwrap();
     std::fs::write(&old_transcript, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"partial").unwrap();
     let stalled_result = drain_after_teardown_in_brain_root(
         store.clone(),
@@ -6903,15 +6902,14 @@ async fn drain_after_teardown_fails_on_rotation_with_unreadable_old_tail() {
         Some(old_conv),
         "drain must not silently rotate past a stalled incomplete outgoing root tail"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
 async fn drain_after_teardown_fails_on_unreadable_pinned_transcript_without_rotation() {
     use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
 
-    let root = temp_dir("drain-unreadable-pinned-transcript");
+    let root_guard = tempfile::tempdir().unwrap();
+    let root = root_guard.path().to_path_buf();
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
 
@@ -6986,6 +6984,4 @@ async fn drain_after_teardown_fails_on_unreadable_pinned_transcript_without_rota
         row.hook_cursor, 0,
         "failed strict drain must not checkpoint hooks past an unreadable pinned transcript"
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
