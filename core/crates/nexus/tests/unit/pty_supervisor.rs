@@ -8942,7 +8942,12 @@ impl tracing::Subscriber for FreshLaunchBootSubscriber {
         {
             self.0.hold(true);
         } else if owner
-            && stack.contains("model_reporting::Inner::run_owner")
+            // The compiler can render an inherent method with either the type
+            // name or an impl qualifier. Require the owner frame and the nested
+            // projection, independently of that spelling.
+            && stack.lines().any(|frame| {
+                frame.contains("model_reporting::") && frame.contains("::run_owner")
+            })
             && stack.contains("project_runtime_binding")
         {
             self.0.hold(false);
