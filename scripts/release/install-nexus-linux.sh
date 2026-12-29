@@ -1744,7 +1744,16 @@ if "\x00" in root or "\n" in root or "\r" in root or not root.startswith("/"):
     sys.exit(1)
 
 # Never write a missing directory as the configured setting or create an empty one.
+# For a missing non-default custom Gateway archive, fail closed before stopping services so
+# the upgraded daemon/Gateway cannot silently switch to default $NEXUS_HOME/recordings and split history.
+default_root = os.path.join(nexus_home, "recordings")
 if not os.path.isdir(root):
+    if source != "default" and os.path.normpath(root) != os.path.normpath(default_root):
+        print(
+            f"ERROR: configured Gateway NEXUS_RECORDING_ROOT does not exist: {root}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     print(f"skipped_missing:{source}:{root}")
     sys.exit(0)
 

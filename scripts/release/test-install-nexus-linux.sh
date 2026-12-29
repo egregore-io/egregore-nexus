@@ -287,7 +287,8 @@ RC8="$(run_harness case8 "$B8" '
 }
 echo "PASS case8: preserves existing [recording].root"
 
-# Case 9: Missing root directory (both custom and default) must NOT be written or created.
+# Case 9: Missing non-default custom Gateway archive fails closed before stopping services
+# (no-write/no-create), while missing default directory skips cleanly (no-write/no-create).
 B9="$(make_fixture case9)"
 mkdir -p "$B9/xdg/systemd/user"
 cat > "$B9/xdg/systemd/user/nexus-gateway.service" <<EOF
@@ -296,9 +297,13 @@ Environment="NEXUS_RECORDING_ROOT=${B9}/does-not-exist"
 EOF
 RC9="$(run_harness case9 "$B9" '
   export XDG_CONFIG_HOME="'"$B9"'/xdg"
-  migrate_recording_root_config
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  do_install
 ')"
-[[ "$RC9" -eq 0 ]] || { echo "FAIL case9: expected rc=0, got $RC9"; cat "$B9/output.log"; exit 1; }
+[[ "$RC9" -ne 0 ]] || { echo "FAIL case9: expected non-zero rc for missing custom archive"; cat "$B9/output.log"; exit 1; }
+! grep -q '^--user stop' "$B9/systemctl.log" 2>/dev/null || { echo "FAIL case9: stopped services despite missing custom archive"; exit 1; }
 [[ ! -e "$B9/home/nexus.toml" ]] || { echo "FAIL case9: wrote missing custom root into nexus.toml"; exit 1; }
 [[ ! -e "$B9/does-not-exist" ]] || { echo "FAIL case9: created missing custom directory"; exit 1; }
 B9B="$(make_fixture case9b)"
@@ -310,7 +315,7 @@ RC9B="$(run_harness case9b "$B9B" '
 [[ "$RC9B" -eq 0 ]] || { echo "FAIL case9b: expected rc=0, got $RC9B"; cat "$B9B/output.log"; exit 1; }
 [[ ! -e "$B9B/home/nexus.toml" ]] || { echo "FAIL case9b: wrote missing default root into nexus.toml"; exit 1; }
 [[ ! -e "$B9B/home/recordings" ]] || { echo "FAIL case9b: created missing default recordings dir"; exit 1; }
-echo "PASS case9: missing custom/default directories are neither written nor created"
+echo "PASS case9: missing custom archive fails closed before stop; missing default skips cleanly"
 
 # Case 10: Refuses symlink nexus.toml and never stops services.
 B10="$(make_fixture case10)"
