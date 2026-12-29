@@ -325,10 +325,12 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
             st = runner.statuses()[0]
             self.assertEqual(st["state"], "failed")
             self.assertEqual(st["lastError"], "permanent failure")
+            self.assertIsNone(st["nextRunAtMs"])
             self.assertGreaterEqual(st["suppressedCount"], 1)
-            self.assertTrue(st["ownerNotified"])
+            self.assertFalse(st["ownerNotified"])
+            self.assertTrue(st["ownerAlertSuppressed"])
 
-            # Restarting must NOT restart the exhausted job or hide 'failed'.
+            # Restarting must NOT restart the exhausted job, hide 'failed', or set nextRunAtMs.
             restarted = create_job_runner(
                 client=_FakeClient(_send),
                 state_store=FileJobStateStore(state_path),
@@ -347,8 +349,45 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
             now += 600_000
             await restarted.tick()
             self.assertEqual(attempts, 3)
-            self.assertEqual(restarted.statuses()[0]["state"], "failed")
-            self.assertEqual(restarted.statuses()[0]["lastError"], "permanent failure")
+            restarted_st = restarted.statuses()[0]
+            self.assertEqual(restarted_st["state"], "failed")
+            self.assertEqual(restarted_st["lastError"], "permanent failure")
+            self.assertIsNone(restarted_st["nextRunAtMs"])
+            self.assertFalse(restarted_st["ownerNotified"])
+            self.assertTrue(restarted_st["ownerAlertSuppressed"])
+
+    async def test_two_sends_in_one_slot_use_distinct_stable_keys_across_retries(self) -> None:
+        now = 1_000
+        fail_second = True
+        sent = []
+
+        async def _send(p):
+            sent.append(p)
+            if p["body"] == "second" and fail_second:
+                raise _NexusError("transient")
+            return {"messageId": f"m_{len(sent)}"}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+
+        async def _two_sends(ctx):
+            await ctx.send({"kind": "name", "name": "pm"}, "first")
+            await ctx.send({"kind": "name", "name": "pm"}, "second")
+            return {"skip": True}
+
+        runner.register(define_job(id="multi", interval_ms=60_000, owner={"kind": "name", "name": "owner"}, run=_two_sends))
+        await runner.tick()
+        now += 60_000
+        await runner.tick()
+        self.assertEqual(len(sent), 2)
+        self.assertNotEqual(sent[0]["idempotencyKey"], sent[1]["idempotencyKey"])
+        first_key, second_key = sent[0]["idempotencyKey"], sent[1]["idempotencyKey"]
+
+        fail_second = False
+        now += DEFAULT_BACKOFF_MS[0]
+        await runner.tick()
+        self.assertEqual(len(sent), 4)
+        self.assertEqual(sent[2]["idempotencyKey"], first_key)
+        self.assertEqual(sent[3]["idempotencyKey"], second_key)
 
 
 if __name__ == "__main__":

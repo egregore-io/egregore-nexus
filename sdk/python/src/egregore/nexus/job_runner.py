@@ -197,6 +197,7 @@ class JobContext:
         self.task = task
         self.suppressed = False
         self.sent_count = 0
+        self._send_seq = 0
 
     async def send(
         self,
@@ -205,14 +206,16 @@ class JobContext:
         *,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """Deliver one notification using the slot's stable idempotency key."""
+        """Deliver one notification using a deterministic per-send key for this slot."""
         norm = _normalize_target(target)
         assert norm is not None
+        send_key = make_job_idempotency_key(self._job.id, f"{self.idempotency_key}:send:{self._send_seq}")
+        self._send_seq += 1
         resp = await self._runner._deliver(
             norm,
             body,
             source=source or self._job.source or self._job.id,
-            idempotency_key=self.idempotency_key,
+            idempotency_key=send_key,
         )
         if _is_muted_ack(resp):
             self.suppressed = True
@@ -317,7 +320,7 @@ class JobRunner:
         error_text: str,
         slot_id: str,
     ) -> None:
-        if state.get("ownerNotified") or job.owner is None:
+        if state.get("ownerNotified") or state.get("ownerAlertSuppressed") or job.owner is None:
             return
         body = (
             f"Job '{job.id}' failed {job.max_failures} times in a row and stopped retrying. "
@@ -331,12 +334,13 @@ class JobRunner:
             idempotency_key=idem_key,
         )
         if _is_muted_ack(resp):
-            # Record suppression without overwriting terminal 'failed' state or restarting retries.
+            # Record suppression separately without claiming delivery or clearing terminal 'failed'.
             state["suppressedCount"] = int(state.get("suppressedCount") or 0) + 1
             state["ownerAlertSuppressed"] = True
-            state["ownerNotified"] = True
+            state["ownerNotified"] = False
             return
         state["ownerNotified"] = True
+        state["ownerAlertSuppressed"] = False
 
     async def schedule_task(
         self,
@@ -423,13 +427,13 @@ class JobRunner:
     async def _run_interval_job(self, job: JobSpec, now_ms: int) -> None:
         assert job.interval_ms is not None
         st = self._job_state(job.id)
+        if st.get("lastOutcome") == "failed" and int(st.get("consecutiveFailures") or 0) >= job.max_failures:
+            return
         if st.get("nextRunAtMs") is None:
             st["nextRunAtMs"] = now_ms + job.interval_ms
             await self._store.save(self._state)
             return
         if int(st["nextRunAtMs"]) > now_ms:
-            return
-        if st.get("lastOutcome") == "failed" and int(st.get("consecutiveFailures") or 0) >= job.max_failures:
             return
 
         slot_key = st.get("activeKey")
@@ -534,7 +538,7 @@ class JobRunner:
             if failures >= job.max_failures:
                 current["status"] = "failed"
                 owner = current.get("owner") or job.owner
-                if owner is not None and not current.get("ownerNotified"):
+                if owner is not None and not current.get("ownerNotified") and not current.get("ownerAlertSuppressed"):
                     try:
                         resp = await self._deliver(
                             owner,
@@ -545,7 +549,10 @@ class JobRunner:
                         if _is_muted_ack(resp):
                             current["suppressedCount"] = int(current.get("suppressedCount") or 0) + 1
                             current["ownerAlertSuppressed"] = True
-                        current["ownerNotified"] = True
+                            current["ownerNotified"] = False
+                        else:
+                            current["ownerNotified"] = True
+                            current["ownerAlertSuppressed"] = False
                     except Exception:  # noqa: BLE001
                         pass
             else:
@@ -572,6 +579,8 @@ class JobRunner:
                     "taskId": t.get("taskId"),
                     "lastError": t.get("lastError"),
                     "consecutiveFailures": int(t.get("consecutiveFailures") or 0),
+                    "ownerNotified": bool(t.get("ownerNotified")),
+                    "ownerAlertSuppressed": bool(t.get("ownerAlertSuppressed")),
                 }
                 for t in job_tasks
                 if t.get("status") == "failed"
@@ -597,6 +606,7 @@ class JobRunner:
                 "lastRunAtMs": st.get("lastRunAtMs"),
                 "nextRunAtMs": st.get("nextRunAtMs"),
                 "ownerNotified": bool(st.get("ownerNotified")),
+                "ownerAlertSuppressed": bool(st.get("ownerAlertSuppressed")),
                 "suppressedCount": int(st.get("suppressedCount") or 0),
                 "pendingTasks": pending_count,
                 "failedTasks": failed_tasks,
