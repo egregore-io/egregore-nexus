@@ -113,6 +113,10 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
     store.migrate().await.unwrap();
     let state = AppState::wire(store, &Config::default())
         .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    nexus_store::repos::DaemonState::new(&state.store)
+        .set_boot_epoch(TEST_BOOT_ID, now())
+        .await
+        .expect("set boot epoch");
     state
         .wait_for_runtime_identity_ready()
         .await
