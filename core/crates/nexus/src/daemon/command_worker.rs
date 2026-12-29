@@ -1253,7 +1253,17 @@ async fn complete_claimed_row_with_fence(
                     .stop_fence()
                     .was_interrupted_since(session_id, claimed_epoch)
                 {
-                    mark_claimed_prompt_interrupted(&repo, &row, session_id).await?;
+                    if state
+                        .stop_fence()
+                        .should_defer_for_restart(session_id, claimed_epoch)
+                    {
+                        if let Some(claimed_at) = row.claimed_at {
+                            repo.release_claim_for_shutdown_retry(&row.command_id, claimed_at)
+                                .await?;
+                        }
+                    } else {
+                        mark_claimed_prompt_interrupted(&repo, &row, session_id).await?;
+                    }
                     return Ok(ClaimedRowDisposition::ExitActor);
                 }
             }
@@ -1359,6 +1369,9 @@ async fn complete_claimed_row_with_fence(
                         if state
                             .stop_fence()
                             .was_interrupted_since(session_id, claimed_epoch)
+                            && !state
+                                .stop_fence()
+                                .should_defer_for_restart(session_id, claimed_epoch)
                         {
                             // Release `write_lock()` before `mark_prompt_interrupted`, which
                             // acquires it via `execute_identity_parameterized_write`.
@@ -1391,6 +1404,9 @@ async fn complete_claimed_row_with_fence(
                         if state
                             .stop_fence()
                             .was_interrupted_since(fence_session_id, claimed_epoch)
+                            && !state
+                                .stop_fence()
+                                .should_defer_for_restart(fence_session_id, claimed_epoch)
                         {
                             drop(defer_guard);
                             mark_claimed_prompt_interrupted(&repo, &row, fence_session_id).await?;

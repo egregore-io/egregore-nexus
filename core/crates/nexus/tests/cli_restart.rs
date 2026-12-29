@@ -1,0 +1,460 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nexus::daemon::routing::{route_request, wait_for_detached_restart_barrier};
+use nexus::daemon::AppState;
+use nexus_common::Config;
+use nexus_contracts::{
+    codes, AgentId, Caller, HarnessId, Kind, Locality, Presence, RegisterRequest, Request,
+    RequestId, RestartRequest, SessionId, Tier,
+};
+use nexus_store::command_kinds;
+use nexus_store::repos::{CommandIntents, NewCommandIntent, Sessions};
+use nexus_store::Store;
+use serde_json::json;
+
+async fn wire_state() -> AppState {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+    state
+}
+
+fn register_req(name: &str, key: &str, tier: Tier) -> RegisterRequest {
+    RegisterRequest {
+        agent_id: None,
+        name: Some(name.into()),
+        harness: HarnessId::from("claude"),
+        harness_session_id: format!("hs_{key}"),
+        project: "default".into(),
+        client_key: key.into(),
+        runtime_credential: None,
+        tier,
+        kind: Some(Kind::Agent),
+        locality: Locality::Local,
+        access: None,
+        role: None,
+        cwd: Some("/work/test".into()),
+    }
+}
+
+fn rpc_request(id: &str, method: &str, params: serde_json::Value) -> Request {
+    Request {
+        jsonrpc: "2.0".into(),
+        id: Some(RequestId::Str(id.into())),
+        method: method.into(),
+        params: Some(params),
+    }
+}
+
+fn operator_caller() -> Caller {
+    Caller {
+        agent_id: None,
+        session: SessionId("local-operator".into()),
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+    }
+}
+
+fn new_prompt_intent(id: &str, session_id: &SessionId, text: &str, created_at: i64) -> NewCommandIntent {
+    NewCommandIntent {
+        command_id: id.into(),
+        kind: command_kinds::harness::PROMPT.into(),
+        project: "default".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some("local-operator".into()),
+        caller_agent_id: None,
+        caller_runtime_id: None,
+        caller_client_key: None,
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: json!({
+            "sessionId": session_id.0,
+            "prompt": text,
+            "clientMessageId": format!("msg_{id}"),
+        })
+        .to_string(),
+        created_at,
+    }
+}
+
+#[test]
+fn restart_request_wire_compat_preserves_now_and_detached_defaults() {
+    let legacy: RestartRequest = serde_json::from_value(json!({
+        "sessionId": "s_legacy"
+    }))
+    .unwrap();
+    assert_eq!(legacy.session_id.0, "s_legacy");
+    assert!(!legacy.now);
+    assert!(!legacy.detached);
+    assert_eq!(legacy.caller_pid, None);
+
+    let encoded = serde_json::to_value(&legacy).unwrap();
+    assert_eq!(encoded.get("callerPid"), None);
+    assert_eq!(encoded.get("detached"), None);
+    assert_eq!(encoded.get("now"), None);
+
+    let self_req = RestartRequest {
+        session_id: SessionId("s_self".into()),
+        launch_config: None,
+        now: true,
+        detached: true,
+        caller_pid: Some(4242),
+    };
+    let roundtrip: RestartRequest =
+        serde_json::from_value(serde_json::to_value(&self_req).unwrap()).unwrap();
+    assert!(roundtrip.now);
+    assert!(roundtrip.detached);
+    assert_eq!(roundtrip.caller_pid, Some(4242));
+}
+
+#[tokio::test]
+async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_teardown() {
+    let state = wire_state().await;
+    let target = state
+        .identity
+        .register(register_req("self-agent", "ck_self", Tier::Agent))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+    let now_ms = nexus_common::time::now();
+    repo.insert_pending(NewCommandIntent {
+        command_id: "cmd_self_restart".into(),
+        kind: "harness.restart".into(),
+        project: "default".into(),
+        caller_name: "self-agent".into(),
+        caller_session_id: Some(target.session_id.0.clone()),
+        caller_agent_id: target.agent_id.as_ref().map(|a| a.0.clone()),
+        caller_runtime_id: Some(target.session_id.0.clone()),
+        caller_client_key: Some("ck_self".into()),
+        caller_principal_id: None,
+        caller_kind: Some("agent".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: json!({
+            "sessionId": target.session_id.0,
+            "now": true,
+            "detached": true
+        })
+        .to_string(),
+        created_at: now_ms,
+    })
+    .await
+    .unwrap();
+    // Claim the command so it starts non-terminal.
+    let claimed = repo
+        .claim_next_kind("harness.restart", now_ms, 60_000)
+        .await
+        .unwrap()
+        .expect("claimed restart command");
+    assert_eq!(claimed.command_id, "cmd_self_restart");
+
+    // Spawn a real short-lived process standing in for the invoking CLI.
+    let mut child = std::process::Command::new("sleep")
+        .arg("0.35")
+        .spawn()
+        .expect("spawn sleep");
+    let child_pid = child.id();
+
+    let state_clone = state.clone();
+    let target_sid = target.session_id.clone();
+    let barrier = tokio::spawn(async move {
+        wait_for_detached_restart_barrier(
+            &state_clone,
+            "cmd_self_restart",
+            &target_sid,
+            Some(child_pid),
+        )
+        .await;
+    });
+
+    // While the command is still non-terminal, barrier must remain blocked.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !barrier.is_finished(),
+        "barrier released before command intent reached terminal state"
+    );
+
+    // Complete the command row; barrier must STILL wait for the live CLI child to exit.
+    repo.mark_done("cmd_self_restart", "{\"scheduled\":true}", now_ms + 80)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !barrier.is_finished(),
+        "barrier released while invoking CLI PID was still alive"
+    );
+
+    let start_wait = Instant::now();
+    let status = child.wait().expect("wait sleep");
+    assert!(status.success());
+    tokio::time::timeout(Duration::from_secs(2), barrier)
+        .await
+        .expect("barrier timed out after CLI exit")
+        .expect("barrier panicked");
+    assert!(
+        start_wait.elapsed() < Duration::from_secs(2),
+        "barrier waited too long after CLI exit"
+    );
+}
+
+#[tokio::test]
+async fn forced_restart_fence_blocks_claims_defers_delivery_and_stop_wins() {
+    let state = wire_state().await;
+    let target = state
+        .identity
+        .register(register_req("worker-agent", "ck_worker", Tier::Agent))
+        .await
+        .unwrap();
+    let sid = target.session_id.clone();
+    let repo = CommandIntents::new(&state.store);
+    let now_ms = nexus_common::time::now();
+
+    // Enqueue one prompt and claim it BEFORE restart begins (in-flight delivery).
+    repo.insert_pending(new_prompt_intent("p_inflight", &sid, "first", now_ms))
+        .await
+        .unwrap();
+    let epoch0 = state.stop_fence_epoch_for_test(&sid.0);
+    let claimed_inflight = repo
+        .claim_next_ready_harness_prompt(now_ms, 60_000, &[])
+        .await
+        .unwrap()
+        .expect("in-flight prompt claimed");
+    assert_eq!(claimed_inflight.command_id, "p_inflight");
+
+    // Acquire the non-destructive restart fence (same guard switch_runtime_mode_inner holds
+    // across teardown and respawn when force_now == true).
+    let restart_guard = state.begin_session_restart_fence_for_test(&sid.0);
+    let (idle_epoch, in_flight, tripped, defer_for_restart) =
+        state.stop_fence_snapshot_for_test(&sid.0, epoch0);
+    assert_eq!(idle_epoch, None, "restart fence must block new session claims");
+    assert!(in_flight, "restart fence must exclude session from global claims");
+    assert!(
+        tripped,
+        "restart fence must block in-flight deliveries before writing to dying runtime"
+    );
+    assert!(
+        defer_for_restart,
+        "restart fence must defer (not drop/interrupt) in-flight deliveries"
+    );
+
+    // Enqueue a second message during teardown; global claim using in_flight_sessions skips it.
+    repo.insert_pending(new_prompt_intent("p_queued", &sid, "second", now_ms + 1))
+        .await
+        .unwrap();
+    let busy = state.stop_fence_in_flight_sessions_for_test();
+    assert!(
+        repo.claim_next_ready_harness_prompt(now_ms + 2, 60_000, &busy)
+            .await
+            .unwrap()
+            .is_none(),
+        "queued mail must stay pending while restart fence is held"
+    );
+
+    // Release the already-claimed in-flight prompt via shutdown-retry path, preserving it.
+    assert!(repo
+        .release_claim_for_shutdown_retry(
+            &claimed_inflight.command_id,
+            claimed_inflight.claimed_at.unwrap()
+        )
+        .await
+        .unwrap());
+
+    // Dropping the restart fence releases exclusion without bumping the Stop epoch, so BOTH
+    // messages remain queued and become immediately claimable in order.
+    drop(restart_guard);
+    let (idle_after, in_flight_after, tripped_after, defer_after) =
+        state.stop_fence_snapshot_for_test(&sid.0, epoch0);
+    assert_eq!(idle_after, Some(epoch0));
+    assert!(!in_flight_after);
+    assert!(!tripped_after);
+    assert!(!defer_after);
+
+    let first_again = repo
+        .claim_next_ready_harness_prompt(now_ms + 3, 60_000, &[])
+        .await
+        .unwrap()
+        .expect("first prompt preserved");
+    let second = repo
+        .claim_next_ready_harness_prompt(now_ms + 4, 60_000, &[])
+        .await
+        .unwrap()
+        .expect("second prompt preserved");
+    assert_eq!(first_again.command_id, "p_inflight");
+    assert_eq!(second.command_id, "p_queued");
+
+    // Overlapping operator Stop MUST take precedence over restart defer.
+    let restart_guard2 = state.begin_session_restart_fence_for_test(&sid.0);
+    let stop_guard = state.begin_session_stop_for_test(&sid.0);
+    let (_, _, tripped_overlap, defer_overlap) =
+        state.stop_fence_snapshot_for_test(&sid.0, epoch0);
+    assert!(tripped_overlap);
+    assert!(
+        !defer_overlap,
+        "operator Stop must override restart defer when both overlap"
+    );
+    drop(stop_guard);
+    let (_, _, tripped_after_stop, defer_after_stop) =
+        state.stop_fence_snapshot_for_test(&sid.0, epoch0);
+    assert!(tripped_after_stop);
+    assert!(
+        !defer_after_stop,
+        "bumped Stop epoch must stay non-deferred even after Stop guard drops"
+    );
+    drop(restart_guard2);
+}
+
+#[tokio::test]
+async fn route_restart_enforces_caller_tiers_with_gateway_off() {
+    let state = wire_state().await;
+    let target = state
+        .identity
+        .register(register_req("target-agent", "ck_target", Tier::Agent))
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_presence(&target.session_id, Presence::Offline)
+        .await
+        .unwrap();
+
+    let admin_agent = state
+        .identity
+        .register(register_req("admin-agent", "ck_admin_agent", Tier::Admin))
+        .await
+        .unwrap();
+    let ordinary_agent = state
+        .identity
+        .register(register_req("plain-agent", "ck_plain_agent", Tier::Agent))
+        .await
+        .unwrap();
+
+    let params = json!({
+        "sessionId": target.session_id.0,
+        "now": false,
+        "detached": true
+    });
+
+    // Ordinary agent refused.
+    let resp = route_request(
+        &state,
+        Some(Caller {
+            agent_id: ordinary_agent.agent_id.clone(),
+            session: ordinary_agent.session_id.clone(),
+            name: "plain-agent".into(),
+            project: "default".into(),
+            tier: Tier::Agent,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        rpc_request("r_agent", "restart", params.clone()),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, codes::UNAUTHORIZED);
+
+    // Tier::System refused (messaging reach only).
+    let resp = route_request(
+        &state,
+        Some(Caller {
+            agent_id: None,
+            session: SessionId("sys-svc".into()),
+            name: "sys-svc".into(),
+            project: "default".into(),
+            tier: Tier::System,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        rpc_request("r_system", "restart", params.clone()),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, codes::UNAUTHORIZED);
+
+    // Unverified Tier::Admin caller with agent session but no agent_id refused.
+    let resp = route_request(
+        &state,
+        Some(Caller {
+            agent_id: None,
+            session: ordinary_agent.session_id.clone(),
+            name: "spoofed".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        rpc_request("r_unverified", "restart", params.clone()),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, codes::UNAUTHORIZED);
+
+    // Local human operator allowed (Gateway completely off).
+    let resp = route_request(
+        &state,
+        Some(operator_caller()),
+        rpc_request("r_operator", "restart", params.clone()),
+    )
+    .await;
+    assert!(resp.error.is_none(), "operator rejected: {:?}", resp.error);
+    let val = resp.result.unwrap();
+    assert_eq!(val["scheduled"], true);
+    assert_eq!(val["sessionId"], target.session_id.0);
+    assert_eq!(val["now"], false);
+
+    // DB-verified local Tier::Admin agent allowed with --now detached.
+    let now_params = json!({
+        "sessionId": target.session_id.0,
+        "now": true,
+        "detached": true
+    });
+    let resp = route_request(
+        &state,
+        Some(Caller {
+            agent_id: admin_agent.agent_id.as_ref().map(|a| AgentId(a.0.clone())),
+            session: admin_agent.session_id.clone(),
+            name: "admin-agent".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        }),
+        rpc_request("r_admin_agent", "restart", now_params),
+    )
+    .await;
+    assert!(
+        resp.error.is_none(),
+        "admin agent rejected: {:?}",
+        resp.error
+    );
+    let val = resp.result.unwrap();
+    assert_eq!(val["scheduled"], true);
+    assert_eq!(val["now"], true);
+
+    // Synchronous restart of a missing session returns NotFound directly with no Gateway.
+    let resp = route_request(
+        &state,
+        Some(operator_caller()),
+        rpc_request(
+            "r_missing",
+            "restart",
+            json!({
+                "sessionId": "s_does_not_exist",
+                "now": true,
+                "detached": false
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(resp.error.unwrap().code, codes::NOT_FOUND);
+}

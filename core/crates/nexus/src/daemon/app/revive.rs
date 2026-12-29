@@ -993,7 +993,13 @@ impl AppState {
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
         // `teardown_harness_row`. Explicit `--now` restarts bypass idle/draft/background waits
-        // while still honoring shutdown and operator stop revocation.
+        // while holding a non-destructive restart fence that excludes concurrent delivery and
+        // preserves queued mail across teardown and respawn.
+        let _forced_restart_fence = if force_now {
+            Some(self.begin_session_restart_fence(&session.0))
+        } else {
+            None
+        };
         let teardown_guard = if force_now {
             LiveTeardownGuard::None
         } else {

@@ -68,10 +68,24 @@ impl OperatorStopFence {
             .was_interrupted_since(&self.session_id, self.claimed_epoch)
     }
 
-    pub(crate) fn with_idle<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+    pub(crate) fn should_defer_for_restart(&self) -> bool {
         self.fence
-            .with_idle_since(&self.session_id, self.claimed_epoch, f)
-            .ok_or_else(|| PRE_WRITE_INTERRUPTED_ERROR.to_string())
+            .should_defer_for_restart(&self.session_id, self.claimed_epoch)
+    }
+
+    pub(crate) fn with_idle<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        match self
+            .fence
+            .with_idle_since_outcome(&self.session_id, self.claimed_epoch, f)
+        {
+            Ok(value) => Ok(value),
+            Err(crate::daemon::app::StopFenceTrip::Restarting) => Err(
+                nexus_pty::headed_pre_entry_deferred_error("runtime restart in progress"),
+            ),
+            Err(crate::daemon::app::StopFenceTrip::Stopped) => {
+                Err(PRE_WRITE_INTERRUPTED_ERROR.to_string())
+            }
+        }
     }
 }
 

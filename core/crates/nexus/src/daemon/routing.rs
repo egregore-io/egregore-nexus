@@ -1875,8 +1875,15 @@ async fn route_restart(
         let sid = request.session_id.clone();
         let launch_cfg = request.launch_config.clone();
         let force_now = request.now;
+        let caller_pid = request.caller_pid.filter(|&pid| pid > 1);
+        let command_id = match &req.id {
+            Some(nexus_contracts::RequestId::Str(id)) => id.clone(),
+            Some(nexus_contracts::RequestId::Num(id)) => id.to_string(),
+            None => String::new(),
+        };
         let actor_name = actor.name.clone();
         tokio::spawn(async move {
+            wait_for_detached_restart_barrier(&state_clone, &command_id, &sid, caller_pid).await;
             if let Err(err) = state_clone
                 .restart_runtime(&sid, launch_cfg.as_ref(), force_now)
                 .await
@@ -1925,6 +1932,52 @@ async fn route_apply_launch_config(
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Wait (bounded) until the detached restart's command intent has reached a terminal status and
+/// the invoking CLI process (when known and distinct from the runtime's own root PID) has exited
+/// before starting runtime teardown.
+pub async fn wait_for_detached_restart_barrier(
+    state: &AppState,
+    command_id: &str,
+    target_session: &SessionId,
+    caller_pid: Option<u32>,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    if !command_id.is_empty() {
+        loop {
+            match nexus_store::repos::CommandIntents::new(&state.store)
+                .get(command_id)
+                .await
+            {
+                Ok(Some(row)) if matches!(row.status.as_str(), "done" | "failed" | "cancelled") => {
+                    break;
+                }
+                Ok(Some(_)) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                _ => break,
+            }
+        }
+    }
+    let Some(cli_pid) = caller_pid else {
+        return;
+    };
+    let runtime_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&target_session.0)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|rt| rt.os_pid)
+        .and_then(|pid| u32::try_from(pid).ok());
+    if Some(cli_pid) == runtime_pid {
+        return;
+    }
+    while nexus_common::process_ids::is_pid_alive(cli_pid)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
 }
 
 /// Exact-session operator stop: `admin.remove --kill` teardown that keeps grants and identity.
@@ -2245,6 +2298,21 @@ async fn route_prompt(
             })
         }
     };
+    let restart_fence_deferred = {
+        let stop_fence = state.stop_fence().clone();
+        let fence_claim = attempt.and_then(|attempt| attempt.stop_fence().cloned());
+        move || {
+            fence_claim.as_ref().is_some_and(|(session_id, epoch)| {
+                stop_fence.should_defer_for_restart(session_id, *epoch)
+            })
+        }
+    };
+    if restart_fence_deferred() {
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::PRECONDITION_FAILED,
+            message: nexus_pty::headed_pre_entry_deferred_error("runtime restart in progress"),
+        }));
+    }
     if stop_fence_tripped() {
         settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
             .await
@@ -2327,6 +2395,14 @@ async fn route_prompt(
         headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
+            if restart_fence_deferred() {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::PRECONDITION_FAILED,
+                    message: nexus_pty::headed_pre_entry_deferred_error(
+                        "runtime restart in progress",
+                    ),
+                });
+            }
             if stop_fence_tripped() {
                 return Err(ContractError {
                     code: -32004,

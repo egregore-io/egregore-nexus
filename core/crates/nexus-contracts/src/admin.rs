@@ -215,6 +215,10 @@ pub struct RestartRequest {
     /// finishes cleanly before its own process is stopped).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detached: bool,
+    /// Advisory CLI PID for detached self-restart so teardown waits (bounded) for the CLI
+    /// process to exit after receiving the scheduled acknowledgement. Never used for auth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_pid: Option<u32>,
 }
 
 /// Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records

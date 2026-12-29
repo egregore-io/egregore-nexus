@@ -184,6 +184,7 @@ async fn restart_target(
                     launch_config: None,
                     now: a.now,
                     detached: true,
+                    caller_pid: Some(std::process::id()),
                 },
             )
             .await?;
@@ -209,6 +210,7 @@ async fn restart_target(
                 launch_config: None,
                 now: a.now,
                 detached: false,
+                caller_pid: None,
             },
         )
         .await?;
