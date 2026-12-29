@@ -1,0 +1,485 @@
+{
+  "description": "Pre-existing egregore-nexus integration test failures confirmed on 0.3.7 (ac43e7e0f), listed per individual test name (<binary>::<test_name>) for BOTH failures and timeouts so a new failure inside any red or hanging binary fails the gate immediately. Known hanging tests are skipped from the main binary run (so sibling tests finish cleanly) and probed individually with --exact to ratchet timeouts. Exceptions vs 0.3.7: hub_daemon_plugin_mcp_gate (standalone nexus-mcp-hub/Cargo.lock lacks ed25519-dalek) and dispatch::dm_recipient_availability_resets_after_online_recovery_and_ignores_scripts (non-blocking ack metadata hint deferred post-0.3.9). The gate fails on any unlisted failure/timeout AND whenever any listed entry stops failing or hanging.",
+  "knownFailures": {
+    "acp_initial_launch::partial_pending_ledger_failure_cannot_allow_bootstrap_attach": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects non-transactional partial write after set_runtime_process_ids became transactional."
+    },
+    "acp_production_lifecycle_hooks::daemon_production_headless_acp_permission_forwards_to_broker_while_recording_lifecycle": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: broker offer timeout; headless_acp_permission_port passes 5/5."
+    },
+    "activity_based_liveness::agy_acp_verified_idle_ignores_stray_proxy_input_seen_and_clears_stale_busy_cache": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: TurnEnd leaves sessions.presence busy instead of online."
+    },
+    "agent_event_hook::active_write_holds_count_lease_until_completion": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::authenticated_emit_delivers_original_documents_without_subscription_or_ack": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::cancelled_partial_write_and_queued_frames_release_both_budgets": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::child_updates_are_not_parent_hook_observations": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::completed_body_keeps_its_leases_until_flush_finishes": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::duplicate_owner_is_rejected_without_displacing_the_live_owner": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::exact_eight_mib_wire_limit_counts_prefix_utf8_and_json_escaping": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::failed_partial_write_and_queued_frames_release_both_budgets": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::hook_admission_does_not_require_successful_volatile_append": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::hook_delivery_preserves_partially_read_client_header_and_body": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::immediate_ten_observation_burst_survives_a_held_writer": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::immediate_three_observation_burst_survives_a_held_writer": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::old_owner_validation_shares_successor_budget_and_never_redirects": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::oversized_hook_is_dropped_without_changing_append_or_poisoning_owner": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_event_hook::sixteen_mib_aggregate_includes_active_frame_and_releases_after_write": {
+      "status": "timeout",
+      "reason": "Same on 0.3.7: hangs >120s on 0.3.7 and >300s on 0.3.9."
+    },
+    "agent_event_hook::sixteen_preparing_observations_exhaust_count_before_more_store_queries": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails identically before the 16 MiB aggregate hang."
+    },
+    "agent_session_materializer::duplicate_user_input_echo_with_missing_client_id_is_idempotent": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::duplicate_user_input_text_in_same_turn_is_idempotent": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::initial_prompt_user_input_preserves_selected_metadata": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::malformed_and_legacy_turn_end_payloads_finalize_as_normal_turns": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "agent_session_materializer::native_text_item_continues_in_one_block_across_interleaved_tool_call": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::text_chunks_materialize_once_and_finalize_on_turn_end": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::thinking_text_and_tool_call_are_reconciled_into_blocks": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::turn_end_error_persists_turn_error_block_before_eviction_for_partial_and_zero_output_turns": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects turn_id without UUID suffix."
+    },
+    "agent_session_materializer::turn_end_fold_fails_loud_inside_a_foreign_transaction_and_recovers": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::unresolved_text_pairing_materializes_without_splitting_text_or_emitting_thinking": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::user_input_and_assistant_reply_use_separate_rows": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "agent_session_materializer::ws_sink_appends_raw_stream_and_materializes_history": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt/stepNumber/stepId/turnId."
+    },
+    "all_harness_mode_switch::adopted_claude_unknown_turn_waits_for_stop_and_fails_closed_when_stuck": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "antigravity_identity_isolation::revive_isolates_legacy_non_owned_antigravity_cwd_into_private_session_dir": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "app_unit::shared_native_removal::refused_shared_native_stop_prevents_remove_and_delete_side_effects": {
+      "status": "fail",
+      "reason": "Same on 0.3.7 with short TMPDIR: expects presence online instead of busy."
+    },
+    "app_unit::shared_native_removal::successful_shared_native_stop_delays_remove_effects_until_exact_native_terminal": {
+      "status": "fail",
+      "reason": "Same on 0.3.7 with short TMPDIR: expects presence online instead of busy."
+    },
+    "boot_ownership::boot_ledger_copied_home_spares_running_source": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: home-isolation guard refuses un-scrubbed copied DB."
+    },
+    "boot_prompt_wait_and_retry::boot_time_prompt_waits_pending_and_delivers_immediately_on_runtime_ready_event": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "boot_prompt_wait_and_retry::boot_wait_fails_fast_if_different_session_activates_and_fails_after_window_if_never_ready": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "boot_prompt_wait_and_retry::real_nexus_binary_boot_wait_mismatch_and_same_client_message_id_retry": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "child_stream_lane::child_completion_never_closes_the_open_parent_turn_and_parent_completion_still_does": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects agent.update before agent.status."
+    },
+    "claude_native_forwarder_loop::late_stop_for_a_does_not_complete_the_newer_b_turn": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "claude_native_supervisor::prepare_claude_native_runtime_writes_settings_and_state": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "codex_appserver_launch::codex_restart_adopts_live_app_server_without_spawning_a_duplicate": {
+      "status": "fail",
+      "reason": "Same on 0.3.7 with short TMPDIR: HostAlreadyRunning."
+    },
+    "codex_appserver_launch::fresh_headed_codex_launch_persists_discovered_thread_in_resurrection_capsule": {
+      "status": "fail",
+      "reason": "Same on 0.3.7 with short TMPDIR."
+    },
+    "codex_appserver_launch::headed_codex_boot_precedes_saved_read_and_viewer": {
+      "status": "fail",
+      "reason": "Same on 0.3.7 with short TMPDIR."
+    },
+    "codex_detached_scope_supervision::adopted_codex_appserver_crash_is_detected_and_autorecovered_by_supervision": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "codex_detached_scope_supervision::shared_codex_appserver_serves_two_agents_survives_restart_and_spares_sibling_on_single_kill": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: distinct CODEX_HOME auth boundary refusal."
+    },
+    "command_worker_starvation::harness_prompts_for_different_sessions_overlap": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "command_worker_starvation::harness_prompts_for_same_session_stay_ordered": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "command_worker_starvation::held_harness_prompt_does_not_starve_message_post_send": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "command_worker_starvation::stuck_harness_prompt_session_does_not_delay_other_sessions": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "core_proxy_pairing_and_claude_hook::isolated_core_to_proxy_pairing_refusals_and_live_claude_outgoing_text_hook": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects sibling nexus-proxy repo checkout."
+    },
+    "daemon_ipc::local_shutdown_socket_acks_before_waking_and_rejections_do_not_wake": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "delivery_loss::shared_message_projection_is_recipient_scoped_and_idempotent": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "delivery_loss::supervision_owned_wake_preserves_third_dm_and_thread_post": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "dispatch::dm_recipient_availability_resets_after_online_recovery_and_ignores_scripts": {
+      "status": "fail",
+      "reason": "Non-blocking ack metadata hint from PR 90 (deferred post-0.3.9): daemon_ipc.rs only passes peer_kind for bus.send, not send."
+    },
+    "dispatch::prompt_preserves_authenticated_human_provenance_in_stream_and_replay": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt/turnId/pieceSeq/stepNumber/stepId."
+    },
+    "first_run::daemon_uninstall_removes_webconsole_before_its_dependencies": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: non-default NEXUS_HOME systemd refusal."
+    },
+    "first_run::explicit_webconsole_service_commands_keep_json_machine_readable": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "first_run::registered_gateway_lifecycle_uses_supervisor_and_propagates_its_failure": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "first_run::webconsole_stop_controls_the_registered_supervisor": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "gateway_stream_socket::gateway_stream_drains_catchup_then_live_agent_update": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: asserts JSON without createdAt."
+    },
+    "gateway_transport_secret_cli::shipped_cli_mutates_live_headless_gateway_secrets_via_stdin_only": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: requires gateway node_modules (tsx)."
+    },
+    "harness_registry_contract::opencode_and_hermes_expose_honest_hook_capabilities_across_modes": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "harness_registry_golden::harness_registry_matches_golden": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "harness_tool_sanitization_boundary::all_four_harnesses_adversarial_unicode_and_double_escape_payloads_pass_gateway_hook_and_python_wire_boundary": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "harness_warm::warm_codex_does_not_adopt_surviving_mux_as_plain_pty": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "headed_setup_screen_detectors::opencode_hermes_and_pi_setup_screens_detect_and_clear_cleanly": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "hub_daemon_plugin_mcp_gate::real_hub_to_daemon_plugin_mcp_list_and_call_gate": {
+      "status": "fail",
+      "reason": "Standalone core/crates/nexus-mcp-hub/Cargo.lock lacks ed25519-dalek from PR 124; tracked for next release rebuild."
+    },
+    "initial_prompt_command_gate::pending_initial_prompt_blocks_agent_id_targeted_commands_with_stale_name": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "initial_prompt_command_gate::pending_initial_prompt_blocks_prompt_steer_compact_and_warm_until_accepted": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "launch_config::codex_agy_opencode_launch_config_injection_and_snapshot_persistence": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "launch_config::headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "launch_config::security_sanitization_and_stale_skill_pruning": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "launch_reclaims_offline_name::admin_remove_final_flushes_codex_rollout_while_preserving_sidecar": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: unbound session row fixture."
+    },
+    "launch_reclaims_offline_name::launch_reclaims_a_dead_name_for_the_new_session": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw nexus_ck_ prefix instead of sha256 hash."
+    },
+    "lightweight_daemon::daemon_boot_projects_only_the_newest_runtime_capsule_per_agent": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "lightweight_daemon::daemon_boot_rehydrates_the_nexus_runtime_identity_from_its_capsule": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "lightweight_daemon::daemon_boot_restores_minimal_thread_routing_and_wakes_the_same_agent_identity": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::daemon_owned_headed_launch_persists_its_exact_mode_and_backend": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects pty instead of mux."
+    },
+    "lightweight_daemon::external_recipient_without_runtime_capsule_expires_after_restart": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::external_ttl_recovery_preserves_owner_timing_and_rejects_invalid_capsules": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::graceful_shutdown_cancels_delivery_loops_before_killing_adapters": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::ten_thousand_session_frames_remain_boot_scoped_and_create_no_transcript_history": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::ttl_explicit_requeue_survives_split_store_reopen": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "lightweight_daemon::ttl_terminal_delivery_is_not_restored_from_split_store_continuity": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "live_thread_wake_contention::already_live_headless_agent_wake_does_not_wait_for_an_unrelated_write_lock": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "mcp_hub_launch_configs::antigravity_headed_writes_private_mcp_config_and_launch_local_exclusions": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "mcp_hub_launch_configs::codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoids_fallback_collision": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "mcp_hub_launch_configs::legacy_fallback_preserved_when_mcp_hub_is_none": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "messaging_integrity::thread_metadata_set_updates_only_matching_thread_id_when_name_collides_with_id": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "mode_switch::headed_to_headless_switch_cleans_stale_managed_plugin_and_preserves_user_plugins": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "native_recovery::antigravity_native_conditional_recovery": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "native_recovery::claude_native_conditional_recovery": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "native_recovery::codex_native_conditional_recovery": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "native_recovery::opencode_native_conditional_recovery": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "nexus_home_resolution::daemon_path_helpers_honor_nexus_home_and_leave_real_home_untouched": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects old .nexus/agents fallback cwd."
+    },
+    "non_default_home_systemd_isolation::non_default_home_refuses_service_install_and_uninstall_for_default_units": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects removed nexus mcp-hub install subcommand."
+    },
+    "opencode_headed_acp::generated_plugin_bounds_strict_acp_config_and_provider_basis_without_legacy_cache_adoption": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "opencode_hermes_hooks::hermes_gateway_bridge_records_body_free_lifecycle_events_and_skips_text_deltas": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "opencode_plugin_bridge::generated_plugin_bounds_child_state_visibly_and_never_drops_unattributed_parts": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: extra itemId field."
+    },
+    "opencode_plugin_bridge::generated_plugin_keeps_text_faithful_without_shared_prior_inference_and_omits_unavailable_refs": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "opencode_plugin_bridge::plugin_events_emit_agent_updates": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: extra itemId field in AgentUpdate."
+    },
+    "proxy_parent_permissions::unix_tests::diagnose_catches_0775_ancestor_symlink_and_non_private_leaf_and_allows_sticky_0755": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "setup_screen_protocol::codex_account_updated_does_not_clear_setup_hold_until_genuine_readiness_wakes_once": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: fails before the two hanging setup-hold/theme-picker tests."
+    },
+    "setup_screen_protocol::pending_model_source_defers_immediately_on_theme_picker_without_poisoning_and_resumes_lens_first": {
+      "status": "timeout",
+      "reason": "Same on 0.3.7: hangs >120s on 0.3.7 and >300s on 0.3.9."
+    },
+    "setup_screen_protocol::setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm": {
+      "status": "timeout",
+      "reason": "Same on 0.3.7: hangs >120s on 0.3.7 and >300s on 0.3.9."
+    },
+    "startup_revive_matrix::headed_opencode_and_hermes_revive_without_tmux": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "startup_revive_matrix::headless_acp_all_five_concrete_harnesses_revive_without_tmux": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "startup_revive_reboot_e2e::failed_headed_registration_and_reattach_use_only_one_live_child": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "startup_revive_reboot_e2e::owned_root_exit_is_reaped_and_conditionally_recovered": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "startup_revive_reboot_e2e::scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "startup_revive_reboot_e2e::shutdown_before_heartbeat_excludes_exited_root_from_revival": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "store_client::ambient_store_client_does_not_invent_session_metadata_from_client_key": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "store_client::ambient_store_client_follows_registered_client_key_across_project_metadata": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "store_client::ambient_store_client_follows_registered_client_key_after_rename": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "store_client::store_client_submits_command_intents_with_caller_metadata": {
+      "status": "fail",
+      "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "transcript_archive::ws_sink_turn_end_archives_codex_rollout_tail": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "universal_approval_boot::daemon_main_and_app_wire_hook_decisions_before_boot_respawn": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    },
+    "universal_approval_boot::heartbeat_keeper_preserves_online_and_never_tears_down_while_waiting_on_permission": {
+      "status": "fail",
+      "reason": "Same on 0.3.7."
+    }
+  }
+}

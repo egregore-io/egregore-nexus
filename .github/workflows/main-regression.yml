@@ -95,7 +95,9 @@ jobs:
       - name: nexus-store gate
         run: scripts/check rust-test -p nexus-store
       - name: nexus daemon gate
-        run: scripts/check rust-test -p egregore-nexus
+        run: |
+          python3 scripts/test-nexus-rust-baseline-gate
+          python3 scripts/nexus-rust-baseline-gate
       - name: Rust workspace compile gate
         run: scripts/check rust-workspace
       - name: Restart-survival regression

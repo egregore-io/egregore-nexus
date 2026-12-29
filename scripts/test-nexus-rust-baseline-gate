@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/nexus-rust-baseline-gate per-test evaluation logic."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+
+GATE_PATH = pathlib.Path(__file__).resolve().parent / "nexus-rust-baseline-gate"
+loader = importlib.machinery.SourceFileLoader("rust_baseline_gate", str(GATE_PATH))
+spec = importlib.util.spec_from_loader("rust_baseline_gate", loader)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def main() -> int:
+    # Verify libtest output parsing.
+    sample = """
+running 3 tests
+test alpha_ok ... ok
+test mod_a::beta_bad ... FAILED
+test gamma_bad ... FAILED
+"""
+    assert mod.parse_failed_tests(sample) == ["mod_a::beta_bad", "gamma_bad"]
+
+    known = {
+        "old_bin::old_test": {"status": "fail", "reason": "pre-existing"},
+        "hang_bin::old_sibling_fail": {"status": "fail", "reason": "pre-existing sibling"},
+        "hang_bin::old_hang": {"status": "timeout", "reason": "hangs"},
+    }
+    assert mod.known_timeouts_by_binary(known) == {"hang_bin": ["old_hang"]}
+
+    # Exact baseline match passes (sibling fail runs cleanly after --skip old_hang).
+    assert (
+        mod.evaluate_results(
+            {"good": "pass", "old_bin": "fail", "hang_bin": "fail"},
+            {"good": [], "old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"]},
+            {"hang_bin::old_hang": "timeout"},
+            known,
+        )
+        == []
+    )
+
+    # A NEW failing test inside an ALREADY-RED binary must fail the gate.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": ["old_test", "new_regression"], "hang_bin": ["old_sibling_fail"]},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any("NEW FAIL" in e and "old_bin::new_regression" in e for e in errs), errs
+
+    # A NEW failing sibling inside a binary that also has a known hanging test must fail.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail", "new_sibling_regression"]},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any(
+        "NEW FAIL" in e and "hang_bin::new_sibling_regression" in e for e in errs
+    ), errs
+
+    # Partial stdout failures captured during an unexpected timeout must still be reported.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "timeout"},
+        {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail", "pre_timeout_new_fail"]},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any("NEW FAIL" in e and "hang_bin::pre_timeout_new_fail" in e for e in errs), errs
+    assert any("NEW TIMEOUT" in e and "hang_bin" in e for e in errs), errs
+
+    # Listed hanging test that stops hanging fails (strict ratchet).
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"]},
+        {"hang_bin::old_hang": "pass"},
+        known,
+    )
+    assert any("FIXED" in e and "hang_bin::old_hang" in e for e in errs), errs
+
+    # Listed failing test that stops failing fails (strict ratchet).
+    errs = mod.evaluate_results(
+        {"old_bin": "pass", "hang_bin": "fail"},
+        {"old_bin": [], "hang_bin": ["old_sibling_fail"]},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any("FIXED" in e and "old_bin::old_test" in e for e in errs), errs
+
+    # Missing listed binary fails.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail"},
+        {"old_bin": ["old_test"]},
+        {},
+        known,
+    )
+    assert any("MISSING" in e and "hang_bin" in e for e in errs), errs
+
+    # Verify libtest --skip uses --exact so substring siblings are never skipped.
+    assert mod.build_binary_cmd("/bin/t", []) == ["/bin/t"]
+    assert mod.build_binary_cmd("/bin/t", ["hang_a"]) == [
+        "/bin/t",
+        "--exact",
+        "--skip",
+        "hang_a",
+    ]
+
+    # Verify --bins and --doc are both run (not silently dropped).
+    script_src = GATE_PATH.read_text(encoding="utf-8")
+    assert '"--bins"' in script_src and '"--doc"' in script_src and '"--lib"' in script_src
+
+    # Validate repo baseline file schema (all entries per-test).
+    repo = pathlib.Path(__file__).resolve().parent.parent
+    loaded = mod.load_known(repo / ".github" / "ci-known-failures.json")
+    fail_n = sum(v["status"] == "fail" for v in loaded.values())
+    to_n = sum(v["status"] == "timeout" for v in loaded.values())
+    assert to_n == 3, f"expected 3 known hanging tests, got {to_n}"
+    assert fail_n == 117, f"expected 117 known failing tests, got {fail_n}"
+
+    print("test-nexus-rust-baseline-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

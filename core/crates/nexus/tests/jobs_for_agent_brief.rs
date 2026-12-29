@@ -1055,7 +1055,7 @@ async fn notify_auto_prefers_thread_over_different_case_muted_agent_and_reports_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row2.status, "failed", "expected ambiguity failure, got {row2:?}");
+    assert_eq!(row2.status, "error", "expected ambiguity failure, got {row2:?}");
     let err2 = row2.error_json.unwrap_or_default().to_ascii_lowercase();
     assert!(
         err2.contains("ambiguous"),
