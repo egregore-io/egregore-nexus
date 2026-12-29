@@ -197,7 +197,10 @@ async function pairEd25519Device(
     pairingCode: string;
     confirmationCode: string;
     expiresAt: number;
+    qrPayload: Record<string, unknown>;
   };
+  expect(issued.confirmationCode).toBeTruthy();
+  expect(issued.qrPayload.confirmationCode).toBeUndefined();
 
   const popPayload = canonicalEnrollmentProofPayload({
     nodeId: env.signing.nodeId,

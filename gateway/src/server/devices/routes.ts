@@ -621,7 +621,6 @@ async function dispatchLocalDeviceAdmin(
           publicKeySpkiB64: signing.publicKeySpkiB64,
           enrollmentId: issued.enrollmentId,
           pairingCode: issued.pairingCode,
-          confirmationCode: issued.confirmationCode,
           expiresAt: issued.expiresAt,
           publicUrl: effectivePublicUrl,
           webAuthnRpId,
