@@ -417,4 +417,88 @@ grep -Fq "NEXUS_RECORDING_ROOT=${B13}/custom/rec" "$B13/xdg/systemd/user/nexus-g
 }
 echo "PASS case13: upgrade -> rollback -> upgrade preserves [recording].root and Gateway unit"
 
+# Case 14: Quoted ["recording"] with existing root is preserved (no duplicate table).
+B14="$(make_fixture case14)"
+mkdir -p "$B14/xdg/systemd/user" "$B14/home/recordings"
+cat > "$B14/home/nexus.toml" <<'EOF'
+["recording"]
+root = "/keep"
+EOF
+chmod 600 "$B14/home/nexus.toml"
+RC14="$(run_harness case14 "$B14" '
+  export XDG_CONFIG_HOME="'"$B14"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC14" -eq 0 ]] || { echo "FAIL case14: expected rc=0, got $RC14"; cat "$B14/output.log"; exit 1; }
+python3 - "$B14/home/nexus.toml" <<'PY'
+import sys, tomli
+text = open(sys.argv[1], encoding="utf-8").read()
+doc = tomli.loads(text)
+assert doc == {"recording": {"root": "/keep"}}, doc
+assert text.count("recording") == 1, text
+PY
+echo "PASS case14: quoted [\"recording\"] root preserved without duplicate table"
+
+# Case 15: A line [recording] inside a multiline string is NOT treated as a table header.
+B15="$(make_fixture case15)"
+mkdir -p "$B15/xdg/systemd/user" "$B15/home/recordings"
+cat > "$B15/home/nexus.toml" <<'EOF'
+note = """
+[recording]
+not a header
+"""
+EOF
+chmod 600 "$B15/home/nexus.toml"
+RC15="$(run_harness case15 "$B15" '
+  export XDG_CONFIG_HOME="'"$B15"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC15" -eq 0 ]] || { echo "FAIL case15: expected rc=0, got $RC15"; cat "$B15/output.log"; exit 1; }
+python3 - "$B15/home/nexus.toml" "$B15/home" <<'PY'
+import os, sys, tomli
+text = open(sys.argv[1], encoding="utf-8").read()
+expected_root = os.path.join(sys.argv[2], "recordings")
+doc = tomli.loads(text)
+assert doc["note"] == "[recording]\nnot a header\n", repr(doc["note"])
+assert doc["recording"]["root"] == expected_root, doc
+PY
+echo "PASS case15: [recording] inside multiline string left intact and real table appended"
+
+# Case 16: Quoted ['recording'] without root inserts root inside that table (no duplicate).
+B16="$(make_fixture case16)"
+mkdir -p "$B16/xdg/systemd/user" "$B16/home/recordings"
+cat > "$B16/home/nexus.toml" <<'EOF'
+['recording']
+enabled = true
+EOF
+chmod 600 "$B16/home/nexus.toml"
+RC16="$(run_harness case16 "$B16" '
+  export XDG_CONFIG_HOME="'"$B16"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC16" -eq 0 ]] || { echo "FAIL case16: expected rc=0, got $RC16"; cat "$B16/output.log"; exit 1; }
+python3 - "$B16/home/nexus.toml" "$B16/home" <<'PY'
+import os, sys, tomli
+text = open(sys.argv[1], encoding="utf-8").read()
+expected_root = os.path.join(sys.argv[2], "recordings")
+doc = tomli.loads(text)
+assert doc == {"recording": {"enabled": True, "root": expected_root}}, doc
+PY
+echo "PASS case16: quoted ['recording'] without root updated cleanly"
+
+# Case 17: Invalid existing nexus.toml fails closed before stopping services.
+B17="$(make_fixture case17)"
+mkdir -p "$B17/xdg/systemd/user" "$B17/home/recordings"
+printf '[recording\nbroken = true\n' > "$B17/home/nexus.toml"
+RC17="$(run_harness case17 "$B17" '
+  export XDG_CONFIG_HOME="'"$B17"'/xdg"
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  do_install
+')"
+[[ "$RC17" -ne 0 ]] || { echo "FAIL case17: expected non-zero rc for invalid TOML"; exit 1; }
+! grep -q '^--user stop' "$B17/systemctl.log" 2>/dev/null || { echo "FAIL case17: stopped services despite invalid TOML"; exit 1; }
+echo "PASS case17: invalid existing nexus.toml fails closed before stopping services"
+
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
