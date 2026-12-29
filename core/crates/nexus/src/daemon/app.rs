@@ -95,14 +95,14 @@ use nexus_store::Store;
 use crate::daemon::antigravity_native_forwarder::{
     antigravity_native_paths_for_runtime,
     drain_native_after_teardown as drain_headed_native_a,
-    spawn_antigravity_native_forwarder_with_approval_tracker,
+    spawn_native_forwarder_with_shutdown as spawn_headed_native_a_with_shutdown,
     GatewayAntigravityToolObservationSink, DEFAULT_ANTIGRAVITY_NATIVE_FORWARDER_POLL_MS,
 };
 use crate::daemon::boot_readiness::{run_boot, BootReadiness, InitialPresenceOutcome};
 use crate::daemon::claude_native_forwarder::{
     claude_native_paths_for_runtime,
     drain_native_after_teardown as drain_headed_native_b,
-    spawn_claude_native_forwarder_with_tool_events,
+    spawn_native_forwarder_with_shutdown as spawn_headed_native_b_with_shutdown,
     GatewayClaudeToolObservationSink, DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS,
 };
 use crate::daemon::claude_resume_harvest::{

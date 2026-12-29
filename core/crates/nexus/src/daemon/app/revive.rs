@@ -1063,7 +1063,15 @@ impl AppState {
             ));
         }
         if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(session);
+            if !w
+                .teardown_session_transports_graceful(session, std::time::Duration::from_secs(5))
+                .await
+            {
+                tracing::warn!(
+                    session = %session,
+                    "native forwarder did not stop at pass boundary before teardown timeout"
+                );
+            }
         }
         if !currently_headless {
             if let Some(sup) = &self.pty {
@@ -1144,20 +1152,34 @@ impl AppState {
         if !currently_headless {
             if let Some(w) = &self.loop_wiring {
                 let state_dir = std::path::PathBuf::from(&self.nexus_home);
-                drain_headed_native_a(
+                let drain_result = match drain_headed_native_a(
                     self.store.clone(),
                     session.clone(),
                     &state_dir,
                     w.events.clone(),
                 )
-                .await;
-                drain_headed_native_b(
-                    self.store.clone(),
-                    session.clone(),
-                    &state_dir,
-                    w.events.clone(),
-                )
-                .await;
+                .await
+                {
+                    Ok(()) => {
+                        drain_headed_native_b(
+                            self.store.clone(),
+                            session.clone(),
+                            &state_dir,
+                            w.events.clone(),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = drain_result {
+                    let _ = self.presence.mark_transport_offline(session).await;
+                    tracing::warn!(
+                        session = %session,
+                        error = %error,
+                        "post-teardown native bridge drain failed; aborting restart"
+                    );
+                    return Err(error.to_contract_error());
+                }
             }
         }
         self.archive_native_session_for_stop(session).await?;
@@ -2750,7 +2772,15 @@ impl AppState {
             self.revoke_mcp_hub_tokens_for_session(session).await;
         }
         if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(session);
+            if !w
+                .teardown_session_transports_graceful(session, std::time::Duration::from_secs(5))
+                .await
+            {
+                tracing::warn!(
+                    session = %session,
+                    "native forwarder did not stop at pass boundary before teardown timeout"
+                );
+            }
         }
         let _ = self.presence.mark_transport_offline(session).await;
     }

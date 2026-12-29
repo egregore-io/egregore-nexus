@@ -1369,69 +1369,79 @@ pub async fn forward_once_with_observations(
     .await
 }
 
+/// Result of draining unread native bridge records after headed process teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TeardownDrainReport {
+    pub passes: usize,
+    pub verified_eof: bool,
+}
+
+/// Hard upper bound on post-teardown drain passes so a broken/growing file cannot spin forever.
+const MAX_TEARDOWN_DRAIN_PASSES: usize = 1024;
+
 /// Drain any unread native hook and transcript records after a headed process has exited
 /// and its live forwarder task has been stopped, preserving completed replies written right
-/// before teardown while advancing persisted cursors so the fresh incarnation never replays
-/// killed-turn bytes.
+/// before teardown while advancing persisted cursors to a verified EOF cutoff so the fresh
+/// incarnation never replays killed-turn bytes.
 pub async fn drain_after_teardown(
     store: Arc<Store>,
     session: SessionId,
     state_dir: &Path,
     events: Arc<dyn EventSink>,
-) {
+) -> Result<TeardownDrainReport, NexusError> {
     let repo = crate::storage::ClaudeRuntimeStateRepo::new(&store);
-    let Ok(Some(row)) = repo.find_by_runtime_id(&session).await else {
-        return;
+    let Some(row) = repo.find_by_runtime_id(&session).await? else {
+        return Ok(TeardownDrainReport {
+            passes: 0,
+            verified_eof: true,
+        });
     };
     let paths = match row.bridge_dir {
         Some(dir) => ClaudeNativeBridgePaths::from_bridge_dir(dir),
         None => ClaudeNativeBridgePaths::new(state_dir, &session),
     };
-    for _ in 0..8 {
-        let before = repo
-            .find_by_runtime_id(&session)
-            .await
-            .ok()
-            .flatten()
-            .map(|s| (s.hook_cursor, s.transcript_cursor, s.message_delta_cursor));
-        match forward_once_with_observations(
+    for pass in 1..=MAX_TEARDOWN_DRAIN_PASSES {
+        let before = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.message_delta_cursor,
+                s.transcript_path,
+            )
+        });
+        let (_stats, all_files_at_eof) = forward_pass_inner(
             store.clone(),
             session.clone(),
             paths.clone(),
             events.clone(),
             None,
             None,
+            None,
         )
-        .await
-        {
-            Ok(stats) => {
-                let after = repo
-                    .find_by_runtime_id(&session)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|s| (s.hook_cursor, s.transcript_cursor, s.message_delta_cursor));
-                let emitted = stats.session_start_events
-                    + stats.user_input_events
-                    + stats.text_events
-                    + stats.tool_call_events
-                    + stats.turn_end_events
-                    + stats.compaction_events
-                    + stats.child_events;
-                if emitted == 0 && after == before {
-                    break;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    session = %session,
-                    error = %error,
-                    "post-teardown native bridge drain failed"
-                );
-                break;
-            }
+        .await?;
+        if all_files_at_eof {
+            return Ok(TeardownDrainReport {
+                passes: pass,
+                verified_eof: true,
+            });
+        }
+        let after = repo.find_by_runtime_id(&session).await?.map(|s| {
+            (
+                s.hook_cursor,
+                s.transcript_cursor,
+                s.message_delta_cursor,
+                s.transcript_path,
+            )
+        });
+        if after == before {
+            return Err(NexusError::Internal(format!(
+                "post-teardown native bridge drain stalled before EOF for session {session} after {pass} pass(es)"
+            )));
         }
     }
+    Err(NexusError::Internal(format!(
+        "post-teardown native bridge drain exceeded {MAX_TEARDOWN_DRAIN_PASSES} passes without reaching verified EOF for session {session}"
+    )))
 }
 
 /// Synchronization points for integration tests of a single real pass.
@@ -1476,6 +1486,28 @@ async fn forward_pass(
     hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
     probe: Option<ForwarderPassProbe>,
 ) -> Result<ClaudeForwarderStats, NexusError> {
+    let (stats, _) = forward_pass_inner(
+        store,
+        session,
+        paths,
+        events,
+        tool_observations,
+        hooks,
+        probe,
+    )
+    .await?;
+    Ok(stats)
+}
+
+async fn forward_pass_inner(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: ClaudeNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    tool_observations: Option<Arc<dyn ClaudeToolObservationSink>>,
+    hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
+    probe: Option<ForwarderPassProbe>,
+) -> Result<(ClaudeForwarderStats, bool), NexusError> {
     let repo = ClaudeRuntimeStateRepo::new(&store);
     let mut state = repo.find_by_runtime_id(&session).await?;
     let mut stats = ClaudeForwarderStats::default();
@@ -1563,6 +1595,7 @@ async fn forward_pass(
     let hook_cursor = hook_read.cursor;
     let hook_reset = hook_read.reset;
     let hook_file_id = hook_read.file_id;
+    let has_hook_backlog = hook_file_id.is_some() && !hook_read.complete;
     let hook_horizon_ms = hook_read.complete.then_some(horizon_candidate);
     let hook_records: Vec<_> = hook_read
         .values
@@ -2094,6 +2127,7 @@ async fn forward_pass(
     };
     // Persist or clear `deferred_hooks.json` BEFORE compaction settlement and cursor commit so any
     // write/rename failure propagates and leaves `hook_cursor` at a retryable offset.
+    let has_deferred_hooks = next_deferred_span.is_some();
     if let Some((start_offset, end_offset)) = next_deferred_span {
         let Some(current_hook_file_id) = hook_file_id.clone() else {
             return Err(NexusError::Internal(
@@ -2184,7 +2218,9 @@ async fn forward_pass(
         );
     }
 
-    Ok(stats)
+    let all_files_at_eof =
+        !has_hook_backlog && !has_delta_backlog && !has_transcript_backlog && !has_deferred_hooks;
+    Ok((stats, all_files_at_eof))
 }
 
 /// Result of forwarding one pass of `MessageDisplay` deltas: the concatenated streamed text (if

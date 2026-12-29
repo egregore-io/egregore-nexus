@@ -65,8 +65,10 @@ pub(crate) async fn drain_native_after_teardown(
     session: SessionId,
     state_dir: &Path,
     events: Arc<dyn EventSink>,
-) {
-    drain_after_teardown(store, session, state_dir, events).await;
+) -> Result<(), NexusError> {
+    drain_after_teardown(store, session, state_dir, events)
+        .await
+        .map(|_| ())
 }
 
 use super::adopted_idle::{
@@ -4347,6 +4349,31 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
     tool_events: Option<Arc<dyn ClaudeToolObservationSink>>,
     completion: Option<Arc<ClaudeTurnCompletion>>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_native_forwarder_with_shutdown(
+        store,
+        session,
+        paths,
+        events,
+        bell,
+        poll_ms,
+        tool_events,
+        completion,
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_native_forwarder_with_shutdown(
+    store: Arc<Store>,
+    session: SessionId,
+    paths: ClaudeNativeBridgePaths,
+    events: Arc<dyn EventSink>,
+    bell: Bell,
+    poll_ms: u64,
+    tool_events: Option<Arc<dyn ClaudeToolObservationSink>>,
+    completion: Option<Arc<ClaudeTurnCompletion>>,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
     struct ModelLifetime {
         completion: Option<Arc<ClaudeTurnCompletion>>,
         scrub_cancel: Arc<AtomicBool>,
@@ -4384,7 +4411,7 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
         }));
         let mut watcher = TranscriptFileWatcher::from_bridge_paths(&paths);
         loop {
-            if completion.as_ref().is_some_and(|c| !c.is_current()) {
+            if shutdown.is_cancelled() || completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
             // Bounded-rate off-hot-path full-prefix verification: runs at most one non-overlapping
@@ -4538,6 +4565,9 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                     );
                 }
             }
+            if shutdown.is_cancelled() {
+                break;
+            }
             if let Some(owner) = completion.as_ref() {
                 if let Some((path, _, _)) = owner.transcript_source.lock().unwrap().as_ref() {
                     watcher.set_path(2, path);
@@ -4547,12 +4577,24 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
                 wake.as_mut().enable();
                 if owner.has_in_flight_receipt_wait() || owner.fast_poll_active() {
                     let fast_delay = delay.min(FAST_RECEIPT_POLL);
-                    watcher.wait_with_timeout(fast_delay).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = watcher.wait_with_timeout(fast_delay) => {}
+                    }
                 } else if owner.is_current() {
-                    watcher.wait_or_future(delay, wake).await;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = watcher.wait_or_future(delay, wake) => {}
+                    }
                 }
             } else {
-                watcher.wait_with_timeout(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    _ = watcher.wait_with_timeout(delay) => {}
+                }
             }
         }
     })

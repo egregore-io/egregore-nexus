@@ -1387,3 +1387,104 @@ async fn failed_first_seed_never_leaves_zero_cursor_row_or_replays_historical_ho
         );
     }
 }
+
+#[tokio::test]
+async fn drain_after_teardown_exceeds_eight_passes_and_reaches_verified_eof() {
+    use nexus_harness_claude::native::forwarder::drain_after_teardown;
+
+    let (store, session, paths, sink) = setup("drain-over-eight-passes").await;
+    let state_dir = paths.bridge_dir.parent().unwrap().to_path_buf();
+
+    // Write 2,048 small hook records (>8 passes at 256 records/pass) followed by a killed
+    // UserPromptSubmit at record #2,049. Drain must consume ALL passes through record #2,049.
+    let mut hooks = String::new();
+    for idx in 0..2048u64 {
+        hooks.push_str(
+            &json!({
+                "event": "Notification",
+                "at": 1000 + idx,
+                "payload": {
+                    "session_id": "native",
+                    "hook_event_name": "Notification",
+                    "message": "ping"
+                }
+            })
+            .to_string(),
+        );
+        hooks.push('\n');
+    }
+    hooks.push_str(&prompt("KILLED_TAIL_PROMPT"));
+    hooks.push('\n');
+    std::fs::write(&paths.hook_log_path, &hooks).unwrap();
+    let expected_hook_len = hooks.len() as i64;
+
+    let report = drain_after_teardown(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        Arc::new(sink.clone()),
+    )
+    .await
+    .expect("post-teardown drain must succeed past 8 passes");
+
+    assert!(
+        report.verified_eof,
+        "post-teardown drain must report verified EOF"
+    );
+    assert!(
+        report.passes >= 9,
+        "expected >= 9 passes for 2,049 records at 256/pass, got {}",
+        report.passes
+    );
+
+    let row = ClaudeRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        row.hook_cursor, expected_hook_len,
+        "hook cursor must reach exact EOF past record #2,049"
+    );
+
+    // Next live poll must emit zero unread events from the killed tail prompt.
+    let _ = sink.take();
+    let next_stats = forward_once_with_observations(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_stats.user_input_events, 0);
+    assert!(
+        sink.take().is_empty(),
+        "next live poll must not replay the killed tail UserPromptSubmit"
+    );
+}
+
+#[tokio::test]
+async fn drain_after_teardown_propagates_read_failure() {
+    use nexus_harness_claude::native::forwarder::drain_after_teardown;
+
+    let (store, session, paths, sink) = setup("drain-read-failure").await;
+    let state_dir = paths.bridge_dir.parent().unwrap().to_path_buf();
+
+    // Place a directory at hooks.jsonl so reading fails explicitly with a non-regular file error.
+    std::fs::create_dir_all(&paths.hook_log_path).unwrap();
+
+    let result = drain_after_teardown(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        Arc::new(sink),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "post-teardown drain must propagate hook read failure instead of silently returning Ok"
+    );
+}

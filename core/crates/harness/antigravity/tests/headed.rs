@@ -6607,3 +6607,180 @@ fn legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn drain_after_teardown_exceeds_eight_passes_and_reaches_verified_eof() {
+    use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
+
+    let root = temp_dir("drain-over-eight-passes");
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let session = SessionId("s_agy_drain_many_passes".into());
+    let state_dir = root.join("state");
+    let brain_root = root.join("brain");
+    let paths = AntigravityNativeBridgePaths::new(&state_dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let conv_id = "12345678-1234-1234-1234-123456789abc";
+    let transcript_path = brain_root
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &transcript_path,
+        format!("{}\n", json!({"type": "session_start", "conversation_id": conv_id})),
+    )
+    .unwrap();
+
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: Some(conv_id.to_string()),
+            launch_cwd: root.join("cwd"),
+            transcript_path: Some(transcript_path.clone()),
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    // Write 1,024 small hook records (>8 passes at 128 records/pass) followed by a killed
+    // PreInvocation at record #1,025. Drain must consume ALL passes through record #1,025.
+    let mut hooks = String::new();
+    for idx in 0..1024u64 {
+        hooks.push_str(
+            &json!({
+                "event": "PostToolUse",
+                "at": 1000 + idx,
+                "payload": {
+                    "conversationId": conv_id,
+                    "rootConversationId": conv_id,
+                    "toolName": "noop"
+                }
+            })
+            .to_string(),
+        );
+        hooks.push('\n');
+    }
+    hooks.push_str(
+        &json!({
+            "event": "PreInvocation",
+            "at": 5000,
+            "payload": {
+                "conversationId": conv_id,
+                "rootConversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "killed tail turn",
+                "transcriptPath": transcript_path
+            }
+        })
+        .to_string(),
+    );
+    hooks.push('\n');
+    std::fs::write(&paths.hook_log_path, &hooks).unwrap();
+    let expected_hook_len = hooks.len() as i64;
+
+    let sink = Arc::new(CaptureSink::default());
+    let report = drain_after_teardown_in_brain_root(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        sink.clone(),
+        Some(&brain_root),
+    )
+    .await
+    .expect("post-teardown drain must succeed past 8 passes");
+
+    assert!(
+        report.verified_eof,
+        "post-teardown drain must report verified EOF"
+    );
+    assert!(
+        report.passes >= 9,
+        "expected >= 9 passes for 1,025 records at 128/pass, got {}",
+        report.passes
+    );
+
+    let row = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        row.hook_cursor, expected_hook_len,
+        "hook cursor must reach exact EOF past record #1,025"
+    );
+
+    // Next live poll must see zero unread events from the killed PreInvocation.
+    sink.events.lock().unwrap().clear();
+    let next_stats = forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        None,
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    assert_eq!(next_stats.user_input_events, 0);
+    assert_eq!(next_stats.text_events, 0);
+    assert!(
+        sink.events.lock().unwrap().is_empty(),
+        "next live poll must not replay the killed tail PreInvocation"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn drain_after_teardown_propagates_read_failure() {
+    use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
+
+    let root = temp_dir("drain-read-failure");
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let session = SessionId("s_agy_drain_read_err".into());
+    let state_dir = root.join("state");
+    let brain_root = root.join("brain");
+    let paths = AntigravityNativeBridgePaths::new(&state_dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    // Place a directory at hooks.jsonl so reading fails explicitly with a non-regular file error.
+    std::fs::create_dir_all(&paths.hook_log_path).unwrap();
+
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: root.join("cwd"),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CaptureSink::default());
+    let result = drain_after_teardown_in_brain_root(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        sink,
+        Some(&brain_root),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "post-teardown drain must propagate hook read failure instead of silently returning Ok"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

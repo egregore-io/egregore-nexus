@@ -269,6 +269,7 @@ pub struct LoopWiring {
 
 pub(crate) struct NativeForwarderSlot {
     owner: Option<uuid::Uuid>,
+    shutdown: tokio_util::sync::CancellationToken,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -302,6 +303,7 @@ fn release_all_native_forwarders(
         .collect();
     for key in keys {
         if let Some(slot) = slots.remove(&key) {
+            slot.shutdown.cancel();
             if let Some(handle) = slot.handle {
                 handle.abort();
             }
@@ -458,31 +460,44 @@ impl LoopWiring {
     /// Claim a structured native forwarder slot. Forwarders read append-only native stores, so
     /// multiple tasks for one session would duplicate `/agent` stream rows.
     pub(crate) async fn claim_native_forwarder(&self, harness: &str, session: &SessionId) -> bool {
+        self.claim_native_forwarder_with_shutdown(harness, session)
+            .await
+            .is_some()
+    }
+
+    /// Claim a structured native forwarder slot and return its pass-boundary shutdown token.
+    pub(crate) async fn claim_native_forwarder_with_shutdown(
+        &self,
+        harness: &str,
+        session: &SessionId,
+    ) -> Option<tokio_util::sync::CancellationToken> {
         let _transition = self.store.lock_presence_transition().await;
         let mut spawned = self
             .native_forwarders
             .lock()
             .expect("native forwarder set poisoned");
         let key = (harness.to_string(), session.clone());
-        let inserted = if spawned.contains_key(&key) {
-            false
+        let shutdown = if spawned.contains_key(&key) {
+            None
         } else {
+            let token = tokio_util::sync::CancellationToken::new();
             spawned.insert(
                 key,
                 NativeForwarderSlot {
                     owner: None,
+                    shutdown: token.clone(),
                     handle: None,
                 },
             );
-            true
+            Some(token)
         };
-        if inserted {
+        if shutdown.is_some() {
             self.presence.registry().attach(
                 session,
                 TransportHandle::NativeForwarder(harness.to_string()),
             );
         }
-        inserted
+        shutdown
     }
 
     /// Called under the captured binding's owner gate. A fresh owner supersedes an older
@@ -496,8 +511,21 @@ impl LoopWiring {
         harness: &str,
         session: &SessionId,
         owner: uuid::Uuid,
-        _transition: &tokio::sync::OwnedMutexGuard<()>,
+        transition: &tokio::sync::OwnedMutexGuard<()>,
     ) -> bool {
+        self.claim_native_forwarder_for_owner_with_shutdown(harness, session, owner, transition)
+            .is_some()
+    }
+
+    /// Same as [`claim_native_forwarder_for_owner`], returning the pass-boundary shutdown token
+    /// for the claimed slot.
+    pub(crate) fn claim_native_forwarder_for_owner_with_shutdown(
+        &self,
+        harness: &str,
+        session: &SessionId,
+        owner: uuid::Uuid,
+        _transition: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
         let mut slots = self
             .native_forwarders
             .lock()
@@ -507,15 +535,18 @@ impl LoopWiring {
             .get(&key)
             .is_some_and(|slot| slot.owner == Some(owner))
         {
-            return false;
+            return None;
         }
+        let token = tokio_util::sync::CancellationToken::new();
         if let Some(old) = slots.insert(
             key,
             NativeForwarderSlot {
                 owner: Some(owner),
+                shutdown: token.clone(),
                 handle: None,
             },
         ) {
+            old.shutdown.cancel();
             if let Some(handle) = old.handle {
                 handle.abort();
             }
@@ -524,7 +555,7 @@ impl LoopWiring {
             session,
             TransportHandle::NativeForwarder(harness.to_string()),
         );
-        true
+        Some(token)
     }
 
     pub(crate) fn track_native_forwarder_for_owner(
@@ -565,8 +596,11 @@ impl LoopWiring {
             .get(&key)
             .is_some_and(|slot| slot.owner == Some(owner))
         {
-            if let Some(handle) = slots.remove(&key).and_then(|slot| slot.handle) {
-                handle.abort();
+            if let Some(slot) = slots.remove(&key) {
+                slot.shutdown.cancel();
+                if let Some(handle) = slot.handle {
+                    handle.abort();
+                }
             }
             self.presence.registry().detach(
                 session,
@@ -605,6 +639,7 @@ impl LoopWiring {
             .lock()
             .expect("native forwarder set poisoned");
         if let Some(slot) = spawned.remove(&(harness.to_string(), session.clone())) {
+            slot.shutdown.cancel();
             if let Some(handle) = slot.handle {
                 handle.abort();
             }
@@ -682,6 +717,65 @@ impl LoopWiring {
                 .detach(session, &TransportHandle::RawStream);
         }
         release_all_native_forwarders(&self.native_forwarders, &self.presence, session);
+    }
+
+    /// Tear down session transports while stopping any live native forwarders cooperatively at a
+    /// pass boundary so an in-flight forwarder pass finishes publishing and checkpointing cursors
+    /// before a post-teardown drain runs. Returns `true` when every tracked native forwarder
+    /// exited within `forwarder_drain_timeout` without requiring forced abort.
+    pub(crate) async fn teardown_session_transports_graceful(
+        &self,
+        session: &SessionId,
+        forwarder_drain_timeout: Duration,
+    ) -> bool {
+        self.registry
+            .set(session, nexus_dispatch::AgentState::Offline);
+        self.abort_loop(session);
+        if self
+            .raw_stream_writers
+            .lock()
+            .expect("raw stream writer set poisoned")
+            .remove(session)
+        {
+            self.presence
+                .registry()
+                .detach(session, &TransportHandle::RawStream);
+        }
+        let removed: Vec<(String, NativeForwarderSlot)> = {
+            let mut slots = self
+                .native_forwarders
+                .lock()
+                .expect("native forwarder set poisoned");
+            let keys: Vec<(String, SessionId)> = slots
+                .keys()
+                .filter(|(_, s)| s == session)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| slots.remove(&key).map(|slot| (key.0, slot)))
+                .collect()
+        };
+        for (_, slot) in &removed {
+            slot.shutdown.cancel();
+        }
+        let deadline = tokio::time::Instant::now() + forwarder_drain_timeout;
+        let mut all_clean = true;
+        for (harness, slot) in removed {
+            if let Some(mut handle) = slot.handle {
+                if tokio::time::timeout_at(deadline, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    all_clean = false;
+                    handle.abort();
+                    let _ = handle.await;
+                }
+            }
+            self.presence
+                .registry()
+                .detach(session, &TransportHandle::NativeForwarder(harness));
+        }
+        all_clean
     }
 
     pub(crate) fn cancel_heartbeat_keeper(&self) {
