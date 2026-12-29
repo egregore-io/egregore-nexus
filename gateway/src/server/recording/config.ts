@@ -1,3 +1,4 @@
+import { parse as parseToml } from "smol-toml";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readdir, readFile, realpath } from "node:fs/promises";
@@ -324,19 +325,46 @@ async function discoverBundledRecordingConfig(
   return null;
 }
 
+export async function recordingRootSetting(home: string): Promise<string | undefined> {
+  let text: string;
+  try {
+    text = await readFile(join(home, "nexus.toml"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw new RecordingError("recording_settings_unreadable");
+  }
+  try {
+    const section = parseToml(text).recording;
+    if (section === undefined) return undefined;
+    if (!section || typeof section !== "object" || Array.isArray(section)) throw new Error();
+    if (!("root" in section)) return undefined;
+    if (typeof section.root !== "string" || !isAbsolute(section.root) || resolve(section.root) !== section.root) {
+      throw new Error();
+    }
+    return section.root;
+  } catch {
+    throw new RecordingError("recording_settings_invalid");
+  }
+}
+
 export async function recordingConfig(
   env: NodeJS.ProcessEnv = process.env,
   options: RecordingConfigOptions = {},
 ): Promise<RecordingConfig | null> {
   let python = env.NEXUS_RECORDING_PYTHON?.trim();
   let binary = env.NEXUS_RECORDING_BINARY?.trim();
-  let root = env.NEXUS_RECORDING_ROOT?.trim();
+  const userHome = env.HOME?.trim() || env.USERPROFILE?.trim();
+  const home = env.NEXUS_HOME?.trim() || (userHome && join(userHome, ".nexus"));
+  if (env.NEXUS_RECORDING_ENABLED?.trim() === "0" && !python && !binary) return null;
+  const configured = home ? await recordingRootSetting(home) : undefined;
+  let root = configured;
   const tokenFile = env.NEXUS_RECORDING_TOKEN_FILE?.trim();
   const gatewayUrl = env.NEXUS_RECORDING_GATEWAY_URL;
   const preMkdirTargets: Win32PathTarget[] = [];
-  if (!python && !binary && !root && !tokenFile && gatewayUrl === undefined) {
+  if (!python && !binary) {
     const discovered = await discoverBundledRecordingConfig(env, preMkdirTargets);
     if (!discovered) {
+      if (configured || tokenFile || gatewayUrl !== undefined) throw new RecordingError("recording_configuration_incomplete");
       if (!enforcePosixPerms() && preMkdirTargets.length > 0) {
         await checkedPathsBatch(preMkdirTargets);
       }
@@ -344,8 +372,9 @@ export async function recordingConfig(
     }
     python = discovered.python;
     binary = discovered.binary;
-    root = discovered.root;
+    root = configured ?? discovered.root;
   }
+  if (home) root ??= join(home, "recordings");
   if ((!python && !binary) || !root) throw new RecordingError("recording_configuration_incomplete");
   // Preserve the exact SDK namespace (including an optional reverse-proxy base path).
   // Never derive durable identity from an untrusted request Host header.
@@ -394,6 +423,7 @@ export async function recordingConfig(
       preMkdirTargets.push({ path: dir, isDir: true, privateLeaf: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (configured && dir === root) throw new RecordingError("recording_root_missing");
       if (missingDirs.length === 0) {
         preMkdirTargets.push({ path: dirname(dir), isDir: true, privateLeaf: false });
       }

@@ -1,13 +1,17 @@
 # Gateway-owned PACT recording
 
-Recording is disabled by default. Both API-only and packaged Gateway listeners
-support these explicit environment settings:
+The Gateway and daemon read the absolute, owner-private recording directory from
+`[recording]` key `root` in `$NEXUS_HOME/nexus.toml`. It must already exist and
+have no symlink components. Only the default `$NEXUS_HOME/recordings` may be
+created automatically when no root is set. The recorder receives the resolved
+path. The old Gateway variable is retained on upgrade for rollback only.
+
+Both API-only and packaged Gateway listeners support these environment settings:
 
 | Setting | Contract |
 | --- | --- |
 | `NEXUS_RECORDING_BINARY` | Absolute path to the packaged Rust recorder. Hook recording and history reads use the same validated binary. |
 | `NEXUS_RECORDING_PYTHON` | Absolute, qualified interpreter with the recorder, SDK and compatible native wheel installed. Trusted virtualenv interpreter symlinks are supported; invocation preserves the virtualenv and uses `-I`. |
-| `NEXUS_RECORDING_ROOT` | Absolute, owner-private recording directory, without symlink components. A missing final directory may be created under a safe existing parent. |
 | `NEXUS_RECORDING_TOKEN_FILE` | Optional private regular file containing an ordinary Gateway access token. Required outside trusted local-operator mode. |
 | `NEXUS_RECORDING_GATEWAY_URL` | Optional canonical HTTP(S) source URL, including a reverse-proxy base path if needed, without credentials, query, fragment or trailing slash. Defaults to the local listener URL. |
 

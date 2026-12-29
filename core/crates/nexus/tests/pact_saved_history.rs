@@ -464,6 +464,11 @@ async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates
     }
     fx.write_pact_rows("ag_long", "sess_long", &rows);
 
+    // Upgrade leaves the original recordings in place, outside the default tree.
+    let custom = fx.nexus_home.join("existing chat archive");
+    fs::rename(fx.hooks_root.parent().unwrap(), &custom).unwrap();
+    fs::write(fx.nexus_home.join("nexus.toml"),
+        format!("[recording]\nroot = {}\n", json!(custom))).unwrap();
     let state = fx.state_with(store);
     let mut collected_prompts: Vec<String> = Vec::new();
     let mut cursor: Option<String> = None;
@@ -477,6 +482,7 @@ async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates
             None => json!({ "agentId": "ag_long", "limitTurns": 3 }),
         };
         let res = call_rpc(&state, "session.history", params).await;
+        assert_eq!(res["recordingSource"], "pact");
         let turns = res["turns"].as_array().expect("turns array");
         for t in turns {
             let prompt = t["messages"][0]["blocks"][0]["text"]
@@ -500,6 +506,13 @@ async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates
         .map(|n| format!("prompt number {n}"))
         .collect();
     assert_eq!(collected_prompts, expected);
+    fs::rename(&custom, fx.nexus_home.join("offline")).unwrap();
+    let response = route_request(&state, Some(operator_caller()), Request {
+        jsonrpc: JSONRPC_VERSION.to_string(), id: None, method: "session.history".into(),
+        params: Some(json!({"agentId":"ag_long"})),
+    }).await;
+    assert!(response.error.unwrap().message.contains("PACT history unavailable"));
+    assert!(!custom.exists());
 }
 
 #[tokio::test]

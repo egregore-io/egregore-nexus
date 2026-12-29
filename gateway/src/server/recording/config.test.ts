@@ -25,7 +25,8 @@ async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "gateway-recording-")); roots.push(dir);
   const python = join(dir, "python"); await writeFile(python, "qualified", { mode: 0o700 });
   const root = join(dir, "records"); await mkdir(root, { mode: 0o700 });
-  return { dir, python, root, env: { NEXUS_RECORDING_PYTHON: python, NEXUS_RECORDING_ROOT: root } };
+  await writeFile(join(dir, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(root)}\n`);
+  return { dir, python, root, env: { NEXUS_RECORDING_PYTHON: python, NEXUS_HOME: dir } };
 }
 afterEach(async () => { untrustedOwner.path = ""; await Promise.all(roots.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 
@@ -113,8 +114,8 @@ describe("explicit recording ownership", () => {
   });
   it("is disabled without opt-in and rejects partial or relative configuration", async () => {
     expect(await recordingConfig({})).toBeNull();
-    await expect(recordingConfig({ NEXUS_RECORDING_ROOT: "/tmp/private" })).rejects.toThrow();
-    await expect(recordingConfig({ NEXUS_RECORDING_ROOT: "relative", NEXUS_RECORDING_PYTHON: "/python" })).rejects.toThrow();
+    await expect(recordingConfig({ NEXUS_RECORDING_TOKEN_FILE: "/tmp/private" })).rejects.toThrow();
+    await expect(recordingConfig({ NEXUS_HOME: "relative", NEXUS_RECORDING_PYTHON: "/python" })).rejects.toThrow();
   });
   it("accepts private existing roots, rejects unsafe roots and symlinks without modifying them", async () => {
     const f = await fixture();
@@ -123,7 +124,8 @@ describe("explicit recording ownership", () => {
     await expect(recordingConfig(f.env)).rejects.toThrow();
     await chmod(f.root, 0o700);
     await symlink(f.root, join(f.dir, "alias"));
-    await expect(recordingConfig({ ...f.env, NEXUS_RECORDING_ROOT: join(f.dir, "alias") })).rejects.toThrow();
+    await writeFile(join(f.dir, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(join(f.dir, "alias"))}\n`);
+    await expect(recordingConfig(f.env)).rejects.toThrow();
   });
   it("fences one owner, preserves root identity, and refuses stale locks", async () => {
     const f = await fixture(); const binding = "http://127.0.0.1:4100";
@@ -143,12 +145,12 @@ describe("explicit recording ownership", () => {
     await chmod(file, 0o644); await expect(readPrivateToken(file)).rejects.toThrow();
     expect(await readFile(file, "utf8")).toBe("private-token\n");
   });
-  it("preserves a trusted venv interpreter symlink and creates only an explicitly configured final root", async () => {
+  it("preserves a trusted venv interpreter symlink and creates the default recording directory", async () => {
     const f = await fixture(); const venv = join(f.dir, "venv"); await mkdir(join(venv, "bin"), { recursive: true, mode: 0o700 });
     await writeFile(join(venv, "pyvenv.cfg"), "home = /qualified", { mode: 0o600 });
     const python = join(venv, "bin", "python"); await symlink(f.python, python);
-    const root = join(f.dir, "fresh");
-    expect(await recordingConfig({ NEXUS_RECORDING_PYTHON: python, NEXUS_RECORDING_ROOT: root })).toMatchObject({ python, root });
+    const root = join(venv, "recordings");
+    expect(await recordingConfig({ NEXUS_RECORDING_PYTHON: python, NEXUS_HOME: venv })).toMatchObject({ python, root });
   });
   it("refuses another user's mutable venv configuration even when its mode is read-only to others", async () => {
     const f = await fixture(); const venv = join(f.dir, "venv"); await mkdir(join(venv, "bin"), { recursive: true, mode: 0o700 });
@@ -158,9 +160,9 @@ describe("explicit recording ownership", () => {
     await expect(recordingConfig({ ...f.env, NEXUS_RECORDING_PYTHON: python })).rejects.toThrow("owner");
   });
   it("validates the canonical Gateway URL before any root creation", async () => {
-    const f = await fixture(); const root = join(f.dir, "not-created");
+    const f = await fixture(); const root = join(f.dir, "recordings"); await rm(join(f.dir, "nexus.toml"));
     for (const url of ["", "file:///private", "http://user:secret@host", "https://@host", "https:host", "https:///host", "https://host/", "https://host?", "https://host#", "https://host/a\nb", `https://host/${"a".repeat(4096)}`]) {
-      await expect(recordingConfig({ ...f.env, NEXUS_RECORDING_ROOT: root, NEXUS_RECORDING_GATEWAY_URL: url })).rejects.toThrow("recording_gateway_url_invalid");
+      await expect(recordingConfig({ ...f.env, NEXUS_RECORDING_GATEWAY_URL: url })).rejects.toThrow("recording_gateway_url_invalid");
       await expect(lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
     }
     expect(await recordingConfig({ ...f.env, NEXUS_RECORDING_GATEWAY_URL: "https://gateway.example/nexus" })).toMatchObject({ gatewayUrl: "https://gateway.example/nexus" });
@@ -196,6 +198,14 @@ describe("explicit recording ownership", () => {
 
     const cfg = await recordingConfig({ NEXUS_HOME: nexusHome });
     expect(cfg).toMatchObject({ binary: binPath, root: join(nexusHome, "recordings") });
+
+    const env = { NEXUS_HOME: nexusHome, NEXUS_RECORDING_ROOT: join(f.dir, "obsolete") };
+    await writeFile(join(nexusHome, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(f.root)}\n`);
+    expect(await recordingConfig(env)).toMatchObject({ binary: binPath, root: f.root });
+    await rm(f.root, { recursive: true });
+    await expect(recordingConfig(env)).rejects.toThrow("recording_root_missing");
+    await expect(lstat(f.root)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(lstat(env.NEXUS_RECORDING_ROOT)).rejects.toMatchObject({ code: "ENOENT" });
 
     // Tampering the binary fails closed instead of silently falling back to Python.
     await writeFile(binPath, "#!/bin/sh\necho tampered\n", { mode: 0o700 });
