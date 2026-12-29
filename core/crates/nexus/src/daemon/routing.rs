@@ -1940,7 +1940,7 @@ async fn route_apply_launch_config(
 pub async fn wait_for_detached_restart_barrier(
     state: &AppState,
     command_id: &str,
-    target_session: &SessionId,
+    target_session: &nexus_contracts::SessionId,
     caller_pid: Option<u32>,
 ) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
