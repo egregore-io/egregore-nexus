@@ -1,0 +1,108 @@
+name: agent-lifecycle-regression
+
+on:
+  push:
+    branches:
+      - main
+      - nightly
+    paths:
+      - 'core/crates/nexus/src/daemon/**'
+      - 'core/crates/nexus/src/cli/**'
+      - 'core/crates/harness/**'
+      - 'core/crates/nexus-agent/**'
+      - 'core/crates/nexus-store/**'
+      - 'core/crates/nexus-contracts/**'
+      - 'core/crates/nexus-mux/**'
+      - 'core/crates/nexus-pty/**'
+      - 'scripts/nexus-agent-matrix.sh'
+      - 'scripts/agent-matrix/**'
+      - '.github/workflows/agent-lifecycle-regression.yml'
+  pull_request:
+    paths:
+      - 'core/crates/nexus/src/daemon/**'
+      - 'core/crates/nexus/src/cli/**'
+      - 'core/crates/harness/**'
+      - 'core/crates/nexus-agent/**'
+      - 'core/crates/nexus-store/**'
+      - 'core/crates/nexus-contracts/**'
+      - 'core/crates/nexus-mux/**'
+      - 'core/crates/nexus-pty/**'
+      - 'scripts/nexus-agent-matrix.sh'
+      - 'scripts/agent-matrix/**'
+      - '.github/workflows/agent-lifecycle-regression.yml'
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: 'Comma-separated matrix case filter'
+        required: false
+        default: 'lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off'
+      harnesses:
+        description: 'Comma-separated harnesses (empty = all four: claude,codex,agy,opencode)'
+        required: false
+        default: ''
+      soak_cycles:
+        description: 'Cycle count for lifecycle-case4-soak20'
+        required: false
+        default: '20'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/nightly' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle-standin:
+    name: Agent lifecycle regression (stand-in)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+            /usr/local/share/boost /usr/local/share/powershell \
+            /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
+          df -h /
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-lifecycle-${{ runner.os }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            cargo-lifecycle-${{ runner.os }}-
+            cargo-cli-nodebug-${{ runner.os }}-
+
+      - name: Build nexus and nexus-mcp-hub binaries
+        run: |
+          cargo build --manifest-path core/Cargo.toml \
+            -p egregore-nexus --bin nexus \
+            -p nexus-mcp-hub --bin nexus-mcp-hub
+
+      - name: Assemble isolated runtime stage
+        run: |
+          stage="${RUNNER_TEMP}/nexus-lifecycle-stage"
+          rm -rf "${stage}"
+          mkdir -p "${stage}/bin"
+          install -m 755 core/target/debug/nexus "${stage}/bin/nexus"
+          install -m 755 core/target/debug/nexus-mcp-hub "${stage}/bin/nexus-mcp-hub"
+          "${stage}/bin/nexus" --version
+
+      - name: Run offline stand-in lifecycle regression matrix
+        env:
+          MATRIX_FILTER: ${{ inputs.filter || 'lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off' }}
+          NEXUS_MATRIX_HARNESSES: ${{ inputs.harnesses || '' }}
+          NEXUS_MATRIX_SOAK_CYCLES: ${{ inputs.soak_cycles || '20' }}
+        run: |
+          bash scripts/nexus-agent-matrix.sh \
+            --stage "${RUNNER_TEMP}/nexus-lifecycle-stage" \
+            --filter "${MATRIX_FILTER}" \
+            --timeout 480
