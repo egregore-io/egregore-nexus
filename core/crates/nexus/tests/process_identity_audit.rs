@@ -1595,3 +1595,222 @@ async fn gateway_service_capability_token_preserves_app_kind_under_enforced_prov
         snap.events
     );
 }
+
+#[tokio::test]
+async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_entrypoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let nexus_home = dir.path().to_path_buf();
+    let install_dir = nexus_home.join("plugins").join("gateway");
+    let scripts_dir = install_dir.join("scripts");
+    std::fs::create_dir_all(&scripts_dir).unwrap();
+    let gw_script = scripts_dir.join("nexus-gateway.mjs");
+    let gw_body = b"// verified gateway entrypoint\n";
+    std::fs::write(&gw_script, gw_body).unwrap();
+    let expected_sha =
+        nexus::operator_provenance::compute_file_sha256(&gw_script).expect("hash gateway script");
+
+    // Copy with identical bytes outside plugins/gateway (must be refused).
+    let decoy_script = dir.path().join("decoy-gateway.mjs");
+    std::fs::write(&decoy_script, gw_body).unwrap();
+
+    let registry_path = nexus::cli::plugin_registry::registry_path(&nexus_home);
+    std::fs::create_dir_all(registry_path.parent().unwrap()).unwrap();
+    let write_registry = |state: &str, tier: &str, file_sha: &str| {
+        let reg = json!({
+            "schemaVersion": 1,
+            "plugins": {
+                "gateway": {
+                    "id": "gateway",
+                    "state": state,
+                    "installDir": install_dir.to_string_lossy(),
+                    "stateDir": "gateway-plugin",
+                    "installedAt": 1,
+                    "updatedAt": 1,
+                    "manifest": {
+                        "schemaVersion": 2,
+                        "id": "gateway",
+                        "package": "@egregore/nexus-gateway",
+                        "displayName": "Nexus Gateway",
+                        "version": "0.3.9",
+                        "tier": tier,
+                        "binary": "scripts/nexus-gateway.mjs",
+                        "capabilities": ["gateway.remote"],
+                        "files": {
+                            "scripts/nexus-gateway.mjs": file_sha
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(&registry_path, serde_json::to_string_pretty(&reg).unwrap()).unwrap();
+    };
+    write_registry("enabled", "privileged", &expected_sha);
+
+    let state = test_state()
+        .await
+        .with_nexus_home(nexus_home.to_string_lossy().into_owned());
+    {
+        let mut policy = state.process_identity_policy.write().unwrap();
+        policy.enforce_operator_tty = true;
+        policy.enforce_provenance_kind = true;
+        policy.enforce_script_identity = true;
+    }
+
+    let gw_caller = DaemonIpcCaller {
+        name: Some("Nexus Gateway".into()),
+        project: "default".into(),
+        session_id: Some("gateway-service".into()),
+        runtime_id: Some("gateway-service".into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::App,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    };
+
+    let mut probe = SyntheticProbe::new(1000);
+    // Running inside an unrelated .service unit with NO gateway.json (standalone bootstrap).
+    probe.add_proc(
+        911,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), gw_script.to_string_lossy().into_owned(), "--api-only".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/bbjob-standalone.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(111),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 911,
+            tpgid: -1,
+        }),
+    );
+    // Same bytes at a path outside plugins/gateway.
+    probe.add_proc(
+        912,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), decoy_script.to_string_lossy().into_owned(), "--api-only".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/bbjob-standalone.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(112),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 912,
+            tpgid: -1,
+        }),
+    );
+    // Established nexus-gateway.service peer (must skip standalone disk verification).
+    probe.add_proc(
+        913,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), gw_script.to_string_lossy().into_owned(), "--api-only".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(113),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 913,
+            tpgid: -1,
+        }),
+    );
+    // Ordinary local caller without script_path (must skip standalone disk verification).
+    probe.add_proc(
+        914,
+        Some(1),
+        "nexus",
+        vec!["/usr/local/bin/nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(114),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 914,
+            tpgid: 914,
+        }),
+    );
+
+    let probe_call = |pid: u32, req_id: &str| {
+        let state = &state;
+        let probe = &probe;
+        let gw_caller = gw_caller.clone();
+        let req_id = req_id.to_owned();
+        async move {
+            daemon_ipc::handle_request_with_key_proof(
+                state,
+                TEST_IPC_TOKEN,
+                query_req(
+                    &req_id,
+                    gw_caller,
+                    "plugin.db.capability_token",
+                    json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+                ),
+                &PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(1000) },
+                probe,
+                TEST_BOOT_ID,
+                None,
+            )
+            .await
+        }
+    };
+
+    // 0. Ordinary requests and established nexus-gateway.service / gateway.json PID peers
+    //    must skip standalone registry/hash disk work completely.
+    let before = nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home);
+    let _ordinary = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-ordinary-who", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(914), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let unit_resp = probe_call(913, "req-gw-unit-ok").await;
+    assert!(unit_resp.error.is_none(), "unit peer must succeed: {unit_resp:?}");
+    std::fs::write(
+        nexus_home.join("gateway.json"),
+        serde_json::to_string(&json!({ "pid": 911 })).unwrap(),
+    )
+    .unwrap();
+    let pid_resp = probe_call(911, "req-gw-pid-ok").await;
+    assert!(pid_resp.error.is_none(), "gateway.json PID peer must succeed: {pid_resp:?}");
+    std::fs::remove_file(nexus_home.join("gateway.json")).unwrap();
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before,
+        "ordinary requests and established unit/PID peers must trigger zero standalone disk verifications"
+    );
+
+    // 1. Enabled privileged SHA-verified entrypoint succeeds even with no gateway.json/service unit.
+    let ok_resp = probe_call(911, "req-gw-boot-ok").await;
+    assert!(ok_resp.error.is_none(), "verified standalone gateway entrypoint must succeed: {ok_resp:?}");
+    assert_eq!(ok_resp.result.unwrap()["status"], "migrating");
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before + 1
+    );
+
+    // 2. Identical bytes outside plugins/gateway are refused.
+    let decoy_resp = probe_call(912, "req-gw-boot-decoy").await;
+    assert_eq!(decoy_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+    // 3. Disabled plugin is refused.
+    write_registry("disabled", "privileged", &expected_sha);
+    let disabled_resp = probe_call(911, "req-gw-boot-disabled").await;
+    assert_eq!(disabled_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+    // 4. Non-privileged plugin is refused.
+    write_registry("enabled", "standard", &expected_sha);
+    let std_resp = probe_call(911, "req-gw-boot-std").await;
+    assert_eq!(std_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+    // 5. Mismatched manifest SHA-256 is refused.
+    write_registry("enabled", "privileged", &"0".repeat(64));
+    let bad_sha_resp = probe_call(911, "req-gw-boot-badsha").await;
+    assert_eq!(bad_sha_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+}

@@ -425,6 +425,33 @@ pub(crate) fn is_verified_gateway_peer(
     forwarder_pid == Some(peer_pid) || is_gateway_service_process(peer_pid, probe)
 }
 
+/// Lazily verify a standalone Gateway candidate off the async IPC worker when `gateway.json` and
+/// `nexus-gateway.service` did not already match. Short-circuits with zero disk work when either
+/// `script_path` or `script_sha256` is absent.
+pub(crate) async fn is_verified_standalone_gateway_candidate(
+    nexus_home: std::path::PathBuf,
+    peer_creds: &crate::operator_provenance::PeerCredentialsSummary,
+) -> bool {
+    let (Some(peer_script), Some(peer_sha)) = (
+        peer_creds.script_path.clone(),
+        peer_creds.script_sha256.clone(),
+    ) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || {
+        let ep = crate::cli::plugin_registry::find_enabled_gateway_plugin_entrypoint_for_script(
+            &nexus_home,
+            std::path::Path::new(&peer_script),
+        );
+        ep.is_some_and(|ep| {
+            canonical_or_raw(std::path::Path::new(&peer_script)) == canonical_or_raw(&ep.script_path)
+                && peer_sha.eq_ignore_ascii_case(&ep.expected_sha256)
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// Check whether `peer_pid` is the verified enabled `mcp.hub` plugin forwarder.
 pub(crate) fn is_verified_mcp_hub_peer(
     peer_pid: u32,

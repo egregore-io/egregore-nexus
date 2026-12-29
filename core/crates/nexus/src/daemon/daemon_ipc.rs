@@ -1478,14 +1478,31 @@ async fn verify_request_process_identity(
     let method_label = ipc_call_audit_label(&request.call);
     let mut audit = state.process_identity_auditor.begin_request();
 
-    let home = crate::daemon::lifecycle::nexus_home();
+    let home = if state.nexus_home_path().as_os_str().is_empty() {
+        crate::daemon::lifecycle::nexus_home()
+    } else {
+        state.nexus_home_path().to_path_buf()
+    };
     let forwarder_pid = super::handle_binding::gateway_pid(&home);
     let hub_identity = allow_mcp_hub
         .then(|| super::handle_binding::mcp_hub_peer_identity(&home))
         .flatten();
-    let is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
+    let mut is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
         super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
     });
+    if !is_gateway_forwarder
+        && peer_creds.pid.is_some()
+        && peer_creds.script_path.is_some()
+        && peer_creds.script_sha256.is_some()
+        && request.caller.as_ref().is_some_and(is_gateway_service)
+    {
+        is_gateway_forwarder =
+            super::handle_binding::is_verified_standalone_gateway_candidate(
+                home.clone(),
+                &peer_creds,
+            )
+            .await;
+    }
     let is_mcp_hub_forwarder = allow_mcp_hub
         && peer_creds.pid.is_some_and(|pid| {
             super::handle_binding::is_verified_mcp_hub_peer(pid, hub_identity.as_ref(), probe)
@@ -3350,9 +3367,20 @@ async fn handle_query(
                 | PeerProvenance::WindowsNamedPipe { pid } => *pid,
                 _ => None,
             };
-            let is_gateway = peer_pid.is_some_and(|pid| {
+            let mut is_gateway = peer_pid.is_some_and(|pid| {
                 super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
             });
+            if !is_gateway && peer_pid.is_some() {
+                let peer_creds = extract_peer_credentials(provenance, probe);
+                if peer_creds.script_path.is_some() && peer_creds.script_sha256.is_some() {
+                    is_gateway =
+                        super::handle_binding::is_verified_standalone_gateway_candidate(
+                            state.nexus_home_path().to_path_buf(),
+                            &peer_creds,
+                        )
+                        .await;
+                }
+            }
             if !is_gateway {
                 return failure(
                     request_id,
