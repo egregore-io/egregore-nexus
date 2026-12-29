@@ -16,6 +16,12 @@ import { createClient } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
 import { afterEach, describe, expect, it } from "vitest";
 import { collectClosedSqliteHandles } from "../../../test-fixtures/closedSqliteHandles";
+import {
+  applyGatewayDurableTestSchema,
+  seedTestIdentity,
+  seedTestMessage,
+  seedTestRuntime,
+} from "../store/tests/durableTestSchema";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -317,9 +323,10 @@ async function exerciseRemotePackedLanes(
     });
     const seed = createClient({ url: gatewayDb });
     try {
+      await applyGatewayDurableTestSchema(seed);
       await seed.batch([
         {
-          sql: `INSERT INTO human_user
+          sql: `INSERT INTO gateway_human_user
                 (name_key, name, password_hash, client_key, project, daemon_session_id,
                  created_at, updated_at, human_user_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -336,7 +343,7 @@ async function exerciseRemotePackedLanes(
           ],
         },
         {
-          sql: `INSERT INTO principals
+          sql: `INSERT INTO gateway_principals
                 (principal_id, kind, access, created_at)
                 VALUES (?, ?, ?, ?)`,
           args: [
@@ -347,7 +354,17 @@ async function exerciseRemotePackedLanes(
           ],
         },
         {
-          sql: `INSERT INTO human_session
+          sql: `INSERT INTO gateway_principal_aliases
+                (alias, principal_id, created_at)
+                VALUES (?, ?, ?)`,
+          args: [
+            "human:hu_aaaaaaaaaaaaaaaaaaaaaaaa",
+            "h_aaaaaaaaaaaaaaaaaaaaaaaa",
+            1_780_000_000_000,
+          ],
+        },
+        {
+          sql: `INSERT INTO gateway_human_session
                 (cookie_token, name, client_key, project, daemon_session_id, created_at,
                  human_user_id, principal_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -363,13 +380,7 @@ async function exerciseRemotePackedLanes(
           ],
         },
         {
-          sql: `INSERT INTO identities
-                (agent_id, name, owner, role, tier, metadata_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          args: ["a_packed", "packed-agent", null, "agent", "agent", "{}", 1],
-        },
-        {
-          sql: `INSERT INTO rest_bearer_token
+          sql: `INSERT INTO gateway_rest_bearer_token
                 (token_id, family_id, actor_name, actor_project, actor_kind, actor_tier,
                  actor_session_id, actor_agent_id, actor_runtime_id, actor_client_key,
                  scopes_json, access_hash, refresh_hash, expires_at, refresh_expires_at,
@@ -394,45 +405,41 @@ async function exerciseRemotePackedLanes(
             1_780_000_000_000,
           ],
         },
-        {
-          sql: `INSERT INTO runtime_descriptors
-                (runtime_id, agent_id, session_id, harness, mode, backend, cwd,
-                 native_resume_key, status, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            "r_packed",
-            "a_packed",
-            "s_packed",
-            "codex",
-            "headless",
-            "acp",
-            "/work",
-            null,
-            "online",
-            2,
-          ],
-        },
-        {
-          sql: `INSERT INTO bus_messages
-                (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-                 thread_id, topic, summary, body, provenance_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            "m_replay_packed",
-            "thread",
-            "Fable",
-            "a_fable",
-            "packed-smoke",
-            null,
-            "packed-smoke",
-            null,
-            null,
-            "replay body stays out of the event envelope",
-            "{}",
-            1_780_000_000_050,
-          ],
-        },
       ], "write");
+      await seedTestIdentity(seed, {
+        agentId: "a_packed",
+        name: "packed-agent",
+        owner: null,
+        role: "agent",
+        tier: "agent",
+        metadataJson: "{}",
+        updatedAt: 1,
+      });
+      await seedTestRuntime(seed, {
+        runtimeId: "r_packed",
+        agentId: "a_packed",
+        sessionId: "s_packed",
+        harness: "codex",
+        mode: "headless",
+        backend: "acp",
+        cwd: "/work",
+        status: "online",
+        updatedAt: 2,
+      });
+      await seedTestMessage(seed, {
+        messageId: "m_replay_packed",
+        kind: "thread",
+        fromName: "Fable",
+        fromAgentId: "a_fable",
+        toName: "packed-smoke",
+        toAgentId: null,
+        threadId: "packed-smoke",
+        topic: null,
+        summary: null,
+        body: "replay body stays out of the event envelope",
+        provenanceJson: "{}",
+        createdAt: 1_780_000_000_050,
+      });
     } finally {
       seed.close();
     }

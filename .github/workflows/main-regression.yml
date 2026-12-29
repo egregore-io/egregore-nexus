@@ -94,6 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
       - uses: pnpm/action-setup@v4
         with:
           version: 10
@@ -102,6 +103,19 @@ jobs:
           node-version: 24
           cache: pnpm
           cache-dependency-path: gateway/pnpm-lock.yaml
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-cli-${{ runner.os }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            cargo-cli-${{ runner.os }}-
+            cargo-${{ runner.os }}-
+      - name: Build nexus CLI binary for gateway auth tests
+        run: cargo build --manifest-path core/Cargo.toml -p egregore-nexus --bin nexus
       - name: Install gateway deps
         run: pnpm --dir gateway install --frozen-lockfile
       - name: Build packed webconsole assets

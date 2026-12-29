@@ -77,14 +77,21 @@ describe("direct optional work pipeline", () => {
       close: async () => {},
     };
     let remainingStorageFailures = 2;
+    let releaseRecovery!: () => void;
+    const recoveryGate = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
     const origUpdate = store.updateHandoff.bind(store);
     vi.spyOn(store, "updateHandoff").mockImplementation(async (id, patch) => {
-      if (patch.state === "completed" && remainingStorageFailures > 0) {
-        remainingStorageFailures -= 1;
-        throw Object.assign(
-          new Error("SQLITE_FULL at /var/nexus/gateway.db SQL: UPDATE processing_handoffs SET body = 'secret'"),
-          { code: "SQLITE_FULL" },
-        );
+      if (patch.state === "completed") {
+        if (remainingStorageFailures > 0) {
+          remainingStorageFailures -= 1;
+          throw Object.assign(
+            new Error("SQLITE_FULL at /var/nexus/gateway.db SQL: UPDATE processing_handoffs SET body = 'secret'"),
+            { code: "SQLITE_FULL" },
+          );
+        }
+        await recoveryGate;
       }
       return origUpdate(id, patch);
     });
@@ -108,6 +115,7 @@ describe("direct optional work pipeline", () => {
     expect(serialized).not.toContain("UPDATE processing_handoffs");
     expect(serialized).not.toContain("secret");
 
+    releaseRecovery();
     await expect.poll(async () => (await store.listHandoffs())[0]?.state).toBe("completed");
     expect(pipeline.error).toBeUndefined();
     expect(pipeline.health()).toEqual({

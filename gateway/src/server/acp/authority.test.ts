@@ -156,12 +156,12 @@ it("permits the exact session owner but not a display-name substitute", async ()
   await expect(f.authorize(await f.request("a_foreign"), selector, "connect")).rejects.toMatchObject({ status: 403 });
 });
 
-it("legacy name ownership requires its projected project and never overrides a durable owner", async () => {
+it("rejects display-name-only owner metadata and requires a durable owner identity", async () => {
   const f = await fixture(); const request = await f.request();
   await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"owner":"a_owner","ownerProject":"default"}'`);
-  expect((await f.authorize(request, selector, "connect")).binding.agentId).toBe("a_target");
-  await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"owner":"a_owner","ownerProject":"another"}'`);
   await expect(f.authorize(request, selector, "connect")).rejects.toMatchObject({ status: 403 });
+  await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"owner":"a_owner","ownerAgentId":"a_owner","ownerProject":"default"}'`);
+  expect((await f.authorize(request, selector, "connect")).binding.agentId).toBe("a_target");
   await f.db.execute(`UPDATE identities_metadata_v1 SET metadata_json='{"owner":"a_owner","ownerAgentId":"a_durable","ownerProject":"default"}'`);
   await expect(f.authorize(request, selector, "connect")).rejects.toMatchObject({ status: 403 });
 });

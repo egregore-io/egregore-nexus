@@ -109,7 +109,7 @@ describe("direct recording read facade", () => {
     const f = await fixture("page");
     const result = await f.reader.history(binding, query);
     expect(result).toEqual({ version: 1, binding, recordingId: "direct", nativeVersion: { fileIdentity: "file", branchId: "main", revision: 7 },
-      records: [{ revision: 7, ordinal: 2, branch_id: "main", record: { record_id: "direct", payload: { full: "🦀", value: null, output: "" } } }],
+      records: [{ revision: 7, ordinal: 2, branch_id: "main", stepNumber: 98307, record: { record_id: "direct", payload: { full: "🦀", value: null, output: "" } } }],
       before: "opaque-b", after: "opaque-a", has_before: false, has_after: false });
     expect(f.requests()).toEqual([{ version: 1, request_id: "1", op: "history", binding, destination, query }]);
     expect(f.live()).toBe(0); expect(f.closed.size).toBe(1); expect(f.health).not.toHaveBeenCalled();

@@ -832,14 +832,14 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       return rawDispatch(req);
     };
 
-    // 1. Default OFF: pairing = { sharedPasskeyDomain: null, relayBlind: false, ready: false }, webAuthnRpId: null.
+    // 1. Default OFF: built-in relay catalog provides sharedPasskeyDomain, relayBlind = false, ready = false, webAuthnRpId = null.
     const initialDevices = await dispatch(new Request("http://127.0.0.1/api/v1/devices"));
     expect(initialDevices.status).toBe(200);
     expect(await initialDevices.json()).toMatchObject({
       remoteAccess: {
         enabled: false,
         pairing: {
-          sharedPasskeyDomain: null,
+          sharedPasskeyDomain: "node.egregorelabs.io",
           relayBlind: false,
           ready: false,
         },
@@ -851,7 +851,7 @@ describe("Device Web-UI auth & enrollment status routes", () => {
       webAuthnRpId: null,
     });
 
-    // 2. No default relay: carrierMode: "relay" without explicit relayUrl/consent fails closed (400); explicit relay+consent sets sharedPasskeyDomain.
+    // 2. Without explicit consent, carrierMode: "relay" fails closed (400); explicit relay+consent sets sharedPasskeyDomain.
     const missingRelayPut = await dispatch(
       new Request("http://127.0.0.1/api/v1/admin/settings/remote-access", {
         method: "PUT",
