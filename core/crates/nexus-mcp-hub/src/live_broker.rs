@@ -58,6 +58,8 @@ struct DaemonIpcEndpoint {
     version: u32,
     path: String,
     token: String,
+    #[serde(default)]
+    daemon_boot_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -322,7 +324,16 @@ async fn call_daemon_endpoint(
 /// Execute one framed daemon IPC call against `$NEXUS_HOME/daemon-ipc-endpoint.json`.
 async fn call_daemon_ipc_raw(
     nexus_home: &Path,
+    request: Value,
+    timeout: Duration,
+) -> std::io::Result<DaemonIpcResponseWire> {
+    call_daemon_ipc_raw_with_key_file(nexus_home, request, None, timeout).await
+}
+
+async fn call_daemon_ipc_raw_with_key_file(
+    nexus_home: &Path,
     mut request: Value,
+    key_file: Option<&Path>,
     timeout: Duration,
 ) -> std::io::Result<DaemonIpcResponseWire> {
     let endpoint = read_daemon_ipc_endpoint(nexus_home).ok_or_else(|| {
@@ -342,6 +353,55 @@ async fn call_daemon_ipc_raw(
     }
     if let Some(obj) = request.as_object_mut() {
         obj.insert("token".to_string(), Value::String(endpoint.token.clone()));
+    }
+    if let Some(key_path) = key_file {
+        let client_key = request
+            .get("caller")
+            .and_then(|c| c.get("clientKey"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "session key proof requires NEXUS_CLIENT_KEY locator",
+                )
+            })?;
+        let request_id = request
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "session key proof requires requestId",
+                )
+            })?;
+        if endpoint.daemon_boot_id.trim().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "daemon IPC endpoint is missing daemonBootId required for session key proof",
+            ));
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let proof = sign_session_key_proof_from_file(
+            key_path,
+            request_id,
+            &endpoint.daemon_boot_id,
+            client_key,
+            ts_ms,
+        )
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "failed to read or sign with NEXUS_SESSION_KEY_FILE",
+            )
+        })?;
+        if let Some(obj) = request.as_object_mut() {
+            obj.insert("keyProof".to_string(), proof);
+        }
     }
     tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &request))
         .await
@@ -633,10 +693,46 @@ impl LiveBrokerClient {
         Ok(resp.result.unwrap_or(Value::Null))
     }
 
-    /// Execute an operator-level daemon query (used by `nexus-mcp-hub grant/revoke/list/...` CLI
-    /// commands when talking to the daemon).
+    /// Execute an operator-level daemon query (used strictly by the daemon-supervised Hub server
+    /// when invoking `plugin.mcp.*` bridge tools).
     pub async fn operator_query(
         nexus_home: &Path,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let caller = local_operator_caller_json();
+        Self::query_with_caller(nexus_home, caller, method, params).await
+    }
+
+    /// Execute a CLI daemon command attributed to the real caller:
+    /// - If no agent-session env vars are set, sends the local human operator caller (still
+    ///   verified by the daemon via kernel peer provenance).
+    /// - If any agent-session env var is set, requires a non-empty `NEXUS_CLIENT_KEY` locator,
+    ///   sends `kind: "agent"` / `tier: "agent"`, signs `keyProof` using `NEXUS_SESSION_KEY_FILE`
+    ///   (Ed25519 seed, never serialized on the wire), and never sends `local-operator`,
+    ///   `kind: "human"`, `tier: "admin"`, or `NEXUS_TIER`.
+    pub async fn caller_command(
+        nexus_home: &Path,
+        kind: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let caller = resolve_cli_caller_json()?;
+        let key_file = std::env::var_os("NEXUS_SESSION_KEY_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::command_with_caller_and_key_file(
+            nexus_home,
+            caller,
+            key_file.as_deref(),
+            kind,
+            params,
+        )
+        .await
+    }
+
+    async fn query_with_caller(
+        nexus_home: &Path,
+        caller: Value,
         method: &str,
         params: Value,
     ) -> Result<Value, HubError> {
@@ -644,22 +740,14 @@ impl LiveBrokerClient {
             "version": DAEMON_IPC_PROTOCOL_VERSION,
             "token": "",
             "requestId": format!("cli-{}", Uuid::new_v4()),
-            "caller": {
-                "name": "operator",
-                "project": "default",
-                "sessionId": LOCAL_OPERATOR_SESSION_ID,
-                "runtimeId": LOCAL_OPERATOR_SESSION_ID,
-                "kind": "human",
-                "locality": "local",
-                "tier": "admin",
-            },
+            "caller": caller,
             "call": {
                 "mode": "query",
                 "method": method,
                 "params": params,
             }
         });
-        let resp = call_daemon_ipc_raw(nexus_home, req, DEFAULT_IPC_TIMEOUT)
+        let resp = call_daemon_ipc_raw_with_key_file(nexus_home, req, None, DEFAULT_IPC_TIMEOUT)
             .await
             .map_err(|err| HubError::Upstream(format!("daemon IPC error: {err}")))?;
         if let Some(err) = resp.error {
@@ -667,6 +755,193 @@ impl LiveBrokerClient {
         }
         Ok(resp.result.unwrap_or(Value::Null))
     }
+
+    /// Execute one daemon command with an explicit caller JSON and optional Ed25519 session key
+    /// file used solely to compute the detached `keyProof` signature.
+    pub async fn command_with_caller_and_key_file(
+        nexus_home: &Path,
+        caller: Value,
+        key_file: Option<&Path>,
+        kind: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let command_id = new_command_id(kind);
+        let req = json!({
+            "version": DAEMON_IPC_PROTOCOL_VERSION,
+            "token": "",
+            "requestId": command_id,
+            "caller": caller,
+            "call": {
+                "mode": "command",
+                "commandId": command_id,
+                "kind": kind,
+                "params": params,
+            }
+        });
+        let resp = call_daemon_ipc_raw_with_key_file(nexus_home, req, key_file, DEFAULT_IPC_TIMEOUT)
+            .await
+            .map_err(|err| HubError::Upstream(format!("daemon IPC error: {err}")))?;
+        if let Some(err) = resp.error {
+            return Err(map_daemon_error(err.code, err.message));
+        }
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+}
+
+const SESSION_PROOF_DOMAIN_PREFIX: &[u8] = b"nexus-session-proof-v1\0";
+const MAX_SESSION_KEY_FILE_BYTES: u64 = 128;
+
+fn local_operator_caller_json() -> Value {
+    json!({
+        "name": "operator",
+        "project": "default",
+        "sessionId": LOCAL_OPERATOR_SESSION_ID,
+        "runtimeId": LOCAL_OPERATOR_SESSION_ID,
+        "kind": "human",
+        "locality": "local",
+        "tier": "admin",
+    })
+}
+
+/// Read the session's mode-0600 hex-encoded 32-byte Ed25519 seed (`O_NOFOLLOW`, bounded to 128
+/// bytes), sign `nexus-session-proof-v1\0<request_id>\0<daemon_boot_id>\0<client_key>\0<ts_ms>`,
+/// zeroize raw seed bytes, and return the detached wire `keyProof` JSON object.
+pub fn sign_session_key_proof_from_file(
+    key_file: &Path,
+    request_id: &str,
+    daemon_boot_id: &str,
+    client_key: &str,
+    ts_ms: i64,
+) -> Option<Value> {
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(key_file).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_SESSION_KEY_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let trimmed = std::str::from_utf8(&buf).ok()?.trim();
+    let mut seed = [0u8; 32];
+    let decoded_ok = hex::decode_to_slice(trimmed, &mut seed).is_ok();
+    buf.fill(0);
+    if !decoded_ok {
+        seed.fill(0);
+        return None;
+    }
+    let signing_key = SigningKey::from_bytes(&seed);
+    seed.fill(0);
+    let ts_str = ts_ms.to_string();
+    let mut payload = Vec::with_capacity(
+        SESSION_PROOF_DOMAIN_PREFIX.len()
+            + request_id.len()
+            + daemon_boot_id.len()
+            + client_key.len()
+            + ts_str.len()
+            + 3,
+    );
+    payload.extend_from_slice(SESSION_PROOF_DOMAIN_PREFIX);
+    payload.extend_from_slice(request_id.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(daemon_boot_id.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(client_key.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(ts_str.as_bytes());
+    let sig = signing_key.sign(&payload);
+    Some(json!({
+        "signature": encode_base64url_nopad(&sig.to_bytes()),
+        "tsMs": ts_ms,
+    }))
+}
+
+fn encode_base64url_nopad(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((bytes.len() * 4).div_ceil(3));
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(char::from(TABLE[((triple >> 18) & 0x3f) as usize]));
+        out.push(char::from(TABLE[((triple >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            out.push(char::from(TABLE[((triple >> 6) & 0x3f) as usize]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(TABLE[(triple & 0x3f) as usize]));
+        }
+    }
+    out
+}
+
+/// Build the daemon IPC `caller` JSON object from explicit environment lookup so callers cannot
+/// spoof `local-operator`, `kind: "human"`, or `NEXUS_TIER`, and never serialize
+/// `NEXUS_SESSION_KEY_FILE` (private Ed25519 signing material) as caller data.
+pub fn build_cli_caller_json<F>(get_env: F) -> Result<Value, HubError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |name: &str| -> Option<String> {
+        get_env(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let client_key_env = non_empty("NEXUS_CLIENT_KEY");
+    let key_file_env = non_empty("NEXUS_SESSION_KEY_FILE");
+    let agent_id = non_empty("NEXUS_AGENT_ID");
+    let session_id = non_empty("NEXUS_SESSION_ID");
+    let runtime_id = non_empty("NEXUS_RUNTIME_ID");
+    let has_agent_env = client_key_env.is_some()
+        || key_file_env.is_some()
+        || agent_id.is_some()
+        || session_id.is_some()
+        || runtime_id.is_some();
+    if !has_agent_env {
+        return Ok(local_operator_caller_json());
+    }
+    // `NEXUS_SESSION_KEY_FILE` holds a private Ed25519 signing seed, never a clientKey locator.
+    let Some(client_key) = client_key_env else {
+        return Err(HubError::PermissionDenied(
+            "agent caller is missing NEXUS_CLIENT_KEY (NEXUS_SESSION_KEY_FILE is signing material only)".into(),
+        ));
+    };
+    let name = non_empty("NEXUS_NAME");
+    let project = non_empty("NEXUS_PROJECT").unwrap_or_else(|| "default".to_string());
+    let mut caller = json!({
+        "project": project,
+        "clientKey": client_key,
+        "kind": "agent",
+        "locality": "local",
+        "tier": "agent",
+    });
+    let obj = caller.as_object_mut().expect("caller object");
+    if let Some(name) = name {
+        obj.insert("name".into(), Value::String(name));
+    }
+    if let Some(agent_id) = agent_id {
+        obj.insert("agentId".into(), Value::String(agent_id));
+    }
+    if let Some(session_id) = session_id {
+        obj.insert("sessionId".into(), Value::String(session_id));
+    }
+    if let Some(runtime_id) = runtime_id {
+        obj.insert("runtimeId".into(), Value::String(runtime_id));
+    }
+    Ok(caller)
+}
+
+fn resolve_cli_caller_json() -> Result<Value, HubError> {
+    build_cli_caller_json(|name| std::env::var(name).ok())
 }
 
 #[async_trait]
