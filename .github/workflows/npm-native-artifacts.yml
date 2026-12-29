@@ -182,6 +182,10 @@ jobs:
           fi
           cargo build --locked --release --manifest-path core/Cargo.toml \
             -p egregore-nexus --bin nexus --target "${{ matrix.rust_target }}"
+          if [[ "${{ matrix.target }}" == linux-* ]]; then
+            cargo build --locked --release --manifest-path core/Cargo.toml \
+              -p egregore-nexus --bin nexus-tray --target "${{ matrix.rust_target }}"
+          fi
       - name: Stage and execute the exact platform package binary
         shell: bash
         env:
@@ -197,15 +201,32 @@ jobs:
           "$assembly/bin/${{ matrix.executable }}" daemon install --help
           mkdir -p dist/native-npm
           npm pack "./$assembly" --ignore-scripts --pack-destination dist/native-npm --silent
+          if [[ "$NATIVE_TARGET" == linux-* ]]; then
+            tray_dir="dist/tray/$NATIVE_TARGET"
+            mkdir -p "$tray_dir"
+            install -m 0755 "core/target/${{ matrix.rust_target }}/release/nexus-tray" "$tray_dir/nexus-tray"
+            (cd "$tray_dir" && sha256sum nexus-tray > SHA256SUMS)
+          fi
       - name: Verify packaged Linux glibc baseline
         if: startsWith(matrix.target, 'linux-')
-        run: node scripts/nexus-linux-abi.mjs dist/platform/${{ matrix.target }}/bin/nexus
+        run: |
+          node scripts/nexus-linux-abi.mjs dist/platform/${{ matrix.target }}/bin/nexus
+          node scripts/nexus-linux-abi.mjs dist/tray/${{ matrix.target }}/nexus-tray
       - uses: actions/upload-artifact@v4
         with:
           name: nexus-native-${{ matrix.target }}
           path: dist/native-npm/*.tgz
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: startsWith(matrix.target, 'linux-')
+        with:
+          name: nexus-tray-${{ matrix.target }}
+          path: |
+            dist/tray/${{ matrix.target }}/nexus-tray
+            dist/tray/${{ matrix.target }}/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
 
   native-macos:
     name: ${{ matrix.target }} (${{ matrix.support }})

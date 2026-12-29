@@ -48,5 +48,6 @@ test("both Linux build runners stay on the documented baseline with artifact ver
   assert.match(workflow, /node --test scripts\/nexus-linux-abi\.test\.mjs/);
   assert.ok(workflow.includes('test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"'));
   assert.match(workflow, /if: startsWith\(matrix\.target, 'linux-'\)[\s\S]*?node scripts\/nexus-linux-abi\.mjs dist\/platform\/\$\{\{ matrix\.target \}\}\/bin\/nexus/);
+  assert.match(workflow, /if: startsWith\(matrix\.target, 'linux-'\)[\s\S]*?node scripts\/nexus-linux-abi\.mjs dist\/tray\/\$\{\{ matrix\.target \}\}\/nexus-tray/);
   assert.ok(workflow.indexOf("name: Verify packaged Linux glibc baseline") < workflow.indexOf("uses: actions/upload-artifact"));
 });
