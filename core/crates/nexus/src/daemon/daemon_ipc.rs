@@ -114,7 +114,11 @@ fn apply_script_message_overrides(
             | nexus_store::command_kinds::notification::SEND
     ) {
         if let Some((source_path, registered, content_changed)) = envelope {
-            if let Some(body) = obj.get("body").and_then(Value::as_str).map(ToString::to_string) {
+            if let Some(body) = obj
+                .get("body")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+            {
                 obj.insert(
                     "body".to_string(),
                     Value::String(wrap_script_warning_envelope(
@@ -799,7 +803,8 @@ fn spawn_socket_listener(
                     PeerProvenance::Missing
                 }
             };
-            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false) {
+            let next = match crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false)
+            {
                 Ok(next) => next,
                 Err(_) => break,
             };
@@ -992,9 +997,11 @@ where
     };
     let plugin = requesting_plugin(&state, &request, &provenance, probe.as_ref());
     let trace_id = extract_ipc_trace_id(&request).unwrap_or_else(nexus_common::new_trace_id);
-    let client_message_id = extract_ipc_param_str(&request, &["clientMessageId", "client_message_id"]);
-    let ipc_agent = extract_ipc_param_str(&request, &["agent", "agentId", "agent_id", "to", "name"])
-        .or_else(|| request.caller.as_ref().and_then(|c| c.name.clone()));
+    let client_message_id =
+        extract_ipc_param_str(&request, &["clientMessageId", "client_message_id"]);
+    let ipc_agent =
+        extract_ipc_param_str(&request, &["agent", "agentId", "agent_id", "to", "name"])
+            .or_else(|| request.caller.as_ref().and_then(|c| c.name.clone()));
     let ipc_session = extract_ipc_param_str(&request, &["sessionId", "session_id", "session"])
         .or_else(|| request.caller.as_ref().and_then(|c| c.session_id.clone()));
     // What a plugin writes into the place of an ID goes into the log only if it is one.
@@ -1255,7 +1262,16 @@ pub async fn handle_request_with_provenance(
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
-    handle_request_inner(state, expected_token, request, provenance, probe, None, None).await
+    handle_request_inner(
+        state,
+        expected_token,
+        request,
+        provenance,
+        probe,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Test/integration entrypoint exercising daemon IPC with explicit peer provenance, daemon boot ID,
@@ -1395,7 +1411,8 @@ async fn verify_request_process_identity(
             has_matched_agent_session: false,
         };
         let (verified_kind, basis) = classify_verified_sender_kind(&peer_creds, class_inputs);
-        let verified_via = classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
+        let verified_via =
+            classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
         let mut ctx = VerifiedIpcIdentityContext::default();
 
         let is_raw_local_operator = request.caller.as_ref().is_some_and(is_local_operator);
@@ -1432,11 +1449,10 @@ async fn verify_request_process_identity(
                         .map(|c| c.project.as_str())
                         .filter(|p| !p.trim().is_empty())
                         .unwrap_or(&state.project);
-                    let auto_register_owner_service = peer_creds
-                        .systemd_unit
-                        .as_deref()
-                        .is_some_and(super::system_identities::is_auto_registrable_owner_service_unit)
-                        && peer_creds.script_sha256.is_some();
+                    let auto_register_owner_service =
+                        peer_creds.systemd_unit.as_deref().is_some_and(
+                            super::system_identities::is_auto_registrable_owner_service_unit,
+                        ) && peer_creds.script_sha256.is_some();
                     let dry_run = !(policy.enforce_script_identity || auto_register_owner_service);
                     let resolution = resolve_detected_script_identity(
                         &state.store,
@@ -1448,7 +1464,12 @@ async fn verify_request_process_identity(
                         dry_run,
                     )
                     .await
-                    .map_err(|e| (codes::INTERNAL_ERROR, format!("script identity resolution failed: {e}")))?;
+                    .map_err(|e| {
+                        (
+                            codes::INTERNAL_ERROR,
+                            format!("script identity resolution failed: {e}"),
+                        )
+                    })?;
 
                     match resolution {
                         DetectedScriptResolution::Revoked { name, .. } => {
@@ -1532,9 +1553,11 @@ async fn verify_request_process_identity(
                                     node: Some("local".to_string()),
                                     plugin: None,
                                 });
-                                let env = policy
-                                    .enforce_script_envelope
-                                    .then_some((script_path.as_str(), false, false));
+                                let env = policy.enforce_script_envelope.then_some((
+                                    script_path.as_str(),
+                                    false,
+                                    false,
+                                ));
                                 apply_script_message_overrides(&mut request.call, Some(&name), env);
                             }
                         }
@@ -1575,8 +1598,8 @@ async fn verify_request_process_identity(
                                 basis,
                                 &peer_creds,
                             );
-                            let needs_envelope =
-                                policy.enforce_script_envelope && (!manually_registered || content_changed);
+                            let needs_envelope = policy.enforce_script_envelope
+                                && (!manually_registered || content_changed);
                             if policy.enforce_script_identity {
                                 if let Some(caller) = request.caller.as_mut() {
                                     caller.name = Some(name.clone());
@@ -1603,7 +1626,11 @@ async fn verify_request_process_identity(
                                 apply_script_message_overrides(
                                     &mut request.call,
                                     None,
-                                    Some((script_path.as_str(), manually_registered, content_changed)),
+                                    Some((
+                                        script_path.as_str(),
+                                        manually_registered,
+                                        content_changed,
+                                    )),
                                 );
                             }
                         }
@@ -1720,7 +1747,8 @@ async fn verify_request_process_identity(
             has_matched_agent_session: session.is_some() && !has_registered_system_identity,
         };
         let (verified_kind, basis) = classify_verified_sender_kind(&peer_creds, class_inputs);
-        let verified_via = classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
+        let verified_via =
+            classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
 
         let is_os_peer = matches!(
             provenance,
@@ -1736,25 +1764,26 @@ async fn verify_request_process_identity(
                     .ok()
                     .flatten();
                 let requirement = match runtime {
-                    Some(rt) if rt.active && rt.stopped_at.is_none() => match rt.runtime_process_ids()
-                    {
-                        Some(ids) => {
-                            let expected_start_ticks = state
-                                .session_key_proofs
-                                .root_start_ticks(&sess.session_id.0, ids.os_pid);
-                            let auxiliary_roots = state
-                                .session_key_proofs
-                                .auxiliary_root_processes(&sess.session_id.0);
-                            HandleBindingRequirement::LiveRoot {
-                                root_pid: ids.os_pid,
-                                expected_start_ticks,
-                                auxiliary_roots,
+                    Some(rt) if rt.active && rt.stopped_at.is_none() => {
+                        match rt.runtime_process_ids() {
+                            Some(ids) => {
+                                let expected_start_ticks = state
+                                    .session_key_proofs
+                                    .root_start_ticks(&sess.session_id.0, ids.os_pid);
+                                let auxiliary_roots = state
+                                    .session_key_proofs
+                                    .auxiliary_root_processes(&sess.session_id.0);
+                                HandleBindingRequirement::LiveRoot {
+                                    root_pid: ids.os_pid,
+                                    expected_start_ticks,
+                                    auxiliary_roots,
+                                }
                             }
+                            None => HandleBindingRequirement::MissingOrStoppedRoot {
+                                session_id: sess.session_id.0.clone(),
+                            },
                         }
-                        None => HandleBindingRequirement::MissingOrStoppedRoot {
-                            session_id: sess.session_id.0.clone(),
-                        },
-                    },
+                    }
                     Some(_) => HandleBindingRequirement::MissingOrStoppedRoot {
                         session_id: sess.session_id.0.clone(),
                     },
@@ -1833,10 +1862,9 @@ async fn verify_request_process_identity(
                     let mut system_service_content_changed = false;
                     if !is_trusted_forwarder
                         && !system_fingerprint_verified
-                        && peer_creds
-                            .systemd_unit
-                            .as_deref()
-                            .is_some_and(super::system_identities::is_auto_registrable_owner_service_unit)
+                        && peer_creds.systemd_unit.as_deref().is_some_and(
+                            super::system_identities::is_auto_registrable_owner_service_unit,
+                        )
                         && peer_creds.script_sha256.is_some()
                         && (session_is_system
                             || matches!(
@@ -1865,10 +1893,7 @@ async fn verify_request_process_identity(
                             .await
                             {
                                 Ok(resolution) => match resolution {
-                                    DetectedScriptResolution::AutoRegistered {
-                                        agent_id,
-                                        name,
-                                    } => {
+                                    DetectedScriptResolution::AutoRegistered { agent_id, name } => {
                                         let _ = state
                                             .ensure_signed_session_mint(
                                                 &sess.session_id.0,
@@ -1992,7 +2017,9 @@ async fn verify_request_process_identity(
                             PeerProvenance::UnixSocket { .. }
                                 | PeerProvenance::WindowsNamedPipe { .. }
                         );
-                        if (!direct_os_socket || is_trusted_forwarder || system_fingerprint_verified)
+                        if (!direct_os_socket
+                            || is_trusted_forwarder
+                            || system_fingerprint_verified)
                             && super::system_identities::active_delegation_scope_for_agent(
                                 state,
                                 agent_id,
@@ -2021,7 +2048,10 @@ async fn verify_request_process_identity(
                         PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
                     )
                 {
-                    if state.session_key_proofs.has_registered_key(&sess.session_id.0) {
+                    if state
+                        .session_key_proofs
+                        .has_registered_key(&sess.session_id.0)
+                    {
                         if let Err(denied) = state.session_key_proofs.verify_proof(
                             &sess.session_id.0,
                             &key,
@@ -2844,12 +2874,11 @@ async fn handle_query(
                 "local.system.gatewayToken requires an authenticated system caller",
             );
         };
-        let (resolved, row) = match resolve_registered_query_caller_with_session(state, evidence)
-            .await
-        {
-            Ok(pair) => pair,
-            Err(err) => return store_failure(request_id, err),
-        };
+        let (resolved, row) =
+            match resolve_registered_query_caller_with_session(state, evidence).await {
+                Ok(pair) => pair,
+                Err(err) => return store_failure(request_id, err),
+            };
         if resolved.tier != Tier::System {
             return failure(
                 request_id,
@@ -3363,7 +3392,8 @@ async fn handle_query(
         return handle_local_runtime_subagents_query(state, request_id, caller).await;
     }
     if method == "local.runtime.subagentsRecent" {
-        return handle_local_runtime_subagents_recent_query(state, request_id, caller, params).await;
+        return handle_local_runtime_subagents_recent_query(state, request_id, caller, params)
+            .await;
     }
     if method == "local.daemon.storeStatus" {
         return handle_local_daemon_status_query(state, request_id, caller).await;
@@ -4469,19 +4499,26 @@ async fn handle_local_session_queue_mutation(
             if let Some(session_id) = capability
                 .as_ref()
                 .map(|c| c.session_id.0.as_str())
-                .or_else(|| request.request.expected_session_id.as_ref().map(|s| s.0.as_str()))
+                .or_else(|| {
+                    request
+                        .request
+                        .expected_session_id
+                        .as_ref()
+                        .map(|s| s.0.as_str())
+                })
             {
-                let agent_id = request
-                    .request
-                    .agent_id
-                    .as_ref()
-                    .map(|a| a.0.clone())
-                    .or(Sessions::new(&state.store)
-                        .find_by_session_id(&SessionId(session_id.to_string()))
-                        .await
-                        .ok()
-                        .flatten()
-                        .and_then(|row| row.agent_id));
+                let agent_id =
+                    request
+                        .request
+                        .agent_id
+                        .as_ref()
+                        .map(|a| a.0.clone())
+                        .or(Sessions::new(&state.store)
+                            .find_by_session_id(&SessionId(session_id.to_string()))
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.agent_id));
                 state.core_events.publish_queue_state(
                     agent_id,
                     session_id,
@@ -5512,17 +5549,109 @@ async fn handle_local_caller_resolve_query(
     }
 }
 
+async fn restore_session_for_client_key_from_identity(
+    store: &nexus_store::Store,
+    client_key: &str,
+) -> Result<Option<SessionRow>, ContractError> {
+    if !store.has_split_authority() {
+        return Ok(None);
+    }
+    let identity_sessions = nexus_store::repos::IdentitySessions::new(store);
+    let Some(descriptor) = identity_sessions
+        .find_by_client_key(client_key)
+        .await
+        .map_err(|error| error.to_contract_error())?
+    else {
+        return Ok(None);
+    };
+    let all_for_agent = identity_sessions
+        .list()
+        .await
+        .map_err(|error| error.to_contract_error())?
+        .into_iter()
+        .find(|row| row.agent_id == descriptor.agent_id);
+    if all_for_agent
+        .as_ref()
+        .is_some_and(|newest| newest.runtime_id != descriptor.runtime_id)
+    {
+        return Ok(None);
+    }
+    let Some(agent) = Agents::new(store)
+        .find_by_id(&descriptor.agent_id)
+        .await
+        .map_err(|error| error.to_contract_error())?
+    else {
+        return Ok(None);
+    };
+    if agent.disabled_at.is_some() {
+        return Ok(None);
+    }
+    let Some(transport) =
+        AppState::transport_for_identity_session(&descriptor.mode, &descriptor.harness)
+    else {
+        return Ok(None);
+    };
+    let sessions = Sessions::new(store);
+    let session_id = SessionId(descriptor.runtime_id.clone());
+    // Insert with `agent_id` bound atomically in one statement so concurrent lookups and
+    // cancellation can never observe or strand an unbound row.
+    if let Err(err) = sessions
+        .create_bound_agent_session(
+            nexus_store::repos::NewSession {
+                session_id: session_id.clone(),
+                name: agent.name.clone(),
+                agent: Some(descriptor.harness.clone()),
+                kind: "agent".to_string(),
+                role: agent.role.clone(),
+                tier: agent.tier.clone(),
+                harness_session_id: descriptor.native_resume_key.clone(),
+                client_key: Some(client_key.to_string()),
+                cwd: descriptor.cwd.clone(),
+                project: descriptor.project.clone(),
+                transport,
+            },
+            &descriptor.agent_id,
+        )
+        .await
+    {
+        if let Ok(Some(existing)) = sessions.find_by_client_key_any_project(client_key).await {
+            if existing.agent_id.as_deref() == Some(descriptor.agent_id.as_str()) {
+                return Ok(Some(existing));
+            }
+        }
+        return Err(err.to_contract_error());
+    }
+    let restored = sessions
+        .find_by_client_key_any_project(client_key)
+        .await
+        .map_err(|error| error.to_contract_error())?
+        .ok_or_else(|| unauthorized("daemon IPC caller client key is not registered"))?;
+    tracing::warn!(
+        target: "nexus::ipc",
+        event = "daemon.sessions.self_healed_from_identity",
+        session_id = %session_id,
+        agent_id = %descriptor.agent_id,
+        "restored missing session row from identity_sessions capsule on authenticated IPC call"
+    );
+    Ok(Some(restored))
+}
+
 pub(super) async fn resolve_registered_client_key(
     store: &nexus_store::Store,
     identity: &dyn nexus_contracts::IdentityPort,
     client_key: &str,
     principal_id: Option<String>,
 ) -> Result<(Caller, SessionRow), ContractError> {
-    let session = Sessions::new(store)
+    let session = match Sessions::new(store)
         .find_by_client_key_any_project(client_key)
         .await
         .map_err(|error| error.to_contract_error())?
-        .ok_or_else(|| unauthorized("daemon IPC caller client key is not registered"))?;
+    {
+        Some(row) => row,
+        None => restore_session_for_client_key_from_identity(store, client_key)
+            .await?
+            .ok_or_else(|| unauthorized("daemon IPC caller client key is not registered"))?,
+    };
     let caller = match session.agent_id.as_deref() {
         Some(agent_id) => {
             let agent = Agents::new(store)
@@ -5541,9 +5670,7 @@ pub(super) async fn resolve_registered_client_key(
                 .map_err(|error| error.to_contract_error())?
             {
                 if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
-                    return Err(unauthorized(
-                        "daemon IPC caller agent identity is archived",
-                    ));
+                    return Err(unauthorized("daemon IPC caller agent identity is archived"));
                 }
                 if let Some(ref presented_key) = principal_id {
                     if binding.is_key_revoked(presented_key) {
@@ -5996,11 +6123,10 @@ async fn handle_local_runtime_subagents_recent_query(
         .and_then(Value::as_u64)
         .map(|n| usize::try_from(n).unwrap_or(50))
         .unwrap_or(50);
-    let subagents = state.subagents.recent_snapshot(
-        agent_id.as_deref(),
-        runtime_id.as_deref(),
-        limit,
-    );
+    let subagents =
+        state
+            .subagents
+            .recent_snapshot(agent_id.as_deref(), runtime_id.as_deref(), limit);
     DaemonIpcResponse::success(request_id, json!({ "subagents": subagents }))
 }
 
@@ -6599,9 +6725,7 @@ async fn handle_local_mint_query(
                                 }),
                             )
                         }
-                        Ok(None) => {
-                            failure(request_id, codes::NOT_FOUND, "session mint not found")
-                        }
+                        Ok(None) => failure(request_id, codes::NOT_FOUND, "session mint not found"),
                         Err(error) => store_failure(request_id, error.to_contract_error()),
                     }
                 }
@@ -6998,7 +7122,11 @@ fn store_failure(request_id: String, error: ContractError) -> DaemonIpcResponse 
     )
 }
 
-pub(crate) fn failure(request_id: String, code: i32, message: impl Into<String>) -> DaemonIpcResponse {
+pub(crate) fn failure(
+    request_id: String,
+    code: i32,
+    message: impl Into<String>,
+) -> DaemonIpcResponse {
     DaemonIpcResponse::failure(
         request_id,
         RpcError {
@@ -7193,16 +7321,29 @@ mod ipc_log_summary_tests {
     use std::time::Instant;
 
     #[test]
-    fn routine_ipc_classification_restricts_to_known_reads_and_keeps_writes_shutdown_unknowns_at_info() {
+    fn routine_ipc_classification_restricts_to_known_reads_and_keeps_writes_shutdown_unknowns_at_info(
+    ) {
         // Known fast routine operations roll up.
         assert!(is_routine_ipc_success("query", "local.operator.token", 0));
         assert!(is_routine_ipc_success("query", "plugin.db.query", 12));
         assert!(is_routine_ipc_success("query", "plugin.db.execute", 2));
-        assert!(is_routine_ipc_success("query", "local.sessionQueue.read", IPC_SLOW_CALL_THRESHOLD_MS - 1));
+        assert!(is_routine_ipc_success(
+            "query",
+            "local.sessionQueue.read",
+            IPC_SLOW_CALL_THRESHOLD_MS - 1
+        ));
 
         // Slow known operations still log 1:1 at INFO.
-        assert!(!is_routine_ipc_success("query", "plugin.db.query", IPC_SLOW_CALL_THRESHOLD_MS));
-        assert!(!is_routine_ipc_success("query", "plugin.db.execute", IPC_SLOW_CALL_THRESHOLD_MS));
+        assert!(!is_routine_ipc_success(
+            "query",
+            "plugin.db.query",
+            IPC_SLOW_CALL_THRESHOLD_MS
+        ));
+        assert!(!is_routine_ipc_success(
+            "query",
+            "plugin.db.execute",
+            IPC_SLOW_CALL_THRESHOLD_MS
+        ));
 
         // Wire `query` writes, mutations, shutdown, and unknown methods MUST stay 1:1 INFO.
         for non_routine in [
@@ -7248,7 +7389,8 @@ mod ipc_log_summary_tests {
                 tracing::span::Id::from_u64(id)
             }
             fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
             fn event(&self, event: &tracing::Event<'_>) {
                 if event.metadata().target() == "nexus::ipc" {
                     let active_depth = self.active_spans.lock().unwrap().len();
@@ -7293,8 +7435,14 @@ mod ipc_log_summary_tests {
 
         let events = captured.lock().unwrap();
         assert_eq!(events.len(), 1);
-        assert!(events[0].0, "summary event must be a root event (parent: None)");
-        assert!(events[0].1, "summary event must have no explicit parent span");
+        assert!(
+            events[0].0,
+            "summary event must be a root event (parent: None)"
+        );
+        assert!(
+            events[0].1,
+            "summary event must have no explicit parent span"
+        );
         assert_eq!(
             events[0].2, 1,
             "request span must have been active during emit so parent: None is actually exercised"
@@ -7318,7 +7466,9 @@ mod ipc_log_summary_tests {
             .expect("must flush at IPC_SUMMARY_FLUSH_CALLS");
         assert_eq!(flush.total_calls, IPC_SUMMARY_FLUSH_CALLS);
         assert!(flush.operations.contains("plugin.db.query=251 (max=42ms)"));
-        assert!(flush.operations.contains("local.operator.token=249 (max=9ms)"));
+        assert!(flush
+            .operations
+            .contains("local.operator.token=249 (max=9ms)"));
         // Counters reset cleanly after flush.
         assert!(counter.record("status", 1, start).is_none());
         assert_eq!(counter.total_calls, 1);

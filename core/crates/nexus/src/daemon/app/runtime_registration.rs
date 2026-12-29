@@ -12,6 +12,24 @@ impl AppState {
         row.agent.as_deref() == Some("other") && row.transport.is_none()
     }
 
+    /// Map an `identity_sessions` capsule `(mode, harness)` to its compatibility `sessions.transport`.
+    /// Returns `None` for unsupported modes, `Some(None)` for external pull clients, and
+    /// `Some(Some(transport))` for daemon-owned transports.
+    pub(crate) fn transport_for_identity_session(mode: &str, harness: &str) -> Option<Option<String>> {
+        match (mode, harness) {
+            ("headless", _) => Some(Some("acp".to_string())),
+            ("headed", "codex") => Some(Some("codex-appserver".to_string())),
+            ("headed", "opencode") => Some(Some("opencode-plugin".to_string())),
+            ("headed", _) => Some(Some("pty".to_string())),
+            // Externally drained service agents (`--agent other`) have no daemon
+            // harness transport; restoring them with `transport: None` preserves their
+            // `client_key` across daemon restarts while keeping them excluded from
+            // automatic harness spawn/revive (`is_externally_drained_session`).
+            ("external", "other") => Some(None),
+            _ => None,
+        }
+    }
+
     /// Recreate the boot-scoped addressable runtime directory from Nexus's persistent continuity
     /// capsule. This restores Nexus agent/runtime identity only; it does not claim that a harness
     /// process is live and it does not inspect or validate provider-owned identities.
@@ -59,27 +77,17 @@ impl AppState {
             if agent.disabled_at.is_some() {
                 continue;
             }
-            let transport: Option<String> =
-                match (descriptor.mode.as_str(), descriptor.harness.as_str()) {
-                    ("headless", _) => Some("acp".to_string()),
-                    ("headed", "codex") => Some("codex-appserver".to_string()),
-                    ("headed", "opencode") => Some("opencode-plugin".to_string()),
-                    ("headed", _) => Some("pty".to_string()),
-                    // T-1656: Externally drained service agents (`--agent other`) have no daemon
-                    // harness transport; restoring them with `transport: None` preserves their
-                    // `client_key` across daemon restarts while keeping them excluded from
-                    // automatic harness spawn/revive (`is_externally_drained_session`).
-                    ("external", "other") => None,
-                    (mode, _) => {
-                        tracing::warn!(
-                            target: "nexus::revive",
-                            runtime_id = %descriptor.runtime_id,
-                            mode,
-                            "skipping resurrection capsule with unsupported launch mode"
-                        );
-                        continue;
-                    }
-                };
+            let Some(transport) =
+                Self::transport_for_identity_session(&descriptor.mode, &descriptor.harness)
+            else {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    runtime_id = %descriptor.runtime_id,
+                    mode = %descriptor.mode,
+                    "skipping resurrection capsule with unsupported launch mode"
+                );
+                continue;
+            };
             let client_key = match descriptor.client_key.clone() {
                 Some(client_key) => client_key,
                 None if descriptor.mode == "external" => {

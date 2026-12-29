@@ -1,4 +1,5 @@
 use nexus::daemon::lifecycle;
+use nexus::daemon::process_guard::DaemonSingleton;
 use nexus_common::Config;
 
 #[tokio::test]
@@ -12,7 +13,10 @@ async fn daemon_store_owner_ignores_legacy_server_url_and_opens_embedded_file() 
         ..Config::default()
     };
 
-    let store = lifecycle::open_daemon_owned_store(&config).await.unwrap();
+    let singleton = DaemonSingleton::acquire(root.path().to_str().unwrap()).unwrap();
+    let store = lifecycle::open_daemon_owned_store_with_lock(&config, &singleton)
+        .await
+        .unwrap();
     assert!(!store.is_server_mode());
     assert!(store.has_split_authority());
     assert!(db_path.is_file());

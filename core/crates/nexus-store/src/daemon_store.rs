@@ -275,19 +275,108 @@ pub struct DaemonStore {
     reconcile_report: TransportReconcileReport,
 }
 
+/// Returns `true` when a live daemon holds `daemon.lock` for the `NEXUS_HOME` owning `db_path`.
+/// Checks both `db_path.parent()` and `db_path.parent().parent()` without creating or modifying
+/// the lock file.
+fn daemon_lock_held_for_db(db_path: &Path) -> bool {
+    let Some(parent) = db_path.parent() else {
+        return false;
+    };
+    let mut candidates = vec![parent.join("daemon.lock")];
+    if let Some(grandparent) = parent.parent() {
+        candidates.push(grandparent.join("daemon.lock"));
+    }
+    candidates
+        .into_iter()
+        .any(|lock_path| is_lock_file_held(&lock_path))
+}
+
+#[cfg(unix)]
+fn is_lock_file_held(lock_path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let file = match std::fs::OpenOptions::new().read(true).open(lock_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    // SAFETY: non-blocking advisory flock probe on a valid read-only FD we own.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        false
+    } else {
+        let err = std::io::Error::last_os_error();
+        err.kind() == std::io::ErrorKind::WouldBlock || matches!(err.raw_os_error(), Some(11 | 35))
+    }
+}
+
+#[cfg(not(unix))]
+fn is_lock_file_held(lock_path: &Path) -> bool {
+    let Ok(body) = std::fs::read_to_string(lock_path) else {
+        return false;
+    };
+    let Some(pid) = body
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return false;
+    };
+    nexus_common::process_ids::runtime_process_ids_for_pid(pid).is_some()
+}
+
 impl DaemonStore {
+    /// Open only the persistent `nexus.db` authority strictly read-only (`SQLITE_OPEN_READ_ONLY`
+    /// + `PRAGMA query_only=ON`). Never opens `transport.db`, migrates, prunes, drains the outbox,
+    /// or runs `reconcile_transport_on_boot`.
+    pub async fn open_identity_read_only(identity_path: &str) -> Result<Store, NexusError> {
+        Store::open_read_only(identity_path).await
+    }
+
+    /// Open the persistent `nexus.db` and sibling `transport.db` authorities for the daemon
+    /// process that already holds the exclusive `daemon.lock` for this `NEXUS_HOME`.
+    pub async fn open_for_daemon_boot(identity_path: &str) -> Result<Self, NexusError> {
+        let transport_path = derive_transport_path(identity_path);
+        Self::open_with_transport_inner(identity_path, &transport_path, true).await
+    }
+
     /// Open the persistent `nexus.db` authority and its sibling file-backed `transport.db`
     /// authority, each in WAL mode with its own independent write lock.
+    ///
+    /// Refuses to open a file-backed store (and therefore refuses to run boot reconciliation)
+    /// when a live daemon holds `daemon.lock` for that directory.
     pub async fn open(identity_path: &str) -> Result<Self, NexusError> {
         let transport_path = derive_transport_path(identity_path);
-        Self::open_with_transport(identity_path, &transport_path).await
+        Self::open_with_transport_inner(identity_path, &transport_path, false).await
     }
 
     /// Open `nexus.db` and `transport.db` at explicit paths (each with its own WAL lock).
+    ///
+    /// Refuses to run boot reconciliation when a live daemon holds `daemon.lock` for either path.
     pub async fn open_with_transport(
         identity_path: &str,
         transport_path: &str,
     ) -> Result<Self, NexusError> {
+        Self::open_with_transport_inner(identity_path, transport_path, false).await
+    }
+
+    async fn open_with_transport_inner(
+        identity_path: &str,
+        transport_path: &str,
+        caller_holds_daemon_lock: bool,
+    ) -> Result<Self, NexusError> {
+        if !caller_holds_daemon_lock {
+            for candidate in [identity_path, transport_path] {
+                if let crate::StoreLocation::LocalPath(ref file_path) =
+                    crate::StoreLocation::parse(candidate)
+                {
+                    if daemon_lock_held_for_db(Path::new(file_path)) {
+                        return Err(NexusError::Store(format!(
+                            "refusing to open daemon store '{file_path}' with boot reconciliation while a live daemon holds daemon.lock"
+                        )));
+                    }
+                }
+            }
+        }
         // Keep the compatibility stream schema anonymous on identity. Only transport attaches
         // `NEXUS_STREAM_DB_PATH` (read by Gateway's `streamStoreRelay.ts`), preserving the exact
         // pre-0.3.0 stream relay behavior without coupling identity and transport write locks.
@@ -298,9 +387,10 @@ impl DaemonStore {
             crate::StoreLocation::parse(identity_path)
         {
             if let Ok(Some(old_marker)) = identity.schema_upgrade_needed().await {
-                if let Err(err) =
-                    crate::backup::backup_database_before_migration(Path::new(file_path), &old_marker)
-                {
+                if let Err(err) = crate::backup::backup_database_before_migration(
+                    Path::new(file_path),
+                    &old_marker,
+                ) {
                     tracing::warn!(
                         target: "nexus_store::backup",
                         path = %file_path,
@@ -333,7 +423,9 @@ impl DaemonStore {
             .map_err(store_error)?;
         identity
             .conn
-            .execute_batch(include_str!("../../../migrations/0005_core_thread_messages.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/0005_core_thread_messages.sql"
+            ))
             .await
             .map_err(store_error)?;
         // T-1868 Slice 1b: idempotent column upgrades for existing nexus.db stores before
@@ -349,8 +441,7 @@ impl DaemonStore {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "model_report_json", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "model_report_json", "TEXT").await?;
         ensure_column_if_missing(
             &identity,
             "agent_runtimes",
@@ -358,12 +449,10 @@ impl DaemonStore {
             "TEXT",
         )
         .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT").await?;
         ensure_column_if_missing(&identity, "agent_runtimes", "account_login_handle", "TEXT")
             .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT").await?;
         identity
             .conn
             .execute_batch(
@@ -438,12 +527,16 @@ impl DaemonStore {
 
         transport
             .conn
-            .execute_batch(include_str!("../../../migrations/transport/0002_history_outbox.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/transport/0002_history_outbox.sql"
+            ))
             .await
             .map_err(store_error)?;
         transport
             .conn
-            .execute_batch(include_str!("../../../migrations/transport/0003_hook_notices.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/transport/0003_hook_notices.sql"
+            ))
             .await
             .map_err(store_error)?;
         ensure_column_if_missing(
@@ -696,7 +789,9 @@ async fn reconcile_transport_on_boot(
     };
 
     let ts = now();
-    let tx = transport.begin_write_txn("transport_boot_reconcile").await?;
+    let tx = transport
+        .begin_write_txn("transport_boot_reconcile")
+        .await?;
     let res = async {
         let cleared_live = tx.execute("DELETE FROM live_sessions", ()).await?
             + tx.execute("DELETE FROM sessions", ()).await?;
@@ -799,10 +894,7 @@ async fn reconcile_transport_on_boot(
         let mut dropped_orphan_in_flight = 0u64;
         for id in orphan_ids {
             dropped_orphan_in_flight += tx
-                .execute(
-                    "DELETE FROM in_flight WHERE in_flight_id = ?1",
-                    params![id],
-                )
+                .execute("DELETE FROM in_flight WHERE in_flight_id = ?1", params![id])
                 .await?;
         }
 
@@ -863,7 +955,10 @@ pub async fn reconcile_upgrade_binding_parity(
 
     let conn = store.identity_conn();
     let mut done_rows = conn
-        .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+        .query(
+            "SELECT value FROM daemon_state WHERE key = ?1",
+            [MARKER_KEY],
+        )
         .await
         .map_err(store_error)?;
     if done_rows.next().await.map_err(store_error)?.is_some() {
@@ -890,7 +985,10 @@ pub async fn reconcile_upgrade_binding_parity(
         .await?;
     let outcome: Result<(), NexusError> = async {
         let mut recheck = tx
-            .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+            .query(
+                "SELECT value FROM daemon_state WHERE key = ?1",
+                [MARKER_KEY],
+            )
             .await?;
         if recheck.next().await.map_err(store_error)?.is_some() {
             return Ok(());

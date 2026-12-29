@@ -43,6 +43,43 @@ impl DaemonSingleton {
             _lock_file: lock_file,
         })
     }
+
+    /// Probe whether another live daemon currently holds `daemon.lock` in `state_dir`.
+    /// Read-only: never creates, truncates, or removes the lock file.
+    pub fn is_lock_held(state_dir: &Path) -> bool {
+        let lock_path = state_dir.join("daemon.lock");
+        is_lock_file_held(&lock_path)
+    }
+}
+
+#[cfg(unix)]
+fn is_lock_file_held(lock_path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    const LOCK_UN: i32 = 8;
+
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    let file = match OpenOptions::new().read(true).open(lock_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+        false
+    } else {
+        lock_would_block(&io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn is_lock_file_held(lock_path: &Path) -> bool {
+    matches!(read_pid(lock_path), Ok(Some(pid)) if process_alive(pid))
 }
 
 impl Drop for DaemonSingleton {

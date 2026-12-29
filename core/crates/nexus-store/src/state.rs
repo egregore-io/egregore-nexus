@@ -300,7 +300,8 @@ pub enum StoreOpenProfile {
 /// anonymous memory. An explicit `NEXUS_STREAM_DB_PATH` opts nonstandard deployments into a named
 /// cross-process stream file.
 pub struct Store {
-    pub(crate) delivery_policy: Arc<std::sync::RwLock<crate::delivery_retention::DeliveryRetention>>,
+    pub(crate) delivery_policy:
+        Arc<std::sync::RwLock<crate::delivery_retention::DeliveryRetention>>,
     /// The live libSQL connection. Public so repos (and the migration test) can issue queries.
     pub conn: StoreConnection,
     /// Canonical path to the file-backed SQLite database when opened on disk (`None` for `:memory:`).
@@ -402,6 +403,70 @@ impl Store {
         Self::open_with_profile(location, stream_db_path, StoreOpenProfile::Default).await
     }
 
+    /// Open a store strictly read-only (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only=ON`).
+    /// Never creates files, runs migrations, sets `journal_mode=WAL`, or modifies either authority.
+    pub async fn open_read_only(location: &str) -> Result<Store, NexusError> {
+        let parsed = StoreLocation::parse(location);
+        if let StoreLocation::RemoteUrl(url) = &parsed {
+            return Err(NexusError::Invalid(format!(
+                "remote store URL '{url}' is no longer supported; Nexus uses a daemon-owned embedded store"
+            )));
+        }
+        let db_path = match &parsed {
+            StoreLocation::LocalPath(path) => Some(PathBuf::from(path)),
+            StoreLocation::Memory => None,
+            StoreLocation::RemoteUrl(_) => unreachable!("remote URLs rejected above"),
+        };
+        let db = match &parsed {
+            StoreLocation::Memory => Builder::new_local(":memory:")
+                .build()
+                .await
+                .map_err(store_err)?,
+            StoreLocation::LocalPath(path) => Builder::new_local(path)
+                .flags(libsql::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .build()
+                .await
+                .map_err(store_err)?,
+            StoreLocation::RemoteUrl(_) => unreachable!("remote URLs rejected above"),
+        };
+        let db = Arc::new(db);
+        let conn = db.connect().map_err(store_err)?;
+
+        let mut pragmas = vec![
+            "PRAGMA query_only=ON",
+            "PRAGMA temp_store=MEMORY",
+            "PRAGMA trusted_schema=OFF",
+        ];
+        if let StoreLocation::LocalPath(_) = parsed {
+            pragmas.push("PRAGMA busy_timeout=1000");
+        }
+        for pragma in pragmas {
+            let mut rows = conn.query(pragma, ()).await.map_err(store_err)?;
+            while rows.next().await.map_err(store_err)?.is_some() {}
+        }
+
+        Ok(Store {
+            conn: StoreConnection::new(conn),
+            delivery_policy: Default::default(),
+            db_path,
+            identity_authority: None,
+            stream_db_path: None,
+            events: StoreEventBus::new(),
+            write_lock: Arc::new(Mutex::new(())),
+            core_writers_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            history_drain_lock: Arc::new(Mutex::new(())),
+            presence_transition_lock: Arc::new(Mutex::new(())),
+            child_lane_gate: Arc::new(Mutex::new(())),
+            child_stream_bounds: Arc::new(std::sync::OnceLock::new()),
+            stream_events_tracker: Arc::new(Mutex::new(
+                crate::repos::stream_events::StreamEventsTracker::default(),
+            )),
+            schema_guards: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+            step_store_writes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            _db: db,
+        })
+    }
+
     /// Open a store with an explicit WAL/memory profile (`Persistent` for `nexus.db`,
     /// `Transport` for `transport.db`).
     pub(crate) async fn open_with_profile(
@@ -460,8 +525,7 @@ impl Store {
                 }
                 StoreOpenProfile::Transport => {
                     let cache_kib = env_positive_i64("NEXUS_TRANSPORT_DB_CACHE_KIB", 32_768);
-                    let mmap_bytes =
-                        env_positive_i64("NEXUS_TRANSPORT_DB_MMAP_BYTES", 134_217_728);
+                    let mmap_bytes = env_positive_i64("NEXUS_TRANSPORT_DB_MMAP_BYTES", 134_217_728);
                     pragmas.push(format!("PRAGMA cache_size=-{cache_kib}"));
                     #[cfg(target_pointer_width = "64")]
                     pragmas.push(format!("PRAGMA mmap_size={mmap_bytes}"));

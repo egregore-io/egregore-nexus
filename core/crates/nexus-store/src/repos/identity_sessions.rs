@@ -106,6 +106,45 @@ impl<'a> IdentitySessions<'a> {
         }))
     }
 
+    /// Find the newest resurrection capsule matching a caller-presented client key (hashed or
+    /// legacy plaintext form). Never returns a disabled or superseded capsule without caller checks.
+    pub async fn find_by_client_key(
+        &self,
+        client_key: &str,
+    ) -> Result<Option<IdentitySessionRow>, NexusError> {
+        let (hashed, legacy) = crate::client_key::lookup_forms(client_key);
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT runtime_id, agent_id, project, harness, mode, backend, cwd,
+                        native_resume_key, client_key, updated_at
+                 FROM identity_sessions
+                 WHERE client_key = ?1 OR client_key = ?2
+                 ORDER BY updated_at DESC, runtime_id
+                 LIMIT 1",
+                params![hashed, legacy],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        crate::client_key::remember(client_key);
+        Ok(Some(IdentitySessionRow {
+            runtime_id: row.get(0).map_err(store_err)?,
+            agent_id: row.get(1).map_err(store_err)?,
+            project: row.get(2).map_err(store_err)?,
+            harness: row.get(3).map_err(store_err)?,
+            mode: row.get(4).map_err(store_err)?,
+            backend: row.get(5).map_err(store_err)?,
+            cwd: row.get(6).map_err(store_err)?,
+            native_resume_key: row.get(7).map_err(store_err)?,
+            client_key: row.get(8).map_err(store_err)?,
+            updated_at: row.get(9).map_err(store_err)?,
+        }))
+    }
+
     /// List every daemon-owned resurrection capsule, newest first.
     ///
     /// These rows are not live presence. Callers rebuild a boot-scoped session directory from
