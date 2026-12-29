@@ -354,7 +354,7 @@ if (args[0] === 'acp') {
 } else {
   // `opencode attach ...` or default headed viewer
   record('attach_start', { argv: args });
-  process.stdout.write('[standin-opencode-headed] attached\r\n> ');
+  process.stdout.write(`[standin-opencode-headed pid=${process.pid}] attached\r\n> `);
   let lineBuf = '';
   const timer = setInterval(() => {}, 30_000);
   const shutdown = () => {

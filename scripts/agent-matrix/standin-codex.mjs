@@ -660,7 +660,7 @@ function runAppServer() {
 
 function runViewer() {
   record('viewer_start', { argv: args });
-  process.stdout.write('[standin-codex-headed] attached\r\n> ');
+  process.stdout.write(`[standin-codex-headed pid=${process.pid}] attached\r\n> `);
   let lineBuf = '';
   const timer = setInterval(() => {}, 30_000);
   const shutdown = () => {
