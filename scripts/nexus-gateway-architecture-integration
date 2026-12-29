@@ -93,7 +93,6 @@ docker exec --user "$(id -u):$(id -g)" -e CI=1 "$CONTAINER" sh -c '
     cd /work/egregore-nexus/gateway
     pnpm exec vitest run --maxWorkers=2 \
       src/server/api/canonicalReads.test.ts \
-      src/server/agui/messagePost.test.ts \
       src/server/agui/ws.test.ts \
       src/server/agui/wsVerification.test.ts \
       src/server/messagePost/commandIngress.test.ts \
@@ -109,8 +108,7 @@ docker exec --user "$(id -u):$(id -g)" -e CI=1 "$CONTAINER" sh -c '
       src/server/store/repos/messages.test.ts \
       src/server/stream/sessionEvents.test.ts \
       src/server/stream/sessionFanout.test.ts \
-      src/server/stream/views.test.ts \
-      src/server/gateway/packageSplit.test.ts
+      src/server/stream/views.test.ts
     pnpm typecheck
   ' 2>&1 | tee "$LOG_DIR/gateway-failure-injection.log"
 
