@@ -1,0 +1,1506 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RELEASE_ID="${NEXUS_RELEASE_ID:-__RELEASE_ID__}"
+ROLLBACK_ID="${NEXUS_ROLLBACK_ID:-__ROLLBACK_ID__}"
+SOURCE_COMMIT="${NEXUS_SOURCE_COMMIT:-__SOURCE_COMMIT__}"
+GATEWAY_COMMIT="${NEXUS_GATEWAY_COMMIT:-__GATEWAY_COMMIT__}"
+SOURCE_TREE="${NEXUS_SOURCE_TREE:-__SOURCE_TREE__}"
+PROXY_COMMIT="${NEXUS_PROXY_COMMIT:-bundled}"
+BRIDGE_COMMIT="${NEXUS_BRIDGE_COMMIT:-bundled}"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+NEXUS_VERSION="${NEXUS_TARGET_VERSION:-__NEXUS_VERSION__}"
+GATEWAY_PLUGIN_VERSION="${NEXUS_GATEWAY_PLUGIN_VERSION:-__GATEWAY_PLUGIN_VERSION__}"
+EXPECTED_GW_TABLE="${NEXUS_EXPECTED_GW_TABLE:-__EXPECTED_GW_TABLE__}"
+STAGED_RUNTIME="${NEXUS_STAGED_RUNTIME:-${SCRIPT_DIR}/stage-${NEXUS_VERSION}-__SHORT_SHA__}"
+STATE_ROOT="${NEXUS_STATE_ROOT:-${HOME}/.local/state/nexus}"
+NEXUS_HOME_DIR="${NEXUS_HOME:-${HOME}/.nexus}"
+RELEASE_DIR="${STATE_ROOT}/${RELEASE_ID}"
+ROLLBACK_DIR="${STATE_ROOT}/${ROLLBACK_ID}"
+CURRENT_LINK="${STATE_ROOT}/current"
+LOCK_FILE="${STATE_ROOT}/operator.lock"
+LOG_FILE="${RELEASE_DIR}/installer.log"
+HEALTH_URL="${NEXUS_GATEWAY_HEALTH_URL:-http://127.0.0.1:4100/api/v1/health}"
+CAPABILITIES_URL="${NEXUS_GATEWAY_CAPABILITIES_URL:-http://127.0.0.1:4100/api/v1/capabilities}"
+WAIT_TIMEOUT_SECS="${NEXUS_WAIT_TIMEOUT_SECS:-180}"
+PROGRESS_INTERVAL_SECS="${NEXUS_PROGRESS_INTERVAL_SECS:-10}"
+
+LAST_FAIL_CHECK=""
+LAST_FAIL_DETAIL=""
+DAEMON_BOOT_ID=""
+MCP_HUB_WAS_ACTIVE=0
+
+MODE=""
+ASSUME_YES=0
+for arg in "$@"; do
+  case "${arg}" in
+    --install|--rollback|--status|--dry-run|-h|--help)
+      if [[ -n "${MODE}" ]]; then
+        echo "ERROR: specify only one action flag" >&2
+        exit 2
+      fi
+      MODE="${arg}"
+      ;;
+    --yes)
+      ASSUME_YES=1
+      ;;
+    *)
+      echo "ERROR: unknown argument: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
+MODE="${MODE:---help}"
+
+usage() {
+  cat <<EOF
+Usage: $(basename -- "$0") [--dry-run | --install [--yes] | --rollback [--yes] | --status]
+
+Nexus ${NEXUS_VERSION} (${RELEASE_ID}, core @ ${SOURCE_COMMIT:0:12}, gateway @ ${GATEWAY_COMMIT:0:12}, bridge @ ${BRIDGE_COMMIT:0:12}, proxy @ ${PROXY_COMMIT:0:12}):
+  - Direct local Core + Lens bridge surfaces (agents roster, PACT + SQLite session history, signed sending & lifecycle, channels/threads/unread, jobs, daemon status & RAM settings, accounts & sign-in)
+  - Includes joined nexus-lens 0.2.2 bridge plugin, updated pact-recorder and identities plugins, with rollback to ${ROLLBACK_ID}
+
+Safety:
+  - Keeps ${ROLLBACK_ID} untouched in ${ROLLBACK_DIR}.
+  - Warns and asks for confirmation before stopping nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service.
+  - Copies nexus.db, transport.db, gateway.db (with -wal/-shm), accounts/registry.sqlite3, and plugins/registry.json
+    into ${RELEASE_DIR}/pre-switch-backup-<UTC>/ after services stop and before switching (last-resort insurance;
+    existing backups are preserved; never auto-restored by --rollback).
+  - Waits up to ${WAIT_TIMEOUT_SECS}s for the new daemon's own IPC socket to answer a real call and Gateway health
+    to reach status=ok (never accepting migrating), printing progress every ${PROGRESS_INTERVAL_SECS}s.
+  - Upgrades bundled proxy plugin and verifies plugins, accounts, agents, and capabilities within the same budget;
+    proxy upgrade failure fails the install and triggers automatic rollback.
+EOF
+}
+
+sanitize_detail() {
+  python3 -c '
+import re, sys
+raw = " ".join(sys.argv[1].split())
+raw = re.sub(r"\bnx_(?:op|sys|ck|plg)_[A-Za-z0-9._-]+\b", "<redacted>", raw)
+raw = re.sub(r"(?i)\b(bearer|token|api[_-]?key|authorization)\s*[:=]\s*[^\s,\"\x27}]+", r"\1=<redacted>", raw)
+raw = re.sub(r"(?i)\"(token|access_token|refresh_token|api_key|apiKey|clientKey|secret)\"\s*:\s*\"[^\"]*\"", r"\"\1\":\"<redacted>\"", raw)
+raw = re.sub(r"\bsk-[A-Za-z0-9._-]{8,}\b", "<redacted>", raw)
+if len(raw) > 240:
+    raw = raw[:237] + "..."
+print(raw)
+' "${1:-}"
+}
+
+log_step() {
+  local step="$1"
+  local rc="${2:-0}"
+  local detail="${3:-}"
+  local ts
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local line="${ts} mode=${MODE} step=${step} rc=${rc}"
+  if [[ -n "${detail}" ]]; then
+    local safe_detail
+    safe_detail="$(sanitize_detail "${detail}")"
+    line="${line} detail=\"${safe_detail}\""
+  fi
+  echo "${line}"
+  if [[ -d "$(dirname -- "${LOG_FILE}")" ]]; then
+    echo "${line}" >> "${LOG_FILE}"
+  fi
+}
+
+set_last_failure() {
+  LAST_FAIL_CHECK="$1"
+  LAST_FAIL_DETAIL="$(sanitize_detail "${2:-unknown}")"
+}
+
+report_last_failure() {
+  local context="$1"
+  local chk="${LAST_FAIL_CHECK:-unknown}"
+  local det="${LAST_FAIL_DETAIL:-no details captured}"
+  echo "ERROR (${context}): check '${chk}' failed — last answer: ${det}" >&2
+  log_step "${context}_failed:check=${chk}" 1 "${det}"
+}
+
+confirm_warning() {
+  local action_desc="$1"
+  cat <<EOF
+
+WARNING — about to ${action_desc}:
+  - nexus-gateway.service, nexus-daemon.service, and (if active) nexus-mcp-hub.service will be stopped and restarted.
+  - Running agent turns may be interrupted briefly; headed mux sessions are adopted or resumable.
+  - Existing ${ROLLBACK_ID} at ${ROLLBACK_DIR} is kept untouched in place.
+  - Existing ${NEXUS_HOME_DIR}/nexus.db and accounts registry are preserved in place (bundled plugins including lens, pact-recorder, and identities are updated, and restored on --rollback).
+  - On --install, after services stop and before switching, a last-resort backup of nexus.db, transport.db,
+    gateway.db (+ -wal/-shm), accounts/registry.sqlite3, and plugins/registry.json is saved under ${RELEASE_DIR}/
+    (any existing backups under ${RELEASE_DIR}/ are preserved untouched).
+EOF
+  if [[ "${ASSUME_YES}" == "1" ]]; then
+    echo "Proceeding (--yes passed)."
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    echo "ERROR: non-interactive stdin without --yes; refusing to restart services." >&2
+    exit 1
+  fi
+  local reply=""
+  read -r -p "Type 'yes' to continue: " reply
+  if [[ "${reply}" != "yes" ]]; then
+    echo "Aborted by operator; nothing was changed."
+    exit 1
+  fi
+}
+
+# Read ActiveState, SubState, MainPID for a systemd user service.
+read_service_state() {
+  local svc="$1"
+  local active="" sub="" pid="0"
+  local line=""
+  while IFS= read -r line; do
+    case "${line}" in
+      ActiveState=*) active="${line#ActiveState=}" ;;
+      SubState=*)    sub="${line#SubState=}" ;;
+      MainPID=*)     pid="${line#MainPID=}" ;;
+    esac
+  done < <(systemctl --user show -p ActiveState -p SubState -p MainPID "${svc}" 2>/dev/null || true)
+  printf '%s\t%s\t%s\n' "${active:-unknown}" "${sub:-unknown}" "${pid:-0}"
+}
+
+# Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and execute a real IPC call.
+# On success prints daemonBootId to stdout and exits 0; on failure prints sanitized reason to stdout and exits 1.
+probe_daemon_ipc_once() {
+  local expected_pid="$1"
+  python3 - "${NEXUS_HOME_DIR}" "${expected_pid}" <<'PY'
+import json, os, socket, struct, sys, time
+
+nexus_home = sys.argv[1]
+expected_pid = int(sys.argv[2])
+ep_path = os.path.join(nexus_home, "daemon-ipc-endpoint.json")
+if not os.path.isfile(ep_path):
+    print("waiting for daemon-ipc-endpoint.json")
+    sys.exit(1)
+try:
+    with open(ep_path, "r", encoding="utf-8") as f:
+        ep = json.load(f)
+except Exception as exc:
+    print(f"unreadable daemon-ipc-endpoint.json: {type(exc).__name__}")
+    sys.exit(1)
+
+sock_path = ep.get("path") or ep.get("socketPath")
+tok = ep.get("token") or ""
+boot_id = ep.get("daemonBootId") or ""
+if not sock_path or not tok:
+    print("daemon-ipc-endpoint.json missing socket path or token")
+    sys.exit(1)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.5)
+try:
+    s.connect(sock_path)
+    # Verify kernel SO_PEERCRED PID matches the new systemd daemon MainPID (Linux SO_PEERCRED = 17).
+    if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
+        ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", ucred)
+        if peer_pid != expected_pid:
+            print(f"IPC socket belongs to pid {peer_pid}, expected new daemon pid {expected_pid}")
+            sys.exit(1)
+
+    req = json.dumps({
+        "version": 1,
+        "token": tok,
+        "requestId": f"install_ready_{int(time.time()*1000)}",
+        "caller": {
+            "name": "operator", "project": "default", "sessionId": "local-operator",
+            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
+        },
+        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
+    }).encode("utf-8")
+    s.sendall(len(req).to_bytes(4, "big") + req)
+    buf = b""
+    while len(buf) < 4:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    if len(buf) < 4:
+        print("IPC closed before response header")
+        sys.exit(1)
+    n = int.from_bytes(buf[:4], "big")
+    if n <= 0 or n > 4 * 1024 * 1024:
+        print(f"IPC invalid response length {n}")
+        sys.exit(1)
+    while len(buf) < 4 + n:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    if len(buf) < 4 + n:
+        print("IPC truncated response body")
+        sys.exit(1)
+    resp = json.loads(buf[4:4+n].decode("utf-8"))
+    if resp.get("error"):
+        err = resp["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        print(f"IPC returned error: {msg}")
+        sys.exit(1)
+    res = resp.get("result")
+    if not isinstance(res, dict) or not res.get("token"):
+        print("IPC returned empty local.operator.token result")
+        sys.exit(1)
+    print(boot_id)
+    sys.exit(0)
+except Exception as exc:
+    print(f"IPC connect/query failed: {type(exc).__name__}: {exc}")
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+# Probe Gateway health once. Requires status=="ok" (never migrating) and healthy projection.
+# Exits 0 on healthy, 1 otherwise (printing sanitized reason to stdout).
+probe_gateway_health_once() {
+  local expected_boot_id="${1:-}"
+  python3 - "${HEALTH_URL}" "${expected_boot_id}" <<'PY'
+import json, sys, urllib.error, urllib.request
+
+url = sys.argv[1]
+expected_boot = sys.argv[2]
+try:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        code = resp.status
+        body = resp.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as exc:
+    print(f"HTTP {exc.code} from /api/v1/health")
+    sys.exit(1)
+except Exception as exc:
+    print(f"/api/v1/health unreachable: {type(exc).__name__}: {exc}")
+    sys.exit(1)
+
+if code != 200:
+    print(f"HTTP {code} from /api/v1/health")
+    sys.exit(1)
+
+try:
+    d = json.loads(body)
+except Exception:
+    print(f"non-JSON /api/v1/health body: {body[:120]}")
+    sys.exit(1)
+
+status = d.get("status")
+if status != "ok":
+    print(f"/api/v1/health status={status!r} (waiting for 'ok')")
+    sys.exit(1)
+
+proj = d.get("projection")
+if isinstance(proj, dict):
+    pstatus = proj.get("status")
+    if pstatus is not None and pstatus != "ok":
+        print(f"/api/v1/health projection.status={pstatus!r} (waiting for 'ok')")
+        sys.exit(1)
+    pepoch = proj.get("daemonEpoch")
+    if expected_boot and pepoch and pepoch != expected_boot:
+        print(f"/api/v1/health projection.daemonEpoch={pepoch} != daemonBootId={expected_boot}")
+        sys.exit(1)
+
+print("ok")
+sys.exit(0)
+PY
+}
+
+wait_daemon_ready() {
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local expected_dir
+  expected_dir="$(readlink -f -- "${STATE_ROOT}/${target_label}")"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+  DAEMON_BOOT_ID=""
+
+  while true; do
+    local active sub dpid
+    IFS=$'\t' read -r active sub dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${active}" == "failed" || "${sub}" == "failed" ]]; then
+      set_last_failure "daemon_service" "nexus-daemon.service failed (ActiveState=${active} SubState=${sub} MainPID=${dpid})"
+      return 1
+    fi
+
+    local reason=""
+    if [[ "${active}" != "active" ]]; then
+      reason="nexus-daemon.service state=${active}/${sub}"
+    elif ! [[ "${dpid}" =~ ^[1-9][0-9]*$ ]]; then
+      reason="nexus-daemon.service active without valid MainPID (${dpid})"
+    else
+      local exe_ok=1
+      if [[ -r "/proc/${dpid}/exe" ]]; then
+        local dexe
+        dexe="$(readlink -f -- "/proc/${dpid}/exe" || true)"
+        if [[ "${dexe}" != "${expected_dir}/runtime/bin/nexus" ]]; then
+          exe_ok=0
+          reason="daemon pid ${dpid} exe='${dexe}', expected '${expected_dir}/runtime/bin/nexus'"
+        fi
+      fi
+      if [[ "${exe_ok}" == "1" ]]; then
+        local probe_out=""
+        if probe_out="$(probe_daemon_ipc_once "${dpid}")"; then
+          DAEMON_BOOT_ID="${probe_out}"
+          return 0
+        fi
+        reason="${probe_out}"
+      fi
+    fi
+
+    set_last_failure "daemon_ready" "${reason}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): daemon_ready — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 1
+  done
+}
+
+wait_gateway_health() {
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local expected_dir
+  expected_dir="$(readlink -f -- "${STATE_ROOT}/${target_label}")"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local active sub gpid
+    IFS=$'\t' read -r active sub gpid < <(read_service_state nexus-gateway.service)
+    if [[ "${active}" == "failed" || "${sub}" == "failed" ]]; then
+      set_last_failure "gateway_service" "nexus-gateway.service failed (ActiveState=${active} SubState=${sub} MainPID=${gpid})"
+      return 1
+    fi
+
+    # Also fail early if daemon crashed while waiting for Gateway.
+    local dactive dsub dpid
+    IFS=$'\t' read -r dactive dsub dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "daemon_service" "nexus-daemon.service failed while waiting for gateway (ActiveState=${dactive} SubState=${dsub})"
+      return 1
+    fi
+
+    local reason=""
+    if [[ "${active}" != "active" ]]; then
+      reason="nexus-gateway.service state=${active}/${sub}"
+    elif ! [[ "${gpid}" =~ ^[1-9][0-9]*$ ]]; then
+      reason="nexus-gateway.service active without valid MainPID (${gpid})"
+    else
+      local cmd_ok=1
+      if [[ -r "/proc/${gpid}/cmdline" ]]; then
+        local gcmd
+        gcmd="$(tr '\0' ' ' < "/proc/${gpid}/cmdline" || true)"
+        if [[ "${gcmd}" != *"${expected_dir}"* && "${gcmd}" != *"${CURRENT_LINK}"* ]]; then
+          cmd_ok=0
+          reason="gateway pid ${gpid} cmdline does not reference '${expected_dir}' or '${CURRENT_LINK}'"
+        fi
+      fi
+      if [[ "${cmd_ok}" == "1" ]]; then
+        local h_out=""
+        if h_out="$(probe_gateway_health_once "${DAEMON_BOOT_ID}")"; then
+          return 0
+        fi
+        reason="${h_out}"
+      fi
+    fi
+
+    set_last_failure "gateway_health" "${reason}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): gateway_health — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 1
+  done
+}
+
+upgrade_proxy_plugin_with_retry() {
+  local plugin_src="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local step_name="$4"
+  if [[ ! -d "${NEXUS_HOME_DIR}/plugins/proxy" || ! -d "${plugin_src}" ]]; then
+    return 0
+  fi
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "${step_name}" "nexus-daemon.service failed before proxy plugin upgrade"
+      return 1
+    fi
+
+    local out=""
+    if out="$("${nexus_bin}" plugins upgrade proxy "${plugin_src}" --yes --json 2>&1)"; then
+      log_step "${step_name}" 0
+      return 0
+    fi
+    set_last_failure "${step_name}" "${out}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${step_name} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+snapshot_pre_switch_lens_plugin() {
+  local backup_dir="${RELEASE_DIR}/pre-switch-lens-plugin"
+  local absent_marker="${RELEASE_DIR}/pre-switch-lens-absent"
+  if [[ ! -d "${backup_dir}" && ! -f "${absent_marker}" ]]; then
+    if [[ -f "${NEXUS_HOME_DIR}/plugins/lens/nexus-plugin.json" ]]; then
+      mkdir -p "${backup_dir}"
+      cp -a "${NEXUS_HOME_DIR}/plugins/lens/." "${backup_dir}/"
+      chmod -R u+rwX,go-rwx "${backup_dir}"
+    else
+      printf '1
+' > "${absent_marker}"
+      chmod 600 "${absent_marker}"
+    fi
+  fi
+  local pact_absent="${RELEASE_DIR}/pre-switch-pact-absent"
+  local pact_present="${RELEASE_DIR}/pre-switch-pact-present"
+  if [[ ! -f "${pact_absent}" && ! -f "${pact_present}" ]]; then
+    local pact_in_registry=0
+    if [[ -f "${NEXUS_HOME_DIR}/plugins/registry.json" ]] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if "pact" in (d.get("plugins") or {}) else 1)' "${NEXUS_HOME_DIR}/plugins/registry.json" 2>/dev/null; then
+      pact_in_registry=1
+    fi
+    if [[ -f "${NEXUS_HOME_DIR}/plugins/pact/nexus-plugin.json" || "${pact_in_registry}" == "1" ]]; then
+      printf '1
+' > "${pact_present}"
+      chmod 600 "${pact_present}"
+    else
+      printf '1
+' > "${pact_absent}"
+      chmod 600 "${pact_absent}"
+    fi
+  fi
+}
+
+plugin_present_in_home() {
+  local pid="$1"
+  if [[ -d "${NEXUS_HOME_DIR}/plugins/${pid}" ]]; then
+    return 0
+  fi
+  if [[ -f "${NEXUS_HOME_DIR}/plugins/registry.json" ]] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[2])); sys.exit(0 if sys.argv[1] in (d.get("plugins") or {}) else 1)' "${pid}" "${NEXUS_HOME_DIR}/plugins/registry.json" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+upgrade_bundled_plugin_with_retry() {
+  local plugin_id="$1"
+  local plugin_src="$2"
+  local deadline="$3"
+  local start_s="$4"
+  local step_name="$5"
+  local is_rollback="${6:-0}"
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  local remove_on_rollback=0
+
+  if [[ "${is_rollback}" == "1" && "${plugin_id}" == "pact" && -f "${RELEASE_DIR}/pre-switch-pact-absent" ]]; then
+    if plugin_present_in_home "pact"; then
+      remove_on_rollback=1
+    else
+      return 0
+    fi
+  elif ! plugin_present_in_home "${plugin_id}" || [[ ! -d "${plugin_src}" ]]; then
+    return 0
+  fi
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "${step_name}" "nexus-daemon.service failed before ${plugin_id} plugin upgrade"
+      return 1
+    fi
+
+    local out=""
+    if [[ "${remove_on_rollback}" == "1" ]]; then
+      if out="$("${nexus_bin}" plugins remove "${plugin_id}" --yes --json 2>&1)"; then
+        log_step "${step_name}" 0
+        return 0
+      fi
+    elif out="$("${nexus_bin}" plugins upgrade "${plugin_id}" "${plugin_src}" --yes --json 2>&1)"; then
+      log_step "${step_name}" 0
+      return 0
+    fi
+    set_last_failure "${step_name}" "${out}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${step_name} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+upgrade_lens_plugin_with_retry() {
+  local plugin_src="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local step_name="$4"
+  local is_rollback="${5:-0}"
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  local backup_dir="${RELEASE_DIR}/pre-switch-lens-plugin"
+  local absent_marker="${RELEASE_DIR}/pre-switch-lens-absent"
+  local remove_on_rollback=0
+
+  if [[ "${is_rollback}" == "1" ]]; then
+    if [[ ! -d "${plugin_src}" ]]; then
+      if [[ -f "${backup_dir}/nexus-plugin.json" ]]; then
+        plugin_src="${backup_dir}"
+      elif [[ -f "${absent_marker}" || ! -d "${backup_dir}" ]]; then
+        if plugin_present_in_home "lens"; then
+          remove_on_rollback=1
+        else
+          return 0
+        fi
+      else
+        return 0
+      fi
+    fi
+  else
+    if [[ ! -d "${plugin_src}" ]]; then
+      return 0
+    fi
+  fi
+
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "${step_name}" "nexus-daemon.service failed before lens plugin upgrade"
+      return 1
+    fi
+
+    local out=""
+    if [[ "${remove_on_rollback}" == "1" ]]; then
+      if out="$("${nexus_bin}" plugins remove lens --yes --json 2>&1)"; then
+        log_step "${step_name}" 0
+        return 0
+      fi
+    elif [[ -d "${NEXUS_HOME_DIR}/plugins/lens" ]]; then
+      if out="$("${nexus_bin}" plugins upgrade lens "${plugin_src}" --yes --json 2>&1)"; then
+        log_step "${step_name}" 0
+        return 0
+      fi
+    else
+      if out="$("${nexus_bin}" plugins add "${plugin_src}" --yes --json 2>&1)"; then
+        log_step "${step_name}" 0
+        return 0
+      fi
+    fi
+    set_last_failure "${step_name}" "${out}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${step_name} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+upgrade_accounts_plugin_with_retry() {
+  local plugin_src="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local step_name="$4"
+  if [[ ! -d "${NEXUS_HOME_DIR}/plugins/accounts" || ! -d "${plugin_src}" ]]; then
+    return 0
+  fi
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "${step_name}" "nexus-daemon.service failed before accounts plugin upgrade"
+      return 1
+    fi
+
+    local out=""
+    if out="$("${nexus_bin}" plugins upgrade accounts "${plugin_src}" --yes --json 2>&1)"; then
+      log_step "${step_name}" 0
+      return 0
+    fi
+    set_last_failure "${step_name}" "${out}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${step_name} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+# Probe live MCP Hub socket (if present) and prove its peer PID matches the running service MainPID.
+probe_mcp_hub_once() {
+  local expected_pid="$1"
+  local hub_sock="${NEXUS_HOME_DIR}/mcp-hub/hub.sock"
+  python3 - "${hub_sock}" "${expected_pid}" <<'PY'
+import os, socket, struct, sys
+
+sock_path = sys.argv[1]
+expected_pid = int(sys.argv[2])
+if not os.path.exists(sock_path):
+    print("waiting for mcp-hub/hub.sock")
+    sys.exit(1)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sock_path)
+    if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
+        ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", ucred)
+        if peer_pid != expected_pid:
+            print(f"hub.sock belongs to pid {peer_pid}, expected new mcp-hub pid {expected_pid}")
+            sys.exit(1)
+    print("ok")
+    sys.exit(0)
+except Exception as exc:
+    print(f"hub.sock connect failed: {type(exc).__name__}: {exc}")
+    sys.exit(1)
+finally:
+    s.close()
+PY
+}
+
+verify_mcp_hub_exe_matches() {
+  local hpid="$1"
+  local expected_dir="$2"
+  local expected_plugin_bin="${expected_dir}/runtime/plugins/mcp-hub/bin/nexus-mcp-hub"
+  local expected_top_bin="${expected_dir}/runtime/bin/nexus-mcp-hub"
+  if [[ ! -r "/proc/${hpid}/exe" ]]; then
+    echo "cannot read /proc/${hpid}/exe for mcp-hub pid ${hpid}"
+    return 1
+  fi
+  local raw_link
+  raw_link="$(readlink -- "/proc/${hpid}/exe" || true)"
+  if [[ "${raw_link}" == *" (deleted)" ]]; then
+    echo "mcp-hub pid ${hpid} is running a deleted binary (${raw_link})"
+    return 1
+  fi
+  local hexe
+  hexe="$(readlink -f -- "/proc/${hpid}/exe" || true)"
+  if [[ "${hexe}" != "${expected_plugin_bin}" && "${hexe}" != "${expected_top_bin}" ]]; then
+    echo "mcp-hub pid ${hpid} exe='${hexe}', expected '${expected_plugin_bin}' or '${expected_top_bin}'"
+    return 1
+  fi
+  local expected_sha actual_sha
+  expected_sha="$(sha256sum "${expected_plugin_bin}" | cut -d' ' -f1)"
+  actual_sha="$(sha256sum "${hexe}" | cut -d' ' -f1)"
+  if [[ "${actual_sha}" != "${expected_sha}" ]]; then
+    echo "mcp-hub pid ${hpid} exe sha256=${actual_sha} != staged ${expected_sha}"
+    return 1
+  fi
+  echo "${hexe}"
+  return 0
+}
+
+wait_mcp_hub_ready() {
+  if [[ "${MCP_HUB_WAS_ACTIVE}" != "1" ]]; then
+    return 0
+  fi
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local expected_dir
+  expected_dir="$(readlink -f -- "${STATE_ROOT}/${target_label}")"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local active sub hpid
+    IFS=$'\t' read -r active sub hpid < <(read_service_state nexus-mcp-hub.service)
+    if [[ "${active}" == "failed" || "${sub}" == "failed" ]]; then
+      set_last_failure "mcp_hub_service" "nexus-mcp-hub.service failed (ActiveState=${active} SubState=${sub} MainPID=${hpid})"
+      return 1
+    fi
+
+    local reason=""
+    if [[ "${active}" != "active" ]]; then
+      reason="nexus-mcp-hub.service state=${active}/${sub}"
+    elif ! [[ "${hpid}" =~ ^[1-9][0-9]*$ ]]; then
+      reason="nexus-mcp-hub.service active without valid MainPID (${hpid})"
+    else
+      local exe_out=""
+      if exe_out="$(verify_mcp_hub_exe_matches "${hpid}" "${expected_dir}")"; then
+        local sock_out=""
+        if sock_out="$(probe_mcp_hub_once "${hpid}")"; then
+          return 0
+        fi
+        reason="${sock_out}"
+      else
+        reason="${exe_out}"
+      fi
+    fi
+
+    set_last_failure "mcp_hub_ready" "${reason}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): mcp_hub_ready — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 1
+  done
+}
+
+upgrade_mcp_hub_plugin_with_retry() {
+  local plugin_src="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local step_name="$4"
+  if [[ ! -d "${NEXUS_HOME_DIR}/plugins/mcp-hub" || ! -d "${plugin_src}" ]]; then
+    return 0
+  fi
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "${step_name}" "nexus-daemon.service failed before mcp-hub plugin upgrade"
+      return 1
+    fi
+
+    local out=""
+    if out="$("${nexus_bin}" plugins upgrade mcp-hub "${plugin_src}" --yes --json 2>&1)"; then
+      log_step "${step_name}" 0
+      return 0
+    fi
+    set_last_failure "${step_name}" "${out}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${step_name} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+verify_staged_runtime() {
+  [[ -d "${STAGED_RUNTIME}" ]] || { echo "ERROR: missing staged runtime at ${STAGED_RUNTIME}" >&2; exit 1; }
+  [[ -f "${STAGED_RUNTIME}/SHA256SUMS" ]] || { echo "ERROR: missing SHA256SUMS" >&2; exit 1; }
+  [[ -x "${STAGED_RUNTIME}/bin/nexus" ]] || { echo "ERROR: missing executable bin/nexus" >&2; exit 1; }
+  [[ -x "${STAGED_RUNTIME}/bin/nexus-mcp-hub" ]] || { echo "ERROR: missing executable bin/nexus-mcp-hub" >&2; exit 1; }
+  [[ -x "${STAGED_RUNTIME}/plugins/mcp-hub/bin/nexus-mcp-hub" ]] || { echo "ERROR: missing executable plugins/mcp-hub/bin/nexus-mcp-hub" >&2; exit 1; }
+  [[ -x "${STAGED_RUNTIME}/plugins/pact-recorder/bin/nexus-pact-recorder" ]] || { echo "ERROR: missing executable nexus-pact-recorder" >&2; exit 1; }
+  [[ -f "${STAGED_RUNTIME}/plugins/proxy/src/model-http.mjs" ]] || { echo "ERROR: missing nexus-proxy plugin" >&2; exit 1; }
+  [[ -x "${STAGED_RUNTIME}/plugins/lens/bin/nexus-lens" ]] || { echo "ERROR: missing executable plugins/lens/bin/nexus-lens" >&2; exit 1; }
+  (cd "${STAGED_RUNTIME}" && sha256sum --check --strict --quiet SHA256SUMS)
+  python3 -I - "${STAGED_RUNTIME}" <<'VERIFY_MANIFESTS'
+import hashlib, json, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+for mpath in sorted((stage / "plugins").glob("*/nexus-plugin.json")):
+    pdir = mpath.parent
+    m = json.loads(mpath.read_text())
+    files_map = m.get("files") or {}
+    if not files_map:
+        print(f"ERROR: {mpath} has empty files map", file=sys.stderr)
+        sys.exit(1)
+    for rel, expected in files_map.items():
+        fpath = pdir / rel
+        if not fpath.is_file():
+            print(f"ERROR: {mpath} lists missing file {rel}", file=sys.stderr)
+            sys.exit(1)
+        actual = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if actual != expected:
+            print(f"ERROR: {mpath} checksum mismatch for {rel}: manifest={expected} actual={actual}", file=sys.stderr)
+            sys.exit(1)
+VERIFY_MANIFESTS
+  local ver
+  ver="$("${STAGED_RUNTIME}/bin/nexus" --version)"
+  [[ "${ver}" == "nexus ${NEXUS_VERSION}" ]] || { echo "ERROR: expected 'nexus ${NEXUS_VERSION}', got '${ver}'" >&2; exit 1; }
+  [[ -f "${STAGED_RUNTIME}/plugins/known-bundled-digests.json" ]] || { echo "ERROR: missing plugins/known-bundled-digests.json" >&2; exit 1; }
+  grep -q 'chosen_at' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" || { echo "ERROR: headless.mjs missing chosen_at migration" >&2; exit 1; }
+  grep -q '"version": "'"${GATEWAY_PLUGIN_VERSION}"'"' "${STAGED_RUNTIME}/gateway/nexus-plugin.json.template" || { echo "ERROR: gateway manifest template missing ${GATEWAY_PLUGIN_VERSION} version" >&2; exit 1; }
+  grep -q "${EXPECTED_GW_TABLE}" "${STAGED_RUNTIME}/gateway/nexus-plugin.json.template" || { echo "ERROR: gateway manifest template missing ${EXPECTED_GW_TABLE}" >&2; exit 1; }
+  grep -q 'liveTextPreview' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" \
+    || { echo "ERROR: headless.mjs missing liveTextPreview surface" >&2; exit 1; }
+  grep -q 'harnessModels' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" \
+    || { echo "ERROR: headless.mjs missing harnessModels surface" >&2; exit 1; }
+  grep -q 'accounts/opencode/keys' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" \
+    || { echo "ERROR: headless.mjs missing OpenCode BYOK key routes" >&2; exit 1; }
+  grep -q 'serverNoContextTakeover' "${STAGED_RUNTIME}/gateway/dist-gateway/headless.mjs" \
+    || { echo "ERROR: headless.mjs missing Lens permessage-deflate hotfix" >&2; exit 1; }
+  grep -q 'text_preview' "${STAGED_RUNTIME}/plugins/proxy/src/model-http.mjs" \
+    || { echo "ERROR: nexus-proxy missing live text preview tap" >&2; exit 1; }
+}
+
+verify_post_switch_once() {
+  local target_label="$1"
+  local expected_dir
+  expected_dir="$(readlink -f -- "${STATE_ROOT}/${target_label}")"
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+
+  local actual_cur
+  actual_cur="$(readlink -f -- "${CURRENT_LINK}")"
+  if [[ "${actual_cur}" != "${expected_dir}" ]]; then
+    set_last_failure "current_symlink" "current points to '${actual_cur}', expected '${expected_dir}'"
+    return 1
+  fi
+
+  local dactive dsub dpid
+  IFS=$'\t' read -r dactive dsub dpid < <(read_service_state nexus-daemon.service)
+  if [[ "${dactive}" != "active" ]] || ! [[ "${dpid}" =~ ^[1-9][0-9]*$ ]]; then
+    set_last_failure "daemon_service" "nexus-daemon.service ActiveState=${dactive} SubState=${dsub} MainPID=${dpid}"
+    return 1
+  fi
+  if [[ -r "/proc/${dpid}/exe" ]]; then
+    local dexe
+    dexe="$(readlink -f -- "/proc/${dpid}/exe" || true)"
+    if [[ "${dexe}" != "${actual_cur}/runtime/bin/nexus" ]]; then
+      set_last_failure "daemon_exe" "daemon pid ${dpid} exe='${dexe}', expected '${actual_cur}/runtime/bin/nexus'"
+      return 1
+    fi
+  fi
+  local ipc_out=""
+  if ! ipc_out="$(probe_daemon_ipc_once "${dpid}")"; then
+    set_last_failure "daemon_ipc" "${ipc_out}"
+    return 1
+  fi
+  DAEMON_BOOT_ID="${ipc_out}"
+
+  local gactive gsub gpid
+  IFS=$'\t' read -r gactive gsub gpid < <(read_service_state nexus-gateway.service)
+  if [[ "${gactive}" != "active" ]] || ! [[ "${gpid}" =~ ^[1-9][0-9]*$ ]]; then
+    set_last_failure "gateway_service" "nexus-gateway.service ActiveState=${gactive} SubState=${gsub} MainPID=${gpid}"
+    return 1
+  fi
+  if [[ -r "/proc/${gpid}/cmdline" ]]; then
+    local gcmd
+    gcmd="$(tr '\0' ' ' < "/proc/${gpid}/cmdline" || true)"
+    if [[ "${gcmd}" != *"${actual_cur}"* && "${gcmd}" != *"${CURRENT_LINK}"* ]]; then
+      set_last_failure "gateway_cmdline" "gateway pid ${gpid} cmdline does not reference '${actual_cur}' or '${CURRENT_LINK}'"
+      return 1
+    fi
+  fi
+  local health_out=""
+  if ! health_out="$(probe_gateway_health_once "${DAEMON_BOOT_ID}")"; then
+    set_last_failure "gateway_health" "${health_out}"
+    return 1
+  fi
+
+  local hub_summary="inactive"
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    local hactive hsub hpid
+    IFS=$'\t' read -r hactive hsub hpid < <(read_service_state nexus-mcp-hub.service)
+    if [[ "${hactive}" != "active" ]] || ! [[ "${hpid}" =~ ^[1-9][0-9]*$ ]]; then
+      set_last_failure "mcp_hub_service" "nexus-mcp-hub.service ActiveState=${hactive} SubState=${hsub} MainPID=${hpid}"
+      return 1
+    fi
+    local hexe_out=""
+    if ! hexe_out="$(verify_mcp_hub_exe_matches "${hpid}" "${actual_cur}")"; then
+      set_last_failure "mcp_hub_exe" "${hexe_out}"
+      return 1
+    fi
+    local hsock_out=""
+    if ! hsock_out="$(probe_mcp_hub_once "${hpid}")"; then
+      set_last_failure "mcp_hub_sock" "${hsock_out}"
+      return 1
+    fi
+    hub_summary="pid=${hpid} exe=${hexe_out}"
+  fi
+
+  local plugins_out=""
+  if ! plugins_out="$("${nexus_bin}" plugins list --json 2>&1)"; then
+    set_last_failure "plugins_list" "${plugins_out}"
+    return 1
+  fi
+
+  local agents_out=""
+  if ! agents_out="$("${nexus_bin}" agents list --json 2>&1)"; then
+    set_last_failure "agents_list" "${agents_out}"
+    return 1
+  fi
+
+  local acc_out=""
+  if ! acc_out="$("${nexus_bin}" accounts list --json 2>&1)"; then
+    set_last_failure "accounts_list" "${acc_out}"
+    return 1
+  fi
+
+  local cap_msg=""
+  if [[ "${target_label}" == "${RELEASE_ID}" ]]; then
+    # Authenticated local capabilities check (token read in-memory via daemon IPC, never in argv/logs)
+    if ! cap_msg="$(python3 - "${NEXUS_HOME_DIR}" "${CAPABILITIES_URL}" "${dpid}" <<'PY'
+import json, os, socket, struct, sys, time, urllib.error, urllib.request
+nexus_home, cap_url, expected_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
+try:
+    ep = json.loads(open(os.path.join(nexus_home, "daemon-ipc-endpoint.json")).read())
+    sock_path = ep.get("path") or ep.get("socketPath")
+    payload = json.dumps({
+        "version": 1,
+        "token": ep["token"],
+        "requestId": f"install_cap_{int(time.time()*1000)}",
+        "caller": {
+            "name": "operator", "project": "default", "sessionId": "local-operator",
+            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
+        },
+        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
+    }).encode("utf-8")
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5.0)
+    try:
+        s.connect(sock_path)
+        if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
+            ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            peer_pid, _, _ = struct.unpack("3i", ucred)
+            if peer_pid != expected_pid:
+                raise RuntimeError(f"IPC peer pid {peer_pid} != daemon pid {expected_pid}")
+        s.sendall(len(payload).to_bytes(4, "big") + payload)
+        buf = b""
+        while len(buf) < 4:
+            c = s.recv(4096)
+            if not c: break
+            buf += c
+        n = int.from_bytes(buf[:4], "big")
+        while len(buf) < 4 + n:
+            c = s.recv(4096)
+            if not c: break
+            buf += c
+        tok = json.loads(buf[4:4+n].decode("utf-8")).get("result", {}).get("token", "")
+    finally:
+        s.close()
+    if not tok:
+        raise RuntimeError("empty local operator token from daemon IPC")
+    req = urllib.request.Request(cap_url, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        cap = json.loads(resp.read().decode("utf-8"))
+    surfaces = cap.get("protocol", {}).get("surfaces", {})
+    if "harnessModels" not in surfaces or "liveTextPreview" not in surfaces:
+        raise RuntimeError(f"capabilities missing expected surfaces: {sorted(surfaces)}")
+    base_v1 = cap_url.rsplit("/capabilities", 1)[0]
+    for sub in ("/admin/settings/remote-access", "/devices"):
+        r2 = urllib.request.Request(base_v1 + sub, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
+        with urllib.request.urlopen(r2, timeout=5) as resp2:
+            if resp2.status != 200:
+                raise RuntimeError(f"{sub} returned HTTP {resp2.status}")
+    print("harnessModels + liveTextPreview + remote-access + devices verified (authenticated)")
+except urllib.error.HTTPError as exc:
+    print(f"HTTP {exc.code} from /api/v1/capabilities")
+    sys.exit(1)
+except Exception as exc:
+    print(f"{type(exc).__name__}: {exc}")
+    sys.exit(1)
+PY
+    )"; then
+      set_last_failure "gateway_capabilities" "${cap_msg}"
+      return 1
+    fi
+  fi
+
+  echo "--- Post-switch verification (${target_label}) ---"
+  echo "  binary:   $("${nexus_bin}" --version)"
+  echo "  health:   ok"
+  echo "  services: daemon(pid=${dpid}) + gateway(pid=${gpid}) + mcp-hub(${hub_summary}) verified on ${target_label}"
+  echo "  plugins:  $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d.get("plugins", d) if isinstance(d, dict) else d; print(", ".join(f"{p.get(\"id\")}={p.get(\"state\") or p.get(\"status\")}" for p in items if isinstance(p, dict)))' "${plugins_out}" 2>/dev/null || echo "ok")"
+  echo "  agents:   $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("agents") or d.get("members") or d.get("items") or []); print(f"{len(items)} agent(s)")' "${agents_out}" 2>/dev/null || echo "ok")"
+  echo "  accounts: $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("accounts") or d.get("items") or []); print(f"{len(items)} account(s)")' "${acc_out}" 2>/dev/null || echo "ok")"
+  if [[ -n "${cap_msg}" ]]; then
+    echo "  capabilities: ${cap_msg}"
+  fi
+  return 0
+}
+
+verify_post_switch_with_retry() {
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+
+  while true; do
+    if verify_post_switch_once "${target_label}"; then
+      return 0
+    fi
+    local dactive dsub _dpid gactive gsub _gpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    IFS=$'\t' read -r gactive gsub _gpid < <(read_service_state nexus-gateway.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" || "${gactive}" == "failed" || "${gsub}" == "failed" ]]; then
+      return 1
+    fi
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): ${LAST_FAIL_CHECK} — ${LAST_FAIL_DETAIL}"
+      last_progress=${SECONDS}
+    fi
+    sleep 2
+  done
+}
+
+wait_gateway_migration_ready() {
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
+  while true; do
+    local dactive dsub _dpid
+    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
+    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
+      set_last_failure "gateway_migration" "nexus-daemon.service failed while migrating gateway plugin"
+      return 1
+    fi
+    local res=""
+    res="$(python3 - "${NEXUS_HOME_DIR}" <<'PY'
+import json, socket, struct, sys
+from pathlib import Path
+
+ep_path = Path(sys.argv[1]) / "daemon-ipc-endpoint.json"
+if not ep_path.is_file():
+    print("WAIT|missing daemon-ipc-endpoint.json")
+    sys.exit(0)
+ep = json.loads(ep_path.read_text())
+req = json.dumps({
+    "version": 1,
+    "requestId": "install-gw-mig-probe",
+    "token": ep["token"],
+    "caller": {
+        "name": "operator",
+        "project": "default",
+        "sessionId": "local-operator",
+        "runtimeId": "local-operator",
+        "kind": "human",
+        "locality": "local",
+        "tier": "admin",
+    },
+    "call": {
+        "mode": "query",
+        "method": "plugin.db.capability_token",
+        "params": {"capability": "gateway.remote", "probe": True, "waitMs": 1000},
+    },
+}).encode()
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(ep["path"])
+        s.sendall(struct.pack("!I", len(req)) + req)
+        hdr = b""
+        while len(hdr) < 4:
+            chunk = s.recv(4 - len(hdr))
+            if not chunk:
+                raise EOFError("short header")
+            hdr += chunk
+        n = struct.unpack("!I", hdr)[0]
+        body = b""
+        while len(body) < n:
+            chunk = s.recv(n - len(body))
+            if not chunk:
+                raise EOFError("short body")
+            body += chunk
+    resp = json.loads(body)
+except Exception as exc:
+    print(f"WAIT|ipc error: {exc}")
+    sys.exit(0)
+
+if resp.get("error"):
+    msg = str(resp["error"].get("message", resp["error"]))
+    if "unknown" in msg.lower() or "invalid" in msg.lower() or "not found" in msg.lower():
+        print(f"SKIP|{msg}")
+    else:
+        print(f"WAIT|{msg}")
+    sys.exit(0)
+r = resp.get("result") or {}
+status = str(r.get("status", ""))
+if status == "ready" and r.get("migrationCompleted") is True:
+    print("READY|ok")
+elif status == "failed":
+    print(f"FAIL|{r.get('reason', 'gateway migration failed')}")
+elif "pluginToken" in r and not status:
+    # Older daemon (e.g. prior release rollback) ignores probe=true and returns a token directly.
+    print("SKIP|legacy daemon response")
+else:
+    print(f"WAIT|status={status or 'pending'} reason={r.get('reason', 'migrating')}")
+PY
+    )"
+    local state="${res%%|*}"
+    local detail="${res#*|}"
+    if [[ "${state}" == "READY" || "${state}" == "SKIP" ]]; then
+      log_step "gateway_migration_ready:${target_label}:${state}" 0
+      return 0
+    fi
+    if [[ "${state}" == "FAIL" ]]; then
+      set_last_failure "gateway_migration" "${detail}"
+      return 1
+    fi
+    set_last_failure "gateway_migration" "${detail}"
+    if (( SECONDS >= deadline )); then
+      return 1
+    fi
+    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
+      local elapsed=$((SECONDS - start_s))
+      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): gateway_migration — ${detail}"
+      last_progress=${SECONDS}
+    fi
+    sleep 1
+  done
+}
+
+start_and_wait_stack() {
+  local target_label="$1"
+  local deadline="$2"
+  local start_s="$3"
+
+  if ! systemctl --user start nexus-daemon.service; then
+    set_last_failure "daemon_start" "systemctl --user start nexus-daemon.service returned non-zero"
+    return 1
+  fi
+  wait_daemon_ready "${target_label}" "${deadline}" "${start_s}" || return 1
+
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    if ! systemctl --user start --no-block nexus-mcp-hub.service; then
+      set_last_failure "mcp_hub_start" "systemctl --user start --no-block nexus-mcp-hub.service returned non-zero"
+      return 1
+    fi
+    wait_mcp_hub_ready "${target_label}" "${deadline}" "${start_s}" || return 1
+  fi
+
+  wait_gateway_migration_ready "${target_label}" "${deadline}" "${start_s}" || return 1
+
+  if ! systemctl --user start --no-block nexus-gateway.service; then
+    set_last_failure "gateway_start" "systemctl --user start --no-block nexus-gateway.service returned non-zero"
+    return 1
+  fi
+  wait_gateway_health "${target_label}" "${deadline}" "${start_s}" || return 1
+  return 0
+}
+
+show_status() {
+  local cur="(unset)"
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    cur="$(readlink -f -- "${CURRENT_LINK}" || true)"
+  fi
+  echo "current:  ${cur}"
+  echo "target:   ${RELEASE_DIR}"
+  echo "rollback: ${ROLLBACK_DIR}"
+  echo "health:   ${HEALTH_URL}"
+  systemctl --user is-active nexus-daemon.service nexus-gateway.service nexus-mcp-hub.service 2>/dev/null || true
+}
+
+backup_pre_switch_state() {
+  local prefix="${1:-pre-switch-backup}"
+  local stamp
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  local bdir="${RELEASE_DIR}/${prefix}-${stamp}"
+  if [[ -e "${bdir}" ]]; then
+    bdir="${bdir}.$$"
+  fi
+  mkdir -p "${bdir}"
+  chmod 700 "${bdir}"
+
+  local copied=0
+  local rel=""
+  local dst_dir=""
+  for rel in \
+    "nexus.db" "nexus.db-wal" "nexus.db-shm" \
+    "transport.db" "transport.db-wal" "transport.db-shm" \
+    "gateway.db" "gateway.db-wal" "gateway.db-shm" \
+    "accounts/registry.sqlite3" "accounts/registry.sqlite3-wal" "accounts/registry.sqlite3-shm" \
+    "lens-bridge/lens.db" "lens-bridge/lens.db-wal" "lens-bridge/lens.db-shm" \
+    "plugins/registry.json"; do
+    if [[ -f "${NEXUS_HOME_DIR}/${rel}" ]]; then
+      dst_dir="$(dirname -- "${bdir}/${rel}")"
+      mkdir -p "${dst_dir}"
+      chmod 700 "${dst_dir}"
+      cp -p -- "${NEXUS_HOME_DIR}/${rel}" "${bdir}/${rel}"
+      chmod 600 "${bdir}/${rel}"
+      copied=$((copied + 1))
+    fi
+  done
+
+  if [[ -f "${NEXUS_HOME_DIR}/nexus.db" && ! -f "${bdir}/nexus.db" ]]; then
+    echo "ERROR: failed to back up ${NEXUS_HOME_DIR}/nexus.db" >&2
+    return 1
+  fi
+
+  if (( copied > 0 )); then
+    (cd "${bdir}" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+    chmod 600 "${bdir}/SHA256SUMS"
+  fi
+  echo "  pre-switch backup: ${bdir} (${copied} file(s); existing backups preserved; not auto-restored on --rollback)"
+  log_step "pre_switch_backup:files=${copied}:dir=$(basename -- "${bdir}")" 0
+}
+
+do_dry_run() {
+  verify_staged_runtime
+  [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
+  echo "DRY-RUN OK:"
+  echo "  staged:   ${STAGED_RUNTIME} (SHA256SUMS + nexus ${NEXUS_VERSION} + lens-bridge + gateway ${GATEWAY_PLUGIN_VERSION} + proxy + pact-recorder verified)"
+  echo "  install:  ${RELEASE_DIR}"
+  echo "  rollback: ${ROLLBACK_DIR} (preserved untouched)"
+  echo "  commit:   ${SOURCE_COMMIT} (tree ${SOURCE_TREE})"
+  echo "  proxy:    ${PROXY_COMMIT}"
+  echo "  timeout:  ${WAIT_TIMEOUT_SECS}s (progress every ${PROGRESS_INTERVAL_SECS}s)"
+  show_status
+}
+
+CRITICAL_RESTORE_TARGET=""
+CRITICAL_ACTIVE=0
+CRITICAL_RECOVERED=0
+
+recover_from_critical_abort() {
+  local reason="${1:-error}"
+  local exit_code="${2:-1}"
+  if [[ "${CRITICAL_ACTIVE}" != "1" || "${CRITICAL_RECOVERED}" == "1" ]]; then
+    return 0
+  fi
+  CRITICAL_RECOVERED=1
+  CRITICAL_ACTIVE=0
+  trap '' INT TERM
+  trap - EXIT
+  set +e
+
+  echo "" >&2
+  echo "Install aborted (${reason}) before new Nexus started — restoring previous Nexus..." >&2
+  log_step "critical_abort_recover_start:reason=${reason}" 1
+
+  if [[ -d "${RELEASE_DIR}/runtime.prev" && ! -d "${RELEASE_DIR}/runtime" ]]; then
+    mv -T "${RELEASE_DIR}/runtime.prev" "${RELEASE_DIR}/runtime" 2>/dev/null || true
+  fi
+
+  local restore_dir="${CRITICAL_RESTORE_TARGET:-${ROLLBACK_DIR}}"
+  local restore_label
+  restore_label="$(basename -- "${restore_dir}")"
+  if [[ -d "${restore_dir}/runtime" ]]; then
+    ln -sfnT "${restore_dir}" "${CURRENT_LINK}"
+  fi
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+
+  local r_start=${SECONDS}
+  local r_deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  if start_and_wait_stack "${restore_label}" "${r_deadline}" "${r_start}"; then
+    log_step "critical_abort_recovered:to=${restore_label}" 1
+    echo "Aborted cleanly: nothing was changed, your old Nexus is running (${restore_dir})." >&2
+  else
+    report_last_failure "critical_abort_recovery"
+    echo "ERROR: Install aborted (${reason}) and automatic restart of ${restore_dir} failed." >&2
+    echo "Run manually: systemctl --user start nexus-daemon.service nexus-gateway.service" >&2
+  fi
+  exit "${exit_code}"
+}
+
+do_install() {
+  mkdir -p "${STATE_ROOT}"
+  exec 9>"${LOCK_FILE}"
+  flock -n 9 || { echo "ERROR: another installer holds ${LOCK_FILE}" >&2; exit 1; }
+
+  verify_staged_runtime
+  [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
+
+  confirm_warning "install Nexus ${NEXUS_VERSION} (${RELEASE_ID}) replacing ${ROLLBACK_ID}"
+
+  mkdir -p "${RELEASE_DIR}"
+  chmod 700 "${RELEASE_DIR}"
+  log_step "install_start" 0
+
+  local prev_target=""
+  local prev_target_path=""
+  if [[ -L "${CURRENT_LINK}" ]]; then
+    prev_target_path="$(readlink -f -- "${CURRENT_LINK}")"
+    prev_target="$(basename -- "${prev_target_path}")"
+  fi
+
+  # Stage and verify into runtime.staging BEFORE stopping services (safe on re-install; preserves existing backups!)
+  rm -rf "${RELEASE_DIR}/runtime.staging" "${RELEASE_DIR}/runtime.prev"
+  cp -a "${STAGED_RUNTIME}" "${RELEASE_DIR}/runtime.staging"
+  chmod -R u+rwX,go-rwx "${RELEASE_DIR}/runtime.staging"
+  (cd "${RELEASE_DIR}/runtime.staging" && sha256sum --check --strict --quiet SHA256SUMS)
+  log_step "stage_runtime" 0
+
+  # Guard the entire stopped-service window (stop -> backup -> swap -> daemon-reload):
+  # any failure or Ctrl-C restores prev_target and restarts daemon + gateway.
+  CRITICAL_RESTORE_TARGET="${prev_target_path:-${ROLLBACK_DIR}}"
+  CRITICAL_RECOVERED=0
+  CRITICAL_ACTIVE=1
+  trap 'recover_from_critical_abort INT 130' INT
+  trap 'recover_from_critical_abort TERM 143' TERM
+  trap 'recover_from_critical_abort error 1' EXIT
+
+  MCP_HUB_WAS_ACTIVE=0
+  if systemctl --user is-active nexus-mcp-hub.service >/dev/null 2>&1; then
+    MCP_HUB_WAS_ACTIVE=1
+  fi
+  systemctl --user stop nexus-gateway.service || true
+  systemctl --user stop nexus-daemon.service
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    systemctl --user stop nexus-mcp-hub.service || true
+  fi
+  log_step "quiet_stop" 0
+
+  backup_pre_switch_state
+  snapshot_pre_switch_lens_plugin
+
+  if [[ -d "${RELEASE_DIR}/runtime" ]]; then
+    mv -T "${RELEASE_DIR}/runtime" "${RELEASE_DIR}/runtime.prev"
+  fi
+  mv -T "${RELEASE_DIR}/runtime.staging" "${RELEASE_DIR}/runtime"
+  rm -rf "${RELEASE_DIR}/runtime.prev"
+  printf '%s\n' "${ROLLBACK_ID}" > "${RELEASE_DIR}/rollback-baseline"
+  chmod 600 "${RELEASE_DIR}/rollback-baseline"
+  ln -sfnT "${RELEASE_DIR}" "${CURRENT_LINK}"
+  log_step "current_swap:from=${prev_target:-none}:to=${RELEASE_ID}" 0
+
+  systemctl --user daemon-reload
+
+  # Disarm critical-window trap now that the normal start + auto-rollback branch takes over.
+  CRITICAL_ACTIVE=0
+  trap - INT TERM EXIT
+
+  local start_s=${SECONDS}
+  local deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  LAST_FAIL_CHECK=""
+  LAST_FAIL_DETAIL=""
+
+  if start_and_wait_stack "${RELEASE_ID}" "${deadline}" "${start_s}"; then
+    log_step "wait_stack_ready" 0
+    # Proxy plugin upgrade runs ONLY after daemon+gateway are ready; failure fails the install!
+    if upgrade_proxy_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "upgrade_proxy_plugin" \
+       && upgrade_accounts_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "upgrade_accounts_plugin" \
+       && upgrade_mcp_hub_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "upgrade_mcp_hub_plugin" \
+       && upgrade_bundled_plugin_with_retry "pact-recorder" "${RELEASE_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "upgrade_pact_recorder_plugin" \
+       && upgrade_bundled_plugin_with_retry "identities" "${RELEASE_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "upgrade_identities_plugin" \
+       && upgrade_bundled_plugin_with_retry "pact" "${RELEASE_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "upgrade_pact_plugin" \
+       && upgrade_lens_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "upgrade_lens_plugin" 0 \
+       && wait_daemon_ready "${RELEASE_ID}" "${deadline}" "${start_s}" \
+       && wait_gateway_health "${RELEASE_ID}" "${deadline}" "${start_s}" \
+       && verify_post_switch_with_retry "${RELEASE_ID}" "${deadline}" "${start_s}"; then
+      log_step "install_done" 0
+      echo "INSTALLED ${RELEASE_ID} (rollback available via: $0 --rollback)"
+      return 0
+    fi
+  fi
+
+  report_last_failure "install"
+  log_step "wait_stack_failed_rolling_back" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
+
+  systemctl --user stop nexus-gateway.service || true
+  systemctl --user stop nexus-daemon.service || true
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    systemctl --user stop nexus-mcp-hub.service || true
+  fi
+  if ! backup_pre_switch_state "pre-auto-rollback-backup"; then
+    log_step "pre_auto_rollback_backup_failed" 1 "unable to save ${NEXUS_VERSION} state before auto-rollback"
+    echo "WARNING: failed to save pre-auto-rollback backup before rolling back to ${ROLLBACK_ID}" >&2
+  fi
+  ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  systemctl --user daemon-reload
+
+  local rb_start=${SECONDS}
+  local rb_deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  LAST_FAIL_CHECK=""
+  LAST_FAIL_DETAIL=""
+  if start_and_wait_stack "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}"; then
+    upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || true
+    upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || true
+    upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || true
+    upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_recorder_plugin" 1 || true
+    upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${rb_deadline}" "${rb_start}" "auto_rollback_identities_plugin" 1 || true
+    upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_plugin" 1 || true
+    upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${rb_deadline}" "${rb_start}" "auto_rollback_lens_plugin" 1 || true
+    verify_post_switch_with_retry "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}" || true
+    log_step "auto_rollback_done:to=${ROLLBACK_ID}" 1
+    echo "ERROR: Install of ${RELEASE_ID} failed; automatically rolled back to healthy ${ROLLBACK_ID}." >&2
+  else
+    report_last_failure "auto_rollback"
+    log_step "auto_rollback_failed:to=${ROLLBACK_ID}" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
+    echo "ERROR: Install of ${RELEASE_ID} failed AND automatic rollback to ${ROLLBACK_ID} did not become healthy." >&2
+  fi
+  exit 1
+}
+
+do_rollback() {
+  mkdir -p "${STATE_ROOT}"
+  exec 9>"${LOCK_FILE}"
+  flock -n 9 || { echo "ERROR: another installer holds ${LOCK_FILE}" >&2; exit 1; }
+
+  [[ -d "${ROLLBACK_DIR}/runtime" ]] || { echo "ERROR: rollback target ${ROLLBACK_DIR}/runtime not found" >&2; exit 1; }
+
+  confirm_warning "roll back Nexus from ${RELEASE_ID} to ${ROLLBACK_ID}"
+  log_step "rollback_start:to=${ROLLBACK_ID}" 0
+
+  MCP_HUB_WAS_ACTIVE=0
+  if systemctl --user is-active nexus-mcp-hub.service >/dev/null 2>&1; then
+    MCP_HUB_WAS_ACTIVE=1
+  fi
+  systemctl --user stop nexus-gateway.service || true
+  systemctl --user stop nexus-daemon.service
+  if [[ "${MCP_HUB_WAS_ACTIVE}" == "1" ]]; then
+    systemctl --user stop nexus-mcp-hub.service || true
+  fi
+  backup_pre_switch_state "pre-rollback-backup"
+  ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  systemctl --user daemon-reload
+
+  local start_s=${SECONDS}
+  local deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
+  LAST_FAIL_CHECK=""
+  LAST_FAIL_DETAIL=""
+
+  if start_and_wait_stack "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
+     && upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "rollback_proxy_plugin" \
+     && upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "rollback_accounts_plugin" \
+     && upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "rollback_mcp_hub_plugin" \
+     && upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "rollback_pact_recorder_plugin" 1 \
+     && upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "rollback_identities_plugin" 1 \
+     && upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "rollback_pact_plugin" 1 \
+     && upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "rollback_lens_plugin" 1 \
+     && wait_daemon_ready "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
+     && wait_gateway_health "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
+     && verify_post_switch_with_retry "${ROLLBACK_ID}" "${deadline}" "${start_s}"; then
+    log_step "rollback_done:to=${ROLLBACK_ID}" 0
+    echo "ROLLED BACK to ${ROLLBACK_ID}"
+  else
+    report_last_failure "rollback"
+    log_step "rollback_health_failed" 1 "${LAST_FAIL_CHECK}: ${LAST_FAIL_DETAIL}"
+    echo "ERROR: Rollback to ${ROLLBACK_ID} failed verification." >&2
+    exit 1
+  fi
+}
+
+case "${MODE}" in
+  --install)  do_install ;;
+  --rollback) do_rollback ;;
+  --status)   show_status ;;
+  --dry-run)  do_dry_run ;;
+  -h|--help)  usage ;;
+  *)          usage >&2; exit 2 ;;
+esac
