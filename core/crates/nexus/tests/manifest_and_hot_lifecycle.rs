@@ -833,6 +833,115 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         .unwrap();
     assert_eq!(q_after_boot.rows, vec![vec![json!(0)]]);
 
+    // Two-phase boot: boot_reconcile_without_migrations() clears stale volatile rows once; a
+    // subsequent boot_reconcile() must preserve live volatile rows written after activation.
+    engine
+        .plugin_batch(
+            &new_vol_tok,
+            vec![SqlStatement::new(
+                "INSERT INTO ephm_cache VALUES (10), (11)",
+                vec![],
+            )],
+            nexus_store::PluginBatchMode::Normal,
+        )
+        .await
+        .unwrap();
+    let two_phase_pm = nexus::daemon::plugin_manager::PluginManager::new(
+        nexus_home.clone(),
+        Some(engine.clone()),
+        state.retention_registry.clone(),
+    );
+    let pre_rep = two_phase_pm
+        .boot_reconcile_without_migrations()
+        .await
+        .unwrap();
+    assert_eq!(pre_rep.cleared_volatile_rows, 2);
+    let pre_ipc_tok = two_phase_pm.db_token_for("ephemeral").unwrap();
+    engine
+        .plugin_batch(
+            &pre_ipc_tok,
+            vec![SqlStatement::new(
+                "INSERT INTO ephm_cache VALUES (99)",
+                vec![],
+            )],
+            nexus_store::PluginBatchMode::Normal,
+        )
+        .await
+        .unwrap();
+    let post_rep = two_phase_pm.boot_reconcile().await.unwrap();
+    assert_eq!(
+        post_rep.cleared_volatile_rows, 0,
+        "second boot_reconcile() pass must not wipe volatile rows written after pre-IPC activation"
+    );
+    let post_ipc_tok = two_phase_pm.db_token_for("ephemeral").unwrap();
+    let q_after_two_phase = engine
+        .plugin_query(
+            &post_ipc_tok,
+            SqlStatement::new("SELECT count(*) FROM ephm_cache", vec![]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_after_two_phase.rows, vec![vec![json!(1)]]);
+
+    // Transient first-pass volatile clear failure must defer activation so the second pass
+    // retries clearing stale rows before exposing the plugin.
+    engine
+        .plugin_batch(
+            &post_ipc_tok,
+            vec![SqlStatement::new(
+                "INSERT INTO ephm_cache VALUES (200)",
+                vec![],
+            )],
+            nexus_store::PluginBatchMode::Normal,
+        )
+        .await
+        .unwrap();
+    let fail_clear_conn = daemon.identity().conn.clone();
+    fail_clear_conn
+        .execute_batch(
+            "CREATE TRIGGER fail_ephm_clear BEFORE DELETE ON ephm_cache \
+             BEGIN SELECT RAISE(ABORT, 'transient_clear_fail'); END;",
+        )
+        .await
+        .unwrap();
+    let retry_pm = nexus::daemon::plugin_manager::PluginManager::new(
+        nexus_home.clone(),
+        Some(engine.clone()),
+        state.retention_registry.clone(),
+    );
+    let deferred_rep = retry_pm.boot_reconcile_without_migrations().await.unwrap();
+    assert!(
+        retry_pm.db_token_for("ephemeral").is_none(),
+        "plugin must stay deferred when volatile clear fails"
+    );
+    assert!(
+        deferred_rep
+            .skipped_plugins
+            .iter()
+            .any(|(id, _)| id == "ephemeral"),
+        "skipped_plugins must report deferred volatile clear: {deferred_rep:?}"
+    );
+    fail_clear_conn
+        .execute_batch("DROP TRIGGER fail_ephm_clear;")
+        .await
+        .unwrap();
+    let retried_rep = retry_pm.boot_reconcile().await.unwrap();
+    assert_eq!(
+        retried_rep.cleared_volatile_rows, 2,
+        "second pass must retry clearing stale rows before activating"
+    );
+    let retried_tok = retry_pm.db_token_for("ephemeral").unwrap();
+    let q_after_retry = engine
+        .plugin_query(
+            &retried_tok,
+            SqlStatement::new("SELECT count(*) FROM ephm_cache", vec![]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(q_after_retry.rows, vec![vec![json!(0)]]);
+
     // plugin.list returns full live status cleanly!
     let list_resp = daemon_ipc::handle_request(
         &state,
