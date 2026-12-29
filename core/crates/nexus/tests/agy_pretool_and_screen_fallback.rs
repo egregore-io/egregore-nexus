@@ -440,8 +440,244 @@ async fn generic_needs_you_screen_opens_card_never_auto_approves_and_writes_zero
     assert_eq!(broker.open_pending_for_session("s_needs_you_2").len(), 1);
     surface.set_screen(cleared_screen);
     tracker2.poll_once().await;
-    assert!(
-        broker.open_pending_for_session("s_needs_you_2").is_empty(),
+    assert!(broker.open_pending_for_session("s_needs_you_2").is_empty(),
         "clearing ⚑ 1 needs you must auto-dismiss the generic Lens card"
+    );
+}
+
+fn run_hook_pretool_raw(
+    hook_script: &std::path::Path,
+    name: &str,
+    session_id: &str,
+    agent_id: &str,
+    raw_stdin: &[u8],
+) -> std::process::Output {
+    let mut cmd = Command::new(hook_script);
+    cmd.arg("PreToolUse")
+        .env("NEXUS_NAME", name)
+        .env("NEXUS_SESSION_ID", session_id)
+        .env("NEXUS_AGENT_ID", agent_id)
+        .env_remove("NEXUS_STATE_DIR")
+        .env_remove("NEXUS_HOME")
+        .env_remove("NEXUS_HOOK_DECISIONS_ENDPOINT")
+        .env_remove("NEXUS_AGY_EXECUTION_MODE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn agy hook.sh");
+    child.stdin.take().unwrap().write_all(raw_stdin).unwrap();
+    child.wait_with_output().expect("wait agy hook.sh")
+}
+
+#[tokio::test]
+async fn pretool_hook_answers_2000_and_3000_char_commands_and_logs_failures_body_free() {
+    let state_dir = tempfile::Builder::new()
+        .prefix("t19l-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = state_dir.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let session = SessionId("s_long_pretool".into());
+    let agent_id = "a_long_pretool";
+    let name = "rover";
+    let paths = AntigravityNativeBridgePaths::new(state_dir.path(), &session);
+
+    write_launch_bridge_with_user_settings(
+        &paths,
+        &cwd,
+        &[],
+        None,
+        name,
+        Some(&session),
+        "default",
+        "/usr/local/bin/nexus",
+        "ck_long",
+        "agy",
+    )
+    .unwrap();
+    write_bridge_identity_with_metadata(&paths, name, &session, Some(agent_id), Some("auto"))
+        .unwrap();
+
+    let broker = HookDecisionBroker::open(state_dir.path()).unwrap();
+    let approval_mode = Arc::new(Mutex::new(ApprovalMode::Auto));
+    let auto_approve = Arc::new(Mutex::new(true));
+    {
+        let mode_ref = approval_mode.clone();
+        broker.attach_agent_approval_mode_lookup(Arc::new(move |_| Some(*mode_ref.lock().unwrap())));
+        let aa_ref = auto_approve.clone();
+        broker.attach_agent_auto_approve_lookup(Arc::new(move |_| Some(*aa_ref.lock().unwrap())));
+    }
+
+    let server_handle =
+        spawn_hook_decision_server(broker.clone(), state_dir.path()).expect("spawn hook server");
+    let ep_file = state_dir
+        .path()
+        .join("hook-decisions")
+        .join("endpoint.json");
+    let ep_json: Value = serde_json::from_slice(&std::fs::read(&ep_file).unwrap()).unwrap();
+    let secret_token = ep_json["token"].as_str().unwrap().to_string();
+    let err_log = paths.bridge_dir.join("pretool_hook_errors.log");
+
+    // 1. 2000-character CommandLine answered via derived endpoint (no NEXUS_HOOK_DECISIONS_ENDPOINT).
+    let secret_marker = "SECRET_CMD_MARKER_99";
+    let cmd_2000 = format!(
+        "python3 -c 'print(\"{}{}\")'",
+        "x".repeat(2000 - "python3 -c 'print(\"\")'".len() - secret_marker.len()),
+        secret_marker
+    );
+    assert_eq!(cmd_2000.len(), 2000);
+    let payload_2000 = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "toolCall": {
+            "id": "call_2000",
+            "name": "run_command",
+            "args": { "CommandLine": cmd_2000 }
+        }
+    });
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = payload_2000.to_string().into_bytes();
+    let out_2000 = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    })
+    .await
+    .unwrap();
+    assert!(out_2000.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out_2000.stdout).unwrap(),
+        json!({ "decision": "auto_approve" })
+    );
+    assert!(
+        !err_log.exists(),
+        "healthy hook path must not create pretool_hook_errors.log"
+    );
+    let audits = broker.read_audit_records().expect("read audit records");
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.tool_call_id == "agy-pretool-call_2000"
+                && a.answered_by == "policy:auto-approve"),
+        "hook auto-approve must be recorded in decision_audit.jsonl: {audits:?}"
+    );
+
+    // 2. 3000-character CommandLine in ApprovalMode::Ask reaches broker as a string (not _truncated).
+    *approval_mode.lock().unwrap() = ApprovalMode::Ask;
+    *auto_approve.lock().unwrap() = false;
+    let cmd_3000 = format!(
+        "python3 -c 'print(\"{}{}\")'",
+        "y".repeat(3000 - "python3 -c 'print(\"\")'".len() - secret_marker.len()),
+        secret_marker
+    );
+    assert_eq!(cmd_3000.len(), 3000);
+    let payload_3000 = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "toolCall": {
+            "id": "call_3000",
+            "name": "run_command",
+            "args": { "CommandLine": cmd_3000 }
+        }
+    });
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = payload_3000.to_string().into_bytes();
+    let ask_task = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    });
+    let req_id = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let open = broker.open_pending_for_session(&session.0);
+            if let Some(first) = open.first() {
+                let raw_cmd = first.params["toolCall"]["rawInput"]["CommandLine"]
+                    .as_str()
+                    .expect("3000-char CommandLine must not be dropped as truncated object");
+                assert!(raw_cmd.starts_with("python3 -c 'print(\"yyy"));
+                break first.request_id.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "3000-char PreToolUse must open a Lens card"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    };
+    let reply = broker
+        .respond_from_lens(
+            &session.0,
+            &req_id,
+            DecisionReplyPayload::Permission {
+                runtime_id: session.0.clone(),
+                outcome: json!({ "outcome": "selected", "optionId": "allow_once" }),
+            },
+        )
+        .await;
+    assert!(matches!(reply, DecisionReplyResult::Settled(_)));
+    let ask_out = ask_task.await.unwrap();
+    assert!(ask_out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ask_out.stdout).unwrap(),
+        json!({ "decision": "auto_approve" })
+    );
+
+    // 3. Invalid JSON payload logs body-free diagnostic without leaking raw bytes.
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let bad_payload = format!("{{bad {secret_marker}").into_bytes();
+    let bad_out = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &bad_payload)
+    })
+    .await
+    .unwrap();
+    assert!(bad_out.status.success());
+    assert!(bad_out.stdout.is_empty());
+
+    // 4. Broker down with stale endpoint.json logs connection failure (no token leak).
+    let ep_bytes = std::fs::read(&ep_file).unwrap();
+    server_handle.shutdown().await;
+    std::fs::write(&ep_file, &ep_bytes).unwrap();
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = payload_2000.to_string().into_bytes();
+    let down_out = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    })
+    .await
+    .unwrap();
+    assert!(down_out.status.success());
+    assert!(down_out.stdout.is_empty());
+
+    // 5. Missing endpoint.json logs missing_endpoint.
+    let _ = std::fs::remove_file(&ep_file);
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = payload_2000.to_string().into_bytes();
+    let miss_out = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    })
+    .await
+    .unwrap();
+    assert!(miss_out.status.success());
+    assert!(miss_out.stdout.is_empty());
+
+    let log_text = std::fs::read_to_string(&err_log).expect("pretool_hook_errors.log written");
+    assert!(log_text.len() <= 64 * 1024);
+    assert!(log_text.contains("\"stage\":\"payload_json\""), "log={log_text}");
+    assert!(
+        log_text.contains("connect:") || log_text.contains("ConnectionRefusedError") || log_text.contains("FileNotFoundError"),
+        "log={log_text}"
+    );
+    assert!(log_text.contains("\"stage\":\"missing_endpoint\""), "log={log_text}");
+    assert!(
+        !log_text.contains(secret_marker),
+        "error log must never leak command content: {log_text}"
+    );
+    assert!(
+        !log_text.contains(&secret_token),
+        "error log must never leak socket token: {log_text}"
     );
 }

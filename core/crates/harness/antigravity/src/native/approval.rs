@@ -47,11 +47,11 @@ use crate::native::bridge::{FLAT_HOOK_EVENTS, TOOL_HOOK_EVENTS};
 /// Maximum UTF-8 character length of an extracted command/tool display summary.
 pub const MAX_APPROVAL_SUMMARY_CHARS: usize = 300;
 
-/// Pinned Antigravity CLI version verified for headed approval detection (`T-1918`).
-pub const AGY_PINNED_VENDOR_VERSION: &str = "1.6.1";
+/// Pinned Antigravity CLI version verified for headed approval detection.
+pub const AGY_PINNED_VENDOR_VERSION: &str = "1.6.4";
 
 /// Antigravity CLI versions verified against the headed screen-approval fallback detector.
-pub const AGY_VERIFIED_SCREEN_VERSIONS: &[&str] = &["1.5.18", "1.5.20", "1.6.1"];
+pub const AGY_VERIFIED_SCREEN_VERSIONS: &[&str] = &["1.5.18", "1.5.20", "1.6.1", "1.6.4"];
 
 /// Parse a `major.minor.patch` semver tuple from an `agy --version` string (e.g. `"1.6.1"`,
 /// `"agy 1.6.1"`, `"v1.6.1-rc1"`).
@@ -656,7 +656,7 @@ fn detect_unbordered_subagent_card(
 
 /// Maximum number of non-empty lines scanned upward above the question line when locating a
 /// direct-menu permission header (`Edit: <path>`, `Requested Permission:`, category header, etc.).
-const DIRECT_MENU_HEADER_SCAN_LINES: usize = 60;
+const DIRECT_MENU_HEADER_SCAN_LINES: usize = 120;
 
 enum DirectMenuHeader<'a> {
     Requesting {
@@ -753,7 +753,7 @@ fn detect_direct_permission_menu(
     let mut wrapped_since_last_opt = 0usize;
     let mut scanned = 0usize;
     let mut cursor = nav_ne_idx;
-    while cursor > 0 && scanned < 28 {
+    while cursor > 0 && scanned < 48 {
         cursor -= 1;
         scanned += 1;
         let entry = non_empty[cursor];
@@ -775,7 +775,7 @@ fn detect_direct_permission_menu(
             || is_requesting_permission_header(entry.trimmed)
             || parse_direct_menu_prefixed_header(entry.trimmed).is_some()
             || is_direct_menu_category_header(entry.trimmed)
-            || wrapped_since_last_opt >= 3
+            || wrapped_since_last_opt >= 6
         {
             break;
         } else {
@@ -869,7 +869,7 @@ fn detect_direct_permission_menu(
             // lines to find an allow-listed category header, falling back to the immediate line
             // above if it is not a `Reason:` line.
             let mut cat: Option<&str> = None;
-            let lookback_start = pos.saturating_sub(5);
+            let lookback_start = pos.saturating_sub(9);
             for cpos in (lookback_start..pos).rev() {
                 let ce = non_empty[cpos];
                 if ce.in_fence || is_horizontal_rule_line(ce.trimmed) {
@@ -1544,7 +1544,7 @@ fn strip_question_leading_icon(trimmed: &str) -> &str {
 
 fn parse_requesting_permission_header(trimmed: &str) -> Option<Option<&str>> {
     if trimmed.is_empty()
-        || trimmed.len() > 360
+        || trimmed.len() > 4096
         || trimmed.starts_with('"')
         || trimmed.starts_with('\'')
         || trimmed.starts_with('`')
