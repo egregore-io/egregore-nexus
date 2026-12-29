@@ -271,6 +271,8 @@ pub(crate) struct NativeForwarderSlot {
     slot_id: uuid::Uuid,
     owner: Option<uuid::Uuid>,
     shutdown: tokio_util::sync::CancellationToken,
+    draining: bool,
+    awaiting_teardown: bool,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -488,6 +490,8 @@ impl LoopWiring {
                     slot_id: uuid::Uuid::new_v4(),
                     owner: None,
                     shutdown: token.clone(),
+                    draining: false,
+                    awaiting_teardown: false,
                     handle: None,
                 },
             );
@@ -535,7 +539,7 @@ impl LoopWiring {
         let key = (harness.to_string(), session.clone());
         if slots
             .get(&key)
-            .is_some_and(|slot| slot.owner == Some(owner))
+            .is_some_and(|slot| slot.owner == Some(owner) || slot.draining)
         {
             return None;
         }
@@ -546,6 +550,8 @@ impl LoopWiring {
                 slot_id: uuid::Uuid::new_v4(),
                 owner: Some(owner),
                 shutdown: token.clone(),
+                draining: false,
+                awaiting_teardown: false,
                 handle: None,
             },
         ) {
@@ -574,7 +580,7 @@ impl LoopWiring {
             .expect("native forwarder set poisoned");
         if let Some(slot) = slots
             .get_mut(&(harness.to_string(), session.clone()))
-            .filter(|slot| slot.owner == Some(owner))
+            .filter(|slot| slot.owner == Some(owner) && !slot.draining)
         {
             if let Some(old) = slot.handle.replace(handle) {
                 old.abort();
@@ -597,7 +603,7 @@ impl LoopWiring {
         let key = (harness.to_string(), session.clone());
         if slots
             .get(&key)
-            .is_some_and(|slot| slot.owner == Some(owner))
+            .is_some_and(|slot| slot.owner == Some(owner) && !slot.draining)
         {
             if let Some(slot) = slots.remove(&key) {
                 slot.shutdown.cancel();
@@ -626,12 +632,12 @@ impl LoopWiring {
             .lock()
             .expect("native forwarder set poisoned");
         match spawned.get_mut(&key) {
-            Some(slot) => {
+            Some(slot) if !slot.draining => {
                 if let Some(previous) = slot.handle.replace(handle) {
                     previous.abort();
                 }
             }
-            None => handle.abort(),
+            _ => handle.abort(),
         }
     }
 
@@ -641,15 +647,18 @@ impl LoopWiring {
             .native_forwarders
             .lock()
             .expect("native forwarder set poisoned");
-        if let Some(slot) = spawned.remove(&(harness.to_string(), session.clone())) {
-            slot.shutdown.cancel();
-            if let Some(handle) = slot.handle {
-                handle.abort();
+        let key = (harness.to_string(), session.clone());
+        if spawned.get(&key).is_some_and(|slot| !slot.draining) {
+            if let Some(slot) = spawned.remove(&key) {
+                slot.shutdown.cancel();
+                if let Some(handle) = slot.handle {
+                    handle.abort();
+                }
+                self.presence.registry().detach(
+                    session,
+                    &TransportHandle::NativeForwarder(harness.to_string()),
+                );
             }
-            self.presence.registry().detach(
-                session,
-                &TransportHandle::NativeForwarder(harness.to_string()),
-            );
         }
     }
 
@@ -749,7 +758,10 @@ impl LoopWiring {
                 .registry()
                 .detach(session, &TransportHandle::RawStream);
         }
-        let pending: Vec<(String, uuid::Uuid, Option<JoinHandle<()>>)> = {
+        let (pending, already_draining): (
+            Vec<(String, uuid::Uuid, Option<JoinHandle<()>>)>,
+            Vec<String>,
+        ) = {
             let mut slots = self
                 .native_forwarders
                 .lock()
@@ -759,17 +771,26 @@ impl LoopWiring {
                 .filter(|(_, s)| s == session)
                 .cloned()
                 .collect();
-            keys.into_iter()
-                .filter_map(|key| {
-                    slots.get_mut(&key).map(|slot| {
+            let mut pending = Vec::new();
+            let mut already_draining = Vec::new();
+            for key in keys {
+                if let Some(slot) = slots.get_mut(&key) {
+                    if slot.awaiting_teardown {
+                        already_draining.push(key.0);
+                    } else {
+                        slot.draining = true;
+                        slot.awaiting_teardown = true;
                         slot.shutdown.cancel();
-                        (key.0, slot.slot_id, slot.handle.take())
-                    })
-                })
-                .collect()
+                        pending.push((key.0, slot.slot_id, slot.handle.take()));
+                    }
+                }
+            }
+            (pending, already_draining)
         };
         let deadline = tokio::time::Instant::now() + forwarder_drain_timeout;
-        let mut first_error: Option<String> = None;
+        let mut first_error: Option<String> = already_draining.first().map(|harness| {
+            format!("native forwarder '{harness}' teardown already in progress")
+        });
         for (harness, slot_id, maybe_handle) in pending {
             let key = (harness.clone(), session.clone());
             match maybe_handle {
@@ -818,8 +839,8 @@ impl LoopWiring {
                         });
                     }
                     Err(_) => {
-                        // Preserve slot ownership and do not abort the in-flight pass mid-publish
-                        // before its cursor checkpoint completes.
+                        // Preserve exclusive draining slot ownership and do not abort the
+                        // in-flight pass mid-publish before its cursor checkpoint completes.
                         let mut slots = self
                             .native_forwarders
                             .lock()
@@ -829,6 +850,7 @@ impl LoopWiring {
                             .filter(|slot| slot.slot_id == slot_id)
                         {
                             slot.handle = Some(handle);
+                            slot.awaiting_teardown = false;
                         }
                         first_error.get_or_insert_with(|| {
                             format!(

@@ -565,6 +565,7 @@ async fn forward_once_with_observations_in_brain_root_inner(
         &hook_records,
         brain_root,
         initial_root_busy,
+        strict_drain,
     )
     .await?;
 
@@ -1589,6 +1590,7 @@ fn first_legitimate_root_rotation<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_transcript_tail(
     repo: &AntigravityRuntimeStateRepo<'_>,
     session: &SessionId,
@@ -1597,6 +1599,7 @@ async fn resolve_transcript_tail(
     hook_records: &[AntigravityHookRecord],
     brain_root: Option<&Path>,
     initial_root_busy: bool,
+    strict_drain: bool,
 ) -> Result<ResolvedTail, NexusError> {
     let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
     let stored_session = state
@@ -1670,6 +1673,11 @@ async fn resolve_transcript_tail(
 
     // Only accept a transcriptPath from a valid hook record belonging to THIS pinned conversation
     // AND validated as a regular, non-symlink file beneath `<brain_root>/<conv_id>/...`.
+    let hook_transcript_candidate: Option<&str> = hook_records
+        .iter()
+        .rev()
+        .filter(|r| r.valid && r.conversation_id.as_deref() == Some(conv_id))
+        .find_map(|r| r.transcript_path.as_deref());
     let discovered_path = brain_root.and_then(|root| {
         hook_records
             .iter()
@@ -1686,14 +1694,30 @@ async fn resolve_transcript_tail(
     });
 
     // Re-validate any previously stored path against the pinned conversation & brain root.
-    let validated_stored_path = stored_path
+    let stored_transcript_candidate = stored_path
         .as_deref()
-        .filter(|p| *p != placeholder_path.as_path())
-        .and_then(|p| {
-            brain_root.and_then(|root| {
-                crate::native::bridge::validate_transcript_path_under_brain_root(root, conv_id, p)
-            })
-        });
+        .filter(|p| *p != placeholder_path.as_path());
+    let validated_stored_path = stored_transcript_candidate.and_then(|p| {
+        brain_root.and_then(|root| {
+            crate::native::bridge::validate_transcript_path_under_brain_root(root, conv_id, p)
+        })
+    });
+
+    if strict_drain && brain_root.is_some() && discovered_path.is_none() {
+        if hook_transcript_candidate.is_some() {
+            return Err(NexusError::Internal(format!(
+                "transcript path for conversation {conv_id} is invalid or unreadable during drain"
+            )));
+        }
+        if stored_session.as_deref() == Some(conv_id)
+            && stored_transcript_candidate.is_some()
+            && validated_stored_path.is_none()
+        {
+            return Err(NexusError::Internal(format!(
+                "pinned transcript path for conversation {conv_id} is invalid or unreadable during drain"
+            )));
+        }
+    }
 
     let Some(discovered_path) = discovered_path else {
         if stored_session.as_deref() != Some(conv_id) {

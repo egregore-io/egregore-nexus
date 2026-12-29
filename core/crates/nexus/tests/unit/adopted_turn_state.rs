@@ -1843,10 +1843,18 @@ async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
             release: release.clone(),
         });
         let wiring = make_wiring(sink.clone());
-        let shutdown = wiring
-            .claim_native_forwarder_with_shutdown("agy", &sid)
-            .await
-            .expect("claim slot");
+        let initial_owner = uuid::Uuid::new_v4();
+        let shutdown = {
+            let transition = store.lock_presence_transition().await;
+            wiring
+                .claim_native_forwarder_for_owner_with_shutdown(
+                    "agy",
+                    &sid,
+                    initial_owner,
+                    &transition,
+                )
+                .expect("claim slot")
+        };
         let handle = spawn_native_forwarder_with_shutdown_in_brain_root(
             store.clone(),
             sid.clone(),
@@ -1860,15 +1868,43 @@ async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
             Some(brain_root.clone()),
             shutdown,
         );
-        wiring.track_native_forwarder("agy", &sid, handle);
+        wiring.track_native_forwarder_for_owner("agy", &sid, initial_owner, handle);
 
         tokio::time::timeout(Duration::from_secs(5), delivered.notified())
             .await
             .expect("forwarder must deliver first Text and block");
 
-        let timed_out = wiring
-            .teardown_session_transports_graceful(&sid, Duration::from_millis(60))
+        // Start a first teardown with a longer budget so it stays actively awaiting the blocked pass.
+        let wiring_t1 = wiring.clone();
+        let sid_t1 = sid.clone();
+        let first_teardown = tokio::spawn(async move {
+            wiring_t1
+                .teardown_session_transports_graceful(&sid_t1, Duration::from_millis(120))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !first_teardown.is_finished(),
+            "first teardown must still be awaiting the blocked pass"
+        );
+
+        // A concurrent second teardown while the first is awaiting must fail closed (never remove
+        // the slot or report Ok before the blocked pass finishes).
+        let second_teardown = wiring
+            .teardown_session_transports_graceful(&sid, Duration::from_millis(50))
             .await;
+        assert!(
+            second_teardown.is_err(),
+            "second concurrent teardown must fail closed while first teardown is awaiting blocked pass"
+        );
+        assert_eq!(
+            wiring.memory_stats().1,
+            1,
+            "second concurrent teardown must preserve exclusive draining slot ownership"
+        );
+
+        // Let the first teardown time out past its deadline.
+        let timed_out = first_teardown.await.unwrap();
         assert!(
             timed_out.is_err(),
             "teardown must fail closed when blocked pass exceeds deadline"
@@ -1877,6 +1913,28 @@ async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
             wiring.memory_stats().1,
             1,
             "slot ownership must remain held after timeout until the in-flight pass checkpoints"
+        );
+
+        // After timeout and before sink release, a different owner's claim must be refused
+        // instead of replacing and aborting the draining pass mid-checkpoint.
+        let replacement_owner = uuid::Uuid::new_v4();
+        {
+            let transition = store.lock_presence_transition().await;
+            let replacement = wiring.claim_native_forwarder_for_owner_with_shutdown(
+                "agy",
+                &sid,
+                replacement_owner,
+                &transition,
+            );
+            assert!(
+                replacement.is_none(),
+                "new-owner claim must be refused while a draining forwarder has not checkpointed"
+            );
+        }
+        assert_eq!(
+            wiring.memory_stats().1,
+            1,
+            "refused new-owner claim must keep the draining forwarder slot intact"
         );
 
         // Unblock the sink so the original forwarder finishes checkpointing and exits cleanly.

@@ -6906,3 +6906,86 @@ async fn drain_after_teardown_fails_on_rotation_with_unreadable_old_tail() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn drain_after_teardown_fails_on_unreadable_pinned_transcript_without_rotation() {
+    use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
+
+    let root = temp_dir("drain-unreadable-pinned-transcript");
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let session = SessionId("s_agy_drain_pinned_err".into());
+    let state_dir = root.join("state");
+    let brain_root = root.join("brain");
+    let paths = AntigravityNativeBridgePaths::new(&state_dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+
+    let conv = "33333333-3333-3333-3333-333333333333";
+    let pinned_transcript = brain_root
+        .join(conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    // Place a directory at the pinned transcript path with no rotation in hooks.jsonl.
+    std::fs::create_dir_all(&pinned_transcript).unwrap();
+
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: Some(conv.to_string()),
+            launch_cwd: root.join("cwd"),
+            transcript_path: Some(pinned_transcript.clone()),
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    // Write an unread hook for the same pinned root (no rotation and no transcriptPath override,
+    // exercising the stored pinned-path check before hook checkpoint).
+    std::fs::write(
+        &paths.hook_log_path,
+        format!(
+            "{}\n",
+            json!({
+                "event": "PreInvocation",
+                "at": 2000,
+                "payload": {
+                    "conversationId": conv,
+                    "rootConversationId": conv,
+                    "invocationNum": 0,
+                    "lastUserInput": "pinned unreadable transcript"
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let result = drain_after_teardown_in_brain_root(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        Arc::new(CaptureSink::default()),
+        Some(&brain_root),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "strict drain must fail before checkpoint when pinned transcript path is invalid/unreadable without rotation"
+    );
+
+    let row = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        row.hook_cursor, 0,
+        "failed strict drain must not checkpoint hooks past an unreadable pinned transcript"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
