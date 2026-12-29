@@ -6874,7 +6874,7 @@ async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
     );
 
     let worker = spawn(state.clone());
-    tokio::time::timeout(Duration::from_secs(2), async {
+    if tokio::time::timeout(Duration::from_secs(2), async {
         while !exec.entered_prompt.load(Ordering::SeqCst) {
             let notified = exec.prompt_entered.notified();
             tokio::pin!(notified);
@@ -6886,7 +6886,15 @@ async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
         }
     })
     .await
-    .expect("admin.spawn must reach initial prompt delivery after registration");
+    .is_err()
+    {
+        let row = repo.get("cmd_spawn_then_delete").await.ok().flatten();
+        panic!(
+            "admin.spawn must reach initial prompt delivery after registration: entered_launches={} entered_prompt={} row={row:?}",
+            exec.entered_launches.load(Ordering::SeqCst),
+            exec.entered_prompt.load(Ordering::SeqCst),
+        );
+    }
 
     // Delete the agent on WorkerLane::Control while its admin.spawn is still in flight.
     repo.insert_pending(NewCommandIntent {
