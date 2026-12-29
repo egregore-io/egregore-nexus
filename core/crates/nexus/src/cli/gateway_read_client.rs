@@ -104,6 +104,7 @@ pub(crate) struct GatewayHttpError {
 impl GatewayHttpError {
     pub(crate) fn is_connection_error(&self) -> bool {
         self.status.is_none()
+            && self.code.as_deref() != Some("local_operator_token_timeout")
     }
 
     pub(crate) fn into_contract_error(self) -> ContractError {
@@ -386,7 +387,10 @@ impl GatewayReadClient {
         let headers = match auth {
             GatewayLocalAuth::Agent { .. } => self.local_auth_headers(auth).await?,
             GatewayLocalAuth::LocalOperator => {
-                let headers = self.local_admin_headers().await;
+                let headers = self
+                    .local_admin_headers()
+                    .await
+                    .map_err(GatewayHttpError::into_contract_error)?;
                 if headers.is_empty() {
                     return Err(ContractError {
                         code: codes::UNAUTHORIZED,
@@ -417,7 +421,10 @@ impl GatewayReadClient {
         // The Gateway refuses mixed credentials: an agent uses local IPC, a person the operator proof.
         let headers = match auth {
             GatewayLocalAuth::Agent { .. } => self.local_auth_headers(auth).await?,
-            GatewayLocalAuth::LocalOperator => self.local_admin_headers().await,
+            GatewayLocalAuth::LocalOperator => self
+                .local_admin_headers()
+                .await
+                .map_err(GatewayHttpError::into_contract_error)?,
         };
         let suppress_bearer = !headers.is_empty();
         let mut query = vec![("name", name.to_string())];
@@ -602,11 +609,12 @@ impl GatewayReadClient {
     }
 
     /// Resolve the per-boot local operator secret when `NEXUS_REST_TOKEN` is unset and the current
-    /// OS process is an eligible non-agent operator: first from Linux `@s` session keyring, then
-    /// falling back to `"local.operator.token"` over `daemon-ipc.sock`.
-    pub async fn resolve_local_operator_token(&self) -> Option<String> {
+    /// Resolve the ephemeral local operator token for eligible non-agent callers,
+    /// returning an explicit error when the daemon IPC lookup fails or times out
+    /// (instead of silently falling back to an unauthenticated request).
+    async fn resolve_local_operator_token_result(&self) -> Result<Option<String>, String> {
         if self.bearer_token.is_some() {
-            return None;
+            return Ok(None);
         }
         #[cfg(test)]
         let probe_ref: &dyn crate::operator_provenance::ProcessProvenanceProbe =
@@ -623,16 +631,16 @@ impl GatewayReadClient {
         )
         .is_err()
         {
-            return None;
+            return Ok(None);
         }
         if !matches!(
             crate::cli::ambient::identity_from_env_result_with_probe(probe_ref),
             Ok(None)
         ) {
-            return None;
+            return Ok(None);
         }
         if let Some(secret) = nexus_common::read_session_operator_secret(&self.nexus_home) {
-            return Some(secret);
+            return Ok(Some(secret));
         }
         let response = crate::daemon::daemon_ipc::call_daemon_ipc(
             &self.nexus_home,
@@ -646,29 +654,49 @@ impl GatewayReadClient {
                     params: serde_json::Value::Null,
                 },
             },
-            Duration::from_secs(2),
+            Duration::from_secs(10),
         )
         .await
-        .ok()?;
-        if response.error.is_some() {
-            return None;
+        .map_err(|err| format!("daemon IPC error requesting local operator token: {err}"))?;
+        if let Some(err) = response.error {
+            // An explicit authorization refusal stays fail-closed as "no operator token".
+            if err.code == codes::UNAUTHORIZED || err.code == codes::FORBIDDEN {
+                return Ok(None);
+            }
+            return Err(format!("daemon refused local operator token lookup: {}", err.message));
         }
-        response
-            .result?
-            .get("token")?
-            .as_str()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(ToString::to_string)
+        Ok(response
+            .result
+            .and_then(|res| res.get("token").cloned())
+            .and_then(|val| val.as_str().map(ToString::to_string))
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty()))
     }
 
-    async fn local_admin_headers(&self) -> Vec<(&'static str, String)> {
+    /// OS process is an eligible non-agent operator: first from Linux `@s` session keyring, then
+    /// falling back to `"local.operator.token"` over `daemon-ipc.sock`.
+    pub async fn resolve_local_operator_token(&self) -> Option<String> {
+        self.resolve_local_operator_token_result()
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn local_admin_headers(&self) -> Result<Vec<(&'static str, String)>, GatewayHttpError> {
         if ensure_loopback_for_local_auth(&self.base_url).is_err() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        match self.resolve_local_operator_token().await {
-            Some(token) => vec![(LOCAL_OPERATOR_TOKEN_HEADER, token)],
-            None => Vec::new(),
+        match self.resolve_local_operator_token_result().await {
+            Ok(Some(token)) => Ok(vec![(LOCAL_OPERATOR_TOKEN_HEADER, token)]),
+            Ok(None) => Ok(Vec::new()),
+            Err(err) => Err(GatewayHttpError {
+                status: None,
+                code: Some("local_operator_token_timeout".into()),
+                message: format!(
+                    "Could not get local operator authorization from the daemon ({err}). The daemon may be busy; please retry."
+                ),
+                body: None,
+            }),
         }
     }
 
@@ -679,7 +707,7 @@ impl GatewayReadClient {
         body: Option<&serde_json::Value>,
         suppress_bearer: bool,
     ) -> Result<T, GatewayHttpError> {
-        let headers = self.local_admin_headers().await;
+        let headers = self.local_admin_headers().await?;
         self.request_json_detailed(method, path, &[], body, &headers, suppress_bearer)
             .await
     }
@@ -1336,5 +1364,63 @@ mod tests {
         assert_eq!(entries[1].2.as_deref(), Some("bus-tok-unit"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_admin_headers_reports_daemon_ipc_failure_instead_of_sending_unauthenticated() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("gateway.json"),
+            serde_json::to_vec(&json!({
+                "pid": std::process::id(),
+                "url": "http://127.0.0.1:49999",
+                "localBusToken": "bus-tok-unit"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let probe: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
+            Arc::new(CleanTerminalProbe {
+                #[cfg(unix)]
+                uid: unsafe { libc::geteuid() },
+                #[cfg(not(unix))]
+                uid: 0,
+            });
+        let home_path = home.path().to_path_buf();
+        let err = tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[
+                    ("NEXUS_REST_TOKEN", None),
+                    ("NEXUS_NAME", None),
+                    ("NEXUS_AGENT_ID", None),
+                    ("NEXUS_CLIENT_KEY", None),
+                    ("NEXUS_SESSION_ID", None),
+                    ("NEXUS_AGENT", None),
+                    ("NEXUS_MCP_TOKEN", None),
+                    ("CLAUDECODE", None),
+                    ("CODEX_THREAD_ID", None),
+                    ("OPENCODE_SESSION_ID", None),
+                    ("ANTIGRAVITY_AGENT", None),
+                    ("GEMINI_CLI_SESSION_ID", None),
+                    ("HERMES_SESSION_ID", None),
+                ],
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let client = GatewayReadClient::discover_loopback(&home_path)
+                            .unwrap()
+                            .with_operator_provenance_probe(probe);
+                        client.local_admin_headers().await.unwrap_err()
+                    })
+                },
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(err.code.as_deref(), Some("local_operator_token_timeout"));
+        assert!(!err.is_connection_error());
     }
 }
