@@ -556,3 +556,376 @@ async fn committed_message_is_pushed_exactly_once_after_crash_and_idempotent_ret
         "already-pushed committed message must never be pushed a second time"
     );
 }
+
+#[tokio::test]
+async fn claim_error_never_double_pushes_and_unconfirmed_claim_crash_recovers_on_retry() {
+    use nexus_bus::{CommittedBusMessage, CommittedMessageObserver};
+    use std::sync::Mutex;
+
+    struct RecordingObserver {
+        ids: Mutex<Vec<String>>,
+    }
+    impl CommittedMessageObserver for RecordingObserver {
+        fn on_committed_message(&self, msg: CommittedBusMessage) {
+            self.ids.lock().unwrap().push(msg.message_id.0);
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let ana = caller("ana", "s_ana");
+
+    // Part A: Claim DB error on initial send must NOT push unrecorded and double-push on retry.
+    store
+        .conn
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS committed_message_pushes (
+                message_id TEXT PRIMARY KEY,
+                pushed_at INTEGER NOT NULL
+            );
+            CREATE TRIGGER fail_push_claim
+            BEFORE INSERT ON committed_message_pushes
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated push claim write failure');
+            END;",
+        )
+        .await
+        .unwrap();
+
+    let (bus_err, _) = build(store.clone());
+    let obs_err = Arc::new(RecordingObserver {
+        ids: Mutex::new(Vec::new()),
+    });
+    bus_err.set_committed_message_observer(obs_err.clone());
+
+    let req_a = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("claim error".into()),
+        body: "must not double push on claim error".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("claim-err-key-a".into()),
+        auto_reply: false,
+    };
+    let ack_a = bus_err.send(&ana, req_a.clone()).await.unwrap();
+    assert!(
+        obs_err.ids.lock().unwrap().is_empty(),
+        "claim DB error must not deliver an unrecorded push: {:?}",
+        obs_err.ids.lock().unwrap()
+    );
+
+    // Clear the simulated DB error and retry after restart: must push strictly once.
+    store
+        .conn
+        .execute("DROP TRIGGER fail_push_claim", ())
+        .await
+        .unwrap();
+
+    let (bus_recover, _) = build(store.clone());
+    let obs_recover = Arc::new(RecordingObserver {
+        ids: Mutex::new(Vec::new()),
+    });
+    bus_recover.set_committed_message_observer(obs_recover.clone());
+
+    let retry_a = bus_recover.send(&ana, req_a.clone()).await.unwrap();
+    assert_eq!(retry_a.message_id, ack_a.message_id);
+    assert_eq!(
+        obs_err.ids.lock().unwrap().len() + obs_recover.ids.lock().unwrap().len(),
+        1,
+        "message must be pushed strictly once across claim error and retry"
+    );
+    let _ = bus_recover.send(&ana, req_a).await.unwrap();
+    assert_eq!(
+        obs_err.ids.lock().unwrap().len() + obs_recover.ids.lock().unwrap().len(),
+        1,
+        "confirmed push must not repeat on subsequent retry"
+    );
+
+    // Part B: Crash strictly between committing the push claim and invoking observer.
+    // On restart, retry must reclaim the unconfirmed claim and push once (never suppress it).
+    let (bus_before, _) = build(store.clone());
+    let req_b = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("mid-claim crash".into()),
+        body: "must not be suppressed by pre-observer claim crash".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("mid-claim-crash-key-b".into()),
+        auto_reply: false,
+    };
+    let ack_b = bus_before.send(&ana, req_b.clone()).await.unwrap();
+    // Simulate claim committed right before process crash (observer never ran / never confirmed).
+    let claimed = nexus_store::repos::Messages::new(&store)
+        .claim_committed_message_push(&ack_b.message_id, nexus_common::now())
+        .await
+        .unwrap();
+    assert!(claimed);
+
+    let (bus_after, _) = build(store.clone());
+    let obs_after = Arc::new(RecordingObserver {
+        ids: Mutex::new(Vec::new()),
+    });
+    bus_after.set_committed_message_observer(obs_after.clone());
+
+    let retry_b = bus_after.send(&ana, req_b.clone()).await.unwrap();
+    assert_eq!(retry_b.message_id, ack_b.message_id);
+    assert_eq!(
+        *obs_after.ids.lock().unwrap(),
+        vec![ack_b.message_id.0.clone()],
+        "unconfirmed pre-observer claim from crashed boot must be reclaimed and pushed on retry"
+    );
+
+    // A second retry after confirmation must NOT push again.
+    let _ = bus_after.send(&ana, req_b).await.unwrap();
+    assert_eq!(
+        *obs_after.ids.lock().unwrap(),
+        vec![ack_b.message_id.0],
+        "confirmed push after crash recovery must not duplicate"
+    );
+}
+
+#[tokio::test]
+async fn transient_claim_error_recovers_in_background_and_persistent_error_signals_resync() {
+    use nexus_bus::{CommittedBusMessage, CommittedMessageObserver};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct TrackingObserver {
+        ids: Mutex<Vec<String>>,
+        failed_ids: Mutex<Vec<String>>,
+    }
+    impl CommittedMessageObserver for TrackingObserver {
+        fn on_committed_message(&self, msg: CommittedBusMessage) {
+            self.ids.lock().unwrap().push(msg.message_id.0);
+        }
+
+        fn on_committed_message_push_claim_failed(&self, msg: &CommittedBusMessage) {
+            self.failed_ids.lock().unwrap().push(msg.message_id.0.clone());
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let ana = caller("ana", "s_ana");
+
+    // Part A: Persistent claim error must exhaust bounded retries and signal resync (never silent).
+    store
+        .conn
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS committed_message_pushes (
+                message_id TEXT PRIMARY KEY,
+                pushed_at INTEGER NOT NULL
+            );
+            CREATE TRIGGER fail_push_claim_persistent
+            BEFORE INSERT ON committed_message_pushes
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated persistent push claim failure');
+            END;",
+        )
+        .await
+        .unwrap();
+
+    let (bus_persist, _) = build(store.clone());
+    let obs_persist = Arc::new(TrackingObserver {
+        ids: Mutex::new(Vec::new()),
+        failed_ids: Mutex::new(Vec::new()),
+    });
+    bus_persist.set_committed_message_observer(obs_persist.clone());
+
+    let req_persist = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("persistent claim error".into()),
+        body: "must signal resync after retries exhaust".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("claim-err-persistent-key".into()),
+        auto_reply: false,
+    };
+    let ack_persist = bus_persist.send(&ana, req_persist).await.unwrap();
+    assert!(obs_persist.ids.lock().unwrap().is_empty());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !obs_persist.failed_ids.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "persistent claim error must signal resync failure rather than staying silent"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *obs_persist.failed_ids.lock().unwrap(),
+        vec![ack_persist.message_id.0]
+    );
+    assert!(obs_persist.ids.lock().unwrap().is_empty());
+
+    // Part B: Transient claim error that clears after send returns must be recovered automatically
+    // by the background retry without needing a caller replay, and must never double-push.
+    let (bus_transient, _) = build(store.clone());
+    let obs_transient = Arc::new(TrackingObserver {
+        ids: Mutex::new(Vec::new()),
+        failed_ids: Mutex::new(Vec::new()),
+    });
+    bus_transient.set_committed_message_observer(obs_transient.clone());
+
+    let req_transient = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("transient claim error".into()),
+        body: "must auto-deliver in background once DB clears".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("claim-err-transient-key".into()),
+        auto_reply: false,
+    };
+    let ack_transient = bus_transient.send(&ana, req_transient.clone()).await.unwrap();
+    assert!(obs_transient.ids.lock().unwrap().is_empty());
+
+    // Clear the transient DB failure right after send returns (no caller retry!).
+    store
+        .conn
+        .execute("DROP TRIGGER fail_push_claim_persistent", ())
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if !obs_transient.ids.lock().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "transient claim error must recover automatically in background without caller retry"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        *obs_transient.ids.lock().unwrap(),
+        vec![ack_transient.message_id.0.clone()]
+    );
+    assert!(obs_transient.failed_ids.lock().unwrap().is_empty());
+
+    // Subsequent idempotent retry must NOT push a second time.
+    let _ = bus_transient.send(&ana, req_transient).await.unwrap();
+    assert_eq!(
+        *obs_transient.ids.lock().unwrap(),
+        vec![ack_transient.message_id.0]
+    );
+}
+
+#[tokio::test]
+async fn transient_push_confirmation_error_retries_without_reinvoking_observer_and_prevents_restart_replay() {
+    use nexus_bus::{CommittedBusMessage, CommittedMessageObserver};
+
+    struct TrackingObserver {
+        ids: Mutex<Vec<String>>,
+        failed_ids: Mutex<Vec<String>>,
+    }
+
+    impl CommittedMessageObserver for TrackingObserver {
+        fn on_committed_message(&self, committed: CommittedBusMessage) {
+            self.ids.lock().unwrap().push(committed.message_id.0);
+        }
+
+        fn on_committed_message_push_claim_failed(&self, committed: &CommittedBusMessage) {
+            self.failed_ids.lock().unwrap().push(committed.message_id.0.clone());
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    seed_legacy_sessions(&store).await;
+    store
+        .conn
+        .execute(
+            "CREATE TABLE IF NOT EXISTS committed_message_pushes (
+                message_id TEXT PRIMARY KEY,
+                pushed_at INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT 'pushed',
+                boot_id TEXT
+            )",
+            (),
+        )
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER fail_push_confirm_transient
+             BEFORE UPDATE ON committed_message_pushes
+             WHEN NEW.state = 'pushed'
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated transient confirm failure');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let (bus, _) = build(store.clone());
+    let obs = Arc::new(TrackingObserver {
+        ids: Mutex::new(Vec::new()),
+        failed_ids: Mutex::new(Vec::new()),
+    });
+    bus.set_committed_message_observer(obs.clone());
+
+    let ana = caller("ana", "s_ana");
+    let req = SendRequest {
+        to: SendTarget::dm_name("ben"),
+        summary: Some("transient confirm error".into()),
+        body: "must retry confirm without reinvoking observer".into(),
+        mention: vec![],
+        metadata: None,
+        idempotency_key: Some("confirm-err-transient-key".into()),
+        auto_reply: false,
+    };
+    let ack = bus.send(&ana, req.clone()).await.unwrap();
+    // Observer fired exactly once even though inline confirm failed.
+    assert_eq!(*obs.ids.lock().unwrap(), vec![ack.message_id.0.clone()]);
+
+    // Clear the transient confirm error right after send returns.
+    store
+        .conn
+        .execute("DROP TRIGGER fail_push_confirm_transient", ())
+        .await
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state FROM committed_message_pushes WHERE message_id = ?1",
+                [ack.message_id.0.clone()],
+            )
+            .await
+            .unwrap();
+        let state: Option<String> = rows
+            .next()
+            .await
+            .unwrap()
+            .and_then(|r| r.get(0).ok());
+        if state.as_deref() == Some("pushed") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background retry must confirm state='pushed' after transient DB failure clears"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(*obs.ids.lock().unwrap(), vec![ack.message_id.0.clone()]);
+    assert!(obs.failed_ids.lock().unwrap().is_empty());
+
+    // Simulate a restart (fresh Bus / boot_id on the same store) and replay the idempotent send:
+    // already confirmed 'pushed', so the observer must not fire again.
+    let (restarted_bus, _) = build(store.clone());
+    let restarted_obs = Arc::new(TrackingObserver {
+        ids: Mutex::new(Vec::new()),
+        failed_ids: Mutex::new(Vec::new()),
+    });
+    restarted_bus.set_committed_message_observer(restarted_obs.clone());
+    let _ = restarted_bus.send(&ana, req).await.unwrap();
+    assert!(restarted_obs.ids.lock().unwrap().is_empty());
+}

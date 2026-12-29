@@ -1657,6 +1657,10 @@ impl nexus_bus::CommittedMessageObserver for CoreCommittedMessageObserver {
     fn on_committed_message(&self, msg: nexus_bus::CommittedBusMessage) {
         publish_committed_bus_message_events(&self.core_events, msg);
     }
+
+    fn on_committed_message_push_claim_failed(&self, _msg: &nexus_bus::CommittedBusMessage) {
+        self.core_events.signal_message_resync_gap();
+    }
 }
 
 fn publish_committed_bus_message_events(

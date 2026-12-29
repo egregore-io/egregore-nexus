@@ -156,11 +156,15 @@ pub(crate) async fn broadcast_messages(
     sender_node: Option<String>,
     from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
-    mut committed_message_push: Option<(Arc<dyn CommittedMessageObserver>, Box<CommittedBusMessage>)>,
+    mut committed_message_push: Option<(
+        Arc<dyn CommittedMessageObserver>,
+        Box<CommittedBusMessage>,
+        String,
+    )>,
     notes: &SendNotes,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
-    if let Some((_, ref mut committed)) = committed_message_push {
+    if let Some((_, ref mut committed, _)) = committed_message_push {
         committed.message_id = message_id.clone();
     }
     let provenance = Provenance {
@@ -732,27 +736,14 @@ pub(crate) async fn broadcast_messages(
                         if let Some((observer, committed)) = explicit_send_commit {
                             observer.on_explicit_send(&committed);
                         }
-                        if let Some((observer, committed)) = committed_message_push {
-                            let should_push = match Messages::new(&store_clone)
-                                .claim_committed_message_push(
-                                    &committed.message_id,
-                                    committed.created_at,
-                                )
-                                .await
-                            {
-                                Ok(claimed) => claimed,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        message_id = %committed.message_id.0,
-                                        error = %err,
-                                        "failed to record committed message push claim; delivering live event"
-                                    );
-                                    true
-                                }
-                            };
-                            if should_push {
-                                observer.on_committed_message(*committed);
-                            }
+                        if let Some((observer, committed, boot_id)) = committed_message_push {
+                            deliver_committed_message_push_once(
+                                Arc::clone(&store_clone),
+                                boot_id,
+                                observer,
+                                *committed,
+                            )
+                            .await;
                         }
                     } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                         let obligations = DeliveryObligations::new(&store_clone);
@@ -831,24 +822,14 @@ pub(crate) async fn broadcast_messages(
                 if let Some((observer, committed)) = explicit_send_commit {
                     observer.on_explicit_send(&committed);
                 }
-                if let Some((observer, committed)) = committed_message_push {
-                    let should_push = match Messages::new(&store_clone)
-                        .claim_committed_message_push(&committed.message_id, committed.created_at)
-                        .await
-                    {
-                        Ok(claimed) => claimed,
-                        Err(err) => {
-                            tracing::warn!(
-                                message_id = %committed.message_id.0,
-                                error = %err,
-                                "failed to record committed message push claim; delivering live event"
-                            );
-                            true
-                        }
-                    };
-                    if should_push {
-                        observer.on_committed_message(*committed);
-                    }
+                if let Some((observer, committed, boot_id)) = committed_message_push {
+                    deliver_committed_message_push_once(
+                        Arc::clone(&store_clone),
+                        boot_id,
+                        observer,
+                        *committed,
+                    )
+                    .await;
                 }
             } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                 let obligations = DeliveryObligations::new(&store_clone);
@@ -1084,4 +1065,168 @@ fn visible_dm_names(
         }
     }
     names
+}
+
+/// Inline retry delays for transient claim DB errors (e.g. brief `SQLITE_BUSY`).
+const INLINE_PUSH_CLAIM_RETRY_DELAYS_MS: &[u64] = &[10, 30];
+
+/// Background retry delays if inline push-claim retries still fail.
+const BACKGROUND_PUSH_CLAIM_RETRY_DELAYS_MS: &[u64] = &[50, 100, 200, 400];
+
+/// Claim, deliver, and confirm a one-time committed message live push.
+///
+/// - Fails closed on claim DB errors (never pushes without a durable claim, preventing duplicate
+///   pushes on retry after recovery/restart).
+/// - Absorbs transient claim errors via bounded inline retries, then a bounded background retry
+///   task, and emits an explicit resync failure signal if all retries exhaust so live UI clients
+///   never silently miss a committed message.
+/// - Confirms `state = 'pushed'` strictly after `observer.on_committed_message` returns so a
+///   crash between claim commit and observer invocation is safely reclaimed on the next boot.
+pub(crate) async fn deliver_committed_message_push_once(
+    store: Arc<Store>,
+    boot_id: String,
+    observer: Arc<dyn CommittedMessageObserver>,
+    committed: CommittedBusMessage,
+) {
+    let messages = Messages::new(&store);
+    let mut last_err = None;
+    for attempt in 0..=INLINE_PUSH_CLAIM_RETRY_DELAYS_MS.len() {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                INLINE_PUSH_CLAIM_RETRY_DELAYS_MS[attempt - 1],
+            ))
+            .await;
+        }
+        match messages
+            .begin_committed_message_push_claim(
+                &committed.message_id,
+                committed.created_at,
+                &boot_id,
+            )
+            .await
+        {
+            Ok(true) => {
+                invoke_and_confirm_committed_message_push(
+                    store,
+                    boot_id,
+                    observer,
+                    committed,
+                )
+                .await;
+                return;
+            }
+            Ok(false) => return,
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        tracing::warn!(
+            message_id = %committed.message_id.0,
+            error = %err,
+            "committed message push claim failed inline; scheduling bounded background retry"
+        );
+    }
+
+    tokio::spawn(async move {
+        let messages = Messages::new(&store);
+        for delay_ms in BACKGROUND_PUSH_CLAIM_RETRY_DELAYS_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+            match messages
+                .begin_committed_message_push_claim(
+                    &committed.message_id,
+                    committed.created_at,
+                    &boot_id,
+                )
+                .await
+            {
+                Ok(true) => {
+                    invoke_and_confirm_committed_message_push(
+                        store,
+                        boot_id,
+                        observer,
+                        committed,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(false) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        message_id = %committed.message_id.0,
+                        error = %err,
+                        "background committed message push claim retry failed"
+                    );
+                }
+            }
+        }
+        tracing::warn!(
+            message_id = %committed.message_id.0,
+            "committed message push claim exhausted retries; signaling live resync gap"
+        );
+        observer.on_committed_message_push_claim_failed(&committed);
+    });
+}
+
+async fn invoke_and_confirm_committed_message_push(
+    store: Arc<Store>,
+    boot_id: String,
+    observer: Arc<dyn CommittedMessageObserver>,
+    committed: CommittedBusMessage,
+) {
+    let message_id = committed.message_id.clone();
+    observer.on_committed_message(committed.clone());
+    let messages = Messages::new(&store);
+    let mut last_err = None;
+    for attempt in 0..=INLINE_PUSH_CLAIM_RETRY_DELAYS_MS.len() {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                INLINE_PUSH_CLAIM_RETRY_DELAYS_MS[attempt - 1],
+            ))
+            .await;
+        }
+        match messages
+            .confirm_committed_message_push(&message_id, &boot_id)
+            .await
+        {
+            Ok(()) => return,
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        tracing::warn!(
+            message_id = %message_id.0,
+            error = %err,
+            "committed message push confirmation failed inline; scheduling bounded background retry"
+        );
+    }
+
+    tokio::spawn(async move {
+        let messages = Messages::new(&store);
+        for delay_ms in BACKGROUND_PUSH_CLAIM_RETRY_DELAYS_MS {
+            tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+            match messages
+                .confirm_committed_message_push(&message_id, &boot_id)
+                .await
+            {
+                Ok(()) => return,
+                Err(err) => {
+                    tracing::warn!(
+                        message_id = %message_id.0,
+                        error = %err,
+                        "background committed message push confirmation retry failed"
+                    );
+                }
+            }
+        }
+        tracing::warn!(
+            message_id = %message_id.0,
+            "committed message push confirmation exhausted retries; signaling live resync gap"
+        );
+        observer.on_committed_message_push_claim_failed(&committed);
+    });
 }
