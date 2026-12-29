@@ -28,7 +28,7 @@ fn register_req(name: &str, key: &str, tier: Tier) -> RegisterRequest {
     RegisterRequest {
         agent_id: None,
         name: Some(name.into()),
-        harness: HarnessId::from("claude"),
+        harness: HarnessId::new("claude").expect("valid harness id"),
         harness_session_id: format!("hs_{key}"),
         project: "default".into(),
         client_key: key.into(),
@@ -153,7 +153,7 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
     .unwrap();
     // Claim the command so it starts non-terminal.
     let claimed = repo
-        .claim_next_kind("harness.restart", now_ms, 60_000)
+        .claim_next_kind(now_ms, 60_000, "harness.restart")
         .await
         .unwrap()
         .expect("claimed restart command");
