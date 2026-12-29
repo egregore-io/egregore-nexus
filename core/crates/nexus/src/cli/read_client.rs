@@ -1330,7 +1330,7 @@ impl ReadClient {
                 .await;
         }
         Err(ContractError {
-            code: codes::UNAVAILABLE,
+            code: codes::PRECONDITION_FAILED,
             message: "session.idle_status requires a running Nexus daemon".into(),
         })
     }
