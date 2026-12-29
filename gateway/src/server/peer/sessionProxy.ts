@@ -8,7 +8,9 @@ import { sanitizeHookRequestItem } from "@server/hookDecisionsClient.mjs";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
 import {
+  clearConfirmedRevocationsForPeer,
   exportOwnerDevicesSnapshot,
+  listPendingRevocations,
   mergeReplicatedOwnerDevices,
 } from "@server/devices/replication";
 import {
@@ -1824,14 +1826,21 @@ export function localOwnerReplicationCaller(localNodeName: string): PeerCallerCo
   };
 }
 
+const REVOCATION_RETRY_DELAY_MS = 30_000;
+const pendingRevocationRetryTimers = new WeakMap<
+  PeerLinkManager,
+  ReturnType<typeof setTimeout>
+>();
+
 /**
  * Push Owner passkey credential & revocation state to all currently connected Owner peers.
  * Non-blocking best-effort helper invoked after local enrollment, grant update, or revocation.
+ * Schedules an automatic retry when any connected owner peer still has unconfirmed revocations.
  */
 export async function broadcastOwnerCredentialsToOwnerPeers(
   manager: PeerLinkManager,
   db: Client,
-  options: { deviceSessionHub?: DeviceSessionHub } = {},
+  options: { deviceSessionHub?: DeviceSessionHub; retryDelayMs?: number } = {},
 ): Promise<void> {
   const caller = localOwnerReplicationCaller(manager.localNodeName);
   const ownerPeers = manager
@@ -1844,6 +1853,22 @@ export async function broadcastOwnerCredentialsToOwnerPeers(
       }),
     ),
   );
+  const connectedSet = new Set(ownerPeers);
+  const remaining = await listPendingRevocations(db).catch(() => []);
+  const needsRetry = remaining.some((entry) => connectedSet.has(entry.node));
+  const existing = pendingRevocationRetryTimers.get(manager);
+  if (existing) {
+    clearTimeout(existing);
+    pendingRevocationRetryTimers.delete(manager);
+  }
+  if (needsRetry) {
+    const timer = setTimeout(() => {
+      pendingRevocationRetryTimers.delete(manager);
+      void broadcastOwnerCredentialsToOwnerPeers(manager, db, options).catch(() => undefined);
+    }, options.retryDelayMs ?? REVOCATION_RETRY_DELAY_MS);
+    timer.unref?.();
+    pendingRevocationRetryTimers.set(manager, timer);
+  }
 }
 
 /**
@@ -1861,11 +1886,18 @@ export async function syncOwnerCredentialsWithPeer(
     throw new PeerLinkError("forbidden", "owner credential sync is restricted to owner links", 403);
   }
   const localRecords = await exportOwnerDevicesSnapshot(db);
+  const revokedIds = localRecords
+    .filter((record) => record.status === "revoked")
+    .map((record) => record.deviceId);
   const result = await manager.callRpc<ProxiedHttpPayload>(
     node,
     PEER_SESSION_RPC_METHODS.ownerCredentialsSync,
     { caller, records: localRecords },
   );
+  const link = await getPeerLink(db, node);
+  if (link?.mode === "owner" && link.linkId && revokedIds.length > 0) {
+    await clearConfirmedRevocationsForPeer(db, link.linkId, revokedIds);
+  }
   const body = (result?.body ?? {}) as {
     applied?: number;
     records?: unknown[];

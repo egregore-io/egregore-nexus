@@ -28,6 +28,7 @@ import {
   verifyWebAuthnAssertion,
 } from "./crypto";
 import { DeviceSessionHub } from "./sessionHub";
+import { syncOwnerCredentialsWithPeer } from "../peer/sessionProxy";
 import {
   DEFAULT_DEVICE_IDLE_TIMEOUT_MS,
   DEFAULT_DEVICE_SESSION_TTL_MS,
@@ -1709,5 +1710,105 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       );
       expect(verifyRes.status).toBe(200);
     }
+  });
+
+  it("tracks pending owner-peer revocations durably until each approved owner peer confirms sync", async () => {
+    const env = await createTestEnv();
+    await env.db.execute({
+      sql: `INSERT INTO gateway_peer_links
+              (node_name, link_id, direction, mode, approval_state, token_hash, status, created_at, updated_at)
+            VALUES
+              ('peer_b', 'lnk_owner_b', 'outbound', 'owner', 'approved', 'hash_b', 'disconnected', 100, 100),
+              ('peer_talk', 'lnk_talk_1', 'outbound', 'talk', 'approved', 'hash_t', 'disconnected', 100, 100)`,
+    });
+    const issued = await env.dispatch(
+      new Request("http://127.0.0.1/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+    );
+    const enrolled = (await issued.json()) as {
+      enrollmentId: string;
+      pairingCode: string;
+      confirmationCode: string;
+    };
+    const key = generateEd25519Device();
+    await env.dispatch(
+      new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/enroll/claim", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          pairingCode: enrolled.pairingCode,
+          label: "Phone",
+          deviceKind: "phone",
+          authKind: "ed25519",
+          publicKeySpkiB64: key.spkiB64,
+          proofSignatureB64: key.sign(
+            canonicalEnrollmentProofPayload({
+              nodeId: env.signing.nodeId,
+              enrollmentCode: enrolled.pairingCode,
+              publicKeyFingerprint: key.fingerprint,
+            }),
+          ),
+        }),
+      }),
+    );
+    const approveRes = await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/enrollments/${enrolled.enrollmentId}/approve`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmationCode: enrolled.confirmationCode }),
+      }),
+    );
+    const { device } = (await approveRes.json()) as { device: { deviceId: string } };
+
+    const revokeRes = await env.dispatch(
+      new Request(`http://127.0.0.1/api/v1/devices/${device.deviceId}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reason: "lost_phone" }),
+      }),
+    );
+    expect(revokeRes.status).toBe(200);
+    expect(await revokeRes.json()).toMatchObject({ pendingRevocationPeers: ["peer_b"] });
+
+    const beforeSync = (await (await env.dispatch(new Request("http://127.0.0.1/api/v1/devices"))).json()) as {
+      pendingRevocations: Array<{ deviceId: string; linkId: string; node: string }>;
+      devices: Array<{ deviceId: string; pendingRevocationPeers: string[] }>;
+    };
+    expect(beforeSync.pendingRevocations).toMatchObject([
+      { deviceId: device.deviceId, linkId: "lnk_owner_b", node: "peer_b" },
+    ]);
+    expect(beforeSync.devices.find((d) => d.deviceId === device.deviceId)?.pendingRevocationPeers).toEqual(["peer_b"]);
+
+    const caller = { node: "home", kind: "human" as const, tier: "admin" as const, principalId: "local-operator" };
+    const failingManager = {
+      localNodeName: "home",
+      currentLinkMode: () => "owner" as const,
+      callRpc: async () => { throw new Error("peer offline"); },
+    };
+    await expect(
+      syncOwnerCredentialsWithPeer(failingManager as never, "peer_b", caller, env.db),
+    ).rejects.toThrow("peer offline");
+
+    const stillPending = (await (await env.dispatch(new Request("http://127.0.0.1/api/v1/devices"))).json()) as {
+      pendingRevocations: Array<{ deviceId: string; node: string }>;
+    };
+    expect(stillPending.pendingRevocations).toHaveLength(1);
+
+    const okManager = {
+      localNodeName: "home",
+      currentLinkMode: () => "owner" as const,
+      callRpc: async () => ({ body: { applied: 1, records: [] } }),
+    };
+    await syncOwnerCredentialsWithPeer(okManager as never, "peer_b", caller, env.db);
+
+    const afterSync = (await (await env.dispatch(new Request("http://127.0.0.1/api/v1/devices"))).json()) as {
+      pendingRevocations: Array<{ deviceId: string; node: string }>;
+      devices: Array<{ deviceId: string; pendingRevocationPeers: string[] }>;
+    };
+    expect(afterSync.pendingRevocations).toEqual([]);
+    expect(afterSync.devices.find((d) => d.deviceId === device.deviceId)?.pendingRevocationPeers).toEqual([]);
   });
 });
