@@ -2724,4 +2724,122 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("keeps a pinned link alive after remote hostname change while still rejecting mismatched nodeId and unpinned name changes", async () => {
+    const host = await createNode("host", { allowTalkMode: true });
+    const peer = await createNode("peer", { allowTalkMode: true });
+    const peerNodeId = peer.manager.localNodeId;
+
+    const invite = await host.manager.createInvite({
+      mode: "talk",
+      publicUrl: host.url,
+    });
+    await peer.manager.acceptInvite({ inviteCode: invite.inviteCode });
+    await waitFor(() => host.manager.isPeerConnected("peer") && peer.manager.isPeerConnected("host"));
+
+    const initialLink = await getPeerLink(host.db, "peer");
+    expect(initialLink?.remoteNodeId).toBe(peerNodeId);
+    expect(initialLink?.wireNodeName).toBe("peer");
+
+    // Simulate peer machine rename keeping nodeId, signing key, and link token unchanged.
+    const peerSecretRes = await peer.db.execute({
+      sql: "SELECT token_secret FROM gateway_peer_links WHERE node_name = ?",
+      args: ["host"],
+    });
+    const linkToken = String(peerSecretRes.rows[0]?.token_secret ?? "");
+    expect(linkToken.length).toBeGreaterThan(0);
+
+    const openRawHandshake = async (
+      claimedNode: string,
+      claimedNodeId: string,
+      headerNodeId = claimedNodeId,
+      headerNode = claimedNode,
+    ) =>
+      await new Promise<{ code?: number; reason?: string; welcomed: boolean }>((resolve) => {
+        const ws = new WebSocket(resolvePeerWsUrl(host.url), {
+          headers: {
+            authorization: `Bearer ${linkToken}`,
+            "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
+            "x-nexus-peer-node": headerNode,
+            "x-nexus-peer-node-id": headerNodeId,
+          },
+        });
+        let settled = false;
+        const done = (result: { code?: number; reason?: string; welcomed: boolean }) => {
+          if (settled) return;
+          settled = true;
+          try { ws.close(); } catch { /* ignore */ }
+          resolve(result);
+        };
+        ws.on("open", () => {
+          ws.send(JSON.stringify({
+            t: "peer.hello",
+            version: PEER_PROTOCOL_VERSION,
+            linkProtocolVersion: LINK_PROTOCOL_VERSION,
+            node: claimedNode,
+            nodeId: claimedNodeId,
+            capabilities: ["roster"],
+          }));
+        });
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as { t?: string };
+          if (msg.t === "peer.welcome") {
+            ws.send(JSON.stringify({
+              t: "roster.snapshot",
+              node: claimedNode,
+              revision: 2,
+              agents: [],
+            }));
+            done({ welcomed: true });
+          }
+        });
+        ws.on("close", (code, reasonBuf) => {
+          done({ code, reason: reasonBuf.toString("utf8"), welcomed: false });
+        });
+        ws.on("error", (err) => {
+          done({ reason: err.message, welcomed: false });
+        });
+      });
+
+    // 1. Renamed peer with matching pinned nodeId + valid link token stays connected and updates wireNodeName.
+    const renamed = await openRawHandshake("peer-renamed", peerNodeId);
+    expect(renamed.welcomed).toBe(true);
+    await waitFor(async () => (await getPeerLink(host.db, "peer"))?.wireNodeName === "peer-renamed");
+    expect((await getPeerLink(host.db, "peer"))?.node).toBe("peer");
+    expect((await getPeerLink(host.db, "peer"))?.remoteNodeId).toBe(peerNodeId);
+
+    // 2. Mismatched nodeId on the pinned link is still refused (both at upgrade and in peer.hello).
+    const wrongHeaderNodeId = await openRawHandshake("peer-spoofed", "00000000-0000-4000-8000-00000000dead");
+    expect(wrongHeaderNodeId.welcomed).toBe(false);
+    expect((await getPeerLink(host.db, "peer"))?.wireNodeName).toBe("peer-renamed");
+
+    const wrongFrameNodeId = await openRawHandshake(
+      "peer-spoofed",
+      "00000000-0000-4000-8000-00000000dead",
+      peerNodeId,
+    );
+    expect(wrongFrameNodeId.welcomed).toBe(false);
+    expect(wrongFrameNodeId.code).toBe(4403);
+    expect((await getPeerLink(host.db, "peer"))?.wireNodeName).toBe("peer-renamed");
+
+    // 3. Unpinned link still rejects a mismatched wire node name before pinning remoteNodeId
+    //    (both at upgrade and in peer.hello).
+    await host.db.execute({
+      sql: "UPDATE gateway_peer_links SET remote_node_id = NULL, wire_node_name = 'peer-orig' WHERE node_name = ?",
+      args: ["peer"],
+    });
+    const unpinnedHeaderMismatch = await openRawHandshake("peer-unpinned-rename", peerNodeId);
+    expect(unpinnedHeaderMismatch.welcomed).toBe(false);
+    expect((await getPeerLink(host.db, "peer"))?.remoteNodeId).toBeUndefined();
+
+    const unpinnedFrameMismatch = await openRawHandshake(
+      "peer-unpinned-rename",
+      peerNodeId,
+      peerNodeId,
+      "peer-orig",
+    );
+    expect(unpinnedFrameMismatch.welcomed).toBe(false);
+    expect(unpinnedFrameMismatch.code).toBe(1008);
+    expect((await getPeerLink(host.db, "peer"))?.remoteNodeId).toBeUndefined();
+  });
 });
