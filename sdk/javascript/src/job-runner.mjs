@@ -12,6 +12,7 @@
  * - Serialized load, tick, and save coordination (while letting handlers schedule tasks)
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -19,6 +20,8 @@ import { dirname } from 'node:path';
 export const DEFAULT_BACKOFF_MS = Object.freeze([30_000, 120_000, 300_000]);
 export const DEFAULT_MAX_FAILURES = 3;
 const MAX_LOG_ENTRIES = 100;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const ERROR_RETRY_DELAY_MS = 30_000;
 
 /** Extract Nexus's error text verbatim without rewriting or masking it. */
 export function verbatimErrorText(error) {
@@ -105,6 +108,13 @@ export class FileJobStateStore {
   }
 }
 
+function wasMutedNotification(target, ack) {
+  if (!target || typeof target.kind !== 'string') return false;
+  if (!ack || typeof ack !== 'object' || Array.isArray(ack)) return false;
+  if (ack.delivered === false || ack.status === 'muted_for_agent') return true;
+  return typeof ack.messageId !== 'string' || !ack.messageId.trim();
+}
+
 function emptyJobState() {
   return {
     lastRunSlot: null,
@@ -176,15 +186,27 @@ function delayForAttempt(backoffMs, failures) {
   return backoffMs[idx];
 }
 
-async function sendMessage(client, target, body, idempotencyKey) {
+async function sendMessage(client, target, body, idempotencyKey, defaultSource) {
   if (!target || typeof body !== 'string' || !body.trim()) return null;
+  if (typeof target.kind === 'string') {
+    if (!client.notifications || typeof client.notifications.send !== 'function') {
+      throw new TypeError('notification targets require a Nexus SDK client with notifications.send');
+    }
+    const { source, ...wireTarget } = target;
+    return client.notifications.send({
+      target: wireTarget,
+      body,
+      source: source ?? defaultSource,
+      idempotencyKey,
+    });
+  }
   if (typeof target.agentId === 'string' && target.agentId.trim()) {
     return client.messaging.dmById(target.agentId.trim(), body, { idempotencyKey });
   }
   if (typeof target.name === 'string' && target.name.trim()) {
     return client.messaging.dm(target.name.trim(), body, { idempotencyKey });
   }
-  throw new TypeError('message target must include agentId or name');
+  throw new TypeError('message target must include kind, agentId, or name');
 }
 
 function ensureJobRecord(state, jobId) {
@@ -205,6 +227,14 @@ export class JobRunner {
   #tickActive = false;
   #writeChain = Promise.resolve();
   #onLog;
+  #running = false;
+  #runToken = 0;
+  #unrefTimer = false;
+  #timer = null;
+  #onError = null;
+  #inflightWake = null;
+  #activeTickPromise = null;
+  #handlerContext = new AsyncLocalStorage();
 
   constructor({ client, stateStore = new MemoryJobStateStore(), clock = () => Date.now(), onLog = null } = {}) {
     if (!client || !client.messaging) {
@@ -279,6 +309,172 @@ export class JobRunner {
     return structuredClone(this.#state);
   }
 
+  /** Normalized per-job status view for UIs (e.g. showing failed jobs and exhausted tasks with verbatim reason). */
+  statuses() {
+    const taskCounts = new Map();
+    const failingByJob = new Map();
+    for (const task of Object.values(this.#state.tasks)) {
+      if (task.gaveUp || task.failures > 0) {
+        const list = failingByJob.get(task.jobId) ?? [];
+        list.push({
+          taskKey: task.taskKey,
+          status: task.status,
+          failures: task.failures,
+          gaveUp: task.gaveUp,
+          lastError: task.lastError,
+        });
+        failingByJob.set(task.jobId, list);
+      }
+      if (!task.gaveUp) {
+        taskCounts.set(task.jobId, (taskCounts.get(task.jobId) ?? 0) + 1);
+      }
+    }
+    const ids = new Set([
+      ...this.#jobs.keys(),
+      ...Object.keys(this.#state.jobs),
+      ...Object.values(this.#state.tasks).map((task) => task.jobId),
+    ]);
+    const out = [];
+    for (const id of ids) {
+      const rec = this.#state.jobs[id] ?? emptyJobState();
+      const failedTasks = failingByJob.get(id) ?? [];
+      const taskGaveUp = failedTasks.find((task) => task.gaveUp);
+      const taskRetrying = failedTasks.find((task) => task.status === 'retrying');
+      const gaveUp = rec.gaveUp || Boolean(taskGaveUp);
+      const status = gaveUp
+        ? 'failed'
+        : rec.status === 'retrying' || taskRetrying
+          ? 'retrying'
+          : rec.status;
+      const failures = Math.max(rec.failures, ...failedTasks.map((task) => task.failures));
+      const lastError = rec.lastError ?? taskGaveUp?.lastError ?? taskRetrying?.lastError ?? failedTasks[0]?.lastError ?? null;
+      out.push({
+        id,
+        status,
+        failures,
+        gaveUp,
+        lastError,
+        lastRunAtMs: rec.lastRunAtMs,
+        lastSuccessAtMs: rec.lastSuccessAtMs,
+        nextDueAtMs: rec.nextDueAtMs,
+        pendingKey: rec.pendingKey,
+        pendingTasks: taskCounts.get(id) ?? 0,
+        failedTasks,
+        logs: structuredClone(Array.isArray(rec.logs) ? rec.logs : []),
+      });
+    }
+    return out;
+  }
+
+  /** Earliest due timestamp across active interval jobs and scheduled tasks, or null. */
+  nextWakeAtMs() {
+    let earliest = null;
+    for (const job of this.#jobs.values()) {
+      if (!job.intervalMs) continue;
+      const rec = this.#state.jobs[job.id];
+      if (!rec || rec.gaveUp || rec.nextDueAtMs === null || rec.nextDueAtMs === undefined) continue;
+      if (earliest === null || rec.nextDueAtMs < earliest) {
+        earliest = rec.nextDueAtMs;
+      }
+    }
+    for (const task of Object.values(this.#state.tasks)) {
+      if (task.gaveUp || !this.#jobs.has(task.jobId)) continue;
+      if (earliest === null || task.dueAtMs < earliest) {
+        earliest = task.dueAtMs;
+      }
+    }
+    return earliest;
+  }
+
+  #clearTimer() {
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  #armTimer(overrideDelayMs = undefined) {
+    if (!this.#running) return;
+    this.#clearTimer();
+    let delayMs;
+    if (overrideDelayMs !== undefined) {
+      delayMs = Math.max(0, Math.min(overrideDelayMs, MAX_TIMER_DELAY_MS));
+    } else {
+      const nextAt = this.nextWakeAtMs();
+      if (nextAt === null) return;
+      delayMs = Math.max(0, Math.min(nextAt - this.#clock(), MAX_TIMER_DELAY_MS));
+    }
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      if (!this.#running) return;
+      const wake = (async () => {
+        try {
+          if (this.#activeTickPromise) {
+            await this.#activeTickPromise.catch(() => {});
+          } else {
+            await this.tick();
+          }
+          if (this.#running) this.#armTimer();
+        } catch (err) {
+          if (this.#onError) this.#onError(err);
+          if (this.#running) this.#armTimer(ERROR_RETRY_DELAY_MS);
+        } finally {
+          if (this.#inflightWake === wake) this.#inflightWake = null;
+        }
+      })();
+      this.#inflightWake = wake;
+    }, delayMs);
+    if (this.#unrefTimer) {
+      this.#timer.unref?.();
+    }
+  }
+
+  /**
+   * Start a single-alarm loop that sleeps until the earliest due job or task (zero polling).
+   * The timer stays referenced by default so standalone Node jobs remain alive until due.
+   * Safe to call repeatedly; `stop()` cancels the alarm and waits for any active tick.
+   */
+  async start({ onError = null, unref = false } = {}) {
+    if (this.#running) return;
+    const token = ++this.#runToken;
+    this.#running = true;
+    this.#unrefTimer = Boolean(unref);
+    this.#onError = typeof onError === 'function' ? onError : null;
+    try {
+      await this.#ensureLoaded();
+    } catch (err) {
+      if (this.#runToken === token) this.#running = false;
+      throw err;
+    }
+    if (!this.#running || this.#runToken !== token) return;
+    this.#armTimer();
+  }
+
+  /** Request stop synchronously without waiting on active work (safe inside a handler). */
+  requestStop() {
+    this.#runToken += 1;
+    this.#running = false;
+    this.#clearTimer();
+  }
+
+  /**
+   * Stop the single-alarm loop and wait for any in-flight tick (alarm or manual) to finish.
+   * When invoked from inside a running handler, behaves like `requestStop()` to avoid self-deadlock
+   * so the handler completes and durable state commits before exit.
+   */
+  async stop() {
+    this.requestStop();
+    if (this.#handlerContext.getStore() === this) {
+      return;
+    }
+    while (this.#inflightWake || this.#activeTickPromise) {
+      const wake = this.#inflightWake;
+      const active = this.#activeTickPromise;
+      if (wake) await wake.catch(() => {});
+      if (active) await active.catch(() => {});
+    }
+  }
+
   #pushLog(state, jobId, level, message, extra = {}) {
     const rec = ensureJobRecord(state, jobId);
     const entry = { ts: this.#clock(), level, message, ...extra };
@@ -295,7 +491,7 @@ export class JobRunner {
       throw new Error(`unknown job "${jobId}"`);
     }
     const id = `${jobId}:${taskKey}`;
-    return this.#mutate((draft) => {
+    const saved = await this.#mutate((draft) => {
       draft.tasks[id] = {
         instanceId: randomUUID(),
         jobId,
@@ -311,6 +507,8 @@ export class JobRunner {
       };
       return structuredClone(draft.tasks[id]);
     });
+    if (this.#running && !this.#tickActive) this.#armTimer();
+    return saved;
   }
 
   /** Cancel a scheduled task cleanly (safe to call from inside a running handler). */
@@ -318,11 +516,13 @@ export class JobRunner {
     await this.#ensureLoaded();
     const id = `${jobId}:${taskKey}`;
     // Check strictly inside #mutate so a cancel arriving during a deferred schedule save still cancels it.
-    return this.#mutate((draft) => {
+    const removed = await this.#mutate((draft) => {
       if (!draft.tasks[id]) return false;
       delete draft.tasks[id];
       return true;
     });
+    if (removed && this.#running && !this.#tickActive) this.#armTimer();
+    return removed;
   }
 
   async #notifyOwnerOnce(job, failures, lastOwnerNotifiedKey, failKey, verbatimError) {
@@ -330,9 +530,18 @@ export class JobRunner {
     const notice = `Job "${job.id}" failed ${failures} times and stopped retrying: ${verbatimError}`;
     const ownerKey = `${failKey}:owner`;
     try {
-      await sendMessage(this.#client, job.owner, notice, ownerKey);
+      const ack = await sendMessage(this.#client, job.owner, notice, ownerKey, job.id);
+      if (wasMutedNotification(job.owner, ack)) {
+        return {
+          notified: false,
+          muted: true,
+          key: failKey,
+          log: { level: 'warn', message: `Owner notice suppressed (muted): ${verbatimError}`, extra: { key: ownerKey } },
+        };
+      }
       return {
         notified: true,
+        muted: false,
         key: failKey,
         log: { level: 'warn', message: `Notified owner of failure: ${verbatimError}`, extra: { key: ownerKey } },
       };
@@ -357,6 +566,7 @@ export class JobRunner {
     });
 
     const sent = [];
+    const muted = [];
     const logs = [];
     const ctx = {
       jobId: job.id,
@@ -368,8 +578,12 @@ export class JobRunner {
       send: async (target, body, keySuffix = '') => {
         if (typeof body !== 'string' || !body.trim()) return null;
         const key = keySuffix ? `${idempotencyKey}:${keySuffix}` : idempotencyKey;
-        const ack = await sendMessage(this.#client, target, body, key);
-        sent.push({ key, ack });
+        const ack = await sendMessage(this.#client, target, body, key, job.id);
+        if (wasMutedNotification(target, ack)) {
+          muted.push({ key, ack });
+        } else {
+          sent.push({ key, ack });
+        }
         return ack;
       },
     };
@@ -377,7 +591,7 @@ export class JobRunner {
     let handlerFailed = false;
     let handlerError;
     try {
-      const result = await job.run(ctx);
+      const result = await this.#handlerContext.run(this, () => job.run(ctx));
       if (result && typeof result === 'object' && result.target && typeof result.body === 'string' && result.body.trim() && result.skip !== true) {
         await ctx.send(result.target, result.body, result.keySuffix ?? '');
       }
@@ -400,12 +614,17 @@ export class JobRunner {
         rec.lastSuccessAtMs = nowMs;
         rec.status = 'ok';
         rec.nextDueAtMs = nextIntervalSlot(nowMs, job.intervalMs, rec.nextDueAtMs);
-        if (sent.length === 0) {
+        if (sent.length === 0 && muted.length === 0) {
           this.#pushLog(draft, job.id, 'info', 'Completed quietly (nothing to say)', { slot });
+        } else if (sent.length === 0) {
+          this.#pushLog(draft, job.id, 'info', `Suppressed ${muted.length} muted notification(s)`, { slot, key: idempotencyKey });
+        } else if (muted.length > 0) {
+          this.#pushLog(draft, job.id, 'info', `Sent ${sent.length} message(s) (${muted.length} muted)`, { slot, key: idempotencyKey });
         } else {
           this.#pushLog(draft, job.id, 'info', `Sent ${sent.length} message(s)`, { slot, key: idempotencyKey });
         }
-        return { jobId: job.id, outcome: 'ok', sent: sent.length, idempotencyKey };
+        const outcome = sent.length === 0 && muted.length > 0 ? 'muted' : 'ok';
+        return { jobId: job.id, outcome, sent: sent.length, muted: muted.length, idempotencyKey };
       });
     }
 
@@ -458,7 +677,7 @@ export class JobRunner {
       send: async (target, body, keySuffix = '') => {
         if (typeof body !== 'string' || !body.trim()) return null;
         const key = keySuffix ? `${idempotencyKey}:${keySuffix}` : idempotencyKey;
-        return sendMessage(this.#client, target, body, key);
+        return sendMessage(this.#client, target, body, key, job.id);
       },
       scheduleTask: (key, dueAtMs, payload) => this.scheduleTask(job.id, key, dueAtMs, payload),
       cancelTask: (key) => this.cancelTask(job.id, key),
@@ -467,7 +686,7 @@ export class JobRunner {
     let handlerFailed = false;
     let handlerError;
     try {
-      await job.run(ctx);
+      await this.#handlerContext.run(this, () => job.run(ctx));
     } catch (err) {
       handlerFailed = true;
       handlerError = err;
@@ -527,10 +746,10 @@ export class JobRunner {
 
   /** Run every due interval job and every due one-shot task once (overlapping ticks are skipped). */
   async tick() {
-    await this.#ensureLoaded();
     if (this.#tickActive) return [];
     this.#tickActive = true;
-    try {
+    const run = (async () => {
+      await this.#ensureLoaded();
       const nowMs = this.#clock();
       const results = [];
 
@@ -564,7 +783,12 @@ export class JobRunner {
       }
 
       return results;
+    })();
+    this.#activeTickPromise = run;
+    try {
+      return await run;
     } finally {
+      if (this.#activeTickPromise === run) this.#activeTickPromise = null;
       this.#tickActive = false;
     }
   }

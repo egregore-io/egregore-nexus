@@ -424,3 +424,394 @@ test('cancelTask during deferred scheduleTask save removes it, payload clones at
   assert.ok(runner.snapshot().tasks['null-reject:k_null'], 'reject(null) must keep task for retry');
   assert.equal(runner.snapshot().tasks['null-reject:k_null'].failures, 1);
 });
+
+test('notification targets send via client.notifications.send with reused key and expose statuses()', async () => {
+  let now = 0;
+  const sentNotifications = [];
+  const client = {
+    messaging: {
+      async dmById() { throw new Error('should not send DM for notification target'); },
+      async dm() { throw new Error('should not send DM for notification target'); },
+    },
+    notifications: {
+      async send(input) {
+        sentNotifications.push(input);
+        if (input.target.agentId === 'a_owner') return { messageId: 'm_owner' };
+        throw Object.assign(new Error('wrapper'), { remoteMessage: 'agent not found' });
+      },
+    },
+  };
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'digest-watch',
+    intervalMs: 60_000,
+    maxFailures: 2,
+    backoffMs: [5_000],
+    owner: { kind: 'agent', agentId: 'a_owner', source: 'job-health' },
+    async run(ctx) {
+      await ctx.send({ kind: 'agent', agentId: 'a_target' }, 'Change summary');
+    },
+  });
+
+  await runner.load();
+  assert.equal(runner.nextWakeAtMs(), 60_000);
+
+  now = 60_000;
+  assert.equal((await runner.tick())[0].outcome, 'retry');
+  assert.equal(runner.nextWakeAtMs(), 65_000);
+
+  now = 65_000;
+  assert.equal((await runner.tick())[0].outcome, 'gave_up');
+  assert.equal(runner.nextWakeAtMs(), null);
+
+  assert.equal(sentNotifications.length, 3);
+  assert.equal(sentNotifications[0].source, 'digest-watch');
+  assert.equal(sentNotifications[1].source, 'digest-watch');
+  assert.equal(sentNotifications[0].idempotencyKey, sentNotifications[1].idempotencyKey);
+  assert.deepEqual(sentNotifications[0].target, { kind: 'agent', agentId: 'a_target' });
+  assert.equal(sentNotifications[2].source, 'job-health');
+  assert.deepEqual(sentNotifications[2].target, { kind: 'agent', agentId: 'a_owner' });
+  assert.match(sentNotifications[2].body, /agent not found/);
+
+  const [status] = runner.statuses();
+  assert.equal(status.id, 'digest-watch');
+  assert.equal(status.status, 'failed');
+  assert.equal(status.failures, 2);
+  assert.equal(status.gaveUp, true);
+  assert.equal(status.lastError, 'agent not found');
+  assert.equal(status.pendingTasks, 0);
+  assert.ok(status.logs.some((entry) => entry.level === 'error' && entry.message === 'agent not found'));
+});
+
+test('start() runs a single-alarm loop without polling, wakes early on scheduleTask, and stop() halts cleanly', async () => {
+  let runs = 0;
+  let resolveRun;
+  const firstRun = new Promise((resolve) => { resolveRun = resolve; });
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  runner.register({
+    id: 'one-shot',
+    async run(ctx) {
+      runs += 1;
+      resolveRun(ctx.taskKey);
+    },
+  });
+
+  await runner.start();
+  try {
+    assert.equal(runner.nextWakeAtMs(), null);
+    await runner.scheduleTask('one-shot', 'wake-1', Date.now() + 20, { ok: true });
+    assert.notEqual(runner.nextWakeAtMs(), null);
+    const key = await firstRun;
+    assert.equal(key, 'wake-1');
+    assert.equal(runs, 1);
+  } finally {
+    await runner.stop();
+  }
+
+  // Scheduling after stop() must not fire until started again.
+  await runner.scheduleTask('one-shot', 'wake-2', Date.now() + 5, { ok: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(runs, 1);
+});
+
+test('start() reports tick persistence errors via onError without spinning and backs off cleanly', async () => {
+  let errors = 0;
+  let failSave = true;
+  let backing = { version: 1, jobs: {}, tasks: {} };
+  const store = {
+    async load() { return structuredClone(backing); },
+    async save(state) {
+      if (failSave) throw new Error('disk temporarily unavailable');
+      backing = structuredClone(state);
+    },
+  };
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: store });
+  runner.register({
+    id: 'flaky',
+    async run() { return null; },
+  });
+  await runner.load().catch(() => {});
+  failSave = false;
+  await runner.scheduleTask('flaky', 't1', Date.now() + 10, {});
+  failSave = true;
+  await runner.start({ onError: () => { errors += 1; } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(errors, 1);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('stop() called while start() is still loading cancels the loop cleanly', async () => {
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+  let runs = 0;
+  const store = {
+    async load() {
+      await loadGate;
+      return {
+        version: 1,
+        jobs: {},
+        tasks: {
+          'due:t1': {
+            instanceId: 'inst-1',
+            jobId: 'due',
+            taskKey: 't1',
+            dueAtMs: Date.now() - 10,
+            payload: {},
+            pendingKey: 'job:due:t1',
+            failures: 0,
+            gaveUp: false,
+            lastError: null,
+            lastOwnerNotifiedKey: null,
+            status: 'scheduled',
+          },
+        },
+      };
+    },
+    async save() {},
+  };
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: store });
+  runner.register({
+    id: 'due',
+    async run() { runs += 1; },
+  });
+
+  const startP = runner.start();
+  await Promise.resolve();
+  await runner.stop();
+  releaseLoad();
+  await startP;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runs, 0);
+});
+
+test('statuses() surfaces exhausted and retrying one-shot tasks alongside pending work', async () => {
+  let now = 0;
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'task-only',
+    maxFailures: 2,
+    backoffMs: [1_000],
+    async run(ctx) {
+      if (ctx.taskKey === 'bad') throw new Error('provider rejected resume');
+    },
+  });
+
+  await runner.scheduleTask('task-only', 'bad', 0, {});
+  await runner.scheduleTask('task-only', 'pending', 999_999, {});
+
+  assert.equal((await runner.tick())[0].outcome, 'retry');
+  let [st] = runner.statuses();
+  assert.equal(st.status, 'retrying');
+  assert.equal(st.failures, 1);
+  assert.equal(st.gaveUp, false);
+  assert.equal(st.lastError, 'provider rejected resume');
+  assert.equal(st.pendingTasks, 2);
+  assert.equal(st.failedTasks.length, 1);
+
+  now = 1_000;
+  assert.equal((await runner.tick())[0].outcome, 'gave_up');
+  [st] = runner.statuses();
+  assert.equal(st.status, 'failed');
+  assert.equal(st.failures, 2);
+  assert.equal(st.gaveUp, true);
+  assert.equal(st.lastError, 'provider rejected resume');
+  assert.equal(st.pendingTasks, 1);
+  assert.equal(st.failedTasks[0].taskKey, 'bad');
+  assert.equal(st.failedTasks[0].gaveUp, true);
+});
+
+test('start() keeps standalone Node process alive until alarm fires and persists task removal before exit', async () => {
+  const { spawn } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'nexus-job-child-'));
+  const statePath = join(dir, 'state.json');
+  const scriptUrl = new URL('../src/job-runner.mjs', import.meta.url).href;
+  const code = `
+    import { createJobRunner, FileJobStateStore } from ${JSON.stringify(scriptUrl)};
+    const client = { messaging: { async dmById() { return { messageId: 'm_1' }; }, async dm() { return { messageId: 'm_1' }; } } };
+    const runner = createJobRunner({ client, stateStore: new FileJobStateStore(${JSON.stringify(statePath)}) });
+    runner.register({
+      id: 'child-wake',
+      async run() {
+        await runner.stop();
+        console.log('FIRED');
+      },
+    });
+    await runner.start();
+    await runner.scheduleTask('child-wake', 't1', Date.now() + 40, {});
+  `;
+  const { exitCode, stdout, stderr } = await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (chunk) => { out += chunk; });
+    child.stderr.on('data', (chunk) => { err += chunk; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ exitCode: code, stdout: out, stderr: err }));
+  });
+  assert.equal(exitCode, 0, stderr);
+  assert.match(stdout, /FIRED/);
+  const persisted = JSON.parse(await readFile(statePath, 'utf8'));
+  assert.deepEqual(persisted.tasks, {}, 'task must be durably deleted before child process exits');
+});
+
+test('muted {} notification acks record suppression without retry or false delivery claims', async () => {
+  let now = 0;
+  const calls = [];
+  const client = {
+    messaging: {
+      async dmById() { throw new Error('unexpected dm'); },
+      async dm() { throw new Error('unexpected dm'); },
+    },
+    notifications: {
+      async send(input) {
+        calls.push(input);
+        if (input.target.agentId === 'a_target') return {};
+        if (input.target.agentId === 'a_owner') return {};
+        return { messageId: 'm_ok' };
+      },
+    },
+  };
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'muted-job',
+    intervalMs: 60_000,
+    async run(ctx) {
+      await ctx.send({ kind: 'agent', agentId: 'a_target' }, 'Hello');
+    },
+  });
+  runner.register({
+    id: 'muted-owner-job',
+    intervalMs: 60_000,
+    maxFailures: 1,
+    owner: { kind: 'agent', agentId: 'a_owner' },
+    async run() {
+      throw new Error('boom');
+    },
+  });
+
+  await runner.load();
+  now = 60_000;
+  const results = await runner.tick();
+  const mutedRes = results.find((r) => r.jobId === 'muted-job');
+  assert.equal(mutedRes.outcome, 'muted');
+  assert.equal(mutedRes.sent, 0);
+  assert.equal(mutedRes.muted, 1);
+
+  const byId = new Map(runner.statuses().map((row) => [row.id, row]));
+  assert.ok(byId.get('muted-job').logs.some((l) => /Suppressed 1 muted/.test(l.message)));
+  assert.ok(!byId.get('muted-job').logs.some((l) => /Sent \d+ message/.test(l.message)));
+  assert.ok(byId.get('muted-owner-job').logs.some((l) => /Owner notice suppressed \(muted\)/.test(l.message)));
+  assert.ok(!byId.get('muted-owner-job').logs.some((l) => /Notified owner/.test(l.message)));
+  assert.equal(calls.length, 2);
+});
+
+test('tick() tracks activeTickPromise before load and stop() waits for manual already-due work', async () => {
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+  let releaseHandler;
+  const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
+  let handlerStarted;
+  const started = new Promise((resolve) => { handlerStarted = resolve; });
+  let runs = 0;
+  let finished = false;
+  const store = {
+    async load() {
+      await loadGate;
+      return {
+        version: 1,
+        jobs: {},
+        tasks: {
+          'slow-manual:due-now': {
+            instanceId: 'inst-due',
+            jobId: 'slow-manual',
+            taskKey: 'due-now',
+            dueAtMs: Date.now() - 10,
+            payload: {},
+            pendingKey: 'job:slow-manual:due-now',
+            failures: 0,
+            gaveUp: false,
+            lastError: null,
+            lastOwnerNotifiedKey: null,
+            status: 'scheduled',
+          },
+        },
+      };
+    },
+    async save() {},
+  };
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: store });
+  runner.register({
+    id: 'slow-manual',
+    async run(ctx) {
+      assert.equal(ctx.taskKey, 'due-now');
+      runs += 1;
+      handlerStarted();
+      await handlerGate;
+      finished = true;
+    },
+  });
+
+  // Start manual tick while store load is still pending, then call stop() immediately.
+  const manualTick = runner.tick();
+  let stopResolved = false;
+  const stopP = runner.stop().then(() => { stopResolved = true; });
+  await Promise.resolve();
+  assert.equal(stopResolved, false, 'stop() must wait while tick() is still loading');
+
+  releaseLoad();
+  await started;
+  assert.equal(runs, 1);
+  assert.equal(stopResolved, false, 'stop() must wait for manual handler to finish');
+
+  releaseHandler();
+  const [tickRes] = await Promise.all([manualTick, stopP]);
+  assert.equal(tickRes.length, 1);
+  assert.equal(tickRes[0].outcome, 'ok');
+  assert.equal(finished, true);
+  assert.equal(stopResolved, true);
+  assert.equal(runs, 1);
+});
+
+test('overlapping due alarm waits for manual already-due tick without zero-delay spin', async () => {
+  let releaseHandler;
+  const handlerGate = new Promise((resolve) => { releaseHandler = resolve; });
+  let handlerStarted;
+  const started = new Promise((resolve) => { handlerStarted = resolve; });
+  let runs = 0;
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  runner.register({
+    id: 'overlap-manual',
+    async run(ctx) {
+      assert.equal(ctx.taskKey, 'due-first');
+      runs += 1;
+      handlerStarted();
+      await handlerGate;
+    },
+  });
+
+  await runner.scheduleTask('overlap-manual', 'due-first', Date.now() - 10, {});
+  const manualTick = runner.tick();
+  await started;
+  // Start the alarm loop after manualTick owns the due task; alarm must wait on manualTick.
+  await runner.start();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(runs, 1);
+
+  const stopP = runner.stop();
+  releaseHandler();
+  const [tickRes] = await Promise.all([manualTick, stopP]);
+  assert.equal(tickRes.length, 1);
+  assert.equal(tickRes[0].outcome, 'ok');
+  assert.equal(runs, 1);
+});
