@@ -16,6 +16,17 @@ use nexus_store::repos::CommandIntents;
 use nexus_store::Store;
 use serde::{Deserialize, Serialize};
 
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 async fn test_state() -> AppState {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -330,6 +341,7 @@ async fn child_helper() {
     }
 }
 
+#[cfg(unix)]
 fn spawn_harness_child(
     harness_arg0: &str,
     role: &str,
@@ -348,6 +360,7 @@ fn spawn_harness_child(
     cmd.spawn().expect("spawn harness child")
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn red1_socket_peer_under_harness_cannot_claim_local_operator() {
     let state = test_state().await;
@@ -429,27 +442,30 @@ async fn red2_cli_ambient_refuses_harness_process_and_extended_markers() {
         );
     }
 
-    let temp = tempfile::tempdir().unwrap();
-    let out_path = temp.path().join("cli-ambient.json");
-    let mut child = spawn_harness_child("claude", "cli_ambient_probe", &out_path, None);
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(status.success(), "cli_ambient_probe child exited {status}");
+    #[cfg(unix)]
+    {
+        let temp = tempfile::tempdir().unwrap();
+        let out_path = temp.path().join("cli-ambient.json");
+        let mut child = spawn_harness_child("claude", "cli_ambient_probe", &out_path, None);
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.success(), "cli_ambient_probe child exited {status}");
 
-    let output: CliAmbientOutput =
-        serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
-    assert_eq!(
-        output.status, "err",
-        "CLI invoked under claude without env markers MUST fail closed, got {output:?}"
-    );
-    assert_eq!(output.code, Some(codes::UNAUTHORIZED));
-    assert!(output
-        .message
-        .as_deref()
-        .unwrap_or("")
-        .contains("nexus adopt"));
+        let output: CliAmbientOutput =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(
+            output.status, "err",
+            "CLI invoked under claude without env markers MUST fail closed, got {output:?}"
+        );
+        assert_eq!(output.code, Some(codes::UNAUTHORIZED));
+        assert!(output
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("nexus adopt"));
+    }
 }
 
 #[tokio::test]
@@ -643,7 +659,7 @@ async fn socket_peer_in_managed_nexus_mux_scope_is_refused() {
     let state = test_state().await;
     let temp = tempfile::tempdir().unwrap();
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     let probe = Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
         euid: my_uid,
@@ -705,7 +721,7 @@ async fn socket_peer_in_kitty_under_claude_ancestor_is_refused_with_adoption_hin
     let state = test_state().await;
     let temp = tempfile::tempdir().unwrap();
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     let probe = Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
         euid: my_uid,
@@ -759,7 +775,7 @@ async fn socket_peer_in_kitty_under_claude_ancestor_is_refused_with_adoption_hin
 #[tokio::test]
 async fn socket_peer_in_kitty_and_gateway_service_allows_local_operator() {
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
 
     for (cgroup_text, ancestors) in [
         (
@@ -831,7 +847,7 @@ async fn socket_peer_with_uid_mismatch_is_refused() {
     let state = test_state().await;
     let temp = tempfile::tempdir().unwrap();
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     let probe = Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
         euid: my_uid.wrapping_add(1),
@@ -923,7 +939,7 @@ async fn detached_child_of_any_managed_nexus_scope_is_refused_operator_authority
         let state = test_state().await;
         let temp = tempfile::tempdir().unwrap();
         let my_pid = std::process::id();
-        let my_uid = unsafe { libc::geteuid() };
+        let my_uid = current_euid();
         let probe = Arc::new(SyntheticPeerProbe {
             peer_pid: my_pid,
             euid: my_uid,

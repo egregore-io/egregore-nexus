@@ -1042,6 +1042,17 @@ mod tests {
         Json(json!([]))
     }
 
+    fn test_euid() -> u32 {
+        #[cfg(unix)]
+        {
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(unix))]
+        {
+            1000
+        }
+    }
+
     #[tokio::test]
     async fn local_admin_methods_and_local_operator_auth_attach_operator_token() {
         let store = Arc::new(Store::open(":memory:").await.unwrap());
@@ -1051,7 +1062,7 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let probe = Arc::new(CleanTerminalProbe {
-            uid: unsafe { libc::geteuid() },
+            uid: test_euid(),
         });
         let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
             state,
@@ -1090,7 +1101,7 @@ mod tests {
         let home_path = home.path().to_path_buf();
         let probe_for_client: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
             Arc::new(CleanTerminalProbe {
-                uid: unsafe { libc::geteuid() },
+                uid: test_euid(),
             });
         let resolved_token = tokio::task::spawn_blocking(move || {
             with_test_env_vars(
@@ -1195,7 +1206,7 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let probe = Arc::new(CleanTerminalProbe {
-            uid: unsafe { libc::geteuid() },
+            uid: test_euid(),
         });
         let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
             state,
@@ -1262,7 +1273,7 @@ mod tests {
         let req_for_op = req.clone();
         let probe_for_op: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
             Arc::new(CleanTerminalProbe {
-                uid: unsafe { libc::geteuid() },
+                uid: test_euid(),
             });
         let op_tok = tokio::task::spawn_blocking(move || {
             with_test_env_vars(

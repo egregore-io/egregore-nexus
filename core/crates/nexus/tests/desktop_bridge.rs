@@ -459,7 +459,7 @@ async fn stdio_bridge_round_trips_dm_acks_only_after_ack_and_survives_nack() {
             .as_str()
             .unwrap()
             .contains("wake up opencode"),
-        "batch text missing DM body: {batch1}"
+        "batch text missing DM body: {first_batch}"
     );
     // Before ack: message MUST NOT be settled yet.
     assert_not_settled(&state, &msg_id, "before client ack").await;

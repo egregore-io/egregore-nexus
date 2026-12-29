@@ -2,6 +2,8 @@
 //! Core packageRoot-overlap rejection, and live headed Claude outgoing model-text hook e2e.
 //! Runs entirely in an isolated temporary NEXUS_HOME (never touches ~/.nexus or port 4100).
 
+#![cfg(unix)]
+
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

@@ -165,9 +165,20 @@ impl ProcessProvenanceProbe for SyntheticPeerProbe {
     }
 }
 
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 fn clean_terminal_probe() -> Arc<dyn ProcessProvenanceProbe> {
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
         euid: my_uid,
@@ -185,7 +196,7 @@ fn clean_terminal_probe() -> Arc<dyn ProcessProvenanceProbe> {
 
 fn gateway_service_probe() -> Arc<dyn ProcessProvenanceProbe> {
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     Arc::new(SyntheticPeerProbe {
         peer_pid: my_pid,
         euid: my_uid,
@@ -348,7 +359,7 @@ async fn non_agent_operator_gets_ephemeral_token_and_boot_id_from_local_operator
 #[tokio::test]
 async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_child_keyring_isolated() {
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
 
     // 1. Agent cgroup scope claiming local-operator is refused before handle_query.
     let scope_state = test_state().await;
@@ -963,7 +974,7 @@ async fn reparented_nexus_acp_descendant_is_denied_on_local_operator_token() {
     );
 
     let my_pid = std::process::id();
-    let my_uid = unsafe { libc::geteuid() };
+    let my_uid = current_euid();
     let state = test_state().await;
     let temp = tempfile::tempdir().unwrap();
     let reparented_probe = Arc::new(SyntheticPeerProbe {

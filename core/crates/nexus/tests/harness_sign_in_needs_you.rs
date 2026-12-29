@@ -1,4 +1,5 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -171,6 +172,7 @@ fn rejects_non_https_and_credential_bearing_urls_and_ignores_unrelated_errors() 
     assert_eq!(default_sign_in_command("hermes"), "hermes login");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn proxy_401_marks_needs_setup_forwards_needs_you_and_input_seen_auto_clears() {
     let dir = tempfile::tempdir().unwrap();

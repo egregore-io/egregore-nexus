@@ -10,6 +10,8 @@
 //!   bounded shutdown (R5)
 //! - Cross-layer `outcome: "cancelled"` -> `200 OK` with `resolvedBy: "lens"` alignment
 
+#![cfg(unix)]
+
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 

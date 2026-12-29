@@ -194,6 +194,8 @@ async fn cli_resume_submits_exact_canonical_revive_without_launch_attach_or_prom
                 target: "rex".into(),
                 headless: false,
                 headed: false,
+                launch_config_file: None,
+                stop_conflicting: false,
             },
             false,
         )
@@ -261,6 +263,8 @@ async fn cli_resume_by_headed_opencode_session_keeps_that_exact_identity() {
                         target,
                         headless: false,
                         headed: false,
+                        launch_config_file: None,
+                        stop_conflicting: false,
                     },
                     false,
                 )
@@ -305,6 +309,8 @@ async fn cli_resume_rejects_a_daemon_success_that_replaces_the_selected_session(
                         target,
                         headless: false,
                         headed: false,
+                        launch_config_file: None,
+                        stop_conflicting: false,
                     },
                     true,
                 )
@@ -363,6 +369,8 @@ async fn cli_resume_rejects_missing_resume_id_before_enqueue() {
             target: "harbor".into(),
             headless: false,
             headed: false,
+            launch_config_file: None,
+            stop_conflicting: false,
         },
         false,
     )
@@ -439,6 +447,8 @@ async fn cli_resume_preserves_headless_acp_agy_transport_and_cwd() {
                 target: "kane".into(),
                 headless: false,
                 headed: false,
+                launch_config_file: None,
+                stop_conflicting: false,
             },
             false,
         )
@@ -472,6 +482,8 @@ async fn cli_resume_preserves_headless_acp_agy_transport_and_cwd() {
         attach_command: String::new(),
         headless: true,
         backend: Some("acp".into()),
+        auto_linked_account: None,
+        stopped_conflicting_session: None,
     });
     assert!(
         rendered.contains("(headless acp)") && !rendered.contains("attach with:"),

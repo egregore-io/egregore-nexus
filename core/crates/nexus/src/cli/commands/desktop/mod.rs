@@ -1707,6 +1707,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn push_via_codex_app_server_does_not_deadlock_on_large_stderr_output() {
         use std::os::unix::fs::PermissionsExt;

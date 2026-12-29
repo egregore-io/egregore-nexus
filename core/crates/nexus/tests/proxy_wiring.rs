@@ -897,6 +897,8 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
                     }),
                     ..Default::default()
                 }),
+                model: None,
+                effort: None,
             },
             &op.project,
             Some(&op),
@@ -935,6 +937,8 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
                     }),
                     ..Default::default()
                 }),
+                model: None,
+                effort: None,
             },
             &op.project,
             Some(&op),

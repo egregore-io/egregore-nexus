@@ -505,6 +505,7 @@ async fn retention_policy_reaps_surviving_transport_rows_at_24h_including_dead_l
         delivery_timeout_ttl_ms: 30 * 60 * 1_000,
         delivery_sweep_interval_ms: 60_000,
         subscription_next_retention_ms: 0,
+        prompt_steer_dlq_ttl_ms: nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
     };
     let sweep = reap_operational_tables_with_registry(
         &state.store,

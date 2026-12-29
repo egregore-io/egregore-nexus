@@ -45,6 +45,7 @@ fn policy_with_materializer_window(window_ms: i64) -> OperationalRetentionPolicy
         delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
         delivery_sweep_interval_ms: 60_000,
         subscription_next_retention_ms: 0,
+        prompt_steer_dlq_ttl_ms: nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
     }
 }
 

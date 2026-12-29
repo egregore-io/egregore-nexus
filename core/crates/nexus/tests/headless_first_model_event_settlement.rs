@@ -4,6 +4,8 @@
 //! `completion_timeout` is NEVER falsely dead-lettered as `completion_timeout` ("not delivered"),
 //! while a genuinely silent/wedged turn still fails with `completion_timeout`.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
