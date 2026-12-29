@@ -51,12 +51,14 @@ function scanProcEntries() {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
     try {
-      const cmdline = fs.readFileSync(`/proc/${name}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
+      const rawCmd = fs.readFileSync(`/proc/${name}/cmdline`, 'utf8');
+      const argv = rawCmd.split('\0').filter((s) => s.length > 0);
+      const cmdline = argv.join(' ').trim();
       let environ = '';
       try {
         environ = fs.readFileSync(`/proc/${name}/environ`, 'utf8');
       } catch {}
-      rows.push({ pid, cmdline, environ });
+      rows.push({ pid, cmdline, argv, environ });
     } catch {}
   }
   return rows;
@@ -1234,11 +1236,32 @@ export function evaluateTerminalAttachOutput({
   return { ok: true, matched };
 }
 
+export function isPooledCodexAppServerArgv(argv, nexusHome) {
+  if (!Array.isArray(argv) || !nexusHome) return false;
+  const scriptIdx = argv.findIndex((arg) => typeof arg === 'string' && path.basename(arg) === 'standin-codex.mjs');
+  if (scriptIdx < 0) return false;
+  const rest = argv.slice(scriptIdx + 1);
+  if (rest[0] !== 'app-server') return false;
+  if (rest.includes('--remote')) return false;
+  const expectedUri = `unix://${path.join(nexusHome, 'codex-app-server', 'codex.sock')}`;
+  let listenUri = null;
+  for (let i = 1; i < rest.length; i++) {
+    if (rest[i] === '--listen' && typeof rest[i + 1] === 'string') {
+      listenUri = rest[i + 1];
+      break;
+    }
+    if (typeof rest[i] === 'string' && rest[i].startsWith('--listen=')) {
+      listenUri = rest[i].slice('--listen='.length);
+      break;
+    }
+  }
+  return listenUri === expectedUri;
+}
+
 function findPooledCodexAppServerPids(nexusHome) {
-  const marker = `${nexusHome}/codex-app-server/codex.sock`;
   const pids = [];
   for (const p of scanProcEntries()) {
-    if (p.cmdline.includes('standin-codex.mjs') && p.cmdline.includes('app-server') && p.cmdline.includes(marker)) {
+    if (isPooledCodexAppServerArgv(p.argv, nexusHome)) {
       pids.push(p.pid);
     }
   }

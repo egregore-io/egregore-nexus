@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   evaluateIncarnationTransition,
   evaluateTerminalAttachOutput,
+  isPooledCodexAppServerArgv,
 } from './stop-resume-restart-cases.mjs';
 
 test('evaluateTerminalAttachOutput rejects silent timeout with zero output', () => {
@@ -131,4 +132,43 @@ test('evaluateIncarnationTransition passes full swap within 5s bound and explici
   });
   assert.equal(pooledCodex.ok, true);
   assert.deepEqual(pooledCodex.newlySpawned, [102]);
+});
+
+test('isPooledCodexAppServerArgv matches only app-server --listen with exact pooled URI and excludes --remote viewers', () => {
+  const home = '/work/run/h';
+  const uri = `unix://${home}/codex-app-server/codex.sock`;
+
+  assert.equal(
+    isPooledCodexAppServerArgv(['node', '/opt/matrix/standin-codex.mjs', 'app-server', '--listen', uri], home),
+    true,
+  );
+  assert.equal(
+    isPooledCodexAppServerArgv(['node', '/opt/matrix/standin-codex.mjs', 'app-server', `--listen=${uri}`], home),
+    true,
+  );
+  // Viewers embed `codex-app-server` in the socket path; must NEVER classify as the pooled server.
+  assert.equal(
+    isPooledCodexAppServerArgv(['node', '/opt/matrix/standin-codex.mjs', '--remote', uri], home),
+    false,
+  );
+  assert.equal(
+    isPooledCodexAppServerArgv(['node', '/opt/matrix/standin-codex.mjs', 'resume', '--remote', uri], home),
+    false,
+  );
+  assert.equal(
+    isPooledCodexAppServerArgv(['node', '/opt/matrix/standin-codex.mjs', 'app-server', '--listen', 'unix:///other/h/codex-app-server/codex.sock'], home),
+    false,
+  );
+
+  // When only server 100 is exempt (viewer 101 excluded), a stale viewer surviving restart fails.
+  const staleViewer = evaluateIncarnationTransition({
+    beforePids: [100, 101],
+    afterPids: [102, 101],
+    expectedCount: 2,
+    elapsedMs: 400,
+    maxMs: 5000,
+    sharedServerPids: [100],
+  });
+  assert.equal(staleViewer.ok, false);
+  assert.match(staleViewer.reason, /surviving=\[101\]/);
 });
