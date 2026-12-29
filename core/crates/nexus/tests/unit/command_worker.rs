@@ -6749,6 +6749,7 @@ async fn wait_for_command_terminal(
 async fn admin_spawn_does_not_block_identity_register_on_control_lane() {
     let exec = Arc::new(LaunchBarrierExec::new(false));
     let state = test_state_with_turn_exec(exec.clone()).await;
+    state.wait_for_runtime_identity_ready().await.unwrap();
     let operator = state
         .identity
         .register(human_register("operator", "ck_spawn_lane_op"))
@@ -6844,6 +6845,7 @@ async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
 
     let exec = Arc::new(LaunchBarrierExec::new(true));
     let state = test_state_with_turn_exec(exec.clone()).await;
+    state.wait_for_runtime_identity_ready().await.unwrap();
     let operator = state
         .identity
         .register(human_register("operator", "ck_spawn_delete_op"))
