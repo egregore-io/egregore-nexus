@@ -5404,8 +5404,9 @@ mod action_params_tests {
 #[cfg(test)]
 mod pre_write_settlement_tests {
     use super::{
-        apply_owner_profile_update, read_shared_owner_email, settle_tracked_interrupted,
-        OwnerProfileUpdateParams, PromptDeliveryEvents,
+        apply_owner_profile_update, read_shared_owner_email, resolve_dm_recipient_availability,
+        settle_tracked_interrupted, AppState, Caller, OwnerProfileUpdateParams,
+        PromptDeliveryEvents,
     };
     use crate::daemon::core_events::{CoreEventFilter, CoreEventHub, SubscriberDelivery};
     use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};

@@ -2406,6 +2406,7 @@ async fn dm_recipient_availability_resets_after_online_recovery_and_ignores_scri
 
     let send_to_recipient = |caller: Caller, body: &str| {
         let state = &state;
+        let body = body.to_owned();
         async move {
             let resp = dispatch(
                 state,
@@ -2416,7 +2417,7 @@ async fn dm_recipient_availability_resets_after_online_recovery_and_ignores_scri
                         serde_json::to_value(SendRequest {
                             to: SendTarget::dm_name("recipient-avail"),
                             summary: None,
-                            body: body.into(),
+                            body,
                             mention: vec![],
                             metadata: None,
                             idempotency_key: None,
