@@ -28,6 +28,7 @@ struct Outcomes {
     model: Option<Outcome>,
     directory: Option<Outcome>,
     initial_presence: Option<Result<InitialPresenceOutcome, String>>,
+    completed: Option<Outcome>,
 }
 
 #[derive(Clone)]
@@ -94,6 +95,23 @@ impl BootReadiness {
                 .map_err(|_| internal("boot outcome channel closed"))?;
         }
     }
+
+    #[allow(dead_code)]
+    pub(crate) async fn wait_boot_completed(&self) -> Result<(), NexusError> {
+        if self.unmanaged {
+            return Ok(());
+        }
+        let mut receiver = self.outcomes.subscribe();
+        loop {
+            if let Some(outcome) = receiver.borrow_and_update().completed.clone() {
+                return outcome.map_err(internal);
+            }
+            receiver
+                .changed()
+                .await
+                .map_err(|_| internal("boot outcome channel closed"))?;
+        }
+    }
 }
 
 pub(crate) struct BootGuard {
@@ -111,7 +129,10 @@ impl BootGuard {
                 outcomes
                     .directory
                     .get_or_insert_with(|| Err(reason.clone()));
-                outcomes.initial_presence.get_or_insert_with(|| Err(reason));
+                outcomes
+                    .initial_presence
+                    .get_or_insert_with(|| Err(reason.clone()));
+                outcomes.completed.get_or_insert_with(|| Err(reason));
             });
         }
     }
@@ -154,6 +175,9 @@ where
         });
         result?;
         backlog.await;
+        guard.readiness.outcomes.send_modify(|outcomes| {
+            outcomes.completed = Some(Ok(()));
+        });
         Ok(())
     }
     .await;

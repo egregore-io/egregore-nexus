@@ -5791,36 +5791,31 @@ async fn outer_activation_fixture() -> (
     SessionId,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let daemon = nexus_store::DaemonStore::open(dir.path().join("identity.db").to_str().unwrap())
+    let db_path = dir.path().join("identity.db");
+    let daemon = nexus_store::DaemonStore::open(db_path.to_str().unwrap())
         .await
         .unwrap();
     let identity_gate = daemon.identity().write_lock();
     let store = Arc::new(daemon.compatibility_store());
-    let executor = Arc::new(PtyTransport::default());
     let mut config = nexus_common::Config::default();
+    config.db_path = db_path.to_string_lossy().into_owned();
     config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_with_turn_exec(
         store.clone(),
         &config,
-        executor.clone(),
+        Arc::new(PtyTransport::default()),
     );
-    // Capture before the current-thread executor can poll boot. Its cloned AppState owns two
-    // executor Arcs (agent and LoopWiring.turn_exec), released only when spawn_boot_respawn's
-    // task exits. The keeper and periodic reconciler retain their Arcs; empty boot creates no
-    // event loops or recipient tasks. This witnesses boot completion, not just ingress readiness.
+    // Witness full boot completion (including backlog phase), not just ingress readiness.
+    // Waiting on BootReadiness avoids coupling to unrelated daemon-lifetime tasks spawned
+    // during boot (such as the owner-key unlock monitor).
     assert!(matches!(
         tokio::runtime::Handle::current().runtime_flavor(),
         tokio::runtime::RuntimeFlavor::CurrentThread
     ));
-    let boot_owned = Arc::strong_count(&executor);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while Arc::strong_count(&executor) == boot_owned {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("empty boot task must release its executor ownership");
-    assert_eq!(Arc::strong_count(&executor), boot_owned - 2);
+    tokio::time::timeout(Duration::from_secs(5), state.wait_for_boot_completed())
+        .await
+        .expect("empty boot task must complete")
+        .expect("empty boot task must succeed");
     state.wait_for_runtime_identity_ready().await.unwrap();
     assert!(state.pty_supervisor().is_none());
     let session = state
@@ -6183,6 +6178,61 @@ async fn outer_activation_resume_tolerates_session_telemetry_before_real_activat
 #[tokio::test]
 async fn outer_activation_resume_session_telemetry_does_not_mask_activation_failure() {
     outer_activation_resume_with_failed_session_telemetry(true).await;
+}
+
+#[tokio::test]
+async fn outer_activation_activity_liveness_busy_to_online_preserves_stopped_runtime() {
+    use nexus_store::repos::{AgentRuntimes, Sessions};
+    let (_dir, state, _identity_gate, session) = outer_activation_fixture().await;
+    let store = &state.store;
+    let before = AgentRuntimes::new(store)
+        .find_by_runtime_id(&session.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(before.active);
+    assert_eq!(before.stopped_at, Some(9));
+    assert_eq!(before.presence.as_deref(), Some("offline"));
+    assert_eq!(before.last_heartbeat, Some(1));
+
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET presence='busy' WHERE session_id=?1",
+            libsql::params![session.0.clone()],
+        )
+        .await
+        .unwrap();
+
+    // First pass exercises busy -> online through sync_activity_presence -> sync_turn_presence.
+    state.reconcile_activity_liveness_once().await;
+    let session_after = Sessions::new(store)
+        .find_by_session_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session_after.presence.as_deref(), Some("online"));
+    let runtime_after_first = AgentRuntimes::new(store)
+        .find_by_runtime_id(&session.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime_after_first, before);
+
+    // Second pass exercises the fallback runtime-presence sync branch when session is already online.
+    state.reconcile_activity_liveness_once().await;
+    let runtime_after_second = AgentRuntimes::new(store)
+        .find_by_runtime_id(&session.0)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runtime_after_second, before);
+
+    state.teardown_owned_transports_for_shutdown().await;
+    state
+        .drain_model_reporting_for_shutdown(Duration::from_secs(2))
+        .await
+        .unwrap();
 }
 
 async fn outer_activation_resume_required_projection_failure(status_read: bool) {

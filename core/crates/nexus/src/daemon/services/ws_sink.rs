@@ -1219,7 +1219,7 @@ impl WsSink {
             return None;
         }
         let _ = AgentRuntimes::new(store)
-            .set_presence(&session_id.0, target)
+            .set_presence_if_running(&session_id.0, target)
             .await;
         if let Ok(mut cache) = self.turn_presence_cache.lock() {
             if cache.len() >= 1024 {
