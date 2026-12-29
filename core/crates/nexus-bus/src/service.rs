@@ -43,7 +43,9 @@ use nexus_store::repos::{DeveloperEvents, Messages, Threads, Topics};
 use nexus_store::Store;
 use sha2::{Digest, Sha256};
 
-use crate::broadcast_messages::{broadcast_messages, WriteSpec};
+use crate::broadcast_messages::{
+    broadcast_messages, deliver_committed_message_push_once, WriteSpec,
+};
 use crate::error::to_port;
 use crate::policy::MessagePolicy;
 use crate::router::{Recipient, Resolved, Router};
@@ -79,6 +81,10 @@ pub struct CommittedBusMessage {
 /// durable transaction commits.
 pub trait CommittedMessageObserver: Send + Sync {
     fn on_committed_message(&self, msg: CommittedBusMessage);
+
+    /// Invoked if durable push-claim persistence still fails after bounded retries so live
+    /// subscribers can receive an explicit resync gap instead of silently missing the message.
+    fn on_committed_message_push_claim_failed(&self, _msg: &CommittedBusMessage) {}
 }
 
 #[derive(Clone)]
@@ -235,6 +241,8 @@ pub struct Bus {
     explicit_send_observer: OnceLock<Arc<dyn ExplicitSendObserver>>,
     message_listeners: OnceLock<Arc<dyn AcceptedMessageListeners>>,
     committed_message_observer: OnceLock<Arc<dyn CommittedMessageObserver>>,
+    /// Per-boot unique identity for two-phase committed-message push claims.
+    push_boot_id: String,
 }
 
 impl Bus {
@@ -287,6 +295,7 @@ impl Bus {
             explicit_send_observer: OnceLock::new(),
             message_listeners: OnceLock::new(),
             committed_message_observer: OnceLock::new(),
+            push_boot_id: nexus_common::new_trace_id(),
         }
     }
 
@@ -1247,6 +1256,8 @@ impl Bus {
         let explicit_send_commit = (!sender_kind.is_system())
             .then_some(explicit_send_commit)
             .flatten();
+        let committed_message_push = committed_message_push
+            .map(|(obs, msg)| (obs, msg, self.push_boot_id.clone()));
         let result = Box::pin(broadcast_messages(
             &self.store,
             &self.realtime,
@@ -1302,23 +1313,13 @@ impl Bus {
         else {
             return;
         };
-        let should_push = match Messages::new(&self.store)
-            .claim_committed_message_push(&committed.message_id, committed.created_at)
-            .await
-        {
-            Ok(claimed) => claimed,
-            Err(err) => {
-                tracing::warn!(
-                    message_id = %committed.message_id.0,
-                    error = %err,
-                    "failed to claim committed message push on retry"
-                );
-                false
-            }
-        };
-        if should_push {
-            observer.on_committed_message(committed);
-        }
+        deliver_committed_message_push_once(
+            Arc::clone(&self.store),
+            self.push_boot_id.clone(),
+            observer,
+            committed,
+        )
+        .await;
     }
 
     async fn load_committed_bus_message(

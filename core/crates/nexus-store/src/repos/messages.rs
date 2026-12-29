@@ -140,38 +140,114 @@ impl<'a> Messages<'a> {
         Ok(msg.id.clone())
     }
 
-    /// Atomically claim the one-time live-event push for a committed message.
-    ///
-    /// Returns `Ok(true)` the first time this `message_id` is claimed, and `Ok(false)` on any
-    /// subsequent attempt (including after an idempotent retry or post-commit recovery). The
-    /// helper table is created lazily in the transport database without bumping `schema_marker`,
-    /// preserving rollback compatibility with older releases.
-    pub async fn claim_committed_message_push(
-        &self,
-        message_id: &MessageId,
-        pushed_at: i64,
-    ) -> Result<bool, NexusError> {
-        let txn = self
-            .store
-            .begin_write_txn("messages.claim_committed_push")
+    /// Ensure the lazily-created `committed_message_pushes` helper table has the two-phase
+    /// `(state, boot_id)` columns without bumping `schema_marker`. Existing 2-column rows default
+    /// to `state = 'pushed'`.
+    async fn ensure_committed_push_table(txn: &crate::state::WriteTxn) -> Result<(), NexusError> {
+        txn.execute(
+            "CREATE TABLE IF NOT EXISTS committed_message_pushes (\
+                 message_id TEXT PRIMARY KEY,\
+                 pushed_at INTEGER NOT NULL,\
+                 state TEXT NOT NULL DEFAULT 'pushed',\
+                 boot_id TEXT\
+             )",
+            (),
+        )
+        .await?;
+        let mut has_state = false;
+        let mut has_boot_id = false;
+        let mut cols = txn
+            .query("PRAGMA table_info(committed_message_pushes)", ())
             .await?;
-        let outcome = async {
+        while let Some(row) = cols.next().await.map_err(store_err)? {
+            let name: String = row.get(1).map_err(store_err)?;
+            if name == "state" {
+                has_state = true;
+            } else if name == "boot_id" {
+                has_boot_id = true;
+            }
+        }
+        drop(cols);
+        if !has_state {
             txn.execute(
-                "CREATE TABLE IF NOT EXISTS committed_message_pushes (\
-                     message_id TEXT PRIMARY KEY,\
-                     pushed_at INTEGER NOT NULL\
-                 )",
+                "ALTER TABLE committed_message_pushes ADD COLUMN state TEXT NOT NULL DEFAULT 'pushed'",
                 (),
             )
             .await?;
-            let inserted = txn
-                .execute(
-                    "INSERT OR IGNORE INTO committed_message_pushes (message_id, pushed_at) \
-                     VALUES (?1, ?2)",
-                    params![message_id.0.clone(), pushed_at],
-                )
-                .await?;
-            Ok::<bool, NexusError>(inserted > 0)
+        }
+        if !has_boot_id {
+            txn.execute(
+                "ALTER TABLE committed_message_pushes ADD COLUMN boot_id TEXT",
+                (),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Begin a boot-scoped two-phase claim for pushing a committed message to the live observer.
+    ///
+    /// - Inserts `(message_id, pushed_at, 'pending', boot_id)` when no row exists -> `Ok(true)`.
+    /// - Returns `Ok(false)` if `state == 'pushed'` (already confirmed) or `state == 'pending'`
+    ///   for the same `boot_id` (already in flight on this boot).
+    /// - Reclaims a stale `'pending'` row left by a different (crashed) `boot_id` -> `Ok(true)`.
+    ///
+    /// Callers MUST NOT push on `Err(...)` and MUST call [`confirm_committed_message_push`]
+    /// immediately after the observer finishes so retries after restart never suppress an
+    /// unpushed message nor double-push a confirmed one.
+    pub async fn begin_committed_message_push_claim(
+        &self,
+        message_id: &MessageId,
+        pushed_at: i64,
+        boot_id: &str,
+    ) -> Result<bool, NexusError> {
+        let txn = self
+            .store
+            .begin_write_txn("messages.begin_committed_push_claim")
+            .await?;
+        let outcome = async {
+            Self::ensure_committed_push_table(&txn).await?;
+            let existing: Option<(String, Option<String>)> = {
+                let mut rows = txn
+                    .query(
+                        "SELECT state, boot_id FROM committed_message_pushes \
+                         WHERE message_id = ?1 LIMIT 1",
+                        params![message_id.0.clone()],
+                    )
+                    .await?;
+                match rows.next().await.map_err(store_err)? {
+                    Some(row) => {
+                        let st: String = row.get(0).map_err(store_err)?;
+                        let bid: Option<String> = row.get(1).ok();
+                        Some((st, bid))
+                    }
+                    None => None,
+                }
+            };
+            match existing {
+                None => {
+                    txn.execute(
+                        "INSERT INTO committed_message_pushes (message_id, pushed_at, state, boot_id) \
+                         VALUES (?1, ?2, 'pending', ?3)",
+                        params![message_id.0.clone(), pushed_at, boot_id],
+                    )
+                    .await?;
+                    Ok::<bool, NexusError>(true)
+                }
+                Some((state, _)) if state == "pushed" => Ok(false),
+                Some((_, Some(existing_boot))) if existing_boot == boot_id => Ok(false),
+                Some(_) => {
+                    let updated = txn
+                        .execute(
+                            "UPDATE committed_message_pushes \
+                             SET pushed_at = ?2, state = 'pending', boot_id = ?3 \
+                             WHERE message_id = ?1 AND state != 'pushed'",
+                            params![message_id.0.clone(), pushed_at, boot_id],
+                        )
+                        .await?;
+                    Ok(updated > 0)
+                }
+            }
         }
         .await;
         match outcome {
@@ -184,6 +260,52 @@ impl<'a> Messages<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Mark a boot-scoped committed message push claim as durably `'pushed'` after the observer
+    /// has run.
+    pub async fn confirm_committed_message_push(
+        &self,
+        message_id: &MessageId,
+        boot_id: &str,
+    ) -> Result<(), NexusError> {
+        let txn = self
+            .store
+            .begin_write_txn("messages.confirm_committed_push")
+            .await?;
+        let outcome = async {
+            Self::ensure_committed_push_table(&txn).await?;
+            txn.execute(
+                "UPDATE committed_message_pushes SET state = 'pushed' \
+                 WHERE message_id = ?1 AND boot_id = ?2",
+                params![message_id.0.clone(), boot_id],
+            )
+            .await?;
+            Ok::<(), NexusError>(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => {
+                txn.commit().await?;
+                Ok(())
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically begin an unconfirmed one-time live-event push claim for a committed message.
+    /// Kept for direct callers/tests; leaves `state = 'pending'` until confirmed so a crash
+    /// before observer delivery is recoverable on a fresh boot.
+    pub async fn claim_committed_message_push(
+        &self,
+        message_id: &MessageId,
+        pushed_at: i64,
+    ) -> Result<bool, NexusError> {
+        self.begin_committed_message_push_claim(message_id, pushed_at, "unconfirmed-claim")
+            .await
     }
 
     /// Fetch a message by id, scoped to the project. `None` if missing or in another project.

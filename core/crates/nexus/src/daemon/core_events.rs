@@ -2659,6 +2659,50 @@ impl CoreEventHub {
         });
     }
 
+    /// Signal an explicit live resync gap to subscribers listening for messaging/unread updates
+    /// when a committed message could not be pushed cleanly after bounded retries.
+    pub fn signal_message_resync_gap(&self) {
+        let seq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut state = lock(&self.live_state);
+            state.last_live_seq = state.last_live_seq.max(seq);
+        }
+        if self.subscriber_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let subs: Vec<Arc<SubscriberSlot>> = {
+            let map = lock(&self.subscribers);
+            map.values().cloned().collect()
+        };
+        for slot in subs {
+            let notify = {
+                let mut queue = lock(&slot.queue);
+                if !queue.filter.wants_event(EVENT_LIVE_MESSAGE)
+                    && !queue.filter.wants_event(EVENT_LIVE_UNREAD)
+                {
+                    false
+                } else {
+                    match &mut queue.gap_pending {
+                        Some(existing) => {
+                            existing.to_seq = existing.to_seq.max(seq);
+                        }
+                        None => {
+                            queue.gap_pending = Some(GapState {
+                                from_seq: seq,
+                                to_seq: seq,
+                                sessions: BTreeSet::new(),
+                            });
+                        }
+                    }
+                    true
+                }
+            };
+            if notify {
+                slot.wake.notify_one();
+            }
+        }
+    }
+
     fn fan_out(&self, frame: CoreEventFrame) {
         let subs: Vec<Arc<SubscriberSlot>> = {
             let map = lock(&self.subscribers);
