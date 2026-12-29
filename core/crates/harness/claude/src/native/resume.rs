@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 const RESUME_HOOK_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_RESUME_PENDING_OBJECT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRACKED_RESUME_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeHookHarvest {
@@ -25,7 +26,9 @@ pub enum HarvestError {
 #[derive(Default)]
 struct HookHarvestAccumulator {
     ids: BTreeSet<String>,
+    ids_overflowed: bool,
     latest_session_start: Option<String>,
+    latest_session_start_transcript: Option<PathBuf>,
     latest_transcript_by_session: HashMap<String, PathBuf>,
 }
 
@@ -44,14 +47,49 @@ impl HookHarvestAccumulator {
             .or_else(|| value.get("event"))
             .and_then(Value::as_str);
         if event == Some("SessionStart") {
+            let same_session = self.latest_session_start.as_deref() == Some(session_id.as_str());
             self.latest_session_start = Some(session_id.clone());
+            if let Some(transcript_path) = record.transcript_path.as_ref() {
+                self.latest_session_start_transcript = Some(PathBuf::from(transcript_path));
+            } else if !same_session {
+                self.latest_session_start_transcript =
+                    self.latest_transcript_by_session.get(&session_id).cloned();
+            }
         }
         if let Some(transcript_path) = record.transcript_path {
-            self.latest_transcript_by_session
-                .insert(session_id.clone(), PathBuf::from(transcript_path));
+            let path = PathBuf::from(transcript_path);
+            let is_latest_start = self.latest_session_start.as_deref() == Some(session_id.as_str());
+            if is_latest_start {
+                self.latest_session_start_transcript = Some(path.clone());
+            }
+            if self.latest_transcript_by_session.contains_key(&session_id)
+                || self.latest_transcript_by_session.len() < MAX_TRACKED_RESUME_SESSIONS
+            {
+                self.latest_transcript_by_session.insert(session_id.clone(), path);
+            } else if is_latest_start {
+                if let Some(evict_key) = self
+                    .latest_transcript_by_session
+                    .keys()
+                    .find(|k| Some(k.as_str()) != self.latest_session_start.as_deref())
+                    .cloned()
+                {
+                    self.latest_transcript_by_session.remove(&evict_key);
+                    self.latest_transcript_by_session.insert(session_id.clone(), path);
+                }
+            }
         }
-        self.ids.insert(session_id);
+        if self.ids.contains(&session_id) || self.ids.len() < MAX_TRACKED_RESUME_SESSIONS {
+            self.ids.insert(session_id);
+        } else {
+            self.ids_overflowed = true;
+        }
     }
+}
+
+fn oversized_record_error() -> HarvestError {
+    HarvestError::Io(format!(
+        "hook log record exceeded {MAX_RESUME_PENDING_OBJECT_BYTES} bytes before completion"
+    ))
 }
 
 fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestError> {
@@ -66,7 +104,6 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
     let mut acc = HookHarvestAccumulator::default();
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; RESUME_HOOK_CHUNK_BYTES];
-    let mut skipping_oversized_line = false;
 
     loop {
         let read = file
@@ -74,16 +111,7 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
             .map_err(|e| HarvestError::Io(e.to_string()))?;
         let at_eof = read == 0;
         if read > 0 {
-            if skipping_oversized_line {
-                if let Some(nl) = chunk[..read].iter().position(|&b| b == b'\n') {
-                    skipping_oversized_line = false;
-                    pending.extend_from_slice(&chunk[nl + 1..read]);
-                } else {
-                    continue;
-                }
-            } else {
-                pending.extend_from_slice(&chunk[..read]);
-            }
+            pending.extend_from_slice(&chunk[..read]);
         }
 
         let mut consumed = 0usize;
@@ -120,13 +148,7 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
                     if !at_eof && pending.len() < MAX_RESUME_PENDING_OBJECT_BYTES {
                         break;
                     }
-                    // Skip an oversized/malformed line without retaining unbounded bytes.
-                    pending.clear();
-                    consumed = 0;
-                    if !at_eof {
-                        skipping_oversized_line = true;
-                    }
-                    break;
+                    return Err(oversized_record_error());
                 }
             }
         }
@@ -135,14 +157,9 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
             pending.drain(..consumed);
         }
         if pending.len() > MAX_RESUME_PENDING_OBJECT_BYTES {
-            if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
-                pending.drain(..=nl);
-            } else {
-                pending.clear();
-                if !at_eof {
-                    skipping_oversized_line = true;
-                }
-            }
+            // Never silently discard an oversized record (which could be a valid SessionStart
+            // superseding an earlier session id). Fail explicitly instead of resuming stale state.
+            return Err(oversized_record_error());
         }
         if at_eof {
             break;
@@ -158,15 +175,17 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
 /// ordered and stay ambiguous.
 pub fn harvest_claude_hook_resume_id(path: &Path) -> Result<ClaudeHookHarvest, HarvestError> {
     let mut acc = stream_hook_harvest(path)?;
-    let session_id = match acc.ids.len() {
-        0 => return Err(HarvestError::NoNativeSessionId),
-        1 => acc.ids.into_iter().next().expect("one id"),
+    let session_id = match (acc.ids.len(), acc.ids_overflowed) {
+        (0, false) => return Err(HarvestError::NoNativeSessionId),
+        (1, false) => acc.ids.into_iter().next().expect("one id"),
         _ => match acc.latest_session_start {
             Some(started) => started,
             None => return Err(HarvestError::AmbiguousNativeSessionId(acc.ids)),
         },
     };
-    let transcript_path = acc.latest_transcript_by_session.remove(&session_id);
+    let transcript_path = acc
+        .latest_session_start_transcript
+        .or_else(|| acc.latest_transcript_by_session.remove(&session_id));
     Ok(ClaudeHookHarvest {
         session_id,
         transcript_path,
