@@ -1037,6 +1037,7 @@ mod tests {
     #[tokio::test]
     async fn device_pair_list_approve_refuse_grants_revoke_hit_exact_gateway_routes() {
         let dir = TempDir::new().unwrap();
+        let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
         let (url, state, _server) = spawn_mock_device_gateway().await;
         write_gateway_discovery(&dir, &url);
 
@@ -1255,6 +1256,7 @@ mod tests {
     #[tokio::test]
     async fn gateway_403_404_409_errors_surface_cleanly() {
         let dir = TempDir::new().unwrap();
+        let _ipc = crate::daemon::daemon_ipc::spawn_mock_operator_token_ipc(dir.path(), "nx_op_test");
         let (url, state, _server) = spawn_mock_device_gateway().await;
         write_gateway_discovery(&dir, &url);
 

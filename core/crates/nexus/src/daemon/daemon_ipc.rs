@@ -535,6 +535,107 @@ pub fn daemon_ipc_endpoint_manifest_path(nexus_home: &Path) -> PathBuf {
     nexus_home.join(ENDPOINT_MANIFEST)
 }
 
+#[cfg(test)]
+pub(crate) struct MockOperatorIpcGuard {
+    task: JoinHandle<()>,
+    socket_path: PathBuf,
+    manifest_path: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for MockOperatorIpcGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+        cleanup_socket_path(&self.socket_path);
+        let _ = std::fs::remove_file(&self.manifest_path);
+    }
+}
+
+/// Bind a minimal local IPC endpoint answering `local.operator.token` for CLI mock-gateway tests.
+#[cfg(test)]
+pub(crate) fn spawn_mock_operator_token_ipc(
+    nexus_home: &Path,
+    operator_token: &str,
+) -> MockOperatorIpcGuard {
+    #[cfg(windows)]
+    crate::daemon::win_pipe_security::ensure_private_dir_win32(nexus_home).unwrap();
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(nexus_home).unwrap();
+    let socket_path = daemon_ipc_socket_path(nexus_home);
+    let manifest_path = daemon_ipc_endpoint_manifest_path(nexus_home);
+    let endpoint = DaemonIpcEndpoint {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        path: socket_path.clone(),
+        token: Uuid::new_v4().to_string(),
+        daemon_boot_id: "mock-operator-ipc-boot".to_string(),
+        created_at: now(),
+        node_id: None,
+    };
+    cleanup_socket_path(&socket_path);
+    let reply_token = operator_token.to_string();
+    #[cfg(unix)]
+    let task = {
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let reply_token = reply_token.clone();
+                tokio::spawn(async move {
+                    if let Ok(wire) =
+                        read_json_frame::<_, DaemonIpcWireRequest>(&mut stream).await
+                    {
+                        let resp = DaemonIpcResponse::success(
+                            wire.request.request_id,
+                            json!({ "token": reply_token }),
+                        );
+                        let _ = write_json_frame(&mut stream, &resp).await;
+                    }
+                });
+            }
+        })
+    };
+    #[cfg(windows)]
+    let task = {
+        let name = socket_path.to_string_lossy().into_owned();
+        let first = crate::daemon::win_pipe_security::create_owner_only_pipe(&name, true).unwrap();
+        tokio::spawn(async move {
+            let mut server = first;
+            loop {
+                if server.connect().await.is_err() {
+                    break;
+                }
+                let mut connected = server;
+                let Ok(next) =
+                    crate::daemon::win_pipe_security::create_owner_only_pipe(&name, false)
+                else {
+                    break;
+                };
+                server = next;
+                let reply_token = reply_token.clone();
+                tokio::spawn(async move {
+                    if let Ok(wire) =
+                        read_json_frame::<_, DaemonIpcWireRequest>(&mut connected).await
+                    {
+                        let resp = DaemonIpcResponse::success(
+                            wire.request.request_id,
+                            json!({ "token": reply_token }),
+                        );
+                        let _ = write_json_frame(&mut connected, &resp).await;
+                    }
+                });
+            }
+        })
+    };
+    write_daemon_ipc_endpoint(&manifest_path, &endpoint).unwrap();
+    MockOperatorIpcGuard {
+        task,
+        socket_path,
+        manifest_path,
+    }
+}
+
 pub fn read_daemon_ipc_endpoint(nexus_home: &Path) -> Option<DaemonIpcEndpoint> {
     let raw = std::fs::read_to_string(daemon_ipc_endpoint_manifest_path(nexus_home)).ok()?;
     serde_json::from_str(&raw).ok()
