@@ -3473,6 +3473,27 @@ mod step_stamping_tests {
             "B's standalone settlement must not fold A's buffered events as interrupted"
         );
 
+        // Check B's stored row and catch-up replay BEFORE A commits (unified store evicts
+        // stream_events on each foreground turn_end commit).
+        let (rows_before_a_end, _) = nexus_store::repos::StreamEvents::new(&store)
+            .since_with_eviction(&sid, 0)
+            .await
+            .unwrap();
+        let mut saw_b_stored = false;
+        for row in &rows_before_a_end {
+            let raw: serde_json::Value = serde_json::from_str(&row.data).unwrap();
+            let replay = crate::daemon::gateway_stream_socket::decode_agent_catchup_data(row);
+            assert!(
+                replay.get("standaloneSettlement").is_none(),
+                "standaloneSettlement must not leak on catch-up replay: {replay}"
+            );
+            if raw["clientMessageId"] == "cm_b" && row.kind == "turn_end" {
+                assert_eq!(raw["standaloneSettlement"], serde_json::json!(true));
+                saw_b_stored = true;
+            }
+        }
+        assert!(saw_b_stored, "B's standalone settlement row must be stored before A commits");
+
         // Now A finishes normally: deferred fold must record A's turn as `final`, NOT `interrupted`.
         sink.emit(WsEvent::AgentUpdate {
             session_id: sid.clone(),
@@ -3518,6 +3539,21 @@ mod step_stamping_tests {
             }),
         })
         .await;
+        let mut saw_c_live = false;
+        while let Ok(notif) = rx.try_recv() {
+            if let Some(Ok(WsEvent::AgentUpdate { kind, data, .. })) =
+                notif.params.map(serde_json::from_value::<WsEvent>)
+            {
+                if kind == AgentUpdateKind::TurnEnd && data["clientMessageId"] == "cm_c" {
+                    assert!(
+                        data.get("standaloneSettlement").is_none(),
+                        "ordinary TurnEnd must strip standaloneSettlement on live wire: {data}"
+                    );
+                    saw_c_live = true;
+                }
+            }
+        }
+        assert!(saw_c_live, "C's interrupted TurnEnd must publish on live wire");
         let mut turn_rows = store
             .conn
             .query(
@@ -3535,31 +3571,5 @@ mod step_stamping_tests {
             vec!["final".to_string(), "interrupted".to_string()],
             "ordinary TurnEnd must never inherit reserved standaloneSettlement marker"
         );
-
-        // Verify stored row for B carries standaloneSettlement internally, while catch-up replay
-        // strips it before forwarding on reconnect.
-        let (rows, _) = nexus_store::repos::StreamEvents::new(&store)
-            .since_with_eviction(&sid, 0)
-            .await
-            .unwrap();
-        let mut saw_b_stored = false;
-        let mut saw_c_stored = false;
-        for row in &rows {
-            let raw: serde_json::Value = serde_json::from_str(&row.data).unwrap();
-            let replay = crate::daemon::gateway_stream_socket::decode_agent_catchup_data(row);
-            assert!(
-                replay.get("standaloneSettlement").is_none(),
-                "standaloneSettlement must not leak on catch-up replay: {replay}"
-            );
-            if raw["clientMessageId"] == "cm_b" && row.kind == "turn_end" {
-                assert_eq!(raw["standaloneSettlement"], serde_json::json!(true));
-                saw_b_stored = true;
-            }
-            if raw["clientMessageId"] == "cm_c" && row.kind == "turn_end" {
-                assert!(raw.get("standaloneSettlement").is_none());
-                saw_c_stored = true;
-            }
-        }
-        assert!(saw_b_stored && saw_c_stored);
     }
 }
