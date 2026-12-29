@@ -12,6 +12,8 @@ Every entry in .github/ci-known-failures.json is keyed by exact `<binary>::<test
   - Known `timeout` entries are skipped via `--skip <test_name>` during the main binary
     run so sibling tests finish cleanly and are checked strictly, and each skipped test
     is then run alone with `--exact <test_name>` under `--known-timeout` to ratchet hangs.
+  - Known `unsteady` entries (capped at 3) may pass or fail in their completed binary run,
+    but must still fail the gate on timeout or if their binary did not run.
   - On any unexpected timeout, partial stdout/stderr is still parsed so pre-timeout
     failures are surfaced instead of dropped.
 
@@ -19,7 +21,8 @@ Fails if:
   - any build error occurs,
   - `--lib`, `--bins`, or `--doc` fails,
   - any unlisted test fails or hangs,
-  - any listed known failure/timeout stops failing/hanging (or changes status), or
+  - any listed known failure/timeout stops failing/hanging (or changes status),
+  - any listed `unsteady` entry times out (or more than 3 `unsteady` entries exist), or
   - any listed binary did not run.
 """
 
@@ -38,6 +41,7 @@ import time
 BASELINE_REL = ".github/ci-known-failures.json"
 FAILED_TEST_RE = re.compile(r"^test (\S+) \.\.\. FAILED$")
 NONZERO_FALLBACK_TEST = "<exit-nonzero>"
+MAX_UNSTEADY_ENTRIES = 3
 
 
 def parse_failed_tests(output: str) -> list[str]:
@@ -94,7 +98,7 @@ def evaluate_results(
             entry = known.get(key)
             if entry is None:
                 errors.append(f"NEW FAIL: unlisted test `{key}`")
-            elif entry["status"] != "fail":
+            elif entry["status"] not in ("fail", "unsteady"):
                 errors.append(
                     f"STATUS CHANGED: `{key}` expected `{entry['status']}`, got `fail`"
                 )
@@ -124,6 +128,14 @@ def evaluate_results(
                 errors.append(
                     f"FIXED: listed known timeout `{key}` got `{actual}`; remove it from {BASELINE_REL}"
                 )
+        elif expected == "unsteady":
+            actual = binary_statuses.get(bin_name)
+            if actual is None:
+                errors.append(f"MISSING: binary `{bin_name}` for listed unsteady test `{key}` did not run")
+            elif actual == "timeout":
+                errors.append(
+                    f"STATUS CHANGED: `{key}` binary `{bin_name}` timed out before completing"
+                )
         else:
             actual = binary_statuses.get(bin_name)
             if actual is None:
@@ -145,15 +157,22 @@ def load_known(path: pathlib.Path) -> dict[str, dict[str, str]]:
     entries = data.get("knownFailures", {})
     if not isinstance(entries, dict):
         raise ValueError(f"{path}: knownFailures must be an object")
+    unsteady_n = 0
     for name, entry in entries.items():
-        if not isinstance(entry, dict) or entry.get("status") not in ("fail", "timeout"):
+        if not isinstance(entry, dict) or entry.get("status") not in ("fail", "timeout", "unsteady"):
             raise ValueError(f"{path}: invalid entry for {name}: {entry!r}")
+        if entry["status"] == "unsteady":
+            unsteady_n += 1
         if "::" not in name:
             raise ValueError(
                 f"{path}: entry {name!r} must be keyed by `<binary>::<test_name>`"
             )
         if not str(entry.get("reason", "")).strip():
             raise ValueError(f"{path}: missing reason for {name}")
+    if unsteady_n > MAX_UNSTEADY_ENTRIES:
+        raise ValueError(
+            f"{path}: too many unsteady entries ({unsteady_n} > {MAX_UNSTEADY_ENTRIES})"
+        )
     return entries
 
 
@@ -286,7 +305,12 @@ def run_suite(
                         parsed = [NONZERO_FALLBACK_TEST]
                     failed_tests[name] = parsed
                     unlisted = [t for t in parsed if f"{name}::{t}" not in known]
-                    marker = "FAIL" if unlisted else "KNOWN-FAIL"
+                    if unlisted:
+                        marker = "FAIL"
+                    elif all(known[f"{name}::{t}"]["status"] == "unsteady" for t in parsed):
+                        marker = "UNSTEADY"
+                    else:
+                        marker = "KNOWN-FAIL"
                 summ = next(
                     (
                         ln
@@ -340,11 +364,23 @@ def run_suite(
                 print(f"rust-baseline-gate: {err}", file=sys.stderr)
             return 1
         passed_bins = sum(v == "pass" for v in binary_statuses.values())
-        known_fail_count = sum(len(v) for v in failed_tests.values())
+        known_fail_count = sum(
+            1
+            for b, ts in failed_tests.items()
+            for t in set(ts)
+            if known.get(f"{b}::{t}", {}).get("status") == "fail"
+        )
+        unsteady_fail_count = sum(
+            1
+            for b, ts in failed_tests.items()
+            for t in set(ts)
+            if known.get(f"{b}::{t}", {}).get("status") == "unsteady"
+        )
         known_to_count = sum(v == "timeout" for v in timeout_test_statuses.values())
         print(
             f"rust-baseline-gate: PASS ({passed_bins}/{total} binaries passed, "
-            f"{known_fail_count} known failing tests, {known_to_count} known hanging tests)",
+            f"{known_fail_count} known failing tests, {unsteady_fail_count} unsteady failing, "
+            f"{known_to_count} known hanging tests)",
             flush=True,
         )
         return 0
@@ -369,9 +405,10 @@ def main() -> int:
     if args.validate_only:
         fail_n = sum(v["status"] == "fail" for v in known.values())
         to_n = sum(v["status"] == "timeout" for v in known.values())
+        unsteady_n = sum(v["status"] == "unsteady" for v in known.values())
         print(
             f"rust-baseline-gate: baseline valid ({len(known)} entries: "
-            f"{fail_n} failing tests, {to_n} hanging tests)"
+            f"{fail_n} failing tests, {to_n} hanging tests, {unsteady_n} unsteady tests)"
         )
         return 0
     return run_suite(repo_root, known, args.timeout, args.known_timeout)

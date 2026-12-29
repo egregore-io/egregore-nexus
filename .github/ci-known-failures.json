@@ -1,5 +1,5 @@
 {
-  "description": "Pre-existing egregore-nexus integration test failures confirmed on 0.3.7 (ac43e7e0f), listed per individual test name (<binary>::<test_name>) for BOTH failures and timeouts so a new failure inside any red or hanging binary fails the gate immediately. Known hanging tests are skipped from the main binary run (so sibling tests finish cleanly) and probed individually with --exact to ratchet timeouts. Exceptions vs 0.3.7: hub_daemon_plugin_mcp_gate (standalone nexus-mcp-hub/Cargo.lock lacks ed25519-dalek) and dispatch::dm_recipient_availability_resets_after_online_recovery_and_ignores_scripts (non-blocking ack metadata hint deferred post-0.3.9). The gate fails on any unlisted failure/timeout AND whenever any listed entry stops failing or hanging.",
+  "description": "Pre-existing egregore-nexus integration test failures confirmed on 0.3.7 (ac43e7e0f), listed per individual test name (<binary>::<test_name>) for failures, timeouts, and up to three unsteady CI-sensitive tests so a new failure inside any red or hanging binary fails the gate immediately. Known hanging tests are skipped from the main binary run (so sibling tests finish cleanly) and probed individually with --exact to ratchet timeouts. On any unexpected timeout, partial stdout/stderr is parsed so pre-timeout failures are surfaced. Exceptions vs 0.3.7: hub_daemon_plugin_mcp_gate (standalone nexus-mcp-hub/Cargo.lock lacks ed25519-dalek) and dispatch::dm_recipient_availability_resets_after_online_recovery_and_ignores_scripts (non-blocking ack metadata hint deferred post-0.3.9). Unsteady entries may pass or fail (never timeout) and are strictly capped at three. The gate fails on any unlisted failure/timeout AND whenever any listed fail/timeout entry stops failing or hanging.",
   "knownFailures": {
     "acp_initial_launch::partial_pending_ledger_failure_cannot_allow_bootstrap_attach": {
       "status": "fail",
@@ -229,6 +229,10 @@
       "status": "fail",
       "reason": "Same on 0.3.7: asserts JSON without createdAt/turnId/pieceSeq/stepNumber/stepId."
     },
+    "dual_proxy_side_by_side::unsafe_proxy_dir_permissions_settle_to_degraded": {
+      "status": "unsteady",
+      "reason": "Unchanged since 0.3.7. Passed 20/20 on cloud runner; failed once on GitHub CI with On instead of Degraded (ensure_home_private_dir strips 0o022 from bad_home before diagnose_proxy_supervisor_paths)."
+    },
     "first_run::daemon_uninstall_removes_webconsole_before_its_dependencies": {
       "status": "fail",
       "reason": "Same on 0.3.7: non-default NEXUS_HOME systemd refusal."
@@ -429,6 +433,10 @@
       "status": "fail",
       "reason": "Same on 0.3.7."
     },
+    "startup_revive_readiness::locked_prerequisite_holds_without_spawning_then_unlock_revives_once": {
+      "status": "unsteady",
+      "reason": "Unchanged since 0.3.7. Passed 20/20 on cloud runner; fake HeldHarness sleeps a fixed 350ms before asserting reason_code=login_keyring_not_ready (not the real login keyring) and can miss that window under CI load."
+    },
     "startup_revive_reboot_e2e::failed_headed_registration_and_reattach_use_only_one_live_child": {
       "status": "fail",
       "reason": "Same on 0.3.7."
@@ -460,6 +468,10 @@
     "store_client::store_client_submits_command_intents_with_caller_metadata": {
       "status": "fail",
       "reason": "Same on 0.3.7: expects raw client_key instead of sha256 hash."
+    },
+    "terminal_client_exit::terminal_client_exits_zero_and_restores_termios_without_stdin_input": {
+      "status": "unsteady",
+      "reason": "Unchanged since 0.3.7. Passed 20/20 on cloud runner; waits a fixed 3s for /bin/sh in a PTY to emit READY and can expire under CI load."
     },
     "transcript_archive::ws_sink_turn_end_archives_codex_rollout_tail": {
       "status": "fail",

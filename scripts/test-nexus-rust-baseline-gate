@@ -29,23 +29,54 @@ test gamma_bad ... FAILED
         "old_bin::old_test": {"status": "fail", "reason": "pre-existing"},
         "hang_bin::old_sibling_fail": {"status": "fail", "reason": "pre-existing sibling"},
         "hang_bin::old_hang": {"status": "timeout", "reason": "hangs"},
+        "flaky_bin::flaky_test": {"status": "unsteady", "reason": "timing-sensitive"},
     }
     assert mod.known_timeouts_by_binary(known) == {"hang_bin": ["old_hang"]}
 
-    # Exact baseline match passes (sibling fail runs cleanly after --skip old_hang).
+    # Exact baseline match passes (unsteady may pass or fail).
     assert (
         mod.evaluate_results(
-            {"good": "pass", "old_bin": "fail", "hang_bin": "fail"},
-            {"good": [], "old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"]},
+            {"good": "pass", "old_bin": "fail", "hang_bin": "fail", "flaky_bin": "fail"},
+            {
+                "good": [],
+                "old_bin": ["old_test"],
+                "hang_bin": ["old_sibling_fail"],
+                "flaky_bin": ["flaky_test"],
+            },
+            {"hang_bin::old_hang": "timeout"},
+            known,
+        )
+        == []
+    )
+    assert (
+        mod.evaluate_results(
+            {"good": "pass", "old_bin": "fail", "hang_bin": "fail", "flaky_bin": "pass"},
+            {"good": [], "old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"], "flaky_bin": []},
             {"hang_bin::old_hang": "timeout"},
             known,
         )
         == []
     )
 
-    # A NEW failing test inside an ALREADY-RED binary must fail the gate.
+    # An unsteady entry timing out or missing its binary must still fail.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "fail", "flaky_bin": "timeout"},
+        {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"], "flaky_bin": []},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any("STATUS CHANGED" in e and "flaky_bin::flaky_test" in e for e in errs), errs
     errs = mod.evaluate_results(
         {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"]},
+        {"hang_bin::old_hang": "timeout"},
+        known,
+    )
+    assert any("MISSING" in e and "flaky_bin" in e for e in errs), errs
+
+    # A NEW failing test inside an ALREADY-RED binary must fail the gate.
+    errs = mod.evaluate_results(
+        {"old_bin": "fail", "hang_bin": "fail", "flaky_bin": "pass"},
         {"old_bin": ["old_test", "new_regression"], "hang_bin": ["old_sibling_fail"]},
         {"hang_bin::old_hang": "timeout"},
         known,
@@ -54,7 +85,7 @@ test gamma_bad ... FAILED
 
     # A NEW failing sibling inside a binary that also has a known hanging test must fail.
     errs = mod.evaluate_results(
-        {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": "fail", "hang_bin": "fail", "flaky_bin": "pass"},
         {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail", "new_sibling_regression"]},
         {"hang_bin::old_hang": "timeout"},
         known,
@@ -65,7 +96,7 @@ test gamma_bad ... FAILED
 
     # Partial stdout failures captured during an unexpected timeout must still be reported.
     errs = mod.evaluate_results(
-        {"old_bin": "fail", "hang_bin": "timeout"},
+        {"old_bin": "fail", "hang_bin": "timeout", "flaky_bin": "pass"},
         {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail", "pre_timeout_new_fail"]},
         {"hang_bin::old_hang": "timeout"},
         known,
@@ -75,7 +106,7 @@ test gamma_bad ... FAILED
 
     # Listed hanging test that stops hanging fails (strict ratchet).
     errs = mod.evaluate_results(
-        {"old_bin": "fail", "hang_bin": "fail"},
+        {"old_bin": "fail", "hang_bin": "fail", "flaky_bin": "pass"},
         {"old_bin": ["old_test"], "hang_bin": ["old_sibling_fail"]},
         {"hang_bin::old_hang": "pass"},
         known,
@@ -84,7 +115,7 @@ test gamma_bad ... FAILED
 
     # Listed failing test that stops failing fails (strict ratchet).
     errs = mod.evaluate_results(
-        {"old_bin": "pass", "hang_bin": "fail"},
+        {"old_bin": "pass", "hang_bin": "fail", "flaky_bin": "pass"},
         {"old_bin": [], "hang_bin": ["old_sibling_fail"]},
         {"hang_bin::old_hang": "timeout"},
         known,
@@ -93,7 +124,7 @@ test gamma_bad ... FAILED
 
     # Missing listed binary fails.
     errs = mod.evaluate_results(
-        {"old_bin": "fail"},
+        {"old_bin": "fail", "flaky_bin": "pass"},
         {"old_bin": ["old_test"]},
         {},
         known,
@@ -118,8 +149,29 @@ test gamma_bad ... FAILED
     loaded = mod.load_known(repo / ".github" / "ci-known-failures.json")
     fail_n = sum(v["status"] == "fail" for v in loaded.values())
     to_n = sum(v["status"] == "timeout" for v in loaded.values())
+    unsteady_n = sum(v["status"] == "unsteady" for v in loaded.values())
     assert to_n == 3, f"expected 3 known hanging tests, got {to_n}"
     assert fail_n == 115, f"expected 115 known failing tests, got {fail_n}"
+    assert unsteady_n == 3, f"expected 3 unsteady tests, got {unsteady_n}"
+
+    # Verify load_known enforces the unsteady cap of 3.
+    import json, tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as tf:
+        json.dump(
+            {
+                "knownFailures": {
+                    f"b::t{i}": {"status": "unsteady", "reason": "r"}
+                    for i in range(4)
+                }
+            },
+            tf,
+        )
+        tf.flush()
+        try:
+            mod.load_known(pathlib.Path(tf.name))
+            raise AssertionError("expected load_known to reject >3 unsteady entries")
+        except ValueError as exc:
+            assert "too many unsteady entries" in str(exc), exc
 
     print("test-nexus-rust-baseline-gate: PASS")
     return 0
