@@ -1791,6 +1791,23 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
     use nexus_contracts::{PushRequest, SendRequest, SendTarget};
     use nexus_store::repos::{Sources, Topics};
 
+    // An intentional stop keeps history but must not queue delivery on a later launch.
+    async fn history_without_delivery(store: &Store, marker: &str) {
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT COUNT(DISTINCT m.message_id), COUNT(f.message_id) FROM messages m
+                 LEFT JOIN in_flight f ON m.message_id = f.message_id
+                 WHERE instr(m.body, ?1) > 0",
+                libsql::params![marker],
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("message retained in history");
+        assert!(row.get::<i64>(0).unwrap() > 0, "missing history for {marker}");
+        assert_eq!(row.get::<i64>(1).unwrap(), 0, "queued delivery for {marker}");
+    }
+
     // Part A: `push_as_source` normal mirror vs stopped mirror + explicit `launch_agent` resume!
     for stopped in [false, true] {
         let path = unique_split_path(if stopped {
@@ -1834,7 +1851,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
                     source: "n2-source".into(),
                     topic: None,
                     summary: Some("n2 source wake".into()),
-                    body: "source body".into(),
+                    body: "@n2-src source body".into(),
                     meta: None,
                 },
             )
@@ -1863,17 +1880,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
         );
 
         if stopped {
-            // Committed delivery must remain `pending` (accepted, NOT DLQ'd or faked delivered).
-            let mut rows = store
-                .conn
-                .query(
-                    "SELECT state FROM in_flight WHERE recipient_session = 's_n2_src'",
-                    (),
-                )
-                .await
-                .unwrap();
-            let row = rows.next().await.unwrap().expect("in_flight row exists");
-            assert_eq!(row.get::<String>(0).unwrap(), "pending");
+            history_without_delivery(&store, "source body").await;
 
             // Explicit operator resume/launch (`launch_agent`) MUST override and clear tombstone!
             let resumed = state
@@ -1925,7 +1932,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
     }
 
     // Part B: Equivalent automatic wake callers (`wake_dm_agent` + `routing` notify wake)
-    // must obey the exact same boundary (normal wakes; stopped stays offline & pending).
+    // must obey the exact same boundary (normal wakes; stopped stays offline).
     for stopped in [false, true] {
         let path = unique_split_path(if stopped { "n2-dm-stop" } else { "n2-dm-live" });
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
@@ -1986,16 +1993,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
             .contains("s_n2_dm", "a_n2_dm");
         assert_eq!(tombstone, stopped);
         if stopped {
-            let mut rows = store
-                .conn
-                .query(
-                    "SELECT state FROM in_flight WHERE message_id = ?1",
-                    libsql::params![sent.message_id.0.clone()],
-                )
-                .await
-                .unwrap();
-            let row = rows.next().await.unwrap().expect("dm in_flight row");
-            assert_eq!(row.get::<String>(0).unwrap(), "pending");
+            history_without_delivery(&store, "dm wake check").await;
         }
         state.shutdown_startup_revive_coordinator().await;
         let _ = state
@@ -2006,7 +2004,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
     }
 
     // Part C: Verified notification wake (`drive_verified_notification_routes` via command_worker)
-    // obeys the exact same boundary: normal wakes; stopped commits `pending` with spawns=0, live=false, tombstone=true!
+    // obeys the exact same boundary: normal wakes, stopped retains history without delivery.
     for stopped in [false, true] {
         use nexus_contracts::NotifyCommandRequest;
         use nexus_notify::{Notify, RouteRule, RoutingRules};
@@ -2093,24 +2091,7 @@ async fn n2_automatic_wakes_respect_operator_stop_tombstone_while_explicit_resum
             .contains("s_n2_ntf", "a_n2_ntf");
         assert_eq!(tombstone, stopped);
         if stopped {
-            let mut rows = store
-                .conn
-                .query(
-                    "SELECT state FROM in_flight WHERE recipient_session = 's_n2_ntf'",
-                    (),
-                )
-                .await
-                .unwrap();
-            let row = rows
-                .next()
-                .await
-                .unwrap()
-                .expect("verified notify in_flight row");
-            assert_eq!(
-                row.get::<String>(0).unwrap(),
-                "pending",
-                "stopped verified notification delivery must remain pending, never target_unreachable"
-            );
+            history_without_delivery(&store, "PUBLIC-NOTIFY-RECLAIM").await;
         }
         state.shutdown_startup_revive_coordinator().await;
         let _ = state

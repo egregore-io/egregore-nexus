@@ -142,6 +142,7 @@ async fn setup_source(state: &AppState) {
         .unwrap();
 }
 
+// Away subscribers receive directed messages only. Unaddressed topics count toward a summary.
 async fn push(state: &AppState, caller: &Caller, marker: &str) {
     state
         .push_as_source(
@@ -239,7 +240,7 @@ async fn source_push_revives_offline_subscriber_and_injects_once() {
         .await
         .unwrap();
 
-    let marker = "SOURCE-COLD-SUBSCRIBER-MARKER";
+    let marker = "@cold-subscriber SOURCE-COLD-SUBSCRIBER-MARKER";
     push(&state, &caller, marker).await;
 
     assert!(
@@ -290,7 +291,7 @@ async fn source_push_marks_durable_dead_subscriber_terminal_without_injection() 
         .await
         .unwrap();
 
-    let marker = "SOURCE-DEAD-SUBSCRIBER-MARKER";
+    let marker = "@dead-subscriber SOURCE-DEAD-SUBSCRIBER-MARKER";
     push(&state, &caller, marker).await;
 
     assert!(
@@ -333,7 +334,7 @@ async fn source_push_retries_non_dead_revive_before_terminalizing() {
         .await
         .unwrap();
 
-    let marker = "SOURCE-UNREACHABLE-SUBSCRIBER-MARKER";
+    let marker = "@unreachable-subscriber SOURCE-UNREACHABLE-SUBSCRIBER-MARKER";
     push(&state, &caller, marker).await;
 
     assert!(wait_for_revive_backoff(&state, &registered.session_id).await);
@@ -389,7 +390,7 @@ async fn reclaimed_source_command_does_not_repeat_an_exhausted_revive() {
         source: SOURCE.into(),
         topic: None,
         summary: Some("terminal reclaim".into()),
-        body: "SOURCE-TERMINAL-RECLAIM".into(),
+        body: "@reclaim-unreachable SOURCE-TERMINAL-RECLAIM".into(),
         meta: None,
     };
     let intents = CommandIntents::new(&state.store);
