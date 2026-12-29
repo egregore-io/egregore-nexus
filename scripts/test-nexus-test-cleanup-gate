@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/nexus-test-cleanup-gate."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+GATE = pathlib.Path(__file__).resolve().parent / "nexus-test-cleanup-gate"
+
+
+def run_gate(repo: pathlib.Path, baseline: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(GATE), "--repo", str(repo), "--baseline", str(baseline)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="nexus-test-cleanup-gate-") as td:
+        repo = pathlib.Path(td)
+        tests_dir = repo / "core" / "crates" / "demo" / "tests"
+        tests_dir.mkdir(parents=True)
+        baseline = repo / "baseline.json"
+        baseline.write_text(
+            json.dumps({"files": {"core/crates/demo/tests/existing.rs": 1}}),
+            encoding="utf-8",
+        )
+
+        # 1. Existing file within ceiling passes.
+        existing = tests_dir / "existing.rs"
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 0, f"expected pass, got {res.returncode}: {res.stderr}"
+
+        # 2. Increasing count above ceiling fails.
+        existing.write_text(
+            "fn a() { let _ = std::fs::remove_dir_all(&dir); }\n"
+            "fn b() { let _ = std::fs::remove_dir_all(&other); }\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "ceiling is 1" in res.stderr, res.stderr
+
+        # 3. Restore existing, add new file with raw remove_dir_all -> fails.
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n", encoding="utf-8")
+        added = tests_dir / "added.rs"
+        added.write_text("fn bad() { let _ = std::fs::remove_dir_all(&tmp); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "ceiling is 0" in res.stderr, res.stderr
+        added.unlink()
+
+        # 4. Forbidden target (parent / HOME) fails even inside baselined file.
+        existing.write_text("fn bad() { let _ = std::fs::remove_dir_all(parent); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
+
+        existing.write_text(
+            'fn bad() { let _ = std::fs::remove_dir_all(format!("{HOME}/x")); }\n',
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
+
+        # 5. Commented lines and safe_cleanup.rs helper are allowed.
+        helper = repo / "core" / "crates" / "nexus" / "tests" / "support" / "safe_cleanup.rs"
+        helper.parent.mkdir(parents=True)
+        helper.write_text("pub fn ok() { let _ = std::fs::remove_dir_all(&x); }\n", encoding="utf-8")
+        existing.write_text(
+            "// std::fs::remove_dir_all(parent)\n"
+            "fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 0, f"expected pass with helper+comment, got: {res.stderr}"
+
+    print("test-nexus-test-cleanup-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

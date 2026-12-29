@@ -288,13 +288,15 @@ async fn live_claude_fork_truncates_and_resumes_with_truncated_history() {
         "original session must remain untouched and recall Turn 2 token: {orig_recall}"
     );
 
-    // Clean up our isolated temp cwd and only a Claude project subdirectory under projects_dir.
+    // Clean up our isolated temp cwd and only the two JSONL files created by this test.
     if let (Ok(canon_projects), Some(proj_parent)) =
         (std::fs::canonicalize(&projects_dir), orig_jsonl.parent())
     {
         if let Ok(canon_parent) = std::fs::canonicalize(proj_parent) {
             if canon_parent != canon_projects && canon_parent.starts_with(&canon_projects) {
-                let _ = std::fs::remove_dir_all(&canon_parent);
+                let _ = std::fs::remove_file(&orig_jsonl);
+                let _ = std::fs::remove_file(&forked_jsonl);
+                let _ = std::fs::remove_dir(&canon_parent);
             }
         }
     }

@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""CI gate: prevent unguarded recursive directory deletion in Rust integration tests.
+
+Rules for `core/crates/**/tests/**/*.rs` (excluding `support/safe_cleanup.rs`):
+  1. No raw `remove_dir_all(...)` calls may target `HOME`, `USERPROFILE`, `NEXUS_HOME`,
+     or a `parent` path variable / expression directly.
+  2. Each file's raw `remove_dir_all` count may not exceed its baseline ceiling in
+     `scripts/nexus-test-cleanup-baseline.json`. New test files must use
+     `support::safe_cleanup::{OwnedTempDir, remove_dir_all_within}` or `tempfile::TempDir`
+     (ceiling 0).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import re
+import sys
+
+REMOVE_DIR_ALL_RE = re.compile(r"\bremove_dir_all\s*\(([^;\n)]*)\)")
+FORBIDDEN_ARG_RE = re.compile(
+    r"(?:\bHOME\b|\bUSERPROFILE\b|\bNEXUS_HOME\b|\bparent\b|\.parent\s*\()"
+)
+ALLOWED_HELPER_REL = "core/crates/nexus/tests/support/safe_cleanup.rs"
+BASELINE_REL = "scripts/nexus-test-cleanup-baseline.json"
+
+
+def iter_test_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
+    core_crates = repo_root / "core" / "crates"
+    if not core_crates.is_dir():
+        return []
+    files: list[pathlib.Path] = []
+    for path in sorted(core_crates.rglob("*.rs")):
+        if "/target/" in path.as_posix():
+            continue
+        rel = path.relative_to(repo_root).as_posix()
+        if "/tests/" not in rel or rel == ALLOWED_HELPER_REL:
+            continue
+        files.append(path)
+    return files
+
+
+def scan_repo(repo_root: pathlib.Path) -> tuple[dict[str, int], list[str]]:
+    counts: dict[str, int] = {}
+    forbidden: list[str] = []
+    for path in iter_test_files(repo_root):
+        rel = path.relative_to(repo_root).as_posix()
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            for match in REMOVE_DIR_ALL_RE.finditer(line):
+                arg = match.group(1).strip()
+                counts[rel] = counts.get(rel, 0) + 1
+                if FORBIDDEN_ARG_RE.search(arg):
+                    forbidden.append(f"{rel}:{lineno}: forbidden remove_dir_all target `{arg}`")
+    return dict(sorted(counts.items())), forbidden
+
+
+def check(repo_root: pathlib.Path, baseline_path: pathlib.Path) -> list[str]:
+    counts, forbidden = scan_repo(repo_root)
+    violations = list(forbidden)
+    if not baseline_path.is_file():
+        violations.append(f"missing baseline file: {baseline_path}")
+        return violations
+    data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    ceilings: dict[str, int] = data.get("files", {})
+    for rel, count in sorted(counts.items()):
+        ceiling = ceilings.get(rel, 0)
+        if count > ceiling:
+            violations.append(
+                f"{rel}: has {count} raw remove_dir_all call(s); ceiling is {ceiling}. "
+                "Use safe_cleanup::OwnedTempDir / remove_dir_all_within or tempfile::TempDir."
+            )
+    return violations
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--repo",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent,
+    )
+    parser.add_argument(
+        "--baseline",
+        type=pathlib.Path,
+        default=None,
+    )
+    parser.add_argument(
+        "--write-baseline",
+        action="store_true",
+        help="Write the current raw remove_dir_all counts to the baseline file.",
+    )
+    args = parser.parse_args()
+    repo_root = args.repo.resolve()
+    baseline_path = args.baseline.resolve() if args.baseline else (repo_root / BASELINE_REL)
+
+    if args.write_baseline:
+        counts, forbidden = scan_repo(repo_root)
+        if forbidden:
+            for item in forbidden:
+                print(f"test-cleanup-gate: {item}", file=sys.stderr)
+            return 1
+        baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "description": (
+                "Per-file ceiling for legacy raw remove_dir_all calls in core/crates/**/tests/. "
+                "Counts may only decrease; new cleanup must use safe_cleanup or tempfile::TempDir."
+            ),
+            "files": counts,
+        }
+        baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(f"test-cleanup-gate: wrote {len(counts)} entries ({sum(counts.values())} calls)")
+        return 0
+
+    violations = check(repo_root, baseline_path)
+    if violations:
+        for item in violations:
+            print(f"test-cleanup-gate: {item}", file=sys.stderr)
+        return 1
+    print("test-cleanup-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
