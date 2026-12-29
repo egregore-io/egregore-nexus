@@ -531,6 +531,7 @@ async fn gateway_stream_drains_catchup_then_live_agent_update() {
             session_id: session.0.clone(),
             daemon_boot_id: "boot_test".to_string(),
             after_id: second_id,
+            evicted_through: None,
         }
     );
 
@@ -619,6 +620,7 @@ async fn gateway_stream_raw_lane_is_reserved_with_store_gap() {
             session_id: "s_alpha".to_string(),
             daemon_boot_id: "boot_test".to_string(),
             after_id: 7,
+            evicted_through: None,
         }
     );
 
@@ -678,6 +680,7 @@ async fn gateway_stream_emits_catchup_end_on_empty_agent_lane_before_live() {
             session_id: session.0.clone(),
             daemon_boot_id: "boot_empty".to_string(),
             after_id: 0,
+            evicted_through: None,
         }
     );
 

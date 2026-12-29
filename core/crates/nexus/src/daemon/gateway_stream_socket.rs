@@ -231,6 +231,11 @@ pub enum GatewayStreamFrame {
         session_id: String,
         daemon_boot_id: String,
         after_id: i64,
+        /// Highest evicted row id for this session at catch-up time, when known.
+        /// Lets late-attaching fanout hubs record the eviction floor even for `after_id == 0`
+        /// subscriptions without emitting a spurious `Gap` frame on fresh attach.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evicted_through: Option<i64>,
     },
     #[serde(rename = "pong", rename_all = "camelCase")]
     Pong { id: Option<String> },
@@ -1440,6 +1445,7 @@ where
                     session_id: sub.session_id.clone(),
                     daemon_boot_id: daemon_boot_id.to_string(),
                     after_id: 0,
+                    evicted_through: None,
                 },
             )
             .await
@@ -1494,6 +1500,7 @@ where
                     session_id: sub.session_id.clone(),
                     daemon_boot_id: daemon_boot_id.to_string(),
                     after_id: last_id,
+                    evicted_through,
                 },
             )
             .await
@@ -1520,6 +1527,7 @@ where
                     session_id: sub.session_id.clone(),
                     daemon_boot_id: daemon_boot_id.to_string(),
                     after_id: last_id,
+                    evicted_through: None,
                 },
             )
             .await

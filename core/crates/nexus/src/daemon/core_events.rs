@@ -743,29 +743,79 @@ impl SubscriberDelivery {
 type TurnKey = (String, Option<String>);
 type OpenTurnKey = (String, Option<String>, Option<String>);
 
+/// Per-step finalization scope: tracks either a step-wide watermark (`any_turn = true`, used when
+/// no `turn_id` was supplied) or the exact stamped `turn_id`s finalized at that step number so a
+/// later distinct turn reusing the same step number is never silently dropped.
+#[derive(Default)]
+struct FinishedStepEntry {
+    any_turn: bool,
+    turn_order: VecDeque<String>,
+    turn_ids: HashSet<String>,
+}
+
+impl FinishedStepEntry {
+    const MAX_TURN_IDS: usize = 64;
+
+    fn matches(&self, turn_id: Option<&str>) -> bool {
+        if self.any_turn {
+            return true;
+        }
+        match turn_id {
+            Some(tid) => self.turn_ids.contains(tid),
+            None => !self.turn_ids.is_empty(),
+        }
+    }
+
+    fn insert(&mut self, turn_id: Option<&str>) {
+        match turn_id {
+            None => {
+                self.any_turn = true;
+            }
+            Some(tid) => {
+                if self.any_turn {
+                    return;
+                }
+                if self.turn_ids.insert(tid.to_string()) {
+                    self.turn_order.push_back(tid.to_string());
+                    while self.turn_order.len() > Self::MAX_TURN_IDS {
+                        if let Some(evicted) = self.turn_order.pop_front() {
+                            self.turn_ids.remove(&evicted);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Bounded per-`(session_id, helper_id)` set of individually finalized step numbers.
 /// Tracks finished steps one by one (never a `<= max` watermark) so an earlier open tool call
-/// (e.g. step 10) still emits its result after a later step (e.g. step 11) finishes.
+/// (e.g. step 10) still emits its result after a later step (e.g. step 11) finishes, and scopes
+/// `turn_end` entries to the finalized `turn_id` when known.
 #[derive(Default)]
 struct FinishedStepsSet {
     order: VecDeque<u64>,
-    set: HashSet<u64>,
+    entries: HashMap<u64, FinishedStepEntry>,
 }
 
 impl FinishedStepsSet {
     const MAX_ENTRIES: usize = 128;
 
-    fn contains(&self, step: u64) -> bool {
-        self.set.contains(&step)
+    fn contains(&self, step: u64, turn_id: Option<&str>) -> bool {
+        self.entries
+            .get(&step)
+            .is_some_and(|entry| entry.matches(turn_id))
     }
 
-    fn insert(&mut self, step: u64) {
-        if self.set.insert(step) {
+    fn insert(&mut self, step: u64, turn_id: Option<&str>) {
+        let entry = self.entries.entry(step).or_insert_with(|| {
             self.order.push_back(step);
-            while self.order.len() > Self::MAX_ENTRIES {
-                if let Some(evicted) = self.order.pop_front() {
-                    self.set.remove(&evicted);
-                }
+            FinishedStepEntry::default()
+        });
+        entry.insert(turn_id);
+        while self.order.len() > Self::MAX_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
             }
         }
     }
@@ -1390,7 +1440,9 @@ impl CoreEventHub {
                     && state
                         .finished_steps
                         .get(&turn_key)
-                        .is_some_and(|finished| finished.contains(step_num))
+                        .is_some_and(|finished| {
+                            finished.contains(step_num, normalized_turn_id.as_deref())
+                        })
                     && kind != "turn_end"
                 {
                     return false;
@@ -1453,17 +1505,20 @@ impl CoreEventHub {
                 } else {
                     None
                 };
-                let finalized_step = if let Some(key) = target_key {
+                let (finalized_step, finalized_turn_id) = if let Some(key) = target_key {
                     if let Some(turn) = state.open_turns.get_mut(&key) {
                         turn.ended = true;
                         turn.updated_at = occurred_at;
                         turn.push_frame(frame.to_wire_json(1), approx_bytes);
-                        step.or(turn.step)
+                        (
+                            step.or(turn.step),
+                            normalized_turn_id.clone().or_else(|| key.2.clone()),
+                        )
                     } else {
-                        step
+                        (step, normalized_turn_id.clone())
                     }
                 } else {
-                    step
+                    (step, normalized_turn_id.clone())
                 };
                 if let Some(step_num) = finalized_step {
                     if state.finished_steps.len() >= MAX_TRACKED_SESSIONS
@@ -1475,7 +1530,7 @@ impl CoreEventHub {
                         .finished_steps
                         .entry(turn_key.clone())
                         .or_default()
-                        .insert(step_num);
+                        .insert(step_num, finalized_turn_id.as_deref());
                 }
             } else if matches!(
                 kind,
@@ -1857,7 +1912,7 @@ impl CoreEventHub {
             .finished_steps
             .entry(turn_key)
             .or_default()
-            .insert(step_number);
+            .insert(step_number, None);
     }
 
     /// Publish an agent presence/status transition.
@@ -3673,6 +3728,123 @@ mod tests {
         assert_eq!(
             snap_after.open_turns[0].turn_id.as_deref(),
             Some("turn_T2")
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_turn_id_reusing_finished_step_is_not_dropped() {
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(all_live_filter(Some(vec!["s1"])));
+
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(1),
+            None,
+            Some("t1".into()),
+            Some(1),
+            1000,
+            json!({ "text": "first turn" }),
+        ));
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "turn_end",
+            Some(1),
+            None,
+            Some("t1".into()),
+            Some(2),
+            1001,
+            json!({}),
+        ));
+
+        // Late piece for t1 and unstamped piece for step 1 are still dropped.
+        assert!(!hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(1),
+            None,
+            Some("t1".into()),
+            Some(3),
+            1002,
+            json!({ "text": "late t1" }),
+        ));
+        assert!(!hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(1),
+            None,
+            None,
+            Some(4),
+            1003,
+            json!({ "text": "unstamped late" }),
+        ));
+
+        // A new turn with a distinct stamped turn_id reusing step 1 must be delivered.
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "text",
+            Some(1),
+            None,
+            Some("t2".into()),
+            Some(5),
+            1004,
+            json!({ "text": "second turn" }),
+        ));
+        assert!(hub.publish_live_piece(
+            Some("a1".into()),
+            "s1",
+            None,
+            None,
+            Some("claude".into()),
+            "tool_call",
+            Some(1),
+            None,
+            Some("t2".into()),
+            Some(6),
+            1005,
+            json!({ "id": "tc_t2", "name": "Read", "status": "running" }),
+        ));
+
+        let mut received = Vec::new();
+        for _ in 0..4 {
+            match sub.next().await {
+                SubscriberDelivery::Frame { frame, .. } => {
+                    received.push((
+                        frame.data["turnId"].as_str().map(str::to_string),
+                        frame.data["pieceKind"].as_str().map(str::to_string),
+                    ));
+                }
+                other => panic!("expected frame, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                (Some("t1".to_string()), Some("text".to_string())),
+                (Some("t1".to_string()), Some("turn_end".to_string())),
+                (Some("t2".to_string()), Some("text".to_string())),
+                (Some("t2".to_string()), Some("tool_call".to_string())),
+            ]
         );
     }
 }
