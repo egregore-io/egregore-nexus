@@ -47,6 +47,7 @@ pub mod idle;
 pub mod input_priority;
 pub mod interrupted_prompt;
 pub mod jobs;
+pub mod jobs_exec;
 pub mod launch_config;
 pub mod lifecycle;
 pub mod mcp_hub_client;

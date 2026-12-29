@@ -1054,6 +1054,200 @@ fn subscription_batch_from_row(
 /// The shared method registry. Daemon ingress paths call this with a parsed [`Request`] and the
 /// caller resolved by that path (`None` until authenticated). Always returns a [`Response`] — port
 /// errors become `Response.error`, never a panic.
+/// Execute the `"send"` RPC directly so internal callers (such as scheduled jobs)
+/// do not nest a second `route_request_inner` frame on the caller's stack.
+pub(crate) async fn route_send_request(
+    state: &AppState,
+    c: &Caller,
+    p: &Option<Value>,
+    provenance: nexus_contracts::VerifiedMessageProvenance,
+) -> Result<Value, RpcError> {
+    let expected_thread_id = extract_expected_thread_id(p.as_ref())?;
+    let answers = extract_answers(p.as_ref())?;
+    let r: SendRequest = parse(p)?;
+    validate_send_request(&r).map_err(|e| contract_to_rpc(&e))?;
+    // A thread post must reach its agent MEMBERS, not just sit in their inboxes. After the
+    // bus writes the fan-out, wake every agent member (ensure adapter + drain loop) so the
+    // just-posted message is drained + injected and they reply — the "everyone in the thread
+    // sees it and responds" contract. DMs/topics keep their existing paths.
+    let post_thread = match &r.to {
+        nexus_contracts::SendTarget::Post { thread } => Some(thread.clone()),
+        _ => None,
+    };
+    if expected_thread_id.is_some() && post_thread.is_none() {
+        return Err(invalid_params(
+            "expectedThreadId is only valid for thread posts",
+        ));
+    }
+    let dm_target = match &r.to {
+        nexus_contracts::SendTarget::Dm { name, agent_id } => {
+            Some((name.clone(), agent_id.clone()))
+        }
+        _ => None,
+    };
+    let need_dm_inbox_handoff =
+        dm_target.is_some() && state.plugin_runtime.has_identities_inbox();
+    let is_quiet_delivery = r
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get(nexus_bus::broadcast_messages::MESSAGE_DELIVERY_METADATA_KEY))
+        .and_then(|v| v.as_str())
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("quiet"));
+    if !is_quiet_delivery {
+        if let Some((name, agent_id)) = &dm_target {
+            state
+                .hold_cold_dm_target(name.as_deref(), agent_id.as_ref())
+                .await;
+        }
+    }
+    let send_started = std::time::Instant::now();
+    let out = state
+        .bus
+        .send_in_context(
+            c,
+            r,
+            nexus_contracts::SendContext {
+                expected_thread_id: expected_thread_id.clone(),
+                provenance,
+                answers,
+            },
+        )
+        .await
+        .map_err(|e| contract_to_rpc(&e))?;
+    let accept_duration_ms = send_started.elapsed().as_millis() as u64;
+    let committed_content = if need_dm_inbox_handoff || post_thread.is_some() {
+        nexus_store::repos::Messages::new(&state.store)
+            .get_committed_content(&out.message_id)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if let Some((name, agent_id)) = dm_target {
+        let to_label = name
+            .as_deref()
+            .or_else(|| agent_id.as_ref().map(|id| id.0.as_str()))
+            .unwrap_or("-");
+        crate::daemon::delivery_timeline::log_accepted_timed(
+            &out.message_id.0,
+            &c.name,
+            to_label,
+            "dm",
+            accept_duration_ms,
+        );
+        if need_dm_inbox_handoff {
+            if let Some((body_text, summary_text, _)) = committed_content.as_ref() {
+                let resolved_aid = if let Some(ref aid) = agent_id {
+                    Some(aid.0.clone())
+                } else if let Some(ref target_name) = name {
+                    let sessions = Sessions::new(&state.store);
+                    match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                        Some(row) => row.agent_id,
+                        None => sessions
+                            .find_by_name_any_project(target_name)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.agent_id),
+                    }
+                } else {
+                    None
+                };
+                if let Some(target_aid) = resolved_aid {
+                    if let Err(err) = state
+                        .plugin_runtime
+                        .dispatch_inbox_handoff(json!({
+                            "messageId": out.message_id.0,
+                            "agentId": target_aid,
+                            "fromName": c.name,
+                            "scope": "dm",
+                            "body": body_text,
+                            "summary": summary_text,
+                            "createdAtMs": nexus_common::now(),
+                        }))
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "nexus::delivery",
+                            message_id = %out.message_id,
+                            agent_id = %target_aid,
+                            error = %err.message,
+                            "identities inbox handoff failed; core transport retains message"
+                        );
+                    }
+                }
+            }
+        }
+        let mut should_wake_dm = true;
+        if is_quiet_delivery {
+            let target_row = if let Some(ref aid) = agent_id {
+                Sessions::new(&state.store)
+                    .find_by_agent_id(&aid.0)
+                    .await
+                    .ok()
+                    .flatten()
+            } else if let Some(ref target_name) = name {
+                let sessions = Sessions::new(&state.store);
+                match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                    Some(row) => Some(row),
+                    None => sessions
+                        .find_by_name_any_project(target_name)
+                        .await
+                        .ok()
+                        .flatten(),
+                }
+            } else {
+                None
+            };
+            if let Some(row) = target_row {
+                let away = nexus_store::repos::agent_away_status(
+                    &state.store,
+                    row.agent_id.as_deref(),
+                    &row.session_id,
+                )
+                .await
+                .unwrap_or(nexus_store::repos::AgentAwayStatus::Live);
+                if matches!(
+                    away,
+                    nexus_store::repos::AgentAwayStatus::Away
+                        | nexus_store::repos::AgentAwayStatus::Archived
+                ) {
+                    should_wake_dm = false;
+                }
+            }
+        }
+        if should_wake_dm {
+            state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
+        }
+    }
+    if let Some(thread) = post_thread {
+        crate::daemon::delivery_timeline::log_accepted_timed(
+            &out.message_id.0,
+            &c.name,
+            &thread,
+            "thread",
+            accept_duration_ms,
+        );
+        let (post_body, post_mention) = match committed_content {
+            Some((body, _, mention)) => (Some(body), mention),
+            None => (None, Vec::new()),
+        };
+        state
+            .wake_thread_agents_for_message(
+                &thread,
+                expected_thread_id.as_deref(),
+                &c.project,
+                &c.name,
+                &out.message_id,
+                post_body.as_deref(),
+                &post_mention,
+            )
+            .await;
+    }
+    Ok(serde_json::to_value(out).unwrap())
+}
+
 pub async fn route_request(state: &AppState, caller: Option<Caller>, req: Request) -> Response {
     route_request_for_prompt_attempt(state, caller, req, None).await
 }
@@ -3181,7 +3375,7 @@ async fn route_request_inner(
         "jobs.runNow" => {
             let c = require(caller)?;
             let params = p.clone().unwrap_or(Value::Null);
-            crate::daemon::jobs::rpc_jobs_run_now(state, c, &params)
+            Box::pin(crate::daemon::jobs::rpc_jobs_run_now(state, c, &params))
                 .await
                 .map_err(map_job_rpc_error)
         }
@@ -3194,195 +3388,7 @@ async fn route_request_inner(
         }
         "send" => {
             let c = require(caller)?;
-            let expected_thread_id = extract_expected_thread_id(p.as_ref())?;
-            let answers = extract_answers(p.as_ref())?;
-            let r: SendRequest = parse(p)?;
-            validate_send_request(&r).map_err(|e| contract_to_rpc(&e))?;
-            // A thread post must reach its agent MEMBERS, not just sit in their inboxes. After the
-            // bus writes the fan-out, wake every agent member (ensure adapter + drain loop) so the
-            // just-posted message is drained + injected and they reply — the "everyone in the thread
-            // sees it and responds" contract. DMs/topics keep their existing paths.
-            let post_thread = match &r.to {
-                nexus_contracts::SendTarget::Post { thread } => Some(thread.clone()),
-                _ => None,
-            };
-            if expected_thread_id.is_some() && post_thread.is_none() {
-                return Err(invalid_params(
-                    "expectedThreadId is only valid for thread posts",
-                ));
-            }
-            let dm_target = match &r.to {
-                nexus_contracts::SendTarget::Dm { name, agent_id } => {
-                    Some((name.clone(), agent_id.clone()))
-                }
-                _ => None,
-            };
-            let need_dm_inbox_handoff =
-                dm_target.is_some() && state.plugin_runtime.has_identities_inbox();
-            let is_quiet_delivery = r
-                .metadata
-                .as_ref()
-                .and_then(|m| m.get(nexus_bus::broadcast_messages::MESSAGE_DELIVERY_METADATA_KEY))
-                .and_then(|v| v.as_str())
-                .is_some_and(|d| d.trim().eq_ignore_ascii_case("quiet"));
-            if !is_quiet_delivery {
-                if let Some((name, agent_id)) = &dm_target {
-                    state
-                        .hold_cold_dm_target(name.as_deref(), agent_id.as_ref())
-                        .await;
-                }
-            }
-            let send_started = std::time::Instant::now();
-            let out = state
-                .bus
-                .send_in_context(
-                    c,
-                    r,
-                    nexus_contracts::SendContext {
-                        expected_thread_id: expected_thread_id.clone(),
-                        provenance,
-                        answers,
-                    },
-                )
-                .await
-                .map_err(|e| contract_to_rpc(&e))?;
-            let accept_duration_ms = send_started.elapsed().as_millis() as u64;
-            // Read the committed post-hook text & mentions from the durable message row so
-            // `identities` DM handoff and thread `@mention` wake decisions always reflect
-            // hook redactions/mutations rather than pre-hook input.
-            let committed_content = if need_dm_inbox_handoff || post_thread.is_some() {
-                nexus_store::repos::Messages::new(&state.store)
-                    .get_committed_content(&out.message_id)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            if let Some((name, agent_id)) = dm_target {
-                let to_label = name
-                    .as_deref()
-                    .or_else(|| agent_id.as_ref().map(|id| id.0.as_str()))
-                    .unwrap_or("-");
-                crate::daemon::delivery_timeline::log_accepted_timed(
-                    &out.message_id.0,
-                    &c.name,
-                    to_label,
-                    "dm",
-                    accept_duration_ms,
-                );
-                // T-1867 production wiring: persist addressed DM into `identities` persistent
-                // `inbox.db` (idempotent on `(message_id, agent_id)`), zero overhead when disabled.
-                if need_dm_inbox_handoff {
-                    if let Some((body_text, summary_text, _)) = committed_content.as_ref() {
-                        let resolved_aid = if let Some(ref aid) = agent_id {
-                            Some(aid.0.clone())
-                        } else if let Some(ref target_name) = name {
-                            let sessions = Sessions::new(&state.store);
-                            match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
-                                Some(row) => row.agent_id,
-                                None => sessions
-                                    .find_by_name_any_project(target_name)
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .and_then(|row| row.agent_id),
-                            }
-                        } else {
-                            None
-                        };
-                        if let Some(target_aid) = resolved_aid {
-                            if let Err(err) = state
-                                .plugin_runtime
-                                .dispatch_inbox_handoff(json!({
-                                    "messageId": out.message_id.0,
-                                    "agentId": target_aid,
-                                    "fromName": c.name,
-                                    "scope": "dm",
-                                    "body": body_text,
-                                    "summary": summary_text,
-                                    "createdAtMs": nexus_common::now(),
-                                }))
-                                .await
-                            {
-                                tracing::warn!(
-                                    target: "nexus::delivery",
-                                    message_id = %out.message_id,
-                                    agent_id = %target_aid,
-                                    error = %err.message,
-                                    "identities inbox handoff failed; core transport retains message"
-                                );
-                            }
-                        }
-                    }
-                }
-                let mut should_wake_dm = true;
-                if is_quiet_delivery {
-                    let target_row = if let Some(ref aid) = agent_id {
-                        Sessions::new(&state.store)
-                            .find_by_agent_id(&aid.0)
-                            .await
-                            .ok()
-                            .flatten()
-                    } else if let Some(ref target_name) = name {
-                        let sessions = Sessions::new(&state.store);
-                        match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
-                            Some(row) => Some(row),
-                            None => sessions
-                                .find_by_name_any_project(target_name)
-                                .await
-                                .ok()
-                                .flatten(),
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(row) = target_row {
-                        let away = nexus_store::repos::agent_away_status(
-                            &state.store,
-                            row.agent_id.as_deref(),
-                            &row.session_id,
-                        )
-                        .await
-                        .unwrap_or(nexus_store::repos::AgentAwayStatus::Live);
-                        if matches!(
-                            away,
-                            nexus_store::repos::AgentAwayStatus::Away
-                                | nexus_store::repos::AgentAwayStatus::Archived
-                        ) {
-                            should_wake_dm = false;
-                        }
-                    }
-                }
-                if should_wake_dm {
-                    state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
-                }
-            }
-            if let Some(thread) = post_thread {
-                crate::daemon::delivery_timeline::log_accepted_timed(
-                    &out.message_id.0,
-                    &c.name,
-                    &thread,
-                    "thread",
-                    accept_duration_ms,
-                );
-                let (post_body, post_mention) = match committed_content {
-                    Some((body, _, mention)) => (Some(body), mention),
-                    None => (None, Vec::new()),
-                };
-                state
-                    .wake_thread_agents_for_message(
-                        &thread,
-                        expected_thread_id.as_deref(),
-                        &c.project,
-                        &c.name,
-                        &out.message_id,
-                        post_body.as_deref(),
-                        &post_mention,
-                    )
-                    .await;
-            }
-            Ok(serde_json::to_value(out).unwrap())
+            Box::pin(route_send_request(state, c, p, provenance)).await
         }
         // NATIVE context compaction — same resolve+revive spine as `prompt`, but the
         // transport runs the REAL operation (structured app-server RPC `thread/compact/start`;
