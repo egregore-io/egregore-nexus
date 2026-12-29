@@ -180,15 +180,18 @@ where
                  ORDER BY created_at ASC, agent_id ASC LIMIT 1",
                 (),
             )
+            .await?;
+        let Some(row) = rows
+            .next()
             .await
-            .map_err(nexus_store::error::store_err)?;
-        let Some(row) = rows.next().await.map_err(nexus_store::error::store_err)? else {
+            .map_err(|e| NexusError::Store(e.to_string()))?
+        else {
             return Err(NexusError::NotFound("owner identity not found".into()));
         };
-        let agent_id: String = row.get(0).map_err(nexus_store::error::store_err)?;
-        let name: Option<String> = row.get(1).map_err(nexus_store::error::store_err)?;
-        let meta_json: Option<String> = row.get(2).map_err(nexus_store::error::store_err)?;
-        let rev: Option<i64> = row.get(3).map_err(nexus_store::error::store_err)?;
+        let agent_id: String = row.get(0).map_err(|e| NexusError::Store(e.to_string()))?;
+        let name: Option<String> = row.get(1).map_err(|e| NexusError::Store(e.to_string()))?;
+        let meta_json: Option<String> = row.get(2).map_err(|e| NexusError::Store(e.to_string()))?;
+        let rev: Option<i64> = row.get(3).map_err(|e| NexusError::Store(e.to_string()))?;
         (agent_id, name, meta_json, rev.unwrap_or(0))
     };
 
@@ -207,14 +210,20 @@ where
                  FROM owner_profile WHERE owner_id = ?1 LIMIT 1",
                 libsql::params![owner_id.clone()],
             )
+            .await?;
+        match rows
+            .next()
             .await
-            .map_err(nexus_store::error::store_err)?;
-        match rows.next().await.map_err(nexus_store::error::store_err)? {
+            .map_err(|e| NexusError::Store(e.to_string()))?
+        {
             Some(row) => Some((
                 row.get::<Option<String>>(0)
-                    .map_err(nexus_store::error::store_err)?,
-                row.get::<i64>(1).map_err(nexus_store::error::store_err)? != 0,
-                row.get::<i64>(2).map_err(nexus_store::error::store_err)?,
+                    .map_err(|e| NexusError::Store(e.to_string()))?,
+                row.get::<i64>(1)
+                    .map_err(|e| NexusError::Store(e.to_string()))?
+                    != 0,
+                row.get::<i64>(2)
+                    .map_err(|e| NexusError::Store(e.to_string()))?,
             )),
             None => None,
         }
@@ -281,7 +290,7 @@ where
             .execute(
                 "UPDATE agents \
                  SET name = ?1, metadata_json = ?2, metadata_revision = ?3 \
-                 WHERE agent_id = ?4 AND metadata_revision = ?5",
+                 WHERE agent_id = ?4 AND COALESCE(metadata_revision, 0) = ?5",
                 libsql::params![
                     active_name.clone(),
                     next_meta_json,
@@ -290,8 +299,7 @@ where
                     cur_rev
                 ],
             )
-            .await
-            .map_err(nexus_store::error::store_err)?;
+            .await?;
         if updated == 0 {
             return Err(NexusError::Conflict(format!(
                 "owner profile revision conflict on {owner_id} (expected {cur_rev})"
@@ -310,8 +318,7 @@ where
                updated_at_ms = excluded.updated_at_ms",
             libsql::params![owner_id.clone(), next_email.as_deref(), share_flag, now_ms],
         )
-        .await
-        .map_err(nexus_store::error::store_err)?;
+        .await?;
         (next_email, next_share, Some(now_ms))
     } else {
         (prev_email, prev_share, prev_updated_at)
@@ -5994,7 +6001,6 @@ mod pre_write_settlement_tests {
             .unwrap();
         assert_eq!(after_fail_profile.email, None);
         assert_eq!(after_fail_profile.share_email_with_peers, true);
-        assert_eq!(stored.email, None);
     }
 
     #[tokio::test]

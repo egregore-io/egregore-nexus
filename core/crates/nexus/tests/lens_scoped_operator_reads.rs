@@ -606,6 +606,64 @@ for line in sys.stdin:
     assert!(clear_res["result"]["displayName"].is_null());
     assert!(clear_res["result"]["avatar"].is_null());
     assert!(clear_res["result"]["email"].is_null());
+    let rev_before_fail = clear_res["result"]["revision"]
+        .as_i64()
+        .expect("revision before write_name failure");
+
+    // 3f. Real write_display_name failure MUST roll back ALL DB writes atomically.
+    struct RestoreEnv(Option<std::ffi::OsString>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(prev) => std::env::set_var("NEXUS_HOME", prev),
+                None => std::env::remove_var("NEXUS_HOME"),
+            }
+        }
+    }
+    let _restore_home = RestoreEnv(std::env::var_os("NEXUS_HOME"));
+    std::env::set_var("NEXUS_HOME", home.path());
+    // Turning operator.json into a directory forces `rename(tmp, operator.json)` to fail.
+    let operator_json_dir = home.path().join("operator.json");
+    fs::create_dir_all(&operator_json_dir).unwrap();
+
+    let fail_params = json!({
+        "name": "Should Roll Back",
+        "displayName": "Rolled Back Display",
+        "avatar": { "kind": "identicon", "seed": "rb-seed" },
+        "email": "rolledback@example.com",
+        "shareEmailWithPeers": true,
+        "expectedRevision": rev_before_fail,
+    });
+    let fail_resp = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, "op-prof-fail-write", "owner.profile.update", &fail_params),
+    )
+    .await;
+    assert!(
+        fail_resp.error.is_some(),
+        "write_display_name failure must fail owner.profile.update: {fail_resp:?}"
+    );
+    let _ = fs::remove_dir_all(&operator_json_dir);
+
+    let after_fail_get = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "owner.profile.get",
+        json!({}),
+    )
+    .await;
+    assert!(after_fail_get.error.is_none(), "owner.profile.get failed: {after_fail_get:?}");
+    let after_fail = after_fail_get.result.unwrap();
+    assert_eq!(after_fail["name"], clear_res["result"]["name"]);
+    assert!(after_fail["displayName"].is_null());
+    assert!(after_fail["avatar"].is_null());
+    assert!(after_fail["email"].is_null());
+    assert_eq!(after_fail["shareEmailWithPeers"], json!(false));
+    assert_eq!(after_fail["revision"], json!(rev_before_fail));
 
     state
         .plugin_manager
