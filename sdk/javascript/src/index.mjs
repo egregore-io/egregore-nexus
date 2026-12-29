@@ -337,3 +337,22 @@ export {
   makeJobIdempotencyKey,
   verbatimErrorText,
 } from './job-runner.mjs';
+export {
+  CONTINUATION_MESSAGE,
+  CYCLE_BUCKET_MS,
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
+  DEFAULT_LIFECYCLE_POLL_INTERVAL_MS,
+  DEFAULT_LIFECYCLE_POLL_TIMEOUT_MS,
+  FIRST_RETRY_OFFSET_MS,
+  FileLimitStateStore,
+  MAX_RESET_DELAY_MS,
+  MemoryLimitStateStore,
+  PROVIDER_LIMIT_JOB_ID,
+  ProviderLimitRecovery,
+  SECOND_RETRY_OFFSET_MS,
+  computeCycleId,
+  createProviderLimitRecovery,
+  formatRecipientAvailabilityNotice,
+  normalizeProviderRefusalEvent,
+  parseResetDelayMs,
+} from './provider-limit-recovery.mjs';
