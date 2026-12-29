@@ -37,11 +37,46 @@ where
     OnSuccess: Fn(&SessionId, Stats) + Send + Sync + 'static,
     OnError: Fn(&SessionId, NexusError) + Send + Sync + 'static,
 {
+    spawn_native_forwarder_with_shutdown(
+        config,
+        run_pass,
+        on_success,
+        on_error,
+        tokio_util::sync::CancellationToken::new(),
+    )
+}
+
+/// Same as [`spawn_native_forwarder`], stopping cooperatively at a pass boundary when `shutdown`
+/// is cancelled so an in-flight forward pass finishes publishing and checkpointing before exit.
+pub fn spawn_native_forwarder_with_shutdown<Stats, RunPass, PassFuture, OnSuccess, OnError>(
+    config: NativeForwarderLoopConfig,
+    run_pass: RunPass,
+    on_success: OnSuccess,
+    on_error: OnError,
+    shutdown: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()>
+where
+    Stats: Send + 'static,
+    RunPass: Fn() -> PassFuture + Send + Sync + 'static,
+    PassFuture: Future<Output = Result<Stats, NexusError>> + Send + 'static,
+    OnSuccess: Fn(&SessionId, Stats) + Send + Sync + 'static,
+    OnError: Fn(&SessionId, NexusError) + Send + Sync + 'static,
+{
     tokio::spawn(async move {
         let delay = Duration::from_millis(config.poll_ms.max(1));
         loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
             run_native_forward_pass(&config.session, &run_pass, &on_success, &on_error).await;
-            tokio::time::sleep(delay).await;
+            if shutdown.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     })
 }

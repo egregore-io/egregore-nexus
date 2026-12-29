@@ -1954,14 +1954,15 @@ impl AppState {
     /// Start the headed OpenCode native SQLite event forwarder once for a session.
     pub(crate) async fn spawn_opencode_native_forwarder_if_needed(&self, session: &SessionId) {
         let Some(w) = &self.loop_wiring else { return };
-        if !w.claim_native_forwarder("opencode", session).await {
+        let Some(shutdown) = w.claim_native_forwarder_with_shutdown("opencode", session).await
+        else {
             tracing::debug!(
                 target: "nexus::opencode_native_forwarder",
                 session = %session,
                 "OpenCode native forwarder already running"
             );
             return;
-        }
+        };
 
         match OpenCodeRuntimeStateRepo::new(&self.store)
             .find_by_runtime_id(session)
@@ -2017,13 +2018,14 @@ impl AppState {
             None
         };
 
-        let handle = spawn_opencode_native_forwarder_with_tool_events(
+        let handle = spawn_headed_native_c_with_shutdown(
             self.store.clone(),
             session.clone(),
             w.events.clone(),
             w.bell.clone(),
             DEFAULT_OPENCODE_NATIVE_FORWARDER_POLL_MS,
             tool_events,
+            shutdown,
         );
         w.track_native_forwarder("opencode", session, handle);
     }
@@ -2031,14 +2033,15 @@ impl AppState {
     /// Start the headed Hermes native SQLite message forwarder once for a session.
     pub(crate) async fn spawn_hermes_native_forwarder_if_needed(&self, session: &SessionId) {
         let Some(w) = &self.loop_wiring else { return };
-        if !w.claim_native_forwarder("hermes", session).await {
+        let Some(shutdown) = w.claim_native_forwarder_with_shutdown("hermes", session).await
+        else {
             tracing::debug!(
                 target: "nexus::hermes_native_forwarder",
                 session = %session,
                 "Hermes native forwarder already running"
             );
             return;
-        }
+        };
 
         match HermesRuntimeStateRepo::new(&self.store)
             .find_by_runtime_id(session)
@@ -2094,13 +2097,14 @@ impl AppState {
             None
         };
 
-        let handle = spawn_hermes_native_forwarder_with_tool_events(
+        let handle = spawn_headed_native_d_with_shutdown(
             self.store.clone(),
             session.clone(),
             w.events.clone(),
             w.bell.clone(),
             DEFAULT_HERMES_NATIVE_FORWARDER_POLL_MS,
             tool_events,
+            shutdown,
         );
         w.track_native_forwarder("hermes", session, handle);
     }

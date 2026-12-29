@@ -110,13 +110,14 @@ use crate::daemon::claude_resume_harvest::{
     ClaudeResumeHarvestStatus,
 };
 use crate::daemon::hermes_native_forwarder::{
-    spawn_hermes_native_forwarder_with_tool_events, GatewayHermesToolObservationSink,
-    HermesRuntimeStateRepo, HermesToolObservationSink, DEFAULT_HERMES_NATIVE_FORWARDER_POLL_MS,
+    spawn_native_forwarder_with_shutdown as spawn_headed_native_d_with_shutdown,
+    GatewayHermesToolObservationSink, HermesRuntimeStateRepo, HermesToolObservationSink,
+    DEFAULT_HERMES_NATIVE_FORWARDER_POLL_MS,
 };
 use crate::daemon::model_reporting::ModelReporting;
 use crate::daemon::opencode_native_forwarder::{
-    spawn_opencode_native_forwarder_with_tool_events, GatewayOpenCodeToolObservationSink,
-    OpenCodeRuntimeStateRepo, OpenCodeToolObservationSink,
+    spawn_native_forwarder_with_shutdown as spawn_headed_native_c_with_shutdown,
+    GatewayOpenCodeToolObservationSink, OpenCodeRuntimeStateRepo, OpenCodeToolObservationSink,
     DEFAULT_OPENCODE_NATIVE_FORWARDER_POLL_MS,
 };
 use crate::daemon::pty_reply_reader::spawn_pty_reply_reader;
