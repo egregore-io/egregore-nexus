@@ -2651,6 +2651,10 @@ export class PeerLinkManager {
     if (conn && conn.generation === expectedGeneration) {
       conn.mode = mode;
     }
+    const target = this.outboundTargets.get(node);
+    if (target && target.generation === expectedGeneration) {
+      this.outboundTargets.set(node, { ...target, mode });
+    }
     this.changeBus.publish("peer-links");
     this.notifyRosterChanged();
     await Promise.allSettled(
@@ -4497,10 +4501,13 @@ export class PeerLinkManager {
       }
       this.dialOwners.delete(link.node);
       attached = true;
+      const currentTarget = this.outboundTargets.get(link.node);
+      const effectiveMode =
+        currentTarget && currentTarget.generation === gen ? currentTarget.mode : link.mode;
       this.attachConnection(
         link.node,
         gen,
-        link.mode,
+        effectiveMode,
         link.approvalState,
         peerWs,
         "outbound",

@@ -1851,4 +1851,70 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("owner");
     expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
   });
+
+  it("updates outbound reconnect target mode when an originally talk link is upgraded and later downgraded offline", async () => {
+    const hostNode = await createTalkNode("owner-host", "Owner");
+    const peer = await createTalkNode("peer-desk", "Peer");
+    await seedLocalAgent(hostNode.db, hostNode.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
+    const inv = await hostNode.manager.createInvite({ node: "peer-desk", mode: "talk" });
+    await peer.manager.acceptInvite({ inviteCode: inv.inviteCode });
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    await hostNode.manager.approveLink("peer-desk");
+    await waitFor(async () =>
+      (await peer.manager.listLinks()).some((l) => l.node === "owner-host" && l.approvalState === "approved"),
+    );
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+
+    // Mutually upgrade the originally talk link to owner.
+    expect((await hostNode.manager.setLinkMode("peer-desk", "owner")).status).toBe("pending");
+    await waitFor(() => peer.manager.getPendingModeUpgrade("owner-host")?.direction === "inbound");
+    expect((await peer.manager.setLinkMode("owner-host", "owner")).status).toBe("applied");
+    await waitFor(async () => (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "owner");
+
+    const authz = authorizeOriginRemoteSessionCaller(humanCaller("Peer"), "peer-desk", "session.read");
+    if (!authz.ok) throw new Error("expected origin operator caller");
+    const target = {
+      node: "owner-host",
+      agentId: "a_shared",
+      sessionId: "s_shared",
+      runtimeId: "s_shared",
+      remoteName: "shared-bot",
+      qualifiedName: "shared-bot@owner-host",
+    };
+
+    // Disconnect and reconnect without changing mode: outbound target must retain owner (not stale talk).
+    const firstPeerWs = (peer.manager as unknown as {
+      active: Map<string, { ws: { close(): void } }>;
+    }).active.get("owner-host")!.ws;
+    firstPeerWs.close();
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("owner");
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("owner");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("owner");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
+
+    // Disconnect again, downgrade on the dialing peer while offline, then reconnect:
+    // host must reconcile down to talk instead of both sockets starting as owner.
+    const secondPeerWs = (peer.manager as unknown as {
+      active: Map<string, { ws: { close(): void } }>;
+    }).active.get("owner-host")!.ws;
+    secondPeerWs.close();
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    const downgraded = await peer.manager.setLinkMode("owner-host", "talk");
+    expect(downgraded.status).toBe("applied");
+    expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("talk");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("owner");
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    await waitFor(async () => (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "talk");
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("talk");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(403);
+  });
 });
