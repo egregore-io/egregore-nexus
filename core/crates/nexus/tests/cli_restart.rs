@@ -285,12 +285,16 @@ async fn forced_restart_fence_blocks_claims_defers_delivery_and_stop_wins() {
         .await
         .unwrap()
         .expect("first prompt preserved");
+    assert_eq!(first_again.command_id, "p_inflight");
+    // Per-session ordering allows only one claimed prompt per session at a time.
+    repo.mark_done(&first_again.command_id, "{}", now_ms + 3)
+        .await
+        .unwrap();
     let second = repo
         .claim_next_ready_harness_prompt(now_ms + 4, 60_000, &[])
         .await
         .unwrap()
         .expect("second prompt preserved");
-    assert_eq!(first_again.command_id, "p_inflight");
     assert_eq!(second.command_id, "p_queued");
 
     // Overlapping operator Stop MUST take precedence over restart defer.
