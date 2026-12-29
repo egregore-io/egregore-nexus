@@ -82,6 +82,24 @@ class Nexus:
         from .agents import Agents
         return Agents(lambda: self.client)
 
+    @property
+    def notifications(self):
+        """Targeted notifications, feed queries, and read acknowledgement.
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        from .notifications import Notifications
+        return Notifications(lambda: self.client)
+
+    @property
+    def inbox(self):
+        """Caller inbox consume and acknowledgement helpers.
+
+        Reading the attribute resolves nothing; configuration is resolved on the first call.
+        """
+        from .inbox import Inbox
+        return Inbox(lambda: self.client)
+
     def _bound(self):
         from .identities import bind_identities
         from .messaging import Messaging
