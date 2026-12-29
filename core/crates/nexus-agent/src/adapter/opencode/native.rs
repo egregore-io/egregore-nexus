@@ -361,9 +361,9 @@ fn finish_compaction_summary(
     Some(StreamEvent {
         kind: AgentUpdateKind::Compaction,
         data: json!({
-            "operationId": format!("opencode-{op_key}"),
+            "operationId": format!("{}{op_key}", nexus_harness_telemetry::OPENCODE_COMPACTION_OP_PREFIX),
             "phase": "ended",
-            "source": "opencode",
+            "source": nexus_harness_telemetry::OPENCODE_COMPACTION_SOURCE,
             "summary": summary,
         }),
     })
@@ -435,9 +435,9 @@ fn translate_part(part: Option<&Value>, state: &mut OpenCodeForwardState) -> Vec
                 None => None,
             };
             let mut data = json!({
-                "operationId": format!("opencode-{message_id}"),
+                "operationId": format!("{}{message_id}", nexus_harness_telemetry::OPENCODE_COMPACTION_OP_PREFIX),
                 "phase": "started",
-                "source": "opencode",
+                "source": nexus_harness_telemetry::OPENCODE_COMPACTION_SOURCE,
             });
             if let Some(trigger) = trigger {
                 data["trigger"] = json!(trigger);

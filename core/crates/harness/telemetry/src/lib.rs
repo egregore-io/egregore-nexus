@@ -24,5 +24,7 @@ pub const OPENCODE_PROMPT_USAGE_SOURCE: &str = "opencode.acp.prompt.usage";
 pub const OPENCODE_CONTEXT_SOURCE: &str = "opencode.acp.usage_update";
 pub const OPENCODE_MESSAGE_USAGE_SOURCE: &str = "opencode.plugin.assistant.usage";
 pub const OPENCODE_MESSAGE_CONTEXT_SOURCE: &str = "opencode.plugin.assistant.context";
+pub const OPENCODE_COMPACTION_SOURCE: &str = "opencode";
+pub const OPENCODE_COMPACTION_OP_PREFIX: &str = "opencode-";
 pub const ANTIGRAVITY_PROMPT_USAGE_SOURCE: &str = "antigravity.acp.prompt.usage";
 pub const ANTIGRAVITY_CONTEXT_SOURCE: &str = "antigravity.acp.usage_update";

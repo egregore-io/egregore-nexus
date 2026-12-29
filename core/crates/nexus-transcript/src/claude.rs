@@ -54,9 +54,9 @@ pub fn parse_claude_line(line: &str) -> Vec<TranscriptEvent> {
                     out.push(TranscriptEvent {
                         kind: "compaction".into(),
                         data: json!({
-                            "operationId": format!("claude-transcript-{op_suffix}"),
+                            "operationId": format!("transcript-{op_suffix}"),
                             "phase": "ended",
-                            "source": "claude-transcript",
+                            "source": "transcript",
                             "summary": summary,
                         }),
                     });
@@ -254,7 +254,7 @@ mod compaction_summary_tests {
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].kind, "compaction");
         assert_eq!(events[0].data["phase"], "ended");
-        assert_eq!(events[0].data["operationId"], "claude-transcript-b-1");
+        assert_eq!(events[0].data["operationId"], "transcript-b-1");
         assert_eq!(events[0].data["summary"], "This session is being continued...");
     }
 
