@@ -3853,19 +3853,26 @@ async fn stop_near_report_deadline_settles_cancelled_without_native_queued_or_do
     .await
     .unwrap();
 
-    // Wait for UserPromptSubmit hook on A (so A enters wait_operator_accepted with 5s budget ->
-    // report_by ~3.75s).
+    // Wait for UserPromptSubmit hook on A (so A enters wait_operator_accepted).
     let hook_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while rig.completion.submission_snapshot() == 0 {
         assert!(tokio::time::Instant::now() < hook_deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let entered_at = tokio::time::Instant::now();
 
-    // Fire Stop ~70ms before report_by (~3.75s) so 450ms grace outlasts report_by, with NO
-    // .jsonl acceptance, NO TurnClosed, and NO early composer paint.
-    tokio::time::sleep_until(entered_at + Duration::from_millis(3670)).await;
+    // Fire Stop relative to the actual `report_by` deadline computed by `operator_deadlines`,
+    // dead-center inside the 450ms acceptance grace window so `Stop < report_by < Stop + 450ms`.
+    let report_by = tokio::time::Instant::from_std(
+        rig.completion
+            .test_operator_report_by()
+            .expect("actual operator report_by recorded"),
+    );
+    tokio::time::sleep_until(report_by.checked_sub(Duration::from_millis(200)).unwrap()).await;
     let stop_at = tokio::time::Instant::now();
+    assert!(
+        stop_at < report_by && report_by < stop_at + super::super::STOP_INTERRUPT_ACCEPTANCE_GRACE,
+        "Stop must fire before report_by with grace outlasting report_by (stop_at={stop_at:?}, report_by={report_by:?})"
+    );
     tokio::time::timeout(Duration::from_secs(3), rig.harness.interrupt_active_turn())
         .await
         .expect("stop timeout")

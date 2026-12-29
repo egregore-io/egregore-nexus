@@ -203,6 +203,8 @@ pub struct ClaudeTurnCompletion {
     /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
     /// (its earlier attempt ended with nothing submitted and its command is backing off).
     operator_retry_until: Mutex<Option<std::time::Instant>>,
+    #[cfg(test)]
+    last_operator_report_by: Mutex<Option<std::time::Instant>>,
     /// Counts held bus deliveries that ended with their paste taken back and released the input
     /// lane after their batch was put back for retry. A bus input that waited for the lane across
     /// one defers, so the put-back batch keeps its place.
@@ -743,6 +745,16 @@ fn classify_adopted_hook(value: &Value, root: &str) -> Boundary {
 }
 
 impl ClaudeTurnCompletion {
+    #[cfg(test)]
+    pub(crate) fn record_test_operator_report_by(&self, at: std::time::Instant) {
+        *self.last_operator_report_by.lock().unwrap() = Some(at);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_operator_report_by(&self) -> Option<std::time::Instant> {
+        *self.last_operator_report_by.lock().unwrap()
+    }
+
     pub fn new(native_session: Option<String>, hook_log: Option<PathBuf>) -> Self {
         let offset = hook_log
             .as_ref()
@@ -814,6 +826,8 @@ impl ClaudeTurnCompletion {
             composer_probe: Mutex::new(None),
             key_seq_probe: Mutex::new(None),
             operator_retry_until: Mutex::new(None),
+            #[cfg(test)]
+            last_operator_report_by: Mutex::new(None),
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
             subagents: Mutex::new(None),
