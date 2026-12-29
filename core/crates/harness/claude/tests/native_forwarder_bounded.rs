@@ -1488,3 +1488,94 @@ async fn drain_after_teardown_propagates_read_failure() {
         "post-teardown drain must propagate hook read failure instead of silently returning Ok"
     );
 }
+
+#[tokio::test]
+async fn drain_after_teardown_settles_unfinished_delta_and_stop_without_stale_restart_events() {
+    use nexus_harness_claude::native::forwarder::drain_after_teardown;
+
+    let (store, session, paths, sink) = setup("drain-unfinished-delta-stop").await;
+    let state_dir = paths.bridge_dir.parent().unwrap().to_path_buf();
+
+    // Write a gapped/unfinished MessageDisplay delta (index 1 without index 0, final=false)
+    // alongside UserPromptSubmit + Stop at EOF. A normal live pass defers Stop behind the open
+    // reorder entry; post-teardown drain must settle both the buffered text and TurnEnd in order
+    // before returning verified EOF, leaving zero stale events for post-restart live polls.
+    std::fs::write(
+        &paths.message_delta_log_path,
+        format!(
+            "{}\n",
+            json!({
+                "event": "MessageDisplay",
+                "at": 2100,
+                "payload": {
+                    "hook_event_name": "MessageDisplay",
+                    "session_id": "native",
+                    "message_id": "msg-unfinished-1",
+                    "index": 1,
+                    "delta": "UNFINISHED_DELTA_TAIL",
+                    "final": false
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let hooks = format!(
+        "{}\n{}\n",
+        prompt("unfinished delta prompt"),
+        json!({
+            "event": "Stop",
+            "at": 2200,
+            "payload": {
+                "hook_event_name": "Stop",
+                "session_id": "native",
+                "stop_hook_active": false
+            }
+        })
+    );
+    std::fs::write(&paths.hook_log_path, &hooks).unwrap();
+
+    let report = drain_after_teardown(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        Arc::new(sink.clone()),
+    )
+    .await
+    .expect("post-teardown drain must settle unfinished delta + Stop at EOF");
+    assert!(report.verified_eof);
+
+    let drained = sink.take();
+    let text_idx = drained
+        .iter()
+        .position(|(kind, text)| *kind == AgentUpdateKind::Text && text.contains("UNFINISHED_DELTA_TAIL"))
+        .expect("buffered unfinished delta text must be flushed during teardown drain");
+    let end_idx = drained
+        .iter()
+        .position(|(kind, _)| *kind == AgentUpdateKind::TurnEnd)
+        .expect("deferred Stop TurnEnd must be settled during teardown drain");
+    assert!(
+        text_idx < end_idx,
+        "settled delta Text must precede TurnEnd (events={drained:?})"
+    );
+
+    // Subsequent live polls after restart (past MAX_MESSAGE_REORDER_WAIT_POLLS=8) must emit zero
+    // stale pre-restart text or TurnEnd events.
+    for _ in 0..10 {
+        let stats = forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stats.text_events, 0);
+        assert_eq!(stats.turn_end_events, 0);
+    }
+    assert!(
+        sink.take().is_empty(),
+        "post-restart live polls must not emit stale pre-restart delta or Stop events"
+    );
+}

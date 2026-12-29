@@ -883,7 +883,7 @@ impl AppState {
             }
         }
         if let Some(w) = &self.loop_wiring {
-            if !w
+            if let Err(reason) = w
                 .teardown_session_transports_graceful(
                     &row.session_id,
                     std::time::Duration::from_secs(5),
@@ -892,7 +892,8 @@ impl AppState {
             {
                 tracing::warn!(
                     session = %row.session_id,
-                    "native forwarder did not stop at pass boundary before teardown timeout"
+                    reason = %reason,
+                    "native forwarder did not stop cleanly at pass boundary"
                 );
             }
         }

@@ -1063,14 +1063,19 @@ impl AppState {
             ));
         }
         if let Some(w) = &self.loop_wiring {
-            if !w
+            if let Err(reason) = w
                 .teardown_session_transports_graceful(session, std::time::Duration::from_secs(5))
                 .await
             {
                 tracing::warn!(
                     session = %session,
-                    "native forwarder did not stop at pass boundary before teardown timeout"
+                    reason = %reason,
+                    "native forwarder did not stop cleanly at pass boundary; aborting restart"
                 );
+                let _ = self.presence.mark_transport_offline(session).await;
+                return Err(conflict(&format!(
+                    "previous native forwarder shutdown was not confirmed ({reason}); restart aborted"
+                )));
             }
         }
         if !currently_headless {
@@ -2772,13 +2777,14 @@ impl AppState {
             self.revoke_mcp_hub_tokens_for_session(session).await;
         }
         if let Some(w) = &self.loop_wiring {
-            if !w
+            if let Err(reason) = w
                 .teardown_session_transports_graceful(session, std::time::Duration::from_secs(5))
                 .await
             {
                 tracing::warn!(
                     session = %session,
-                    "native forwarder did not stop at pass boundary before teardown timeout"
+                    reason = %reason,
+                    "native forwarder did not stop cleanly during failed stop-clear teardown"
                 );
             }
         }

@@ -1417,6 +1417,7 @@ pub async fn drain_after_teardown(
             None,
             None,
             None,
+            true,
         )
         .await?;
         if all_files_at_eof {
@@ -1494,11 +1495,13 @@ async fn forward_pass(
         tool_observations,
         hooks,
         probe,
+        false,
     )
     .await?;
     Ok(stats)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_pass_inner(
     store: Arc<Store>,
     session: SessionId,
@@ -1507,6 +1510,7 @@ async fn forward_pass_inner(
     tool_observations: Option<Arc<dyn ClaudeToolObservationSink>>,
     hooks: Option<Arc<dyn ClaudeHookObservationSink>>,
     probe: Option<ForwarderPassProbe>,
+    settle_teardown_eof: bool,
 ) -> Result<(ClaudeForwarderStats, bool), NexusError> {
     let repo = ClaudeRuntimeStateRepo::new(&store);
     let mut state = repo.find_by_runtime_id(&session).await?;
@@ -2114,6 +2118,31 @@ async fn forward_pass_inner(
             &mut stats,
         )
         .await;
+        if settle_teardown_eof
+            && prior_complete
+            && !has_hook_backlog
+            && !has_delta_backlog
+            && !has_transcript_backlog
+        {
+            drain_pending_turn_ends(
+                &session,
+                &paths.message_delta_log_path,
+                events.as_ref(),
+                &producer_ids,
+                false,
+                true,
+                &mut stats,
+            )
+            .await?;
+            flush_remaining_reorder_messages(
+                &session,
+                &paths.message_delta_log_path,
+                events.as_ref(),
+                &producer_ids,
+                &mut stats,
+            )
+            .await?;
+        }
         if !prior_complete {
             let end = if hook_cursor_u64 > hook_start_u64 {
                 hook_cursor_u64
@@ -2218,8 +2247,13 @@ async fn forward_pass_inner(
         );
     }
 
-    let all_files_at_eof =
-        !has_hook_backlog && !has_delta_backlog && !has_transcript_backlog && !has_deferred_hooks;
+    let has_pending_reorder =
+        has_pending_reorder_or_turn_ends(&session, &paths.message_delta_log_path);
+    let all_files_at_eof = !has_hook_backlog
+        && !has_delta_backlog
+        && !has_transcript_backlog
+        && !has_deferred_hooks
+        && !has_pending_reorder;
     Ok((stats, all_files_at_eof))
 }
 
@@ -3177,6 +3211,77 @@ fn has_pending_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> 
         .sessions
         .get(&key)
         .is_some_and(|buf| !buf.pending_turn_ends.is_empty())
+}
+
+fn has_pending_reorder_or_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> bool {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .sessions
+        .get(&key)
+        .is_some_and(|buf| !buf.messages.is_empty() || !buf.pending_turn_ends.is_empty())
+}
+
+async fn flush_remaining_reorder_messages(
+    session: &SessionId,
+    message_delta_log_path: &Path,
+    events: &dyn EventSink,
+    producer_ids: &ProducerIdentities<'_>,
+    stats: &mut ClaudeForwarderStats,
+) -> Result<(), NexusError> {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let (flushed_chunks, completed_ids) = {
+        let mut registry = message_reorder_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(mut session_buf) = registry.sessions.remove(&key) else {
+            return Ok(());
+        };
+        let mut items: Vec<(u64, String, PendingMessage)> = session_buf
+            .messages
+            .drain()
+            .map(|(id, msg)| (msg.first_seen_seq, id, msg))
+            .collect();
+        items.sort_by_key(|(seq, _, _)| *seq);
+        let mut flushed = Vec::new();
+        let mut completed = Vec::new();
+        for (_, id, msg) in items {
+            let mut text = String::new();
+            for (_, piece) in msg.chunks {
+                text.push_str(&piece);
+            }
+            if !text.is_empty() {
+                let item_id = Some(id.clone()).filter(|s| !s.trim().is_empty());
+                flushed.push((item_id, text, msg.created_at_ms));
+            }
+            if msg.final_seen {
+                completed.push(id);
+            }
+        }
+        (flushed, completed)
+    };
+    for (item_id, chunk_text, created_at_ms) in flushed_chunks {
+        note_user_branch_response(session);
+        emit_claude_event(
+            session,
+            events,
+            text_event_with_item_id(chunk_text, item_id.as_deref()).with_created_at(created_at_ms),
+        )
+        .await;
+        stats.text_events += 1;
+    }
+    for id in completed_ids {
+        producer_ids.admit_streamed(&session.0, &id).await?;
+    }
+    Ok(())
 }
 
 struct ReadyTurnEnd {

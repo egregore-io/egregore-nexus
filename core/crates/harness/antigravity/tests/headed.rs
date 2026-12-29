@@ -6784,3 +6784,125 @@ async fn drain_after_teardown_propagates_read_failure() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn drain_after_teardown_fails_on_rotation_with_unreadable_old_tail() {
+    use nexus_harness_antigravity::native::forwarder::drain_after_teardown_in_brain_root;
+
+    let root = temp_dir("drain-rotation-unreadable-old-tail");
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    let session = SessionId("s_agy_drain_rot_err".into());
+    let state_dir = root.join("state");
+    let brain_root = root.join("brain");
+    let paths = AntigravityNativeBridgePaths::new(&state_dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+
+    let old_conv = "11111111-1111-1111-1111-111111111111";
+    let new_conv = "22222222-2222-2222-2222-222222222222";
+    let old_transcript = brain_root
+        .join(old_conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    let new_transcript = brain_root
+        .join(new_conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    // Place a directory at the outgoing root's transcript path so reading its tail fails.
+    std::fs::create_dir_all(&old_transcript).unwrap();
+    std::fs::create_dir_all(new_transcript.parent().unwrap()).unwrap();
+    std::fs::write(
+        &new_transcript,
+        format!("{}\n", json!({"type": "session_start", "conversation_id": new_conv})),
+    )
+    .unwrap();
+
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: Some(old_conv.to_string()),
+            launch_cwd: root.join("cwd"),
+            transcript_path: Some(old_transcript.clone()),
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    // Rotation SessionStart for the new root while the outgoing root's transcript is unreadable.
+    std::fs::write(
+        &paths.hook_log_path,
+        format!(
+            "{}\n",
+            json!({
+                "event": "SessionStart",
+                "at": 2000,
+                "payload": {
+                    "conversationId": new_conv,
+                    "rootConversationId": new_conv,
+                    "transcriptPath": new_transcript
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let sink = Arc::new(CaptureSink::default());
+    let result = drain_after_teardown_in_brain_root(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        sink,
+        Some(&brain_root),
+    )
+    .await;
+    assert!(
+        result.is_err(),
+        "post-teardown drain must fail explicitly when outgoing root transcript tail is unreadable during rotation"
+    );
+
+    let row = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        row.antigravity_session_id.as_deref(),
+        Some(old_conv),
+        "drain must not silently rotate past an unreadable outgoing root"
+    );
+
+    // Also verify a regular file with an incomplete trailing JSON line on the outgoing root
+    // stalls rotation explicitly rather than verifying the new root alone.
+    std::fs::remove_dir_all(&old_transcript).unwrap();
+    std::fs::write(&old_transcript, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"partial").unwrap();
+    let stalled_result = drain_after_teardown_in_brain_root(
+        store.clone(),
+        session.clone(),
+        &state_dir,
+        Arc::new(CaptureSink::default()),
+        Some(&brain_root),
+    )
+    .await;
+    assert!(
+        stalled_result.is_err(),
+        "post-teardown drain must fail explicitly when outgoing root transcript tail is incomplete with no progress"
+    );
+    let row_after_stall = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime row");
+    assert_eq!(
+        row_after_stall.antigravity_session_id.as_deref(),
+        Some(old_conv),
+        "drain must not silently rotate past a stalled incomplete outgoing root tail"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

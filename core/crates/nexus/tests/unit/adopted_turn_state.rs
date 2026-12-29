@@ -1459,7 +1459,10 @@ async fn graceful_teardown_awaits_blocked_forwarder_pass_boundary_before_drain()
             .await
             .expect("teardown must finish once blocked sink releases")
             .unwrap();
-        assert!(clean, "Antigravity forwarder must exit cleanly at pass boundary");
+        assert!(
+            clean.is_ok(),
+            "Antigravity forwarder must exit cleanly at pass boundary: {clean:?}"
+        );
 
         let report = drain_agy_in_brain_root(
             store.clone(),
@@ -1621,7 +1624,10 @@ async fn graceful_teardown_awaits_blocked_forwarder_pass_boundary_before_drain()
             .await
             .expect("teardown must finish once blocked sink releases")
             .unwrap();
-        assert!(clean, "Claude forwarder must exit cleanly at pass boundary");
+        assert!(
+            clean.is_ok(),
+            "Claude forwarder must exit cleanly at pass boundary: {clean:?}"
+        );
 
         let report =
             drain_claude_after_teardown(store.clone(), sid.clone(), &state_dir, sink.clone())
@@ -1663,5 +1669,276 @@ async fn graceful_teardown_awaits_blocked_forwarder_pass_boundary_before_drain()
             "blocked mid-pass Claude reply must not replay after graceful teardown + drain"
         );
         assert_eq!(ws.is_foreground_turn_active(&sid.0), Some(false));
+    }
+}
+
+#[tokio::test]
+async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
+    use crate::daemon::antigravity_native_forwarder::spawn_native_forwarder_with_shutdown_in_brain_root;
+    use crate::daemon::app::AppState;
+    use crate::daemon::services::loop_wiring::LoopWiring;
+    use crate::daemon::services::presence::{PresenceWriter, TransportRegistry};
+    use crate::daemon::services::ws_sink::WsSink;
+    use nexus_common::Config;
+    use nexus_contracts::events::{AgentUpdateKind, WsEvent};
+    use nexus_contracts::ids::SessionId;
+    use nexus_contracts::ports::EventSink;
+    use nexus_harness_antigravity::native::{
+        bridge::AntigravityNativeBridgePaths,
+        forwarder::drain_after_teardown_in_brain_root as drain_agy_in_brain_root,
+    };
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct BlockedSink {
+        inner: Arc<WsSink>,
+        texts: Arc<Mutex<Vec<String>>>,
+        blocked_once: AtomicBool,
+        delivered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for BlockedSink {
+        async fn emit(&self, event: WsEvent) {
+            let mut should_block = false;
+            if let WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                ref data,
+                ..
+            } = event
+            {
+                if let Some(t) = data.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        self.texts.lock().unwrap().push(t.to_string());
+                        if !self.blocked_once.swap(true, Ordering::SeqCst) {
+                            should_block = true;
+                        }
+                    }
+                }
+            }
+            self.inner.emit(event).await;
+            if should_block {
+                self.delivered.notify_one();
+                self.release.notified().await;
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let app = AppState::wire_pty(store.clone(), &Config::default());
+
+    let make_wiring = |sink: Arc<dyn EventSink>| {
+        Arc::new(LoopWiring {
+            store: store.clone(),
+            bell: nexus_dispatch::Bell::new(),
+            registry: nexus_dispatch::AgentRegistry::new(),
+            events: sink.clone(),
+            turn_exec: app.agent.clone(),
+            gateway_stream: None,
+            drain_limit: 8,
+            preview_chars: 120,
+            spawned: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            native_forwarders: Arc::new(Mutex::new(HashMap::new())),
+            raw_stream_writers: Arc::new(Mutex::new(HashSet::new())),
+            presence: PresenceWriter::new(store.clone(), sink, TransportRegistry::new()),
+            heartbeat_keeper_shutdown: tokio_util::sync::CancellationToken::new(),
+            heartbeat_keeper: Default::default(),
+        })
+    };
+
+    // 1. Timeout past deadline: teardown must return Err, NOT abort mid-pass, and keep slot
+    //    ownership until the in-flight pass checkpoints. Once unblocked, retry teardown succeeds
+    //    and subsequent drain emits Text exactly once (never duplicated).
+    {
+        let sid = SessionId("s_teardown_timeout".into());
+        let cid = "88888888-9999-aaaa-bbbb-cccccccccccc";
+        let state_dir = temp.path().join("timeout-state");
+        let brain_root = temp.path().join("timeout-brain");
+        let paths = AntigravityNativeBridgePaths::new(&state_dir, &sid);
+        fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let transcript_path = brain_root
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        append_line(
+            &transcript_path,
+            &json!({"type": "session_start", "conversation_id": cid}).to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "PreInvocation",
+                "at": 2000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "invocationNum": 0,
+                    "lastUserInput": "timeout test",
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+        append_line(
+            &transcript_path,
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "standin-default",
+                "content": "TIMEOUT_TEXT_EXACTLY_ONCE",
+                "created_at": "2026-12-30T00:00:03Z"
+            })
+            .to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "Stop",
+                "at": 3000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "fullyIdle": true,
+                    "lastUserInput": "timeout test",
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+        AntigravityRuntimeStateRepo::new(&store)
+            .upsert_launch(AntigravityRuntimeLaunch {
+                runtime_id: sid.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: Some(cid.to_string()),
+                launch_cwd: temp.path().to_path_buf(),
+                transcript_path: Some(transcript_path.clone()),
+                bridge_pid: None,
+                add_dirs: vec![],
+                execution_mode: None,
+            })
+            .await
+            .unwrap();
+
+        let ws = Arc::new(WsSink::new(32, Some(store.clone())));
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let delivered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let sink: Arc<dyn EventSink> = Arc::new(BlockedSink {
+            inner: ws,
+            texts: texts.clone(),
+            blocked_once: AtomicBool::new(false),
+            delivered: delivered.clone(),
+            release: release.clone(),
+        });
+        let wiring = make_wiring(sink.clone());
+        let shutdown = wiring
+            .claim_native_forwarder_with_shutdown("agy", &sid)
+            .await
+            .expect("claim slot");
+        let handle = spawn_native_forwarder_with_shutdown_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            paths,
+            sink.clone(),
+            wiring.bell.clone(),
+            20,
+            None,
+            None,
+            None,
+            Some(brain_root.clone()),
+            shutdown,
+        );
+        wiring.track_native_forwarder("agy", &sid, handle);
+
+        tokio::time::timeout(Duration::from_secs(5), delivered.notified())
+            .await
+            .expect("forwarder must deliver first Text and block");
+
+        let timed_out = wiring
+            .teardown_session_transports_graceful(&sid, Duration::from_millis(60))
+            .await;
+        assert!(
+            timed_out.is_err(),
+            "teardown must fail closed when blocked pass exceeds deadline"
+        );
+        assert_eq!(
+            wiring.memory_stats().1,
+            1,
+            "slot ownership must remain held after timeout until the in-flight pass checkpoints"
+        );
+
+        // Unblock the sink so the original forwarder finishes checkpointing and exits cleanly.
+        release.notify_waiters();
+        let retried = wiring
+            .teardown_session_transports_graceful(&sid, Duration::from_secs(5))
+            .await;
+        assert!(
+            retried.is_ok(),
+            "retry teardown must succeed once the in-flight pass checkpoints: {retried:?}"
+        );
+        assert_eq!(wiring.memory_stats().1, 0);
+
+        let report = drain_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            &state_dir,
+            sink,
+            Some(&brain_root),
+        )
+        .await
+        .expect("drain after completed checkpoint must reach EOF");
+        assert!(report.verified_eof);
+
+        let hits = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains("TIMEOUT_TEXT_EXACTLY_ONCE"))
+            .count();
+        assert_eq!(
+            hits, 1,
+            "timed-out teardown must never abort mid-pass or duplicate Text on subsequent drain"
+        );
+    }
+
+    // 2. Panicked forwarder task (JoinError): teardown must surface Err and clear the dead slot.
+    {
+        let sid = SessionId("s_teardown_join_err".into());
+        let ws = Arc::new(WsSink::new(16, Some(store.clone())));
+        let wiring = make_wiring(ws);
+        let shutdown = wiring
+            .claim_native_forwarder_with_shutdown("agy", &sid)
+            .await
+            .expect("claim slot");
+        let handle = tokio::spawn(async move {
+            shutdown.cancelled().await;
+            panic!("simulated forwarder panic during teardown");
+        });
+        wiring.track_native_forwarder("agy", &sid, handle);
+
+        let res = wiring
+            .teardown_session_transports_graceful(&sid, Duration::from_secs(5))
+            .await;
+        assert!(
+            res.is_err(),
+            "teardown must return Err on inner JoinError instead of treating panic as clean exit"
+        );
+        assert_eq!(
+            wiring.memory_stats().1,
+            0,
+            "dead panicked forwarder slot must be released"
+        );
     }
 }
