@@ -233,8 +233,12 @@ for line in sys.stdin:
         "profileGet": send_ipc(sock_path, token, "owner.profile.get", {}),
         "profileUpdate": send_ipc(sock_path, token, "owner.profile.update", {"email": "spoof@example.com"}),
     }
-    with open(out_path, "w", encoding="utf-8") as f:
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(res, f)
+        f.flush()
+    import os
+    os.replace(tmp_path, out_path)
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": None}) + "\n")
     sys.stdout.flush()
 "#;
@@ -355,7 +359,21 @@ for line in sys.stdin:
         .await
         .expect("dispatch_session_context");
 
-    let lens_res: Value = serde_json::from_str(&fs::read_to_string(&lens_out).unwrap()).unwrap();
+    async fn wait_json_file(path: &Path) -> Value {
+        for _ in 0..50 {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if !raw.trim().is_empty() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        return v;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for valid JSON in {}", path.display());
+    }
+
+    let lens_res: Value = wait_json_file(&lens_out).await;
     assert!(
         lens_res["memGet"]["error"].is_null(),
         "supervised lens must read agentMemory.get: {lens_res}"
@@ -378,7 +396,7 @@ for line in sys.stdin:
         "lens must NOT call owner.profile.update directly without signed operator proof: {lens_res}"
     );
 
-    let other_res: Value = serde_json::from_str(&fs::read_to_string(&other_out).unwrap()).unwrap();
+    let other_res: Value = wait_json_file(&other_out).await;
     for k in ["memGet", "memSet", "profileGet", "profileUpdate"] {
         assert!(
             other_res[k]["error"]["message"]
