@@ -313,7 +313,6 @@ pub(super) struct ClaudeActivity {
     hook_read_incomplete: bool,
     transcript_read_incomplete: bool,
     ambiguous: bool,
-    turn_joined_same_prompt: bool,
     pub(super) open: Option<ClaudeHookRecord>,
     open_turn_id: Option<String>,
     open_turn_origin: Option<nexus_contracts::TurnOrigin>,
@@ -787,7 +786,6 @@ impl ClaudeTurnCompletion {
                 hook_read_incomplete: false,
                 transcript_read_incomplete: false,
                 ambiguous: false,
-                turn_joined_same_prompt: false,
                 open: None,
                 open_turn_id: None,
                 open_turn_origin: None,
@@ -2025,7 +2023,6 @@ impl ClaudeTurnCompletion {
         state.open_turn_origin = None;
         state.unknown = false;
         state.ambiguous = false;
-        state.turn_joined_same_prompt = false;
         state.transcript_turn = ClaudeTurnAncestry::default();
         state.revision = state.revision.saturating_add(1);
         let inputs = self.accepted_inputs.lock().unwrap();
@@ -2130,7 +2127,6 @@ impl ClaudeTurnCompletion {
                     state.open_turn_origin = None;
                     state.unknown = false;
                     state.ambiguous = false;
-                    state.turn_joined_same_prompt = false;
                 }
             }
             AdoptedTurnTail::ForegroundIdle(_) => {}
@@ -2179,7 +2175,6 @@ impl ClaudeTurnCompletion {
                     state.open_turn_origin = None;
                     state.unknown = false;
                     state.ambiguous = false;
-                    state.turn_joined_same_prompt = false;
                 } else {
                     let is_task_notification = parsed
                         .prompt
@@ -2203,7 +2198,6 @@ impl ClaudeTurnCompletion {
                     });
                     state.unknown = false;
                     state.ambiguous = false;
-                    state.turn_joined_same_prompt = false;
                 }
             }
         }
@@ -3296,7 +3290,6 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.open_reused_closed_prompt_id = false;
                     state.manual_compact_pending = None;
                     state.ambiguous = false;
-                    state.turn_joined_same_prompt = false;
                     let dropped_links = state
                         .interrupted
                         .retain_for_session(record.session_id.as_deref());
@@ -3395,7 +3388,6 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             .and_then(|open| open.prompt_id.as_deref())
                             == record.prompt_id.as_deref();
                     if is_mid_turn_steer {
-                        state.turn_joined_same_prompt = true;
                         let existing_key = state
                             .open_turn_id
                             .clone()
@@ -3409,7 +3401,6 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                             state.hook_submit_turn_keys.pop_front();
                         }
                     } else {
-                        state.turn_joined_same_prompt = false;
                         if let Some(prev_open) = state.open.take() {
                             let prev_key = state.open_turn_id.take();
                             if let (Some(prev_pid), Some(prev_key)) =
@@ -3646,7 +3637,6 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.open_reused_closed_prompt_id = false;
                         state.unknown = false;
                         state.ambiguous = false;
-                        state.turn_joined_same_prompt = false;
                         self.signal();
                     } else {
                         let provably_stale = record
@@ -3791,7 +3781,6 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.open_reused_closed_prompt_id = false;
                         state.unknown = false;
                         state.ambiguous = false;
-                        state.turn_joined_same_prompt = false;
                         state.transcript_turn = ClaudeTurnAncestry::default();
                         state.pending_transcript_turn = ClaudeTurnAncestry::default();
                     }
@@ -5683,16 +5672,9 @@ impl ClaudeTurnCompletion {
             }
             // Don't spend the composer budget while the binding has not proved
             // a native boundary, even if its open-turn record is missing.
-            // A same-prompt_id mid-turn UserPromptSubmit is the common Claude Code case (~93%)
-            // and can miss Stop (~1.9%), so treat it like TurnAmbiguous: wait indefinitely while
-            // the footer shows `esc to interrupt`, and time out cleanly once the footer is idle.
             let hook_len = match self.model_native_stage_boundary(&state) {
                 Ok(hook_len) => hook_len,
-                Err(guard)
-                    if guard == ModelStageGuard::TurnAmbiguous
-                        || (guard == ModelStageGuard::TurnOpen
-                            && state.turn_joined_same_prompt) =>
-                {
+                Err(ModelStageGuard::TurnAmbiguous)
                     if state.open.is_some()
                         && input
                             .operator_prompt_screen()
@@ -5701,16 +5683,9 @@ impl ClaudeTurnCompletion {
                                 TuiSubmitStrategy::Claude
                                     .claude_footer_shows_interrupt_hint(&screen)
                                     == Some(true)
-                            })
-                    {
-                        return self.wait_for_model_stage(&mut state, ModelStageGuard::TurnJoined);
-                    }
-                    let timeout_guard = if guard == ModelStageGuard::TurnOpen {
-                        ModelStageGuard::TurnAmbiguous
-                    } else {
-                        guard
-                    };
-                    return self.wait_for_model_stage(&mut state, timeout_guard);
+                            }) =>
+                {
+                    return self.wait_for_model_stage(&mut state, ModelStageGuard::TurnJoined);
                 }
                 Err(guard) => return self.wait_for_model_stage(&mut state, guard),
             };

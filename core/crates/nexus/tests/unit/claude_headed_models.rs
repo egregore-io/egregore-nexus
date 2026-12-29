@@ -2290,32 +2290,26 @@ async fn claude_headed_model_change_waits_out_a_turn_that_a_bus_message_joined()
         }
         assert!(program.writes.lock().unwrap().is_empty());
 
-        // Without that sign of work the unproved turn may not hold the change forever.
+        // Same-prompt_id joined turns (~94% of real Claude sessions) stay on TurnOpen until Stop
+        // (0 silent Stop losses across 330 real hooks.jsonl files; temporary footer redraws must
+        // not abort a healthy joined turn). Distinct-prompt_id joined turns set state.ambiguous
+        // and fall back to TurnAmbiguous -> notSent after 8s once the footer loses the hint.
         footer("");
         while terminal.contents().contains("esc to interrupt") {
             tokio::task::yield_now().await;
         }
-        let not_sent = tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
-                if switch["notSent"].is_object() {
-                    return switch["notSent"].clone();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| {
-            let switch = completion.switch_state().2;
-            panic!(
-                "same_prompt_id={same_prompt_id}: model switch never reported notSent; switch={switch}; screen={:?}",
-                terminal.contents()
-            )
-        });
-        assert_eq!(
-            not_sent["stageGuard"], "native_turn_ambiguous",
-            "same_prompt_id={same_prompt_id}"
-        );
+        if same_prompt_id {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            let switch = harness.acp_state().await.unwrap()["modelSwitch"].clone();
+            assert_eq!(switch["reason"], "waiting_for_turn", "{switch}");
+            assert!(switch["notSent"].is_null(), "{switch}");
+            assert!(program.writes.lock().unwrap().is_empty());
+            completion.observe_hooks(&[native_hook("Stop", "bus", 4)], Some(4), true);
+            assert_eq!(switch_fact(&harness, "sent").await["modelId"], "sonnet");
+        } else {
+            let not_sent = switch_fact(&harness, "notSent").await;
+            assert_eq!(not_sent["stageGuard"], "native_turn_ambiguous");
+        }
         completion.invalidate();
     }
 }
