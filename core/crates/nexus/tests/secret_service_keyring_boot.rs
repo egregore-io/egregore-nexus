@@ -134,7 +134,7 @@ async fn keyring_probe_and_boot_work_with_no_keyring_locked_or_unlocked_secret_s
         .expect("daemon boot initial_presence timed out")
         .expect("daemon boot must stay healthy with unlocked Secret Service");
     assert!(
-        state.model_reporting.is_admitting_observers(),
+        state.is_model_reporting_admitting_observers(),
         "model_reporting must be admitting observers after boot with unlocked Secret Service"
     );
     let boot_owner_state = state.session_mints.owner_key_state();

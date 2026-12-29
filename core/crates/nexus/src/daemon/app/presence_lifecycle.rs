@@ -267,6 +267,11 @@ impl AppState {
         self.boot_readiness.wait_initial_presence().await.map(|_| ())
     }
 
+    #[doc(hidden)]
+    pub fn is_model_reporting_admitting_observers(&self) -> bool {
+        self.model_reporting.is_admitting_observers()
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_for_boot_completed(&self) -> Result<(), NexusError> {
         self.boot_readiness.wait_boot_completed().await
