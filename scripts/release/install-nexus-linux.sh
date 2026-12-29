@@ -1294,6 +1294,13 @@ import shlex
 import stat
 import sys
 import tempfile
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None
 
 nexus_home, systemd_user_dir, home_dir = sys.argv[1:4]
 live_env = os.environ.get("_NEXUS_GW_LIVE_ENV", "")
@@ -1312,29 +1319,285 @@ if os.path.exists(target):
     with open(target, "r", encoding="utf-8") as fh:
         existing_text = fh.read()
 
-def has_recording_root(toml_text: str) -> bool:
-    in_recording = False
-    in_top = True
-    for raw_line in toml_text.splitlines():
-        s = raw_line.strip()
-        if not s or s.startswith("#"):
-            continue
-        m = re.match(r"^\[([^\]]+)\]\s*(?:#.*)?$", s)
-        if m:
-            in_top = False
-            in_recording = (m.group(1).strip() == "recording")
-            continue
-        if in_recording and re.match(r"^root\s*=", s):
-            return True
-        if in_top and re.match(r"^recording\.root\s*=", s):
-            return True
-        if in_top and re.match(r"^recording\s*=\s*\{", s) and re.search(r"\broot\s*=", s):
-            return True
-    return False
+if tomllib is None:
+    pass  # Fallback multiline-string-aware TOML parser handles Python 3.10 without tomli.
 
-if existing_text and has_recording_root(existing_text):
-    print("preserved")
-    sys.exit(0)
+existing_doc = {}
+if existing_text:
+    if tomllib is not None:
+        try:
+            existing_doc = tomllib.loads(existing_text)
+        except Exception as exc:
+            print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+def scan_toml_top_level(text: str):
+    """Yield (line_idx, kind, data) while tracking TOML single/multiline strings & comments.
+
+    kind is one of:
+      - ('table', list_of_keys)        for [a.b] / ["a"] / ['a']
+      - ('array_table', list_of_keys)  for [[a.b]]
+      - ('keyval', (list_of_keys, rhs_stripped))
+    """
+    n = len(text)
+    i = 0
+    line_idx = 0
+    state = None  # None | 'basic' | 'ml_basic' | 'lit' | 'ml_lit'
+    brace_depth = 0
+    bracket_depth = 0
+    stmt_buf = []
+    stmt_line = 0
+
+    def parse_key_segment(s: str):
+        keys = []
+        p = 0
+        L = len(s)
+        while p < L:
+            while p < L and s[p] in " \t":
+                p += 1
+            if p >= L:
+                break
+            if s[p] == '"':
+                p += 1
+                out = []
+                while p < L and s[p] != '"':
+                    if s[p] == '\\' and p + 1 < L:
+                        esc = s[p + 1]
+                        out.append({'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '"': '"', '\\': '\\'}.get(esc, esc))
+                        p += 2
+                    else:
+                        out.append(s[p])
+                        p += 1
+                if p >= L:
+                    raise ValueError("unterminated quoted key")
+                p += 1
+                keys.append("".join(out))
+            elif s[p] == "'":
+                p += 1
+                end = s.find("'", p)
+                if end == -1:
+                    raise ValueError("unterminated literal key")
+                keys.append(s[p:end])
+                p = end + 1
+            else:
+                start = p
+                while p < L and (s[p].isalnum() or s[p] in "_-"):
+                    p += 1
+                if p == start:
+                    raise ValueError(f"invalid key at {s[p:]!r}")
+                keys.append(s[start:p])
+            while p < L and s[p] in " \t":
+                p += 1
+            if p < L and s[p] == '.':
+                p += 1
+                continue
+            break
+        if p < L:
+            raise ValueError(f"unexpected trailing characters in key: {s[p:]!r}")
+        return keys
+
+    def emit_statement():
+        nonlocal stmt_buf
+        raw = "".join(stmt_buf).strip()
+        stmt_buf = []
+        if not raw:
+            return None
+        if raw.startswith("[[") and raw.endswith("]]"):
+            return (stmt_line, "array_table", parse_key_segment(raw[2:-2].strip()))
+        if raw.startswith("[") and raw.endswith("]"):
+            return (stmt_line, "table", parse_key_segment(raw[1:-1].strip()))
+        eq = raw.find("=")
+        # Find '=' outside quotes
+        q = None
+        eq = -1
+        j = 0
+        while j < len(raw):
+            ch = raw[j]
+            if q == '"':
+                if ch == '\\':
+                    j += 2
+                    continue
+                if ch == '"':
+                    q = None
+            elif q == "'":
+                if ch == "'":
+                    q = None
+            else:
+                if ch in ('"', "'"):
+                    q = ch
+                elif ch == '=':
+                    eq = j
+                    break
+            j += 1
+        if eq > 0:
+            lhs = raw[:eq].strip()
+            rhs = raw[eq + 1:].strip()
+            return (stmt_line, "keyval", (parse_key_segment(lhs), rhs))
+        return None
+
+    while i < n:
+        ch = text[i]
+        if state == "ml_basic":
+            if ch == '\\':
+                if stmt_buf is not None:
+                    stmt_buf.append(text[i:i + 2])
+                if i + 1 < n and text[i + 1] == '\n':
+                    line_idx += 1
+                i += 2
+                continue
+            if text.startswith('"""', i):
+                stmt_buf.append('"""')
+                i += 3
+                # Handle up to 2 extra quotes at end of multiline basic string
+                while i < n and text[i] == '"':
+                    stmt_buf.append('"')
+                    i += 1
+                state = None
+                continue
+            stmt_buf.append(ch)
+            if ch == '\n':
+                line_idx += 1
+            i += 1
+            continue
+        if state == "ml_lit":
+            if text.startswith("'''", i):
+                stmt_buf.append("'''")
+                i += 3
+                while i < n and text[i] == "'":
+                    stmt_buf.append("'")
+                    i += 1
+                state = None
+                continue
+            stmt_buf.append(ch)
+            if ch == '\n':
+                line_idx += 1
+            i += 1
+            continue
+        if state == "basic":
+            if ch == '\\':
+                stmt_buf.append(text[i:i + 2])
+                i += 2
+                continue
+            stmt_buf.append(ch)
+            if ch == '"':
+                state = None
+            if ch == '\n':
+                raise ValueError("unterminated basic string")
+            i += 1
+            continue
+        if state == "lit":
+            stmt_buf.append(ch)
+            if ch == "'":
+                state = None
+            if ch == '\n':
+                raise ValueError("unterminated literal string")
+            i += 1
+            continue
+
+        # Normal state
+        if ch == '#':
+            while i < n and text[i] != '\n':
+                i += 1
+            continue
+        if ch == '\n':
+            if brace_depth == 0 and bracket_depth == 0:
+                item = emit_statement()
+                if item is not None:
+                    yield item
+            else:
+                stmt_buf.append(ch)
+            line_idx += 1
+            i += 1
+            continue
+        if ch == '\r':
+            i += 1
+            continue
+        if not stmt_buf and ch in " \t":
+            i += 1
+            continue
+        if not stmt_buf:
+            stmt_line = line_idx
+        if text.startswith('"""', i):
+            state = "ml_basic"
+            stmt_buf.append('"""')
+            i += 3
+            continue
+        if text.startswith("'''", i):
+            state = "ml_lit"
+            stmt_buf.append("'''")
+            i += 3
+            continue
+        if ch == '"':
+            state = "basic"
+            stmt_buf.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            state = "lit"
+            stmt_buf.append(ch)
+            i += 1
+            continue
+        if ch == '{':
+            brace_depth += 1
+        elif ch == '}' and brace_depth > 0:
+            brace_depth -= 1
+        elif ch == '[':
+            bracket_depth += 1
+        elif ch == ']' and bracket_depth > 0:
+            bracket_depth -= 1
+        stmt_buf.append(ch)
+        i += 1
+
+    if state is not None:
+        raise ValueError("unterminated TOML string")
+    if brace_depth != 0 or bracket_depth != 0:
+        raise ValueError("unclosed TOML delimiter")
+    item = emit_statement()
+    if item is not None:
+        yield item
+
+if tomllib is None and existing_text:
+    try:
+        tokens = list(scan_toml_top_level(existing_text))
+    except Exception as exc:
+        print(f"ERROR: existing {target} is invalid TOML: {exc}", file=sys.stderr)
+        sys.exit(1)
+    cur_table = []
+    rec_root_present = False
+    rec_conflict = False
+    for _, kind, data in tokens:
+        if kind == "table":
+            cur_table = data
+        elif kind == "array_table":
+            cur_table = data
+            if data == ["recording"]:
+                rec_conflict = True
+        elif kind == "keyval":
+            keys, rhs = data
+            full = cur_table + keys
+            if full == ["recording", "root"]:
+                rec_root_present = True
+            elif full == ["recording"]:
+                if rhs.startswith("{") and rhs.endswith("}"):
+                    if re.search(r'(?:^|[,{\s])(?:"root"|\'root\'|root)\s*=', rhs):
+                        rec_root_present = True
+                else:
+                    rec_conflict = True
+    if rec_conflict:
+        print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
+        sys.exit(1)
+    if rec_root_present:
+        print("preserved")
+        sys.exit(0)
+else:
+    existing_recording = existing_doc.get("recording")
+    if existing_recording is not None:
+        if not isinstance(existing_recording, dict):
+            print(f"ERROR: existing [recording] in {target} is not a TOML table", file=sys.stderr)
+            sys.exit(1)
+        if "root" in existing_recording:
+            print("preserved")
+            sys.exit(0)
 
 def expand_specifiers(val: str) -> str:
     return val.replace("%%", "\x00").replace("%h", home_dir).replace("\x00", "%")
@@ -1512,12 +1775,39 @@ entry = f"root = {escaped_root}\n"
 def insert_recording_root(text: str) -> str:
     if not text:
         return f"[recording]\n{entry}"
+    tokens = list(scan_toml_top_level(text))
     lines = text.splitlines(keepends=True)
-    for idx, raw_line in enumerate(lines):
-        if re.match(r"^\s*\[\s*recording\s*\]\s*(?:#.*)?\r?\n?$", raw_line):
-            newline = "" if raw_line.endswith("\n") else "\n"
-            lines[idx] = raw_line + newline + entry
+
+    # 1. If an actual [recording] / ["recording"] / ['recording'] table header exists
+    #    (never inside a multiline string or comment), insert root directly below it.
+    for ln, kind, data in tokens:
+        if kind == "table" and data == ["recording"]:
+            newline = "" if lines[ln].endswith("\n") else "\n"
+            lines[ln] = lines[ln] + newline + entry
             return "".join(lines)
+
+    # 2. If recording is defined via dotted keys or inline table at top level, keep valid TOML.
+    cur_table = []
+    for ln, kind, data in tokens:
+        if kind in ("table", "array_table"):
+            cur_table = data
+        elif kind == "keyval" and not cur_table:
+            keys, rhs = data
+            if keys == ["recording"] and rhs.startswith("{") and rhs.endswith("}"):
+                inner = rhs[1:-1].strip()
+                new_rhs = f"{{ root = {escaped_root}, {inner} }}" if inner else f"{{ root = {escaped_root} }}"
+                raw_line = lines[ln]
+                eq_pos = raw_line.find("=")
+                prefix = raw_line[:eq_pos + 1]
+                eol = "\n" if raw_line.endswith("\n") else ""
+                lines[ln] = f"{prefix} {new_rhs}{eol}"
+                return "".join(lines)
+            if len(keys) >= 2 and keys[0] == "recording":
+                newline = "" if lines[ln].endswith("\n") else "\n"
+                lines[ln] = lines[ln] + newline + f"recording.root = {escaped_root}\n"
+                return "".join(lines)
+
+    # 3. Otherwise [recording] does not exist yet — safely append a new standard table.
     suffix = ""
     if not text.endswith("\n"):
         suffix = "\n\n"
@@ -1526,6 +1816,24 @@ def insert_recording_root(text: str) -> str:
     return f"{text}{suffix}[recording]\n{entry}"
 
 updated_text = insert_recording_root(existing_text)
+
+# Always validate the updated TOML document before replacing nexus.toml.
+if tomllib is not None:
+    try:
+        updated_doc = tomllib.loads(updated_text)
+    except Exception as exc:
+        print(f"ERROR: updated {target} failed TOML validation: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if updated_doc.get("recording", {}).get("root") != root:
+        print(f"ERROR: updated {target} did not preserve expected [recording].root", file=sys.stderr)
+        sys.exit(1)
+else:
+    updated_tokens = list(scan_toml_top_level(updated_text))
+    rec_tables = sum(1 for _, k, d in updated_tokens if k == "table" and d == ["recording"])
+    if rec_tables > 1:
+        print(f"ERROR: updated {target} contains duplicate [recording] tables", file=sys.stderr)
+        sys.exit(1)
+
 os.makedirs(nexus_home, mode=0o700, exist_ok=True)
 
 fd, tmp_path = tempfile.mkstemp(prefix=".nexus.toml.", dir=nexus_home)
