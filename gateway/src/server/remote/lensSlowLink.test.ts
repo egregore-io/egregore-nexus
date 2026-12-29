@@ -3,6 +3,7 @@ import { EventEmitter, once } from "node:events";
 import { chmod, mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import tls from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,6 +19,7 @@ import { mintCredential } from "../identity/credentials";
 import { migrateGatewayStore } from "../store/migrations";
 import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import { seedSignedUpOwner, TEST_OWNER_DEVICE_ID } from "../../test/ownerFixture";
+import { createTestNodeTlsCertManager } from "../../test/testTlsCa";
 import { startLensHeartbeat } from "./lensHeartbeat";
 import { TunnelRelay } from "./tunnelRelay";
 import { buildTunnelPublicUrl, REMOTE_TUNNEL_WS_PATH } from "./tunnelProtocol";
@@ -605,8 +607,11 @@ describe("Lens mobile slow-link heartbeat, compression, and frame interleaving",
       enabled: true,
       relayBaseHost,
       publicUrl: `https://${relayBaseHost}`,
+      sniListenPort: 0,
+      sniListenHost: "127.0.0.1",
     });
     await relay.start();
+    const sniPort = relay.sniListenAddress()!.port;
     cleanups.push(() => relay.stop());
 
     const relayHttp = createHttpServer((req, res) => {
@@ -701,6 +706,13 @@ describe("Lens mobile slow-link heartbeat, compression, and frame interleaving",
     });
     cleanups.push(() => agui.shutdown());
 
+    const { ca, tlsCertManager } = createTestNodeTlsCertManager(
+      join(dir, "remote-tls"),
+      signing.nodeId,
+      subdomainHost,
+    );
+    cleanups.push(() => tlsCertManager.close());
+
     const tunnelClient = new TunnelClient({
       db: () => nodeDb,
       nodeSigningIdentity: () => signing,
@@ -708,6 +720,7 @@ describe("Lens mobile slow-link heartbeat, compression, and frame interleaving",
       wsUpgradeHandler: (req, socket, head, override) => {
         agui.handleTunneledUpgrade(req, socket, head, override);
       },
+      tlsCertManager,
       resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
       reconnectMinMs: 40,
       reconnectMaxMs: 200,
@@ -717,11 +730,21 @@ describe("Lens mobile slow-link heartbeat, compression, and frame interleaving",
     await vi.waitFor(() => expect(tunnelClient.getStatus().state).toBe("connected"), { timeout: 5_000 });
 
     const cookie = `nexus_device_session=${token}`;
+    const openTunnelWs = (perMessageDeflate: boolean) =>
+      new WebSocket(`wss://${subdomainHost}/lens/socket`, {
+        createConnection: () =>
+          tls.connect({
+            host: "127.0.0.1",
+            port: sniPort,
+            servername: subdomainHost,
+            ca: ca.caCertPem,
+          }),
+        headers: { host: subdomainHost, origin: publicUrl, cookie },
+        perMessageDeflate,
+      });
+
     // Offered -> negotiated
-    const wsDeflate = new WebSocket(`ws://127.0.0.1:${relayPort}/lens/socket`, {
-      headers: { host: subdomainHost, origin: publicUrl, cookie },
-      perMessageDeflate: true,
-    });
+    const wsDeflate = openTunnelWs(true);
     cleanups.push(() => wsDeflate.terminate());
     let extDeflate = "";
     wsDeflate.on("upgrade", (res) => {
@@ -731,10 +754,7 @@ describe("Lens mobile slow-link heartbeat, compression, and frame interleaving",
     expect(extDeflate.toLowerCase()).toContain("permessage-deflate");
 
     // Not offered -> not negotiated
-    const wsPlain = new WebSocket(`ws://127.0.0.1:${relayPort}/lens/socket`, {
-      headers: { host: subdomainHost, origin: publicUrl, cookie },
-      perMessageDeflate: false,
-    });
+    const wsPlain = openTunnelWs(false);
     cleanups.push(() => wsPlain.terminate());
     let extPlain = "";
     wsPlain.on("upgrade", (res) => {

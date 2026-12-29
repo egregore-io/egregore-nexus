@@ -22,6 +22,8 @@ import {
   seedTestMessage,
   seedTestRuntime,
 } from "../store/tests/durableTestSchema";
+import { migrateLegacyCredentials } from "../identity/credentials";
+import { GatewayStreamDb, resolveGatewayStreamDbPath } from "../store/streamDb";
 
 const execFileAsync = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -405,6 +407,7 @@ async function exerciseRemotePackedLanes(
           ],
         },
       ], "write");
+      await migrateLegacyCredentials(seed);
       await seedTestIdentity(seed, {
         agentId: "a_packed",
         name: "packed-agent",
@@ -439,6 +442,22 @@ async function exerciseRemotePackedLanes(
         provenanceJson: "{}",
         createdAt: 1_780_000_000_050,
       });
+      const streamDbPath = resolveGatewayStreamDbPath(nexusHome);
+      await mkdir(dirname(streamDbPath), { recursive: true });
+      const streamDb = new GatewayStreamDb({ dbPath: streamDbPath });
+      try {
+        streamDb.appendDeveloperEvent({
+          topic: "sys.message.thread.packed-smoke",
+          kind: "thread",
+          targetName: "packed-smoke",
+          fromName: "Fable",
+          messageId: "m_replay_packed",
+          ts: 1_780_000_000_050,
+          recordedAt: Date.now(),
+        });
+      } finally {
+        streamDb.close();
+      }
     } finally {
       seed.close();
     }

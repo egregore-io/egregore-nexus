@@ -3,8 +3,9 @@ import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from
 import dgram from "node:dgram";
 import dns from "node:dns";
 import http, { createServer as createHttpServer, request as httpRequest, type IncomingMessage } from "node:http";
-import https from "node:https";
+import https, { request as httpsRequest } from "node:https";
 import net, { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import tls from "node:tls";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -36,6 +37,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { runWithSocketLocality } from "@server/auth/requestIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { applyGatewayDurableTestSchema } from "../../test/domain2DurableTestDb";
+import { createTestNodeTlsCertManager } from "../../test/testTlsCa";
 import { seedTestIdentity, seedTestRuntime } from "../store/tests/durableTestSchema";
 import { makeDispatch } from "../../routes/api/v1/$";
 import {
@@ -123,36 +125,54 @@ function generateEs256Passkey(credentialId = `cred_${randomBytes(12).toString("b
 function httpOverRelay(options: {
   port: number;
   hostHeader: string;
+  caCertPem?: string;
   method?: string;
   path: string;
   headers?: Record<string, string>;
   body?: string;
 }): Promise<{ status: number; headers: IncomingMessage["headers"]; body: string }> {
   return new Promise((resolve, reject) => {
-    const req = httpRequest(
-      {
-        hostname: "127.0.0.1",
-        port: options.port,
-        method: options.method ?? "GET",
-        path: options.path,
-        headers: {
-          ...options.headers,
-          host: options.hostHeader,
-        },
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () => {
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8"),
-          });
+    const onResponse = (res: IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => {
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
         });
-        res.on("error", reject);
-      },
-    );
+      });
+      res.on("error", reject);
+    };
+    const req = options.caCertPem
+      ? httpsRequest(
+          {
+            hostname: "127.0.0.1",
+            port: options.port,
+            servername: options.hostHeader,
+            ca: options.caCertPem,
+            method: options.method ?? "GET",
+            path: options.path,
+            headers: {
+              ...options.headers,
+              host: options.hostHeader,
+            },
+          },
+          onResponse,
+        )
+      : httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: options.port,
+            method: options.method ?? "GET",
+            path: options.path,
+            headers: {
+              ...options.headers,
+              host: options.hostHeader,
+            },
+          },
+          onResponse,
+        );
     req.on("error", reject);
     if (options.body !== undefined) req.write(options.body);
     req.end();
@@ -1150,10 +1170,13 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       enabled: true,
       publicUrl: relayPublicUrl,
       relayBaseHost: "relay.example.test",
+      sniListenPort: 0,
+      sniListenHost: "127.0.0.1",
       heartbeatIntervalMs: 5_000,
       idleTimeoutMs: 30_000,
     });
     await tunnelRelay.start();
+    const sniPort = tunnelRelay.sniListenAddress()!.port;
 
     const relayServer = await createHeadlessGatewayServer(
       {
@@ -1216,11 +1239,31 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       await new Promise<void>((resolve) => nodeServer.close(() => resolve()));
     });
 
+    const { ca, tlsCertManager } = createTestNodeTlsCertManager(
+      join(nodeDir, "remote-tls"),
+      signing.nodeId,
+      subdomainHost,
+    );
+    cleanups.push(() => tlsCertManager.close());
+
+    const openRelayWs = (path: string, headers: Record<string, string>) =>
+      new WebSocket(`wss://${subdomainHost}${path}`, {
+        createConnection: () =>
+          tls.connect({
+            host: "127.0.0.1",
+            port: sniPort,
+            servername: subdomainHost,
+            ca: ca.caCertPem,
+          }),
+        headers: { host: subdomainHost, ...headers },
+      });
+
     tunnelClient = new TunnelClient({
       db: () => nodeDb,
       nodeSigningIdentity: () => signing,
       fetchHandler: (req) => rawApiDispatch(req),
       wsUpgradeHandler: (req, socket, head, override) => wsRef.handleTunneledUpgrade(req, socket, head, override),
+      tlsCertManager,
       resolveControlWsUrl: () => `ws://127.0.0.1:${relayPort}${REMOTE_TUNNEL_WS_PATH}`,
     });
     tunnelClient.start();
@@ -1277,8 +1320,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     expect(ownerRegRes.status).toBe(201);
     const loginChg = (await (
       await httpOverRelay({
-        port: relayPort,
+        port: sniPort,
         hostHeader: subdomainHost,
+        caCertPem: ca.caCertPem,
         method: "POST",
         path: "/api/v1/device-auth/challenge",
         headers: { "content-type": "application/json" },
@@ -1287,8 +1331,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     )).body;
     const parsedLoginChg = JSON.parse(loginChg) as { challengeId: string; challengeB64: string; webAuthnRpId: string };
     const ownerVerify = await httpOverRelay({
-      port: relayPort,
+      port: sniPort,
       hostHeader: subdomainHost,
+      caCertPem: ca.caCertPem,
       method: "POST",
       path: "/api/v1/device-auth/verify",
       headers: { "content-type": "application/json", origin },
@@ -1324,8 +1369,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       publicKeyFingerprint: devKey.fingerprint,
     });
     const claimDevRes = await httpOverRelay({
-      port: relayPort,
+      port: sniPort,
       hostHeader: subdomainHost,
+      caCertPem: ca.caCertPem,
       method: "POST",
       path: "/api/v1/device-auth/enroll/claim",
       headers: { "content-type": "application/json", origin },
@@ -1357,8 +1403,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     const devChg = JSON.parse(
       (
         await httpOverRelay({
-          port: relayPort,
+          port: sniPort,
           hostHeader: subdomainHost,
+          caCertPem: ca.caCertPem,
           method: "POST",
           path: "/api/v1/device-auth/challenge",
           headers: { "content-type": "application/json" },
@@ -1370,8 +1417,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       JSON.parse(
         (
           await httpOverRelay({
-            port: relayPort,
+            port: sniPort,
             hostHeader: subdomainHost,
+            caCertPem: ca.caCertPem,
             method: "POST",
             path: "/api/v1/device-auth/verify",
             headers: { "content-type": "application/json", origin },
@@ -1400,8 +1448,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     ];
     for (const check of ownerChecks) {
       const ownerRes = await httpOverRelay({
-        port: relayPort,
+        port: sniPort,
         hostHeader: subdomainHost,
+        caCertPem: ca.caCertPem,
         method: check.method,
         path: check.path,
         headers: {
@@ -1415,8 +1464,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       expect(ownerRes.status).not.toBe(403);
 
       const deviceRes = await httpOverRelay({
-        port: relayPort,
+        port: sniPort,
         hostHeader: subdomainHost,
+        caCertPem: ca.caCertPem,
         method: check.method,
         path: check.path,
         headers: {
@@ -1432,9 +1482,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     // Tunnel/peer internal endpoints stay blocked even for owner!
     for (const blocked of [REMOTE_TUNNEL_WS_PATH, "/api/v1/peer/ws", "/api/v1/peer/relay"]) {
       const blockedWs = await new Promise<number>((resolve) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${relayPort}${blocked}`, {
-          headers: { host: subdomainHost, authorization: `Bearer ${ownerToken}` },
-        });
+        const ws = openRelayWs(blocked, { authorization: `Bearer ${ownerToken}` });
         ws.once("unexpected-response", (_r, res) => {
           res.resume();
           resolve(res.statusCode ?? 0);
@@ -1446,8 +1494,8 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
 
     // Terminal WS over tunnel: SUCCEEDS for ownerToken, 403/4403 for devToken!
     const devTermStatus = await new Promise<number>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_triage/terminal`, {
-        headers: { host: subdomainHost, authorization: `Bearer ${devToken}` },
+      const ws = openRelayWs("/api/v1/agent-sessions/s_triage/terminal", {
+        authorization: `Bearer ${devToken}`,
       });
       let settled = false;
       ws.once("unexpected-response", (_r, res) => {
@@ -1467,10 +1515,9 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     });
     expect([403, 4403]).toContain(devTermStatus);
 
-    const ownerTermWs = new WebSocket(
-      `ws://127.0.0.1:${relayPort}/api/v1/agent-sessions/s_triage/terminal`,
-      { headers: { host: subdomainHost, authorization: `Bearer ${ownerToken}` } },
-    );
+    const ownerTermWs = openRelayWs("/api/v1/agent-sessions/s_triage/terminal", {
+      authorization: `Bearer ${ownerToken}`,
+    });
     const helloMsg = await new Promise<Record<string, unknown>>((resolve, reject) => {
       ownerTermWs.once("error", reject);
       ownerTermWs.on("message", (d) => {
@@ -1504,6 +1551,8 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       enabled: true,
       publicUrl: "https://relay.example.test",
       relayBaseHost: "relay.example.test",
+      sniListenPort: 0,
+      sniListenHost: "127.0.0.1",
     });
     await tunnelRelay.start();
     cleanups.push(() => tunnelRelay.stop());
