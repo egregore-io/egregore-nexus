@@ -60,7 +60,14 @@ use nexus_pty::TurnAcceptanceObserver;
 use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
 
-pub(crate) use self::drain_after_teardown as drain_native_after_teardown;
+pub(crate) async fn drain_native_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) {
+    drain_after_teardown(store, session, state_dir, events).await;
+}
 
 use super::adopted_idle::{
     claude_transcript_confirms_prompt_ended, AdoptedIdleProof, AdoptedTurnTail, Boundary,

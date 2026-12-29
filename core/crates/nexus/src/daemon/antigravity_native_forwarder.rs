@@ -29,7 +29,14 @@ use nexus_harness_antigravity::native::forwarder::{
     AntigravityHookObservationSink, AntigravityToolObservationSink,
     AntigravityTranscriptUserInputRow,
 };
-pub(crate) use self::drain_after_teardown as drain_native_after_teardown;
+pub(crate) async fn drain_native_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) {
+    drain_after_teardown(store, session, state_dir, events).await;
+}
 use nexus_harness_antigravity::native::input_queue::{queue_entry_shows_with_kind, QueueEntry};
 use nexus_harness_antigravity::native::model_reporting::{
     capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
