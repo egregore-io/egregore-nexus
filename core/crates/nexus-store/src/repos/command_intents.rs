@@ -1698,6 +1698,24 @@ impl<'a> CommandIntents<'a> {
         ttl_ms: i64,
         restarting_sessions: &[String],
     ) -> Result<Vec<CommandIntentRow>, NexusError> {
+        self.dead_letter_undeliverable_prompt_steers_if(now_ms, ttl_ms, |sid| {
+            restarting_sessions.iter().any(|s| s == sid)
+        })
+        .await
+    }
+
+    /// Same as [`Self::dead_letter_undeliverable_prompt_steers`], consulting `is_restarting`
+    /// both during the initial scan and again under the split-identity write lock immediately
+    /// before moving a row to DLQ so a restart beginning mid-scan never dead-letters queued mail.
+    pub async fn dead_letter_undeliverable_prompt_steers_if<F>(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+        is_restarting: F,
+    ) -> Result<Vec<CommandIntentRow>, NexusError>
+    where
+        F: Fn(&str) -> bool,
+    {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
         let mut rows = self
             .store
@@ -1750,7 +1768,7 @@ impl<'a> CommandIntents<'a> {
                 .or_else(|| candidate.idempotency_key.clone());
 
             let runtime_dead = if let Some(sid) = target_sid.as_deref() {
-                if restarting_sessions.iter().any(|s| s == sid) {
+                if is_restarting(sid) {
                     false
                 } else {
                     let mut rt_rows = self
@@ -1806,6 +1824,11 @@ impl<'a> CommandIntents<'a> {
             .to_string();
 
             let _identity_guard = self.store.lock_split_identity_write().await;
+            // Revalidate under the write lock so a restart fence acquired mid-scan wins over a
+            // stale `active == 0` read and queued mail survives teardown/respawn.
+            if !expired_by_ttl && target_sid.as_deref().is_some_and(&is_restarting) {
+                continue;
+            }
             let mut updated_rows = self
                 .store
                 .identity_conn()

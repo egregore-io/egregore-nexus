@@ -1128,9 +1128,10 @@ async fn reconcile_prompt_steer_dlq(state: &AppState) {
     let ttl_ms =
         crate::daemon::retention_policy::OperationalRetentionPolicy::from_state(state)
             .prompt_steer_dlq_ttl_ms;
-    let restarting = state.stop_fence().restarting_sessions();
     if let Err(error) = CommandIntents::new(&state.store)
-        .dead_letter_undeliverable_prompt_steers_excluding(now(), ttl_ms, &restarting)
+        .dead_letter_undeliverable_prompt_steers_if(now(), ttl_ms, |sid| {
+            state.stop_fence().is_restarting(sid)
+        })
         .await
     {
         tracing::warn!(

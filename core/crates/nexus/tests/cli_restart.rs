@@ -1,7 +1,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexus::daemon::routing::{route_request, wait_for_detached_restart_barrier};
+use nexus::daemon::routing::{
+    route_request, wait_for_detached_restart_barrier,
+    wait_for_detached_restart_barrier_with_timeouts,
+};
 use nexus::daemon::AppState;
 use nexus_common::Config;
 use nexus_contracts::{
@@ -175,7 +178,7 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
             &target_sid,
             Some(child_pid),
         )
-        .await;
+        .await
     });
 
     // While the command is still non-terminal, barrier must remain blocked.
@@ -198,14 +201,54 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
     let start_wait = Instant::now();
     let status = child.wait().expect("wait sleep");
     assert!(status.success());
-    tokio::time::timeout(Duration::from_secs(2), barrier)
+    let ready = tokio::time::timeout(Duration::from_secs(2), barrier)
         .await
         .expect("barrier timed out after CLI exit")
         .expect("barrier panicked");
+    assert!(ready, "barrier must return true once command is done and CLI exited");
     assert!(
         start_wait.elapsed() < Duration::from_secs(2),
         "barrier waited too long after CLI exit"
     );
+
+    // Slow/still-alive CLI past exit deadline MUST return false (never kill caller).
+    let mut slow_child = std::process::Command::new("sleep")
+        .arg("10")
+        .spawn()
+        .expect("spawn slow sleep");
+    let slow_ready = wait_for_detached_restart_barrier_with_timeouts(
+        &state,
+        "cmd_self_restart",
+        &target.session_id,
+        Some(slow_child.id()),
+        Duration::from_millis(200),
+        Duration::from_millis(120),
+    )
+    .await;
+    let _ = slow_child.kill();
+    let _ = slow_child.wait();
+    assert!(!slow_ready, "barrier must abort teardown while CLI is still alive");
+
+    // Failed command intent MUST return false (never tear down after failed request).
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "UPDATE command_intents SET status = 'failed' WHERE command_id = 'cmd_self_restart'",
+            (),
+        )
+        .await
+        .unwrap();
+    let failed_ready = wait_for_detached_restart_barrier_with_timeouts(
+        &state,
+        "cmd_self_restart",
+        &target.session_id,
+        None,
+        Duration::from_millis(200),
+        Duration::from_millis(120),
+    )
+    .await;
+    assert!(!failed_ready, "barrier must abort teardown when command failed");
 }
 
 #[tokio::test]
@@ -507,6 +550,32 @@ async fn restart_fence_prevents_dlq_during_transient_runtime_stop() {
     );
     let still_pending = repo.get("p_during_restart").await.unwrap().unwrap();
     assert_eq!(still_pending.status, "pending");
+
+    // Mid-scan race: first check (during scan) sees false so SQL observes active=0; second check
+    // (revalidated under split-identity write lock before UPDATE) sees true -> MUST NOT DLQ.
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let dlq_mid_scan = repo
+        .dead_letter_undeliverable_prompt_steers_if(
+            now_ms + 150,
+            CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+            |s| {
+                if s != sid.0 {
+                    return false;
+                }
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        dlq_mid_scan.is_empty(),
+        "restart acquired mid-scan must prevent DLQ commit: {dlq_mid_scan:?}"
+    );
+    assert!(
+        calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "DLQ sweep must revalidate is_restarting under the write lock"
+    );
+    assert_eq!(repo.get("p_during_restart").await.unwrap().unwrap().status, "pending");
 
     // Once the restart fence drops with the runtime still inactive (real stop), DLQ applies.
     drop(restart_guard);

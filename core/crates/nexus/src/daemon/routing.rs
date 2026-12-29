@@ -1883,7 +1883,17 @@ async fn route_restart(
         };
         let actor_name = actor.name.clone();
         tokio::spawn(async move {
-            wait_for_detached_restart_barrier(&state_clone, &command_id, &sid, caller_pid).await;
+            if !wait_for_detached_restart_barrier(&state_clone, &command_id, &sid, caller_pid).await
+            {
+                tracing::warn!(
+                    target: "nexus::lifecycle",
+                    actor = %actor_name,
+                    target_session_id = %sid.0,
+                    command_id = %command_id,
+                    "detached runtime restart aborted before teardown: command did not complete or invoking CLI did not exit"
+                );
+                return;
+            }
             if let Err(err) = state_clone
                 .restart_runtime(&sid, launch_cfg.as_ref(), force_now)
                 .await
@@ -1934,34 +1944,60 @@ async fn route_apply_launch_config(
     Ok(serde_json::to_value(response).unwrap())
 }
 
-/// Wait (bounded) until the detached restart's command intent has reached a terminal status and
-/// the invoking CLI process (when known and distinct from the runtime's own root PID) has exited
-/// before starting runtime teardown.
+/// Wait (bounded) until the detached restart's command intent succeeds (`done`) and the invoking
+/// CLI process (when known and distinct from the runtime's own root PID) has exited before
+/// starting runtime teardown. Returns `false` if the intent failed/cancelled/timed out or if the
+/// invoking CLI is still alive past the exit budget.
 pub async fn wait_for_detached_restart_barrier(
     state: &AppState,
     command_id: &str,
     target_session: &nexus_contracts::SessionId,
     caller_pid: Option<u32>,
-) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+) -> bool {
+    wait_for_detached_restart_barrier_with_timeouts(
+        state,
+        command_id,
+        target_session,
+        caller_pid,
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn wait_for_detached_restart_barrier_with_timeouts(
+    state: &AppState,
+    command_id: &str,
+    target_session: &nexus_contracts::SessionId,
+    caller_pid: Option<u32>,
+    command_timeout: std::time::Duration,
+    pid_exit_timeout: std::time::Duration,
+) -> bool {
     if !command_id.is_empty() {
+        let cmd_deadline = tokio::time::Instant::now() + command_timeout;
         loop {
             match nexus_store::repos::CommandIntents::new(&state.store)
                 .get(command_id)
                 .await
             {
-                Ok(Some(row)) if matches!(row.status.as_str(), "done" | "failed" | "cancelled") => {
-                    break;
+                Ok(Some(row)) if row.status == "done" => break,
+                Ok(Some(row)) if matches!(row.status.as_str(), "failed" | "cancelled") => {
+                    return false;
                 }
-                Ok(Some(_)) if tokio::time::Instant::now() < deadline => {
+                Ok(Some(_)) => {
+                    if tokio::time::Instant::now() >= cmd_deadline {
+                        return false;
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
-                _ => break,
+                Ok(None) => break,
+                Err(_) => return false,
             }
         }
     }
     let Some(cli_pid) = caller_pid else {
-        return;
+        return true;
     };
     let runtime_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
         .find_by_runtime_id(&target_session.0)
@@ -1971,13 +2007,16 @@ pub async fn wait_for_detached_restart_barrier(
         .and_then(|rt| rt.os_pid)
         .and_then(|pid| u32::try_from(pid).ok());
     if Some(cli_pid) == runtime_pid {
-        return;
+        return true;
     }
-    while nexus_common::process_ids::is_pid_alive(cli_pid)
-        && tokio::time::Instant::now() < deadline
-    {
+    let pid_deadline = tokio::time::Instant::now() + pid_exit_timeout;
+    while nexus_common::process_ids::is_pid_alive(cli_pid) {
+        if tokio::time::Instant::now() >= pid_deadline {
+            return false;
+        }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
+    true
 }
 
 /// Exact-session operator stop: `admin.remove --kill` teardown that keeps grants and identity.

@@ -314,6 +314,14 @@ impl SessionStopFence {
             .collect()
     }
 
+    pub(crate) fn is_restarting(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|state| state.restart_in_flight > 0)
+    }
+
     pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
         self.sessions.lock().unwrap().get(session_id).is_some_and(
             |state| state.in_flight > 0 || state.restart_in_flight > 0 || state.epoch != claimed_epoch,
@@ -1548,6 +1556,11 @@ impl AppState {
     #[doc(hidden)]
     pub fn stop_fence_restarting_sessions_for_test(&self) -> Vec<String> {
         self.stop_fence.restarting_sessions()
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_is_restarting_for_test(&self, session_id: &str) -> bool {
+        self.stop_fence.is_restarting(session_id)
     }
 
     /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).

@@ -1015,7 +1015,12 @@ impl AppState {
             }
             guard
         };
-        let _restart_fence = self.begin_session_restart_fence(&session.0);
+        let _restart_fence = {
+            // Serialize restart-fence acquisition against the split-identity DLQ write lock so no
+            // concurrent `runtime_stopped` sweep can commit after observing a stale `active == 0`.
+            let _dlq_sync = self.store.lock_split_identity_write().await;
+            self.begin_session_restart_fence(&session.0)
+        };
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != initial_revocation_epoch
         {
