@@ -19,6 +19,8 @@ import { dirname } from 'node:path';
 export const DEFAULT_BACKOFF_MS = Object.freeze([30_000, 120_000, 300_000]);
 export const DEFAULT_MAX_FAILURES = 3;
 const MAX_LOG_ENTRIES = 100;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const ERROR_RETRY_DELAY_MS = 30_000;
 
 /** Extract Nexus's error text verbatim without rewriting or masking it. */
 export function verbatimErrorText(error) {
@@ -176,15 +178,27 @@ function delayForAttempt(backoffMs, failures) {
   return backoffMs[idx];
 }
 
-async function sendMessage(client, target, body, idempotencyKey) {
+async function sendMessage(client, target, body, idempotencyKey, defaultSource) {
   if (!target || typeof body !== 'string' || !body.trim()) return null;
+  if (typeof target.kind === 'string') {
+    if (!client.notifications || typeof client.notifications.send !== 'function') {
+      throw new TypeError('notification targets require a Nexus SDK client with notifications.send');
+    }
+    const { source, ...wireTarget } = target;
+    return client.notifications.send({
+      target: wireTarget,
+      body,
+      source: source ?? defaultSource,
+      idempotencyKey,
+    });
+  }
   if (typeof target.agentId === 'string' && target.agentId.trim()) {
     return client.messaging.dmById(target.agentId.trim(), body, { idempotencyKey });
   }
   if (typeof target.name === 'string' && target.name.trim()) {
     return client.messaging.dm(target.name.trim(), body, { idempotencyKey });
   }
-  throw new TypeError('message target must include agentId or name');
+  throw new TypeError('message target must include kind, agentId, or name');
 }
 
 function ensureJobRecord(state, jobId) {
@@ -205,6 +219,11 @@ export class JobRunner {
   #tickActive = false;
   #writeChain = Promise.resolve();
   #onLog;
+  #running = false;
+  #runToken = 0;
+  #timer = null;
+  #onError = null;
+  #inflightWake = null;
 
   constructor({ client, stateStore = new MemoryJobStateStore(), clock = () => Date.now(), onLog = null } = {}) {
     if (!client || !client.messaging) {
@@ -279,6 +298,120 @@ export class JobRunner {
     return structuredClone(this.#state);
   }
 
+  /** Normalized per-job status view for UIs (e.g. showing failed jobs with verbatim reason). */
+  statuses() {
+    const taskCounts = new Map();
+    for (const task of Object.values(this.#state.tasks)) {
+      if (task.gaveUp) continue;
+      taskCounts.set(task.jobId, (taskCounts.get(task.jobId) ?? 0) + 1);
+    }
+    const ids = new Set([...this.#jobs.keys(), ...Object.keys(this.#state.jobs)]);
+    const out = [];
+    for (const id of ids) {
+      const rec = this.#state.jobs[id] ?? emptyJobState();
+      out.push({
+        id,
+        status: rec.status,
+        failures: rec.failures,
+        gaveUp: rec.gaveUp,
+        lastError: rec.lastError,
+        lastRunAtMs: rec.lastRunAtMs,
+        lastSuccessAtMs: rec.lastSuccessAtMs,
+        nextDueAtMs: rec.nextDueAtMs,
+        pendingKey: rec.pendingKey,
+        pendingTasks: taskCounts.get(id) ?? 0,
+        logs: structuredClone(Array.isArray(rec.logs) ? rec.logs : []),
+      });
+    }
+    return out;
+  }
+
+  /** Earliest due timestamp across active interval jobs and scheduled tasks, or null. */
+  nextWakeAtMs() {
+    let earliest = null;
+    for (const job of this.#jobs.values()) {
+      if (!job.intervalMs) continue;
+      const rec = this.#state.jobs[job.id];
+      if (!rec || rec.gaveUp || rec.nextDueAtMs === null || rec.nextDueAtMs === undefined) continue;
+      if (earliest === null || rec.nextDueAtMs < earliest) {
+        earliest = rec.nextDueAtMs;
+      }
+    }
+    for (const task of Object.values(this.#state.tasks)) {
+      if (task.gaveUp || !this.#jobs.has(task.jobId)) continue;
+      if (earliest === null || task.dueAtMs < earliest) {
+        earliest = task.dueAtMs;
+      }
+    }
+    return earliest;
+  }
+
+  #clearTimer() {
+    if (this.#timer !== null) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  #armTimer(overrideDelayMs = undefined) {
+    if (!this.#running) return;
+    this.#clearTimer();
+    let delayMs;
+    if (overrideDelayMs !== undefined) {
+      delayMs = Math.max(0, Math.min(overrideDelayMs, MAX_TIMER_DELAY_MS));
+    } else {
+      const nextAt = this.nextWakeAtMs();
+      if (nextAt === null) return;
+      delayMs = Math.max(0, Math.min(nextAt - this.#clock(), MAX_TIMER_DELAY_MS));
+    }
+    this.#timer = setTimeout(() => {
+      this.#timer = null;
+      if (!this.#running) return;
+      const wake = (async () => {
+        try {
+          await this.tick();
+          if (this.#running) this.#armTimer();
+        } catch (err) {
+          if (this.#onError) this.#onError(err);
+          if (this.#running) this.#armTimer(ERROR_RETRY_DELAY_MS);
+        } finally {
+          if (this.#inflightWake === wake) this.#inflightWake = null;
+        }
+      })();
+      this.#inflightWake = wake;
+    }, delayMs);
+    this.#timer.unref?.();
+  }
+
+  /**
+   * Start a single-alarm loop that sleeps until the earliest due job or task (zero polling).
+   * Safe to call repeatedly; `stop()` cancels the alarm and waits for any active tick.
+   */
+  async start({ onError = null } = {}) {
+    if (this.#running) return;
+    const token = ++this.#runToken;
+    this.#running = true;
+    this.#onError = typeof onError === 'function' ? onError : null;
+    try {
+      await this.#ensureLoaded();
+    } catch (err) {
+      if (this.#runToken === token) this.#running = false;
+      throw err;
+    }
+    if (!this.#running || this.#runToken !== token) return;
+    this.#armTimer();
+  }
+
+  /** Stop the single-alarm loop and wait for any in-flight tick to finish. */
+  async stop() {
+    this.#runToken += 1;
+    this.#running = false;
+    this.#clearTimer();
+    if (this.#inflightWake) {
+      await this.#inflightWake;
+    }
+  }
+
   #pushLog(state, jobId, level, message, extra = {}) {
     const rec = ensureJobRecord(state, jobId);
     const entry = { ts: this.#clock(), level, message, ...extra };
@@ -295,7 +428,7 @@ export class JobRunner {
       throw new Error(`unknown job "${jobId}"`);
     }
     const id = `${jobId}:${taskKey}`;
-    return this.#mutate((draft) => {
+    const saved = await this.#mutate((draft) => {
       draft.tasks[id] = {
         instanceId: randomUUID(),
         jobId,
@@ -311,6 +444,8 @@ export class JobRunner {
       };
       return structuredClone(draft.tasks[id]);
     });
+    if (this.#running && !this.#tickActive) this.#armTimer();
+    return saved;
   }
 
   /** Cancel a scheduled task cleanly (safe to call from inside a running handler). */
@@ -318,11 +453,13 @@ export class JobRunner {
     await this.#ensureLoaded();
     const id = `${jobId}:${taskKey}`;
     // Check strictly inside #mutate so a cancel arriving during a deferred schedule save still cancels it.
-    return this.#mutate((draft) => {
+    const removed = await this.#mutate((draft) => {
       if (!draft.tasks[id]) return false;
       delete draft.tasks[id];
       return true;
     });
+    if (removed && this.#running && !this.#tickActive) this.#armTimer();
+    return removed;
   }
 
   async #notifyOwnerOnce(job, failures, lastOwnerNotifiedKey, failKey, verbatimError) {
@@ -330,7 +467,7 @@ export class JobRunner {
     const notice = `Job "${job.id}" failed ${failures} times and stopped retrying: ${verbatimError}`;
     const ownerKey = `${failKey}:owner`;
     try {
-      await sendMessage(this.#client, job.owner, notice, ownerKey);
+      await sendMessage(this.#client, job.owner, notice, ownerKey, job.id);
       return {
         notified: true,
         key: failKey,
@@ -368,7 +505,7 @@ export class JobRunner {
       send: async (target, body, keySuffix = '') => {
         if (typeof body !== 'string' || !body.trim()) return null;
         const key = keySuffix ? `${idempotencyKey}:${keySuffix}` : idempotencyKey;
-        const ack = await sendMessage(this.#client, target, body, key);
+        const ack = await sendMessage(this.#client, target, body, key, job.id);
         sent.push({ key, ack });
         return ack;
       },
@@ -458,7 +595,7 @@ export class JobRunner {
       send: async (target, body, keySuffix = '') => {
         if (typeof body !== 'string' || !body.trim()) return null;
         const key = keySuffix ? `${idempotencyKey}:${keySuffix}` : idempotencyKey;
-        return sendMessage(this.#client, target, body, key);
+        return sendMessage(this.#client, target, body, key, job.id);
       },
       scheduleTask: (key, dueAtMs, payload) => this.scheduleTask(job.id, key, dueAtMs, payload),
       cancelTask: (key) => this.cancelTask(job.id, key),

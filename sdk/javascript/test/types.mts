@@ -56,3 +56,6 @@ const target: Route | undefined = found.status === 'found' ? found.route : undef
 if (target) await client.send(target, 'hello', { metadata: {}, idempotencyKey: 'k1' });
 // @ts-expect-error A plain name is not a route.
 await client.send('review', 'hello');
+await client.notifications.send({ target: { kind: 'agent', agentId: 'a_1' }, source: 'watch', body: 'hi', idempotencyKey: 'n1' });
+// @ts-expect-error Unknown notification target kind.
+await client.notifications.send({ target: { kind: 'invalid', value: 'x' }, body: 'hi' });

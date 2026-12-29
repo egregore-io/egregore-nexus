@@ -424,3 +424,168 @@ test('cancelTask during deferred scheduleTask save removes it, payload clones at
   assert.ok(runner.snapshot().tasks['null-reject:k_null'], 'reject(null) must keep task for retry');
   assert.equal(runner.snapshot().tasks['null-reject:k_null'].failures, 1);
 });
+
+test('notification targets send via client.notifications.send with reused key and expose statuses()', async () => {
+  let now = 0;
+  const sentNotifications = [];
+  const client = {
+    messaging: {
+      async dmById() { throw new Error('should not send DM for notification target'); },
+      async dm() { throw new Error('should not send DM for notification target'); },
+    },
+    notifications: {
+      async send(input) {
+        sentNotifications.push(input);
+        if (input.target.agentId === 'a_owner') return { messageId: 'm_owner' };
+        throw Object.assign(new Error('wrapper'), { remoteMessage: 'agent not found' });
+      },
+    },
+  };
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore(), clock: () => now });
+  runner.register({
+    id: 'digest-watch',
+    intervalMs: 60_000,
+    maxFailures: 2,
+    backoffMs: [5_000],
+    owner: { kind: 'agent', agentId: 'a_owner', source: 'job-health' },
+    async run(ctx) {
+      await ctx.send({ kind: 'agent', agentId: 'a_target' }, 'Change summary');
+    },
+  });
+
+  await runner.load();
+  assert.equal(runner.nextWakeAtMs(), 60_000);
+
+  now = 60_000;
+  assert.equal((await runner.tick())[0].outcome, 'retry');
+  assert.equal(runner.nextWakeAtMs(), 65_000);
+
+  now = 65_000;
+  assert.equal((await runner.tick())[0].outcome, 'gave_up');
+  assert.equal(runner.nextWakeAtMs(), null);
+
+  assert.equal(sentNotifications.length, 3);
+  assert.equal(sentNotifications[0].source, 'digest-watch');
+  assert.equal(sentNotifications[1].source, 'digest-watch');
+  assert.equal(sentNotifications[0].idempotencyKey, sentNotifications[1].idempotencyKey);
+  assert.deepEqual(sentNotifications[0].target, { kind: 'agent', agentId: 'a_target' });
+  assert.equal(sentNotifications[2].source, 'job-health');
+  assert.deepEqual(sentNotifications[2].target, { kind: 'agent', agentId: 'a_owner' });
+  assert.match(sentNotifications[2].body, /agent not found/);
+
+  const [status] = runner.statuses();
+  assert.equal(status.id, 'digest-watch');
+  assert.equal(status.status, 'failed');
+  assert.equal(status.failures, 2);
+  assert.equal(status.gaveUp, true);
+  assert.equal(status.lastError, 'agent not found');
+  assert.equal(status.pendingTasks, 0);
+  assert.ok(status.logs.some((entry) => entry.level === 'error' && entry.message === 'agent not found'));
+});
+
+test('start() runs a single-alarm loop without polling, wakes early on scheduleTask, and stop() halts cleanly', async () => {
+  let runs = 0;
+  let resolveRun;
+  const firstRun = new Promise((resolve) => { resolveRun = resolve; });
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: new MemoryJobStateStore() });
+  runner.register({
+    id: 'one-shot',
+    async run(ctx) {
+      runs += 1;
+      resolveRun(ctx.taskKey);
+    },
+  });
+
+  await runner.start();
+  try {
+    assert.equal(runner.nextWakeAtMs(), null);
+    await runner.scheduleTask('one-shot', 'wake-1', Date.now() + 20, { ok: true });
+    assert.notEqual(runner.nextWakeAtMs(), null);
+    const key = await firstRun;
+    assert.equal(key, 'wake-1');
+    assert.equal(runs, 1);
+  } finally {
+    await runner.stop();
+  }
+
+  // Scheduling after stop() must not fire until started again.
+  await runner.scheduleTask('one-shot', 'wake-2', Date.now() + 5, { ok: true });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(runs, 1);
+});
+
+test('start() reports tick persistence errors via onError without spinning and backs off cleanly', async () => {
+  let errors = 0;
+  let failSave = true;
+  let backing = { version: 1, jobs: {}, tasks: {} };
+  const store = {
+    async load() { return structuredClone(backing); },
+    async save(state) {
+      if (failSave) throw new Error('disk temporarily unavailable');
+      backing = structuredClone(state);
+    },
+  };
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: store });
+  runner.register({
+    id: 'flaky',
+    async run() { return null; },
+  });
+  await runner.load().catch(() => {});
+  failSave = false;
+  await runner.scheduleTask('flaky', 't1', Date.now() + 10, {});
+  failSave = true;
+  await runner.start({ onError: () => { errors += 1; } });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    assert.equal(errors, 1);
+  } finally {
+    await runner.stop();
+  }
+});
+
+test('stop() called while start() is still loading cancels the loop cleanly', async () => {
+  let releaseLoad;
+  const loadGate = new Promise((resolve) => { releaseLoad = resolve; });
+  let runs = 0;
+  const store = {
+    async load() {
+      await loadGate;
+      return {
+        version: 1,
+        jobs: {},
+        tasks: {
+          'due:t1': {
+            instanceId: 'inst-1',
+            jobId: 'due',
+            taskKey: 't1',
+            dueAtMs: Date.now() - 10,
+            payload: {},
+            pendingKey: 'job:due:t1',
+            failures: 0,
+            gaveUp: false,
+            lastError: null,
+            lastOwnerNotifiedKey: null,
+            status: 'scheduled',
+          },
+        },
+      };
+    },
+    async save() {},
+  };
+  const { client } = makeFakeClient();
+  const runner = createJobRunner({ client, stateStore: store });
+  runner.register({
+    id: 'due',
+    async run() { runs += 1; },
+  });
+
+  const startP = runner.start();
+  await Promise.resolve();
+  await runner.stop();
+  releaseLoad();
+  await startP;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(runs, 0);
+});

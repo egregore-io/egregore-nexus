@@ -19,6 +19,7 @@ export class Client {
   readonly messaging: Messaging;
   readonly bus: Bus;
   readonly jobs: Jobs;
+  readonly notifications: Notifications;
   /** Who exists, which identity a name means, who the caller and the operator are. */
   readonly identities: Identities;
   /** Send to exactly the identity a route leads to. */
@@ -538,4 +539,21 @@ export class Jobs {
   resume(id: string, options?: { signal?: AbortSignal }): Promise<ScheduledJob>;
   runNow(id: string, options?: { signal?: AbortSignal }): Promise<{ id: string; status: string }>;
   runs(id: string, options?: { limit?: number; signal?: AbortSignal }): Promise<ScheduledJobRun[]>;
+}
+export type NotificationTarget =
+  | { kind: 'auto'; value: string }
+  | { kind: 'agent'; agentId: string }
+  | { kind: 'name'; name: string }
+  | { kind: 'group'; group: string }
+  | { kind: 'thread'; thread: string };
+export interface NotificationSendInput {
+  target: NotificationTarget;
+  body: string;
+  source?: string;
+  idempotencyKey?: string;
+}
+/** Targeted notifications over `POST /api/v1/notifications`. Calls are never retried automatically. */
+export class Notifications {
+  private constructor();
+  send(input: NotificationSendInput, options?: RequestOptions): Promise<JsonObject>;
 }

@@ -10,6 +10,8 @@ import { Bus } from './bus.mjs';
 export { Bus } from './bus.mjs';
 import { Jobs } from './jobs.mjs';
 export { Jobs } from './jobs.mjs';
+import { Notifications } from './notifications.mjs';
+export { Notifications } from './notifications.mjs';
 import { Agents } from './agents.mjs';
 export { Agents, AUTO_REPLY_MODES } from './agents.mjs';
 import { bindIdentities } from './identities.mjs';
@@ -146,6 +148,7 @@ export class Client {
     this.identities = identities; this.send = send; this.sendCommand = sendCommand;
     this.bus = new Bus((method, path, options) => this.#request(method, path, options));
     this.jobs = new Jobs((method, path, options) => this.#request(method, path, options));
+    this.notifications = new Notifications((method, path, options) => this.#request(method, path, options));
   }
   /** One `/api/v1` request for Messaging and Agents: bearer only, no cookies or redirects, 8 MiB cap, 35 s deadline, never retried. */
   async #request(method, path, { query, body, headers, signal } = {}) {
