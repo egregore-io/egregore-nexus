@@ -21,7 +21,8 @@ use nexus::cli::plugin_registry::{
 };
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
-use nexus::daemon::proxy_control::raw_stream::RawStreamRecord;
+use nexus::daemon::plugin_runtime::ProxyHookChange;
+use nexus::daemon::proxy_control::raw_stream::{RawStreamHub, RawStreamRecord};
 use nexus_common::Config;
 use nexus_contracts::{
     DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
@@ -902,4 +903,107 @@ for raw in sys.stdin:
         .workers()
         .stop_all_workers_with_budget(Duration::from_secs(2))
         .await;
+}
+
+#[tokio::test]
+async fn raw_stream_ring_evicts_large_before_body_start_records_under_byte_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nexus_home, _nexus_bin, state) = make_test_state(tmp.path()).await;
+
+    // Small 512 KiB byte cap with generous record count cap (64).
+    // If approx_bytes ignored beforeBodyBase64 / beforeHeaders / hookChanges, all 6
+    // 200 KiB records would be retained; accounting for them must evict down to <= 2.
+    let hub = RawStreamHub::with_limits(64, 512 * 1024);
+    let big_body = "A".repeat(200 * 1024);
+    for i in 0..6u64 {
+        hub.ingest(
+            &state,
+            RawStreamRecord::Start {
+                number: 0,
+                exchange_id: format!("ex_ring_{i}"),
+                binding_id: "bind_ring".to_string(),
+                ts: 1_700_000_000_000 + i as i64,
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                query: String::new(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                caller: None,
+                step: None,
+                hook_changes: vec![ProxyHookChange {
+                    plugin_id: "audit-hook".into(),
+                    action: "modified".into(),
+                    reason: Some("rewrote payload".into()),
+                    body_changed: true,
+                    headers_changed: false,
+                    upstream_changed: false,
+                }],
+                before_headers: Some(vec![("x-orig".into(), "v".repeat(2048))]),
+                before_body_base64: Some(big_body.clone()),
+                before_body_omitted: false,
+                before_body_bytes: None,
+                before_body_sha256: None,
+            },
+        )
+        .await;
+    }
+
+    let (records, last) = hub.read_after(0, 64);
+    assert_eq!(last, 6);
+    assert!(
+        records.len() <= 2,
+        "ring must evict old large Start records under 512 KiB cap (retained {})",
+        records.len()
+    );
+    assert_eq!(
+        records.last().and_then(RawStreamRecord::exchange_id),
+        Some("ex_ring_5"),
+        "newest large Start record must remain readable"
+    );
+}
+
+#[tokio::test]
+async fn raw_stream_start_roundtrips_bounded_pre_hook_omission_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_nexus_home, _nexus_bin, state) = make_test_state(tmp.path()).await;
+
+    let digest = "b".repeat(64);
+    let wire = json!({
+        "kind": "start",
+        "number": 0,
+        "exchangeId": "ex_large_omitted",
+        "bindingId": "bind_large",
+        "ts": 1_700_000_000_123i64,
+        "method": "POST",
+        "path": "/v1/messages",
+        "query": "",
+        "headers": [["content-type", "application/json"]],
+        "hookChanges": [{
+            "pluginId": "body-hook",
+            "action": "modified",
+            "reason": "trimmed",
+            "bodyChanged": true,
+            "headersChanged": false,
+            "upstreamChanged": false
+        }],
+        "beforeBodyOmitted": true,
+        "beforeBodyBytes": 13_631_488usize,
+        "beforeBodySha256": digest
+    });
+    let parsed: RawStreamRecord =
+        serde_json::from_value(wire).expect("parse bounded pre-hook start record");
+    let hub = RawStreamHub::with_limits(16, 1024 * 1024);
+    let stored = hub.ingest(&state, parsed).await;
+    let (records, last) = hub.read_after(0, 16);
+    assert_eq!(last, 1);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0], stored);
+
+    let reencoded = serde_json::to_value(&records[0]).expect("serialize stored Start");
+    assert_eq!(reencoded["beforeBodyOmitted"], json!(true));
+    assert_eq!(reencoded["beforeBodyBytes"], json!(13_631_488));
+    assert_eq!(reencoded["beforeBodySha256"], json!(digest));
+    assert!(
+        reencoded.get("beforeBodyBase64").is_none(),
+        "omitted Start record must not carry beforeBodyBase64"
+    );
 }

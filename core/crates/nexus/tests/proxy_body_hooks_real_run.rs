@@ -71,61 +71,67 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
-fn locate_or_build_proxy_binary() -> Option<PathBuf> {
+fn require_paired_proxy_binary() -> PathBuf {
     if let Ok(explicit) = std::env::var("NEXUS_REAL_PROXY_BIN") {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
+        let trimmed = explicit.trim();
+        assert!(
+            !trimmed.is_empty(),
+            "NEXUS_REAL_PROXY_BIN is set but empty; pass a built nexus-proxy binary path"
+        );
+        let p = PathBuf::from(trimmed);
+        assert!(
+            p.is_file(),
+            "NEXUS_REAL_PROXY_BIN does not point to an existing file: {}",
+            p.display()
+        );
+        return p;
     }
-    // Scan sibling directories next to this repository checkout for a `nexus-proxy` crate.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.ancestors().nth(3)?;
-    let workspace_parent = repo_root.parent()?;
-    let mut proxy_repo: Option<PathBuf> = None;
-    if let Ok(entries) = fs::read_dir(workspace_parent) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let cargo_toml = path.join("Cargo.toml");
-            if cargo_toml.is_file() {
-                if let Ok(text) = fs::read_to_string(&cargo_toml) {
-                    if text.contains("name = \"nexus-proxy\"") && path.join("src/hooks.rs").is_file()
-                    {
-                        proxy_repo = Some(path);
-                        break;
-                    }
-                }
+    if let Ok(manifest_raw) = std::env::var("NEXUS_REAL_PROXY_MANIFEST") {
+        let trimmed = manifest_raw.trim();
+        assert!(
+            !trimmed.is_empty(),
+            "NEXUS_REAL_PROXY_MANIFEST is set but empty; pass the paired nexus-proxy Cargo.toml path"
+        );
+        let manifest_path = PathBuf::from(trimmed);
+        assert!(
+            manifest_path.is_file(),
+            "NEXUS_REAL_PROXY_MANIFEST does not point to an existing Cargo.toml: {}",
+            manifest_path.display()
+        );
+        // Build with `--release` (opt-level=z, lto=fat, strip=true) so the native binary
+        // fits under `MAX_PROXY_INSTALLATION_FILE_BYTES` (5 MiB) just as in production.
+        let status = Command::new("cargo")
+            .args(["build", "--release", "--manifest-path"])
+            .arg(&manifest_path)
+            .args(["--bin", "nexus-proxy"])
+            .status()
+            .expect("run cargo build --release for paired nexus-proxy");
+        assert!(
+            status.success(),
+            "cargo build --release nexus-proxy failed for {}",
+            manifest_path.display()
+        );
+        if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let in_target = PathBuf::from(&target_dir).join("release/nexus-proxy");
+            if in_target.is_file() {
+                return in_target;
             }
         }
+        let repo_root = manifest_path
+            .parent()
+            .expect("manifest path must have parent directory");
+        let built = repo_root.join("target/release/nexus-proxy");
+        assert!(
+            built.is_file(),
+            "paired nexus-proxy release binary missing after build: {}",
+            built.display()
+        );
+        return built;
     }
-    let proxy_repo = proxy_repo?;
-    let existing = proxy_repo.join("target/release/nexus-proxy");
-    if existing.is_file() {
-        return Some(existing);
-    }
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        let in_target = PathBuf::from(&target_dir).join("release/nexus-proxy");
-        if in_target.is_file() {
-            return Some(in_target);
-        }
-    }
-    // Build with `--release` (opt-level=z, lto=fat, strip=true) so the native binary
-    // fits under `MAX_PROXY_INSTALLATION_FILE_BYTES` (5 MiB) just as in production.
-    let status = Command::new("cargo")
-        .args(["build", "--release", "--manifest-path"])
-        .arg(proxy_repo.join("Cargo.toml"))
-        .args(["--bin", "nexus-proxy"])
-        .status()
-        .expect("run cargo build --release for nexus-proxy");
-    assert!(status.success(), "cargo build --release nexus-proxy failed");
-    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-        let in_target = PathBuf::from(&target_dir).join("release/nexus-proxy");
-        if in_target.is_file() {
-            return Some(in_target);
-        }
-    }
-    let built = proxy_repo.join("target/release/nexus-proxy");
-    built.is_file().then_some(built)
+    panic!(
+        "real-run integration test requires an explicit paired nexus-proxy binary via \
+         NEXUS_REAL_PROXY_BIN or NEXUS_REAL_PROXY_MANIFEST"
+    );
 }
 
 fn generate_tls_certs(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -615,11 +621,9 @@ fn find_proxy_pid_for_home(home: &Path) -> Option<u32> {
 }
 
 #[tokio::test]
+#[ignore = "requires explicit paired nexus-proxy via NEXUS_REAL_PROXY_BIN or NEXUS_REAL_PROXY_MANIFEST"]
 async fn real_nexus_and_real_proxy_body_hooks_survive_proxy_and_nexus_kills() {
-    let Some(proxy_bin) = locate_or_build_proxy_binary() else {
-        eprintln!("skipping real-run test: sibling nexus-proxy checkout not present");
-        return;
-    };
+    let proxy_bin = require_paired_proxy_binary();
     // Use `/tmp` directly so Unix socket paths stay well under Linux SUN_LEN (108 bytes)
     // even when TMPDIR points to a long build workspace path.
     let tmp = tempfile::Builder::new()
@@ -872,6 +876,65 @@ for raw in sys.stdin:
         streamed_body, model_got_body,
         "recorded request bytes must match stand-in model byte for byte"
     );
+
+    // 1b. Send a >256 KiB payload and verify real nexus-proxy omits beforeBodyBase64 and emits
+    // bounded omission metadata (beforeBodyOmitted, beforeBodyBytes, beforeBodySha256) preserved
+    // end-to-end by Nexus RawStreamHub.
+    let large_pad = "x".repeat(300 * 1024);
+    let large_original = format!(r#"{{"msg":"secret-input","pad":"{large_pad}"}}"#).into_bytes();
+    let large_expected =
+        format!(r#"{{"msg":"rewritten-by-real-hook","pad":"{large_pad}"}}"#).into_bytes();
+    let large_original_sha = hex::encode(Sha256::digest(&large_original));
+    let large_resp = send_agent_post(model_port, &token_first, "/messages-large", &large_original).await;
+    assert!(
+        large_resp.starts_with("HTTP/1.1 200"),
+        "large request failed: {large_resp}"
+    );
+    let model_lines_after_large: Vec<Value> = fs::read_to_string(&model_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let large_model_rec = model_lines_after_large
+        .iter()
+        .rev()
+        .find(|r| r["path"].as_str().unwrap_or("").ends_with("/messages-large"))
+        .expect("stand-in model recorded /messages-large");
+    let large_model_body = base64::engine::general_purpose::STANDARD
+        .decode(large_model_rec["bodyBase64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(large_model_body, large_expected);
+    let raw_reply_large = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = daemon_ipc_query(
+                &home,
+                "proxy.raw_stream.read",
+                json!({ "after": 0, "limit": 200 }),
+            )
+            .await;
+            let records = res["records"].as_array().cloned().unwrap_or_default();
+            if records
+                .iter()
+                .any(|r| r["kind"] == "start" && r["path"].as_str().unwrap_or("").ends_with("/messages-large"))
+            {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("raw stream never delivered /messages-large exchange");
+    let large_start = raw_reply_large
+        .iter()
+        .find(|r| r["kind"] == "start" && r["path"].as_str().unwrap_or("").ends_with("/messages-large"))
+        .unwrap();
+    assert!(
+        large_start.get("beforeBodyBase64").is_none(),
+        "real proxy + daemon must omit beforeBodyBase64 for >256 KiB pre-hook bodies"
+    );
+    assert_eq!(large_start["beforeBodyOmitted"], json!(true));
+    assert_eq!(large_start["beforeBodyBytes"], json!(large_original.len()));
+    assert_eq!(large_start["beforeBodySha256"], json!(large_original_sha));
 
     // 2. Kill the REAL nexus-proxy with SIGKILL and verify real Nexus restarts it cleanly.
     let old_proxy_pid = find_proxy_pid_for_home(&home).expect("find running nexus-proxy pid");
