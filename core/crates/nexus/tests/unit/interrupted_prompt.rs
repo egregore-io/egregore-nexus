@@ -47,6 +47,7 @@ struct Fakestate {
     escape_moves_queue_to_composer: bool,
     escape_returns_last_submitted_to_composer: bool,
     footer_busy: bool,
+    suppress_escape_paint: bool,
     collapse_on_escape: Option<String>,
     clear_notify: Option<Arc<tokio::sync::Notify>>,
     clear_writes: usize,
@@ -233,8 +234,11 @@ impl TerminalWriter for Fakeclaude {
                 let queued = std::mem::take(&mut state.queue);
                 state.composer = queued.join("\n");
             }
+            let suppress_paint = state.suppress_escape_paint;
             drop(state);
-            self.paint();
+            if !suppress_paint {
+                self.paint();
+            }
             return Ok(());
         }
         if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
@@ -5087,6 +5091,89 @@ fn closed_composer_without_footer_is_not_idle_evidence() {
 }
 
 #[tokio::test]
+async fn stop_with_stale_idle_screen_without_repaint_does_not_close_turn() {
+    let rig = make_rig(Onenter::Accept, true).await;
+    rig.fake.emit_user_prompt_submit_hook("active request");
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = false;
+        s.suppress_escape_paint = true;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(rig.completion.has_open_turn());
+
+    let err = rig
+        .harness
+        .stop_active_turn_bounded(false, Duration::from_millis(60), Duration::from_millis(60))
+        .await
+        .expect_err("stale pre-Escape idle screen with no repaint must not close the turn");
+    assert!(err.starts_with("stop_failed:"), "got: {err}");
+    assert!(
+        rig.completion.has_open_turn(),
+        "open turn must remain open when Escape produces no fresh paint"
+    );
+}
+
+#[tokio::test]
+async fn stop_with_fresh_idle_repaint_closes_open_turn_without_second_escape() {
+    let rig = make_rig(Onenter::Accept, true).await;
+    rig.fake.emit_user_prompt_submit_hook("active request");
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = true;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(rig.completion.has_open_turn());
+
+    let fake = rig.fake.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        fake.show(|s| {
+            s.composer.clear();
+            s.footer_busy = false;
+        });
+    });
+
+    let outcome = rig
+        .harness
+        .stop_active_turn_bounded(false, Duration::from_millis(120), Duration::from_millis(60))
+        .await
+        .expect("fresh post-Escape idle repaint must settle as stopped");
+    assert_eq!(
+        outcome,
+        nexus_pty::HeadedStopOutcome::Stopped {
+            evidence: "idle-composer-screen".into(),
+        }
+    );
+    assert!(
+        !rig.completion.has_open_turn(),
+        "open turn must be closed once fresh idle composer screen settles after Stop"
+    );
+}
+
+#[tokio::test]
+async fn stop_with_busy_footer_does_not_close_early_and_fails_if_still_running() {
+    let rig = make_rig(Onenter::Accept, true).await;
+    rig.fake.emit_user_prompt_submit_hook("running shell command");
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = true;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let err = rig
+        .harness
+        .stop_active_turn_bounded(false, Duration::from_millis(60), Duration::from_millis(60))
+        .await
+        .expect_err("busy footer with esc to interrupt must not report stopped");
+    assert!(err.starts_with("stop_failed:"), "got: {err}");
+    assert!(
+        rig.completion.has_open_turn(),
+        "open turn must remain open while Claude footer still shows esc to interrupt"
+    );
+}
+
+#[tokio::test]
 async fn wrapped_draft_present_before_stop_is_not_a_return_witness() {
     let rig = make_rig(Onenter::Accept, true).await;
     let prompt = "cut here report back";
@@ -5269,4 +5356,74 @@ async fn stop_during_key_quiet_preserves_human_draft_without_clearing() {
     assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), human_draft);
     assert!(rig.screen.saved_drafts().is_empty());
     worker.abort();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_with_pre_write_idle_repaint_during_delayed_escape_does_not_close_turn() {
+    let rig = make_rig(Onenter::Accept, true).await;
+    rig.fake.emit_user_prompt_submit_hook("active request");
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = true;
+        s.suppress_escape_paint = true;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(rig.completion.has_open_turn());
+
+    let pre_write = rig.screen.last_daemon_write();
+    let before_repaint = std::time::Instant::now();
+
+    // Hold the raw write lane on an OS thread so Escape is delayed until AFTER an idle
+    // repaint arrives; that pre-write repaint must NOT satisfy post-Escape freshness.
+    let completion_for_lane = rig.completion.clone();
+    let (lane_held_tx, lane_held_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let lane_holder = std::thread::spawn(move || {
+        let _lane = completion_for_lane.raw_write_lane().lock().unwrap();
+        let _ = lane_held_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(2));
+    });
+    lane_held_rx.await.unwrap();
+
+    let harness = rig.harness.clone();
+    let stop_task = tokio::spawn(async move {
+        harness
+            .stop_active_turn_bounded(false, Duration::from_millis(120), Duration::from_millis(60))
+            .await
+    });
+
+    // Give stop_active_turn_bounded a moment to enter interrupt_active_turn_inner and block on
+    // raw_write_lane before the Escape write happens.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    rig.fake.show(|s| {
+        s.composer.clear();
+        s.footer_busy = false;
+        s.suppress_escape_paint = true;
+    });
+    let paint_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while !rig.screen.painted_since(before_repaint) {
+        assert!(
+            tokio::time::Instant::now() < paint_deadline,
+            "pre-write idle repaint did not reach screen model"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        rig.screen.last_daemon_write(),
+        pre_write,
+        "Escape must not have been written yet while raw_write_lane is held"
+    );
+
+    // Release the lane so Escape writes now, with no repaint afterward.
+    let _ = release_tx.send(());
+    lane_holder.join().unwrap();
+
+    let err = stop_task
+        .await
+        .unwrap()
+        .expect_err("idle repaint before delayed Escape write must not close the open turn");
+    assert!(err.starts_with("stop_failed:"), "got: {err}");
+    assert!(
+        rig.completion.has_open_turn(),
+        "open turn must remain open when only a pre-write idle repaint occurred"
+    );
 }

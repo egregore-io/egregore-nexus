@@ -4790,6 +4790,53 @@ impl ClaudeNativeHarness {
         Ok(())
     }
 
+    fn claude_screen_shows_idle_after_stop(
+        &self,
+        pre_human: &nexus_pty::HumanInputSnapshot,
+        pre_key_seq: u64,
+        escape_written_at: Option<std::time::Instant>,
+    ) -> bool {
+        let Some(written_at) = escape_written_at else {
+            return false;
+        };
+        let Some(terminal) = self.input.operator_prompt_screen() else {
+            return false;
+        };
+        if !self.input.is_alive()
+            || !terminal.input_screen_available()
+            || !terminal.painted_since(written_at)
+        {
+            return false;
+        }
+        let current_human = terminal.human_input_snapshot();
+        if terminal.key_seq() != pre_key_seq
+            || current_human.seq != pre_human.seq
+            || current_human.mux_viewer_seq != pre_human.mux_viewer_seq
+        {
+            return false;
+        }
+        let strategy = ClaudeRawPtyInput::COMPOSER_PROFILE.strategy;
+        let (full_screen, non_dim) = terminal.draft_panes_for(strategy);
+        strategy.prompt_rendered(&full_screen)
+            && strategy.blocking_dialog(&full_screen).is_none()
+            && strategy.claude_footer_shows_interrupt_hint(&full_screen) == Some(false)
+            && strategy.inspect_composer_draft(&full_screen, &non_dim)
+                == nexus_pty::ComposerDraftState::Empty
+    }
+
+    async fn claude_screen_settled_idle_after_stop(
+        &self,
+        pre_human: &nexus_pty::HumanInputSnapshot,
+        pre_key_seq: u64,
+        escape_written_at: Option<std::time::Instant>,
+    ) -> bool {
+        if !self.claude_screen_shows_idle_after_stop(pre_human, pre_key_seq, escape_written_at) {
+            return false;
+        }
+        tokio::time::sleep(CLAUDE_STOP_IDLE_SCREEN_SETTLE).await;
+        self.claude_screen_shows_idle_after_stop(pre_human, pre_key_seq, escape_written_at)
+    }
+
     async fn stop_active_turn_bounded(
         &self,
         deliver_queued: bool,
@@ -4805,6 +4852,11 @@ impl ClaudeNativeHarness {
         {
             return Ok(nexus_pty::HeadedStopOutcome::AlreadyIdle);
         }
+        let pre_stop_open = self.completion.open_turn_snapshot_for_stop();
+        let pre_stop_input = self
+            .input
+            .operator_prompt_screen()
+            .map(|terminal| (terminal.human_input_snapshot(), terminal.key_seq()));
         let captured = if deliver_queued {
             self.input
                 .operator_prompt_screen()
@@ -4812,7 +4864,16 @@ impl ClaudeNativeHarness {
         } else {
             None
         };
+        let pre_first_write = self
+            .input
+            .operator_prompt_screen()
+            .and_then(|terminal| terminal.last_daemon_write());
         Box::pin(self.interrupt_active_turn_inner(captured.is_none())).await?;
+        let first_escape_written_at = self
+            .input
+            .operator_prompt_screen()
+            .and_then(|terminal| terminal.last_daemon_write())
+            .filter(|w| Some(*w) != pre_first_write);
         self.completion.request_fast_observation_poll();
 
         if self.completion.wait_for_stop_idle(proof_window).await? {
@@ -4841,11 +4902,48 @@ impl ClaudeNativeHarness {
             }
             return Ok(nexus_pty::HeadedStopOutcome::Sent);
         }
+        if let (Some(ref open), Some((ref pre_human, pre_key_seq))) =
+            (&pre_stop_open, &pre_stop_input)
+        {
+            if self
+                .claude_screen_settled_idle_after_stop(
+                    pre_human,
+                    *pre_key_seq,
+                    first_escape_written_at,
+                )
+                .await
+                && self
+                    .completion
+                    .close_interrupted_open_turn_returned_to_composer(open)
+            {
+                if let Some((captured, human)) = captured {
+                    tokio::spawn(continue_claude_stop_queue(
+                        self.input.clone(),
+                        self.completion.clone(),
+                        captured,
+                        human,
+                    ));
+                }
+                return Ok(nexus_pty::HeadedStopOutcome::Stopped {
+                    evidence: "idle-composer-screen".into(),
+                });
+            }
+        }
 
         // Last step inside the adapter when Claude gave no sign in time: press the interrupt key
         // once more through the guarded interrupt path, then fail only if Claude genuinely
         // continues running.
+        let pre_second_write = self
+            .input
+            .operator_prompt_screen()
+            .and_then(|terminal| terminal.last_daemon_write());
         Box::pin(self.interrupt_active_turn_inner(false)).await?;
+        let second_escape_written_at = self
+            .input
+            .operator_prompt_screen()
+            .and_then(|terminal| terminal.last_daemon_write())
+            .filter(|w| Some(*w) != pre_second_write)
+            .or(first_escape_written_at);
         self.completion.request_fast_observation_poll();
         if self.completion.wait_for_stop_idle(final_settle).await? {
             if let Some((captured, human)) = captured {
@@ -4862,6 +4960,33 @@ impl ClaudeNativeHarness {
         }
         let final_obs = self.completion.observe_turn();
         if final_obs.state == nexus_contracts::TurnState::NativeOpen {
+            if let (Some(ref open), Some((ref pre_human, pre_key_seq))) =
+                (&pre_stop_open, &pre_stop_input)
+            {
+                if self
+                    .claude_screen_settled_idle_after_stop(
+                        pre_human,
+                        *pre_key_seq,
+                        second_escape_written_at,
+                    )
+                    .await
+                    && self
+                        .completion
+                        .close_interrupted_open_turn_returned_to_composer(open)
+                {
+                    if let Some((captured, human)) = captured {
+                        tokio::spawn(continue_claude_stop_queue(
+                            self.input.clone(),
+                            self.completion.clone(),
+                            captured,
+                            human,
+                        ));
+                    }
+                    return Ok(nexus_pty::HeadedStopOutcome::Stopped {
+                        evidence: "idle-composer-screen".into(),
+                    });
+                }
+            }
             return Err(
                 "stop_failed: Claude turn is still running after interrupt and fallback key press"
                     .into(),
@@ -4881,6 +5006,7 @@ impl ClaudeNativeHarness {
 
 const CLAUDE_STOP_PROOF_WINDOW: Duration = Duration::from_millis(2500);
 const CLAUDE_STOP_FINAL_SETTLE: Duration = Duration::from_millis(2500);
+const CLAUDE_STOP_IDLE_SCREEN_SETTLE: Duration = Duration::from_millis(150);
 const CLAUDE_COMPACT_SIGN_WINDOW: Duration = Duration::from_secs(10);
 
 fn format_claude_compact_command(instructions: Option<&str>) -> String {
