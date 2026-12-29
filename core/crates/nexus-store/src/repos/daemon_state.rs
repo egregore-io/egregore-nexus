@@ -50,6 +50,10 @@ pub struct PersistedQuotaExhausted {
     pub reset_at_ms: Option<i64>,
     pub source: String,
     pub reason: String,
+    #[serde(default)]
+    pub turn_interrupted: bool,
+    #[serde(default)]
+    pub external_recovery: bool,
     pub detected_at_ms: i64,
 }
 // Control v1 carries this daemon-incarnation ordinal as an exact JSON integer. This proxy-only
