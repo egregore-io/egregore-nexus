@@ -50,7 +50,7 @@ def make_job_idempotency_key(job_id: str, run_slot: str | int) -> str:
 
 
 def _empty_store_state() -> dict[str, Any]:
-    return {"version": 1, "jobs": {}, "tasks": {}}
+    return {"version": 1, "jobs": {}, "tasks": {}, "pendingTaskDeliveries": {}}
 
 
 class MemoryJobStateStore:
@@ -87,6 +87,8 @@ class FileJobStateStore:
             parsed["jobs"] = {}
         if not isinstance(parsed.get("tasks"), dict):
             parsed["tasks"] = {}
+        if not isinstance(parsed.get("pendingTaskDeliveries"), dict):
+            parsed["pendingTaskDeliveries"] = {}
         return parsed
 
     async def save(self, state: dict[str, Any]) -> None:
@@ -328,6 +330,8 @@ class JobRunner:
             self._state["jobs"] = {}
         if not isinstance(self._state.get("tasks"), dict):
             self._state["tasks"] = {}
+        if not isinstance(self._state.get("pendingTaskDeliveries"), dict):
+            self._state["pendingTaskDeliveries"] = {}
         self._last_startup_error = None
         self._startup_alerted_jobs.clear()
         self._loaded = True
@@ -531,6 +535,27 @@ class JobRunner:
                 if job.interval_ms is not None:
                     await self._run_interval_job(job, now_ms)
 
+            deliveries = self._state.setdefault("pendingTaskDeliveries", {})
+            for delivery_id in list(deliveries.keys()):
+                entry = deliveries.get(delivery_id)
+                if not isinstance(entry, dict):
+                    continue
+                job = self._jobs.get(str(entry.get("jobId") or ""))
+                if job is None:
+                    continue
+                status = entry.get("status")
+                if status == "pending" and int(entry.get("nextRetryAtMs") or 0) <= now_ms:
+                    await self._run_pending_task_delivery(job, delivery_id, entry, now_ms)
+                elif status == "failed":
+                    retry_at = entry.get("ownerAlertNextRetryAtMs")
+                    if (
+                        not entry.get("ownerNotified")
+                        and not entry.get("ownerAlertSuppressed")
+                        and isinstance(retry_at, int)
+                        and now_ms >= retry_at
+                    ):
+                        await self._retry_delivery_owner_alert(job, delivery_id, entry, now_ms)
+
             tasks = self._state.setdefault("tasks", {})
             for key in list(tasks.keys()):
                 task = tasks.get(key)
@@ -630,6 +655,9 @@ class JobRunner:
             if failures >= job.max_failures:
                 st["lastOutcome"] = "failed"
                 st["nextRunAtMs"] = None
+                if job.owner is not None and not st.get("ownerNotified") and not st.get("ownerAlertSuppressed"):
+                    st["ownerAlertNextRetryAtMs"] = now_ms
+                await self._store.save(self._state)
                 _LOG.error(
                     "JobRunner job '%s' exhausted after %d failures: %s",
                     job.id,
@@ -637,6 +665,8 @@ class JobRunner:
                     err_text,
                 )
                 await self._notify_owner_once(job, st, err_text, str(slot_id or now_ms), now_ms=now_ms)
+                await self._store.save(self._state)
+                return
             else:
                 st["lastOutcome"] = "retrying"
                 backoff = job.backoff_ms[min(failures - 1, len(job.backoff_ms) - 1)]
@@ -712,6 +742,96 @@ class JobRunner:
             current["ownerAlertSuppressed"] = False
         await self._store.save(self._state)
 
+    async def _retry_delivery_owner_alert(
+        self,
+        job: JobSpec,
+        delivery_id: str,
+        entry: dict[str, Any],
+        now_ms: int,
+    ) -> None:
+        current = self._state.setdefault("pendingTaskDeliveries", {}).get(delivery_id)
+        if not isinstance(current, dict):
+            return
+        owner = current.get("owner") or job.owner
+        if owner is None or current.get("ownerNotified") or current.get("ownerAlertSuppressed"):
+            return
+        err_text = str(current.get("lastError") or "unknown error")
+        try:
+            resp = await self._deliver(
+                owner,
+                f"Job '{job.id}' task '{current['taskId']}' failed {job.max_failures} times. Reason: {err_text}",
+                source=job.source or job.id,
+                idempotency_key=make_job_idempotency_key(job.id, f"task-alert:{current['taskId']}:{delivery_id}"),
+            )
+        except Exception as alert_exc:  # noqa: BLE001 - persist error and schedule alert retry
+            alert_err = verbatim_error_text(alert_exc)
+            current["ownerAlertError"] = alert_err
+            current["ownerAlertNextRetryAtMs"] = now_ms + job.backoff_ms[0]
+            _LOG.warning(
+                "JobRunner failed to notify owner for exhausted delivery '%s' (will retry): %s",
+                delivery_id,
+                alert_err,
+            )
+            await self._store.save(self._state)
+            return
+        current["ownerAlertError"] = None
+        current["ownerAlertNextRetryAtMs"] = None
+        if _is_muted_ack(resp):
+            current["suppressedCount"] = int(current.get("suppressedCount") or 0) + 1
+            current["ownerAlertSuppressed"] = True
+            current["ownerNotified"] = False
+        else:
+            current["ownerNotified"] = True
+            current["ownerAlertSuppressed"] = False
+        await self._store.save(self._state)
+
+    async def _run_pending_task_delivery(
+        self,
+        job: JobSpec,
+        delivery_id: str,
+        entry: dict[str, Any],
+        now_ms: int,
+    ) -> None:
+        ctx = JobContext(self, job, now_ms=now_ms, idempotency_key=str(entry.get("idempotencyKey") or ""))
+        try:
+            await ctx.send(
+                entry["target"],
+                entry["body"],
+                idempotency_key=entry.get("idempotencyKey"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            current = self._state.setdefault("pendingTaskDeliveries", {}).get(delivery_id)
+            if not isinstance(current, dict):
+                return
+            err_text = verbatim_error_text(exc)
+            failures = int(current.get("consecutiveFailures") or 0) + 1
+            current["consecutiveFailures"] = failures
+            current["lastError"] = err_text
+            if failures >= job.max_failures:
+                current["status"] = "failed"
+                owner = current.get("owner") or job.owner
+                if owner is not None and not current.get("ownerNotified") and not current.get("ownerAlertSuppressed"):
+                    current["ownerAlertNextRetryAtMs"] = now_ms
+                await self._store.save(self._state)
+                _LOG.error("JobRunner task delivery '%s' exhausted after %d failures: %s", delivery_id, failures, err_text)
+                await self._retry_delivery_owner_alert(job, delivery_id, current, now_ms)
+                return
+            backoff = job.backoff_ms[min(failures - 1, len(job.backoff_ms) - 1)]
+            current["nextRetryAtMs"] = now_ms + backoff
+            _LOG.warning(
+                "JobRunner task delivery '%s' failed (%d/%d), retrying in %dms: %s",
+                delivery_id,
+                failures,
+                job.max_failures,
+                backoff,
+                err_text,
+            )
+            await self._store.save(self._state)
+            return
+
+        self._state.setdefault("pendingTaskDeliveries", {}).pop(delivery_id, None)
+        await self._store.save(self._state)
+
     async def _run_task(self, job: JobSpec, key: str, task: dict[str, Any], now_ms: int) -> None:
         instance_id = task.get("instanceId")
         if not isinstance(instance_id, str) or not instance_id:
@@ -744,7 +864,33 @@ class JobRunner:
                         current["pendingTarget"] = target
                         current["pendingKey"] = pending_key
                         await self._store.save(self._state)
-                    await ctx.send(target, result["body"], idempotency_key=pending_key)
+                        await ctx.send(target, result["body"], idempotency_key=pending_key)
+                    else:
+                        # Task was replaced (e.g. same-ID self-reschedule); persist the
+                        # original instance's delivery independently before sending so a
+                        # failure or restart never drops either instance.
+                        delivery_entry: dict[str, Any] = {
+                            "jobId": job.id,
+                            "taskId": task["taskId"],
+                            "instanceId": instance_id,
+                            "target": target,
+                            "body": result["body"],
+                            "idempotencyKey": pending_key,
+                            "owner": task.get("owner") or job.owner,
+                            "status": "pending",
+                            "consecutiveFailures": 0,
+                            "lastError": None,
+                            "nextRetryAtMs": now_ms,
+                            "ownerNotified": False,
+                            "ownerAlertSuppressed": False,
+                            "ownerAlertError": None,
+                            "ownerAlertNextRetryAtMs": None,
+                            "suppressedCount": 0,
+                        }
+                        self._state.setdefault("pendingTaskDeliveries", {})[instance_id] = delivery_entry
+                        await self._store.save(self._state)
+                        await self._run_pending_task_delivery(job, instance_id, delivery_entry, now_ms)
+                        return
         except Exception as exc:  # noqa: BLE001
             current = self._state.setdefault("tasks", {}).get(key)
             if not isinstance(current, dict) or current.get("instanceId") != instance_id:
@@ -755,46 +901,23 @@ class JobRunner:
             current["lastError"] = err_text
             if failures >= job.max_failures:
                 current["status"] = "failed"
-                _LOG.error("JobRunner task '%s' exhausted after %d failures: %s", key, failures, err_text)
                 owner = current.get("owner") or job.owner
                 if owner is not None and not current.get("ownerNotified") and not current.get("ownerAlertSuppressed"):
-                    try:
-                        resp = await self._deliver(
-                            owner,
-                            f"Job '{job.id}' task '{current['taskId']}' failed {job.max_failures} times. Reason: {err_text}",
-                            source=job.source or job.id,
-                            idempotency_key=make_job_idempotency_key(job.id, f"task-alert:{current['taskId']}:{instance_id}"),
-                        )
-                    except Exception as alert_exc:  # noqa: BLE001
-                        alert_err = verbatim_error_text(alert_exc)
-                        current["ownerAlertError"] = alert_err
-                        current["ownerAlertNextRetryAtMs"] = now_ms + job.backoff_ms[0]
-                        _LOG.warning(
-                            "JobRunner failed to notify owner for exhausted task '%s' (will retry): %s",
-                            key,
-                            alert_err,
-                        )
-                    else:
-                        current["ownerAlertError"] = None
-                        current["ownerAlertNextRetryAtMs"] = None
-                        if _is_muted_ack(resp):
-                            current["suppressedCount"] = int(current.get("suppressedCount") or 0) + 1
-                            current["ownerAlertSuppressed"] = True
-                            current["ownerNotified"] = False
-                        else:
-                            current["ownerNotified"] = True
-                            current["ownerAlertSuppressed"] = False
-            else:
-                backoff = job.backoff_ms[min(failures - 1, len(job.backoff_ms) - 1)]
-                current["dueAtMs"] = now_ms + backoff
-                _LOG.warning(
-                    "JobRunner task '%s' failed (%d/%d), retrying in %dms: %s",
-                    key,
-                    failures,
-                    job.max_failures,
-                    backoff,
-                    err_text,
-                )
+                    current["ownerAlertNextRetryAtMs"] = now_ms
+                await self._store.save(self._state)
+                _LOG.error("JobRunner task '%s' exhausted after %d failures: %s", key, failures, err_text)
+                await self._retry_task_owner_alert(job, key, current, now_ms)
+                return
+            backoff = job.backoff_ms[min(failures - 1, len(job.backoff_ms) - 1)]
+            current["dueAtMs"] = now_ms + backoff
+            _LOG.warning(
+                "JobRunner task '%s' failed (%d/%d), retrying in %dms: %s",
+                key,
+                failures,
+                job.max_failures,
+                backoff,
+                err_text,
+            )
             await self._store.save(self._state)
             return
 
@@ -807,10 +930,12 @@ class JobRunner:
     def statuses(self) -> list[dict[str, Any]]:
         """Return UI-ready status rows for all registered jobs, surfacing exhausted tasks."""
         tasks = self._state.get("tasks") if isinstance(self._state.get("tasks"), dict) else {}
+        deliveries = self._state.get("pendingTaskDeliveries") if isinstance(self._state.get("pendingTaskDeliveries"), dict) else {}
         out: list[dict[str, Any]] = []
         for job in self._jobs.values():
             st = self._job_state(job.id)
             job_tasks = [t for t in tasks.values() if isinstance(t, dict) and t.get("jobId") == job.id]
+            job_deliveries = [d for d in deliveries.values() if isinstance(d, dict) and d.get("jobId") == job.id]
             failed_tasks = [
                 {
                     "taskId": t.get("taskId"),
@@ -821,10 +946,10 @@ class JobRunner:
                     "ownerAlertError": t.get("ownerAlertError"),
                     "ownerAlertNextRetryAtMs": t.get("ownerAlertNextRetryAtMs"),
                 }
-                for t in job_tasks
+                for t in (*job_tasks, *job_deliveries)
                 if t.get("status") == "failed"
             ]
-            pending_count = sum(1 for t in job_tasks if t.get("status") == "pending")
+            pending_count = sum(1 for t in (*job_tasks, *job_deliveries) if t.get("status") == "pending")
             if st.get("lastOutcome") == "failed" or failed_tasks:
                 state_label = "failed"
                 last_error = st.get("lastError") or (failed_tasks[0]["lastError"] if failed_tasks else None)
@@ -879,6 +1004,16 @@ class JobRunner:
             elif task.get("status") == "failed":
                 retry_at = task.get("ownerAlertNextRetryAtMs")
                 if not task.get("ownerNotified") and not task.get("ownerAlertSuppressed") and isinstance(retry_at, int):
+                    due.append(retry_at)
+        deliveries = self._state.get("pendingTaskDeliveries") if isinstance(self._state.get("pendingTaskDeliveries"), dict) else {}
+        for entry in deliveries.values():
+            if not isinstance(entry, dict) or entry.get("jobId") not in self._jobs:
+                continue
+            if entry.get("status") == "pending":
+                due.append(int(entry.get("nextRetryAtMs") or now_ms))
+            elif entry.get("status") == "failed":
+                retry_at = entry.get("ownerAlertNextRetryAtMs")
+                if not entry.get("ownerNotified") and not entry.get("ownerAlertSuppressed") and isinstance(retry_at, int):
                     due.append(retry_at)
         if not due:
             return None
