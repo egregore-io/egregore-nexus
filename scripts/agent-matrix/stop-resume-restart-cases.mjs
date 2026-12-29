@@ -828,13 +828,13 @@ export async function runLifecycleCase3Restart(ctx) {
         }
         const selfParsed = selfEntry ? parseRestartCliJson(selfEntry.stdout) : null;
         const gone = await waitPidsGone(oldPids, 10_000);
-        // Wait for the detached respawn to actually launch the new stand-in process(es)
-        // before snapshotting newPids (presence can still read 'online' right as oldPid exits).
+        // Wait for the detached respawn to settle at the expected stand-in count
+        // (avoids snapping while a transient login probe child is mid-exit).
         let newPids = [];
         const spawnDeadline = Date.now() + 10_000;
         while (Date.now() < spawnDeadline) {
           const curPids = findLiveStandinPids(harness, mode);
-          if (curPids.length >= wantPids && curPids.every((pid) => !oldPids.includes(pid))) {
+          if (curPids.length === wantPids && curPids.every((pid) => !oldPids.includes(pid))) {
             newPids = curPids;
             break;
           }
@@ -1138,17 +1138,16 @@ export async function runLifecycleCase5Messages(ctx) {
         harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
       const oldPids = findLiveStandinPids(harness, mode);
       const nonSharedOld = oldPids.filter((pid) => !sharedExempt.includes(pid));
-      const logOffBefore = ctx.daemonLogSize();
       let rstSettled = false;
       const rstPromise = restartAgent(member, `c5rst_${tag}`).finally(() => {
         rstSettled = true;
       });
-      const syncDeadline = Date.now() + 4_000;
+      // Wait until restart_runtime has passed its idle gate, acquired the restart fence,
+      // and torn down the old stand-in PID (never fire before teardown starts, which would
+      // race ahead of the idle check on non-`--now` restart).
+      const syncDeadline = Date.now() + 6_000;
       while (!rstSettled && Date.now() < syncDeadline) {
-        const logChunk = ctx.readDaemonLogSince(logOffBefore);
-        const daemonSawRestart = logChunk.includes('runtime restart requested');
-        const oldExited = nonSharedOld.some((pid) => !pidAlive(pid));
-        if (daemonSawRestart || oldExited) break;
+        if (nonSharedOld.length > 0 && nonSharedOld.some((pid) => !pidAlive(pid))) break;
         await sleep(5);
       }
       const sentWhileRestartInFlight = !rstSettled;
