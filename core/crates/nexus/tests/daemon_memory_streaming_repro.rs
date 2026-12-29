@@ -453,6 +453,27 @@ fn claude_resume_harvest_streaming_preserves_multiline_malformed_and_ambiguity_r
         other => panic!("expected HarvestError::Io for oversized SessionStart, got {other:?}"),
     }
 
+    // Incomplete (unterminated) record crossing 4 MiB also fails explicitly with HarvestError::Io.
+    let incomplete_oversized = tmp.path().join("incomplete_oversized.jsonl");
+    let mut writer = BufWriter::new(File::create(&incomplete_oversized).unwrap());
+    writeln!(
+        writer,
+        "{{\"event\":\"SessionStart\",\"payload\":{{\"session_id\":\"sess-a\",\"transcript_path\":\"/tmp/a.jsonl\"}}}}"
+    )
+    .unwrap();
+    write!(
+        writer,
+        "{{\"event\":\"SessionStart\",\"payload\":{{\"session_id\":\"sess-b\",\"pad\":\"{pad}"
+    )
+    .unwrap();
+    writer.flush().unwrap();
+    match harvest_claude_hook_resume_id(&incomplete_oversized) {
+        Err(HarvestError::Io(msg)) => {
+            assert!(msg.contains("exceeded"), "unexpected error message: {msg}");
+        }
+        other => panic!("expected HarvestError::Io for incomplete oversized record, got {other:?}"),
+    }
+
     // Bounded per-session tracking across >1024 distinct sessions still selects latest SessionStart.
     let many_sessions = tmp.path().join("many_sessions.jsonl");
     let mut writer = BufWriter::new(File::create(&many_sessions).unwrap());

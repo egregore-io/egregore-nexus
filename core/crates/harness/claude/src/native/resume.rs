@@ -120,10 +120,18 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
         while let Some(item) = stream.next() {
             match item {
                 Ok(value) => {
-                    consumed = subslice_base + stream.byte_offset();
+                    let end_offset = subslice_base + stream.byte_offset();
+                    let record_bytes = end_offset.saturating_sub(consumed);
+                    if record_bytes > MAX_RESUME_PENDING_OBJECT_BYTES {
+                        return Err(oversized_record_error());
+                    }
+                    consumed = end_offset;
                     acc.observe_value(&value);
                 }
                 Err(err) if err.is_eof() => {
+                    if pending.len().saturating_sub(consumed) > MAX_RESUME_PENDING_OBJECT_BYTES {
+                        return Err(oversized_record_error());
+                    }
                     if at_eof {
                         // A truncated prefix line followed by later valid JSON lines must not
                         // hide subsequent single-line records.
