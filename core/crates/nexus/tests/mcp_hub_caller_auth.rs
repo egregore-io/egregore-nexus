@@ -1,6 +1,8 @@
 //! Managed-session proof & attribution test for MCP grant IPC calls (under
 //! `enforce_session_key_proof = true`).
 
+#![cfg(unix)]
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
