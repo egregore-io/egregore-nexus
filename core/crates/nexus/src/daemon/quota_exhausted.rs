@@ -1797,7 +1797,7 @@ mod tests {
                 .unwrap();
         }
 
-        let past_reset_ms = nexus_common::now() - 10_000;
+        let past_reset_ms = nexus_common::now() - 30_000;
         let past_iso = chrono::DateTime::from_timestamp_millis(past_reset_ms)
             .unwrap()
             .to_rfc3339();
@@ -1845,7 +1845,17 @@ mod tests {
         clear_tracked_only(&def_sid);
 
         // Even BEFORE reconcile_persisted_quota runs, a DM arriving between reset and script
-        // release must NOT clear the externally owned hold.
+        // release must NOT clear the externally owned hold, and handle_supervision_owned_wake
+        // at reset + 30s must return true (preserving pending mail, never falling through).
+        let ext_row = Sessions::new(&store)
+            .find_by_session_id(&ext_sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            state.handle_supervision_owned_wake(&ext_row).await,
+            "pre-reconcile wake at reset+30s must preserve pending mail for external hold"
+        );
         assert!(!clear_for_next_message_retry(&state, &ext_sid).await);
         assert_eq!(
             Sessions::new(&store)
@@ -1879,7 +1889,17 @@ mod tests {
             Some("quota_exhausted")
         );
 
-        // DM arriving after reconcile while overdue and waiting for script must still NOT release.
+        // Wake and DM arriving after reconcile while overdue (reset+30s) and waiting for script
+        // must still preserve pending mail and NOT release.
+        let ext_row_after = Sessions::new(&store)
+            .find_by_session_id(&ext_sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            state.handle_supervision_owned_wake(&ext_row_after).await,
+            "post-reconcile wake at reset+30s must preserve pending mail for external hold"
+        );
         assert!(!clear_for_next_message_retry(&state, &ext_sid).await);
         assert_eq!(
             Sessions::new(&store)

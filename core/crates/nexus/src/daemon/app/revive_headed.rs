@@ -646,19 +646,24 @@ impl AppState {
             return true;
         }
         if row.presence.as_deref() == Some("quota_exhausted") {
-            if crate::daemon::quota_exhausted::has_active_timed_reset(&row.session_id) {
+            if crate::daemon::quota_exhausted::has_active_timed_reset(&row.session_id)
+                || crate::daemon::quota_exhausted::is_externally_owned(&row.session_id)
+            {
                 tracing::debug!(
                     target: "nexus::revive",
                     session = %row.session_id,
-                    "preserving pending mail while quota_exhausted reset timer is armed"
+                    "preserving pending mail while quota_exhausted reset or external recovery owns hold"
                 );
                 return true;
             }
             // No known reset time (untimed error or legacy row from an older version):
             // try the agent again on the next message instead of holding it forever.
-            crate::daemon::quota_exhausted::clear_for_next_message_retry(self, &row.session_id)
-                .await;
-            return false;
+            // If clear_for_next_message_retry refuses to lift (for example, an overdue
+            // external hold before boot reconciliation runs), preserve pending mail.
+            let cleared =
+                crate::daemon::quota_exhausted::clear_for_next_message_retry(self, &row.session_id)
+                    .await;
+            return !cleared;
         }
         false
     }
