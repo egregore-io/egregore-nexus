@@ -552,8 +552,33 @@ export interface NotificationSendInput {
   source?: string;
   idempotencyKey?: string;
 }
-/** Targeted notifications over `POST /api/v1/notifications`. Calls are never retried automatically. */
+export type NotificationFeedKind = 'notification' | 'delivery_failure';
+export interface NotificationListOptions extends RequestOptions {
+  limit?: number;
+  before?: number;
+}
+export interface NotificationFeedOptions extends NotificationListOptions {
+  agentId?: string;
+  source?: string;
+  kind?: NotificationFeedKind;
+  needsAttention?: boolean;
+}
+export interface NotificationFeedCounts extends JsonObject {
+  unread: number;
+  needsAttention: number;
+  byKind: { notification: number; delivery_failure: number };
+}
+export interface NotificationFeedResponse extends JsonObject {
+  items: JsonObject[];
+  nextBefore: number | null;
+  hasMore: boolean;
+  counts: NotificationFeedCounts;
+}
+/** Targeted notifications and notification feed over `/api/v1/notifications*`. Calls are never retried automatically. */
 export class Notifications {
   private constructor();
   send(input: NotificationSendInput, options?: RequestOptions): Promise<JsonObject>;
+  list(options?: NotificationListOptions): Promise<JsonObject[]>;
+  feed(options?: NotificationFeedOptions): Promise<NotificationFeedResponse>;
+  markRead(ids: readonly string[], options?: RequestOptions): Promise<JsonObject>;
 }

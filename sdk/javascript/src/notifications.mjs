@@ -6,7 +6,7 @@
  * and respect per-agent mute controls. Calls are never retried automatically;
  * pass a stable `idempotencyKey` when retrying a failed send.
  */
-import { name, objectOf, plain, signalOf } from './gateway-rest.mjs';
+import { list, name, objectOf, plain, signalOf } from './gateway-rest.mjs';
 
 const TARGET_FIELDS = Object.freeze({
   auto: 'value',
@@ -15,6 +15,22 @@ const TARGET_FIELDS = Object.freeze({
   group: 'group',
   thread: 'thread',
 });
+
+const FEED_KINDS = new Set(['notification', 'delivery_failure']);
+
+function positiveInt(value, what) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new TypeError(`${what} must be a positive integer`);
+  }
+  return String(value);
+}
+
+function normalizeCursor(value, what) {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new TypeError(`${what} must be a nonnegative safe integer`);
+  }
+  return String(value);
+}
 
 function normalizeTarget(target) {
   if (!plain(target)) {
@@ -59,5 +75,65 @@ export class Notifications {
       body.idempotencyKey = name(input.idempotencyKey, 'idempotencyKey');
     }
     return objectOf(await this.#request('POST', '/notifications', { body, signal }));
+  }
+
+  /**
+   * List recent notifications via `GET /api/v1/notifications`.
+   */
+  async list(options = {}) {
+    const signal = signalOf(options);
+    const query = {};
+    if (options.limit !== undefined) query.limit = positiveInt(options.limit, 'limit');
+    if (options.before !== undefined) query.before = normalizeCursor(options.before, 'before');
+    return list(await this.#request('GET', '/notifications', { query, signal }));
+  }
+
+  /**
+   * Query the unified notification and delivery-failure feed via `GET /api/v1/notifications/feed`.
+   */
+  async feed(options = {}) {
+    const signal = signalOf(options);
+    const query = {};
+    if (options.limit !== undefined) query.limit = positiveInt(options.limit, 'limit');
+    if (options.before !== undefined) query.before = normalizeCursor(options.before, 'before');
+    if (options.agentId !== undefined) query.agentId = name(options.agentId, 'agentId');
+    if (options.source !== undefined) query.source = name(options.source, 'source');
+    if (options.kind !== undefined) {
+      if (!FEED_KINDS.has(options.kind)) {
+        throw new TypeError("kind must be 'notification' or 'delivery_failure'");
+      }
+      query.kind = options.kind;
+    }
+    if (options.needsAttention !== undefined) {
+      if (typeof options.needsAttention !== 'boolean') {
+        throw new TypeError('needsAttention must be a boolean');
+      }
+      query.needsAttention = options.needsAttention ? 'true' : 'false';
+    }
+    return objectOf(
+      await this.#request('GET', '/notifications/feed', { query, signal }),
+      (res) => Array.isArray(res.items) && typeof res.hasMore === 'boolean' && plain(res.counts),
+    );
+  }
+
+  /**
+   * Mark 1..200 notification feed entries read via `POST /api/v1/notifications/read`.
+   */
+  async markRead(ids, options) {
+    const signal = signalOf(options);
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 200) {
+      throw new TypeError('ids must be an array of 1 to 200 nonempty strings');
+    }
+    const normalized = ids.map((id) => {
+      const value = name(id, 'id').trim();
+      if (!value || value.length > 256) {
+        throw new TypeError('each id must be 1 to 256 characters');
+      }
+      return value;
+    });
+    return objectOf(await this.#request('POST', '/notifications/read', {
+      body: { ids: normalized },
+      signal,
+    }));
   }
 }

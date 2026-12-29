@@ -91,3 +91,58 @@ test('notifications.send accepts muted/empty response objects and rejects invali
     await client.close();
   }
 });
+
+test('notifications.list, feed, and markRead call Gateway routes with validated inputs', async () => {
+  const { fetchImpl, calls } = makeMockFetch(async ({ url }) => {
+    if (url.includes('/notifications/feed')) {
+      return {
+        items: [{ id: 'n_1', kind: 'delivery_failure', seen: false }],
+        nextBefore: 1700000000000,
+        hasMore: true,
+        counts: { unread: 1, needsAttention: 1, byKind: { notification: 0, delivery_failure: 1 } },
+      };
+    }
+    if (url.includes('/notifications/read')) {
+      return { ok: true, updated: 1 };
+    }
+    return [{ id: 'n_0' }];
+  });
+  const client = new Client('http://127.0.0.1:4100', 'tok_test', { fetch: fetchImpl });
+  try {
+    const rows = await client.notifications.list({ limit: 25, before: 1700000000001 });
+    assert.equal(rows.length, 1);
+    assert.equal(calls[0].method, 'GET');
+    assert.equal(calls[0].url, 'http://127.0.0.1:4100/api/v1/notifications?limit=25&before=1700000000001');
+
+    const feed = await client.notifications.feed({
+      limit: 10,
+      before: 1700000000002,
+      agentId: 'a_1',
+      source: 'watch',
+      kind: 'delivery_failure',
+      needsAttention: true,
+    });
+    assert.equal(feed.counts.needsAttention, 1);
+    assert.equal(feed.hasMore, true);
+    assert.equal(calls[1].method, 'GET');
+    assert.equal(
+      calls[1].url,
+      'http://127.0.0.1:4100/api/v1/notifications/feed?limit=10&before=1700000000002&agentId=a_1&source=watch&kind=delivery_failure&needsAttention=true',
+    );
+
+    const read = await client.notifications.markRead(['n_1']);
+    assert.equal(read.ok, true);
+    assert.equal(calls[2].method, 'POST');
+    assert.equal(calls[2].url, 'http://127.0.0.1:4100/api/v1/notifications/read');
+    assert.deepEqual(calls[2].body, { ids: ['n_1'] });
+
+    await assert.rejects(() => client.notifications.list({ limit: 0 }), TypeError);
+    await assert.rejects(() => client.notifications.feed({ kind: 'bad' }), TypeError);
+    await assert.rejects(() => client.notifications.feed({ needsAttention: 'yes' }), TypeError);
+    await assert.rejects(() => client.notifications.markRead([]), TypeError);
+    await assert.rejects(() => client.notifications.markRead(['   ']), TypeError);
+    assert.equal(calls.length, 3);
+  } finally {
+    await client.close();
+  }
+});

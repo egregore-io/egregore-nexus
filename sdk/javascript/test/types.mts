@@ -59,3 +59,8 @@ await client.send('review', 'hello');
 await client.notifications.send({ target: { kind: 'agent', agentId: 'a_1' }, source: 'watch', body: 'hi', idempotencyKey: 'n1' });
 // @ts-expect-error Unknown notification target kind.
 await client.notifications.send({ target: { kind: 'invalid', value: 'x' }, body: 'hi' });
+await client.notifications.list({ limit: 10, before: 100 });
+await client.notifications.feed({ kind: 'delivery_failure', needsAttention: true, agentId: 'a_1', source: 'watch' });
+// @ts-expect-error Unknown notification feed kind.
+await client.notifications.feed({ kind: 'other' });
+await client.notifications.markRead(['n_1']);
