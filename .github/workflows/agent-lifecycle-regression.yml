@@ -110,10 +110,20 @@ jobs:
           MATRIX_REPEAT: ${{ inputs.repeat || '1' }}
         run: |
           repeat="${MATRIX_REPEAT:-1}"
+          if ! [[ "${repeat}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: repeat must be a positive integer (got: '${repeat}')" >&2
+            exit 2
+          fi
+          ran=0
           for i in $(seq 1 "${repeat}"); do
             echo "=== Consecutive sealed run ${i}/${repeat} ==="
             bash scripts/nexus-agent-matrix.sh \
               --stage "${RUNNER_TEMP}/nexus-lifecycle-stage" \
               --filter "${MATRIX_FILTER}" \
               --timeout 600
+            ran=$((ran + 1))
           done
+          if [ "${ran}" -ne "${repeat}" ] || [ "${ran}" -le 0 ]; then
+            echo "ERROR: expected ${repeat} completed runs, observed ${ran}" >&2
+            exit 2
+          fi

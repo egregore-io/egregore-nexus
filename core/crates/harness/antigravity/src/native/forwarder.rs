@@ -201,6 +201,84 @@ pub async fn forward_once_with_observations(
     .await
 }
 
+/// Drain any unread native hook and transcript records after a headed process has exited
+/// and its live forwarder task has been stopped, preserving completed replies written right
+/// before teardown while advancing persisted cursors so the fresh incarnation never replays
+/// killed-turn bytes.
+pub async fn drain_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) {
+    let default_root = crate::native::bridge::default_brain_root();
+    drain_after_teardown_in_brain_root(store, session, state_dir, events, default_root.as_deref())
+        .await;
+}
+
+/// Same as [`drain_after_teardown`] with an explicit brain root for tests.
+pub async fn drain_after_teardown_in_brain_root(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+    brain_root: Option<&Path>,
+) {
+    let repo = AntigravityRuntimeStateRepo::new(&store);
+    let Ok(Some(row)) = repo.find_by_runtime_id(&session).await else {
+        return;
+    };
+    let paths = match row.bridge_dir {
+        Some(dir) => AntigravityNativeBridgePaths::from_bridge_dir(dir),
+        None => AntigravityNativeBridgePaths::new(state_dir, &session),
+    };
+    for _ in 0..8 {
+        let before = repo
+            .find_by_runtime_id(&session)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| (s.hook_cursor, s.transcript_cursor));
+        match forward_once_with_observations_in_brain_root(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            events.clone(),
+            None,
+            None,
+            brain_root,
+        )
+        .await
+        {
+            Ok(stats) => {
+                let after = repo
+                    .find_by_runtime_id(&session)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| (s.hook_cursor, s.transcript_cursor));
+                let emitted = stats.session_start_events
+                    + stats.user_input_events
+                    + stats.thinking_events
+                    + stats.text_events
+                    + stats.tool_call_events
+                    + stats.turn_end_events;
+                if emitted == 0 && after == before {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session = %session,
+                    error = %error,
+                    "post-teardown native bridge drain failed"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Forward newly appended Antigravity native bridge records once, pinning transcript files
 /// strictly beneath `brain_root/<conversation_id>/...`.
 pub async fn forward_once_with_observations_in_brain_root(

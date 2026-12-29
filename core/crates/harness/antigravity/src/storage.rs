@@ -802,17 +802,6 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
             .clone()
             .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
             .or_else(|| {
-                let (_, recovered) = recover_source_from_hook_log(
-                    &paths.hook_log_path,
-                    Some(known_session_id)
-                        .filter(|id| crate::native::bridge::validate_conversation_id(id)),
-                    brain_root,
-                );
-                recovered.filter(|p| {
-                    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
-                })
-            })
-            .or_else(|| {
                 let root = brain_root?;
                 let candidate = root
                     .join(known_session_id)

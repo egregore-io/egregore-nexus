@@ -39,7 +39,7 @@ use nexus_dispatch::Bell;
 use nexus_harness_claude::native::{
     bridge::ClaudeNativeBridgePaths,
     forwarder::{
-        file_identity, forward_once_with_observations, ClaudeForwarderStats,
+        drain_after_teardown, file_identity, forward_once_with_observations, ClaudeForwarderStats,
         ClaudeHookObservationSink, ClaudeToolObservationSink,
     },
     hooks::{hook_log_path, identity_path, message_delta_log_path, statusline_path},
@@ -59,6 +59,8 @@ use nexus_harness_claude::storage::ClaudeRuntimeStateRepo;
 use nexus_pty::TurnAcceptanceObserver;
 use nexus_store::Store;
 use nexus_transcript::ToolCallObservation;
+
+pub(crate) use self::drain_after_teardown as drain_native_after_teardown;
 
 use super::adopted_idle::{
     claude_transcript_confirms_prompt_ended, AdoptedIdleProof, AdoptedTurnTail, Boundary,

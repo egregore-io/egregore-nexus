@@ -1369,6 +1369,71 @@ pub async fn forward_once_with_observations(
     .await
 }
 
+/// Drain any unread native hook and transcript records after a headed process has exited
+/// and its live forwarder task has been stopped, preserving completed replies written right
+/// before teardown while advancing persisted cursors so the fresh incarnation never replays
+/// killed-turn bytes.
+pub async fn drain_after_teardown(
+    store: Arc<Store>,
+    session: SessionId,
+    state_dir: &Path,
+    events: Arc<dyn EventSink>,
+) {
+    let repo = crate::storage::ClaudeRuntimeStateRepo::new(&store);
+    let Ok(Some(row)) = repo.find_by_runtime_id(&session).await else {
+        return;
+    };
+    let paths = match row.bridge_dir {
+        Some(dir) => ClaudeNativeBridgePaths::from_bridge_dir(dir),
+        None => ClaudeNativeBridgePaths::new(state_dir, &session),
+    };
+    for _ in 0..8 {
+        let before = repo
+            .find_by_runtime_id(&session)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| (s.hook_cursor, s.transcript_cursor, s.message_delta_cursor));
+        match forward_once_with_observations(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            events.clone(),
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(stats) => {
+                let after = repo
+                    .find_by_runtime_id(&session)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| (s.hook_cursor, s.transcript_cursor, s.message_delta_cursor));
+                let emitted = stats.session_start_events
+                    + stats.user_input_events
+                    + stats.text_events
+                    + stats.tool_call_events
+                    + stats.turn_end_events
+                    + stats.compaction_events
+                    + stats.child_events;
+                if emitted == 0 && after == before {
+                    break;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session = %session,
+                    error = %error,
+                    "post-teardown native bridge drain failed"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Synchronization points for integration tests of a single real pass.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -772,3 +772,454 @@ fn forced_restart_resume_ignores_killed_open_turn_and_settles_on_session_start()
         "fresh SessionStart after forced restart must settle Claude to VerifiedIdle"
     );
 }
+
+#[tokio::test]
+async fn post_teardown_drain_preserves_unread_reply_exactly_once_and_keeps_restart_idle() {
+    use crate::daemon::services::ws_sink::WsSink;
+    use nexus_contracts::enums::Presence;
+    use nexus_contracts::events::{AgentUpdateKind, WsEvent};
+    use nexus_contracts::ids::SessionId;
+    use nexus_contracts::ports::EventSink;
+    use nexus_harness_antigravity::native::{
+        bridge::AntigravityNativeBridgePaths,
+        forwarder::{
+            drain_after_teardown_in_brain_root as drain_agy_in_brain_root,
+            forward_once_with_observations_in_brain_root as forward_agy_in_brain_root,
+        },
+    };
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
+    use nexus_harness_claude::native::{
+        bridge::ClaudeNativeBridgePaths,
+        forwarder::{
+            drain_after_teardown as drain_claude_after_teardown,
+            forward_once_with_observations as forward_claude_once,
+        },
+    };
+    use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
+    use std::sync::Mutex;
+
+    struct RecordingWsSink {
+        inner: Arc<WsSink>,
+        texts: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl EventSink for RecordingWsSink {
+        async fn emit(&self, event: WsEvent) {
+            if let WsEvent::AgentUpdate {
+                kind: AgentUpdateKind::Text,
+                ref data,
+                ..
+            } = event
+            {
+                if let Some(t) = data.get("text").and_then(|v| v.as_str()) {
+                    if !t.is_empty() {
+                        self.texts.lock().unwrap().push(t.to_string());
+                    }
+                }
+            }
+            self.inner.emit(event).await;
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+
+    // --- 1. Antigravity: unread completed reply + Stop written after last poll before --now ---
+    {
+        let sid = SessionId("s_agy_drain_completed".into());
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let state_dir = temp.path().join("agy-completed-state");
+        let brain_root = temp.path().join("agy-completed-brain");
+        let paths = AntigravityNativeBridgePaths::new(&state_dir, &sid);
+        fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let transcript_path = brain_root
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        append_line(
+            &transcript_path,
+            &json!({"type": "session_start", "conversation_id": cid}).to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "SessionStart",
+                "at": 1000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+
+        AntigravityRuntimeStateRepo::new(&store)
+            .upsert_launch(AntigravityRuntimeLaunch {
+                runtime_id: sid.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: Some(cid.to_string()),
+                launch_cwd: temp.path().to_path_buf(),
+                transcript_path: Some(transcript_path.clone()),
+                bridge_pid: None,
+                add_dirs: vec![],
+                execution_mode: None,
+            })
+            .await
+            .unwrap();
+
+        let ws = Arc::new(WsSink::new(32, Some(store.clone())));
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingWsSink {
+            inner: ws.clone(),
+            texts: texts.clone(),
+        });
+
+        // Initial poll consumes SessionStart.
+        forward_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            None,
+            Some(&brain_root),
+        )
+        .await
+        .unwrap();
+
+        // Right before --now (after last poll), the agent finishes a turn with reply + Stop.
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "PreInvocation",
+                "at": 2000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "invocationNum": 0,
+                    "lastUserInput": "finish now",
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+        append_line(
+            &transcript_path,
+            &json!({
+                "type": "USER_INPUT",
+                "step_index": 1,
+                "content": "<USER_REQUEST>\nfinish now\n</USER_REQUEST>",
+                "created_at": "2026-12-30T00:00:02Z"
+            })
+            .to_string(),
+        );
+        append_line(
+            &transcript_path,
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "standin-default",
+                "content": "AGY_FINAL_REPLY_EXACTLY_ONCE",
+                "created_at": "2026-12-30T00:00:03Z"
+            })
+            .to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "Stop",
+                "at": 3000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "fullyIdle": true,
+                    "lastUserInput": "finish now",
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+
+        // Post-teardown drain -> Offline -> Online -> fresh post-restart forwarder poll.
+        drain_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            &state_dir,
+            sink.clone(),
+            Some(&brain_root),
+        )
+        .await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Offline,
+            paused: false,
+        })
+        .await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Online,
+            paused: false,
+        })
+        .await;
+        forward_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            None,
+            Some(&brain_root),
+        )
+        .await
+        .unwrap();
+
+        let hits = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains("AGY_FINAL_REPLY_EXACTLY_ONCE"))
+            .count();
+        assert_eq!(
+            hits, 1,
+            "completed Antigravity reply written before --now must be recorded exactly once"
+        );
+        assert_eq!(
+            ws.is_foreground_turn_active(&sid.0),
+            Some(false),
+            "restarted Antigravity session must stay idle after drain"
+        );
+    }
+
+    // --- 2. Antigravity: killed mid-turn partial reply (NO Stop) does not leave session busy ---
+    {
+        let sid = SessionId("s_agy_drain_killed".into());
+        let cid = "66666666-7777-8888-9999-aaaaaaaaaaaa";
+        let state_dir = temp.path().join("agy-killed-state");
+        let brain_root = temp.path().join("agy-killed-brain");
+        let paths = AntigravityNativeBridgePaths::new(&state_dir, &sid);
+        fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let transcript_path = brain_root
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript_full.jsonl");
+        fs::create_dir_all(transcript_path.parent().unwrap()).unwrap();
+        append_line(
+            &transcript_path,
+            &json!({"type": "session_start", "conversation_id": cid}).to_string(),
+        );
+        AntigravityRuntimeStateRepo::new(&store)
+            .upsert_launch(AntigravityRuntimeLaunch {
+                runtime_id: sid.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: Some(cid.to_string()),
+                launch_cwd: temp.path().to_path_buf(),
+                transcript_path: Some(transcript_path.clone()),
+                bridge_pid: None,
+                add_dirs: vec![],
+                execution_mode: None,
+            })
+            .await
+            .unwrap();
+
+        let ws = Arc::new(WsSink::new(32, Some(store.clone())));
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingWsSink {
+            inner: ws.clone(),
+            texts: texts.clone(),
+        });
+
+        append_line(
+            &paths.hook_log_path,
+            &json!({
+                "event": "PreInvocation",
+                "at": 2000,
+                "payload": {
+                    "conversationId": cid,
+                    "rootConversationId": cid,
+                    "invocationNum": 0,
+                    "lastUserInput": "long turn",
+                    "transcriptPath": transcript_path
+                }
+            })
+            .to_string(),
+        );
+        append_line(
+            &transcript_path,
+            &json!({
+                "type": "PLANNER_RESPONSE",
+                "step_index": 2,
+                "model": "standin-default",
+                "content": "AGY_PARTIAL_BEFORE_KILL",
+                "created_at": "2026-12-30T00:00:03Z"
+            })
+            .to_string(),
+        );
+
+        drain_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            &state_dir,
+            sink.clone(),
+            Some(&brain_root),
+        )
+        .await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Offline,
+            paused: false,
+        })
+        .await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Online,
+            paused: false,
+        })
+        .await;
+        forward_agy_in_brain_root(
+            store.clone(),
+            sid.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            None,
+            Some(&brain_root),
+        )
+        .await
+        .unwrap();
+
+        let hits = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains("AGY_PARTIAL_BEFORE_KILL"))
+            .count();
+        assert_eq!(hits, 1, "partial reply before kill must be recorded once");
+        assert_eq!(
+            ws.is_foreground_turn_active(&sid.0),
+            Some(false),
+            "killed mid-turn partial reply must not re-mark restarted session busy"
+        );
+    }
+
+    // --- 3. Claude: unread completed reply + Stop written after last poll before --now ---
+    {
+        let sid = SessionId("s_claude_drain_completed".into());
+        let native_id = "claude-drain-completed-uuid";
+        let state_dir = temp.path().join("claude-completed-state");
+        let paths = ClaudeNativeBridgePaths::new(&state_dir, &sid);
+        fs::create_dir_all(&paths.bridge_dir).unwrap();
+        let transcript_path = temp.path().join(format!("{native_id}.jsonl"));
+        append_line(
+            &transcript_path,
+            &json!({"type": "system", "sessionId": native_id}).to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &claude_hook_line(
+                "SessionStart",
+                1000,
+                json!({"session_id": native_id, "transcript_path": transcript_path, "hook_event_name": "SessionStart", "source": "startup"}),
+            ),
+        );
+
+        ClaudeRuntimeStateRepo::new(&store)
+            .upsert_launch(ClaudeRuntimeLaunch {
+                runtime_id: sid.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                claude_session_id: Some(native_id.to_string()),
+                launch_cwd: temp.path().to_path_buf(),
+                transcript_path: Some(transcript_path.clone()),
+                bridge_pid: None,
+                hook_pids_json: None,
+            })
+            .await
+            .unwrap();
+
+        let ws = Arc::new(WsSink::new(32, Some(store.clone())));
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingWsSink {
+            inner: ws.clone(),
+            texts: texts.clone(),
+        });
+
+        forward_claude_once(store.clone(), sid.clone(), paths.clone(), sink.clone(), None, None)
+            .await
+            .unwrap();
+
+        append_line(
+            &paths.hook_log_path,
+            &claude_hook_line(
+                "UserPromptSubmit",
+                2000,
+                json!({"session_id": native_id, "transcript_path": transcript_path, "prompt_id": "p-final", "hook_event_name": "UserPromptSubmit", "prompt": "finish"}),
+            ),
+        );
+        append_line(
+            &transcript_path,
+            &json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "sessionId": native_id,
+                "uuid": "msg-claude-final-1",
+                "message": {
+                    "type": "message",
+                    "role": "assistant",
+                    "id": "msg-claude-final-1",
+                    "model": "claude-fixture",
+                    "content": [{"type": "text", "text": "CLAUDE_FINAL_REPLY_EXACTLY_ONCE"}],
+                    "stop_reason": "end_turn"
+                }
+            })
+            .to_string(),
+        );
+        append_line(
+            &paths.hook_log_path,
+            &claude_hook_line(
+                "Stop",
+                3000,
+                json!({"session_id": native_id, "transcript_path": transcript_path, "prompt_id": "p-final", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "CLAUDE_FINAL_REPLY_EXACTLY_ONCE"}),
+            ),
+        );
+
+        drain_claude_after_teardown(store.clone(), sid.clone(), &state_dir, sink.clone()).await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Offline,
+            paused: false,
+        })
+        .await;
+        sink.emit(WsEvent::AgentStatus {
+            session_id: sid.clone(),
+            presence: Presence::Online,
+            paused: false,
+        })
+        .await;
+        forward_claude_once(store.clone(), sid.clone(), paths.clone(), sink.clone(), None, None)
+            .await
+            .unwrap();
+
+        let hits = texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.contains("CLAUDE_FINAL_REPLY_EXACTLY_ONCE"))
+            .count();
+        assert_eq!(
+            hits, 1,
+            "completed Claude reply written before --now must be recorded exactly once"
+        );
+        assert_eq!(
+            ws.is_foreground_turn_active(&sid.0),
+            Some(false),
+            "restarted Claude session must stay idle after drain"
+        );
+    }
+}

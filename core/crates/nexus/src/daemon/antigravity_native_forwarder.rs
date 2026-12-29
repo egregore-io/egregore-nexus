@@ -25,10 +25,11 @@ use nexus_contracts::{RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_dispatch::Bell;
 use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
 use nexus_harness_antigravity::native::forwarder::{
-    file_identity, forward_once_with_observations, AntigravityForwarderStats,
+    drain_after_teardown, file_identity, forward_once_with_observations, AntigravityForwarderStats,
     AntigravityHookObservationSink, AntigravityToolObservationSink,
     AntigravityTranscriptUserInputRow,
 };
+pub(crate) use self::drain_after_teardown as drain_native_after_teardown;
 use nexus_harness_antigravity::native::input_queue::{queue_entry_shows_with_kind, QueueEntry};
 use nexus_harness_antigravity::native::model_reporting::{
     capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
