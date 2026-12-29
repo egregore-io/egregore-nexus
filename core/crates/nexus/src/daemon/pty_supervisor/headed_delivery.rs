@@ -3066,7 +3066,7 @@ async fn clear_composer_attempt_fenced(
             }
         }
     };
-    for _ in 0..max_steps {
+    for step in 0..max_steps {
         // Keys sent to a harness that is not reading pile up and later take apart whatever
         // stands in the composer then. Never more than one step ahead of the screen.
         while let Some(written_at) = target.terminal.unpainted_daemon_write() {
@@ -3094,6 +3094,27 @@ async fn clear_composer_attempt_fenced(
                 .owner
                 .mark_unsubmitted_paste_clearing(target.terminal.key_seq());
         }
+        // Collapsed paste chips can survive Ctrl+A/K/U + Backspace when the cursor sits
+        // at column 0 ahead of the chip. Only send end-of-line + forward-delete on a
+        // subsequent pass once the screen has repainted and still shows a collapsed chip,
+        // so we never pile up clearing keys ahead of a stale mirror or perturb plain drafts.
+        if step > 0 && target.terminal.unpainted_daemon_write().is_none() {
+            let (full, non_dim) = target.terminal.draft_panes_for(target.strategy);
+            if target.strategy.is_sole_paste_placeholder(&full, &non_dim)
+                || target.strategy.has_collapsed_paste_marker(&full, &non_dim)
+            {
+                if !key(&[0x05]).await || !key(&[0x7f]).await || !key(b"\x1b[3~").await {
+                    return (ClearComposerOutcome::failed(write_attempted), fence_error);
+                }
+                update_progress(&mut stall_deadline);
+                let now = Instant::now();
+                if now >= stall_deadline || now >= hard_deadline {
+                    break;
+                }
+                tokio::time::sleep(timing.poll).await;
+                continue;
+            }
+        }
         if !key(&[0x01]).await {
             return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
@@ -3106,15 +3127,6 @@ async fn clear_composer_attempt_fenced(
             return (ClearComposerOutcome::Cleared, None);
         }
         if !key(&[0x15]).await || !key(&[0x7f]).await {
-            return (ClearComposerOutcome::failed(write_attempted), fence_error);
-        }
-        tokio::time::sleep(timing.poll).await;
-        if composer_cleared_and_empty(target, owned_paste) {
-            return (ClearComposerOutcome::Cleared, None);
-        }
-        // Collapsed paste chips can survive Ctrl+A/K/U + Backspace when the cursor sits
-        // at column 0 ahead of the chip. Move to end-of-line and delete both ways.
-        if !key(&[0x05]).await || !key(&[0x7f]).await || !key(b"\x1b[3~").await {
             return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
         update_progress(&mut stall_deadline);
