@@ -25,6 +25,9 @@
     },
     "./program": {
       "import": "./src/program.mjs"
+    },
+    "./job-runner": {
+      "import": "./src/job-runner.mjs"
     }
   },
   "files": [
