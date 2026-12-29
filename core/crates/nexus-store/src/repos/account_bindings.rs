@@ -617,6 +617,35 @@ impl<'a> AccountBindings<'a> {
         nexus_home: &Path,
         now_ms: i64,
     ) -> Result<Vec<AccountBindingRow>, NexusError> {
+        let (bindings, _, _) = self
+            .sync_returning_changes(
+                raw_agent_id,
+                raw_provider_id,
+                signed,
+                resolved_by_harness,
+                operator_pub,
+                nexus_home,
+                now_ms,
+            )
+            .await?;
+        Ok(bindings)
+    }
+
+    /// Atomically verify and synchronize the full `SignedAccountAttachments` map for `agent_id`,
+    /// returning `(bindings, canonical_agent_id, changed_harnesses)` computed strictly inside the
+    /// same write transaction (any harness whose `account_id` was removed, replaced, or newly
+    /// attached with a non-empty `account_id`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_returning_changes(
+        &self,
+        raw_agent_id: &str,
+        raw_provider_id: &str,
+        signed: &SignedAccountAttachmentsPayload,
+        resolved_by_harness: &BTreeMap<String, ResolvedHarnessAccountInput>,
+        operator_pub: &[u8; 32],
+        nexus_home: &Path,
+        now_ms: i64,
+    ) -> Result<(Vec<AccountBindingRow>, String, Vec<String>), NexusError> {
         let agent_id = validate_binding_agent_id(raw_agent_id)?;
         let provider_id = validate_provider_id(raw_provider_id)?;
         verify_signed_account_attachments(&agent_id, signed, operator_pub)?;
@@ -683,7 +712,7 @@ impl<'a> AccountBindings<'a> {
             .store
             .begin_identity_write_txn("account_binding_sync")
             .await?;
-        let result: Result<(), NexusError> = async {
+        let result: Result<(Vec<AccountBindingRow>, Vec<String>), NexusError> = async {
             // Enforce monotonic version per agent_id (reject rollbacks/replays).
             let mut ver_rows = tx
                 .query(
@@ -700,6 +729,32 @@ impl<'a> AccountBindings<'a> {
                 }
             }
             drop(ver_rows);
+
+            // Capture previous bindings inside the write transaction so concurrent syncs cannot
+            // produce stale diffs and read errors fail the operation instead of defaulting empty.
+            let mut previous_by_harness = BTreeMap::new();
+            let mut prev_rows = tx
+                .query(
+                    "SELECT harness, account_id FROM account_bindings WHERE agent_id = ?1",
+                    params![agent_id.clone()],
+                )
+                .await?;
+            while let Some(row) = prev_rows.next().await.map_err(store_err)? {
+                previous_by_harness.insert(get_text(&row, 0)?, get_text(&row, 1)?);
+            }
+            drop(prev_rows);
+
+            let mut changed_harnesses = Vec::new();
+            for (harness, prev_account) in &previous_by_harness {
+                if canonical_attachments.get(harness) != Some(prev_account) {
+                    changed_harnesses.push(harness.clone());
+                }
+            }
+            for (harness, next_account) in &canonical_attachments {
+                if !previous_by_harness.contains_key(harness) && !next_account.is_empty() {
+                    changed_harnesses.push(harness.clone());
+                }
+            }
 
             tx.execute(
                 "INSERT INTO account_attachment_versions \
@@ -766,17 +821,35 @@ impl<'a> AccountBindings<'a> {
                 )
                 .await?;
             }
-            Ok(())
+            // Read response rows inside the write transaction before commit so a projection/read
+            // failure rolls back the binding change instead of committing without quota cleanup.
+            let mut resp_rows = tx
+                .query(
+                    "SELECT agent_id, harness, account_id, provider_id, profile_mode, \
+                            env_overrides_json, env_unset_json, expected_handle, status, \
+                            attachments_version, updated_at_iso, signed_by, signature, updated_at, \
+                            proxy_url \
+                     FROM account_bindings WHERE agent_id = ?1 ORDER BY harness",
+                    params![agent_id.clone()],
+                )
+                .await?;
+            let bindings = collect_rows(&mut resp_rows).await?;
+            drop(resp_rows);
+
+            Ok((bindings, changed_harnesses))
         }
         .await;
-        match result {
-            Ok(()) => tx.commit().await?,
+        let (bindings, changed_harnesses) = match result {
+            Ok(out) => {
+                tx.commit().await?;
+                out
+            }
             Err(error) => match tx.rollback(&error).await {
                 Ok(()) => return Err(error),
                 Err(rollback_err) => return Err(rollback_err),
             },
-        }
-        self.get(&agent_id, None).await
+        };
+        Ok((bindings, agent_id, changed_harnesses))
     }
 
     /// Update status (and optional handle/env overrides) for every binding referencing `account_id`.
@@ -950,17 +1023,56 @@ impl<'a> AccountBindings<'a> {
 
     /// Clear all bindings owned by an uninstalled `provider_id` so stock Nexus launches resume.
     pub async fn clear_provider(&self, raw_provider_id: &str) -> Result<u64, NexusError> {
-        let provider_id = validate_provider_id(raw_provider_id)?;
-        let affected = self
-            .store
-            .identity_conn()
-            .execute(
-                "DELETE FROM account_bindings WHERE provider_id = ?1",
-                params![provider_id],
-            )
-            .await
-            .map_err(store_err)?;
+        let (affected, _) = self
+            .clear_provider_returning_affected(raw_provider_id)
+            .await?;
         Ok(affected)
+    }
+
+    /// Clear all bindings owned by an uninstalled `provider_id` inside one write transaction,
+    /// returning `(deleted_count, affected_agent_harnesses)` using the canonicalized `provider_id`.
+    pub async fn clear_provider_returning_affected(
+        &self,
+        raw_provider_id: &str,
+    ) -> Result<(u64, Vec<(String, String)>), NexusError> {
+        let provider_id = validate_provider_id(raw_provider_id)?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("account_binding_clear_provider")
+            .await?;
+        let result: Result<(u64, Vec<(String, String)>), NexusError> = async {
+            let mut affected_pairs = Vec::new();
+            let mut rows = tx
+                .query(
+                    "SELECT agent_id, harness FROM account_bindings WHERE provider_id = ?1 \
+                     ORDER BY agent_id, harness",
+                    params![provider_id.clone()],
+                )
+                .await?;
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                affected_pairs.push((get_text(&row, 0)?, get_text(&row, 1)?));
+            }
+            drop(rows);
+
+            let affected = tx
+                .execute(
+                    "DELETE FROM account_bindings WHERE provider_id = ?1",
+                    params![provider_id],
+                )
+                .await?;
+            Ok((affected, affected_pairs))
+        }
+        .await;
+        match result {
+            Ok(out) => {
+                tx.commit().await?;
+                Ok(out)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
     }
 
     /// Fetch account bindings for `agent_id` (optionally filtered to one harness).
