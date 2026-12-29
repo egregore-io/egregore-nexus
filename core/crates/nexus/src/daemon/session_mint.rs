@@ -433,7 +433,7 @@ pub struct SessionMintService {
     operator_key: OperatorSessionKey,
     key_dir: Option<PathBuf>,
     home_hash: Option<String>,
-    secret_backend: Option<Box<dyn SecretBackend>>,
+    secret_backend: Option<Arc<dyn SecretBackend>>,
     storage_status: RwLock<SigningKeyStorage>,
     owner_key_state: RwLock<OwnerKeyState>,
     owner_seed: RwLock<OwnerSeedCache>,
@@ -492,7 +492,7 @@ impl SessionMintService {
             operator_key: OperatorSessionKey::generate(),
             key_dir: Some(key_dir),
             home_hash: Some(home_hash),
-            secret_backend: Some(backend),
+            secret_backend: Some(Arc::from(backend)),
             storage_status: RwLock::new(SigningKeyStorage::OsKeyring),
             owner_key_state: RwLock::new(OwnerKeyState::NoKey),
             owner_seed: RwLock::new(OwnerSeedCache {
@@ -667,11 +667,14 @@ impl SessionMintService {
         store: &Store,
         has_graphical_session: bool,
     ) -> Result<OwnerKeyState, NexusError> {
-        let Some(backend) = &self.secret_backend else {
+        let Some(backend) = self.secret_backend.clone() else {
             let st = self.owner_key_state();
             return Ok(st);
         };
-        let lock_state = backend.probe_lock_state();
+        let lock_backend = backend.clone();
+        let lock_state = tokio::task::spawn_blocking(move || lock_backend.probe_lock_state())
+            .await
+            .map_err(|err| NexusError::Internal(format!("keyring lock probe failed: {err}")))?;
         let repo = SessionMints::new(store);
         let recorded = repo.get_owner_state().await?;
         let env_override = std::env::var("NEXUS_OWNER_KEY_STORAGE").ok();
@@ -695,7 +698,14 @@ impl SessionMintService {
             }
             OwnerStorageDecision::Keyring => {
                 let account = format!("{}/owner-mint-key", self.home_hash.as_deref().unwrap_or("default"));
-                let existing_secret = match backend.get(SERVICE, &account) {
+                let get_backend = backend.clone();
+                let get_account = account.clone();
+                let existing_secret = match tokio::task::spawn_blocking(move || {
+                    get_backend.get(SERVICE, &get_account)
+                })
+                .await
+                .map_err(|err| NexusError::Internal(format!("owner key read task failed: {err}")))?
+                {
                     Ok(v) => v,
                     Err(SecretStoreError::Unavailable(reason)) => {
                         let st = OwnerKeyState::Locked { reason };
@@ -751,12 +761,32 @@ impl SessionMintService {
                         let mut seed = [0u8; 32];
                         fill_csprng_bytes(&mut seed);
                         let mut hex = hex_lower(&seed);
-                        backend
-                            .set(SERVICE, &account, &hex)
-                            .map_err(|e| NexusError::Store(format!("owner key write failed: {e}")))?;
-                        let back = backend
-                            .get(SERVICE, &account)
-                            .map_err(|e| NexusError::Store(format!("owner key verify failed: {e}")))?;
+                        let set_backend = backend.clone();
+                        let set_account = account.clone();
+                        let mut set_secret = hex.clone();
+                        let back = tokio::task::spawn_blocking(move || {
+                            let res = set_backend
+                                .set(SERVICE, &set_account, &set_secret)
+                                .map_err(|e| format!("owner key write failed: {e}"))
+                                .and_then(|()| {
+                                    set_backend
+                                        .get(SERVICE, &set_account)
+                                        .map_err(|e| format!("owner key verify failed: {e}"))
+                                });
+                            unsafe { set_secret.as_bytes_mut().fill(0); }
+                            res
+                        })
+                        .await
+                        .map_err(|err| {
+                            unsafe { hex.as_bytes_mut().fill(0); }
+                            seed.fill(0);
+                            NexusError::Internal(format!("owner key write task failed: {err}"))
+                        })?
+                        .map_err(|msg| {
+                            unsafe { hex.as_bytes_mut().fill(0); }
+                            seed.fill(0);
+                            NexusError::Store(msg)
+                        })?;
                         let matched = matches!(
                             back,
                             Some(ref v) if constant_time_eq(v.trim().as_bytes(), hex.as_bytes())

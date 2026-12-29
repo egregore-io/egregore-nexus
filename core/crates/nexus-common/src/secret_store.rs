@@ -59,6 +59,26 @@ fn map_keyring_error(error: keyring::Error) -> SecretStoreError {
     }
 }
 
+/// Execute a blocking OS secret-store operation on a dedicated scoped OS thread with no active
+/// Tokio runtime so `keyring`'s `async-secret-service` backend (`zbus::block_on`) can never panic
+/// with "Cannot start a runtime from within a runtime", and without copying secrets to the heap.
+fn run_off_runtime<'a, T: Send + 'a>(
+    op: &'static str,
+    f: impl FnOnce() -> T + Send + 'a,
+) -> Result<T, SecretStoreError> {
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("nexus-keyring".into())
+            .spawn_scoped(scope, f)
+            .map_err(|err| {
+                SecretStoreError::Unavailable(format!("spawn keyring thread for {op}: {err}"))
+            })?;
+        handle.join().map_err(|_| {
+            SecretStoreError::Unavailable(format!("keyring thread panicked during {op}"))
+        })
+    })
+}
+
 impl SecretBackend for OsBackend {
     fn probe_lock_state(&self) -> KeyringLockState {
         #[cfg(target_os = "linux")]
@@ -68,41 +88,48 @@ impl SecretBackend for OsBackend {
                     reason: "no D-Bus session bus".into(),
                 };
             }
-            match std::process::Command::new("busctl")
-                .args([
-                    "--user",
-                    "get-property",
-                    "org.freedesktop.secrets",
-                    "/org/freedesktop/secrets/aliases/default",
-                    "org.freedesktop.Secret.Collection",
-                    "Locked",
-                ])
-                .output()
-            {
-                Ok(out) if out.status.success() => {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    if text.trim() == "b true" {
-                        KeyringLockState::Locked {
-                            reason: "login keyring is locked".into(),
-                        }
-                    } else if text.trim() == "b false" {
-                        KeyringLockState::Unlocked
-                    } else {
-                        KeyringLockState::Locked {
-                            reason: format!("unexpected keyring state: {}", text.trim()),
-                        }
-                    }
-                }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    KeyringLockState::Unavailable {
-                        reason: if err.is_empty() {
-                            "secret service unavailable".into()
+            match run_off_runtime("probe_lock_state", || {
+                match std::process::Command::new("busctl")
+                    .args([
+                        "--user",
+                        "get-property",
+                        "org.freedesktop.secrets",
+                        "/org/freedesktop/secrets/aliases/default",
+                        "org.freedesktop.Secret.Collection",
+                        "Locked",
+                    ])
+                    .output()
+                {
+                    Ok(out) if out.status.success() => {
+                        let text = String::from_utf8_lossy(&out.stdout);
+                        if text.trim() == "b true" {
+                            KeyringLockState::Locked {
+                                reason: "login keyring is locked".into(),
+                            }
+                        } else if text.trim() == "b false" {
+                            KeyringLockState::Unlocked
                         } else {
-                            err
-                        },
+                            KeyringLockState::Locked {
+                                reason: format!("unexpected keyring state: {}", text.trim()),
+                            }
+                        }
                     }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        KeyringLockState::Unavailable {
+                            reason: if err.is_empty() {
+                                "secret service unavailable".into()
+                            } else {
+                                err
+                            },
+                        }
+                    }
+                    Err(err) => KeyringLockState::Unavailable {
+                        reason: err.to_string(),
+                    },
                 }
+            }) {
+                Ok(state) => state,
                 Err(err) => KeyringLockState::Unavailable {
                     reason: err.to_string(),
                 },
@@ -115,26 +142,32 @@ impl SecretBackend for OsBackend {
     }
 
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, SecretStoreError> {
-        let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(map_keyring_error(error)),
-        }
+        run_off_runtime("get", || {
+            let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
+            match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(map_keyring_error(error)),
+            }
+        })?
     }
 
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretStoreError> {
-        keyring::Entry::new(service, account)
-            .and_then(|entry| entry.set_password(secret))
-            .map_err(map_keyring_error)
+        run_off_runtime("set", || {
+            keyring::Entry::new(service, account)
+                .and_then(|entry| entry.set_password(secret))
+                .map_err(map_keyring_error)
+        })?
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), SecretStoreError> {
-        let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(map_keyring_error(error)),
-        }
+        run_off_runtime("delete", || {
+            let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(error) => Err(map_keyring_error(error)),
+            }
+        })?
     }
 }
 
