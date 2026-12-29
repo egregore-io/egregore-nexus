@@ -897,7 +897,7 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         )
         .await
         .unwrap();
-    let fail_clear_conn = state.store.conn.clone();
+    let fail_clear_conn = daemon.identity().conn.clone();
     fail_clear_conn
         .execute_batch(
             "CREATE TRIGGER fail_ephm_clear BEFORE DELETE ON ephm_cache \
