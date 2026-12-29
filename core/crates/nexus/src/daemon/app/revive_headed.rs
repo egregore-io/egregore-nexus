@@ -1434,13 +1434,7 @@ impl AppState {
                 let prep = agent
                     .prepare_adapter(&fresh_kind)
                     .map_err(PlanRejection::Ineligible)?;
-                let empty = expected_key.is_none()
-                    && self
-                        .unstarted_conversation(&fresh_row)
-                        .await
-                        .map_err(|error| PlanRejection::Ineligible(error.to_contract_error()))?;
-                let native_root = if empty { None } else { native_root };
-                if !empty && authority != EnsureAuthority::AutomaticWake && native_root.is_none() {
+                if authority != EnsureAuthority::AutomaticWake && native_root.is_none() {
                     return Err(PlanRejection::MissingNativeSessionId(pty_err(
                         "explicit ACP resume requires a stored native conversation; refusing session/new",
                     )));
@@ -1455,15 +1449,14 @@ impl AppState {
                 } else {
                     None
                 };
-                let codex_state =
-                    if fresh_kind.as_str() == "codex" && (native_root.is_some() || empty) {
-                        nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
-                            .find_by_runtime_id(&fresh_row.session_id)
-                            .await
-                            .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
-                    } else {
-                        None
-                    };
+                let codex_state = if fresh_kind.as_str() == "codex" && native_root.is_some() {
+                    nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                        .find_by_runtime_id(&fresh_row.session_id)
+                        .await
+                        .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                } else {
+                    None
+                };
                 let codex_rollout_homes: Vec<std::path::PathBuf> =
                     if fresh_kind.as_str() == "codex" && native_root.is_some() {
                         let mut homes = Vec::new();
@@ -1498,18 +1491,6 @@ impl AppState {
                         _ => None,
                     }
                 } else {
-                    // The model restore hint is scoped to a specific native root.
-                    // Never discard it or apply it to a newly allocated conversation.
-                    if empty
-                        && (stored.is_none()
-                            || codex_state
-                                .as_ref()
-                                .is_some_and(|sc| sc.explicit_model.is_some()))
-                    {
-                        return Err(PlanRejection::Ineligible(pty_err(
-                            "cannot confirm an empty restart with the saved runtime and model",
-                        )));
-                    }
                     if !rootless_acp_open_allowed(&fresh_row, stored.as_ref(), prep.profile()) {
                         return Err(PlanRejection::Ineligible(pty_err(
                             "rootless ACP open cannot discard native or unconfirmed model history",
@@ -1608,7 +1589,6 @@ impl AppState {
                     expected_key,
                 });
                 let fallback = match authority {
-                    _ if empty => AcpResumeFallback::OpenEmptyConversation,
                     EnsureAuthority::ExplicitOperatorResume
                     | EnsureAuthority::ExplicitOperatorTakeover
                     | EnsureAuthority::ConditionalRecovery(_) => {
@@ -2090,15 +2070,9 @@ impl AppState {
                         }
                     }
                 }
-                let empty_tail = self
-                    .unstarted_headed_tail(row, &kind, requested_key)
-                    .await
-                    .map_err(|error| PlanRejection::Ineligible(error.to_contract_error()))?;
                 // Live-owner adoption and unsupported headed programs retain their existing
                 // decisions. A cold explicit spawn alone requires exact stored native evidence.
-                let explicit_key = if empty_tail.is_none()
-                    && authority != EnsureAuthority::AutomaticWake
-                {
+                let explicit_key = if authority != EnsureAuthority::AutomaticWake {
                     Some(
                         self.explicit_headed_resume_key(row, &kind, cap.as_ref(), requested_key)
                             .await
@@ -2120,9 +2094,7 @@ impl AppState {
                 } else {
                     None
                 };
-                let mut tail = if let Some(tail) = empty_tail {
-                    tail
-                } else if gw.is_some() {
+                let mut tail = if gw.is_some() {
                     Vec::new()
                 } else {
                     self.headed_revive_tail_for_row_with_key(row, &kind, explicit_key.as_deref())

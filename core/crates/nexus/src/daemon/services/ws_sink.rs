@@ -2255,16 +2255,6 @@ impl EventSink for WsSink {
             //    re-enters under the lane mutex. Ordinary accepted prompts with no producer key
             //    and mid-turn steers sharing the active producerTurnId stay inside the same turn.
             if *kind == nexus_contracts::AgentUpdateKind::UserInput {
-                let state = nexus_store::repos::DaemonState::new(store);
-                if state
-                    .awaiting_first_input(&session_id.0)
-                    .await
-                    .unwrap_or(false)
-                {
-                    if let Err(error) = state.set_awaiting_first_input(&session_id.0, false).await {
-                        tracing::warn!(%error, "could not retire empty launch marker");
-                    }
-                }
                 let incoming_cmsg_id =
                     first_non_empty_str(data, &["clientMessageId", "client_message_id"]);
                 let direct_prod_tid =
