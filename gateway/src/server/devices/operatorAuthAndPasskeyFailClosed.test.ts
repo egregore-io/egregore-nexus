@@ -265,6 +265,7 @@ async function startFakeTerminalEndpoint(manifestDir: string, sessionId: string)
 
   const netServer = createNetServer((conn) => {
     openSockets.add(conn);
+    conn.on("error", () => {});
     conn.on("close", () => openSockets.delete(conn));
     let buf = Buffer.alloc(0);
     let authed = false;
