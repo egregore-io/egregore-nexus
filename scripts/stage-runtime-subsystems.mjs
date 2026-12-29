@@ -287,7 +287,7 @@ export function stageRuntimeSubsystems({
   const workerDest = join(root, "share", "recording-worker");
   if (recorderDir) {
     const source = recorderSource(recorderDir, join(repoRoot, "plugins", "official.json"));
-    const recorderSrc = join(source.root, "integrations", "pact-recorder", "src", "nexus_pact_recorder");
+    const recorderSrc = join(source.subdir, "integrations", "pact-recorder", "src", "nexus_pact_recorder");
     const sdkSrc = join(repoRoot, "sdk", "python", "src", "egregore");
     if (!existsSync(recorderSrc) || !existsSync(sdkSrc)) {
       throw new Error("recording-worker needs integrations/pact-recorder in the pinned checkout and sdk/python in Nexus");
