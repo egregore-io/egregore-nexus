@@ -5,15 +5,24 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn protected_env_dirs() -> Vec<PathBuf> {
-    ["HOME", "USERPROFILE", "CARGO_HOME", "RUSTUP_HOME", "NEXUS_HOME"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter_map(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
-        .collect()
+    [
+        "HOME",
+        "USERPROFILE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "NEXUS_HOME",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .filter(|v| !v.is_empty())
+    .map(PathBuf::from)
+    .filter_map(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+    .collect()
 }
 
 fn ensure_not_protected(target: &Path) -> io::Result<()> {
@@ -34,6 +43,25 @@ fn ensure_not_protected(target: &Path) -> io::Result<()> {
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+fn validate_prefix(prefix: &str) -> io::Result<()> {
+    if prefix.is_empty()
+        || prefix == "."
+        || prefix == ".."
+        || prefix.contains('/')
+        || prefix.contains('\\')
+        || prefix.contains('\0')
+        || !prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid temp dir prefix: {prefix:?}"),
+        ));
     }
     Ok(())
 }
@@ -69,37 +97,120 @@ pub fn remove_dir_all_within(allowed_root: &Path, target: &Path) -> io::Result<(
     std::fs::remove_dir_all(&canon_target)
 }
 
-/// A unique temporary directory owned by one test, verified to live strictly inside
-/// `std::env::temp_dir()` before recursive removal on drop.
+/// A unique temporary directory created exclusively by one test directly inside
+/// `std::env::temp_dir()`, verified before recursive removal on drop.
 #[allow(dead_code)]
-pub struct OwnedTempDir(PathBuf);
+pub struct OwnedTempDir {
+    root: PathBuf,
+    path: PathBuf,
+}
 
 #[allow(dead_code)]
 impl OwnedTempDir {
     pub fn new(prefix: &str) -> io::Result<Self> {
-        let base = std::env::temp_dir();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = base.join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
+        validate_prefix(prefix)?;
+        let root = std::fs::canonicalize(std::env::temp_dir())?;
+        for _ in 0..64 {
+            let seq = NEXT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let candidate = root.join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        root,
+                        path: candidate,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("could not create unique temp dir for prefix {prefix:?}"),
+        ))
     }
 
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 }
 
 impl Drop for OwnedTempDir {
     fn drop(&mut self) {
-        let temp_root = std::env::temp_dir();
-        if let Err(err) = remove_dir_all_within(&temp_root, &self.0) {
+        if let Err(err) = remove_dir_all_within(&self.root, &self.path) {
             eprintln!(
                 "safe_cleanup: refusing to remove temp dir {}: {err}",
-                self.0.display()
+                self.path.display()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_path_like_prefixes() {
+        for bad in ["", ".", "..", "../escape", "a/b", r"a\b", "bad\0name", "a b"] {
+            assert!(
+                OwnedTempDir::new(bad).is_err(),
+                "prefix {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_temp_dir_creates_exclusively_and_cleans_only_itself() {
+        let dir = OwnedTempDir::new("safe-cleanup-test").expect("create owned temp dir");
+        let path = dir.path().to_path_buf();
+        let temp_root = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert!(path.is_dir());
+        assert!(path.starts_with(&temp_root));
+        assert_ne!(path, temp_root);
+        std::fs::write(path.join("marker.txt"), "ok").unwrap();
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn remove_dir_all_within_refuses_outside_root_and_root_itself() {
+        let root = OwnedTempDir::new("safe-cleanup-root").unwrap();
+        let outside = OwnedTempDir::new("safe-cleanup-outside").unwrap();
+        let child = root.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+
+        assert!(remove_dir_all_within(root.path(), root.path()).is_err());
+        assert!(remove_dir_all_within(root.path(), outside.path()).is_err());
+        assert!(outside.path().is_dir());
+
+        remove_dir_all_within(root.path(), &child).expect("remove child inside root");
+        assert!(!child.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_dir_all_within_refuses_symlink_target() {
+        let root = OwnedTempDir::new("safe-cleanup-symroot").unwrap();
+        let victim = OwnedTempDir::new("safe-cleanup-victim").unwrap();
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(victim.path(), &link).unwrap();
+
+        assert!(remove_dir_all_within(root.path(), &link).is_err());
+        assert!(victim.path().is_dir());
+    }
+
+    #[test]
+    fn remove_dir_all_within_refuses_protected_home_or_ancestor() {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let home_path = PathBuf::from(home);
+            if let Some(parent) = home_path.parent() {
+                assert!(remove_dir_all_within(parent, &home_path).is_err());
+            }
         }
     }
 }

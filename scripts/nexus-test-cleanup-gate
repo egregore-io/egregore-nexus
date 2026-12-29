@@ -2,28 +2,32 @@
 """CI gate: prevent unguarded recursive directory deletion in Rust integration tests.
 
 Rules for `core/crates/**/tests/**/*.rs` (excluding `support/safe_cleanup.rs`):
-  1. No raw `remove_dir_all(...)` calls may target `HOME`, `USERPROFILE`, `NEXUS_HOME`,
-     or a `parent` path variable / expression directly.
-  2. Each file's raw `remove_dir_all` count may not exceed its baseline ceiling in
-     `scripts/nexus-test-cleanup-baseline.json`. New test files must use
-     `support::safe_cleanup::{OwnedTempDir, remove_dir_all_within}` or `tempfile::TempDir`
-     (ceiling 0).
+  1. Uses a comment- and string-aware balanced-parenthesis scanner so multiline
+     `remove_dir_all(...)` calls cannot bypass the gate.
+  2. Forbids raw `remove_dir_all(...)` calls whose normalized argument expression
+     references `HOME`, `USERPROFILE`, `NEXUS_HOME`, `parent`, `.parent(`, or `row.`.
+  3. Pins each legacy raw `remove_dir_all(<arg>)` call per file in
+     `scripts/nexus-test-cleanup-baseline.json`. Swapping an argument (for example
+     `&temp_root` -> `&cwd`) or adding any new raw call fails immediately.
+     Counts may only decrease; new cleanup must use `support::safe_cleanup` or
+     `tempfile::TempDir`.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import pathlib
 import re
 import sys
 
-REMOVE_DIR_ALL_RE = re.compile(r"\bremove_dir_all\s*\(([^;\n)]*)\)")
-FORBIDDEN_ARG_RE = re.compile(
-    r"(?:\bHOME\b|\bUSERPROFILE\b|\bNEXUS_HOME\b|\bparent\b|\.parent\s*\()"
-)
 ALLOWED_HELPER_REL = "core/crates/nexus/tests/support/safe_cleanup.rs"
 BASELINE_REL = "scripts/nexus-test-cleanup-baseline.json"
+IDENT_CHAR_RE = re.compile(r"[A-Za-z0-9_]")
+FORBIDDEN_ARG_RE = re.compile(
+    r"(?:\bHOME\b|\bUSERPROFILE\b|\bNEXUS_HOME\b|\bparent\b|\.parent\s*\(|\brow\.)"
+)
 
 
 def iter_test_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
@@ -41,39 +45,146 @@ def iter_test_files(repo_root: pathlib.Path) -> list[pathlib.Path]:
     return files
 
 
-def scan_repo(repo_root: pathlib.Path) -> tuple[dict[str, int], list[str]]:
-    counts: dict[str, int] = {}
+def _skip_rust_trivia(text: str, i: int) -> int:
+    """If text[i:] starts a comment or string literal, return the index past it."""
+    n = len(text)
+    ch = text[i]
+    nxt = text[i + 1] if i + 1 < n else ""
+    if ch == "/" and nxt == "/":
+        nl = text.find("\n", i + 2)
+        return n if nl == -1 else nl + 1
+    if ch == "/" and nxt == "*":
+        depth = 1
+        i += 2
+        while i < n and depth > 0:
+            if i + 1 < n and text[i] == "/" and text[i + 1] == "*":
+                depth += 1
+                i += 2
+            elif i + 1 < n and text[i] == "*" and text[i + 1] == "/":
+                depth -= 1
+                i += 2
+            else:
+                i += 1
+        return i
+    if ch == "r" and (nxt == '"' or nxt == "#"):
+        j = i + 1
+        hashes = 0
+        while j < n and text[j] == "#":
+            hashes += 1
+            j += 1
+        if j < n and text[j] == '"':
+            end_tok = '"' + ("#" * hashes)
+            end = text.find(end_tok, j + 1)
+            return n if end == -1 else end + len(end_tok)
+    if ch == '"':
+        i += 1
+        while i < n:
+            if text[i] == "\\":
+                i += 2
+                continue
+            if text[i] == '"':
+                return i + 1
+            i += 1
+        return n
+    return i
+
+
+def _normalize_arg(raw: str) -> str:
+    collapsed = " ".join(raw.split())
+    return collapsed.rstrip(",").strip()
+
+
+def find_remove_dir_all_calls(text: str) -> list[tuple[int, str]]:
+    """Return (1-based line number, normalized arg) for every remove_dir_all(...) call."""
+    calls: list[tuple[int, str]] = []
+    n = len(text)
+    i = 0
+    line = 1
+    token = "remove_dir_all"
+    tlen = len(token)
+
+    while i < n:
+        skipped = _skip_rust_trivia(text, i)
+        if skipped > i:
+            line += text.count("\n", i, skipped)
+            i = skipped
+            continue
+        if text[i] == "\n":
+            line += 1
+            i += 1
+            continue
+        if text.startswith(token, i):
+            prev_ok = i == 0 or not IDENT_CHAR_RE.match(text[i - 1])
+            after = i + tlen
+            next_ok = after >= n or not IDENT_CHAR_RE.match(text[after])
+            if prev_ok and next_ok:
+                j = after
+                while j < n and text[j].isspace():
+                    j += 1
+                if j < n and text[j] == "(":
+                    call_line = line
+                    start = j + 1
+                    depth = 1
+                    k = start
+                    while k < n and depth > 0:
+                        sk = _skip_rust_trivia(text, k)
+                        if sk > k:
+                            k = sk
+                            continue
+                        if text[k] == "(":
+                            depth += 1
+                        elif text[k] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        k += 1
+                    raw_arg = text[start:k]
+                    calls.append((call_line, _normalize_arg(raw_arg)))
+                    line += text.count("\n", i, min(k + 1, n))
+                    i = min(k + 1, n)
+                    continue
+        i += 1
+    return calls
+
+
+def scan_repo(repo_root: pathlib.Path) -> tuple[dict[str, dict[str, int]], list[str]]:
+    pinned: dict[str, dict[str, int]] = {}
     forbidden: list[str] = []
     for path in iter_test_files(repo_root):
         rel = path.relative_to(repo_root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if stripped.startswith("//"):
-                continue
-            for match in REMOVE_DIR_ALL_RE.finditer(line):
-                arg = match.group(1).strip()
-                counts[rel] = counts.get(rel, 0) + 1
-                if FORBIDDEN_ARG_RE.search(arg):
-                    forbidden.append(f"{rel}:{lineno}: forbidden remove_dir_all target `{arg}`")
-    return dict(sorted(counts.items())), forbidden
+        calls = find_remove_dir_all_calls(text)
+        if not calls:
+            continue
+        counter: collections.Counter[str] = collections.Counter()
+        for lineno, arg in calls:
+            counter[arg] += 1
+            if FORBIDDEN_ARG_RE.search(arg):
+                forbidden.append(f"{rel}:{lineno}: forbidden remove_dir_all target `{arg}`")
+        pinned[rel] = dict(sorted(counter.items()))
+    return dict(sorted(pinned.items())), forbidden
 
 
 def check(repo_root: pathlib.Path, baseline_path: pathlib.Path) -> list[str]:
-    counts, forbidden = scan_repo(repo_root)
+    pinned, forbidden = scan_repo(repo_root)
     violations = list(forbidden)
     if not baseline_path.is_file():
         violations.append(f"missing baseline file: {baseline_path}")
         return violations
     data = json.loads(baseline_path.read_text(encoding="utf-8"))
-    ceilings: dict[str, int] = data.get("files", {})
-    for rel, count in sorted(counts.items()):
-        ceiling = ceilings.get(rel, 0)
-        if count > ceiling:
-            violations.append(
-                f"{rel}: has {count} raw remove_dir_all call(s); ceiling is {ceiling}. "
-                "Use safe_cleanup::OwnedTempDir / remove_dir_all_within or tempfile::TempDir."
-            )
+    baseline_files: dict[str, dict[str, int]] = data.get("files", {})
+    for rel, args in sorted(pinned.items()):
+        allowed_args = baseline_files.get(rel, {})
+        if not isinstance(allowed_args, dict):
+            violations.append(f"{rel}: baseline entry must map argument expressions to counts")
+            continue
+        for arg, count in sorted(args.items()):
+            ceiling = allowed_args.get(arg, 0)
+            if count > ceiling:
+                violations.append(
+                    f"{rel}: remove_dir_all({arg}) appears {count} time(s); ceiling is {ceiling}. "
+                    "Use safe_cleanup::OwnedTempDir / remove_dir_all_within or tempfile::TempDir."
+                )
     return violations
 
 
@@ -84,36 +195,34 @@ def main() -> int:
         type=pathlib.Path,
         default=pathlib.Path(__file__).resolve().parent.parent,
     )
-    parser.add_argument(
-        "--baseline",
-        type=pathlib.Path,
-        default=None,
-    )
+    parser.add_argument("--baseline", type=pathlib.Path, default=None)
     parser.add_argument(
         "--write-baseline",
         action="store_true",
-        help="Write the current raw remove_dir_all counts to the baseline file.",
+        help="Write the current pinned remove_dir_all(arg) counts to the baseline file.",
     )
     args = parser.parse_args()
     repo_root = args.repo.resolve()
     baseline_path = args.baseline.resolve() if args.baseline else (repo_root / BASELINE_REL)
 
     if args.write_baseline:
-        counts, forbidden = scan_repo(repo_root)
+        pinned, forbidden = scan_repo(repo_root)
         if forbidden:
             for item in forbidden:
                 print(f"test-cleanup-gate: {item}", file=sys.stderr)
             return 1
         baseline_path.parent.mkdir(parents=True, exist_ok=True)
+        total = sum(sum(a.values()) for a in pinned.values())
         payload = {
             "description": (
-                "Per-file ceiling for legacy raw remove_dir_all calls in core/crates/**/tests/. "
-                "Counts may only decrease; new cleanup must use safe_cleanup or tempfile::TempDir."
+                "Per-file pinned (argument -> count) ceiling for legacy raw remove_dir_all calls "
+                "in core/crates/**/tests/. Counts may only decrease and arguments may not change; "
+                "new cleanup must use support::safe_cleanup or tempfile::TempDir."
             ),
-            "files": counts,
+            "files": pinned,
         }
         baseline_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        print(f"test-cleanup-gate: wrote {len(counts)} entries ({sum(counts.values())} calls)")
+        print(f"test-cleanup-gate: wrote {len(pinned)} entries ({total} calls)")
         return 0
 
     violations = check(repo_root, baseline_path)

@@ -28,56 +28,71 @@ def main() -> int:
         tests_dir.mkdir(parents=True)
         baseline = repo / "baseline.json"
         baseline.write_text(
-            json.dumps({"files": {"core/crates/demo/tests/existing.rs": 1}}),
+            json.dumps({"files": {"core/crates/demo/tests/existing.rs": {"&temp_root": 1}}}),
             encoding="utf-8",
         )
 
-        # 1. Existing file within ceiling passes.
+        # 1. Existing file with exact pinned argument passes.
         existing = tests_dir / "existing.rs"
-        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n", encoding="utf-8")
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n", encoding="utf-8")
         res = run_gate(repo, baseline)
         assert res.returncode == 0, f"expected pass, got {res.returncode}: {res.stderr}"
 
-        # 2. Increasing count above ceiling fails.
+        # 2. Swapping pinned &temp_root -> &cwd fails even at the same count (1).
+        existing.write_text("fn swap() { let _ = std::fs::remove_dir_all(&cwd); }\n", encoding="utf-8")
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        # 3. row.cwd.as_ref().unwrap().parent().unwrap() fails even inside baselined file.
         existing.write_text(
-            "fn a() { let _ = std::fs::remove_dir_all(&dir); }\n"
-            "fn b() { let _ = std::fs::remove_dir_all(&other); }\n",
+            "fn bad() { let _ = std::fs::remove_dir_all(row.cwd.as_ref().unwrap().parent().unwrap()); }\n",
             encoding="utf-8",
         )
         res = run_gate(repo, baseline)
-        assert res.returncode == 1 and "ceiling is 1" in res.stderr, res.stderr
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
 
-        # 3. Restore existing, add new file with raw remove_dir_all -> fails.
-        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n", encoding="utf-8")
+        # 4. Multiline remove_dir_all(\n &cwd,\n) at ceiling 0 fails.
+        existing.write_text("fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n", encoding="utf-8")
         added = tests_dir / "added.rs"
-        added.write_text("fn bad() { let _ = std::fs::remove_dir_all(&tmp); }\n", encoding="utf-8")
+        added.write_text(
+            "fn bad() {\n    let _ = std::fs::remove_dir_all(\n        &cwd,\n    );\n}\n",
+            encoding="utf-8",
+        )
         res = run_gate(repo, baseline)
-        assert res.returncode == 1 and "ceiling is 0" in res.stderr, res.stderr
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        # 5. Multiline HOME target fails as forbidden.
+        added.write_text(
+            'fn bad() {\n    let _ = std::fs::remove_dir_all(\n        format!("{HOME}/x"),\n    );\n}\n',
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
         added.unlink()
 
-        # 4. Forbidden target (parent / HOME) fails even inside baselined file.
-        existing.write_text("fn bad() { let _ = std::fs::remove_dir_all(parent); }\n", encoding="utf-8")
-        res = run_gate(repo, baseline)
-        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
-
+        # 6. Increasing count of pinned arg above ceiling fails.
         existing.write_text(
-            'fn bad() { let _ = std::fs::remove_dir_all(format!("{HOME}/x")); }\n',
+            "fn a() { let _ = std::fs::remove_dir_all(&temp_root); }\n"
+            "fn b() { let _ = std::fs::remove_dir_all(&temp_root); }\n",
             encoding="utf-8",
         )
         res = run_gate(repo, baseline)
-        assert res.returncode == 1 and "forbidden remove_dir_all target" in res.stderr, res.stderr
+        assert res.returncode == 1 and "appears 2 time(s); ceiling is 1" in res.stderr, res.stderr
 
-        # 5. Commented lines and safe_cleanup.rs helper are allowed.
+        # 7. Comments (//, /* */), string literals, and safe_cleanup.rs helper are allowed.
         helper = repo / "core" / "crates" / "nexus" / "tests" / "support" / "safe_cleanup.rs"
         helper.parent.mkdir(parents=True)
         helper.write_text("pub fn ok() { let _ = std::fs::remove_dir_all(&x); }\n", encoding="utf-8")
         existing.write_text(
             "// std::fs::remove_dir_all(parent)\n"
-            "fn ok() { let _ = std::fs::remove_dir_all(&dir); }\n",
+            "/* std::fs::remove_dir_all(\n   &cwd,\n) */\n"
+            'let s = "remove_dir_all(&cwd)";\n'
+            'let r = r#"remove_dir_all(parent)"#;\n'
+            "fn ok() { let _ = std::fs::remove_dir_all(&temp_root); }\n",
             encoding="utf-8",
         )
         res = run_gate(repo, baseline)
-        assert res.returncode == 0, f"expected pass with helper+comment, got: {res.stderr}"
+        assert res.returncode == 0, f"expected pass with trivia+helper, got: {res.stderr}"
 
     print("test-nexus-test-cleanup-gate: PASS")
     return 0
