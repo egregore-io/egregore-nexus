@@ -6624,6 +6624,7 @@ struct LaunchBarrierExec {
     launch_entered: Notify,
     release_launches: Notify,
     next_session_num: AtomicUsize,
+    entered_prompt: AtomicBool,
     prompt_entered: Notify,
     release_prompt: Notify,
     hold_prompt: bool,
@@ -6636,6 +6637,7 @@ impl LaunchBarrierExec {
             launch_entered: Notify::new(),
             release_launches: Notify::new(),
             next_session_num: AtomicUsize::new(1),
+            entered_prompt: AtomicBool::new(false),
             prompt_entered: Notify::new(),
             release_prompt: Notify::new(),
             hold_prompt,
@@ -6680,6 +6682,7 @@ impl AgentTurnExecutionPort for LaunchBarrierExec {
         _: nexus_contracts::WsEvent,
     ) -> PortResult<()> {
         if self.hold_prompt {
+            self.entered_prompt.store(true, Ordering::SeqCst);
             self.prompt_entered.notify_waiters();
             self.release_prompt.notified().await;
         }
@@ -6871,9 +6874,19 @@ async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
     );
 
     let worker = spawn(state.clone());
-    tokio::time::timeout(Duration::from_secs(2), exec.prompt_entered.notified())
-        .await
-        .expect("admin.spawn must reach initial prompt delivery after registration");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !exec.entered_prompt.load(Ordering::SeqCst) {
+            let notified = exec.prompt_entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if exec.entered_prompt.load(Ordering::SeqCst) {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("admin.spawn must reach initial prompt delivery after registration");
 
     // Delete the agent on WorkerLane::Control while its admin.spawn is still in flight.
     repo.insert_pending(NewCommandIntent {

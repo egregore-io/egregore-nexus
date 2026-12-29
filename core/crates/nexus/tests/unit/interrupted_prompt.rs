@@ -2756,16 +2756,26 @@ impl nexus_pty::TurnAcceptanceObserver for AfterCommitHoldObserver {
                 committed_notify.notify_waiters();
                 let _ = release_rx.await;
             }
+            let mut data = serde_json::json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+                "clientMessageId": self.client_message_id,
+            });
+            data.as_object_mut().unwrap().insert(
+                if delivered {
+                    "_provenBoundary"
+                } else {
+                    "_provenPreWriteSettlement"
+                }
+                .to_string(),
+                serde_json::Value::Bool(true),
+            );
             nexus_contracts::EventSink::emit(
                 &self.ws,
                 WsEvent::AgentUpdate {
                     session_id: self.session.clone(),
                     kind: AgentUpdateKind::TurnEnd,
-                    data: serde_json::json!({
-                        "status": "interrupted",
-                        "reason": "interrupted",
-                        "clientMessageId": self.client_message_id,
-                    }),
+                    data,
                 },
             )
             .await;

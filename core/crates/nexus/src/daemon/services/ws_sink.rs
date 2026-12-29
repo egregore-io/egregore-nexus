@@ -660,6 +660,35 @@ impl TurnLaneRegistry {
                         && active_ref.client_message_id.is_some()
                         && active_ref.client_message_id != incoming_cmsg_id);
                 if !explicitly_matches_active && explicitly_mismatches_active {
+                    // A proven interrupted prompt settlement for another admitted prompt on this
+                    // lane (e.g. multiple interrupted prompts settling out of order while an
+                    // earlier prompt still owns the active slot) must still publish without
+                    // sealing the unrelated active foreground turn.
+                    let is_admitted_cmsg = incoming_cmsg_id.as_deref().is_some_and(|cid| {
+                        active_ref
+                            .accepted_client_message_ids
+                            .iter()
+                            .any(|c| c == cid)
+                    });
+                    if proven_boundary && interrupted && is_admitted_cmsg {
+                        let tid = format!("turn_{}", Uuid::new_v4());
+                        slot.push_sealed(SealedLaneTurn {
+                            turn_id: tid.clone(),
+                            producer_turn_id: incoming_prod_tid.clone(),
+                            client_message_id: incoming_cmsg_id.clone(),
+                            closed_by_stop: true,
+                            piece_count: 1,
+                        });
+                        stamp_turn_fields(
+                            data,
+                            &tid,
+                            1,
+                            Some(1),
+                            incoming_incomplete,
+                            incoming_prod_tid.as_deref(),
+                        );
+                        return TurnAdmission::StandaloneSettlement;
+                    }
                     return TurnAdmission::Drop;
                 }
                 let is_untagged = incoming_tid.is_none()
