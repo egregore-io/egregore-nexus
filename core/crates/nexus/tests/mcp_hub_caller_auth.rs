@@ -189,56 +189,36 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
                 let mut line = String::new();
                 while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
                     let req: Value = serde_json::from_str(line.trim()).unwrap();
-                    let op = req["params"]["op"].as_str().unwrap_or("");
-                    let resp = match op {
+                    let id = req["id"].as_str().unwrap().to_string();
+                    let op = req["method"].as_str().unwrap_or("");
+                    let params = req["params"].clone();
+                    let result = match op {
                         "grants.list" => json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "result": {
-                                "revision": 1,
-                                "defaultPolicy": "allow_local",
-                                "migrationVersion": 1,
-                                "enforceDenyAll": false,
-                                "enforceDenyAllProviders": [],
-                                "updatedAt": 1,
-                                "grants": []
-                            }
+                            "revision": 1,
+                            "defaultPolicy": "allow_local",
+                            "updatedAt": 1,
+                            "grants": []
                         }),
                         "grants.set" => {
-                            if let Some(actor) = req["params"]["payload"]["actor"].as_str() {
+                            if let Some(actor) = params["actor"].as_str() {
                                 actors_inner.lock().unwrap().push(actor.to_string());
                             }
-                            let aid = req["params"]["payload"]["agentId"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string();
-                            let tgt = req["params"]["payload"]["target"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_string();
                             json!({
-                                "jsonrpc": "2.0",
-                                "id": req["id"],
-                                "result": {
-                                    "revision": 2,
-                                    "changed": true,
-                                    "entry": {
-                                        "agentId": aid,
-                                        "target": tgt,
-                                        "effect": "allow",
-                                        "updatedAt": 2,
-                                        "updatedBy": req["params"]["payload"]["actor"],
-                                        "note": null
-                                    }
+                                "revision": 2,
+                                "changed": true,
+                                "entry": {
+                                    "agentId": params["agentId"],
+                                    "target": params["target"],
+                                    "effect": params["effect"],
+                                    "updatedAt": 2,
+                                    "updatedBy": params["actor"],
+                                    "note": params["note"]
                                 }
                             })
                         }
-                        _ => json!({
-                            "jsonrpc": "2.0",
-                            "id": req["id"],
-                            "error": { "code": -32601, "message": "unknown op" }
-                        }),
+                        other => panic!("unexpected hub IPC method {other}"),
                     };
+                    let resp = json!({ "id": id, "ok": true, "result": result });
                     w.write_all(format!("{resp}\n").as_bytes()).await.unwrap();
                     w.flush().await.unwrap();
                     line.clear();
