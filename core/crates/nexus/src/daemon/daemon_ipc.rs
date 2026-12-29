@@ -1518,29 +1518,10 @@ async fn verify_request_process_identity(
 
         let is_raw_local_operator = request.caller.as_ref().is_some_and(is_local_operator);
         if is_raw_local_operator && !is_trusted_forwarder {
-            if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
-                audit.record_gate_event(
-                    policy.enforce_operator_tty,
-                    "operator_tty",
-                    tty_reason,
-                    &method_label,
-                    claimed_name.as_deref(),
-                    claimed_kind,
-                    verified_kind,
-                    basis,
-                    claimed_session_id.as_deref(),
-                    &peer_creds,
-                );
-                if policy.enforce_operator_tty {
-                    return Err((
-                        codes::UNAUTHORIZED,
-                        format!(
-                            "operator authority refused ({tty_reason}): run from an interactive foreground terminal or register as a system identity"
-                        ),
-                    ));
-                }
-            }
-
+            // Resolve verified program/script identity BEFORE applying `operator_tty` refusal so
+            // registered services do not emit false `operator_tty` would-deny warnings or fail
+            // under enforcement once stamped as `Kind::System`.
+            let mut resolved_registered_system_identity = false;
             // T-1225: non-interactive script / systemd service falling through as local-operator.
             if verified_kind == VerifiedSenderKind::System {
                 if let Some((derived_name, script_path)) = derive_script_identity(&peer_creds) {
@@ -1682,6 +1663,9 @@ async fn verify_request_process_identity(
                                     )
                                     .await;
                             }
+                            if manually_registered && !content_changed {
+                                resolved_registered_system_identity = true;
+                            }
                             let reason = if content_changed {
                                 "script_content_changed"
                             } else if manually_registered {
@@ -1735,6 +1719,37 @@ async fn verify_request_process_identity(
                                 );
                             }
                         }
+                    }
+                }
+            }
+
+            // Only bypass `operator_tty` for verified manually registered, untampered services
+            // when either running in report-only soak mode (both switches off) or stamped by
+            // `enforce_script_identity`. Never let an unstamped non-TTY `local-operator` Human
+            // slip through when `enforce_operator_tty` is enabled without `enforce_script_identity`.
+            if !resolved_registered_system_identity
+                || (policy.enforce_operator_tty && !policy.enforce_script_identity)
+            {
+                if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
+                    audit.record_gate_event(
+                        policy.enforce_operator_tty,
+                        "operator_tty",
+                        tty_reason,
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        claimed_session_id.as_deref(),
+                        &peer_creds,
+                    );
+                    if policy.enforce_operator_tty {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "operator authority refused ({tty_reason}): run from an interactive foreground terminal or register as a system identity"
+                            ),
+                        ));
                     }
                 }
             }

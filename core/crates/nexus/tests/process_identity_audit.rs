@@ -1294,3 +1294,129 @@ async fn same_unit_with_different_script_paths_stays_isolated() {
     assert_eq!(combo.len(), 2, "same unit with different script paths must stay separate: {combo:?}");
     assert_ne!(combo[0]["agentId"], combo[1]["agentId"]);
 }
+
+#[tokio::test]
+async fn registered_service_resolves_before_operator_tty_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script_path = tmp.path().join("registered_svc.py");
+    std::fs::write(&script_path, "#!/usr/bin/env python3\nprint('ok')\n").unwrap();
+    let script_canon = std::fs::canonicalize(&script_path).unwrap();
+    let script_sha = nexus::operator_provenance::compute_file_sha256(&script_canon).unwrap();
+
+    let state = test_state().await;
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        801,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(8001),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 801, tpgid: 802 }),
+    );
+    probe.add_proc(
+        802,
+        Some(801),
+        "nexus",
+        vec!["nexus".into(), "admin".into(), "scripts".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-terminal.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(8002),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 802, tpgid: 802 }),
+    );
+    probe.add_proc(
+        803,
+        Some(1),
+        "python3",
+        vec!["python3".into(), script_canon.to_string_lossy().into_owned()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/registered-svc.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(8003),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 803, tpgid: -1 }),
+    );
+
+    let reg = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-reg-svc",
+            local_operator_caller(),
+            "local.system.register",
+            json!({
+                "name": "registered-svc",
+                "systemdUnit": "registered-svc.service",
+                "fingerprint": {
+                    "path": script_canon.to_string_lossy(),
+                    "sha256": script_sha,
+                },
+            }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(802), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(reg.error.is_none(), "register service failed: {reg:?}");
+
+    let svc_peer = PeerProvenance::UnixSocket { pid: Some(803), uid: Some(1000) };
+
+    // 1. Report-only soak (both switches off): registered service produces zero operator_tty events.
+    let soak_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-svc-soak", local_operator_caller(), "whoami", json!({})),
+        &svc_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(soak_resp.error.is_none(), "soak whoami failed: {soak_resp:?}");
+    let snap = state.process_identity_auditor.snapshot(100);
+    assert!(
+        snap.events.iter().all(|e| !(e.gap == "operator_tty" && e.peer.pid == Some(803))),
+        "registered service must not log operator_tty would_deny: {:?}",
+        snap.events
+    );
+
+    // 2. enforce_operator_tty = true alone (without enforce_script_identity): fails closed.
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_operator_tty = true;
+        p.enforce_script_identity = false;
+    }
+    let denied_alone = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-svc-tty-only", local_operator_caller(), "whoami", json!({})),
+        &svc_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(denied_alone.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 3. Both switches on: resolves to registered system identity before operator_tty and succeeds.
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_operator_tty = true;
+        p.enforce_script_identity = true;
+    }
+    let enforced_ok = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-svc-both", local_operator_caller(), "whoami", json!({})),
+        &svc_peer,
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(enforced_ok.error.is_none(), "registered service must pass when both switches are on: {enforced_ok:?}");
+    let who = enforced_ok.result.unwrap();
+    assert_eq!(who["name"], "registered-svc");
+    assert_eq!(who["tier"], "system");
+}
