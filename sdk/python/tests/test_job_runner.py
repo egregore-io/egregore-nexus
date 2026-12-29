@@ -1,0 +1,242 @@
+"""Tests for the shared Python SDK job runner."""
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from egregore.nexus import (
+    DEFAULT_BACKOFF_MS,
+    FileJobStateStore,
+    MemoryJobStateStore,
+    create_job_runner,
+    define_job,
+)
+
+
+class _FakeNotifications:
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.calls: list[dict] = []
+
+    async def send(self, target, body, *, source=None, idempotency_key=None):
+        payload = {"target": target, "body": body, "source": source, "idempotencyKey": idempotency_key}
+        self.calls.append(payload)
+        return await self._handler(payload)
+
+
+class _FakeClient:
+    def __init__(self, handler) -> None:
+        self.notifications = _FakeNotifications(handler)
+
+
+class _NexusError(Exception):
+    def __init__(self, remote_message: str) -> None:
+        super().__init__("wrapper")
+        self.remote_message = remote_message
+
+
+class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_single_catchup_after_sleep_and_quiet_skip(self) -> None:
+        now = 1_000_000
+        runs = 0
+        sent = []
+
+        async def _send(p):
+            sent.append(p)
+            return {"messageId": f"m_{len(sent)}"}
+
+        runner = create_job_runner(
+            client=_FakeClient(_send),
+            state_store=MemoryJobStateStore(),
+            clock=lambda: now,
+        )
+
+        async def _quiet(ctx):
+            nonlocal runs
+            runs += 1
+            return {"skip": True}
+
+        runner.register(define_job(id="quiet-watch", interval_ms=60_000, owner={"kind": "name", "name": "pm"}, run=_quiet))
+        await runner.tick()  # schedules initial slot without running
+        self.assertEqual(runs, 0)
+
+        # Simulate 3 hours of sleep -> collapses to ONE catch-up run, zero messages sent.
+        now += 3 * 3_600_000
+        await runner.tick()
+        self.assertEqual(runs, 1)
+        self.assertEqual(sent, [])
+        self.assertEqual(runner.statuses()[0]["state"], "skipped")
+
+    async def test_retries_with_backoff_same_key_then_alerts_owner_once_verbatim(self) -> None:
+        now = 10_000
+        fail = True
+
+        async def _send(p):
+            if p["body"].startswith("Job '"):
+                return {"messageId": "m_owner"}
+            if fail:
+                raise _NexusError("not found: agent id a_s_dead")
+            return {"messageId": "m_ok"}
+
+        client = _FakeClient(_send)
+        runner = create_job_runner(client=client, state_store=MemoryJobStateStore(), clock=lambda: now)
+
+        async def _produce(_ctx):
+            return {"target": {"kind": "name", "name": "pm"}, "body": "Summary ready"}
+
+        runner.register(define_job(id="pm-watch", interval_ms=60_000, owner={"kind": "name", "name": "owner"}, run=_produce))
+        await runner.tick()
+        now += 60_000
+
+        # Attempt 1 fails -> backoff 30s, keeps same idempotencyKey.
+        await runner.tick()
+        st = runner.statuses()[0]
+        self.assertEqual(st["state"], "retrying")
+        self.assertEqual(st["consecutiveFailures"], 1)
+        self.assertEqual(st["lastError"], "not found: agent id a_s_dead")
+        key1 = client.notifications.calls[0]["idempotencyKey"]
+
+        # Too early -> does not retry yet.
+        now += 10_000
+        await runner.tick()
+        self.assertEqual(len(client.notifications.calls), 1)
+
+        # Attempt 2 at +30s -> backoff 120s, exact same idempotencyKey.
+        now += 20_000
+        await runner.tick()
+        self.assertEqual(runner.statuses()[0]["consecutiveFailures"], 2)
+        self.assertEqual(client.notifications.calls[1]["idempotencyKey"], key1)
+
+        # Attempt 3 at +120s -> fails permanently, alerts owner ONCE with verbatim error text.
+        now += DEFAULT_BACKOFF_MS[1]
+        await runner.tick()
+        st = runner.statuses()[0]
+        self.assertEqual(st["state"], "failed")
+        self.assertTrue(st["ownerNotified"])
+        self.assertEqual(client.notifications.calls[2]["idempotencyKey"], key1)
+        owner_alerts = [c for c in client.notifications.calls if c["target"] == {"kind": "name", "name": "owner"}]
+        self.assertEqual(len(owner_alerts), 1)
+        self.assertIn("not found: agent id a_s_dead", owner_alerts[0]["body"])
+
+        # Further ticks stay quiet and do not re-alert owner.
+        now += 600_000
+        await runner.tick()
+        self.assertEqual(len(client.notifications.calls), 4)
+
+    async def test_restart_replays_pending_body_and_never_doubles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "runner-state.json"
+            now = 50_000
+            fail_send = True
+            sent = []
+
+            async def _send(p):
+                sent.append(p)
+                if fail_send:
+                    raise _NexusError("gateway offline")
+                return {"messageId": f"m_{len(sent)}"}
+
+            produced = ["Report A"]
+
+            async def _produce(_ctx):
+                return {"body": produced[0]}
+
+            first_runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            first_runner.register(define_job(id="summary", interval_ms=60_000, owner={"kind": "name", "name": "pm"}, run=_produce))
+            await first_runner.tick()
+            now += 60_000
+            await first_runner.tick()
+            self.assertEqual(sent[0]["body"], "Report A")
+            first_key = sent[0]["idempotencyKey"]
+
+            # Restart with updated snapshot; retry MUST replay exact "Report A" with same key.
+            produced[0] = "Report B"
+            fail_send = False
+            now += DEFAULT_BACKOFF_MS[0]
+            restarted_runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            restarted_runner.register(define_job(id="summary", interval_ms=60_000, owner={"kind": "name", "name": "pm"}, run=_produce))
+            await restarted_runner.tick()
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1]["body"], "Report A")
+            self.assertEqual(sent[1]["idempotencyKey"], first_key)
+            self.assertEqual(restarted_runner.statuses()[0]["state"], "ok")
+
+            # Next slot sends Report B under a brand-new key.
+            now += 60_000
+            await restarted_runner.tick()
+            self.assertEqual(len(sent), 3)
+            self.assertEqual(sent[2]["body"], "Report B")
+            self.assertNotEqual(sent[2]["idempotencyKey"], first_key)
+
+    async def test_muted_ack_recorded_without_retry_or_false_ok(self) -> None:
+        now = 100_000
+        calls = 0
+
+        async def _send(_p):
+            nonlocal calls
+            calls += 1
+            return {}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+        runner.register(define_job(id="muted-job", interval_ms=60_000, owner={"kind": "name", "name": "pm"}, run=lambda _c: asyncio.sleep(0, result={"body": "hi"})))
+        await runner.tick()
+        now += 60_000
+        await runner.tick()
+        st = runner.statuses()[0]
+        self.assertEqual(calls, 1)
+        self.assertEqual(st["state"], "suppressed")
+        self.assertEqual(st["suppressedCount"], 1)
+        self.assertEqual(st["consecutiveFailures"], 0)
+
+    async def test_one_shot_task_failure_surfaces_alongside_pending_and_handler_stop_is_safe(self) -> None:
+        now = 1_000
+        alerts = []
+
+        async def _send(p):
+            alerts.append(p)
+            return {"messageId": f"m_{len(alerts)}"}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+
+        async def _run_task(ctx):
+            if ctx.task and ctx.task["taskId"] == "bad":
+                raise _NexusError("boom")
+            ctx.request_stop()
+            return None
+
+        runner.register(define_job(id="revive", owner={"kind": "name", "name": "owner"}, run=_run_task, backoff_ms=(10, 10, 10)))
+        await runner.schedule_task("revive", "bad", due_at_ms=1_000)
+        await runner.schedule_task("revive", "good", due_at_ms=5_000)
+
+        for _ in range(3):
+            await runner.tick()
+            now += 20
+
+        st = runner.statuses()[0]
+        self.assertEqual(st["state"], "failed")
+        self.assertEqual(st["pendingTasks"], 1)
+        self.assertEqual(len(st["failedTasks"]), 1)
+        self.assertEqual(st["failedTasks"][0]["lastError"], "boom")
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("boom", alerts[0]["body"])
+
+        # Background start/stop with request_stop() inside handler completes without deadlock.
+        now = 5_000
+        runner.start()
+        await asyncio.sleep(0.05)
+        await runner.stop()
+        self.assertEqual(runner.statuses()[0]["pendingTasks"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
