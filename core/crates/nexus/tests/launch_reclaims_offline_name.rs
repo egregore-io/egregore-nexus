@@ -1229,6 +1229,46 @@ async fn claude_resume_replaces_same_identity_acp_owner_with_headed_runtime() {
 
 #[tokio::test]
 async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
+    const ISOLATED_ENV: &str = "NEXUS_TEST_FALLBACK_CWD_ISOLATED";
+    if std::env::var_os(ISOLATED_ENV).is_none() {
+        let temp_root = temp_dir("fallback-cwd-home");
+        let fake_home = temp_root.join("home");
+        let fake_nexus_home = temp_root.join("nexus-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&fake_nexus_home).unwrap();
+
+        let exe = std::env::current_exe().expect("current test executable");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace",
+                "--nocapture",
+            ])
+            .env(ISOLATED_ENV, &temp_root)
+            .env("HOME", &fake_home)
+            .env("USERPROFILE", &fake_home)
+            .env("NEXUS_HOME", &fake_nexus_home)
+            .output()
+            .expect("spawn isolated fallback cwd test");
+
+        // Clean up only the temp directory created by this test, after child exits.
+        std::fs::remove_dir_all(&temp_root).unwrap();
+        assert!(
+            output.status.success(),
+            "isolated fallback cwd test failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let temp_root = PathBuf::from(std::env::var_os(ISOLATED_ENV).unwrap());
+    let fake_home = temp_root.join("home");
+    let fake_nexus_home = temp_root.join("nexus-home");
+    let expected_home = std::fs::canonicalize(&fake_home).unwrap();
+    let canon_nexus_home = std::fs::canonicalize(&fake_nexus_home).unwrap();
+
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store.clone(), &Config::default());
@@ -1264,7 +1304,6 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         .await
         .unwrap()
         .expect("launched Claude row is persisted");
-    let agent_id = row.agent_id.clone().expect("stable agent id is persisted");
     let cwd = row.cwd.clone().expect("launch cwd is persisted");
     let runtime = AgentRuntimes::new(&store)
         .find_by_runtime_id(&response.session_id.0)
@@ -1272,27 +1311,24 @@ async fn daemon_launch_without_cwd_uses_stable_agent_id_fallback_workspace() {
         .unwrap()
         .expect("stable runtime row is persisted");
 
-    state.teardown_harness(name, PROJECT).await;
-    let _ = std::fs::remove_dir_all(&cwd);
-    if let Ok(home) = std::env::var("HOME") {
-        let _ = std::fs::remove_dir_all(format!("{home}/.nexus/agents/{name}"));
-    }
-
-    // Claude launches get a per-SESSION private folder under the durable
-    // agent id (transcript-slug isolation; daemon::harness_launch policy).
-    let expected_suffix = format!(
-        ".nexus/agents/{agent_id}/sessions/{}",
-        response.session_id.0
+    // Assert before teardown/cleanup, and never remove a path returned by product code.
+    let cwd_path = std::fs::canonicalize(&cwd).expect("resolved fallback cwd exists");
+    assert_eq!(
+        cwd_path, expected_home,
+        "omitted cwd must fall back to neutral non-Nexus HOME directory; cwd={cwd}"
     );
     assert!(
-        cwd.ends_with(&expected_suffix),
-        "claude fallback cwd should be the per-session folder under the durable agent id; cwd={cwd} agent_id={agent_id}"
+        !cwd_path.starts_with(&canon_nexus_home),
+        "omitted cwd fallback must stay outside NEXUS_HOME; cwd={cwd} nexus_home={}",
+        canon_nexus_home.display()
     );
     assert_eq!(
         runtime.cwd.as_deref(),
         Some(cwd.as_str()),
         "runtime cwd should match the launch cwd"
     );
+
+    state.teardown_harness(name, PROJECT).await;
 }
 
 #[tokio::test]
@@ -2103,10 +2139,21 @@ async fn flag_resume_launch_for_dead_headed_hermes_does_not_revive_in_place() {
 
 fn cleanup_archive(path: &str) {
     let path = PathBuf::from(path);
-    let _ = std::fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::remove_dir_all(parent);
+    if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+        return;
     }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("archives"))
+        || parent.file_name().and_then(|n| n.to_str()) == Some("archives")
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(parent);
 }
 
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
