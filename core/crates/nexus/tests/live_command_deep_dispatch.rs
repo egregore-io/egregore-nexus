@@ -1143,6 +1143,18 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
     )
     .await;
 
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "owner.profile.update",
+        json!({ "email": "owner@example.com", "shareEmailWithPeers": false }),
+    )
+    .await;
+
     // 31-33. Agent lifecycle before installing accounts plugin: agent.stop, agent.resume, agent.restart
     call_signed_live_command(
         &sock,
