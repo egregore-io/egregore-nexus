@@ -463,6 +463,108 @@ class CheckPrHygieneTests(unittest.TestCase):
             self.assertNotIn(slug_lower, combined)
             self.assertNotIn(ref_large, combined)
 
+    def test_pre_push_hook_excludes_existing_remote_commits_on_rebased_force_push(self) -> None:
+        hook_src = SCRIPT_PATH.parent.parent / ".githooks" / "pre-push"
+        if not hook_src.is_file():
+            self.skipTest("pre-push hook not present")
+
+        legacy_ref = "T" + "-2277"
+        new_bad_ref = "T" + "-9876"
+        bad_slug = "t" + "1940"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bare = root / "remote.git"
+            local = root / "local"
+            fake_home = root / "home"
+            bl_dir = fake_home / ".config" / "egregore"
+            bl_dir.mkdir(parents=True)
+            bl_file = bl_dir / "hygiene-blocklist.txt"
+            bl_file.write_text("# test blocklist\nword:forbiddenword\n", encoding="utf-8")
+            os.chmod(bl_file, 0o600)
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            _git(root, "clone", str(bare), str(local))
+            _git(local, "checkout", "-B", "main")
+
+            # Install checker + pre-push hook inside the temp repo.
+            (local / "scripts").mkdir(parents=True, exist_ok=True)
+            (local / "scripts" / "check-pr-hygiene.py").write_text(
+                SCRIPT_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            (local / ".githooks").mkdir(parents=True, exist_ok=True)
+            hook_dst = local / ".githooks" / "pre-push"
+            hook_dst.write_text(hook_src.read_text(encoding="utf-8"), encoding="utf-8")
+            os.chmod(hook_dst, 0o755)
+            _git(local, "add", "scripts/check-pr-hygiene.py", ".githooks/pre-push")
+            _git(local, "commit", "-m", "chore: initial hygiene setup")
+            _git(local, "push", "-u", "origin", "main")
+
+            # Create and push feature branch from initial main.
+            _git(local, "checkout", "-b", "feat/rebased-demo")
+            (local / "feature.txt").write_text("clean v1\n", encoding="utf-8")
+            _git(local, "add", "feature.txt")
+            _git(local, "commit", "-m", "feat: add clean feature")
+            old_remote_sha = _git(local, "rev-parse", "HEAD")
+            _git(local, "push", "-u", "origin", "feat/rebased-demo")
+
+            # Advance origin/main with a pre-existing legacy commit containing a tracker ref.
+            _git(local, "checkout", "main")
+            (local / "legacy.txt").write_text("legacy\n", encoding="utf-8")
+            _git(local, "add", "legacy.txt")
+            _git(local, "commit", "-m", f"feat: legacy merge ({legacy_ref})")
+            _git(local, "push", "origin", "main")
+            _git(local, "fetch", "origin")
+
+            # Rebase feature branch onto updated origin/main (crossing the legacy main commit).
+            _git(local, "checkout", "feat/rebased-demo")
+            _git(local, "rebase", "origin/main")
+            rebased_sha = _git(local, "rev-parse", "HEAD")
+
+            hook_env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_home / ".config"),
+            }
+
+            # 1) Force-pushing the clean rebased branch must PASS (legacy origin/main commit excluded).
+            res_ok = subprocess.run(
+                [str(hook_dst), "origin", str(bare)],
+                cwd=str(local),
+                env=hook_env,
+                input=f"refs/heads/feat/rebased-demo {rebased_sha} refs/heads/feat/rebased-demo {old_remote_sha}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+
+            # 2) Pushing the clean rebased commit under a forbidden branch name must FAIL.
+            res_bad_branch = subprocess.run(
+                [str(hook_dst), "origin", str(bare)],
+                cwd=str(local),
+                env=hook_env,
+                input=f"refs/heads/feat/rebased-demo {rebased_sha} refs/heads/fix/{bad_slug}-bad {old_remote_sha}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_bad_branch.returncode, 1, msg=res_bad_branch.stdout + res_bad_branch.stderr)
+
+            # 3) Adding a new commit with a forbidden tracker ref on top of the rebased branch must FAIL.
+            (local / "feature.txt").write_text(f"clean v2 {new_bad_ref}\n", encoding="utf-8")
+            _git(local, "add", "feature.txt")
+            _git(local, "commit", "-m", "feat: add second commit")
+            bad_sha = _git(local, "rev-parse", "HEAD")
+            res_bad_commit = subprocess.run(
+                [str(hook_dst), "origin", str(bare)],
+                cwd=str(local),
+                env=hook_env,
+                input=f"refs/heads/feat/rebased-demo {bad_sha} refs/heads/feat/rebased-demo {old_remote_sha}\n",
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_bad_commit.returncode, 1, msg=res_bad_commit.stdout + res_bad_commit.stderr)
+            self.assertNotIn(new_bad_ref, res_bad_commit.stdout + res_bad_commit.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
