@@ -1069,3 +1069,85 @@ async fn queue_model_switch_is_advertised_and_routed_on_headed_acp_port() {
     assert_eq!(calls[0].1["sessionId"], serde_json::json!("s_model_acp"));
     let _ = attachment.close().await;
 }
+
+#[tokio::test]
+async fn internal_headed_dispatch_ignores_display_frame_bursts_past_max_frames() {
+    let pty = PtyTransport::default();
+    let session = SessionId("s_internal_burst".into());
+    let harness = Arc::new(FakeModelSwitchAcpHarness {
+        calls: Mutex::new(Vec::new()),
+    });
+    pty.bind(session.clone(), harness);
+
+    let updates = GatewayStreamPublisher::new(256);
+    let routed = Arc::new(
+        RoutedAcpSessionPort::new(pty, Arc::new(NeverHeadlessAcp), |_| false)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates.clone()))
+            .with_internal_headed_dispatch(),
+    );
+    let caller = Caller {
+        agent_id: None,
+        session: session.clone(),
+        name: "lens".into(),
+        project: String::new(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: Some("operator".into()),
+        principal_id: None,
+    };
+    let target = AcpSessionTarget {
+        agent_id: AgentId("a_internal_burst".into()),
+        runtime_id: session.clone(),
+        session_id: session.clone(),
+        conversation_id: Some("primary".into()),
+    };
+    let mut attachment = routed.attach_acp(&caller, &target).await.unwrap();
+
+    // Publish more display frames than MAX_FRAMES (64) without draining recv().
+    for i in 1..=100 {
+        updates.publish_agent_update(
+            &session,
+            i,
+            nexus_contracts::AgentUpdateKind::Text,
+            serde_json::json!({ "text": format!("chunk-{i}") }),
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let req = nexus_contracts::acp::AcpMessage::parse(
+        1,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "m_after_burst",
+            "method": nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
+            "params": {
+                "sessionId": "primary",
+                "modelId": "opus",
+                "effort": "high"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    attachment.sender().send(req).await.unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let msg = attachment
+                .recv()
+                .await
+                .expect("display burst must not trip StreamGap")
+                .expect("response frame");
+            let val = msg.message().value();
+            if val.get("id").and_then(serde_json::Value::as_str) == Some("m_after_burst") {
+                break val.clone();
+            }
+        }
+    })
+    .await
+    .expect("response after display burst");
+    assert_eq!(
+        reply["result"]["modelSwitch"]["requested"]["modelId"],
+        serde_json::json!("opus")
+    );
+    let _ = attachment.close().await;
+}
