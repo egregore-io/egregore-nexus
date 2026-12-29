@@ -6020,7 +6020,9 @@ mod pre_write_settlement_tests {
         }))
         .unwrap();
         let err = apply_owner_profile_update(&store, fail_params, 400, |_| {
-            Err(NexusError::Io("simulated write_name failure".into()))
+            Err(nexus_common::NexusError::Io(
+                "simulated write_name failure".into(),
+            ))
         })
         .await
         .expect_err("write_name failure must roll back entire profile update");
