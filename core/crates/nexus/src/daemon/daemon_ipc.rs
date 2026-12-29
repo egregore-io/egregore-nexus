@@ -1484,20 +1484,25 @@ async fn verify_request_process_identity(
         state.nexus_home_path().to_path_buf()
     };
     let forwarder_pid = super::handle_binding::gateway_pid(&home);
-    let gateway_entrypoint =
-        crate::cli::plugin_registry::find_enabled_gateway_plugin_entrypoint(&home);
     let hub_identity = allow_mcp_hub
         .then(|| super::handle_binding::mcp_hub_peer_identity(&home))
         .flatten();
-    let is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
-        super::handle_binding::is_verified_gateway_peer_with_entrypoint(
-            pid,
-            forwarder_pid,
-            &peer_creds,
-            gateway_entrypoint.as_ref(),
-            probe,
-        )
+    let mut is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
+        super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
     });
+    if !is_gateway_forwarder
+        && peer_creds.pid.is_some()
+        && peer_creds.script_path.is_some()
+        && peer_creds.script_sha256.is_some()
+        && request.caller.as_ref().is_some_and(is_gateway_service)
+    {
+        is_gateway_forwarder =
+            super::handle_binding::is_verified_standalone_gateway_candidate(
+                home.clone(),
+                &peer_creds,
+            )
+            .await;
+    }
     let is_mcp_hub_forwarder = allow_mcp_hub
         && peer_creds.pid.is_some_and(|pid| {
             super::handle_binding::is_verified_mcp_hub_peer(pid, hub_identity.as_ref(), probe)
@@ -3357,25 +3362,25 @@ async fn handle_query(
         );
         if is_os_peer && patch.enables_any(&current) {
             let forwarder_pid = super::handle_binding::gateway_pid(state.nexus_home_path());
-            let gateway_entrypoint =
-                crate::cli::plugin_registry::find_enabled_gateway_plugin_entrypoint(
-                    state.nexus_home_path(),
-                );
-            let peer_creds = extract_peer_credentials(provenance, probe);
             let peer_pid = match provenance {
                 PeerProvenance::UnixSocket { pid, .. }
                 | PeerProvenance::WindowsNamedPipe { pid } => *pid,
                 _ => None,
             };
-            let is_gateway = peer_pid.is_some_and(|pid| {
-                super::handle_binding::is_verified_gateway_peer_with_entrypoint(
-                    pid,
-                    forwarder_pid,
-                    &peer_creds,
-                    gateway_entrypoint.as_ref(),
-                    probe,
-                )
+            let mut is_gateway = peer_pid.is_some_and(|pid| {
+                super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
             });
+            if !is_gateway && peer_pid.is_some() {
+                let peer_creds = extract_peer_credentials(provenance, probe);
+                if peer_creds.script_path.is_some() && peer_creds.script_sha256.is_some() {
+                    is_gateway =
+                        super::handle_binding::is_verified_standalone_gateway_candidate(
+                            state.nexus_home_path().to_path_buf(),
+                            &peer_creds,
+                        )
+                        .await;
+                }
+            }
             if !is_gateway {
                 return failure(
                     request_id,

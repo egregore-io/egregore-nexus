@@ -1682,8 +1682,9 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
         Some("/usr/bin/node"),
         Some(111),
         Some(ProcessTtyInfo {
-            has_controlling_tty: false,
-            is_foreground: false,
+            tty_nr: 0,
+            pgrp: 911,
+            tpgid: -1,
         }),
     );
     // Same bytes at a path outside plugins/gateway.
@@ -1696,8 +1697,39 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
         Some("/usr/bin/node"),
         Some(112),
         Some(ProcessTtyInfo {
-            has_controlling_tty: false,
-            is_foreground: false,
+            tty_nr: 0,
+            pgrp: 912,
+            tpgid: -1,
+        }),
+    );
+    // Established nexus-gateway.service peer (must skip standalone disk verification).
+    probe.add_proc(
+        913,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), gw_script.to_string_lossy().into_owned(), "--api-only".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(113),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 913,
+            tpgid: -1,
+        }),
+    );
+    // Ordinary local caller without script_path (must skip standalone disk verification).
+    probe.add_proc(
+        914,
+        Some(1),
+        "nexus",
+        vec!["/usr/local/bin/nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(114),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 914,
+            tpgid: 914,
         }),
     );
 
@@ -1718,10 +1750,43 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
         )
     };
 
+    // 0. Ordinary requests and established nexus-gateway.service / gateway.json PID peers
+    //    must skip standalone registry/hash disk work completely.
+    let before = nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home);
+    let _ordinary = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-ordinary-who", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(914), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let unit_resp = probe_call(913, "req-gw-unit-ok").await;
+    assert!(unit_resp.error.is_none(), "unit peer must succeed: {unit_resp:?}");
+    std::fs::write(
+        nexus_home.join("gateway.json"),
+        serde_json::to_string(&json!({ "pid": 911 })).unwrap(),
+    )
+    .unwrap();
+    let pid_resp = probe_call(911, "req-gw-pid-ok").await;
+    assert!(pid_resp.error.is_none(), "gateway.json PID peer must succeed: {pid_resp:?}");
+    std::fs::remove_file(nexus_home.join("gateway.json")).unwrap();
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before,
+        "ordinary requests and established unit/PID peers must trigger zero standalone disk verifications"
+    );
+
     // 1. Enabled privileged SHA-verified entrypoint succeeds even with no gateway.json/service unit.
     let ok_resp = probe_call(911, "req-gw-boot-ok").await;
     assert!(ok_resp.error.is_none(), "verified standalone gateway entrypoint must succeed: {ok_resp:?}");
     assert_eq!(ok_resp.result.unwrap()["status"], "migrating");
+    assert_eq!(
+        nexus::cli::plugin_registry::standalone_gateway_verify_count_for_home(&nexus_home),
+        before + 1
+    );
 
     // 2. Identical bytes outside plugins/gateway are refused.
     let decoy_resp = probe_call(912, "req-gw-boot-decoy").await;

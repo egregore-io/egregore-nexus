@@ -1438,12 +1438,41 @@ pub struct GatewayPluginEntrypoint {
     pub expected_sha256: String,
 }
 
+fn standalone_gateway_verify_counts(
+) -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[doc(hidden)]
+pub fn standalone_gateway_verify_count_for_home(nexus_home: &Path) -> usize {
+    let key = fs::canonicalize(nexus_home).unwrap_or_else(|_| nexus_home.to_path_buf());
+    standalone_gateway_verify_counts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Resolve the canonical script path and manifest-pinned SHA-256 for the enabled privileged
 /// `gateway.remote` plugin entrypoint so standalone Gateway bootstrap can be OS-verified before
 /// `gateway.json` is written or when running outside `nexus-gateway.service`.
-pub fn find_enabled_gateway_plugin_entrypoint(
+///
+/// Only touches the plugin file hash when `peer_script` matches the installed entrypoint path.
+pub fn find_enabled_gateway_plugin_entrypoint_for_script(
     nexus_home: &Path,
+    peer_script: &Path,
 ) -> Option<GatewayPluginEntrypoint> {
+    let key = fs::canonicalize(nexus_home).unwrap_or_else(|_| nexus_home.to_path_buf());
+    *standalone_gateway_verify_counts()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(key)
+        .or_insert(0) += 1;
+
     let registry = load_registry(nexus_home).ok()?;
     let record = registry.plugins.values().find(|rec| {
         rec.state == PluginState::Enabled
@@ -1474,6 +1503,10 @@ pub fn find_enabled_gateway_plugin_entrypoint(
     }
     let canon_candidate = fs::canonicalize(&candidate).ok()?;
     if !canon_candidate.starts_with(&canon_install) {
+        return None;
+    }
+    let canon_peer = fs::canonicalize(peer_script).unwrap_or_else(|_| peer_script.to_path_buf());
+    if canon_peer != canon_candidate {
         return None;
     }
     let expected_sha = record.manifest.files.get(&record.manifest.binary)?;
