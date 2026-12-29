@@ -109,6 +109,8 @@ fn spawn_request(harness: HarnessId, name: &str) -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
+        model: None,
+        effort: None,
         launch_config: None,
     }
 }

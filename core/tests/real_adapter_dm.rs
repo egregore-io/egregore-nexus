@@ -251,6 +251,8 @@ async fn dm_to_launched_real_adapter_agent_reaches_harness_as_session_prompt() {
         harness_args: Vec::new(),
         backend: None,
         auto_reply: None,
+        model: None,
+        effort: None,
         launch_config: None,
     };
     let launched: nexus_contracts::SpawnResponse =
