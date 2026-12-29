@@ -2258,6 +2258,48 @@ export async function recordPeerThreadDeliveryReceipt(
   });
 }
 
+/**
+ * List pending outbound shared-thread deliveries for `peerNode` in FIFO order,
+ * restricted to shares that are still active on the exact same thread incarnation.
+ */
+export async function listPendingPeerThreadDeliveries(
+  db: Client,
+  peerNode: string,
+  limit = 100,
+): Promise<PeerThreadDeliveryRecord[]> {
+  if (!(await peerTablesExist(db))) return [];
+  const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
+  const res = await db.execute({
+    sql: `SELECT d.peer_node, d.message_id, d.thread_name, d.origin_thread_id,
+                 d.remote_thread_id, d.remote_message_id, d.created_at
+          FROM gateway_peer_thread_deliveries d
+          WHERE d.peer_node = ?
+            AND d.remote_message_id IS NULL
+            AND EXISTS (
+              SELECT 1 FROM gateway_peer_shared_threads s
+              WHERE s.thread_name = d.thread_name
+                AND s.node_name = d.peer_node
+                AND s.thread_id = d.origin_thread_id
+                AND s.remote_thread_id = d.remote_thread_id
+                AND s.unshared_at IS NULL
+            )
+          ORDER BY d.created_at ASC, d.rowid ASC
+          LIMIT ?`,
+    args: [peerNode, bounded],
+  });
+  return res.rows.map((row) => ({
+    peerNode: String(row.peer_node),
+    messageId: String(row.message_id),
+    threadName: String(row.thread_name),
+    originThreadId: String(row.origin_thread_id),
+    remoteThreadId: String(row.remote_thread_id),
+    ...(row.remote_message_id !== null && row.remote_message_id !== undefined
+      ? { remoteMessageId: String(row.remote_message_id) }
+      : {}),
+    createdAt: Number(row.created_at),
+  }));
+}
+
 // ── immutable per-DM peer delivery evidence (freezes recipient on idempotent retry) ──
 
 export async function getPeerDmDelivery(

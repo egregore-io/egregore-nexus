@@ -36,12 +36,14 @@ import {
   getPeerLinkByLinkId,
   getPeerLinkByRemoteNodeId,
   getPeerSharedThread,
+  getPeerThreadDelivery,
   getPriorSharedThread,
   getRetiredPeerLabel,
   isPeerAuthorizedForThread,
   listPeersForSharedThread,
   listPeerSharedThreads,
   listPriorSharedThreadsForPeer,
+  listPendingPeerThreadDeliveries,
   listQueuedPeerDmOutbox,
   markPeerDmOutboxDelivered,
   markPeerDmOutboxFailed,
@@ -202,6 +204,29 @@ class SeenDeliveryCache {
  * - Fail-closed 503 ("not delivered") when the target peer is unreachable (no store-and-forward in MVP),
  * - `originNode`/`via` loop prevention and sender+target-scoped idempotent deduplication.
  */
+function parseTerminalThreadFailure(
+  remoteMessageId: string | undefined,
+): { code: string; status: number } | null {
+  if (!remoteMessageId || !remoteMessageId.startsWith("failed:")) return null;
+  const rest = remoteMessageId.slice("failed:".length);
+  const sep = rest.indexOf(":");
+  if (sep > 0) {
+    const parsedStatus = Number(rest.slice(0, sep));
+    const code = rest.slice(sep + 1).trim() || "delivery_refused";
+    if (Number.isInteger(parsedStatus) && parsedStatus >= 400 && parsedStatus < 600) {
+      return { code, status: parsedStatus };
+    }
+  }
+  const code = rest.trim() || "delivery_refused";
+  const status = code === "forbidden" ? 403 : code === "not_found" ? 404 : code === "bad_request" ? 400 : 409;
+  return { code, status };
+}
+
+function formatTerminalThreadFailure(error: PeerLinkError): string {
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 600 ? error.status : 400;
+  return `failed:${status}:${error.code}`;
+}
+
 export class PeerBusBridge {
   private readonly consumerQuery: typeof callDaemonQuery;
   private readonly manager: PeerLinkManager;
@@ -220,6 +245,10 @@ export class PeerBusBridge {
   private readonly rerunOutboxPeers = new Set<string>();
   private readonly outboxRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly outboxRetryAttempts = new Map<string, number>();
+  private readonly flushingThreadPeers = new Map<string, Promise<void>>();
+  private readonly rerunThreadPeers = new Set<string>();
+  private readonly threadRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly threadRetryAttempts = new Map<string, number>();
   private readonly outboxRetryInitialMs: number;
   private readonly outboxRetryMaxMs: number;
   private stopped = false;
@@ -277,13 +306,16 @@ export class PeerBusBridge {
     this.manager.onLinkApproved(async (node) => {
       await this.syncSharedThreadsForPeer(node);
       await this.flushQueuedDmsForPeer(node);
+      await this.flushQueuedThreadsForPeer(node);
     });
     this.manager.onPeerConnected((node) => {
       void this.syncSharedThreadsForPeer(node);
       void this.flushQueuedDmsForPeer(node);
+      void this.flushQueuedThreadsForPeer(node);
     });
     for (const peer of this.manager.connectedPeers()) {
       void this.flushQueuedDmsForPeer(peer);
+      void this.flushQueuedThreadsForPeer(peer);
     }
   }
 
@@ -294,6 +326,12 @@ export class PeerBusBridge {
     }
     this.outboxRetryTimers.clear();
     this.outboxRetryAttempts.clear();
+    for (const timer of this.threadRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.threadRetryTimers.clear();
+    this.threadRetryAttempts.clear();
+    this.rerunThreadPeers.clear();
     this.deliveryFailures.stop();
   }
 
@@ -322,6 +360,236 @@ export class PeerBusBridge {
     }, delayMs);
     timer.unref?.();
     this.outboxRetryTimers.set(normalized, timer);
+  }
+
+  private cancelThreadRetryTimer(normalized: string): void {
+    const timer = this.threadRetryTimers.get(normalized);
+    if (timer) {
+      clearTimeout(timer);
+      this.threadRetryTimers.delete(normalized);
+    }
+  }
+
+  private scheduleThreadRetry(normalized: string): void {
+    if (this.stopped || !this.manager.isPeerConnected(normalized) || this.threadRetryTimers.has(normalized)) {
+      return;
+    }
+    const attempt = this.threadRetryAttempts.get(normalized) ?? 0;
+    const delayMs = Math.min(this.outboxRetryMaxMs, this.outboxRetryInitialMs * 2 ** Math.min(attempt, 10));
+    this.threadRetryAttempts.set(normalized, attempt + 1);
+    const timer = setTimeout(() => {
+      if (this.threadRetryTimers.get(normalized) === timer) {
+        this.threadRetryTimers.delete(normalized);
+      }
+      if (!this.stopped && this.manager.isPeerConnected(normalized)) {
+        void this.flushQueuedThreadsForPeer(normalized);
+      }
+    }, delayMs);
+    timer.unref?.();
+    this.threadRetryTimers.set(normalized, timer);
+  }
+
+  /**
+   * Drain pending outbound shared-thread posts for `node` in FIFO order once connected.
+   * Single-flight per peer so overlapping reconnect events preserve ordering without duplicates.
+   */
+  async flushQueuedThreadsForPeer(node: string): Promise<void> {
+    const normalized = normalizePeerNode(node);
+    this.cancelThreadRetryTimer(normalized);
+    const existing = this.flushingThreadPeers.get(normalized);
+    if (existing) {
+      this.rerunThreadPeers.add(normalized);
+      return existing;
+    }
+    const run = (async () => {
+      let hasMore = false;
+      let retryableFailure = false;
+      try {
+        do {
+          this.rerunThreadPeers.delete(normalized);
+          const result = await this.flushQueuedThreadsForPeerOnce(normalized);
+          hasMore = result.hasMore;
+          retryableFailure = result.retryableFailure;
+        } while (
+          !this.stopped &&
+          this.manager.isPeerConnected(normalized) &&
+          (hasMore || this.rerunThreadPeers.has(normalized))
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn("[gateway:peer] shared thread outbox flush failed; scheduling retry while connected", {
+          peer: normalized,
+          error: message,
+        });
+        retryableFailure = !this.stopped && this.manager.isPeerConnected(normalized);
+      }
+      if (retryableFailure) {
+        this.scheduleThreadRetry(normalized);
+      } else if (!this.stopped) {
+        this.threadRetryAttempts.delete(normalized);
+      }
+    })().finally(() => {
+      if (this.flushingThreadPeers.get(normalized) === run) {
+        this.flushingThreadPeers.delete(normalized);
+      }
+      this.rerunThreadPeers.delete(normalized);
+    });
+    this.flushingThreadPeers.set(normalized, run);
+    return run;
+  }
+
+  private async flushQueuedThreadsForPeerOnce(
+    normalized: string,
+  ): Promise<{ hasMore: boolean; retryableFailure: boolean }> {
+    if (this.stopped || !this.manager.isPeerConnected(normalized)) {
+      return { hasMore: false, retryableFailure: false };
+    }
+    const db = await this.getDb();
+    const pending = await listPendingPeerThreadDeliveries(db, normalized, OUTBOX_FLUSH_BATCH_SIZE);
+    if (pending.length === 0) return { hasMore: false, retryableFailure: false };
+
+    let progressed = false;
+    let brokeEarly = false;
+    let retryableFailure = false;
+
+    for (const row of pending) {
+      if (this.stopped || !this.manager.isPeerConnected(normalized)) {
+        brokeEarly = true;
+        break;
+      }
+      const share = await getPeerSharedThread(db, row.threadName, normalized);
+      if (
+        !share?.threadId ||
+        share.threadId !== row.originThreadId ||
+        share.remoteThreadId !== row.remoteThreadId
+      ) {
+        continue;
+      }
+      const allowedOut = await isPeerAuthorizedForThread(db, {
+        peerNode: normalized,
+        threadName: row.threadName,
+        capability: "thread.read",
+        expectedGeneration: this.manager.currentLinkGeneration(normalized),
+      });
+      if (!allowedOut) {
+        continue;
+      }
+      const committedRow = await this.waitForCommittedThreadMessage(db, row.messageId, 0);
+      const committedKind = optionalString(committedRow?.kind);
+      const committedThreadId = optionalString(committedRow?.thread_id);
+      const committedBody = typeof committedRow?.body === "string" ? committedRow.body : undefined;
+      if (!committedRow || committedKind !== "thread" || committedThreadId !== row.originThreadId || !committedBody) {
+        brokeEarly = true;
+        retryableFailure = true;
+        break;
+      }
+      const committedMetadata = parseJsonValue(committedRow.metadata_json);
+      const metaObj = asPlainObject(committedMetadata);
+      const committedAutoReply =
+        metaObj?.auto_reply === true || metaObj?.autoReply === true;
+      const committedProvenance = asPlainObject(parseJsonValue(committedRow.provenance_json));
+      const provKind = optionalString(committedProvenance?.kind)?.toLowerCase();
+      const fromAgentId = optionalString(committedRow.from_agent_id);
+      const fromKind: "agent" | "human" =
+        provKind === "agent"
+          ? "agent"
+          : provKind === "human"
+            ? "human"
+            : fromAgentId
+              ? "agent"
+              : "human";
+      const parsedMentions = parseJsonValue(committedRow.mention_json);
+      const mention = Array.isArray(parsedMentions)
+        ? parsedMentions.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        : [];
+      const fromName = optionalString(committedRow.from_name) ?? "unknown";
+      const committedSummary = optionalString(committedRow.summary);
+      const fromQualified = qualifySenderForOrigin(fromName, this.manager.localNodeName);
+      const dedupeKey = `${normalized}:${row.originThreadId}:${row.remoteThreadId}:${row.messageId}`;
+      try {
+        const remoteRes = await this.manager.callRpc<{ ok?: boolean; messageId?: string }>(
+          normalized,
+          PEER_BUS_RPC_METHODS.threadDeliver,
+          {
+            deliveryId: row.messageId,
+            originNode: this.manager.localNodeName,
+            via: [this.manager.localNodeName],
+            thread: row.threadName,
+            originThreadId: row.originThreadId,
+            expectedRemoteThreadId: row.remoteThreadId,
+            from: stripNodeSuffix(fromName),
+            fromQualified,
+            fromKind,
+            ...(fromAgentId ? { fromAgentId } : {}),
+            ...(committedSummary !== undefined ? { summary: committedSummary } : {}),
+            body: committedBody,
+            mention,
+            createdAt: row.createdAt,
+            messageId: row.messageId,
+            ...(committedAutoReply ? { autoReply: true } : {}),
+          },
+        );
+        const confirmedRemoteId =
+          typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
+            ? remoteRes.messageId.trim()
+            : undefined;
+        if (!confirmedRemoteId) {
+          brokeEarly = true;
+          retryableFailure = true;
+          break;
+        }
+        await recordPeerThreadDeliveryReceipt(db, {
+          peerNode: normalized,
+          messageId: row.messageId,
+          originThreadId: row.originThreadId,
+          remoteThreadId: row.remoteThreadId,
+          remoteMessageId: confirmedRemoteId,
+        });
+        this.seenOutboundThread.set(dedupeKey, confirmedRemoteId);
+        this.threadRetryAttempts.delete(normalized);
+        progressed = true;
+      } catch (error) {
+        if (
+          error instanceof PeerLinkError &&
+          error.code !== "peer_unreachable" &&
+          error.code !== "peer_timeout" &&
+          error.code !== "peer_delivery_uncertain" &&
+          error.status < 500
+        ) {
+          const terminalMarker = formatTerminalThreadFailure(error);
+          await recordPeerThreadDeliveryReceipt(db, {
+            peerNode: normalized,
+            messageId: row.messageId,
+            originThreadId: row.originThreadId,
+            remoteThreadId: row.remoteThreadId,
+            remoteMessageId: terminalMarker,
+          });
+          this.failedThreadMirrors.push({
+            messageId: row.messageId,
+            threadName: row.threadName,
+            peerNode: normalized,
+            reason: error.message,
+            at: this.now(),
+          });
+          this.threadRetryAttempts.delete(normalized);
+          progressed = true;
+          continue;
+        }
+        brokeEarly = true;
+        retryableFailure = this.manager.isPeerConnected(normalized);
+        break;
+      }
+    }
+
+    return {
+      hasMore:
+        pending.length === OUTBOX_FLUSH_BATCH_SIZE &&
+        progressed &&
+        !brokeEarly &&
+        !this.stopped &&
+        this.manager.isPeerConnected(normalized),
+      retryableFailure,
+    };
   }
 
   /**
@@ -757,13 +1025,8 @@ export class PeerBusBridge {
           409,
         );
       }
-      if (!this.manager.isPeerConnected(peerNode)) {
-        throw new PeerLinkError(
-          "peer_unreachable",
-          `peer node ${peerNode} is unreachable; message not delivered`,
-          503,
-        );
-      }
+      // Allow local commit while peer is offline: mirrorSharedThreadPostSync persists
+      // the pending delivery row in gateway_peer_thread_deliveries and flushes FIFO on reconnect.
       pinnedLocalThreadId = localThreadId;
       targetPeers[peerNode] = share.remoteThreadId;
     }
@@ -1926,6 +2189,7 @@ export class PeerBusBridge {
     const fromAgentId = optionalString(committedRow.from_agent_id) ?? input.caller.agentId;
     const committedSummary = optionalString(committedRow.summary) ?? input.summary;
     const fromQualified = qualifySenderForOrigin(fromName, this.manager.localNodeName);
+    let firstRefusal: PeerLinkError | undefined;
 
     for (const peerNode of peers) {
       const share = await getPeerSharedThread(db, cleanThread, peerNode);
@@ -2014,72 +2278,45 @@ export class PeerBusBridge {
         );
       }
       const dedupeKey = `${peerNode}:${committedThreadId}:${binding.remoteThreadId}:${input.messageId}`;
+      const priorFailure = parseTerminalThreadFailure(binding.remoteMessageId);
+      if (priorFailure) {
+        const recordedReason = this.failedThreadMirrors.find(
+          (entry) => entry.peerNode === peerNode && entry.messageId === input.messageId,
+        )?.reason;
+        firstRefusal ??= new PeerLinkError(
+          priorFailure.code,
+          `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${recordedReason ?? priorFailure.code}`,
+          priorFailure.status,
+        );
+        continue;
+      }
       if (binding.remoteMessageId || this.seenOutboundThread.has(dedupeKey)) {
         if (binding.remoteMessageId) {
           this.seenOutboundThread.set(dedupeKey, binding.remoteMessageId);
         }
         continue;
       }
-      if (!this.manager.isPeerConnected(peerNode)) {
-        throw new PeerLinkError(
-          "peer_unreachable",
-          `posted locally (${input.messageId}) but peer node ${peerNode} is unreachable; not delivered remotely`,
-          503,
-        );
-      }
-      const remoteRes = await this.manager
-        .callRpc<{ ok?: boolean; messageId?: string }>(peerNode, PEER_BUS_RPC_METHODS.threadDeliver, {
-          deliveryId: input.messageId,
-          originNode: this.manager.localNodeName,
-          via: [this.manager.localNodeName],
-          thread: cleanThread,
-          originThreadId: binding.originThreadId,
-          expectedRemoteThreadId: binding.remoteThreadId,
-          from: stripNodeSuffix(fromName),
-          fromQualified,
-          fromKind: input.caller.kind === Kind.Agent ? "agent" : "human",
-          ...(fromAgentId ? { fromAgentId } : {}),
-          ...(committedSummary !== undefined ? { summary: committedSummary } : {}),
-          body: committedBody,
-          mention: input.mention ?? [],
-          createdAt,
-          messageId: input.messageId,
-          ...(committedAutoReply ? { autoReply: true } : {}),
-        })
-        .catch((error: unknown) => {
-          if (error instanceof PeerLinkError) {
-            throw new PeerLinkError(
-              error.code,
-              `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${error.message}`,
-              error.status,
-            );
-          }
-          const detail = error instanceof Error ? error.message : String(error);
-          throw new PeerLinkError(
-            "delivery_failed",
-            `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${detail}`,
-            502,
+      // Always serialize outbound sends through the single-flight per-peer thread flush lock
+      // so overlapping posts never trigger duplicate or out-of-order RPC delivery.
+      if (this.manager.isPeerConnected(peerNode)) {
+        await this.flushQueuedThreadsForPeer(peerNode);
+        const updated = await getPeerThreadDelivery(db, peerNode, input.messageId);
+        const refusal = parseTerminalThreadFailure(updated?.remoteMessageId);
+        if (refusal) {
+          const recordedReason = this.failedThreadMirrors.find(
+            (entry) => entry.peerNode === peerNode && entry.messageId === input.messageId,
+          )?.reason;
+          firstRefusal ??= new PeerLinkError(
+            refusal.code,
+            `posted locally (${input.messageId}) but remote delivery to ${peerNode} failed: ${recordedReason ?? refusal.code}`,
+            refusal.status,
           );
-        });
-      const confirmedRemoteId =
-        typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
-          ? remoteRes.messageId.trim()
-          : undefined;
-      if (!confirmedRemoteId) {
-        throw new PeerLinkError(
-          "delivery_failed",
-          `posted locally (${input.messageId}) but peer ${peerNode} did not return a durable thread delivery receipt`,
-          502,
-        );
+          continue;
+        }
       }
-      await recordPeerThreadDeliveryReceipt(db, {
-        peerNode,
-        messageId: input.messageId,
-        originThreadId: binding.originThreadId,
-        remoteThreadId: binding.remoteThreadId,
-        remoteMessageId: confirmedRemoteId,
-      });
-      this.seenOutboundThread.set(dedupeKey, confirmedRemoteId);
+    }
+    if (firstRefusal) {
+      throw firstRefusal;
     }
   }
 
@@ -2091,7 +2328,7 @@ export class PeerBusBridge {
     const deadline = Date.now() + maxWaitMs;
     while (true) {
       const res = await db.execute({
-        sql: "SELECT kind, thread_id, body, summary, from_name, from_agent_id, metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
+        sql: "SELECT kind, thread_id, body, summary, from_name, from_agent_id, provenance_json, metadata_json, mention_json FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
         args: [messageId],
       });
       if (res.rows[0]) {
