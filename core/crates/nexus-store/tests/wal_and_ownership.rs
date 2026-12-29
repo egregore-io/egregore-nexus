@@ -589,11 +589,26 @@ async fn retention_registry_allowlist_and_core_shared_views() {
 
 #[tokio::test]
 async fn transport_honors_nexus_stream_db_path() {
-    let dir = sandbox_dir("stream-db-path");
+    // Every daemon store reads this override. Set it only for this test in a
+    // child so parallel store opens cannot contend for the same SQLite file.
+    const CHILD: &str = "NEXUS_STREAM_PATH_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = sandbox_dir("stream-db-path");
+        let stream_db = dir.join("custom-stream.db");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "transport_honors_nexus_stream_db_path"])
+            .env(CHILD, &dir)
+            .env("NEXUS_STREAM_DB_PATH", &stream_db)
+            .status()
+            .expect("run isolated stream path test");
+        assert!(result.success());
+        assert!(stream_db.is_file(), "the child must open the custom stream database");
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
     let nexus_db = dir.join("nexus.db");
     let stream_db = dir.join("custom-stream.db");
-    let prev = std::env::var_os("NEXUS_STREAM_DB_PATH");
-    std::env::set_var("NEXUS_STREAM_DB_PATH", &stream_db);
 
     let daemon = DaemonStore::open(nexus_db.to_string_lossy().as_ref())
         .await
@@ -607,11 +622,4 @@ async fn transport_honors_nexus_stream_db_path() {
         None,
         "identity must keep anonymous mem stream db"
     );
-
-    match prev {
-        Some(v) => std::env::set_var("NEXUS_STREAM_DB_PATH", v),
-        None => std::env::remove_var("NEXUS_STREAM_DB_PATH"),
-    }
-    drop(daemon);
-    let _ = std::fs::remove_dir_all(&dir);
 }
