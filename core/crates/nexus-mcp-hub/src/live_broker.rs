@@ -704,41 +704,35 @@ impl LiveBrokerClient {
         Self::query_with_caller(nexus_home, caller, method, params).await
     }
 
-    /// Execute a CLI daemon query attributed to the real caller:
+    /// Execute a CLI daemon command attributed to the real caller:
     /// - If no agent-session env vars are set, sends the local human operator caller (still
     ///   verified by the daemon via kernel peer provenance).
     /// - If any agent-session env var is set, requires a non-empty `NEXUS_CLIENT_KEY` locator,
     ///   sends `kind: "agent"` / `tier: "agent"`, signs `keyProof` using `NEXUS_SESSION_KEY_FILE`
     ///   (Ed25519 seed, never serialized on the wire), and never sends `local-operator`,
     ///   `kind: "human"`, `tier: "admin"`, or `NEXUS_TIER`.
-    pub async fn caller_query(
+    pub async fn caller_command(
         nexus_home: &Path,
-        method: &str,
+        kind: &str,
         params: Value,
     ) -> Result<Value, HubError> {
         let caller = resolve_cli_caller_json()?;
         let key_file = std::env::var_os("NEXUS_SESSION_KEY_FILE")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        Self::query_with_caller_and_key_file(nexus_home, caller, key_file.as_deref(), method, params)
-            .await
+        Self::command_with_caller_and_key_file(
+            nexus_home,
+            caller,
+            key_file.as_deref(),
+            kind,
+            params,
+        )
+        .await
     }
 
     async fn query_with_caller(
         nexus_home: &Path,
         caller: Value,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, HubError> {
-        Self::query_with_caller_and_key_file(nexus_home, caller, None, method, params).await
-    }
-
-    /// Execute one daemon query with an explicit caller JSON and optional Ed25519 session key
-    /// file used solely to compute the detached `keyProof` signature.
-    pub async fn query_with_caller_and_key_file(
-        nexus_home: &Path,
-        caller: Value,
-        key_file: Option<&Path>,
         method: &str,
         params: Value,
     ) -> Result<Value, HubError> {
@@ -750,6 +744,37 @@ impl LiveBrokerClient {
             "call": {
                 "mode": "query",
                 "method": method,
+                "params": params,
+            }
+        });
+        let resp = call_daemon_ipc_raw_with_key_file(nexus_home, req, None, DEFAULT_IPC_TIMEOUT)
+            .await
+            .map_err(|err| HubError::Upstream(format!("daemon IPC error: {err}")))?;
+        if let Some(err) = resp.error {
+            return Err(map_daemon_error(err.code, err.message));
+        }
+        Ok(resp.result.unwrap_or(Value::Null))
+    }
+
+    /// Execute one daemon command with an explicit caller JSON and optional Ed25519 session key
+    /// file used solely to compute the detached `keyProof` signature.
+    pub async fn command_with_caller_and_key_file(
+        nexus_home: &Path,
+        caller: Value,
+        key_file: Option<&Path>,
+        kind: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let command_id = new_command_id(kind);
+        let req = json!({
+            "version": DAEMON_IPC_PROTOCOL_VERSION,
+            "token": "",
+            "requestId": command_id,
+            "caller": caller,
+            "call": {
+                "mode": "command",
+                "commandId": command_id,
+                "kind": kind,
                 "params": params,
             }
         });

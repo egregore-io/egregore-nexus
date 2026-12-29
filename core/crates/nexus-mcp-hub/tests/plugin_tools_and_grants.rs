@@ -974,7 +974,7 @@ fn build_cli_caller_json_never_spoofs_operator_or_serializes_key_file() {
 }
 
 #[tokio::test]
-async fn query_with_caller_and_key_file_signs_detached_ed25519_proof_without_leaking_seed() {
+async fn command_with_caller_and_key_file_signs_detached_ed25519_proof_without_leaking_seed() {
     use ed25519_dalek::{Signature, SigningKey, Verifier};
     use nexus_mcp_hub::live_broker::{build_cli_caller_json, LiveBrokerClient};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1038,11 +1038,11 @@ async fn query_with_caller_and_key_file_signs_detached_ed25519_proof_without_lea
         _ => None,
     })
     .unwrap();
-    let res = LiveBrokerClient::query_with_caller_and_key_file(
+    let res = LiveBrokerClient::command_with_caller_and_key_file(
         &nexus_home,
         caller,
         Some(&key_file),
-        "plugin.mcp.grants",
+        "mcp_hub.list",
         json!({}),
     )
     .await
@@ -1057,6 +1057,9 @@ async fn query_with_caller_and_key_file_signs_detached_ed25519_proof_without_lea
     assert_eq!(req["caller"]["kind"], json!("agent"));
     assert_eq!(req["caller"]["tier"], json!("agent"));
     assert_eq!(req["token"], json!(expected_token));
+    assert_eq!(req["call"]["mode"], json!("command"));
+    assert_eq!(req["call"]["kind"], json!("mcp_hub.list"));
+    assert_eq!(req["call"]["commandId"], req["requestId"]);
 
     let proof = req.get("keyProof").expect("missing detached keyProof");
     let sig_b64 = proof["signature"].as_str().expect("signature str");
@@ -1088,17 +1091,163 @@ async fn query_with_caller_and_key_file_signs_detached_ed25519_proof_without_lea
     })
     .unwrap();
     assert!(
-        LiveBrokerClient::query_with_caller_and_key_file(
+        LiveBrokerClient::command_with_caller_and_key_file(
             &nexus_home,
             caller2,
             Some(&bad_key),
-            "plugin.mcp.grants",
+            "mcp_hub.list",
             json!({}),
         )
         .await
         .is_err(),
         "malformed key file must fail closed"
     );
+}
+
+#[tokio::test]
+async fn cli_grant_subcommands_emit_signed_mcp_hub_daemon_commands() {
+    use ed25519_dalek::{Signature, SigningKey, Verifier};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("hb-cli-cmd-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let nexus_home = tmp.path().join("home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let sock_path = nexus_home.join("daemon-ipc.sock");
+    let expected_token = "tok-cli-cmds";
+    let expected_boot_id = "boot-cli-cmds";
+    std::fs::write(
+        nexus_home.join("daemon-ipc-endpoint.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "path": sock_path.to_string_lossy(),
+            "token": expected_token,
+            "daemonBootId": expected_boot_id,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seed = [0x57u8; 32];
+    let seed_hex = hex::encode(seed);
+    let verifying_key = SigningKey::from_bytes(&seed).verifying_key();
+    let key_file = tmp.path().join("s_admin.key");
+    std::fs::write(&key_file, format!("{seed_hex}\n")).unwrap();
+
+    let listener = UnixListener::bind(&sock_path).expect("bind daemon-ipc.sock");
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    let srv = tokio::spawn(async move {
+        for _ in 0..6 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).await.unwrap();
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await.unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            cap_clone.lock().unwrap().push(req.clone());
+            let resp = serde_json::to_vec(&json!({
+                "version": 1,
+                "requestId": req["requestId"],
+                "result": { "ok": true }
+            }))
+            .unwrap();
+            stream
+                .write_all(&(resp.len() as u32).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&resp).await.unwrap();
+        }
+    });
+
+    let bin = env!("CARGO_BIN_EXE_nexus-mcp-hub");
+    let cases: Vec<(&[&str], &str, Value)> = vec![
+        (
+            &["grant", "beta", "demo/read"],
+            "mcp_hub.grant",
+            json!({ "agent": "beta", "target": "demo/read" }),
+        ),
+        (
+            &["revoke", "beta", "demo/write", "--note", "policy"],
+            "mcp_hub.revoke",
+            json!({ "agent": "beta", "target": "demo/write", "note": "policy" }),
+        ),
+        (
+            &["reset", "beta"],
+            "mcp_hub.reset",
+            json!({ "agent": "beta" }),
+        ),
+        (&["list"], "mcp_hub.list", json!({})),
+        (
+            &["effective", "beta"],
+            "mcp_hub.effective",
+            json!({ "agent": "beta" }),
+        ),
+        (
+            &["audit", "--limit", "5"],
+            "mcp_hub.audit",
+            json!({ "limit": 5 }),
+        ),
+    ];
+
+    for (args, _, _) in &cases {
+        let output = tokio::process::Command::new(bin)
+            .arg("--json")
+            .arg("--nexus-home")
+            .arg(&nexus_home)
+            .args(*args)
+            .env("NEXUS_CLIENT_KEY", "ck_admin_cli")
+            .env("NEXUS_SESSION_KEY_FILE", &key_file)
+            .env("NEXUS_AGENT_ID", "a_admin_cli")
+            .env("NEXUS_SESSION_ID", "s_admin_cli")
+            .env("NEXUS_NAME", "alpha")
+            .env("NEXUS_TIER", "admin")
+            .output()
+            .await
+            .expect("spawn nexus-mcp-hub");
+        assert!(
+            output.status.success(),
+            "args={args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    srv.await.unwrap();
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), cases.len());
+    for (req, (_, expected_kind, expected_params)) in reqs.iter().zip(cases.iter()) {
+        let raw = serde_json::to_string(req).unwrap();
+        assert!(!raw.contains(&seed_hex), "private seed leaked on wire");
+        assert!(!raw.contains("mcp.grants."), "obsolete mcp.grants.* emitted");
+        assert_eq!(req["call"]["mode"], json!("command"));
+        assert_eq!(req["call"]["kind"], json!(expected_kind));
+        assert_eq!(req["call"]["params"], *expected_params);
+        assert_eq!(req["caller"]["clientKey"], json!("ck_admin_cli"));
+        assert_eq!(req["caller"]["kind"], json!("agent"));
+        assert_eq!(req["caller"]["tier"], json!("agent"));
+        let proof = req.get("keyProof").expect("keyProof required");
+        let sig_bytes = decode_b64url_nopad(proof["signature"].as_str().unwrap());
+        let sig = Signature::from_slice(&sig_bytes).unwrap();
+        let ts_ms = proof["tsMs"].as_i64().unwrap();
+        let request_id = req["requestId"].as_str().unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"nexus-session-proof-v1\0");
+        payload.extend_from_slice(request_id.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(expected_boot_id.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(b"ck_admin_cli");
+        payload.push(0);
+        payload.extend_from_slice(ts_ms.to_string().as_bytes());
+        verifying_key
+            .verify(&payload, &sig)
+            .expect("valid Ed25519 signature");
+    }
 }
 
 fn decode_b64url_nopad(input: &str) -> Vec<u8> {

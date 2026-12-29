@@ -623,13 +623,16 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             note,
             expected_revision,
         } => {
-            let params = json!({
-                "agent": agent,
-                "target": target,
-                "note": note,
-                "expectedRevision": expected_revision,
-            });
-            run_daemon_op(&default_home, "mcp.grants.grant", params, json_mode).await
+            let mut params = serde_json::Map::new();
+            params.insert("agent".into(), json!(agent));
+            params.insert("target".into(), json!(target));
+            if let Some(note) = note {
+                params.insert("note".into(), json!(note));
+            }
+            if let Some(rev) = expected_revision {
+                params.insert("expectedRevision".into(), json!(rev));
+            }
+            run_daemon_op(&default_home, "mcp_hub.grant", Value::Object(params), json_mode).await
         }
         McpHubCmd::Revoke {
             agent,
@@ -637,37 +640,52 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             note,
             expected_revision,
         } => {
-            let params = json!({
-                "agent": agent,
-                "target": target,
-                "note": note,
-                "expectedRevision": expected_revision,
-            });
-            run_daemon_op(&default_home, "mcp.grants.revoke", params, json_mode).await
+            let mut params = serde_json::Map::new();
+            params.insert("agent".into(), json!(agent));
+            params.insert("target".into(), json!(target));
+            if let Some(note) = note {
+                params.insert("note".into(), json!(note));
+            }
+            if let Some(rev) = expected_revision {
+                params.insert("expectedRevision".into(), json!(rev));
+            }
+            run_daemon_op(&default_home, "mcp_hub.revoke", Value::Object(params), json_mode).await
         }
         McpHubCmd::Reset {
             agent,
             target,
             expected_revision,
         } => {
-            let params = json!({
-                "agent": agent,
-                "target": target,
-                "expectedRevision": expected_revision,
-            });
-            run_daemon_op(&default_home, "mcp.grants.reset", params, json_mode).await
+            let mut params = serde_json::Map::new();
+            params.insert("agent".into(), json!(agent));
+            if let Some(target) = target {
+                params.insert("target".into(), json!(target));
+            }
+            if let Some(rev) = expected_revision {
+                params.insert("expectedRevision".into(), json!(rev));
+            }
+            run_daemon_op(&default_home, "mcp_hub.reset", Value::Object(params), json_mode).await
         }
         McpHubCmd::List { agent, provider } => {
-            let params = json!({ "agent": agent, "provider": provider });
-            run_daemon_op(&default_home, "mcp.grants.list", params, json_mode).await
+            let mut params = serde_json::Map::new();
+            if let Some(agent) = agent {
+                params.insert("agent".into(), json!(agent));
+            }
+            if let Some(provider) = provider {
+                params.insert("provider".into(), json!(provider));
+            }
+            run_daemon_op(&default_home, "mcp_hub.list", Value::Object(params), json_mode).await
         }
         McpHubCmd::Effective { agent } => {
             let params = json!({ "agent": agent });
-            run_daemon_op(&default_home, "mcp.grants.effective", params, json_mode).await
+            run_daemon_op(&default_home, "mcp_hub.effective", params, json_mode).await
         }
         McpHubCmd::Audit { limit } => {
-            let params = json!({ "limit": limit });
-            run_daemon_op(&default_home, "mcp.grants.audit", params, json_mode).await
+            let mut params = serde_json::Map::new();
+            if let Some(limit) = limit {
+                params.insert("limit".into(), json!(limit));
+            }
+            run_daemon_op(&default_home, "mcp_hub.audit", Value::Object(params), json_mode).await
         }
         McpHubCmd::Install(args) => {
             if let Err(msg) = check_agent_session_env_guard() {
@@ -745,8 +763,8 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
     }
 }
 
-async fn run_daemon_op(nexus_home: &Path, method: &str, params: Value, json_mode: bool) -> ExitCode {
-    match LiveBrokerClient::caller_query(nexus_home, method, params).await {
+async fn run_daemon_op(nexus_home: &Path, kind: &str, params: Value, json_mode: bool) -> ExitCode {
+    match LiveBrokerClient::caller_command(nexus_home, kind, params).await {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             ExitCode::SUCCESS

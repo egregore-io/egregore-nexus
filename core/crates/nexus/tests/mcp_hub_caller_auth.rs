@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use nexus::daemon::command_worker;
 use nexus::daemon::daemon_ipc;
 use nexus::daemon::session_key_proof::{sign_from_key_file, sign_with_seed};
 use nexus::daemon::AppState;
@@ -13,8 +14,8 @@ use nexus::operator_provenance::{
 use nexus_common::time::now;
 use nexus_common::Config;
 use nexus_contracts::{
-    codes, Caller, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind, Locality,
-    McpGrantEffect, McpGrantSetRequest, RegisterRequest, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind, Locality,
+    RegisterRequest, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::Store;
 use serde_json::{json, Value};
@@ -172,17 +173,21 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
         .unwrap()
         .enforce_session_key_proof = true;
 
-    // Spin up a minimal mock `hub.sock` capturing `actor` on `grants.set` and replying to `grants.list`.
+    // Spin up a minimal mock `hub.sock` persisting grants written by `grants.set`, capturing
+    // `actor`, and returning stored entries from `grants.list`.
     let hub_sock = state_dir.join("hub.sock");
     let listener = UnixListener::bind(&hub_sock).expect("bind hub.sock");
     let recorded_actors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stored_grants: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let actors_clone = Arc::clone(&recorded_actors);
+    let grants_clone = Arc::clone(&stored_grants);
     let hub_task = tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
             let actors_inner = Arc::clone(&actors_clone);
+            let grants_inner = Arc::clone(&grants_clone);
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
@@ -193,27 +198,32 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
                     let op = req["method"].as_str().unwrap_or("");
                     let params = req["params"].clone();
                     let result = match op {
-                        "grants.list" => json!({
-                            "revision": 1,
-                            "defaultPolicy": "allow_local",
-                            "updatedAt": 1,
-                            "grants": []
-                        }),
+                        "grants.list" => {
+                            let entries = grants_inner.lock().unwrap().clone();
+                            json!({
+                                "revision": 1 + entries.len(),
+                                "defaultPolicy": "allow_local",
+                                "updatedAt": 2,
+                                "grants": entries
+                            })
+                        }
                         "grants.set" => {
                             if let Some(actor) = params["actor"].as_str() {
                                 actors_inner.lock().unwrap().push(actor.to_string());
                             }
+                            let entry = json!({
+                                "agentId": params["agentId"],
+                                "target": params["target"],
+                                "effect": params["effect"],
+                                "updatedAt": 2,
+                                "updatedBy": params["actor"],
+                                "note": params["note"]
+                            });
+                            grants_inner.lock().unwrap().push(entry.clone());
                             json!({
                                 "revision": 2,
                                 "changed": true,
-                                "entry": {
-                                    "agentId": params["agentId"],
-                                    "target": params["target"],
-                                    "effect": params["effect"],
-                                    "updatedAt": 2,
-                                    "updatedBy": params["actor"],
-                                    "note": params["note"]
-                                }
+                                "entry": entry
                             })
                         }
                         other => panic!("unexpected hub IPC method {other}"),
@@ -226,6 +236,8 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
             });
         }
     });
+
+    let worker = command_worker::spawn(state.clone());
 
     let probe = FakeProbe;
     let ipc_caller = Some(DaemonIpcCaller {
@@ -242,14 +254,32 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
         tier: Tier::Agent,
         device_authority: None,
     });
-    let make_req = |id: &str| DaemonIpcRequest {
+    let target_agent_id = target.agent_id.clone().expect("target agent_id").0;
+    let make_grant_req = |id: &str| DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         request_id: id.into(),
         token: TEST_IPC_TOKEN.into(),
         caller: ipc_caller.clone(),
-        call: DaemonIpcCall::Query {
-            method: "plugin.mcp.grants".into(),
+        call: DaemonIpcCall::Command {
+            command_id: id.into(),
+            kind: "mcp_hub.grant".into(),
+            params: json!({
+                "agent": target_agent_id,
+                "target": "demo",
+            }),
+            idempotency_key: None,
+        },
+    };
+    let make_list_req = |id: &str| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: id.into(),
+        token: TEST_IPC_TOKEN.into(),
+        caller: ipc_caller.clone(),
+        call: DaemonIpcCall::Command {
+            command_id: id.into(),
+            kind: "mcp_hub.list".into(),
             params: json!({}),
+            idempotency_key: None,
         },
     };
 
@@ -257,7 +287,7 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
     let denied = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        make_req("req-no-proof"),
+        make_grant_req("cmd-no-proof"),
         &PeerProvenance::UnixSocket {
             pid: Some(502),
             uid: Some(1000),
@@ -276,7 +306,7 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
     // 2. Wrong signing key MUST be refused under enforcement.
     let bad_proof = sign_with_seed(
         &[0x99u8; 32],
-        "req-bad-proof",
+        "cmd-bad-proof",
         TEST_BOOT_ID,
         "ck_admin_managed",
         now(),
@@ -284,7 +314,7 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
     let denied_bad = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        make_req("req-bad-proof"),
+        make_grant_req("cmd-bad-proof"),
         &PeerProvenance::UnixSocket {
             pid: Some(502),
             uid: Some(1000),
@@ -300,63 +330,77 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
         "wrong-key proof must be refused: {denied_bad:?}"
     );
 
-    // 3. Valid detached Ed25519 proof signed from the session's .key file MUST succeed.
-    let proof = sign_from_key_file(
+    // 3. Valid detached Ed25519 proof on `mcp_hub.grant` executes through command_worker ->
+    //    routing -> hub.sock `grants.set` and attributes the real admin agent (never "operator:...").
+    let grant_proof = sign_from_key_file(
         &key_file,
-        "req-with-proof",
+        "cmd-grant-with-proof",
         TEST_BOOT_ID,
         "ck_admin_managed",
         now(),
     )
-    .expect("sign proof from minted session key");
-    let allowed = daemon_ipc::handle_request_with_key_proof(
+    .expect("sign grant proof from minted session key");
+    let grant_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        make_req("req-with-proof"),
+        make_grant_req("cmd-grant-with-proof"),
         &PeerProvenance::UnixSocket {
             pid: Some(502),
             uid: Some(1000),
         },
         &probe,
         TEST_BOOT_ID,
-        Some(&proof),
+        Some(&grant_proof),
     )
     .await;
     assert!(
-        allowed.error.is_none(),
-        "valid signed session proof must succeed: {allowed:?}"
+        grant_resp.error.is_none(),
+        "valid signed mcp_hub.grant must succeed: {grant_resp:?}"
     );
-
-    // 4. Grant mutation attributes the real admin agent (never "operator:...").
-    let mutation = state
-        .mcp_hub_set_grant(
-            &Caller {
-                agent_id: Some(admin_agent_id.clone()),
-                session: admin.session_id.clone(),
-                name: "alpha-admin".into(),
-                project: "default".into(),
-                tier: Tier::Admin,
-                locality: Locality::Local,
-                access: None,
-                principal_id: None,
-            },
-            McpGrantSetRequest {
-                agent: target.agent_id.clone().unwrap().0,
-                target: "demo".into(),
-                note: None,
-                expected_revision: None,
-            },
-            McpGrantEffect::Allow,
-        )
-        .await
-        .expect("admin agent grant succeeds");
-    assert!(mutation.changed);
-    let actors = recorded_actors.lock().unwrap().clone();
+    let grant_result = grant_resp.result.expect("grant result");
+    assert_eq!(grant_result["changed"], json!(true));
+    let expected_actor = format!("agent:default:alpha-admin:{}", admin_agent_id.0);
+    assert_eq!(grant_result["entry"]["updatedBy"], json!(expected_actor));
     assert_eq!(
-        actors,
-        vec![format!("agent:default:alpha-admin:{}", admin_agent_id.0)],
+        recorded_actors.lock().unwrap().clone(),
+        vec![expected_actor.clone()],
         "MCP grant audit actor must identify the admin agent, never operator"
     );
 
+    // 4. Valid detached Ed25519 proof on `mcp_hub.list` executes through command_worker ->
+    //    routing -> hub.sock `grants.list` and returns the grant just written.
+    let list_proof = sign_from_key_file(
+        &key_file,
+        "cmd-list-with-proof",
+        TEST_BOOT_ID,
+        "ck_admin_managed",
+        now(),
+    )
+    .expect("sign list proof from minted session key");
+    let list_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        make_list_req("cmd-list-with-proof"),
+        &PeerProvenance::UnixSocket {
+            pid: Some(502),
+            uid: Some(1000),
+        },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&list_proof),
+    )
+    .await;
+    assert!(
+        list_resp.error.is_none(),
+        "valid signed mcp_hub.list must succeed: {list_resp:?}"
+    );
+    let list_result = list_resp.result.expect("list result");
+    let grants = list_result["grants"].as_array().expect("grants array");
+    assert_eq!(grants.len(), 1, "expected persisted grant: {list_result}");
+    assert_eq!(grants[0]["agentId"], json!(target_agent_id));
+    assert_eq!(grants[0]["target"], json!("demo"));
+    assert_eq!(grants[0]["updatedBy"], json!(expected_actor));
+
+    worker.abort();
     hub_task.abort();
 }
