@@ -1964,6 +1964,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
         registerRpcHandler: () => undefined,
         registerStreamHandler: () => undefined,
         onLinkRenamed: () => () => undefined,
+        onLinkModeChanged: () => () => undefined,
         onGrantChanged: () => () => undefined,
         onPeerConnected: (fn: (node: string) => void) => {
           onConnected = fn;

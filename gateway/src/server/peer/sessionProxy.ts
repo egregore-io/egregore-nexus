@@ -425,6 +425,24 @@ export function registerPeerSessionHandlers(
     }
   });
 
+  manager.onLinkModeChanged(async ({ node, mode }) => {
+    if (mode !== "talk") return;
+    const db = await Promise.resolve(home.db());
+    for (const entry of [...activeStreams]) {
+      if (entry.peerNode !== node) continue;
+      const stillAllowed = await isPeerAuthorizedForAgent(db, {
+        peerNode: entry.peerNode,
+        agentId: entry.agentId,
+        capability: entry.operation,
+        expectedGeneration: entry.linkGeneration,
+      }).catch(() => false);
+      if (!stillAllowed) {
+        activeStreams.delete(entry);
+        entry.close("link_mode_downgraded");
+      }
+    }
+  });
+
   manager.onGrantChanged(async ({ node, subjectKind, subjectId }) => {
     if (subjectKind !== "agent") return;
     const db = await Promise.resolve(home.db());

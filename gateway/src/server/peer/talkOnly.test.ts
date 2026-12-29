@@ -1722,4 +1722,199 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       hostNode.db.execute = origExecute;
     }
   });
+
+  it("switches an approved link between owner and talk in place with mutual consent for upgrade and rejects forged upgrades", async () => {
+    const hostNode = await createTalkNode("owner-host", "Owner");
+    const peer = await createTalkNode("peer-desk", "Peer");
+    await seedLocalAgent(hostNode.db, hostNode.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
+    const inv = await hostNode.manager.createInvite({ node: "peer-desk", mode: "owner" });
+    await peer.manager.acceptInvite({ inviteCode: inv.inviteCode });
+    await waitFor(async () =>
+      (await hostNode.manager.listLinks()).some((l) => l.node === "peer-desk" && l.status === "connected"),
+    );
+    const originalHostLinkId = (await getPeerLink(hostNode.db, "peer-desk"))!.linkId;
+    const originalPeerLinkId = (await getPeerLink(peer.db, "owner-host"))!.linkId;
+    expect(originalHostLinkId).toBeTruthy();
+    expect(originalPeerLinkId).toBeTruthy();
+
+    // 1. One-sided downgrade owner -> talk applies immediately on both sides while keeping linkId.
+    const downgraded = await hostNode.manager.setLinkMode("peer-desk", "talk");
+    expect(downgraded.status).toBe("applied");
+    expect(downgraded.link.mode).toBe("talk");
+    await waitFor(async () => (await getPeerLink(peer.db, "owner-host"))?.mode === "talk");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.linkId).toBe(originalHostLinkId);
+    expect((await getPeerLink(peer.db, "owner-host"))?.linkId).toBe(originalPeerLinkId);
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("talk");
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+
+    // 2. Owner-only RPCs are now refused on the downgraded link.
+    const authz = authorizeOriginRemoteSessionCaller(humanCaller("Peer"), "peer-desk", "session.read");
+    if (!authz.ok) throw new Error("expected origin operator caller");
+    const target = {
+      node: "owner-host",
+      agentId: "a_shared",
+      sessionId: "s_shared",
+      runtimeId: "s_shared",
+      remoteName: "shared-bot",
+      qualifiedName: "shared-bot@owner-host",
+    };
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(403);
+
+    // 3. Unsolicited forged peer.mode { mode: "owner", phase: "applied" } is rejected and stays talk.
+    const peerSocket = (peer.manager as unknown as {
+      active: Map<string, { ws: { send(data: string): void } }>;
+    }).active.get("owner-host")!.ws;
+    peerSocket.send(JSON.stringify({
+      t: "peer.mode",
+      mode: "owner",
+      phase: "applied",
+      nodeId: peer.manager.localNodeId,
+      updatedAt: Date.now(),
+    }));
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+
+    // 4. Upgrade request stays pending until the peer accepts; declining clears pending cleanly.
+    const req1 = await hostNode.manager.setLinkMode("peer-desk", "owner");
+    expect(req1.status).toBe("pending");
+    await waitFor(() => peer.manager.getPendingModeUpgrade("owner-host")?.direction === "inbound");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
+    expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("talk");
+
+    const declined = await peer.manager.setLinkMode("owner-host", "talk");
+    expect(declined.status).toBe("declined");
+    await waitFor(() => hostNode.manager.getPendingModeUpgrade("peer-desk") === null);
+    expect(peer.manager.getPendingModeUpgrade("owner-host")).toBeNull();
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
+
+    // 5. Mutual upgrade talk -> owner applies on both sides with the exact same linkId.
+    const req2 = await hostNode.manager.setLinkMode("peer-desk", "owner");
+    expect(req2.status).toBe("pending");
+    await waitFor(() => peer.manager.getPendingModeUpgrade("owner-host")?.direction === "inbound");
+    const accepted = await peer.manager.setLinkMode("owner-host", "owner");
+    expect(accepted.status).toBe("applied");
+    expect(accepted.link.mode).toBe("owner");
+    await waitFor(async () => (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "owner");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.linkId).toBe(originalHostLinkId);
+    expect((await getPeerLink(peer.db, "owner-host"))?.linkId).toBe(originalPeerLinkId);
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("owner");
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("owner");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
+
+    // 6. Offline downgrade reconciles both sides back to talk on reconnect.
+    const activePeerSocket = (peer.manager as unknown as {
+      active: Map<string, { ws: { close(): void } }>;
+    }).active.get("owner-host")!.ws;
+    activePeerSocket.close();
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    const offlineDowngrade = await hostNode.manager.setLinkMode("peer-desk", "talk");
+    expect(offlineDowngrade.status).toBe("applied");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("talk");
+    expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("owner");
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    await waitFor(async () => (await getPeerLink(peer.db, "owner-host"))?.mode === "talk");
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("talk");
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(403);
+
+    // 7. Simultaneous crossed owner upgrade requests both succeed without closing 1008.
+    // Inject both outbound pending requests and deliver the crossed request + applied frames.
+    const hostConn = (hostNode.manager as unknown as {
+      active: Map<string, { ws: { send(data: string): void } }>;
+    }).active.get("peer-desk")!.ws;
+    const peerConn = (peer.manager as unknown as {
+      active: Map<string, { ws: { send(data: string): void } }>;
+    }).active.get("owner-host")!.ws;
+    const [crossA, crossB] = await Promise.all([
+      hostNode.manager.setLinkMode("peer-desk", "owner"),
+      peer.manager.setLinkMode("owner-host", "owner"),
+    ]);
+    expect(crossA.status).toBe("pending");
+    expect(crossB.status).toBe("pending");
+    await waitFor(async () =>
+      (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "owner" &&
+      (await getPeerLink(peer.db, "owner-host"))?.mode === "owner",
+    );
+    // Explicitly replay duplicate crossed `applied` frames and verify the connection stays open.
+    const nowTs = Date.now();
+    hostConn.send(JSON.stringify({ t: "peer.mode", mode: "owner", phase: "applied", nodeId: hostNode.manager.localNodeId, updatedAt: nowTs }));
+    peerConn.send(JSON.stringify({ t: "peer.mode", mode: "owner", phase: "applied", nodeId: peer.manager.localNodeId, updatedAt: nowTs }));
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(hostNode.manager.isPeerConnected("peer-desk")).toBe(true);
+    expect(peer.manager.isPeerConnected("owner-host")).toBe(true);
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("owner");
+    expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("owner");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
+  });
+
+  it("updates outbound reconnect target mode when an originally talk link is upgraded and later downgraded offline", async () => {
+    const hostNode = await createTalkNode("owner-host", "Owner");
+    const peer = await createTalkNode("peer-desk", "Peer");
+    await seedLocalAgent(hostNode.db, hostNode.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
+    const inv = await hostNode.manager.createInvite({ node: "peer-desk", mode: "talk" });
+    await peer.manager.acceptInvite({ inviteCode: inv.inviteCode });
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    await hostNode.manager.approveLink("peer-desk");
+    await waitFor(async () =>
+      (await peer.manager.listLinks()).some((l) => l.node === "owner-host" && l.approvalState === "approved"),
+    );
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+
+    // Mutually upgrade the originally talk link to owner.
+    expect((await hostNode.manager.setLinkMode("peer-desk", "owner")).status).toBe("pending");
+    await waitFor(() => peer.manager.getPendingModeUpgrade("owner-host")?.direction === "inbound");
+    expect((await peer.manager.setLinkMode("owner-host", "owner")).status).toBe("applied");
+    await waitFor(async () => (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "owner");
+
+    const authz = authorizeOriginRemoteSessionCaller(humanCaller("Peer"), "peer-desk", "session.read");
+    if (!authz.ok) throw new Error("expected origin operator caller");
+    const target = {
+      node: "owner-host",
+      agentId: "a_shared",
+      sessionId: "s_shared",
+      runtimeId: "s_shared",
+      remoteName: "shared-bot",
+      qualifiedName: "shared-bot@owner-host",
+    };
+
+    // Disconnect and reconnect without changing mode: outbound target must retain owner (not stale talk).
+    const firstPeerWs = (peer.manager as unknown as {
+      active: Map<string, { ws: { close(): void } }>;
+    }).active.get("owner-host")!.ws;
+    firstPeerWs.close();
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("owner");
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("owner");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("owner");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(200);
+
+    // Disconnect again, downgrade on the dialing peer while offline, then reconnect:
+    // host must reconcile down to talk instead of both sockets starting as owner.
+    const secondPeerWs = (peer.manager as unknown as {
+      active: Map<string, { ws: { close(): void } }>;
+    }).active.get("owner-host")!.ws;
+    secondPeerWs.close();
+    await waitFor(async () => !hostNode.manager.isPeerConnected("peer-desk"));
+    const downgraded = await peer.manager.setLinkMode("owner-host", "talk");
+    expect(downgraded.status).toBe("applied");
+    expect((await getPeerLink(peer.db, "owner-host"))?.mode).toBe("talk");
+    expect((await getPeerLink(hostNode.db, "peer-desk"))?.mode).toBe("owner");
+    await waitFor(async () =>
+      hostNode.manager.isPeerConnected("peer-desk") && peer.manager.isPeerConnected("owner-host"),
+    );
+    await waitFor(async () => (await getPeerLink(hostNode.db, "peer-desk"))?.mode === "talk");
+    expect(peer.manager.currentLinkMode("owner-host")).toBe("talk");
+    expect(hostNode.manager.currentLinkMode("peer-desk")).toBe("talk");
+    expect((await proxyRemoteSessionHistory(peer.manager, target, authz.peerCaller, {})).status).toBe(403);
+  });
 });

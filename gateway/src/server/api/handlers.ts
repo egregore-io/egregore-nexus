@@ -123,6 +123,7 @@ import {
   agentMemorySettingsSchema,
   agentMemoryAgentOverrideSchema,
   peerLinkUpsertSchema,
+  peerLinkModeSchema,
   peerLinkRenameSchema,
   peerLinkVisibilitySchema,
   peerInviteCreateSchema,
@@ -3906,6 +3907,25 @@ export const postLinkRename: Handler = async ({ deps, params, ...rest }) => {
   try {
     const link = await manager.renameLink(node, body.label);
     return ok({ ok: true, from: node, to: link.node, link });
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
+  }
+};
+
+export const postLinkMode: Handler = async ({ deps, params, ...rest }) => {
+  const body = parseBody({ deps, params, ...rest }, peerLinkModeSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  const node = params.node?.trim().toLowerCase() ?? "";
+  if (!node) return fail(400, "peer node name is required", "bad_request");
+  try {
+    const result = await manager.setLinkMode(node, body.mode);
+    return ok({ ok: true, ...result });
   } catch (error) {
     if (error instanceof PeerLinkError) {
       return fail(error.status, error.message, error.code, error.extra);

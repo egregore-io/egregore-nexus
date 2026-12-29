@@ -1134,6 +1134,12 @@ export const peerInviteAcceptSchema = z
     }
   });
 
+export const peerLinkModeSchema = z
+  .object({
+    mode: z.enum(["owner", "talk"]),
+  })
+  .strict();
+
 export const peerLinkRenameSchema = z
   .object({
     label: z
