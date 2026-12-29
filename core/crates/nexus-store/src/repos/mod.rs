@@ -71,9 +71,9 @@ pub use agent_session_messages::{
 pub use agents::{AgentOwner, AgentRef, Agents, NewAgent};
 pub use child_stream_events::{
     child_key, AppendOutcome, ChildStreamBounds, ChildStreamEventRow, ChildStreamEvents,
-    LaneCursor, LaneFilter, LaneMutation, LanePage, LaneSummary, Page as ChildStreamPage,
-    RefusedBy, SessionLoss, MAX_CHILD_JSON_BYTES, MAX_COVERAGE_BYTES, MAX_KEY_BYTES,
-    MAX_SOURCE_REF_BYTES, REFUSED_SENTINEL_KEY,
+    ChildStreamStats, LaneCursor, LaneFilter, LaneMutation, LanePage, LaneSummary,
+    Page as ChildStreamPage, RefusedBy, SessionLoss, MAX_CHILD_JSON_BYTES, MAX_COVERAGE_BYTES,
+    MAX_KEY_BYTES, MAX_SOURCE_REF_BYTES, REFUSED_SENTINEL_KEY,
 };
 pub use command_intents::{
     CommandIntentDepth, CommandIntentReceipt, CommandIntentRow, CommandIntents, NewCommandIntent,

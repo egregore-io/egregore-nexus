@@ -927,13 +927,37 @@ fn loopback_websocket_endpoint_from_log(log: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
+fn read_stderr_log_bounded(stderr_path: &Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_WINDOW_BYTES: u64 = 128 * 1024;
+    let Ok(mut file) = std::fs::File::open(stderr_path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    let mut bytes = Vec::with_capacity(len.min(MAX_WINDOW_BYTES * 2) as usize);
+    if len <= MAX_WINDOW_BYTES * 2 {
+        let _ = (&mut file).take(MAX_WINDOW_BYTES * 2).read_to_end(&mut bytes);
+    } else {
+        let _ = (&mut file).take(MAX_WINDOW_BYTES).read_to_end(&mut bytes);
+        bytes.push(b'\n');
+        if file.seek(SeekFrom::Start(len - MAX_WINDOW_BYTES)).is_ok() {
+            let _ = (&mut file).take(MAX_WINDOW_BYTES).read_to_end(&mut bytes);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(windows)]
 async fn wait_for_windows_websocket_endpoint(
     child: &mut Child,
     stderr_path: &Path,
     deadline: tokio::time::Instant,
 ) -> Result<PathBuf, CodexRpcError> {
     loop {
-        let log = std::fs::read_to_string(stderr_path).unwrap_or_default();
+        let log = read_stderr_log_bounded(stderr_path);
         if let Some(endpoint) = loopback_websocket_endpoint_from_log(&log) {
             return Ok(endpoint);
         }

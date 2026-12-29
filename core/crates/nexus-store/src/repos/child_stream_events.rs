@@ -140,6 +140,14 @@ pub struct ChildStreamEventRow {
     pub created_at: i64,
 }
 
+/// Snapshot of retained volatile child-stream rows, payload bytes, and active owner sessions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChildStreamStats {
+    pub rows: usize,
+    pub bytes: usize,
+    pub sessions: usize,
+}
+
 /// Optional narrowing for [`ChildStreamEvents::page`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneFilter {
@@ -462,6 +470,33 @@ impl<'a> ChildStreamEvents<'a> {
             None
         };
         Ok(LanePage { lanes, next_after })
+    }
+
+    /// Snapshot aggregate row count, retained bytes, and distinct owner sessions across
+    /// `mem.child_stream_events`.
+    pub async fn stats(&self) -> Result<ChildStreamStats, NexusError> {
+        let _gate = self.store.child_lane_gate().lock_owned().await;
+        let mut rows = self
+            .store
+            .stream_conn()
+            .query(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0), COUNT(DISTINCT session_id) \
+                 FROM mem.child_stream_events",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(ChildStreamStats::default());
+        };
+        let count: i64 = row.get(0).map_err(store_err)?;
+        let bytes: i64 = row.get(1).map_err(store_err)?;
+        let sessions: i64 = row.get(2).map_err(store_err)?;
+        Ok(ChildStreamStats {
+            rows: usize::try_from(count.max(0)).unwrap_or(usize::MAX),
+            bytes: usize::try_from(bytes.max(0)).unwrap_or(usize::MAX),
+            sessions: usize::try_from(sessions.max(0)).unwrap_or(usize::MAX),
+        })
     }
 
     /// The owner-level loss summary, when compaction has ever run for the session.

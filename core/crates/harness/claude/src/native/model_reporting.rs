@@ -1258,6 +1258,9 @@ fn parse_session_start_transcript(
     Ok(Some((root, path.map(Into::into))))
 }
 
+const CLAUDE_HOOK_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_CLAUDE_HOOK_PENDING_BYTES: usize = 4 * 1024 * 1024;
+
 fn capture_response_source_inner(
     hook_path: &std::path::Path,
     after_hook_offset: u64,
@@ -1265,60 +1268,101 @@ fn capture_response_source_inner(
     stored_source: Option<(&str, &std::path::Path)>,
     allow_fresh_rotation: bool,
 ) -> std::io::Result<Option<CapturedClaudeResponseSource>> {
-    let bytes = match std::fs::read(hook_path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error),
-    };
+    use std::io::{Read, Seek, SeekFrom};
+
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "ambiguous Claude model source admission",
         )
     };
-    let split = (after_hook_offset as usize).min(bytes.len());
+    let mut file = match std::fs::File::open(hook_path) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let file_len = match file.as_ref() {
+        Some(f) => f.metadata()?.len(),
+        None => 0,
+    };
+    let split = after_hook_offset.min(file_len);
     let mut fresh_selected: Option<(String, std::path::PathBuf)> = None;
     let mut fresh_root: Option<String> = None;
 
-    // Parse fresh records strictly from `split..` so a truncated historical line written before
-    // `after_hook_offset` can never swallow or poison a fresh `SessionStart` after respawn.
-    let mut fresh_stream =
-        serde_json::Deserializer::from_slice(&bytes[split..]).into_iter::<Value>();
-    while let Some(item) = fresh_stream.next() {
-        let value = match item {
-            Ok(value) => value,
-            // The native hook appends one record in pieces. A trailing unfinished record
-            // grants no source authority, including over an earlier complete candidate.
-            Err(error) if error.is_eof() => return Ok(None),
-            Err(_) => return Err(invalid()),
-        };
-        let offset = (split + fresh_stream.byte_offset()) as u64;
-        let Some((root, path)) = parse_session_start_transcript(&value, offset, &invalid)? else {
-            continue;
-        };
-        if allow_fresh_rotation {
-            if fresh_root.as_ref().is_some_and(|prior| prior != &root) {
+    // Stream fresh records strictly from `split..` in bounded chunks so a truncated historical
+    // line before `after_hook_offset` can never poison a fresh `SessionStart`, and large
+    // historical hook logs never allocate O(file_size) buffers into daemon RAM.
+    if let Some(file) = file.as_mut() {
+        file.seek(SeekFrom::Start(split))?;
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_base = split;
+        let mut chunk = [0u8; CLAUDE_HOOK_SCAN_CHUNK_BYTES];
+        loop {
+            let read = file.read(&mut chunk)?;
+            let at_eof = read == 0;
+            if read > 0 {
+                pending.extend_from_slice(&chunk[..read]);
+            }
+            let mut consumed = 0usize;
+            let mut stream = serde_json::Deserializer::from_slice(&pending).into_iter::<Value>();
+            let mut hit_eof_partial = false;
+            while let Some(item) = stream.next() {
+                let value = match item {
+                    Ok(value) => {
+                        consumed = stream.byte_offset();
+                        value
+                    }
+                    // The native hook appends one record in pieces. A trailing unfinished record
+                    // at real EOF grants no source authority, including over an earlier candidate.
+                    Err(error) if error.is_eof() => {
+                        hit_eof_partial = true;
+                        break;
+                    }
+                    Err(_) => return Err(invalid()),
+                };
+                let offset = pending_base + consumed as u64;
+                let Some((root, path)) = parse_session_start_transcript(&value, offset, &invalid)?
+                else {
+                    continue;
+                };
+                if allow_fresh_rotation {
+                    if fresh_root.as_ref().is_some_and(|prior| prior != &root) {
+                        return Err(invalid());
+                    }
+                    fresh_root = Some(root.clone());
+                    if let Some(path) = path {
+                        fresh_selected = Some((root, path));
+                    }
+                    continue;
+                }
+                if let Some(retained) = retained_root {
+                    if root != retained {
+                        return Err(invalid());
+                    }
+                }
+                if let Some(path) = path {
+                    if fresh_selected
+                        .as_ref()
+                        .is_some_and(|(prior, _)| prior != &root)
+                    {
+                        return Err(invalid());
+                    }
+                    fresh_selected = Some((root, path));
+                }
+            }
+            if consumed > 0 {
+                pending.drain(..consumed);
+                pending_base += consumed as u64;
+            }
+            if pending.len() > MAX_CLAUDE_HOOK_PENDING_BYTES {
                 return Err(invalid());
             }
-            fresh_root = Some(root.clone());
-            if let Some(path) = path {
-                fresh_selected = Some((root, path));
+            if at_eof {
+                if hit_eof_partial {
+                    return Ok(None);
+                }
+                break;
             }
-            continue;
-        }
-        if let Some(retained) = retained_root {
-            if root != retained {
-                return Err(invalid());
-            }
-        }
-        if let Some(path) = path {
-            if fresh_selected
-                .as_ref()
-                .is_some_and(|(prior, _)| prior != &root)
-            {
-                return Err(invalid());
-            }
-            fresh_selected = Some((root, path));
         }
     }
 
@@ -1326,20 +1370,50 @@ fn capture_response_source_inner(
         !allow_fresh_rotation || (fresh_root.is_some() && fresh_root.as_deref() == retained_root);
 
     let mut historical_selected: Option<(String, std::path::PathBuf)> = None;
-    if fresh_selected.is_none() && allow_historical_fallback {
-        if let Some(retained) = retained_root {
-            // Historical prefix strictly before `split`: scan line-bounded JSON objects for the
-            // exact retained root, skipping any truncated line left behind by a prior dead run.
-            let prefix = &bytes[..split];
-            let mut base = 0usize;
-            while base < prefix.len() {
+    if fresh_selected.is_none() && allow_historical_fallback && split > 0 {
+        if let (Some(retained), Some(file)) = (retained_root, file.as_mut()) {
+            // Historical prefix strictly before `split`: stream line-bounded JSON objects in
+            // 64 KiB chunks for the exact retained root, skipping any truncated line left behind
+            // by a prior dead run without ever buffering the entire prefix.
+            file.seek(SeekFrom::Start(0))?;
+            let mut remaining = split;
+            let mut pending: Vec<u8> = Vec::new();
+            let mut pending_base: u64 = 0;
+            let mut chunk = [0u8; CLAUDE_HOOK_SCAN_CHUNK_BYTES];
+            let mut skipping_oversized_line = false;
+            loop {
+                let to_read = (chunk.len() as u64).min(remaining) as usize;
+                let read = if to_read == 0 {
+                    0
+                } else {
+                    file.read(&mut chunk[..to_read])?
+                };
+                let at_prefix_end = read == 0;
+                if read > 0 {
+                    remaining = remaining.saturating_sub(read as u64);
+                    if skipping_oversized_line {
+                        if let Some(nl) = chunk[..read].iter().position(|&b| b == b'\n') {
+                            skipping_oversized_line = false;
+                            pending_base += (nl + 1) as u64;
+                            pending.extend_from_slice(&chunk[nl + 1..read]);
+                        } else {
+                            pending_base += read as u64;
+                            continue;
+                        }
+                    } else {
+                        pending.extend_from_slice(&chunk[..read]);
+                    }
+                }
+
+                let mut consumed = 0usize;
+                let mut subslice_base = 0usize;
                 let mut stream =
-                    serde_json::Deserializer::from_slice(&prefix[base..]).into_iter::<Value>();
-                let mut hit_err = false;
+                    serde_json::Deserializer::from_slice(&pending).into_iter::<Value>();
                 while let Some(item) = stream.next() {
                     match item {
                         Ok(value) => {
-                            let offset = (base + stream.byte_offset()) as u64;
+                            consumed = subslice_base + stream.byte_offset();
+                            let offset = pending_base + consumed as u64;
                             if let Ok(Some((root, Some(path)))) =
                                 parse_session_start_transcript(&value, offset, &invalid)
                             {
@@ -1348,20 +1422,64 @@ fn capture_response_source_inner(
                                 }
                             }
                         }
-                        Err(_) => {
-                            let err_at = base + stream.byte_offset();
-                            if let Some(rel_nl) = prefix[err_at..].iter().position(|&b| b == b'\n')
-                            {
-                                base = err_at + rel_nl + 1;
-                            } else {
-                                base = prefix.len();
+                        Err(err) if err.is_eof() => {
+                            if at_prefix_end {
+                                if let Some(nl) =
+                                    pending[consumed..].iter().position(|&b| b == b'\n')
+                                {
+                                    consumed += nl + 1;
+                                    subslice_base = consumed;
+                                    stream = serde_json::Deserializer::from_slice(
+                                        &pending[subslice_base..],
+                                    )
+                                    .into_iter::<Value>();
+                                    continue;
+                                }
                             }
-                            hit_err = true;
+                            break;
+                        }
+                        Err(_) => {
+                            if let Some(nl) = pending[consumed..].iter().position(|&b| b == b'\n')
+                            {
+                                consumed += nl + 1;
+                                subslice_base = consumed;
+                                stream = serde_json::Deserializer::from_slice(
+                                    &pending[subslice_base..],
+                                )
+                                .into_iter::<Value>();
+                                continue;
+                            }
+                            if !at_prefix_end && pending.len() < MAX_CLAUDE_HOOK_PENDING_BYTES {
+                                break;
+                            }
+                            pending_base += pending.len() as u64;
+                            pending.clear();
+                            consumed = 0;
+                            if !at_prefix_end {
+                                skipping_oversized_line = true;
+                            }
                             break;
                         }
                     }
                 }
-                if !hit_err {
+
+                if consumed > 0 {
+                    pending.drain(..consumed);
+                    pending_base += consumed as u64;
+                }
+                if pending.len() > MAX_CLAUDE_HOOK_PENDING_BYTES {
+                    if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                        pending.drain(..=nl);
+                        pending_base += (nl + 1) as u64;
+                    } else {
+                        pending_base += pending.len() as u64;
+                        pending.clear();
+                        if !at_prefix_end {
+                            skipping_oversized_line = true;
+                        }
+                    }
+                }
+                if at_prefix_end {
                     break;
                 }
             }

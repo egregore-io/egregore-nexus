@@ -83,12 +83,16 @@ VmPeak:\t 9724024 kB
 VmSize:\t 9723940 kB
 VmHWM:\t  790728 kB
 VmRSS:\t  643160 kB
+RssAnon:\t  612000 kB
+RssFile:\t   31160 kB
 VmSwap:\t 1188388 kB
 Threads:\t130
 BrokenLineWithoutColon
 ";
     let mem = parse_proc_status_memory(raw);
     assert_eq!(mem.rss_bytes, Some(643_160 * 1024));
+    assert_eq!(mem.rss_anon_bytes, Some(612_000 * 1024));
+    assert_eq!(mem.rss_file_bytes, Some(31_160 * 1024));
     assert_eq!(mem.peak_rss_bytes, Some(790_728 * 1024));
     assert_eq!(mem.swap_bytes, Some(1_188_388 * 1024));
     assert_eq!(mem.virtual_bytes, Some(9_723_940 * 1024));
@@ -118,6 +122,8 @@ fn memory_report_formatter_produces_scannable_status_lines() {
     let report = DaemonMemoryReport {
         process: DaemonProcessMemory {
             rss_bytes: Some(42 * 1024 * 1024),
+            rss_anon_bytes: Some(36 * 1024 * 1024),
+            rss_file_bytes: Some(6 * 1024 * 1024),
             peak_rss_bytes: Some(64 * 1024 * 1024),
             swap_bytes: Some(0),
             virtual_bytes: Some(256 * 1024 * 1024),
@@ -130,6 +136,9 @@ fn memory_report_formatter_produces_scannable_status_lines() {
             stream_events_rows: 120,
             stream_events_bytes: 24 * 1024,
             stream_events_sessions: 4,
+            child_stream_rows: 18,
+            child_stream_bytes: 8 * 1024,
+            child_stream_sessions: 2,
         },
         buffers: DaemonBufferMemory {
             projection_events: 3,
@@ -152,7 +161,9 @@ fn memory_report_formatter_produces_scannable_status_lines() {
     let lines = format_memory_report_lines(&report);
     assert_eq!(lines.len(), 4);
     assert!(lines[0].contains("memory: rss=42.0 MiB peak_rss=64.0 MiB swap=0 B threads=18 fds=42"));
+    assert!(lines[0].contains("anon=36.0 MiB file=6.0 MiB"));
     assert!(lines[1].contains("transport=4.0 MiB identity=12.0 MiB stream_events=120 rows"));
+    assert!(lines[1].contains("child_stream=18 rows (8.0 KiB, 2 sessions)"));
     assert!(lines[2].contains("projection=3 events (1.0 KiB, seen=128, dropped=1)"));
     assert!(lines[3].contains("pty=5 screens=5 acp=2 loops=7 forwarders=5 subagents=3"));
 }
