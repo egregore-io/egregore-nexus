@@ -783,6 +783,61 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(by_id["j-cancel"]["ownerNotified"])
             self.assertTrue(by_id["t-cancel"]["failedTasks"][0]["ownerNotified"])
 
+    async def test_replacement_during_send_preserves_original_delivery_and_both_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "mid-send-replace.json"
+            now = 1_000
+            sent = []
+            replaced = False
+            handler_calls = []
+
+            async def _send(p):
+                nonlocal replaced
+                sent.append(p)
+                if not replaced and p["body"] == "first":
+                    replaced = True
+                    await runner.schedule_task("mid", "same-id", due_at_ms=2_000, payload={"step": 2})
+                    raise _NexusError("offline")
+                return {"messageId": f"m_{len(sent)}"}
+
+            async def _handler(ctx):
+                step = ctx.task["payload"]["step"]
+                handler_calls.append(step)
+                return {"body": "first" if step == 1 else "second"}
+
+            runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            runner.register(
+                define_job(id="mid", owner={"kind": "name", "name": "pm"}, backoff_ms=(500,), run=_handler)
+            )
+            await runner.schedule_task("mid", "same-id", due_at_ms=1_000, payload={"step": 1})
+            await runner.tick()
+
+            self.assertEqual(handler_calls, [1])
+            self.assertEqual([c["body"] for c in sent], ["first"])
+            original_key = sent[0]["idempotencyKey"]
+            self.assertEqual(runner.statuses()[0]["pendingTasks"], 2)
+
+            now = 2_000
+            restarted = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            restarted.register(
+                define_job(id="mid", owner={"kind": "name", "name": "pm"}, backoff_ms=(500,), run=_handler)
+            )
+            await restarted.tick()
+
+            self.assertEqual(handler_calls, [1, 2])
+            self.assertEqual([c["body"] for c in sent], ["first", "first", "second"])
+            self.assertEqual(sent[1]["idempotencyKey"], original_key)
+            self.assertNotEqual(sent[2]["idempotencyKey"], original_key)
+            self.assertEqual(restarted.statuses()[0]["pendingTasks"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

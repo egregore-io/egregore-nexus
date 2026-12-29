@@ -477,6 +477,34 @@ class JobRunner:
             raise ValueError("task_id must be a nonempty string")
         key = f"{job_id}:{clean_task}"
         tasks = self._state.setdefault("tasks", {})
+        existing = tasks.get(key)
+        if (
+            isinstance(existing, dict)
+            and isinstance(existing.get("pendingBody"), str)
+            and isinstance(existing.get("pendingTarget"), dict)
+            and isinstance(existing.get("instanceId"), str)
+        ):
+            old_id = existing["instanceId"]
+            deliveries = self._state.setdefault("pendingTaskDeliveries", {})
+            if old_id not in deliveries:
+                deliveries[old_id] = {
+                    "jobId": job_id,
+                    "taskId": clean_task,
+                    "instanceId": old_id,
+                    "target": existing["pendingTarget"],
+                    "body": existing["pendingBody"],
+                    "idempotencyKey": existing.get("pendingKey"),
+                    "owner": existing.get("owner"),
+                    "status": "pending",
+                    "consecutiveFailures": int(existing.get("consecutiveFailures") or 0),
+                    "lastError": existing.get("lastError"),
+                    "nextRetryAtMs": int(self._clock()),
+                    "ownerNotified": bool(existing.get("ownerNotified")),
+                    "ownerAlertSuppressed": bool(existing.get("ownerAlertSuppressed")),
+                    "ownerAlertError": existing.get("ownerAlertError"),
+                    "ownerAlertNextRetryAtMs": existing.get("ownerAlertNextRetryAtMs"),
+                    "suppressedCount": int(existing.get("suppressedCount") or 0),
+                }
         entry: dict[str, Any] = {
             "jobId": job_id,
             "taskId": clean_task,
@@ -858,39 +886,35 @@ class JobRunner:
                     if target is None:
                         raise ValueError(f"Task '{key}' returned a body with no target or owner")
                     pending_key = ctx.next_send_key()
+                    # Always persist returned task deliveries independently in
+                    # pendingTaskDeliveries[instanceId] before sending so any
+                    # replacement with the same task_id (during run or mid-send)
+                    # never drops the original instance's delivery.
+                    delivery_entry: dict[str, Any] = {
+                        "jobId": job.id,
+                        "taskId": task["taskId"],
+                        "instanceId": instance_id,
+                        "target": target,
+                        "body": result["body"],
+                        "idempotencyKey": pending_key,
+                        "owner": task.get("owner") or job.owner,
+                        "status": "pending",
+                        "consecutiveFailures": 0,
+                        "lastError": None,
+                        "nextRetryAtMs": now_ms,
+                        "ownerNotified": False,
+                        "ownerAlertSuppressed": False,
+                        "ownerAlertError": None,
+                        "ownerAlertNextRetryAtMs": None,
+                        "suppressedCount": 0,
+                    }
+                    self._state.setdefault("pendingTaskDeliveries", {})[instance_id] = delivery_entry
                     current = self._state.setdefault("tasks", {}).get(key)
                     if isinstance(current, dict) and current.get("instanceId") == instance_id:
-                        current["pendingBody"] = result["body"]
-                        current["pendingTarget"] = target
-                        current["pendingKey"] = pending_key
-                        await self._store.save(self._state)
-                        await ctx.send(target, result["body"], idempotency_key=pending_key)
-                    else:
-                        # Task was replaced (e.g. same-ID self-reschedule); persist the
-                        # original instance's delivery independently before sending so a
-                        # failure or restart never drops either instance.
-                        delivery_entry: dict[str, Any] = {
-                            "jobId": job.id,
-                            "taskId": task["taskId"],
-                            "instanceId": instance_id,
-                            "target": target,
-                            "body": result["body"],
-                            "idempotencyKey": pending_key,
-                            "owner": task.get("owner") or job.owner,
-                            "status": "pending",
-                            "consecutiveFailures": 0,
-                            "lastError": None,
-                            "nextRetryAtMs": now_ms,
-                            "ownerNotified": False,
-                            "ownerAlertSuppressed": False,
-                            "ownerAlertError": None,
-                            "ownerAlertNextRetryAtMs": None,
-                            "suppressedCount": 0,
-                        }
-                        self._state.setdefault("pendingTaskDeliveries", {})[instance_id] = delivery_entry
-                        await self._store.save(self._state)
-                        await self._run_pending_task_delivery(job, instance_id, delivery_entry, now_ms)
-                        return
+                        self._state["tasks"].pop(key, None)
+                    await self._store.save(self._state)
+                    await self._run_pending_task_delivery(job, instance_id, delivery_entry, now_ms)
+                    return
         except Exception as exc:  # noqa: BLE001
             current = self._state.setdefault("tasks", {}).get(key)
             if not isinstance(current, dict) or current.get("instanceId") != instance_id:
