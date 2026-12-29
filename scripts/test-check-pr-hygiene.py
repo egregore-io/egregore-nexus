@@ -357,6 +357,112 @@ class CheckPrHygieneTests(unittest.TestCase):
                     os.environ["TEST_PR_BODY"] = prev_body
             self.assertEqual(rc, 0)
 
+    def test_catches_tracker_refs_in_code_commits_and_pr_metadata(self) -> None:
+        ref_small = "T" + "-42"
+        ref_large = "T" + "-2345"
+
+        # Non-test source, commit message, PR title, and PR body all reject both 2-digit and 4-digit IDs.
+        for sample in (ref_small, ref_large):
+            hits = HYGIENE.scan_text(f"// see {sample} for context", "src/app.ts:10")
+            self.assertEqual([h.category for h in hits], ["tracker-ref"])
+            self.assertNotIn(sample, hits[0].detail)
+
+        # In test files, synthetic 1..99 IDs are permitted, while >=100 and leading-zero IDs are rejected.
+        self.assertEqual(
+            HYGIENE.scan_text(f"const chip = '{ref_small}';", "src/chips.test.ts:5", allow_small_test_refs=True),
+            [],
+        )
+        zero_padded = "T" + "-04"
+        for bad in (ref_large, zero_padded, "T" + "-100", f"{ref_small} and {ref_large}"):
+            hits = HYGIENE.scan_text(f"const x = '{bad}';", "src/chips.test.ts:6", allow_small_test_refs=True)
+            self.assertEqual([h.category for h in hits], ["tracker-ref"], msg=f"expected fail for {bad}")
+
+    def test_catches_tracker_slugs_in_branch_and_file_names_and_redacts_stderr(self) -> None:
+        slug_lower = "t" + "1940"
+        slug_dash = "t-" + "2345"
+        ref_small = "T" + "-42"
+        ref_large = "T" + "-1940"
+
+        # Benign names pass.
+        for ok_name in ("feat/composer-typing", "src/utf8.ts", "src/port8080.ts", "tests/test1234.ts"):
+            self.assertEqual(
+                HYGIENE.scan_text(ok_name, "branch name", split_tokens=True, check_tracker_slug=True),
+                [],
+                msg=f"unexpected failure for {ok_name}",
+            )
+
+        # Tracker slugs and refs in branch/file names are caught.
+        for bad_name in (f"fix/{slug_lower}-typing", f"feat/{slug_dash}-flow", f"fix/{ref_small}-old"):
+            hits = HYGIENE.scan_text(bad_name, "branch name", split_tokens=True, check_tracker_slug=True)
+            self.assertEqual(len(hits), 1, msg=f"expected 1 hit for {bad_name}")
+
+        # End-to-end CLI check: test file allows small synthetic ref, rejects >=100, and rejects slug in filename/branch.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-b", "main")
+            (repo / "readme.txt").write_text("init\n", encoding="utf-8")
+            _git(repo, "add", "readme.txt")
+            _git(repo, "commit", "-m", "initial")
+            base = _git(repo, "rev-parse", "HEAD")
+
+            # Clean test file using synthetic 2-digit chip ref passes.
+            (repo / "chips.test.ts").write_text(f"export const sample = '{ref_small}';\n", encoding="utf-8")
+            _git(repo, "add", "chips.test.ts")
+            _git(repo, "commit", "-m", "test: cover chip rendering")
+            good_head = _git(repo, "rev-parse", "HEAD")
+
+            rc_ok, _o, err_ok = _run_cli(
+                ["--repo", str(repo), "--base", base, "--head", good_head, "--branch", "test/chip-rendering"]
+            )
+            self.assertEqual(rc_ok, 0, msg=err_ok)
+
+            # Commit with forbidden filename slug, forbidden PR title/body ref, and forbidden >=100 ref in test.
+            bad_fname = f"{slug_lower}_repro.test.ts"
+            (repo / bad_fname).write_text(f"const x = '{ref_small} {ref_large}';\n", encoding="utf-8")
+            _git(repo, "add", bad_fname)
+            _git(repo, "commit", "-m", f"fix: handle {ref_large} edge case")
+            bad_head = _git(repo, "rev-parse", "HEAD")
+
+            prev_title = os.environ.get("TEST_PR_TITLE")
+            prev_body = os.environ.get("TEST_PR_BODY")
+            os.environ["TEST_PR_TITLE"] = f"fix: resolve {ref_small}"
+            os.environ["TEST_PR_BODY"] = f"Follow-up for {ref_large}"
+            try:
+                rc_bad, out_bad, err_bad = _run_cli(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        good_head,
+                        "--head",
+                        bad_head,
+                        "--branch",
+                        f"fix/{slug_lower}-repro",
+                        "--pr-title-env",
+                        "TEST_PR_TITLE",
+                        "--pr-body-env",
+                        "TEST_PR_BODY",
+                    ]
+                )
+            finally:
+                if prev_title is None:
+                    os.environ.pop("TEST_PR_TITLE", None)
+                else:
+                    os.environ["TEST_PR_TITLE"] = prev_title
+                if prev_body is None:
+                    os.environ.pop("TEST_PR_BODY", None)
+                else:
+                    os.environ["TEST_PR_BODY"] = prev_body
+
+            self.assertEqual(rc_bad, 1)
+            combined = out_bad + err_bad
+            self.assertIn("[tracker-slug] branch name:", combined)
+            self.assertIn("[tracker-ref] PR title:", combined)
+            self.assertIn("[tracker-ref] PR body:", combined)
+            self.assertIn("<REDACTED path>", combined)
+            self.assertNotIn(slug_lower, combined)
+            self.assertNotIn(ref_large, combined)
+
 
 if __name__ == "__main__":
     unittest.main()
