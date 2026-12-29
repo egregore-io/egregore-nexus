@@ -34,6 +34,7 @@ pub mod resolve;
 pub mod resume;
 pub mod send;
 pub mod source;
+pub mod stop;
 pub mod switch;
 pub mod terminal_client;
 pub(crate) mod terminal_viewport;
