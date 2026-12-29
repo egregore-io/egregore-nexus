@@ -2059,7 +2059,7 @@ impl AppState {
                 hub_guard.revoke_now().await;
                 let session_cleanup = failure.requires_session_cleanup();
                 let error = nexus_contracts::ContractError {
-                    code: -32004,
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("codex app-server launch failed: {failure}"),
                 };
                 if initial_prompt.is_some() {
@@ -2251,7 +2251,7 @@ impl AppState {
                 )
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
-                    code: -32004,
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("opencode native-plugin launch failed: {e}"),
                 });
             if let Err(error) = launch_result {
@@ -2421,7 +2421,7 @@ impl AppState {
                 )
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
-                    code: -32004,
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("pty launch failed: {e}"),
                 });
             launch_result.map(|_| supervisor.pty_output(&session))
@@ -2646,7 +2646,7 @@ impl AppState {
                 )
                 .await
                 .map_err(|e| nexus_contracts::ContractError {
-                    code: -32004,
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
                     message: format!("headed mux harness launch failed: {e}"),
                 });
             if launch_result.is_err() && claude_proxy_attached {

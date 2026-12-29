@@ -418,3 +418,44 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
             .is_some());
     }
 }
+
+#[tokio::test]
+async fn missing_harness_binary_launch_failure_uses_internal_error_code() {
+    let state_dir = tempfile::Builder::new()
+        .prefix("launch-err-code-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let missing_bin = state_dir.path().join("does-not-exist-opencode");
+    let _env = crate::cli::ambient::TestEnvGuard::new(&[
+        ("HOME", state_dir.path().to_str()),
+        ("NEXUS_OPENCODE_BIN", missing_bin.to_str()),
+    ]);
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let mut config = Config::default();
+    config.revive_on_startup = false;
+    let state = AppState::wire_pty_with_gateway_stream(store, &config, None);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+
+    let req: SpawnRequest = serde_json::from_value(json!({
+        "kind": "opencode",
+        "name": "missing-bin-probe",
+        "backend": "pty",
+        "headless": false,
+        "cwd": state_dir.path().to_str().unwrap(),
+    }))
+    .unwrap();
+    let err = state
+        .launch_agent(req, "default", None)
+        .await
+        .expect_err("launch must fail when harness binary is missing");
+    assert_eq!(
+        err.code,
+        nexus_contracts::codes::INTERNAL_ERROR,
+        "launch failure must not masquerade as PROJECT_SCOPE_VIOLATION (-32004): {err:?}"
+    );
+    assert!(
+        err.message.contains("opencode native-plugin launch failed"),
+        "unexpected launch failure message: {err:?}"
+    );
+}
