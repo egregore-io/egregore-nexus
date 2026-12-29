@@ -22,7 +22,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/check [all|rust|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|silent-failures|load|hooks-practical|gateway|model-reporting] [extra args]
+Usage: scripts/check [all|rust|rust-fmt|rust-test|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|silent-failures|load|hooks-practical|gateway|model-reporting] [extra args]
 EOF
 }
 
@@ -35,11 +35,19 @@ cd "$(dirname "$0")/.."
 MODE="${1:-all}"
 shift || true
 
-rust_gate() {
+rust_fmt_gate() {
   echo "── rust: fmt ─────────────────────────────"
   (cd core && cargo fmt --all -- --check)
+}
+
+rust_test_gate() {
   echo "── rust: tests $* ────────────────────────"
   (cd core && cargo test "$@")
+}
+
+rust_gate() {
+  rust_fmt_gate
+  rust_test_gate "$@"
 }
 
 rust_workspace_compile_gate() {
@@ -121,6 +129,8 @@ model_reporting_gate() (
 
 case "$MODE" in
   rust)           rust_gate "$@" ;;
+  rust-fmt)       rust_fmt_gate ;;
+  rust-test)      rust_test_gate "$@" ;;
   rust-workspace) rust_workspace_compile_gate ;;
   acceptance)     acceptance_gate ;;
   core-test-layout) core_test_layout_gate ;;

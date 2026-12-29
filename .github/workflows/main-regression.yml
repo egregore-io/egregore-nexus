@@ -78,15 +78,17 @@ jobs:
           restore-keys: |
             cargo-${{ runner.os }}-
       - name: nexus-store gate
-        run: scripts/check rust -p nexus-store
+        run: scripts/check rust-test -p nexus-store
       - name: nexus daemon gate
-        run: scripts/check rust -p egregore-nexus
+        run: scripts/check rust-test -p egregore-nexus
       - name: Rust workspace compile gate
         run: scripts/check rust-workspace
       - name: Restart-survival regression
         run: cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test store_client inbox_consume_reissues_after_daemon_boot_epoch_changes -- --exact
       - name: Acceptance gate
         run: scripts/check acceptance
+      - name: Rust formatting gate
+        run: scripts/check rust-fmt
 
   gateway:
     name: Gateway regression gates
