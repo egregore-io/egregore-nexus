@@ -416,8 +416,17 @@ for line in sys.stdin:
     let att: OperatorKeyAttestation =
         serde_json::from_value(reg.result.unwrap()["attestation"].clone()).unwrap();
 
-    // 3a. Set email + shareEmailWithPeers.
-    let set_params = json!({ "email": "op@example.com", "shareEmailWithPeers": true });
+    // 3a. Set displayName, avatar, email + shareEmailWithPeers with expectedRevision = 0.
+    let initial_rev = lens_res["profileGet"]["result"]["revision"]
+        .as_i64()
+        .expect("revision on owner.profile.get");
+    let set_params = json!({
+        "displayName": "Owner Display",
+        "avatar": { "kind": "identicon", "seed": "owner-seed" },
+        "email": "op@example.com",
+        "shareEmailWithPeers": true,
+        "expectedRevision": initial_rev,
+    });
     let set_resp = send_ipc_query(
         &sock,
         &token,
@@ -428,8 +437,31 @@ for line in sys.stdin:
     .await;
     assert!(set_resp.error.is_none(), "signed set failed: {set_resp:?}");
     let set_res = set_resp.result.unwrap();
+    assert_eq!(set_res["result"]["displayName"], json!("Owner Display"));
+    assert_eq!(set_res["result"]["avatar"]["kind"], json!("identicon"));
     assert_eq!(set_res["result"]["email"], json!("op@example.com"));
     assert_eq!(set_res["result"]["shareEmailWithPeers"], json!(true));
+    let next_rev = set_res["result"]["revision"].as_i64().expect("next revision");
+    assert!(next_rev > initial_rev, "revision must advance on metadata update");
+
+    // 3a-bis. Stale expectedRevision MUST fail with CONFLICT without modifying profile.
+    let stale_params = json!({
+        "displayName": "Stale Name",
+        "expectedRevision": initial_rev,
+    });
+    let stale_resp = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, "op-prof-stale", "owner.profile.update", &stale_params),
+    )
+    .await;
+    assert_eq!(
+        stale_resp.error.as_ref().map(|e| e.code),
+        Some(codes::CONFLICT),
+        "stale expectedRevision must fail with CONFLICT: {stale_resp:?}"
+    );
 
     // 3b. Replay same callId returns same result idempotently.
     let replay_resp = send_ipc_query(
@@ -443,7 +475,7 @@ for line in sys.stdin:
     assert!(replay_resp.error.is_none(), "replay failed: {replay_resp:?}");
     assert_eq!(replay_resp.result.unwrap()["result"]["email"], json!("op@example.com"));
 
-    // 3c. Omit email preserves existing email + shareEmailWithPeers.
+    // 3c. Omit displayName, avatar, email preserves all three.
     let omit_params = json!({ "shareEmailWithPeers": false });
     let omit_resp = send_ipc_query(
         &sock,
@@ -454,7 +486,10 @@ for line in sys.stdin:
     )
     .await;
     assert!(omit_resp.error.is_none(), "omit update failed: {omit_resp:?}");
-    assert_eq!(omit_resp.result.unwrap()["result"]["email"], json!("op@example.com"));
+    let omit_res = omit_resp.result.unwrap();
+    assert_eq!(omit_res["result"]["displayName"], json!("Owner Display"));
+    assert_eq!(omit_res["result"]["avatar"]["kind"], json!("identicon"));
+    assert_eq!(omit_res["result"]["email"], json!("op@example.com"));
 
     // 3d. Mismatched proof/target MUST be rejected.
     let mut tampered = sign_live_command(
@@ -480,8 +515,13 @@ for line in sys.stdin:
         "tampered params must be refused: {tampered_resp:?}"
     );
 
-    // 3e. Explicit null clears email.
-    let clear_params = json!({ "email": null });
+    // 3e. Explicit null clears displayName, avatar, and email.
+    let clear_params = json!({
+        "displayName": null,
+        "avatar": null,
+        "email": null,
+        "expectedRevision": next_rev,
+    });
     let clear_resp = send_ipc_query(
         &sock,
         &token,
@@ -491,7 +531,10 @@ for line in sys.stdin:
     )
     .await;
     assert!(clear_resp.error.is_none(), "null clear failed: {clear_resp:?}");
-    assert!(clear_resp.result.unwrap()["result"]["email"].is_null());
+    let clear_res = clear_resp.result.unwrap();
+    assert!(clear_res["result"]["displayName"].is_null());
+    assert!(clear_res["result"]["avatar"].is_null());
+    assert!(clear_res["result"]["email"].is_null());
 
     state
         .plugin_manager

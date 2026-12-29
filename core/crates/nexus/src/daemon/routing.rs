@@ -87,15 +87,33 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_present_nullable_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        other => Some(other),
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OwnerProfileUpdateParams {
     #[serde(default)]
     name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_present_nullable_string")]
+    display_name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_value")]
+    avatar: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_string")]
     email: Option<Option<String>>,
     #[serde(default)]
     share_email_with_peers: Option<bool>,
+    #[serde(default)]
+    expected_revision: Option<i64>,
 }
 
 async fn read_shared_owner_email(
@@ -129,9 +147,44 @@ where
         .ok_or_else(|| NexusError::NotFound("owner identity not found".into()))?;
     let profile_repo = nexus_store::repos::OwnerProfile::new(store);
     let existing = profile_repo.get(&owner.agent_id).await?;
+    let meta_repo = nexus_store::repos::Metadata::new(store);
+    let existing_meta = meta_repo
+        .get(
+            &owner.project,
+            nexus_store::repos::MetadataEntity::Agent,
+            &owner.agent_id,
+        )
+        .await?;
+    if let Some(expected) = req.expected_revision {
+        if existing_meta.revision != expected {
+            return Err(NexusError::Conflict(format!(
+                "owner profile revision mismatch: expected {expected}, current {}",
+                existing_meta.revision
+            )));
+        }
+    }
     let next_name = match req.name.as_deref() {
         Some(raw) => Some(nexus_store::repos::normalize_owner_display_name(raw)?),
         None => None,
+    };
+    let display_name_patch = match req.display_name {
+        None => None,
+        Some(None) => Some(Value::Null),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(Value::Null)
+            } else {
+                Some(Value::String(
+                    nexus_store::repos::normalize_owner_display_name(trimmed)?,
+                ))
+            }
+        }
+    };
+    let avatar_patch = match req.avatar {
+        None => None,
+        Some(None) => Some(Value::Null),
+        Some(Some(val)) => Some(val),
     };
     let email_provided = req.email.is_some();
     let next_email = match req.email {
@@ -142,6 +195,28 @@ where
     let next_share = req
         .share_email_with_peers
         .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.share_email_with_peers));
+
+    let mut meta_patch = serde_json::Map::new();
+    if let Some(v) = display_name_patch {
+        meta_patch.insert("displayName".into(), v);
+    }
+    if let Some(v) = avatar_patch {
+        meta_patch.insert(nexus_store::repos::AGENT_AVATAR_METADATA_KEY.into(), v);
+    }
+    let updated_meta = if !meta_patch.is_empty() {
+        meta_repo
+            .merge_patch(
+                &owner.project,
+                nexus_store::repos::MetadataEntity::Agent,
+                &owner.agent_id,
+                &Value::Object(meta_patch),
+                req.expected_revision,
+            )
+            .await?
+    } else {
+        existing_meta
+    };
+
     let mut active_name = owner.name.clone().unwrap_or_default();
     let mut renamed = false;
     if let Some(target_name) = next_name {
@@ -169,8 +244,11 @@ where
     Ok(json!({
         "ownerId": owner.agent_id,
         "name": active_name,
+        "displayName": updated_meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
+        "avatar": updated_meta.metadata.get(nexus_store::repos::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
         "email": updated_row.as_ref().and_then(|row| row.email.clone()),
         "shareEmailWithPeers": updated_row.as_ref().is_some_and(|row| row.share_email_with_peers),
+        "revision": updated_meta.revision,
         "updatedAtMs": updated_row.as_ref().map(|row| row.updated_at_ms),
         "renamed": renamed,
     }))
@@ -3082,11 +3160,22 @@ async fn route_request_inner(
                 .get(&owner.agent_id)
                 .await
                 .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+            let meta = nexus_store::repos::Metadata::new(&state.store)
+                .get(
+                    &owner.project,
+                    nexus_store::repos::MetadataEntity::Agent,
+                    &owner.agent_id,
+                )
+                .await
+                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
             Ok(json!({
                 "ownerId": owner.agent_id,
                 "name": owner.name,
+                "displayName": meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
+                "avatar": meta.metadata.get(nexus_store::repos::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
                 "email": profile.as_ref().and_then(|row| row.email.clone()),
                 "shareEmailWithPeers": profile.as_ref().is_some_and(|row| row.share_email_with_peers),
+                "revision": meta.revision,
                 "updatedAtMs": profile.as_ref().map(|row| row.updated_at_ms),
             }))
         }
