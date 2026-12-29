@@ -1888,6 +1888,15 @@ async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
             "first teardown must still be awaiting the blocked pass"
         );
 
+        // Synchronous teardown while the first graceful teardown is awaiting must preserve the
+        // draining slot instead of removing it underneath the await.
+        wiring.teardown_session_transports(&sid);
+        assert_eq!(
+            wiring.memory_stats().1,
+            1,
+            "synchronous teardown while awaiting must preserve draining slot ownership"
+        );
+
         // A concurrent second teardown while the first is awaiting must fail closed (never remove
         // the slot or report Ok before the blocked pass finishes).
         let second_teardown = wiring
@@ -1913,6 +1922,15 @@ async fn graceful_teardown_fails_closed_on_timeout_and_join_error() {
             wiring.memory_stats().1,
             1,
             "slot ownership must remain held after timeout until the in-flight pass checkpoints"
+        );
+
+        // Synchronous teardown after timeout (before sink release) must not remove the slot or
+        // abort the restored in-flight pass.
+        wiring.teardown_session_transports(&sid);
+        assert_eq!(
+            wiring.memory_stats().1,
+            1,
+            "synchronous teardown after timeout must not abort or remove the draining pass"
         );
 
         // After timeout and before sink release, a different owner's claim must be refused

@@ -300,9 +300,9 @@ fn release_all_native_forwarders(
         .lock()
         .expect("native forwarder set poisoned");
     let keys: Vec<(String, SessionId)> = slots
-        .keys()
-        .filter(|(_, s)| s == session)
-        .cloned()
+        .iter()
+        .filter(|((_, s), slot)| s == session && !slot.draining)
+        .map(|(key, _)| key.clone())
         .collect();
     for key in keys {
         if let Some(slot) = slots.remove(&key) {
