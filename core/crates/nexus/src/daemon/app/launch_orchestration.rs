@@ -732,14 +732,8 @@ impl AppState {
                             }
                         }
                     }
-                    // Provision a single proxied CODEX_HOME that symlinks sessions/config and
-                    // carries a WAL-safe state_*.sqlite snapshot so headless codex-acp starts in
-                    // <1s without backfilling gigabytes of rollouts.
-                    // - When an account is attached in Nexus (or `OPENAI_API_KEY` was supplied),
-                    //   write a placeholder-only `auth.json` (proxy injects the real credential).
-                    // - When unattached (no Nexus account binding or key), symlink machine
-                    //   `~/.codex/auth.json` so pass-through proxy requests do not send a bogus
-                    //   `nx_proxy_placeholder_*` bearer token and fail with HTTP 401.
+                    // Provision a single proxied session home: placeholder auth when bound to an
+                    // account or explicit key; otherwise link host auth so pass-through works.
                     let server_dir = std::path::Path::new(self.nexus_home())
                         .join("codex-sessions")
                         .join(&session.0);
@@ -747,7 +741,7 @@ impl AppState {
                         match crate::daemon::account_launch::lookup_account_ref_checked(
                             &self.store,
                             agent_id,
-                            "codex",
+                            harness,
                         )
                         .await
                         {
@@ -760,7 +754,7 @@ impl AppState {
                                 return Err(nexus_contracts::ContractError {
                                     code: -32004,
                                     message: format!(
-                                        "failed to confirm Codex account binding state (refusing host auth fallback): {err}"
+                                        "failed to confirm account binding state (refusing host auth fallback): {err}"
                                     ),
                                 });
                             }
@@ -770,26 +764,29 @@ impl AppState {
                         .rev()
                         .find(|(k, _)| k == "OPENAI_API_KEY")
                         .is_some_and(|(_, v)| !v.trim().is_empty());
-                    let use_placeholder_auth = account_ref
+                    let placeholder_key = (account_ref
                         .as_deref()
                         .is_some_and(|r| !r.trim().is_empty())
-                        || has_env_api_key;
-                    let prep_res = if use_placeholder_auth {
-                        let placeholder_key = format!("nx_proxy_placeholder_{agent_id}");
-                        crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
-                            &server_dir,
-                            &placeholder_key,
-                            Some(store_home),
-                            resume_key,
-                        )
-                        .await
-                    } else {
-                        crate::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
-                            &server_dir,
-                            Some(store_home),
-                            resume_key,
-                        )
-                        .await
+                        || has_env_api_key)
+                        .then(|| format!("nx_proxy_placeholder_{agent_id}"));
+                    let prep_res = match placeholder_key.as_deref() {
+                        Some(key) => {
+                            crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+                                &server_dir,
+                                key,
+                                Some(store_home),
+                                resume_key,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+                                &server_dir,
+                                Some(store_home),
+                                resume_key,
+                            )
+                            .await
+                        }
                     };
                     match prep_res {
                         Ok(proxied_home) => {
