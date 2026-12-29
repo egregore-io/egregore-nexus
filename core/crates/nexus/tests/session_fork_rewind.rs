@@ -3,6 +3,8 @@
 //! `thread/fork` wiring through `RoutingTurnExec`, real Claude JSONL truncation, and headed
 //! Antigravity rewind driver invocation.
 
+#![cfg(unix)]
+
 use std::sync::{Arc, Mutex};
 
 use futures::{SinkExt, StreamExt};

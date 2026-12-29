@@ -8,6 +8,8 @@
 //!
 //! Run: `cargo test -p egregore-nexus --test claude_subagent_approvals`
 
+#![cfg(unix)]
+
 use std::process::{Command, Stdio};
 use std::time::Duration;
 

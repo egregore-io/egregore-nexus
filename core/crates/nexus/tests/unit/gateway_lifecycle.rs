@@ -946,8 +946,15 @@ fn windows_gateway_cmd_shim_unwraps_directly_to_node_exe() {
 
     let resolved = resolve_gateway_installation(None, Some(npm_dir.as_os_str().to_os_string()), true)
         .expect("must unwrap nexus-gateway.cmd directly to node.exe");
-    assert_eq!(resolved.executable, node_exe);
-    assert_eq!(resolved.args, vec![script.into_os_string()]);
+    assert_eq!(
+        fs::canonicalize(&resolved.executable).unwrap(),
+        fs::canonicalize(&node_exe).unwrap()
+    );
+    assert_eq!(resolved.args.len(), 1);
+    assert_eq!(
+        fs::canonicalize(Path::new(&resolved.args[0])).unwrap(),
+        fs::canonicalize(&script).unwrap()
+    );
 }
 
 #[test]
@@ -972,5 +979,8 @@ fn bundled_node_near_exe_is_resolved_for_standalone_windows_bundles() {
     fs::write(&sibling_node, b"MZnode").unwrap();
     let found_sibling = resolve_bundled_node_near_exe(Some(&nexus_exe), true)
         .expect("must find sibling bin/node.exe");
-    assert_eq!(found_sibling, sibling_node);
+    assert_eq!(
+        fs::canonicalize(&found_sibling).unwrap(),
+        fs::canonicalize(&sibling_node).unwrap()
+    );
 }

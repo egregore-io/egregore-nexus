@@ -641,17 +641,26 @@ fn gateway_unit_wires_recording_worker_when_provisioned() {
         ..spec()
     };
     let unit = systemd_unit(&s);
-    assert!(
-        unit.contains(&format!("NEXUS_RECORDING_PYTHON={}", py.display())),
-        "{unit}"
+    let escape_unit_value = |value: &str| {
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%")
+            .replace(['\n', '\r'], "")
+    };
+    let expected_python = format!(
+        "Environment=\"{}\"",
+        escape_unit_value(&format!("NEXUS_RECORDING_PYTHON={}", py.display()))
     );
-    assert!(
-        unit.contains(&format!(
+    let expected_root = format!(
+        "Environment=\"{}\"",
+        escape_unit_value(&format!(
             "NEXUS_RECORDING_ROOT={}",
             dir.path().join("recordings").display()
-        )),
-        "{unit}"
+        ))
     );
+    assert!(unit.contains(&expected_python), "{unit}");
+    assert!(unit.contains(&expected_root), "{unit}");
 
     let plist = launchd_plist(&s);
     assert!(plist.contains("<key>NEXUS_RECORDING_PYTHON</key>"), "{plist}");

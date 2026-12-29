@@ -3429,6 +3429,7 @@ async fn before_auto_reply_required_and_attempted_fail_closed() {
         generation: "gen-ar".into(),
         events: vec!["before_send".into(), "before_auto_reply".into()],
         active_events: None,
+        ..Default::default()
     });
     // 4a) TimedOut
     assert_eq!(

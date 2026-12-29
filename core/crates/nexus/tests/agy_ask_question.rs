@@ -2,6 +2,8 @@
 //! detection -> ACP v1 `elicitation/create` (`mode: "form"`) -> fail-closed multi-step PTY
 //! answer-back via `ScreenApprovalTracker` + `HookDecisionBroker`.
 
+#![cfg(unix)]
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

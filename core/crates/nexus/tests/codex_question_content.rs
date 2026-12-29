@@ -4,6 +4,8 @@
 //!
 //! Run: `cargo test -p egregore-nexus --test codex_question_content`
 
+#![cfg(unix)]
+
 use std::time::Duration;
 
 use nexus::daemon::hook_decisions::{

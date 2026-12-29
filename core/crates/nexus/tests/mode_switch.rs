@@ -3,6 +3,8 @@
 
 #![recursion_limit = "256"]
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{

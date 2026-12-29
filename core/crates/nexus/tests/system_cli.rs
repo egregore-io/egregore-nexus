@@ -212,6 +212,17 @@ fn operator() -> DaemonIpcCaller {
     }
 }
 
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 #[tokio::test]
 async fn cli_round_trips_against_a_live_daemon_ipc() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
@@ -225,7 +236,7 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
         home.path(),
         Arc::new(CleanProbe {
             pid: std::process::id(),
-            euid: unsafe { libc::geteuid() },
+            euid: current_euid(),
         }),
     )
     .unwrap();

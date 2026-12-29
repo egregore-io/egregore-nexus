@@ -20,6 +20,7 @@ use nexus_contracts::{SessionId, TurnObservation, TurnState};
 use nexus_harness_codex::CodexBridge;
 use nexus_pty::{HarnessInput, PtySession, TerminalAttachment, TerminalBackend, TerminalWriter};
 use portable_pty::{CommandBuilder, PtySize};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::broadcast;
 
@@ -108,6 +109,7 @@ fn unique_session(prefix: &str) -> SessionId {
     ))
 }
 
+#[cfg(unix)]
 async fn wait_for_held_notice(stream: &mut UnixStream) -> String {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {

@@ -88,6 +88,7 @@ test ! -f fail
         expected_handle: Some("work@example.com".into()),
         env_overrides: Vec::new(),
         env_unset: vec!["GEMINI_API_KEY".into()],
+        ..Default::default()
     };
     let make_adapter = |expected: Option<&str>, isolated_home: Option<&Path>| {
         let mut launch_env = vec![
@@ -181,12 +182,14 @@ test ! -f fail
         expected_handle: Some("alice@example.com".into()),
         env_overrides: vec![("HOME".into(), home_a.to_string_lossy().into_owned())],
         env_unset: vec!["GEMINI_API_KEY".into()],
+        ..Default::default()
     };
     let acc_b = ResolvedLaunchAccount {
         account_ref: Some("acc_bravo".into()),
         expected_handle: Some("bravo@example.com".into()),
         env_overrides: vec![("HOME".into(), home_b.to_string_lossy().into_owned())],
         env_unset: vec!["GEMINI_API_KEY".into()],
+        ..Default::default()
     };
     headed(root, Some(&acc_a)).await.unwrap();
     headed(root, Some(&acc_b)).await.unwrap();
