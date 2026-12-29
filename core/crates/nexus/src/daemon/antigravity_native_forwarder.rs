@@ -1505,6 +1505,12 @@ impl AntigravityTurnCompletion {
                 end_offset,
                 proof,
             } => {
+                // Only live adoption of an already-running pane may reconstruct an open turn
+                // from historical hooks. A freshly spawned `--resume` incarnation starts after
+                // the previous process exited and must never inherit a killed turn as live.
+                if !self.adopting {
+                    return;
+                }
                 let parsed = nexus_harness_antigravity::native::transcript::parse_hook_record(
                     &record, end_offset,
                 );

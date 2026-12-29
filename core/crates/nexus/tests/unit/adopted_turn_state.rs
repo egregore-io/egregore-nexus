@@ -670,3 +670,105 @@ async fn empty_text_alias_after_turn_end_does_not_re_busy_session() {
         "empty text alias after TurnEnd must not re-mark activity liveness busy: {snap:?}"
     );
 }
+
+#[test]
+fn forced_restart_resume_ignores_killed_open_turn_and_settles_on_session_start() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // 1. Headed Antigravity killed mid-turn leaves an unclosed PreInvocation in hooks.jsonl.
+    // A freshly spawned --resume incarnation (adopting=false) must NOT inherit the dead turn
+    // as NativeOpen, and its fresh SessionStart must settle cleanly to VerifiedIdle.
+    let agy_hooks = temp.path().join("agy-forced-restart-hooks.jsonl");
+    let cid = "conv-forced-restart-agy";
+    append_line(
+        &agy_hooks,
+        &json!({
+            "event": "PreInvocation",
+            "at": 1000,
+            "payload": {
+                "conversationId": cid,
+                "rootConversationId": cid,
+                "invocationNum": 0,
+                "lastUserInput": "interrupted task"
+            }
+        })
+        .to_string(),
+    );
+
+    let agy_owner = AntigravityTurnCompletion::for_resume(Some(cid.to_owned()), Some(agy_hooks.clone()));
+    agy_owner.attach_hook_source(agy_hooks.clone());
+    agy_owner.attach_resume_identity(Some(cid.to_owned()));
+    agy_owner.seed_adopted_idle(&agy_hooks);
+
+    assert_ne!(
+        agy_owner.observe_turn().state,
+        TurnState::NativeOpen,
+        "freshly resumed Antigravity must not reload a killed incarnation's unclosed PreInvocation"
+    );
+
+    let agy_start = json!({
+        "event": "SessionStart",
+        "at": 2000,
+        "payload": {
+            "conversationId": cid,
+            "rootConversationId": cid
+        }
+    })
+    .to_string();
+    let agy_len = append_line(&agy_hooks, &agy_start);
+    let agy_val: serde_json::Value = serde_json::from_str(&agy_start).unwrap();
+    agy_owner.observe_hooks(&[parse_agy_hook(&agy_val, agy_len)], Some(agy_len), true);
+    assert_eq!(
+        agy_owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "fresh SessionStart after forced restart must settle Antigravity to VerifiedIdle"
+    );
+
+    // 2. Headed Claude killed mid-turn leaves an unclosed UserPromptSubmit in hooks.jsonl.
+    // A freshly spawned --resume incarnation (adopting=false) must NOT inherit the dead turn
+    // as NativeOpen, and its fresh SessionStart must settle cleanly.
+    let claude_hooks = temp.path().join("claude-forced-restart-hooks.jsonl");
+    let sid = "session-forced-restart-claude";
+    append_line(
+        &claude_hooks,
+        &claude_hook_line(
+            "UserPromptSubmit",
+            1000,
+            json!({
+                "session_id": sid,
+                "prompt_id": "p-killed",
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "interrupted task"
+            }),
+        ),
+    );
+
+    let claude_owner = ClaudeTurnCompletion::for_resume(Some(sid.to_owned()), Some(claude_hooks.clone()));
+    claude_owner.attach_hook_source(claude_hooks.clone());
+    claude_owner.attach_resume_identity(Some(sid.to_owned()));
+    claude_owner.seed_adopted_idle(&claude_hooks);
+
+    assert_ne!(
+        claude_owner.observe_turn().state,
+        TurnState::NativeOpen,
+        "freshly resumed Claude must not reload a killed incarnation's unclosed UserPromptSubmit"
+    );
+
+    let claude_start = claude_hook_line(
+        "SessionStart",
+        2000,
+        json!({
+            "session_id": sid,
+            "hook_event_name": "SessionStart",
+            "source": "resume"
+        }),
+    );
+    let claude_len = append_line(&claude_hooks, &claude_start);
+    let claude_val: serde_json::Value = serde_json::from_str(&claude_start).unwrap();
+    claude_owner.observe_hooks(&[parse_claude_hook(&claude_val, claude_len)], Some(claude_len), true);
+    assert_eq!(
+        claude_owner.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "fresh SessionStart after forced restart must settle Claude to VerifiedIdle"
+    );
+}

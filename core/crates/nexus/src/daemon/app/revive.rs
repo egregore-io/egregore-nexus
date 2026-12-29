@@ -1157,10 +1157,11 @@ impl AppState {
                 .await;
         }
 
-        // When returning from headless -> headed, advance any pre-existing sidecar hook/transcript
-        // cursors to current EOF so turns already streamed over ACP while headless are never
-        // replayed by the headed native forwarder, and preserve headless OpenCode DB paths.
-        if !req.headless && currently_headless {
+        // When returning from headless -> headed, or after a forced `--now` headed restart that
+        // may have killed an active turn before its forwarder consumed the final hook/transcript
+        // bytes, advance any pre-existing sidecar cursors to current EOF so killed-turn bytes
+        // never replay into the fresh incarnation and poison Presence::Busy.
+        if !req.headless && (currently_headless || force_now) {
             match harness {
                 SwitchableHarness::Agy => {
                     let state_dir = std::path::PathBuf::from(&self.nexus_home);
@@ -1181,10 +1182,12 @@ impl AppState {
                     )
                     .await
                     .map_err(|error| error.to_contract_error())?;
-                    if let Some(mode) = captured_acp_mode.as_deref() {
-                        repo.set_execution_mode(session, mode, Some(&state_dir))
-                            .await
-                            .map_err(|error| error.to_contract_error())?;
+                    if currently_headless {
+                        if let Some(mode) = captured_acp_mode.as_deref() {
+                            repo.set_execution_mode(session, mode, Some(&state_dir))
+                                .await
+                                .map_err(|error| error.to_contract_error())?;
+                        }
                     }
                 }
                 SwitchableHarness::Claude => {
@@ -1193,7 +1196,7 @@ impl AppState {
                         .await
                         .map_err(|error| error.to_contract_error())?;
                 }
-                SwitchableHarness::OpenCode => {
+                SwitchableHarness::OpenCode if currently_headless => {
                     let repo =
                         nexus_harness_opencode::storage::OpenCodeRuntimeStateRepo::new(&self.store);
                     if repo
@@ -1235,7 +1238,7 @@ impl AppState {
                         }
                     }
                 }
-                SwitchableHarness::Codex => {}
+                SwitchableHarness::OpenCode | SwitchableHarness::Codex => {}
             }
         }
 
