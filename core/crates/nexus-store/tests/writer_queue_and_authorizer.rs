@@ -1732,9 +1732,9 @@ async fn pooled_read_connections_never_block_wal_checkpoint_and_drop_on_timeout_
         .await
         .expect("open daemon store");
     let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
-    let mut policy = make_policy("worker", "worker_");
-    policy.read_deadline_ms = Some(40);
-    let tok = engine.issue_credential(policy).expect("issue worker");
+    let tok = engine
+        .issue_credential(make_policy("worker", "worker_"))
+        .expect("issue worker");
 
     engine
         .plugin_execute(
@@ -1796,9 +1796,14 @@ async fn pooled_read_connections_never_block_wal_checkpoint_and_drop_on_timeout_
     );
 
     // 2. A deadline-hit query drops its connection instead of returning it to the pool.
+    let mut tight_policy = make_policy("worker", "worker_");
+    tight_policy.read_deadline_ms = Some(40);
+    let tight_tok = engine
+        .issue_credential(tight_policy)
+        .expect("issue tight worker");
     let timeout_err = engine
         .plugin_query(
-            &tok,
+            &tight_tok,
             SqlStatement::new(
                 "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 50000000) SELECT sum(x) FROM cnt",
                 vec![],
@@ -1820,6 +1825,9 @@ async fn pooled_read_connections_never_block_wal_checkpoint_and_drop_on_timeout_
     // 3. On Unix, replacing the database file at db_path invalidates pooled connections.
     #[cfg(unix)]
     {
+        let tok = engine
+            .issue_credential(make_policy("worker", "worker_"))
+            .expect("re-issue worker with default deadline");
         let before = engine
             .plugin_query(
                 &tok,

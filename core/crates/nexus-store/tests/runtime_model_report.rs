@@ -2780,6 +2780,12 @@ async fn reopen_and_compatibility_migration_reject_partial_model_schema() {
                 daemon
                     .identity()
                     .conn
+                    .execute("DROP VIEW IF EXISTS core_shared_runtime_status_v1", ())
+                    .await
+                    .unwrap();
+                daemon
+                    .identity()
+                    .conn
                     .execute(
                         &format!("ALTER TABLE agent_runtimes DROP COLUMN {missing}"),
                         (),
@@ -2789,6 +2795,11 @@ async fn reopen_and_compatibility_migration_reject_partial_model_schema() {
             } else {
                 let store = Store::open(path.0.to_str().unwrap()).await.unwrap();
                 store.migrate().await.unwrap();
+                store
+                    .conn
+                    .execute("DROP VIEW IF EXISTS core_shared_runtime_status_v1", ())
+                    .await
+                    .unwrap();
                 store
                     .conn
                     .execute(
@@ -5024,6 +5035,12 @@ async fn current_marker_upgrade_rolls_back_first_statement_and_retains_data() {
     {
         let daemon = path.open().await;
         // Restore the published pre-model schema without changing its seed SQL semantics.
+        daemon
+            .identity()
+            .conn
+            .execute("DROP VIEW IF EXISTS core_shared_runtime_status_v1", ())
+            .await
+            .unwrap();
         for name in [
             "model_observer_token",
             "model_observer_sequence",
@@ -5083,6 +5100,12 @@ async fn malformed_existing_retired_guard_rolls_back_columns_marker_and_preserve
     let path = TempStore::new();
     {
         let daemon = path.open().await;
+        daemon
+            .identity()
+            .conn
+            .execute("DROP VIEW IF EXISTS core_shared_runtime_status_v1", ())
+            .await
+            .unwrap();
         for column in [
             "model_observer_token",
             "model_observer_sequence",
