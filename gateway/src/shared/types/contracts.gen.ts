@@ -204,6 +204,43 @@ export interface AcpRequestSettledEvent {
 	nativeEvidence?: NativeResolutionEvidence;
 }
 
+/** Closed list of operator actions that are never user chat text. */
+export enum NonMessageActionCode {
+	Stop = "stop",
+	Steer = "steer",
+	Compact = "compact",
+	Model = "model",
+	Mode = "mode",
+	Clear = "clear",
+	SlashCommand = "slash_command",
+}
+
+/** Definite outcome reported for every non-message action. */
+export enum ActionOutcomeStatus {
+	/** The action completed or the target was already in the requested state. */
+	Done = "done",
+	/** The action was declined because preconditions, policy, or timing did not allow it. */
+	Refused = "refused",
+	/** The target runtime or transport cannot perform this action. */
+	NotPossible = "not_possible",
+}
+
+/** Unified definite answer returned for a non-message action. */
+export interface ActionOutcome {
+	/** Single action/trace ID preserved from caller through gateway, daemon, and adapter. */
+	actionId: string;
+	/** Fixed non-message action code. */
+	code: NonMessageActionCode;
+	/** Normalized slash command name (without leading `/`) when `code` is `slash_command`. */
+	commandName?: string;
+	/** Definite result: `done`, `refused`, or `not_possible`. */
+	status: ActionOutcomeStatus;
+	/** Plain-words reason explaining the outcome when helpful or required. */
+	reason?: string;
+	/** Resolved runtime session id when known. */
+	sessionId?: SessionId;
+}
+
 /**
  * `nexus admin assign <id> <name>` — a **staged (unnamed)** identity assumes a name whose
  * previous owner died. `id` must be a stable `a_*` agent id or exact
@@ -581,8 +618,9 @@ export interface AgentRuntimeSummary {
 	 */
 	accountLoginHandle?: string;
 	/**
-	 * Human-readable proven sign-in name for this active runtime (email, account label, or
-	 * "This computer's login"); absent/null when uncertain, stale, or stopped.
+	 * Readable sign-in name for humans when the running session's login is proven (real email,
+	 * readable account label, or "This computer's login"); absent/null when uncertain, stale,
+	 * or stopped. Never contains `"unknown-login"` or raw account IDs.
 	 */
 	accountLoginName?: string;
 }
@@ -714,6 +752,94 @@ export interface AgentShowRequest {
 export interface AgentShowResponse {
 	agent: AgentSummary;
 	runtimes: AgentRuntimeSummary[];
+}
+
+/** Effect of one resolved MCP Hub grant rule. */
+export enum LaunchGrantEffect {
+	Allow = "allow",
+	Deny = "deny",
+}
+
+/** One resolved MCP Hub grant rule (`*`, `<provider>`, or `<provider>/<tool>`). */
+export interface LaunchHubGrant {
+	target: string;
+	effect: LaunchGrantEffect;
+}
+
+/** One resolved skill materialized launch-locally (`<skills_dir>/<name>/SKILL.md`). */
+export interface LaunchSkillSpec {
+	name: string;
+	content: string;
+}
+
+/**
+ * Resolved standing instructions (Global Team Rules + Project + Role + Agent layers)
+ * delivered at agent boot/revive via native harness channels and proxy overlay.
+ */
+export interface LaunchStandingInstructions {
+	text: string;
+	sha256?: string;
+	roleId?: string;
+	projectId?: string;
+	versionTag?: string;
+}
+
+/** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
+export interface LaunchConfig {
+	version: number;
+	/** Harness-scoped settings JSON object merged underneath Nexus-protected bridge keys. */
+	settings?: any;
+	/** Agent-local non-Hub MCP servers keyed by server name. */
+	mcpServers?: Record<string, LaunchMcpServerSpec>;
+	/** Resolved MCP Hub access rules synced to `nexus-mcp-hub` before launch. */
+	hubGrants?: LaunchHubGrant[];
+	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
+	skills?: LaunchSkillSpec[];
+	/** Resolved standing instructions compiled from Global Team Rules + Project + Role + Agent. */
+	instructions?: LaunchStandingInstructions;
+}
+
+/** Request to apply or clear a session's resolved launch configuration and role artifacts. */
+export interface ApplyLaunchConfigRequest {
+	sessionId: SessionId;
+	launchConfig?: LaunchConfig;
+}
+
+/** How a harness delivers or enforces one role capability surface. */
+export enum RoleDeliverySupport {
+	Native = "native",
+	Workaround = "workaround",
+	Unsupported = "unsupported",
+}
+
+/** Capability summary for one role delivery surface (instructions, skills, MCP tools, built-in tools). */
+export interface RoleSurfaceCapability {
+	support: RoleDeliverySupport;
+	mechanism: string;
+	survivesCompaction: boolean;
+	note?: string;
+}
+
+/** Honest per-harness report returned whenever role launch configuration is applied to a session. */
+export interface RoleDeliveryCapabilityReport {
+	harness: string;
+	mode: string;
+	instructions: RoleSurfaceCapability;
+	skills: RoleSurfaceCapability;
+	mcpTools: RoleSurfaceCapability;
+	builtinTools: RoleSurfaceCapability;
+	liveUpdateApplied: boolean;
+	restartRequired: boolean;
+	limitations?: string[];
+}
+
+/** Result of applying or clearing a session's launch configuration through the unified role adapter. */
+export interface ApplyLaunchConfigResponse {
+	sessionId: SessionId;
+	applied: boolean;
+	roleId?: string;
+	projectId?: string;
+	report: RoleDeliveryCapabilityReport;
 }
 
 /**
@@ -994,6 +1120,15 @@ export interface ChildStreamsResponse {
 	lanesNextAfter?: ChildLaneCursor;
 	page: ChildStreamPage;
 	sessionLoss?: ChildSessionLoss;
+}
+
+/** Request payload for clearing a session's conversation context without sending chat text. */
+export interface ClearActionRequest {
+	expectedSessionId?: SessionId;
+	agentId?: AgentId;
+	name?: string;
+	actionId?: string;
+	traceId?: string;
 }
 
 /** Compare-and-set revision for one command in a multi-row reorder. */
@@ -1902,6 +2037,12 @@ export interface InterruptRequest {
 	clientMessageId?: string;
 }
 
+/** Why an observed turn began. */
+export enum TurnOrigin {
+	Prompt = "prompt",
+	ByItself = "by_itself",
+}
+
 /** Response emitted only after the adapter accepted the interrupt. */
 export interface InterruptResponse {
 	interrupted: boolean;
@@ -1914,56 +2055,15 @@ export interface InterruptResponse {
 	reason?: string;
 	/** Actual runtime binding selected by the router. */
 	sessionId?: SessionId;
+	/** Identifier of the turn that was stopped or observed, if known. */
+	turnId?: string;
+	/** Origin of the turn that was stopped or observed (`"prompt"` or `"by_itself"`). */
+	turnOrigin?: TurnOrigin;
 }
 
 /** `nexus thread join <name>` (caller joins). */
 export interface JoinThreadRequest {
 	name: string;
-}
-
-/** Effect of one resolved `T-921`/`T-913` MCP Hub grant rule. */
-export enum LaunchGrantEffect {
-	Allow = "allow",
-	Deny = "deny",
-}
-
-/** One resolved MCP Hub grant rule (`*`, `<provider>`, or `<provider>/<tool>`). */
-export interface LaunchHubGrant {
-	target: string;
-	effect: LaunchGrantEffect;
-}
-
-/** One resolved skill materialized launch-locally (`<skills_dir>/<name>/SKILL.md`). */
-export interface LaunchSkillSpec {
-	name: string;
-	content: string;
-}
-
-/**
- * Resolved standing instructions (Global Team Rules + Project + Role + Agent layers)
- * delivered at agent boot/revive via native harness channels and proxy overlay.
- */
-export interface LaunchStandingInstructions {
-	text: string;
-	sha256?: string;
-	roleId?: string;
-	projectId?: string;
-	versionTag?: string;
-}
-
-/** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
-export interface LaunchConfig {
-	version: number;
-	/** Harness-scoped settings JSON object merged underneath Nexus-protected bridge keys. */
-	settings?: any;
-	/** Agent-local non-Hub MCP servers keyed by server name. */
-	mcpServers?: Record<string, LaunchMcpServerSpec>;
-	/** Resolved MCP Hub access rules (`T-921`/`T-913`) synced to `nexus-mcp-hub` before launch. */
-	hubGrants?: LaunchHubGrant[];
-	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
-	skills?: LaunchSkillSpec[];
-	/** Resolved standing instructions compiled from Global Team Rules + Project + Role + Agent. */
-	instructions?: LaunchStandingInstructions;
 }
 
 /** `nexus thread leave <name>` (caller leaves). */
@@ -2403,6 +2503,11 @@ export enum MetadataEntityKind {
 export interface MetadataGetRequest {
 	entity: MetadataEntityKind;
 	id: string;
+	/**
+	 * Optional explicit selector kind for threads (`"id"` or `"name"`). When omitted, untyped
+	 * selectors refuse ambiguous id-vs-name collisions.
+	 */
+	idKind?: string;
 }
 
 /** Metadata response for REST and command-intent callers. */
@@ -2420,12 +2525,27 @@ export interface MetadataSetRequest {
 	entity: MetadataEntityKind;
 	/** Entity id. For threads and agents this may be the public name; messages/sessions use ids. */
 	id: string;
+	/**
+	 * Optional explicit selector kind for threads (`"id"` or `"name"`). When omitted, untyped
+	 * selectors refuse ambiguous id-vs-name collisions.
+	 */
+	idKind?: string;
 	/** Opaque JSON payload. For agents this is an RFC 7396 JSON Merge Patch by default unless `replace` is `true`. */
 	metadata: any;
 	/** Optional optimistic concurrency revision fence (`If-Match` / `expectedRevision`). */
 	expectedRevision?: number;
 	/** Optional full-replace opt-in; agent metadata writes default to RFC 7396 JSON Merge Patch when omitted or `false`. */
 	replace?: boolean;
+}
+
+/** Request payload for switching a session's model without sending chat text. */
+export interface ModelActionRequest {
+	expectedSessionId?: SessionId;
+	agentId?: AgentId;
+	name?: string;
+	modelId: string;
+	actionId?: string;
+	traceId?: string;
 }
 
 /**
@@ -2521,6 +2641,8 @@ export interface NotifySendRequest {
 	source?: string;
 	body: string;
 	idempotencyKey?: string;
+	/** When true, the notification does not wake an away agent and is counted in its away summary. */
+	quiet?: boolean;
 }
 
 /** No key bytes or process authority are returned by registration. */
@@ -3243,8 +3365,19 @@ export interface SendRequest {
 	/** Developer-owned metadata that is committed atomically with the message body. */
 	metadata?: Record<string, unknown>;
 	idempotencyKey?: string;
-	/** True when this send is an automatic reply emitted by the daemon (`T-954`). */
+	/** True when this send is an automatic reply emitted by the daemon. */
 	autoReply?: boolean;
+}
+
+/** Request payload for invoking a named slash command as a structured non-message action. */
+export interface SlashCommandActionRequest {
+	expectedSessionId?: SessionId;
+	agentId?: AgentId;
+	name?: string;
+	commandName: string;
+	args?: string;
+	actionId?: string;
+	traceId?: string;
 }
 
 /** A registered notification source. */
@@ -3666,6 +3799,15 @@ export type HookEvaluationResponse =
 	| { event: "before_send", result: HookBeforeSendResult }
 	| { event: "after_receipt", result: HookAfterReceiptResult }
 	| { event: "before_auto_reply", result: HookBeforeAutoReplyResult };
+
+/** Lifecycle state of a pre-send message hook check before canonical commit. */
+export enum MessageCheckStatus {
+	Checking = "checking",
+	Accepted = "accepted",
+	Changed = "changed",
+	Refused = "refused",
+	Cancelled = "cancelled",
+}
 
 export enum ModelInvalidReason {
 	/** Persisted report JSON could not be trusted; no native decoder evidence is inferred. */

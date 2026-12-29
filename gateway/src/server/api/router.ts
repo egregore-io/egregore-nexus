@@ -299,6 +299,7 @@ const ROUTES: Route[] = [
 
   { method: "POST", pattern: "/agents", projection: { command: COMMAND_KINDS.adminSpawn, status: 201 }, handler: h.postAgent },
   { method: "POST", pattern: "/agents/:id/lifecycle", projection: { commands: [COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive, COMMAND_KINDS.harnessRecover], status: 202 }, handler: h.postAgentLifecycle },
+  { method: "PUT", pattern: "/agents/:id/launch-config", projection: { command: "applyLaunchConfig" }, handler: h.putAgentLaunchConfig },
   { method: "POST", pattern: "/agents/:id/credentials", projection: { command: COMMAND_KINDS.agentCredentialCreate, status: 201 }, handler: h.postAgentCredential },
   { method: "DELETE", pattern: "/agents/:id/credentials/:credentialId", projection: { command: COMMAND_KINDS.agentCredentialRevoke }, handler: h.deleteAgentCredential },
   { method: "DELETE", pattern: "/agents/:id", projection: { commands: [COMMAND_KINDS.adminRemove, COMMAND_KINDS.adminEvict, COMMAND_KINDS.adminDelete] }, handler: h.deleteAgent },

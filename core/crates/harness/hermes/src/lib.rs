@@ -28,6 +28,52 @@ use serde_json::json;
 /// The harness id Hermes runtimes and their children are attributed under.
 pub const HARNESS_ID: &str = "hermes";
 
+/// Honest role-delivery capability summary for Hermes.
+pub fn hermes_role_delivery_capabilities(
+    mode: &str,
+    live_update_applied: bool,
+    hub_enforced: Option<bool>,
+) -> nexus_contracts::RoleDeliveryCapabilityReport {
+    use nexus_contracts::{
+        RoleDeliveryCapabilityReport, RoleDeliverySupport, RoleSurfaceCapability,
+    };
+    let m = nexus_harness_core::normalize_role_mode(mode);
+    let (mcp_tools, mcp_note) = nexus_harness_core::mcp_hub_role_capability(hub_enforced);
+    let builtin_note = "Hermes cannot restrict built-in tools per role; only managed profile instructions, skills, and MCP Hub grants apply.".to_string();
+    let mut limitations = Vec::new();
+    if let Some(note) = mcp_note {
+        limitations.push(note);
+    }
+    limitations.push(builtin_note.clone());
+    limitations.push("Hermes loads managed profile instructions at startup; restart the session for a role change to take effect.".to_string());
+    RoleDeliveryCapabilityReport {
+        harness: HARNESS_ID.to_string(),
+        mode: m.to_string(),
+        instructions: RoleSurfaceCapability {
+            support: RoleDeliverySupport::Workaround,
+            mechanism: "Hermes managed profile standing instructions".to_string(),
+            survives_compaction: true,
+            note: Some("Applies on session start or restart.".to_string()),
+        },
+        skills: RoleSurfaceCapability {
+            support: RoleDeliverySupport::Native,
+            mechanism: "Hermes managed profile skills directory".to_string(),
+            survives_compaction: true,
+            note: Some("Applies on session start or restart.".to_string()),
+        },
+        mcp_tools,
+        builtin_tools: RoleSurfaceCapability {
+            support: RoleDeliverySupport::Unsupported,
+            mechanism: "none".to_string(),
+            survives_compaction: false,
+            note: Some(builtin_note),
+        },
+        live_update_applied,
+        restart_required: true,
+        limitations,
+    }
+}
+
 /// What one child pass did, merged by the daemon into its forwarder statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChildPassStats {

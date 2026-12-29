@@ -97,6 +97,7 @@ import {
   sendSchema,
   spawnSchema,
   agentCredentialCreateSchema,
+  applyLaunchConfigSchema,
   grantTierSchema,
   agentAccessGrantSchema,
   agentOwnerTransferSchema,
@@ -2200,6 +2201,29 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   }
   watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
+};
+
+export const putAgentLaunchConfig: Handler = async (ctx) => {
+  assertLifecycleOperator(ctx.req.caller);
+  const agentId = ctx.params.id!;
+  const body = parseBody(ctx, applyLaunchConfigSchema);
+  if (ctx.req.caller?.devicePrincipal) {
+    return fail(403, "launchConfig is restricted to owner operator sessions");
+  }
+  if (!(await lifecycleTargetOwned(ctx.deps, agentId, body.sessionId))) {
+    return fail(404, `session ${body.sessionId} is not a runtime of agent ${agentId}`, "not_found");
+  }
+  if (!ctx.deps.daemonQuery) {
+    throw new GatewayError(503, "daemon IPC query is unavailable");
+  }
+  const params = body.launchConfig
+    ? { sessionId: body.sessionId, launchConfig: body.launchConfig }
+    : { sessionId: body.sessionId };
+  try {
+    return ok(await ctx.deps.daemonQuery("applyLaunchConfig", params, ctx.req.caller));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
 };
 
 /** Push action names for the operator lifecycle actions (resume has no push action of its own). */

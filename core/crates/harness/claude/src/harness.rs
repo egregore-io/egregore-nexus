@@ -266,6 +266,29 @@ impl ClaudeAdapter {
                         }
                     }
                 }
+            } else if let Some(paths) = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_HOME")
+                .zip(
+                    ctx.env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_SESSION_ID"),
+                )
+                .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+                .map(|((_, home), (_, sid))| {
+                    crate::native::bridge::ClaudeNativeBridgePaths::new(
+                        Path::new(home),
+                        &nexus_contracts::SessionId(sid.clone()),
+                    )
+                })
+            {
+                if paths.bridge_dir.join("launch-skills-plugin").exists() {
+                    let _ = crate::native::bridge::materialize_launch_skills_plugin(&paths, &[])
+                        .map_err(|e| format!("prune Claude launch skills: {e}"))?;
+                }
             }
             Ok(())
         })()

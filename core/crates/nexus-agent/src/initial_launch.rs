@@ -480,7 +480,7 @@ impl Agent {
             let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
             crate::service::ensure_session_id_env(&mut env, &session);
             let launch_config = if let Some(nexus_home) = env_value(&env, "NEXUS_HOME") {
-                let loaded = nexus_common::load_launch_config_snapshot(
+                let loaded = nexus_common::load_launch_config_snapshot_for_spawn(
                     std::path::Path::new(&nexus_home),
                     &session,
                 )

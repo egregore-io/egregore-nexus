@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use typeshare::typeshare;
 
+use crate::ids::SessionId;
+
 /// Current schema version for [`LaunchConfig`].
 pub const LAUNCH_CONFIG_VERSION: u32 = 1;
 
@@ -44,7 +46,7 @@ fn default_launch_config_version() -> u32 {
     LAUNCH_CONFIG_VERSION
 }
 
-/// Effect of one resolved `T-921`/`T-913` MCP Hub grant rule.
+/// Effect of one resolved MCP Hub grant rule.
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -122,7 +124,7 @@ pub struct LaunchConfig {
     #[typeshare(serialized_as = "Record<string, LaunchMcpServerSpec>")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, LaunchMcpServerSpec>,
-    /// Resolved MCP Hub access rules (`T-921`/`T-913`) synced to `nexus-mcp-hub` before launch.
+    /// Resolved MCP Hub access rules synced to `nexus-mcp-hub` before launch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hub_grants: Vec<LaunchHubGrant>,
     /// Resolved skills materialized launch-locally without polluting global config or shared repos.
@@ -454,4 +456,67 @@ fn deep_merge_json_overlay_depth(
             }
         }
     }
+}
+
+/// How a harness delivers or enforces one role capability surface.
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleDeliverySupport {
+    Native,
+    Workaround,
+    Unsupported,
+}
+
+/// Capability summary for one role delivery surface (instructions, skills, MCP tools, built-in tools).
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSurfaceCapability {
+    pub support: RoleDeliverySupport,
+    pub mechanism: String,
+    pub survives_compaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Honest per-harness report returned whenever role launch configuration is applied to a session.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleDeliveryCapabilityReport {
+    pub harness: String,
+    pub mode: String,
+    pub instructions: RoleSurfaceCapability,
+    pub skills: RoleSurfaceCapability,
+    pub mcp_tools: RoleSurfaceCapability,
+    pub builtin_tools: RoleSurfaceCapability,
+    pub live_update_applied: bool,
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
+}
+
+/// Request to apply or clear a session's resolved launch configuration and role artifacts.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyLaunchConfigRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_config: Option<LaunchConfig>,
+}
+
+/// Result of applying or clearing a session's launch configuration through the unified role adapter.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyLaunchConfigResponse {
+    pub session_id: SessionId,
+    pub applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub report: RoleDeliveryCapabilityReport,
 }

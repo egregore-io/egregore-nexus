@@ -174,6 +174,12 @@ impl AntigravityAdapter {
                 .and_then(|c| c.instructions.as_ref());
             let mut needs_session_ws = false;
 
+            let desired_skills: &[nexus_contracts::LaunchSkillSpec] = ctx
+                .launch_config
+                .as_ref()
+                .map(|c| c.skills.as_slice())
+                .unwrap_or(&[]);
+
             if let Some(cfg) = ctx.launch_config.as_ref() {
                 let suppressed: &[String] = ctx
                     .mcp_hub
@@ -181,16 +187,20 @@ impl AntigravityAdapter {
                     .map(|h| h.suppressed_servers.as_slice())
                     .unwrap_or(&[]);
                 cfg.validate(suppressed)?;
-                if !cfg.skills.is_empty() {
-                    std::fs::create_dir_all(&session_ws)
-                        .map_err(|e| format!("create Antigravity internal skills dir: {e}"))?;
-                    crate::native::bridge::materialize_headless_launch_skills(
-                        &session_ws,
-                        &cfg.skills,
-                    )
-                    .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
-                    needs_session_ws = true;
-                }
+            }
+
+            if !desired_skills.is_empty() {
+                std::fs::create_dir_all(&session_ws)
+                    .map_err(|e| format!("create Antigravity internal skills dir: {e}"))?;
+                crate::native::bridge::materialize_headless_launch_skills(
+                    &session_ws,
+                    desired_skills,
+                )
+                .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
+                needs_session_ws = true;
+            } else if session_ws.join(".agents").join("skills").exists() {
+                crate::native::bridge::materialize_headless_launch_skills(&session_ws, &[])
+                    .map_err(|e| format!("prune Antigravity launch skills: {e}"))?;
             }
 
             if desired_instructions.is_some() {

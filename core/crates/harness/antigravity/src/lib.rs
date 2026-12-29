@@ -70,6 +70,117 @@ impl Harness for AntigravityHarness {
         Some(native::hook_adapter::antigravity_synchronous_hook_translator())
     }
 
+    fn sync_role_launch_artifacts(
+        &self,
+        nexus_home: &std::path::Path,
+        session: &nexus_contracts::SessionId,
+        mode: &str,
+        instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+        skills: &[nexus_contracts::LaunchSkillSpec],
+    ) -> std::io::Result<bool> {
+        let session_ws = native::bridge::plugin_workspace_dir(nexus_home, session);
+        if nexus_harness_core::normalize_role_mode(mode) == "headed" {
+            let plugin_name = native::bridge::plugin_name_for_session(Some(session));
+            let pdir = session_ws
+                .join(".agents")
+                .join("plugins")
+                .join(&plugin_name);
+            if !pdir.exists() {
+                return Ok(false);
+            }
+            let skills_root = pdir.join("skills");
+            if !skills.is_empty() || skills_root.exists() {
+                nexus_common::materialize_managed_launch_skills(&skills_root, skills)?;
+            }
+            let rules_dir = pdir.join("rules");
+            if instructions.is_some() {
+                nexus_common::materialize_standing_instructions_file(
+                    &rules_dir,
+                    "AGENTS.md",
+                    instructions,
+                )?;
+            } else if rules_dir.is_dir() {
+                nexus_common::materialize_standing_instructions_file(
+                    &rules_dir,
+                    "AGENTS.md",
+                    None,
+                )?;
+            }
+            return Ok(true);
+        }
+
+        let had_workspace = session_ws.exists();
+        if instructions.is_some() || !skills.is_empty() {
+            std::fs::create_dir_all(&session_ws)?;
+        }
+        if !skills.is_empty() || session_ws.join(".agents").join("skills").exists() {
+            native::bridge::materialize_headless_launch_skills(&session_ws, skills)?;
+        }
+        if instructions.is_some() || session_ws.join(".agents").join("rules").exists() {
+            native::bridge::materialize_headless_standing_instructions(&session_ws, instructions)?;
+        }
+        Ok(had_workspace)
+    }
+
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        use nexus_contracts::{
+            RoleDeliveryCapabilityReport, RoleDeliverySupport, RoleSurfaceCapability,
+        };
+        let m = nexus_harness_core::normalize_role_mode(mode);
+        let (mcp_tools, mcp_note) = nexus_harness_core::mcp_hub_role_capability(hub_enforced);
+        let instr_mech = if m == "headed" {
+            "Antigravity session plugin rules/AGENTS.md (rule-file workaround)"
+        } else {
+            "Antigravity session workspace .agents/rules/AGENTS.md (rule-file workaround)"
+        };
+        let skills_mech = if m == "headed" {
+            "Antigravity session plugin skills directory"
+        } else {
+            "Antigravity session workspace .agents/skills directory"
+        };
+        let builtin_note = "Antigravity cannot restrict built-in tools per role; only rule-file instructions, session skills, and MCP Hub grants apply.".to_string();
+        let mut limitations = Vec::new();
+        if let Some(note) = mcp_note {
+            limitations.push(note);
+        }
+        limitations.push(builtin_note.clone());
+        let restart_required = !live_update_applied;
+        if restart_required {
+            limitations.push("Session workspace rules are not active yet; start or restart the session to load the updated role.".to_string());
+        }
+        RoleDeliveryCapabilityReport {
+            harness: HARNESS_ID.to_string(),
+            mode: m.to_string(),
+            instructions: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Workaround,
+                mechanism: instr_mech.to_string(),
+                survives_compaction: true,
+                note: Some("Uses rule-file delivery instead of --agent to avoid custom-agent quota multipliers.".to_string()),
+            },
+            skills: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: skills_mech.to_string(),
+                survives_compaction: true,
+                note: None,
+            },
+            mcp_tools,
+            builtin_tools: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Unsupported,
+                mechanism: "none".to_string(),
+                survives_compaction: false,
+                note: Some(builtin_note),
+            },
+            live_update_applied,
+            restart_required,
+            limitations,
+        }
+    }
+
     fn attach_backend(&self) -> Option<&'static str> {
         Some("pty")
     }

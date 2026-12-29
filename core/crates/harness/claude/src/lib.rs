@@ -78,6 +78,75 @@ impl Harness for ClaudeHarness {
         "Claude"
     }
 
+    fn sync_role_launch_artifacts(
+        &self,
+        nexus_home: &std::path::Path,
+        session: &nexus_contracts::SessionId,
+        _mode: &str,
+        instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+        skills: &[nexus_contracts::LaunchSkillSpec],
+    ) -> std::io::Result<bool> {
+        let paths = native::bridge::ClaudeNativeBridgePaths::new(nexus_home, session);
+        if instructions.is_some() || paths.bridge_dir.join("standing-instructions.md").exists() {
+            let _ = native::bridge::materialize_standing_instructions(&paths, instructions)?;
+        }
+        if !skills.is_empty() || paths.bridge_dir.join("launch-skills-plugin").exists() {
+            let _ = native::bridge::materialize_launch_skills_plugin(&paths, skills)?;
+        }
+        Ok(false)
+    }
+
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        use nexus_contracts::{
+            RoleDeliveryCapabilityReport, RoleDeliverySupport, RoleSurfaceCapability,
+        };
+        let m = nexus_harness_core::normalize_role_mode(mode);
+        let (mcp_tools, mcp_note) = nexus_harness_core::mcp_hub_role_capability(hub_enforced);
+        let instr_mech = if m == "headed" {
+            "Claude --append-system-prompt-file (session bridge)"
+        } else {
+            "Claude ACP preset systemPrompt.append"
+        };
+        let builtin_note = "Claude built-in tools are not restricted per role yet; only instructions, skills, and MCP Hub grants apply.".to_string();
+        let mut limitations = Vec::new();
+        if let Some(note) = mcp_note {
+            limitations.push(note);
+        }
+        limitations.push(builtin_note.clone());
+        limitations.push("Claude reads appended system instructions and launch skills at session start; restart the session for a role change to take effect.".to_string());
+        RoleDeliveryCapabilityReport {
+            harness: "claude".to_string(),
+            mode: m.to_string(),
+            instructions: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: instr_mech.to_string(),
+                survives_compaction: true,
+                note: Some("Applies on session start or restart.".to_string()),
+            },
+            skills: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: "Claude session --plugin-dir launch skills".to_string(),
+                survives_compaction: true,
+                note: Some("Applies on session start or restart.".to_string()),
+            },
+            mcp_tools,
+            builtin_tools: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Unsupported,
+                mechanism: "none".to_string(),
+                survives_compaction: false,
+                note: Some(builtin_note),
+            },
+            live_update_applied,
+            restart_required: true,
+            limitations,
+        }
+    }
+
     fn attach_backend(&self) -> Option<&'static str> {
         Some("pty")
     }

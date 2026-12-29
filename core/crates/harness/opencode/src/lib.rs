@@ -171,6 +171,95 @@ impl Harness for OpenCodeHarness {
         hooks::opencode_hook_capabilities(mode)
     }
 
+    fn sync_role_launch_artifacts(
+        &self,
+        nexus_home: &std::path::Path,
+        session: &nexus_contracts::SessionId,
+        _mode: &str,
+        instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+        skills: &[nexus_contracts::LaunchSkillSpec],
+    ) -> std::io::Result<bool> {
+        let headless_instr_dir = nexus_home.join("opencode-instructions").join(&session.0);
+        if instructions.is_some() || headless_instr_dir.join("standing-instructions.md").exists() {
+            let _ = nexus_common::materialize_standing_instructions_file(
+                &headless_instr_dir,
+                "standing-instructions.md",
+                instructions,
+            )?;
+        }
+        let headless_skills = nexus_home
+            .join("opencode-headless-sessions")
+            .join(&session.0)
+            .join("skills");
+        if !skills.is_empty() || headless_skills.exists() {
+            nexus_common::materialize_managed_launch_skills(&headless_skills, skills)?;
+        }
+        let headed_data_dir = nexus_home.join("opencode-plugin-sessions").join(&session.0);
+        if headed_data_dir.exists() {
+            if instructions.is_some() || headed_data_dir.join("standing-instructions.md").exists() {
+                let _ = nexus_common::materialize_standing_instructions_file(
+                    &headed_data_dir,
+                    "standing-instructions.md",
+                    instructions,
+                )?;
+            }
+            let headed_skills = headed_data_dir.join("skills");
+            if !skills.is_empty() || headed_skills.exists() {
+                nexus_common::materialize_managed_launch_skills(&headed_skills, skills)?;
+            }
+        }
+        Ok(false)
+    }
+
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        use nexus_contracts::{
+            RoleDeliveryCapabilityReport, RoleDeliverySupport, RoleSurfaceCapability,
+        };
+        let m = nexus_harness_core::normalize_role_mode(mode);
+        let (mcp_tools, mcp_note) = nexus_harness_core::mcp_hub_role_capability(hub_enforced);
+        let instr_mech = if m == "headed" {
+            "OpenCode standing-instructions.md via OPENCODE_CONFIG_CONTENT"
+        } else {
+            "OpenCode ACP standing-instructions.md via OPENCODE_CONFIG_CONTENT"
+        };
+        let mut limitations = Vec::new();
+        if let Some(note) = mcp_note {
+            limitations.push(note);
+        }
+        limitations.push("OpenCode loads OPENCODE_CONFIG_CONTENT on startup; restart if instructions were newly attached or removed.".to_string());
+        RoleDeliveryCapabilityReport {
+            harness: "opencode".to_string(),
+            mode: m.to_string(),
+            instructions: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: instr_mech.to_string(),
+                survives_compaction: true,
+                note: Some("Updated on disk; restart if not yet attached to config env.".to_string()),
+            },
+            skills: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: "Isolated OpenCode session skills directory".to_string(),
+                survives_compaction: true,
+                note: None,
+            },
+            mcp_tools,
+            builtin_tools: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Workaround,
+                mechanism: "OPENCODE_CONFIG_CONTENT permission settings".to_string(),
+                survives_compaction: true,
+                note: Some("Applies on session start or restart when configured.".to_string()),
+            },
+            live_update_applied,
+            restart_required: true,
+            limitations,
+        }
+    }
+
     fn has_native_thread_binding(&self) -> bool {
         true
     }

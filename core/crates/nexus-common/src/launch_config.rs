@@ -4,7 +4,9 @@
 //! resume) so every runtime stores and reads one atomic `0600` snapshot under
 //! `$NEXUS_HOME/launch-configs/<session_id>.json` without mutating global user config.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use nexus_contracts::{LaunchConfig, SessionId};
 
@@ -109,6 +111,52 @@ pub fn load_launch_config_snapshot(
         .validate(&[])
         .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
     Ok(Some(parsed))
+}
+
+/// Process-local record of the exact [`LaunchConfig`] snapshot consumed from disk by the most
+/// recent spawn/revive read for `(nexus_home, session_id)`.
+fn spawn_launch_config_reads() -> &'static Mutex<HashMap<(PathBuf, String), Option<LaunchConfig>>> {
+    static READS: OnceLock<Mutex<HashMap<(PathBuf, String), Option<LaunchConfig>>>> =
+        OnceLock::new();
+    READS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load a persisted per-runtime [`LaunchConfig`] snapshot for an actual harness spawn/revive and
+/// record the exact snapshot consumed so committing a successful respawn binds the live applied
+/// baseline to what the process actually booted with.
+pub fn load_launch_config_snapshot_for_spawn(
+    nexus_home: &Path,
+    session_id: &SessionId,
+) -> std::io::Result<Option<LaunchConfig>> {
+    let loaded = load_launch_config_snapshot(nexus_home, session_id)?;
+    let mut table = spawn_launch_config_reads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    table.insert(
+        (nexus_home.to_path_buf(), session_id.0.clone()),
+        loaded.clone(),
+    );
+    Ok(loaded)
+}
+
+/// Consume and return the snapshot recorded by the most recent
+/// [`load_launch_config_snapshot_for_spawn`] call for `(nexus_home, session_id)`.
+pub fn take_spawn_launch_config_read(
+    nexus_home: &Path,
+    session_id: &SessionId,
+) -> Option<Option<LaunchConfig>> {
+    let mut table = spawn_launch_config_reads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    table.remove(&(nexus_home.to_path_buf(), session_id.0.clone()))
+}
+
+/// Clear any recorded spawn launch-config read for `(nexus_home, session_id)`.
+pub fn clear_spawn_launch_config_read(nexus_home: &Path, session_id: &SessionId) {
+    let mut table = spawn_launch_config_reads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    table.remove(&(nexus_home.to_path_buf(), session_id.0.clone()));
 }
 
 /// Remove a persisted per-runtime [`LaunchConfig`] snapshot on runtime deletion/cleanup.

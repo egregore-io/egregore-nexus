@@ -124,6 +124,86 @@ impl Harness for CodexHarness {
         "Codex"
     }
 
+    fn sync_role_launch_artifacts(
+        &self,
+        nexus_home: &std::path::Path,
+        session: &nexus_contracts::SessionId,
+        _mode: &str,
+        _instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+        skills: &[nexus_contracts::LaunchSkillSpec],
+    ) -> std::io::Result<bool> {
+        let runtime_skills = nexus_home
+            .join("runtime")
+            .join("codex-sessions")
+            .join(&session.0)
+            .join("skills");
+        if !skills.is_empty() || runtime_skills.exists() {
+            nexus_common::materialize_managed_launch_skills(&runtime_skills, skills)?;
+        }
+        for subdir in ["codex-home-proxied", "codex-home"] {
+            let home_skills = nexus_home
+                .join("codex-sessions")
+                .join(&session.0)
+                .join(subdir)
+                .join("skills");
+            if home_skills.exists() {
+                nexus_common::materialize_managed_launch_skills(&home_skills, skills)?;
+            }
+        }
+        Ok(false)
+    }
+
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        use nexus_contracts::{
+            RoleDeliveryCapabilityReport, RoleDeliverySupport, RoleSurfaceCapability,
+        };
+        let m = nexus_harness_core::normalize_role_mode(mode);
+        let (mcp_tools, mcp_note) = nexus_harness_core::mcp_hub_role_capability(hub_enforced);
+        let instr_mech = if m == "headed" {
+            "Codex app-server developer_instructions override"
+        } else {
+            "Codex ACP CODEX_CONFIG developer_instructions"
+        };
+        let builtin_note = "Codex cannot restrict built-in tools per role; only instructions, session skills, and MCP Hub grants apply.".to_string();
+        let mut limitations = Vec::new();
+        if let Some(note) = mcp_note {
+            limitations.push(note);
+        }
+        limitations.push(builtin_note.clone());
+        limitations.push("Codex reads developer instructions at thread start; restart the session for a role change to take effect.".to_string());
+        RoleDeliveryCapabilityReport {
+            harness: "codex".to_string(),
+            mode: m.to_string(),
+            instructions: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: instr_mech.to_string(),
+                survives_compaction: true,
+                note: Some("Applies on session start or restart.".to_string()),
+            },
+            skills: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Native,
+                mechanism: "Isolated Codex session skills directory".to_string(),
+                survives_compaction: true,
+                note: Some("Applies on session start or restart.".to_string()),
+            },
+            mcp_tools,
+            builtin_tools: RoleSurfaceCapability {
+                support: RoleDeliverySupport::Unsupported,
+                mechanism: "none".to_string(),
+                survives_compaction: false,
+                note: Some(builtin_note),
+            },
+            live_update_applied,
+            restart_required: true,
+            limitations,
+        }
+    }
+
     fn has_native_thread_binding(&self) -> bool {
         true
     }

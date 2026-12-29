@@ -44,27 +44,14 @@ impl AppState {
             .map_err(|e| e.to_contract_error())?;
         let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
             if pre_synced_agent_id.as_deref() == Some(identity.agent_id.as_str()) {
-                // Hub grants already synced before spawn; persist snapshot with rollback guard.
-                let previous = crate::daemon::launch_config::load_launch_config_snapshot(
-                    std::path::Path::new(&self.nexus_home),
-                    &resp.session_id,
+                // Hub grants already synced before spawn; persist snapshot with fenced rollback guard.
+                Some(
+                    crate::daemon::launch_config::persist_launch_config_with_guard(
+                        std::path::Path::new(&self.nexus_home),
+                        &resp.session_id,
+                        cfg,
+                    )?,
                 )
-                .ok()
-                .flatten();
-                crate::daemon::launch_config::save_launch_config_snapshot(
-                    std::path::Path::new(&self.nexus_home),
-                    &resp.session_id,
-                    cfg,
-                )
-                .map_err(|e| nexus_contracts::ContractError {
-                    code: nexus_contracts::codes::INTERNAL_ERROR,
-                    message: format!("persist launch config snapshot: {e}"),
-                })?;
-                Some(crate::daemon::launch_config::LaunchConfigSnapshotGuard::new_armed(
-                    std::path::Path::new(&self.nexus_home),
-                    &resp.session_id,
-                    previous,
-                ))
             } else {
                 Some(
                     crate::daemon::launch_config::apply_launch_config_before_spawn(

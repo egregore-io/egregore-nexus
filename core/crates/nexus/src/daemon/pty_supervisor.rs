@@ -8694,8 +8694,8 @@ impl PtySupervisor {
                 &resolved_account.env_overrides,
                 &resolved_account.env_unset,
             );
-            let paths = self
-                .prepare_claude_native_runtime_with_mcp_hub(
+            let (paths, launch_cfg) = self
+                .prepare_claude_native_runtime_with_mcp_hub_and_config(
                     t.session,
                     t.agent_id,
                     t.name,
@@ -8720,11 +8720,6 @@ impl PtySupervisor {
             );
             seed_claude_trust_dirs(&trust_dirs, effective_config_dir.as_deref());
             append_claude_settings_arg(&mut args, &paths);
-            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
-                &default_nexus_state_dir(),
-                t.session,
-            )
-            .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
             let desired_skills = launch_cfg
                 .as_ref()
                 .map(|c| c.skills.as_slice())
@@ -8800,7 +8795,7 @@ impl PtySupervisor {
         }
         let agent_proxy_enabled = self.agent_proxy_enabled(t.agent_id).await;
         if agent == "codex" {
-            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot_for_spawn(
                 &default_nexus_state_dir(),
                 t.session,
             )
@@ -8891,7 +8886,7 @@ impl PtySupervisor {
             }
         }
         if agent == "pi" {
-            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot_for_spawn(
                 &default_nexus_state_dir(),
                 t.session,
             )
@@ -8928,7 +8923,7 @@ impl PtySupervisor {
                 Some(broker) => broker.approval_mode_for_agent(t.agent_id).await,
                 None => None,
             };
-            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot_for_spawn(
                 &default_nexus_state_dir(),
                 t.session,
             )
@@ -9336,10 +9331,41 @@ impl PtySupervisor {
         known_claude_session_id: Option<&str>,
         mcp_hub: Option<&McpHubLaunchConfig>,
     ) -> Result<ClaudeNativeBridgePaths, PtyError> {
+        let (paths, _) = self
+            .prepare_claude_native_runtime_with_mcp_hub_and_config(
+                session,
+                agent_id,
+                name,
+                project,
+                client_key,
+                nexus_exe,
+                cwd,
+                state_dir,
+                known_claude_session_id,
+                mcp_hub,
+            )
+            .await?;
+        Ok(paths)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_claude_native_runtime_with_mcp_hub_and_config(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        state_dir: &Path,
+        known_claude_session_id: Option<&str>,
+        mcp_hub: Option<&McpHubLaunchConfig>,
+    ) -> Result<(ClaudeNativeBridgePaths, Option<nexus_contracts::LaunchConfig>), PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         nexus_harness_claude::skill::install_bus_skill(cwd);
         let paths = ClaudeNativeBridgePaths::new(state_dir, session);
-        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot_for_spawn(state_dir, session)
             .map_err(|e| PtyError::Io(format!("load claude launch config snapshot: {e}")))?;
         nexus_harness_claude::native::bridge::write_bridge_identity(&paths, launch_label, session)
             .map_err(|e| PtyError::Io(format!("write claude bridge identity: {e}")))?;
@@ -9401,7 +9427,7 @@ impl PtySupervisor {
             .await
             .map_err(|e| PtyError::Io(format!("persist claude runtime state: {e}")))?;
         }
-        Ok(paths)
+        Ok((paths, launch_cfg))
     }
 
     /// Prepare launch-local Antigravity bridge files (`.agents/plugins/nexus-bridge/` +
@@ -9521,7 +9547,7 @@ impl PtySupervisor {
     ) -> Result<AntigravityNativeBridgePaths, PtyError> {
         let launch_label = name.unwrap_or(agent_id);
         let paths = AntigravityNativeBridgePaths::new(state_dir, session);
-        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(state_dir, session)
+        let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot_for_spawn(state_dir, session)
             .map_err(|e| PtyError::Io(format!("load antigravity launch config snapshot: {e}")))?;
         nexus_harness_antigravity::native::bridge::write_launch_bridge_with_launch_config(
             &paths,
@@ -12740,7 +12766,7 @@ impl PtySupervisor {
         adopt_only: bool,
     ) -> Result<PreparedCodexOpts, PtyError> {
         nexus_harness_codex::skill::install_skill_only(t.cwd);
-        let launch_config = nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
+        let launch_config = nexus_common::load_launch_config_snapshot_for_spawn(Path::new(state_dir), t.session)
             .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
         if let Some(cfg) = launch_config.as_ref() {
             let suppressed = mcp_hub
@@ -13552,7 +13578,7 @@ impl PtySupervisor {
             .map_err(|e| PtyError::Spawn(format!("capture Nexus executable: {e}")))?;
         let nexus_exe_str = nexus_exe.to_string_lossy().into_owned();
         let mut launch_config =
-            nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
+            nexus_common::load_launch_config_snapshot_for_spawn(Path::new(state_dir), t.session)
                 .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
         let suppressed_servers: &[String] = mcp_hub
             .as_ref()

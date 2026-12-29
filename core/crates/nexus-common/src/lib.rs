@@ -70,9 +70,11 @@ pub use keyring::{
 #[cfg(target_os = "linux")]
 pub use keyring::join_anonymous_session_keyring;
 pub use launch_config::{
-    format_standing_instructions_block, launch_config_snapshot_path, load_launch_config_snapshot,
-    materialize_managed_launch_skills, materialize_standing_instructions_file,
-    merge_standing_instructions_text, remove_launch_config_snapshot, save_launch_config_snapshot,
+    clear_spawn_launch_config_read, format_standing_instructions_block,
+    launch_config_snapshot_path, load_launch_config_snapshot,
+    load_launch_config_snapshot_for_spawn, materialize_managed_launch_skills,
+    materialize_standing_instructions_file, merge_standing_instructions_text,
+    remove_launch_config_snapshot, save_launch_config_snapshot, take_spawn_launch_config_read,
 };
 pub use log::{
     clear_structured_log_sink, emit_structured_log, init_tracing, register_structured_log_sink,
