@@ -283,6 +283,7 @@ interface ActivePeerConnection {
   direction: "inbound" | "outbound";
   remoteNodeId?: string;
   handshakeComplete: boolean;
+  capabilities?: Set<string>;
   controlChain: Promise<void>;
   lastActivityAt: number;
   inboundFrameSeq: number;
@@ -644,6 +645,35 @@ export class PeerLinkManager {
     } catch {
       return undefined;
     }
+  }
+
+  /**
+   * Broadcast the local owner's current display label (and share-gated email, if enabled) to
+   * every active approved peer that completed handshake and advertised `"owner-profile"`.
+   * Older peers without that capability are skipped so they never close with 1008.
+   */
+  async broadcastLocalOwnerProfile(ownerName?: string): Promise<number> {
+    const label = (ownerName?.trim() || this.localOwnerName).slice(0, 128);
+    if (!label) return 0;
+    const ownerEmail = await this.sharedOwnerEmail();
+    let sent = 0;
+    for (const conn of this.active.values()) {
+      if (
+        !conn.handshakeComplete ||
+        conn.approvalState !== "approved" ||
+        !conn.capabilities?.has("owner-profile") ||
+        conn.ws.readyState !== WebSocket.OPEN
+      ) {
+        continue;
+      }
+      this.sendFrame(conn.ws, {
+        t: "peer.owner",
+        ownerName: label,
+        ...(ownerEmail ? { ownerEmail } : {}),
+      });
+      sent += 1;
+    }
+    return sent;
   }
 
   private assertModeAllowed(mode: PeerLinkMode): void {
@@ -4240,7 +4270,7 @@ export class PeerLinkManager {
         void closeWebSocketQuietly(ws, 1008, "invalid peer frame");
         return;
       }
-      if (frame.t === "peer.hello" || frame.t === "peer.welcome" || frame.t === "peer.approval") {
+      if (frame.t === "peer.hello" || frame.t === "peer.welcome" || frame.t === "peer.approval" || frame.t === "peer.owner") {
         conn.controlChain = conn.controlChain
           .then(() => this.handleFrame(conn, frame))
           .catch((error) => {
@@ -4365,6 +4395,7 @@ export class PeerLinkManager {
         }
         const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
+        conn.capabilities = new Set(frame.capabilities);
         this.logPeerHandshake(conn, repeated);
         if (frame.ownerName || frame.fingerprint || frame.nexusVersion) {
           await setPeerLinkMetadata(db, conn.node, {
@@ -4427,6 +4458,7 @@ export class PeerLinkManager {
         }
         const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
+        conn.capabilities = new Set(frame.capabilities);
         this.logPeerHandshake(conn, repeated);
         this.reconnectAttempts.delete(conn.node);
         const nextApproval = frame.approvalState ?? conn.approvalState;
@@ -4458,6 +4490,20 @@ export class PeerLinkManager {
           await this.pushLocalRosterTo(conn);
           this.notifyPeerConnected(conn.node);
         }
+        return;
+      }
+      case "peer.owner": {
+        if (!conn.handshakeComplete || conn.approvalState !== "approved") {
+          return;
+        }
+        const db = await this.getDb();
+        await setPeerLinkMetadata(db, conn.node, {
+          ownerName: frame.ownerName,
+          expectedGeneration: conn.generation,
+          now: this.now(),
+        });
+        this.changeBus.publish("peer-links");
+        this.notifyRosterChanged();
         return;
       }
       case "peer.approval": {

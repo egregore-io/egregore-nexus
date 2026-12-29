@@ -1,9 +1,12 @@
 // @vitest-environment node
+import { generateKeyPairSync } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createGatewayStore } from "@server/store/client";
 import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
-import { selectSharedOwnerEmail, type PeerAgentSnapshot } from "@server/peer/protocol";
+import { exportOwnerDevicesSnapshot, mergeReplicatedOwnerDevices } from "@server/devices/replication";
+import { PeerLinkManager } from "@server/peer/manager";
+import { parsePeerFrame, selectSharedOwnerEmail, type PeerAgentSnapshot } from "@server/peer/protocol";
 import { PeerBusBridge } from "@server/peer/busBridge";
 import {
   getPeerLink,
@@ -463,5 +466,268 @@ describe("owner profile API and peer email visibility", () => {
     expect(selectSharedOwnerEmail(getCachedLocalOwnerProfile())).toBeUndefined();
 
     setCachedLocalOwnerProfile(null);
+  });
+
+  it("gates live peer.owner on handshake, approval, and capability and orders owner_name updates monotonically", async () => {
+    expect(parsePeerFrame(JSON.stringify({ t: "peer.owner", ownerName: "New Owner", ownerEmail: "op@example.com" }))).toEqual({
+      t: "peer.owner",
+      ownerName: "New Owner",
+      ownerEmail: "op@example.com",
+    });
+    expect(parsePeerFrame(JSON.stringify({ t: "peer.owner", ownerName: "New Owner" }))).toEqual({
+      t: "peer.owner",
+      ownerName: "New Owner",
+    });
+
+    // Capability + handshake + approval gating for old/new vs new/new peers.
+    const framesByPeer: Record<string, unknown[]> = { old: [], fresh: [], pending: [], noHandshake: [] };
+    const makeConn = (node: string, overrides: Record<string, unknown>) => ({
+      node,
+      handshakeComplete: true,
+      approvalState: "approved",
+      capabilities: new Set(["roster", "session-proxy", "bus", "owner-profile"]),
+      ws: {
+        readyState: 1,
+        send: (raw: string) => {
+          framesByPeer[node]?.push(JSON.parse(raw));
+        },
+      },
+      ...overrides,
+    });
+    const manager = new PeerLinkManager({
+      db: async () => { throw new Error("unused"); },
+      localNodeName: "home",
+      localOwnerName: () => "New Owner",
+    });
+    const active = (manager as unknown as { active: Map<string, unknown> }).active;
+    active.set("old", makeConn("old", { capabilities: new Set(["roster", "session-proxy", "bus"]) }));
+    active.set("fresh", makeConn("fresh", {}));
+    active.set("pending", makeConn("pending", { approvalState: "pending" }));
+    active.set("noHandshake", makeConn("noHandshake", { handshakeComplete: false }));
+
+    const sent = await manager.broadcastLocalOwnerProfile("New Owner");
+    expect(sent).toBe(1);
+    expect(framesByPeer.old).toEqual([]);
+    expect(framesByPeer.pending).toEqual([]);
+    expect(framesByPeer.noHandshake).toEqual([]);
+    expect(framesByPeer.fresh).toEqual([{ t: "peer.owner", ownerName: "New Owner" }]);
+
+    // Monotonic owner_name ordering across reconnect & delayed stale snapshots.
+    const spkiB64 = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+    const db = await createGatewayStore({ url: ":memory:" });
+    await applyGatewayDurableTestSchema(db);
+    await db.execute({
+      sql: `INSERT INTO gateway_owner_devices
+              (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, grant_revision, role, owner_name, status, created_at, approved_at)
+            VALUES
+              ('dev_act', 'Passkey', 'desktop', 'ed25519', ?, 1, 2, 'owner', 'Old Owner', 'active', 100, 100),
+              ('dev_rev', 'Old Key', 'desktop', 'ed25519', ?, 1, 2, 'owner', 'Old Owner', 'revoked', 100, 100)`,
+      args: [spkiB64, spkiB64],
+    });
+
+    const base = {
+      label: "Passkey",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: spkiB64,
+      keyEpoch: 1,
+      grantRevision: 2,
+      role: "owner",
+      status: "active",
+      scopes: ["read", "message", "operate"],
+      resources: { all: true },
+      createdAt: 100,
+      approvedAt: 100,
+    };
+
+    // Newer label (2000) advances active owner_name and ignores revoked tombstone.
+    const first = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_act", ownerName: "New Owner", ownerNameUpdatedAt: 2000 },
+      { ...base, deviceId: "dev_rev", ownerName: "New Owner", ownerNameUpdatedAt: 2000 },
+    ]);
+    expect(first.applied).toBe(1);
+
+    // Offline peer reconnecting with stale/missing version or delayed old snapshot must NOT overwrite.
+    const staleMissing = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_act", ownerName: "Old Owner" },
+    ]);
+    const staleOlder = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_act", ownerName: "Old Owner", ownerNameUpdatedAt: 1500 },
+    ]);
+    expect(staleMissing.applied).toBe(0);
+    expect(staleOlder.applied).toBe(0);
+
+    // Newer rename (3000) wins, and replaying delayed 2000 snapshot is rejected.
+    const newer = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_act", ownerName: "Latest Owner", ownerNameUpdatedAt: 3000 },
+    ]);
+    const delayed = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_act", ownerName: "New Owner", ownerNameUpdatedAt: 2000 },
+    ]);
+    expect(newer.applied).toBe(1);
+    expect(delayed.applied).toBe(0);
+
+    const activeRow = (await db.execute("SELECT owner_name, grant_revision, status FROM gateway_owner_devices WHERE device_id = 'dev_act'")).rows[0];
+    const revokedRow = (await db.execute("SELECT owner_name, status FROM gateway_owner_devices WHERE device_id = 'dev_rev'")).rows[0];
+    expect(activeRow).toMatchObject({ owner_name: "Latest Owner", grant_revision: 2, status: "active" });
+    expect(revokedRow).toMatchObject({ owner_name: "Old Owner", status: "revoked" });
+
+    const exported = await exportOwnerDevicesSnapshot(db);
+    expect(exported.find((d) => d.deviceId === "dev_act")).toMatchObject({
+      ownerName: "Latest Owner",
+      ownerNameUpdatedAt: 3000,
+    });
+
+    // Interleaved concurrent peer sync replies: both observe marker 3000 before either write batch
+    // executes; 5000 commits first, then 4000 must NOT regress owner_name or marker.
+    let markerReads = 0;
+    let releaseBarrier!: () => void;
+    const bothRead = new Promise<void>((resolve) => {
+      releaseBarrier = resolve;
+    });
+    const origExecute = db.execute.bind(db);
+    const origBatch = db.batch.bind(db);
+    const origTransaction = db.transaction.bind(db);
+    const interleavedDb = Object.create(db) as typeof db;
+    interleavedDb.execute = (async (stmt: unknown, args?: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql: string }).sql;
+      const res =
+        args !== undefined
+          ? await origExecute(stmt as string, args as Parameters<typeof db.execute>[1])
+          : await origExecute(stmt as Parameters<typeof db.execute>[0]);
+      if (sql.includes("FROM gateway_id_sequences")) {
+        markerReads += 1;
+        if (markerReads === 2) releaseBarrier();
+        await bothRead;
+      }
+      return res;
+    }) as typeof db.execute;
+    let releaseSecondBatch!: () => void;
+    const firstBatchDone = new Promise<void>((resolve) => {
+      releaseSecondBatch = resolve;
+    });
+    interleavedDb.batch = (async (
+      stmts: Parameters<typeof db.batch>[0],
+      mode?: Parameters<typeof db.batch>[1],
+    ) => {
+      const firstArgs =
+        typeof stmts[0] === "object" && stmts[0] !== null && "args" in stmts[0]
+          ? (stmts[0] as { args?: unknown[] }).args
+          : undefined;
+      if (firstArgs?.[0] === "Owner 4000") {
+        await firstBatchDone;
+        return origBatch(stmts, mode);
+      }
+      const res = await origBatch(stmts, mode);
+      releaseSecondBatch();
+      return res;
+    }) as typeof db.batch;
+    const [hiRes, loRes] = await Promise.all([
+      mergeReplicatedOwnerDevices(interleavedDb, [
+        { ...base, deviceId: "dev_act", ownerName: "Owner 5000", ownerNameUpdatedAt: 5000 },
+      ]),
+      mergeReplicatedOwnerDevices(interleavedDb, [
+        { ...base, deviceId: "dev_act", ownerName: "Owner 4000", ownerNameUpdatedAt: 4000 },
+      ]),
+    ]);
+    expect(hiRes.applied).toBe(1);
+    expect(loRes.applied).toBe(0);
+    expect((await exportOwnerDevicesSnapshot(db)).find((d) => d.deviceId === "dev_act")).toMatchObject({
+      ownerName: "Owner 5000",
+      ownerNameUpdatedAt: 5000,
+    });
+
+    // Read failures on gateway_id_sequences must propagate instead of silently treating markers as 0.
+    const failingDb = Object.create(db) as typeof db;
+    failingDb.execute = (async (stmt: unknown, args?: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql: string }).sql;
+      if (sql.includes("gateway_id_sequences")) throw new Error("marker read boom");
+      return args !== undefined
+        ? origExecute(stmt as string, args as Parameters<typeof db.execute>[1])
+        : origExecute(stmt as Parameters<typeof db.execute>[0]);
+    }) as typeof db.execute;
+    failingDb.transaction = (async (mode?: Parameters<typeof db.transaction>[0]) => {
+      const tx = await origTransaction(mode);
+      const origTxExecute = tx.execute.bind(tx);
+      tx.execute = (async (stmt: Parameters<typeof tx.execute>[0]) => {
+        const sql = typeof stmt === "string" ? stmt : stmt.sql;
+        if (sql.includes("gateway_id_sequences")) throw new Error("marker read boom");
+        return origTxExecute(stmt);
+      }) as typeof tx.execute;
+      return tx;
+    }) as typeof db.transaction;
+    await expect(
+      mergeReplicatedOwnerDevices(failingDb, [
+        { ...base, deviceId: "dev_act", ownerName: "Should Fail", ownerNameUpdatedAt: 9000 },
+      ]),
+    ).rejects.toThrow("marker read boom");
+    await expect(exportOwnerDevicesSnapshot(failingDb)).rejects.toThrow("marker read boom");
+
+    // Revocation with a newer owner_name marker counts actual revoked sessions (0 and multiple).
+    await db.execute({
+      sql: `INSERT INTO gateway_owner_devices
+              (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, grant_revision, role, owner_name, status, created_at, approved_at)
+            VALUES
+              ('dev_zero', 'Zero Sess', 'desktop', 'ed25519', ?, 1, 1, 'owner', 'Old Zero', 'active', 100, 100),
+              ('dev_multi', 'Multi Sess', 'desktop', 'ed25519', ?, 1, 1, 'owner', 'Old Multi', 'active', 100, 100)`,
+      args: [spkiB64, spkiB64],
+    });
+    await db.execute({
+      sql: `INSERT INTO gateway_device_sessions
+              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at)
+            VALUES
+              ('sess_1', 'hash_1', 'dev_multi', 1, 1, 9999999999, 100),
+              ('sess_2', 'hash_2', 'dev_multi', 1, 1, 9999999999, 100)`,
+    });
+    const revZero = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_zero", ownerName: "Rev Zero", ownerNameUpdatedAt: 6000, status: "revoked", revokedAt: 6000 },
+    ]);
+    const revMulti = await mergeReplicatedOwnerDevices(db, [
+      { ...base, deviceId: "dev_multi", ownerName: "Rev Multi", ownerNameUpdatedAt: 6000, status: "revoked", revokedAt: 6000 },
+    ]);
+    expect(revZero.revokedSessions).toBe(0);
+    expect(revMulti.revokedSessions).toBe(2);
+    expect((await exportOwnerDevicesSnapshot(db)).find((d) => d.deviceId === "dev_zero")?.ownerNameUpdatedAt).toBe(6000);
+    expect((await exportOwnerDevicesSnapshot(db)).find((d) => d.deviceId === "dev_multi")?.ownerNameUpdatedAt).toBe(6000);
+
+    // Commutative convergence: (grant 3, name 4000) and (grant 2, name 5000) yield identical
+    // exported ownerName, ownerNameUpdatedAt, grantRevision, scopes, and resources in both orders.
+    const recGrant3Name4000 = {
+      ...base,
+      deviceId: "dev_comm",
+      keyEpoch: 1,
+      grantRevision: 3,
+      resources: { agentIds: ["a_rev3"], threadIds: [], projectIds: [] },
+      ownerName: "Grant 3 Name",
+      ownerNameUpdatedAt: 4000,
+    };
+    const recGrant2Name5000 = {
+      ...base,
+      deviceId: "dev_comm",
+      keyEpoch: 1,
+      grantRevision: 2,
+      resources: { agentIds: ["a_rev2"], threadIds: [], projectIds: [] },
+      ownerName: "Rename 5000",
+      ownerNameUpdatedAt: 5000,
+    };
+    const runOrder = async (firstRec: typeof recGrant3Name4000, secondRec: typeof recGrant2Name5000) => {
+      const orderDb = await createGatewayStore({ url: ":memory:" });
+      await applyGatewayDurableTestSchema(orderDb);
+      await mergeReplicatedOwnerDevices(orderDb, [firstRec]);
+      await mergeReplicatedOwnerDevices(orderDb, [secondRec]);
+      const snap = (await exportOwnerDevicesSnapshot(orderDb)).find((d) => d.deviceId === "dev_comm");
+      orderDb.close();
+      return snap;
+    };
+    const grantFirst = await runOrder(recGrant3Name4000, recGrant2Name5000);
+    const renameFirst = await runOrder(recGrant2Name5000, recGrant3Name4000);
+    expect(grantFirst).toMatchObject({
+      ownerName: "Rename 5000",
+      ownerNameUpdatedAt: 5000,
+      grantRevision: 3,
+      scopes: ["read", "message", "operate"],
+      resources: { agentIds: ["a_rev3"], threadIds: [], projectIds: [] },
+    });
+    expect(renameFirst).toEqual(grantFirst);
   });
 });

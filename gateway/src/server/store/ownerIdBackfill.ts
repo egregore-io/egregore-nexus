@@ -184,29 +184,63 @@ export async function backfillGatewayOwnerAgentIdsIfPending(
   return true;
 }
 
+export const OWNER_NAME_UPDATED_AT_PREFIX = "owner_name_updated_at:";
+
+export function ownerNameUpdatedAtKey(deviceId: string): string {
+  return `${OWNER_NAME_UPDATED_AT_PREFIX}${deviceId.trim()}`;
+}
+
 /**
- * Refresh the display label `owner_name` across devices, peer links, and peer invites keyed
- * strictly by the owner's stable `owner_agent_id`.
+ * Refresh the local owner's display label `owner_name` across local devices and peer invites keyed
+ * strictly by the owner's stable `owner_agent_id`, and advance each updated device's durable
+ * `owner_name_updated_at:<device_id>` marker in `gateway_id_sequences` in one atomic write batch
+ * so stale snapshots from offline peers cannot overwrite newer labels.
+ *
+ * `gateway_peer_links.owner_name` stores the *remote* peer's owner name (updated from peer
+ * handshake/owner frames), so a local rename must never overwrite it.
  */
 export async function updateGatewayOwnerDisplayName(
   db: Client,
   ownerAgentId: string,
   newName: string,
+  updatedAtMs?: number,
 ): Promise<number> {
   const id = ownerAgentId.trim();
   const label = newName.trim();
   if (!id) throw new Error("ownerAgentId must not be empty");
   if (!label) throw new Error("newName must not be empty");
 
-  let updated = 0;
-  for (const table of OWNER_LABEL_TABLES) {
-    const res = await db.execute({
-      sql: `UPDATE ${table}
-            SET owner_name = ?
-            WHERE owner_agent_id = ?`,
-      args: [label, id],
-    });
-    updated += Number(res.rowsAffected ?? 0);
-  }
-  return updated;
+  const versionTs = Math.trunc(
+    typeof updatedAtMs === "number" && Number.isFinite(updatedAtMs) && updatedAtMs > 0
+      ? updatedAtMs
+      : Date.now(),
+  );
+  const results = await db.batch(
+    [
+      {
+        sql: `UPDATE gateway_owner_devices
+              SET owner_name = ?
+              WHERE owner_agent_id = ?`,
+        args: [label, id],
+      },
+      {
+        sql: `UPDATE gateway_peer_invites
+              SET owner_name = ?
+              WHERE owner_agent_id = ?`,
+        args: [label, id],
+      },
+      {
+        sql: `INSERT INTO gateway_id_sequences (name, next_id)
+              SELECT ? || device_id, ?
+              FROM gateway_owner_devices
+              WHERE owner_agent_id = ?
+              ON CONFLICT(name) DO UPDATE SET
+                next_id = MAX(gateway_id_sequences.next_id + 1, excluded.next_id)`,
+        args: [OWNER_NAME_UPDATED_AT_PREFIX, versionTs, id],
+      },
+    ],
+    "write",
+  );
+
+  return Number(results[0]?.rowsAffected ?? 0) + Number(results[1]?.rowsAffected ?? 0);
 }

@@ -15,11 +15,37 @@ import {
   type DeviceRole,
   type OwnerDeviceRecord,
 } from "./store";
+import {
+  OWNER_NAME_UPDATED_AT_PREFIX,
+  ownerNameUpdatedAtKey,
+} from "../store/ownerIdBackfill";
 import type { DeviceSessionHub } from "./sessionHub";
+
+export type ReplicatedOwnerDeviceSnapshot = OwnerDeviceRecord & {
+  ownerNameUpdatedAt?: number;
+};
 
 export interface ReplicatedOwnerDeviceMergeResult {
   applied: number;
   revokedSessions: number;
+}
+
+async function loadOwnerNameUpdatedAtMap(db: Pick<Client, "execute">): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  const res = await db.execute({
+    sql: `SELECT name, next_id FROM gateway_id_sequences WHERE name LIKE ?`,
+    args: [`${OWNER_NAME_UPDATED_AT_PREFIX}%`],
+  });
+  for (const row of res.rows) {
+    const key = typeof row.name === "string" ? row.name : "";
+    if (!key.startsWith(OWNER_NAME_UPDATED_AT_PREFIX)) continue;
+    const deviceId = key.slice(OWNER_NAME_UPDATED_AT_PREFIX.length).trim();
+    const version = Number(row.next_id ?? 0);
+    if (deviceId && Number.isFinite(version) && version > 0) {
+      map.set(deviceId, Math.trunc(version));
+    }
+  }
+  return map;
 }
 
 function validScopeList(raw: unknown): DeviceScope[] {
@@ -42,7 +68,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
  * Validate and normalize an inbound replicated owner device record received over an authenticated
  * Owner Peer Link. Corrupt or tampered SPKI keys fail closed (`null`).
  */
-export function parseReplicatedOwnerDevice(raw: unknown): OwnerDeviceRecord | null {
+export function parseReplicatedOwnerDevice(raw: unknown): ReplicatedOwnerDeviceSnapshot | null {
   if (!isRecord(raw)) return null;
   const deviceId = typeof raw.deviceId === "string" ? raw.deviceId.trim() : "";
   const label = typeof raw.label === "string" ? raw.label.trim() : "";
@@ -111,11 +137,17 @@ export function parseReplicatedOwnerDevice(raw: unknown): OwnerDeviceRecord | nu
       ? raw.ownerName.trim().slice(0, 80)
       : null;
 
+  const ownerNameUpdatedAt =
+    typeof raw.ownerNameUpdatedAt === "number" && Number.isFinite(raw.ownerNameUpdatedAt) && raw.ownerNameUpdatedAt > 0
+      ? Math.trunc(raw.ownerNameUpdatedAt)
+      : undefined;
+
   return {
     deviceId,
     label,
     role,
     ownerName,
+    ...(ownerNameUpdatedAt !== undefined ? { ownerNameUpdatedAt } : {}),
     deviceKind: deviceKind as DeviceKind,
     authKind: authKind as DeviceAuthKind,
     publicKeySpkiB64: normalizedKey.spkiB64,
@@ -136,8 +168,45 @@ export function parseReplicatedOwnerDevice(raw: unknown): OwnerDeviceRecord | nu
 }
 
 /** Export local owner passkey/device credentials for peer-to-peer Owner-link replication. */
-export async function exportOwnerDevicesSnapshot(db: Client): Promise<OwnerDeviceRecord[]> {
-  return listOwnerDevices(db);
+export async function exportOwnerDevicesSnapshot(db: Client): Promise<ReplicatedOwnerDeviceSnapshot[]> {
+  const tx = await db.transaction("read");
+  try {
+    const devices = await listOwnerDevices(tx);
+    // Read owner_name and its monotonic marker in one SQL statement so concurrent updates never
+    // produce a torn (ownerName, ownerNameUpdatedAt) pair even over non-locking IPC adapters.
+    const pairedRes = await tx.execute({
+      sql: `SELECT d.device_id, d.owner_name, seq.next_id AS owner_name_updated_at
+            FROM gateway_owner_devices d
+            LEFT JOIN gateway_id_sequences seq
+              ON seq.name = ? || d.device_id`,
+      args: [OWNER_NAME_UPDATED_AT_PREFIX],
+    });
+    await tx.commit();
+    const pairedByDevice = new Map<string, { ownerName: string | null; ownerNameUpdatedAt?: number }>();
+    for (const row of pairedRes.rows) {
+      const deviceId = typeof row.device_id === "string" ? row.device_id : "";
+      if (!deviceId) continue;
+      const ownerName =
+        typeof row.owner_name === "string" && row.owner_name.trim() ? row.owner_name.trim() : null;
+      const version = Number(row.owner_name_updated_at ?? 0);
+      const ownerNameUpdatedAt =
+        Number.isFinite(version) && version > 0 ? Math.trunc(version) : undefined;
+      pairedByDevice.set(deviceId, { ownerName, ownerNameUpdatedAt });
+    }
+    const out: ReplicatedOwnerDeviceSnapshot[] = [];
+    for (const device of devices) {
+      const paired = pairedByDevice.get(device.deviceId);
+      if (!paired) continue;
+      out.push(
+        paired.ownerNameUpdatedAt !== undefined
+          ? { ...device, ownerName: paired.ownerName, ownerNameUpdatedAt: paired.ownerNameUpdatedAt }
+          : { ...device, ownerName: paired.ownerName },
+      );
+    }
+    return out;
+  } finally {
+    if (!tx.closed) tx.close();
+  }
 }
 
 /**
@@ -145,6 +214,9 @@ export async function exportOwnerDevicesSnapshot(db: Client): Promise<OwnerDevic
  * - New `deviceId`: inserts verbatim so The single passkey enrolment works across all owned Gateways.
  * - Existing `deviceId`: higher `(keyEpoch, grantRevision)` wins; `"revoked"` is strictly sticky
  *   against equal or lower revisions and immediately revokes all active local `gateway_device_sessions`.
+ * - Active `role === "owner"` records: `ownerName` advances monotonically by `ownerNameUpdatedAt`
+ *   independently of `keyEpoch` / `grantRevision` so out-of-order merges converge to the same
+ *   label/version without altering newer grants, scopes, resources, or revoked tombstones.
  */
 export async function mergeReplicatedOwnerDevices(
   db: Client,
@@ -152,7 +224,10 @@ export async function mergeReplicatedOwnerDevices(
   options: { now?: () => number; deviceSessionHub?: DeviceSessionHub } = {},
 ): Promise<ReplicatedOwnerDeviceMergeResult> {
   const nowMs = options.now?.() ?? Date.now();
-  const existingRows = await listOwnerDevices(db);
+  const [existingRows, ownerNameUpdatedAtById] = await Promise.all([
+    listOwnerDevices(db),
+    loadOwnerNameUpdatedAtMap(db),
+  ]);
   const byId = new Map(existingRows.map((row) => [row.deviceId, row]));
 
   let applied = 0;
@@ -161,47 +236,98 @@ export async function mergeReplicatedOwnerDevices(
   for (const raw of incoming) {
     const rec = parseReplicatedOwnerDevice(raw);
     if (!rec) continue;
+    const incomingNameVersion = rec.ownerNameUpdatedAt ?? 0;
+    const localNameVersion = ownerNameUpdatedAtById.get(rec.deviceId) ?? 0;
     const current = byId.get(rec.deviceId);
+    const markerKey = ownerNameUpdatedAtKey(rec.deviceId);
     if (!current) {
-      await db.batch(
-        [
+      const insertStatements: Array<{ sql: string; args: Array<string | number | null> }> = [
+        {
+          sql: `INSERT OR IGNORE INTO gateway_owner_devices (
+            device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
+            credential_id, key_epoch, grant_revision,
+            status, resources_json, operate_expires_at,
+            created_at, approved_at, last_seen_at, revoked_at, revoked_reason
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            rec.deviceId,
+            rec.label,
+            rec.role,
+            rec.ownerName,
+            rec.deviceKind,
+            rec.authKind,
+            rec.publicKeySpkiB64,
+            rec.credentialId,
+            rec.keyEpoch,
+            rec.grantRevision,
+            rec.status,
+            JSON.stringify(rec.resources),
+            rec.operateExpiresAt,
+            rec.createdAt,
+            rec.approvedAt,
+            rec.lastSeenAt,
+            rec.revokedAt,
+            rec.revokedReason,
+          ],
+        },
+        ...rec.scopes.map((scope) => ({
+          sql: `INSERT OR IGNORE INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
+          args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
+        })),
+      ];
+      if (incomingNameVersion > 0 && rec.status === "active" && rec.role === "owner" && rec.ownerName) {
+        insertStatements.push(
           {
-            sql: `INSERT OR IGNORE INTO gateway_owner_devices (
-              device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
-              credential_id, key_epoch, grant_revision,
-              status, resources_json, operate_expires_at,
-              created_at, approved_at, last_seen_at, revoked_at, revoked_reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            args: [
-              rec.deviceId,
-              rec.label,
-              rec.role,
-              rec.ownerName,
-              rec.deviceKind,
-              rec.authKind,
-              rec.publicKeySpkiB64,
-              rec.credentialId,
-              rec.keyEpoch,
-              rec.grantRevision,
-              rec.status,
-              JSON.stringify(rec.resources),
-              rec.operateExpiresAt,
-              rec.createdAt,
-              rec.approvedAt,
-              rec.lastSeenAt,
-              rec.revokedAt,
-              rec.revokedReason,
-            ],
+            sql: `UPDATE gateway_owner_devices
+                  SET owner_name = ?
+                  WHERE device_id = ?
+                    AND status = 'active'
+                    AND role = 'owner'
+                    AND ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)`,
+            args: [rec.ownerName, rec.deviceId, incomingNameVersion, markerKey],
           },
-          ...rec.scopes.map((scope) => ({
-            sql: `INSERT OR REPLACE INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
-            args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
-          })),
-        ],
-        "write",
-      );
-      byId.set(rec.deviceId, rec);
-      applied += 1;
+          {
+            sql: `INSERT INTO gateway_id_sequences (name, next_id)
+                  SELECT ?, ?
+                  WHERE ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)
+                    AND EXISTS (
+                      SELECT 1 FROM gateway_owner_devices
+                      WHERE device_id = ? AND status = 'active' AND role = 'owner'
+                    )
+                  ON CONFLICT(name) DO UPDATE SET
+                    next_id = excluded.next_id
+                  WHERE excluded.next_id > gateway_id_sequences.next_id`,
+            args: [markerKey, incomingNameVersion, incomingNameVersion, markerKey, rec.deviceId],
+          },
+        );
+      } else if (incomingNameVersion > 0 && rec.status === "revoked") {
+        insertStatements.push({
+          sql: `INSERT INTO gateway_id_sequences (name, next_id)
+                SELECT ?, ?
+                WHERE ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)
+                  AND EXISTS (
+                    SELECT 1 FROM gateway_owner_devices
+                    WHERE device_id = ? AND status = 'revoked'
+                  )
+                ON CONFLICT(name) DO UPDATE SET
+                  next_id = excluded.next_id
+                WHERE excluded.next_id > gateway_id_sequences.next_id`,
+          args: [markerKey, incomingNameVersion, incomingNameVersion, markerKey, rec.deviceId],
+        });
+      }
+      const insertResults = await db.batch(insertStatements, "write");
+      const inserted = Number(insertResults[0]?.rowsAffected ?? 0) > 0;
+      const nameUpdated =
+        incomingNameVersion > 0 &&
+        rec.status === "active" &&
+        rec.role === "owner" &&
+        rec.ownerName &&
+        Number(insertResults[1 + rec.scopes.length]?.rowsAffected ?? 0) > 0;
+      if (inserted || nameUpdated) {
+        byId.set(rec.deviceId, rec);
+        if (incomingNameVersion > 0) ownerNameUpdatedAtById.set(rec.deviceId, incomingNameVersion);
+        applied += 1;
+      }
       continue;
     }
 
@@ -219,6 +345,53 @@ export async function mergeReplicatedOwnerDevices(
     if (current.status === "revoked" && rec.status === "active") {
       continue;
     }
+    const incomingAdvancesOwnerName =
+      current.status === "active" &&
+      rec.status === "active" &&
+      rec.role === "owner" &&
+      current.role === "owner" &&
+      Boolean(rec.ownerName) &&
+      incomingNameVersion > localNameVersion;
+    const ownerNameChangedOnly =
+      incomingAdvancesOwnerName &&
+      !incomingNewerEpoch &&
+      !incomingNewerGrant &&
+      !incomingRevokesCurrent;
+    if (ownerNameChangedOnly) {
+      const nameResults = await db.batch(
+        [
+          {
+            sql: `UPDATE gateway_owner_devices
+                  SET owner_name = ?
+                  WHERE device_id = ?
+                    AND status = 'active'
+                    AND role = 'owner'
+                    AND ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)`,
+            args: [rec.ownerName, rec.deviceId, incomingNameVersion, markerKey],
+          },
+          {
+            sql: `INSERT INTO gateway_id_sequences (name, next_id)
+                  SELECT ?, ?
+                  WHERE ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)
+                    AND EXISTS (
+                      SELECT 1 FROM gateway_owner_devices
+                      WHERE device_id = ? AND status = 'active' AND role = 'owner'
+                    )
+                  ON CONFLICT(name) DO UPDATE SET
+                    next_id = excluded.next_id
+                  WHERE excluded.next_id > gateway_id_sequences.next_id`,
+            args: [markerKey, incomingNameVersion, incomingNameVersion, markerKey, rec.deviceId],
+          },
+        ],
+        "write",
+      );
+      if (Number(nameResults[0]?.rowsAffected ?? 0) > 0) {
+        byId.set(rec.deviceId, { ...current, ownerName: rec.ownerName });
+        ownerNameUpdatedAtById.set(rec.deviceId, incomingNameVersion);
+        applied += 1;
+      }
+      continue;
+    }
     if (!incomingNewerEpoch && !incomingNewerGrant && !incomingRevokesCurrent) {
       continue;
     }
@@ -233,25 +406,41 @@ export async function mergeReplicatedOwnerDevices(
     const nextRevokedReason =
       nextStatus === "revoked" ? rec.revokedReason ?? current.revokedReason ?? "replicated_revocation" : null;
 
+    const nextOwnerName =
+      incomingNameVersion >= localNameVersion ? rec.ownerName : current.ownerName;
+    const nextOwnerNameVersion = Math.max(incomingNameVersion, localNameVersion);
+
     const batchStatements: Array<{ sql: string; args: Array<string | number | null> }> = [
       {
         sql: `UPDATE gateway_owner_devices
               SET label = ?,
                   role = ?,
-                  owner_name = ?,
+                  owner_name = CASE
+                    WHEN ? > 0 AND ? >= COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)
+                      THEN ?
+                    WHEN ? = 0 AND COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0) = 0
+                      THEN ?
+                    ELSE owner_name
+                  END,
                   public_key_spki_b64 = ?,
                   credential_id = COALESCE(?, credential_id),
-                  key_epoch = ?,
-                  grant_revision = ?,
-                  status = ?,
+                  key_epoch = MAX(key_epoch, ?),
+                  grant_revision = MAX(grant_revision, ?),
+                  status = CASE WHEN status = 'revoked' THEN 'revoked' ELSE ? END,
                   resources_json = ?,
                   operate_expires_at = ?,
-                  revoked_at = ?,
-                  revoked_reason = ?
+                  revoked_at = CASE WHEN status = 'revoked' THEN COALESCE(revoked_at, ?) ELSE ? END,
+                  revoked_reason = CASE WHEN status = 'revoked' THEN COALESCE(revoked_reason, ?) ELSE ? END
               WHERE device_id = ?`,
         args: [
           rec.label,
           rec.role,
+          incomingNameVersion,
+          incomingNameVersion,
+          markerKey,
+          rec.ownerName,
+          incomingNameVersion,
+          markerKey,
           rec.ownerName,
           rec.publicKeySpkiB64,
           rec.credentialId,
@@ -261,6 +450,8 @@ export async function mergeReplicatedOwnerDevices(
           JSON.stringify(rec.resources),
           rec.operateExpiresAt,
           nextRevokedAt,
+          nextRevokedAt,
+          nextRevokedReason,
           nextRevokedReason,
           rec.deviceId,
         ],
@@ -274,7 +465,9 @@ export async function mergeReplicatedOwnerDevices(
         args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
       })),
     ];
+    let revokedSessionsStmtIndex = -1;
     if (nextStatus === "revoked") {
+      revokedSessionsStmtIndex = batchStatements.length;
       batchStatements.push({
         sql: `UPDATE gateway_device_sessions
               SET revoked_at = COALESCE(revoked_at, ?)
@@ -291,9 +484,24 @@ export async function mergeReplicatedOwnerDevices(
         args: [nowMs, rec.deviceId],
       });
     }
+    if (incomingNameVersion > 0) {
+      batchStatements.push({
+        sql: `INSERT INTO gateway_id_sequences (name, next_id)
+              SELECT ?, ?
+              WHERE ? > COALESCE((SELECT next_id FROM gateway_id_sequences WHERE name = ?), 0)
+              ON CONFLICT(name) DO UPDATE SET
+                next_id = excluded.next_id
+              WHERE excluded.next_id > gateway_id_sequences.next_id`,
+        args: [markerKey, incomingNameVersion, incomingNameVersion, markerKey],
+      });
+    }
     const results = await db.batch(batchStatements, "write");
+    if (nextOwnerNameVersion > localNameVersion) {
+      ownerNameUpdatedAtById.set(rec.deviceId, nextOwnerNameVersion);
+    }
     byId.set(rec.deviceId, {
       ...rec,
+      ownerName: nextOwnerName,
       keyEpoch: nextKeyEpoch,
       grantRevision: nextGrantRevision,
       status: nextStatus,
@@ -303,7 +511,8 @@ export async function mergeReplicatedOwnerDevices(
     applied += 1;
 
     if (nextStatus === "revoked") {
-      const revokedRes = results[results.length - 1];
+      const revokedRes =
+        revokedSessionsStmtIndex >= 0 ? results[revokedSessionsStmtIndex] : undefined;
       revokedSessions += Number(revokedRes?.rowsAffected ?? 0);
       options.deviceSessionHub?.closeDevice(rec.deviceId, nextRevokedReason ?? "replicated_revocation");
     }

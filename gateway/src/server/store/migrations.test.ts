@@ -159,10 +159,10 @@ describe("portable Gateway durable schema migrations", () => {
     expect(devStale).toMatchObject({ owner_agent_id: null, owner_name: null });
 
     const renamed = await updateGatewayOwnerDisplayName(db, "h_owner1", "New Label");
-    expect(renamed).toBe(3);
+    expect(renamed).toBe(2);
 
     expect((await db.execute("SELECT owner_name FROM gateway_owner_devices WHERE device_id = 'dev_match'")).rows[0]).toMatchObject({ owner_name: "New Label" });
-    expect((await db.execute("SELECT owner_name FROM gateway_peer_links WHERE link_id = 'lnk_a'")).rows[0]).toMatchObject({ owner_name: "New Label" });
+    expect((await db.execute("SELECT owner_name FROM gateway_peer_links WHERE link_id = 'lnk_a'")).rows[0]).toMatchObject({ owner_name: "operator" });
     expect((await db.execute("SELECT owner_name FROM gateway_peer_invites WHERE invite_id = 'inv_a'")).rows[0]).toMatchObject({ owner_name: "New Label" });
     expect((await db.execute("SELECT owner_name FROM gateway_peer_links WHERE link_id = 'lnk_b'")).rows[0]).toMatchObject({ owner_name: null });
   });
