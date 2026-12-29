@@ -47,6 +47,7 @@ struct Fakestate {
     escape_moves_queue_to_composer: bool,
     escape_returns_last_submitted_to_composer: bool,
     footer_busy: bool,
+    suppress_escape_paint: bool,
     collapse_on_escape: Option<String>,
     clear_notify: Option<Arc<tokio::sync::Notify>>,
     clear_writes: usize,
@@ -233,8 +234,11 @@ impl TerminalWriter for Fakeclaude {
                 let queued = std::mem::take(&mut state.queue);
                 state.composer = queued.join("\n");
             }
+            let suppress_paint = state.suppress_escape_paint;
             drop(state);
-            self.paint();
+            if !suppress_paint {
+                self.paint();
+            }
             return Ok(());
         }
         if bytes.starts_with(b"\x1b[200~") && bytes.ends_with(b"\x1b[201~") {
@@ -5093,6 +5097,7 @@ async fn stop_with_stale_idle_screen_without_repaint_does_not_close_turn() {
     rig.fake.show(|s| {
         s.composer.clear();
         s.footer_busy = false;
+        s.suppress_escape_paint = true;
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(rig.completion.has_open_turn());
@@ -5359,6 +5364,7 @@ async fn stop_with_pre_write_idle_repaint_during_delayed_escape_does_not_close_t
     rig.fake.show(|s| {
         s.composer.clear();
         s.footer_busy = true;
+        s.suppress_escape_paint = true;
     });
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(rig.completion.has_open_turn());
@@ -5391,6 +5397,7 @@ async fn stop_with_pre_write_idle_repaint_during_delayed_escape_does_not_close_t
     rig.fake.show(|s| {
         s.composer.clear();
         s.footer_busy = false;
+        s.suppress_escape_paint = true;
     });
     let paint_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while !rig.screen.painted_since(before_repaint) {
