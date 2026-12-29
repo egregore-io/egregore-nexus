@@ -5360,14 +5360,16 @@ async fn resolve_registered_query_caller_with_session(
                     "system identity session has been revoked or retired",
                 ));
             }
-            if super::system_identities::active_delegation_scope_for_agent(
-                state,
-                agent_id,
-                Some(&session.session_id.0),
-            )
-            .await
-            .as_deref()
-                == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
+            if evidence.access.as_deref()
+                == Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS)
+                && super::system_identities::active_delegation_scope_for_agent(
+                    state,
+                    agent_id,
+                    Some(&session.session_id.0),
+                )
+                .await
+                .as_deref()
+                    == Some(super::system_identities::DELEGATION_SCOPE_FULL_OPERATOR)
             {
                 caller.access =
                     Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS.to_string());

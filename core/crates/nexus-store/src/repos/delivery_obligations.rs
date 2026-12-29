@@ -902,11 +902,13 @@ impl<'a> DeliveryObligations<'a> {
 
             let mut settled_obligations = Vec::new();
             if table_exists_in_txn(&tx, "delivery_obligations").await? {
+                // Pull-consumer rows (`state = 'queued'`) are owned by `bus_consumers` bindings
+                // rather than `agents`/`session_bindings`, and expire via consumer-bus TTLs.
                 let mut rows = tx
                     .query(
                         "SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id, d.attempt
                          FROM delivery_obligations d
-                         WHERE d.state NOT IN ('delivered', 'rejected')
+                         WHERE d.state NOT IN ('delivered', 'rejected', 'queued')
                            AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
                            AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = d.recipient_agent_id)
                            AND (d.recipient_runtime_id IS NULL
@@ -935,7 +937,7 @@ impl<'a> DeliveryObligations<'a> {
                              FROM delivery_obligations d
                              JOIN bus_positions b
                                ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
-                             WHERE d.state NOT IN ('delivered', 'rejected')
+                             WHERE d.state NOT IN ('delivered', 'rejected', 'queued')
                                AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
                                AND NOT EXISTS (SELECT 1 FROM session_bindings b2 WHERE b2.agent_id = d.recipient_agent_id)
                                AND (d.recipient_runtime_id IS NULL
@@ -946,7 +948,7 @@ impl<'a> DeliveryObligations<'a> {
                     }
                     tx.execute(
                         "DELETE FROM delivery_obligations
-                         WHERE state NOT IN ('delivered', 'rejected')
+                         WHERE state NOT IN ('delivered', 'rejected', 'queued')
                            AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = delivery_obligations.recipient_agent_id)
                            AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = delivery_obligations.recipient_agent_id)
                            AND (recipient_runtime_id IS NULL
