@@ -12995,16 +12995,10 @@ impl PtySupervisor {
             } else {
                 None
             };
-            let proxied_home = if adopt_only {
-                let existing = server_dir.join("codex-home-proxied");
-                if existing.is_dir() && placeholder_key.is_some() {
-                    existing
-                } else {
-                    prepare_proxied_codex_home(&server_dir, placeholder_key.as_deref())?
-                }
-            } else {
-                prepare_proxied_codex_home(&server_dir, placeholder_key.as_deref())?
-            };
+            // Always reconcile `auth.json` (even on `adopt_only`) so switching between attached
+            // placeholder isolation and unattached host auth never leaves a stale file or symlink.
+            let proxied_home =
+                prepare_proxied_codex_home(&server_dir, placeholder_key.as_deref())?;
             let real_codex_home = std::env::var_os("NEXUS_ACCOUNTS_HOST_HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".codex"))
@@ -14282,46 +14276,11 @@ fn prepare_proxied_codex_home(
 
     let auth_path = proxied_dir.join("auth.json");
     let Some(placeholder_api_key) = placeholder_api_key else {
-        // Unattached pass-through session: never leave a stale `nx_proxy_placeholder_*` auth.json
-        // behind; link the machine's real `auth.json` when present so Codex uses host sign-in.
-        if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
-            if !meta.file_type().is_symlink() {
-                let is_stale_placeholder = std::fs::read_to_string(&auth_path)
-                    .ok()
-                    .is_some_and(|raw| raw.contains("nx_proxy_placeholder_"));
-                if is_stale_placeholder {
-                    std::fs::remove_file(&auth_path).map_err(|e| {
-                        PtyError::Io(format!(
-                            "remove stale placeholder auth.json in proxied CODEX_HOME {}: {e}",
-                            auth_path.display()
-                        ))
-                    })?;
-                }
-            }
-        }
-        if let Some(real_codex) = real_codex_home.as_deref() {
-            let src_auth = real_codex.join("auth.json");
-            if src_auth.exists() && std::fs::symlink_metadata(&auth_path).is_err() {
-                #[cfg(unix)]
-                {
-                    std::os::unix::fs::symlink(&src_auth, &auth_path).map_err(|e| {
-                        PtyError::Io(format!(
-                            "symlink host auth.json into unattached proxied CODEX_HOME {}: {e}",
-                            auth_path.display()
-                        ))
-                    })?;
-                }
-                #[cfg(not(unix))]
-                {
-                    std::fs::copy(&src_auth, &auth_path).map_err(|e| {
-                        PtyError::Io(format!(
-                            "copy host auth.json into unattached proxied CODEX_HOME {}: {e}",
-                            auth_path.display()
-                        ))
-                    })?;
-                }
-            }
-        }
+        crate::daemon::proxy_control::codex_route::reconcile_unattached_auth_json(
+            real_codex_home.as_deref(),
+            &auth_path,
+        )
+        .map_err(PtyError::Io)?;
         return Ok(proxied_dir);
     };
 

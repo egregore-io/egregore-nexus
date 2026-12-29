@@ -1494,15 +1494,27 @@ pub async fn probe_harness_account_login(
     extract_email_token(&combined)
 }
 
+/// Strict lookup of the active `account_ref` for `(agent_id, harness)`, distinguishing store
+/// failures from confirmed unbound (`Ok(None)`) state so credential-isolation callers fail closed.
+pub async fn lookup_account_ref_checked(
+    store: &Store,
+    agent_id: &str,
+    harness: &str,
+) -> Result<Option<String>, NexusError> {
+    let canonical = canonical_harness_name(harness)
+        .map_err(|_| NexusError::Invalid(format!("unsupported harness '{harness}'")))?;
+    Ok(AccountBindings::new(store)
+        .get_one(agent_id, canonical)
+        .await?
+        .map(|row| row.account_id))
+}
+
 /// Best-effort lookup of the active `account_ref` for `(agent_id, harness)` for proxy/telemetry tagging.
 pub async fn lookup_account_ref(store: &Store, agent_id: &str, harness: &str) -> Option<String> {
-    let canonical = canonical_harness_name(harness).ok()?;
-    AccountBindings::new(store)
-        .get_one(agent_id, canonical)
+    lookup_account_ref_checked(store, agent_id, harness)
         .await
         .ok()
         .flatten()
-        .map(|row| row.account_id)
 }
 
 /// List every active, non-disabled agent whose harness requires a linked account (when an

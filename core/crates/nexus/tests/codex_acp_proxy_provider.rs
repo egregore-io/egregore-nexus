@@ -376,4 +376,73 @@ async fn unattached_codex_home_symlinks_host_auth_and_clears_stale_placeholder()
         std::fs::read_to_string(&attached_auth_path).expect("read attached auth.json");
     assert!(attached_auth.contains("nx_proxy_placeholder_attached_acct"));
     assert!(!attached_auth.contains("real-chatgpt-token-keep-me"));
+
+    // Switching back from attached -> unattached MUST restore the host symlink.
+    let back_unattached =
+        nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+            &server_dir,
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("switch back to unattached codex home");
+    assert!(
+        std::fs::symlink_metadata(back_unattached.join("auth.json"))
+            .expect("unattached auth metadata")
+            .file_type()
+            .is_symlink()
+    );
+
+    // Host logout MUST clear the unattached auth.json symlink instead of leaving it dangling.
+    std::fs::remove_file(host_codex.join("auth.json")).expect("simulate host logout");
+    nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+        &server_dir,
+        Some(&host_codex),
+        None,
+    )
+    .await
+    .expect("reconcile after host logout");
+    assert!(
+        std::fs::symlink_metadata(back_unattached.join("auth.json")).is_err(),
+        "logout must remove stale auth.json symlink"
+    );
+
+    // Non-Unix copy helper MUST refresh on login/update and delete on logout.
+    let copy_src = dir.path().join("copy-src-auth.json");
+    let copy_dst = dir.path().join("copy-dst-auth.json");
+    std::fs::write(&copy_src, r#"{"OPENAI_API_KEY":"v1"}"#).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("initial copy");
+    assert_eq!(std::fs::read_to_string(&copy_dst).unwrap(), r#"{"OPENAI_API_KEY":"v1"}"#);
+    std::fs::write(&copy_src, r#"{"OPENAI_API_KEY":"v2"}"#).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("refresh copy");
+    assert_eq!(std::fs::read_to_string(&copy_dst).unwrap(), r#"{"OPENAI_API_KEY":"v2"}"#);
+    std::fs::remove_file(&copy_src).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("clear copy on logout");
+    assert!(!copy_dst.exists(), "logout must remove copied auth.json");
+
+    // lookup_account_ref_checked MUST distinguish confirmed unbound (Ok(None)) from store errors (Err).
+    let migrated = nexus_store::Store::open(":memory:").await.unwrap();
+    migrated.migrate().await.unwrap();
+    assert_eq!(
+        nexus::daemon::account_launch::lookup_account_ref_checked(&migrated, "a_unbound", "codex")
+            .await
+            .expect("migrated lookup"),
+        None
+    );
+    let unmigrated = nexus_store::Store::open(":memory:").await.unwrap();
+    assert!(
+        nexus::daemon::account_launch::lookup_account_ref_checked(&unmigrated, "a_err", "codex")
+            .await
+            .is_err(),
+        "store lookup failure must return Err instead of Ok(None)"
+    );
 }

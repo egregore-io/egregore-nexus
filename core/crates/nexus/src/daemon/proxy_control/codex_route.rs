@@ -137,6 +137,116 @@ pub async fn prepare_proxied_codex_home_for_session(
     .await
 }
 
+/// Reconcile `auth.json` inside an unattached pass-through `codex-home-proxied` directory.
+///
+/// - Never leaves a stale `nx_proxy_placeholder_*` file behind.
+/// - On Unix, symlinks host `auth.json` when present and removes any dangling symlink or copied
+///   file when the host has logged out.
+/// - On non-Unix, atomically refreshes the copied `auth.json` when present and removes it when
+///   the host has logged out so stale credentials never linger.
+pub(crate) fn reconcile_unattached_auth_json(
+    real_codex_home: Option<&Path>,
+    auth_path: &Path,
+) -> Result<(), String> {
+    let src_auth = real_codex_home
+        .filter(|real| auth_path.parent().is_none_or(|p| *real != p))
+        .map(|real| real.join("auth.json"))
+        .filter(|src| src.exists());
+
+    let Some(src_auth) = src_auth else {
+        if std::fs::symlink_metadata(auth_path).is_ok() {
+            std::fs::remove_file(auth_path).map_err(|e| {
+                format!(
+                    "remove stale auth.json in unattached proxied CODEX_HOME {}: {e}",
+                    auth_path.display()
+                )
+            })?;
+        }
+        return Ok(());
+    };
+
+    #[cfg(unix)]
+    {
+        if let Ok(meta) = std::fs::symlink_metadata(auth_path) {
+            if meta.file_type().is_symlink() {
+                if std::fs::read_link(auth_path).ok().as_deref() == Some(src_auth.as_path()) {
+                    return Ok(());
+                }
+            }
+            std::fs::remove_file(auth_path).map_err(|e| {
+                format!(
+                    "remove outdated auth.json in unattached proxied CODEX_HOME {}: {e}",
+                    auth_path.display()
+                )
+            })?;
+        }
+        std::os::unix::fs::symlink(&src_auth, auth_path).map_err(|e| {
+            format!(
+                "symlink host auth.json into unattached proxied CODEX_HOME {}: {e}",
+                auth_path.display()
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        reconcile_unattached_auth_file_copy(&src_auth, auth_path)?;
+    }
+    Ok(())
+}
+
+/// Atomically copy `src_auth` into `auth_path` (or remove `auth_path` if `src_auth` is missing)
+/// so non-Unix unattached pass-through homes stay synchronized across logins and logouts.
+#[doc(hidden)]
+pub fn reconcile_unattached_auth_file_copy(
+    src_auth: &Path,
+    auth_path: &Path,
+) -> Result<(), String> {
+    if !src_auth.exists() {
+        if std::fs::symlink_metadata(auth_path).is_ok() {
+            std::fs::remove_file(auth_path).map_err(|e| {
+                format!(
+                    "remove stale auth.json copy in proxied CODEX_HOME {}: {e}",
+                    auth_path.display()
+                )
+            })?;
+        }
+        return Ok(());
+    }
+    let parent = auth_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".auth.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let bytes = std::fs::read(src_auth)
+        .map_err(|e| format!("read host auth.json {}: {e}", src_auth.display()))?;
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp auth.json copy {}: {e}", tmp_path.display()))?;
+        file.write_all(&bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("write temp auth.json copy: {e}")
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("sync temp auth.json copy: {e}")
+        })?;
+    }
+    std::fs::rename(&tmp_path, auth_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "atomic install auth.json copy {}: {e}",
+            auth_path.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Prepare an owner-only (`0o700`) proxy-routed `CODEX_HOME` for an unattached Codex session
 /// (no Nexus account binding or `OPENAI_API_KEY` override). Symlinks host `~/.codex/auth.json`
 /// instead of writing a placeholder token so pass-through proxy requests carry the machine's real
@@ -230,48 +340,7 @@ async fn prepare_proxied_codex_home_inner(
 
     let auth_path = proxied_dir.join("auth.json");
     let Some(placeholder_api_key) = placeholder_api_key else {
-        // Unattached pass-through session: never leave a stale `nx_proxy_placeholder_*` auth.json
-        // behind; link the machine's real `auth.json` when present so ChatGPT/OpenAI auth succeeds.
-        if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
-            if !meta.file_type().is_symlink() {
-                let is_stale_placeholder = std::fs::read_to_string(&auth_path)
-                    .ok()
-                    .is_some_and(|raw| raw.contains("nx_proxy_placeholder_"));
-                if is_stale_placeholder {
-                    std::fs::remove_file(&auth_path).map_err(|e| {
-                        format!(
-                            "remove stale placeholder auth.json in proxied CODEX_HOME {}: {e}",
-                            auth_path.display()
-                        )
-                    })?;
-                }
-            }
-        }
-        if let Some(real_codex) = real_codex_home.as_deref() {
-            if real_codex != proxied_dir.as_path() {
-                let src_auth = real_codex.join("auth.json");
-                if src_auth.exists() && std::fs::symlink_metadata(&auth_path).is_err() {
-                    #[cfg(unix)]
-                    {
-                        std::os::unix::fs::symlink(&src_auth, &auth_path).map_err(|e| {
-                            format!(
-                                "symlink host auth.json into unattached proxied CODEX_HOME {}: {e}",
-                                auth_path.display()
-                            )
-                        })?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        std::fs::copy(&src_auth, &auth_path).map_err(|e| {
-                            format!(
-                                "copy host auth.json into unattached proxied CODEX_HOME {}: {e}",
-                                auth_path.display()
-                            )
-                        })?;
-                    }
-                }
-            }
-        }
+        reconcile_unattached_auth_json(real_codex_home.as_deref(), &auth_path)?;
         return Ok(proxied_dir);
     };
 

@@ -744,12 +744,27 @@ impl AppState {
                         .join("codex-sessions")
                         .join(&session.0);
                     let account_ref =
-                        crate::daemon::account_launch::lookup_account_ref(
+                        match crate::daemon::account_launch::lookup_account_ref_checked(
                             &self.store,
                             agent_id,
                             "codex",
                         )
-                        .await;
+                        .await
+                        {
+                            Ok(binding) => binding,
+                            Err(err) => {
+                                let _ = route.retire().await;
+                                self.clear_session_proxy_slot(session);
+                                self.delivery_confirmation
+                                    .set_session_proxy_routed(&session.0, false);
+                                return Err(nexus_contracts::ContractError {
+                                    code: -32004,
+                                    message: format!(
+                                        "failed to confirm Codex account binding state (refusing host auth fallback): {err}"
+                                    ),
+                                });
+                            }
+                        };
                     let has_env_api_key = env
                         .iter()
                         .rev()
