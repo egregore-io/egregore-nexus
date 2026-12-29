@@ -1430,6 +1430,67 @@ pub fn find_enabled_plugin_binary_by_capability(
     Some(canon_candidate)
 }
 
+/// Verified installed entrypoint for the enabled privileged `gateway.remote` plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayPluginEntrypoint {
+    pub plugin_id: String,
+    pub script_path: PathBuf,
+    pub expected_sha256: String,
+}
+
+/// Resolve the canonical script path and manifest-pinned SHA-256 for the enabled privileged
+/// `gateway.remote` plugin entrypoint so standalone Gateway bootstrap can be OS-verified before
+/// `gateway.json` is written or when running outside `nexus-gateway.service`.
+pub fn find_enabled_gateway_plugin_entrypoint(
+    nexus_home: &Path,
+) -> Option<GatewayPluginEntrypoint> {
+    let registry = load_registry(nexus_home).ok()?;
+    let record = registry.plugins.values().find(|rec| {
+        rec.state == PluginState::Enabled
+            && rec.manifest.tier == PluginTier::Privileged
+            && rec
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c == "gateway.remote")
+    })?;
+    let install_dir = Path::new(&record.install_dir);
+    let expected_install = plugins_root(nexus_home).join(&record.id);
+    if fs::symlink_metadata(install_dir).map_or(true, |m| m.file_type().is_symlink() || !m.is_dir())
+    {
+        return None;
+    }
+    let canon_install = fs::canonicalize(install_dir).ok()?;
+    let canon_expected = fs::canonicalize(&expected_install).ok()?;
+    if canon_install != canon_expected {
+        return None;
+    }
+    let rel_bin = validate_relative_path(&record.manifest.binary).ok()?;
+    let candidate = canon_install.join(&rel_bin);
+    if fs::symlink_metadata(&candidate)
+        .map_or(true, |m| m.file_type().is_symlink() || !m.file_type().is_file())
+    {
+        return None;
+    }
+    let canon_candidate = fs::canonicalize(&candidate).ok()?;
+    if !canon_candidate.starts_with(&canon_install) {
+        return None;
+    }
+    let expected_sha = record.manifest.files.get(&record.manifest.binary)?;
+    if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let actual_sha = sha256_file(&canon_candidate).ok()?;
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return None;
+    }
+    Some(GatewayPluginEntrypoint {
+        plugin_id: record.id.clone(),
+        script_path: canon_candidate,
+        expected_sha256: expected_sha.to_ascii_lowercase(),
+    })
+}
+
 /// Capability-discovered runtime paths for the enabled `mcp.hub` plugin (T-1923 Slice 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpHubPluginInfo {

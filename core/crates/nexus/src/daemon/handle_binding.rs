@@ -425,6 +425,39 @@ pub(crate) fn is_verified_gateway_peer(
     forwarder_pid == Some(peer_pid) || is_gateway_service_process(peer_pid, probe)
 }
 
+/// Verify that a standalone Gateway peer (without `gateway.json` yet or outside
+/// `nexus-gateway.service`) is running the exact SHA-256-verified entrypoint of the enabled
+/// privileged `gateway.remote` plugin. Fails closed on missing/unmatched path or hash.
+pub(crate) fn is_verified_gateway_script_peer(
+    peer_creds: &crate::operator_provenance::PeerCredentialsSummary,
+    entrypoint: Option<&crate::cli::plugin_registry::GatewayPluginEntrypoint>,
+) -> bool {
+    let Some(ep) = entrypoint else {
+        return false;
+    };
+    let Some(peer_script) = peer_creds.script_path.as_deref() else {
+        return false;
+    };
+    let Some(peer_sha) = peer_creds.script_sha256.as_deref() else {
+        return false;
+    };
+    canonical_or_raw(std::path::Path::new(peer_script)) == canonical_or_raw(&ep.script_path)
+        && peer_sha.eq_ignore_ascii_case(&ep.expected_sha256)
+}
+
+/// Check whether `peer_pid` is the verified local Gateway process via discovery PID, exact
+/// `nexus-gateway.service` cgroup, or the SHA-256-verified installed `gateway.remote` entrypoint.
+pub(crate) fn is_verified_gateway_peer_with_entrypoint(
+    peer_pid: u32,
+    forwarder_pid: Option<u32>,
+    peer_creds: &crate::operator_provenance::PeerCredentialsSummary,
+    entrypoint: Option<&crate::cli::plugin_registry::GatewayPluginEntrypoint>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    is_verified_gateway_peer(peer_pid, forwarder_pid, probe)
+        || is_verified_gateway_script_peer(peer_creds, entrypoint)
+}
+
 /// Check whether `peer_pid` is the verified enabled `mcp.hub` plugin forwarder.
 pub(crate) fn is_verified_mcp_hub_peer(
     peer_pid: u32,
