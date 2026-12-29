@@ -1734,20 +1734,27 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
     );
 
     let probe_call = |pid: u32, req_id: &str| {
-        daemon_ipc::handle_request_with_key_proof(
-            &state,
-            TEST_IPC_TOKEN,
-            query_req(
-                req_id,
-                gw_caller.clone(),
-                "plugin.db.capability_token",
-                json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
-            ),
-            &PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(1000) },
-            &probe,
-            TEST_BOOT_ID,
-            None,
-        )
+        let state = &state;
+        let probe = &probe;
+        let gw_caller = gw_caller.clone();
+        let req_id = req_id.to_owned();
+        async move {
+            daemon_ipc::handle_request_with_key_proof(
+                state,
+                TEST_IPC_TOKEN,
+                query_req(
+                    &req_id,
+                    gw_caller,
+                    "plugin.db.capability_token",
+                    json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+                ),
+                &PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(1000) },
+                probe,
+                TEST_BOOT_ID,
+                None,
+            )
+            .await
+        }
     };
 
     // 0. Ordinary requests and established nexus-gateway.service / gateway.json PID peers
