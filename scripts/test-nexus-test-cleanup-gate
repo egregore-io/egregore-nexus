@@ -79,7 +79,38 @@ def main() -> int:
         res = run_gate(repo, baseline)
         assert res.returncode == 1 and "appears 2 time(s); ceiling is 1" in res.stderr, res.stderr
 
-        # 7. Comments (//, /* */), string literals, and safe_cleanup.rs helper are allowed.
+        # 7. Char literal '"' / b'"', lifetime 'a, and comment before '(' cannot bypass the gate.
+        added.write_text(
+            "fn bad<'a>(_: &'a str) {\n"
+            "    let marker = '\"';\n"
+            "    let _ = std::fs::remove_dir_all(&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        added.write_text(
+            "fn bad() {\n"
+            "    let marker = b'\"';\n"
+            "    let _ = std::fs::remove_dir_all(&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+
+        added.write_text(
+            "fn bad() {\n"
+            "    let _ = std::fs::remove_dir_all /* cleanup */ (&cwd);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        res = run_gate(repo, baseline)
+        assert res.returncode == 1 and "remove_dir_all(&cwd)" in res.stderr, res.stderr
+        added.unlink()
+
+        # 8. Comments (//, /* */), string literals, and safe_cleanup.rs helper are allowed.
         helper = repo / "core" / "crates" / "nexus" / "tests" / "support" / "safe_cleanup.rs"
         helper.parent.mkdir(parents=True)
         helper.write_text("pub fn ok() { let _ = std::fs::remove_dir_all(&x); }\n", encoding="utf-8")

@@ -76,6 +76,28 @@ def _skip_rust_trivia(text: str, i: int) -> int:
             end_tok = '"' + ("#" * hashes)
             end = text.find(end_tok, j + 1)
             return n if end == -1 else end + len(end_tok)
+    if ch == "b" and nxt == "'":
+        # Byte char literal: b'x', b'\'', b'"', b'\x22', etc. (never a lifetime).
+        k = i + 2
+        if k < n and text[k] == "\\":
+            k += 2
+            while k < n and text[k] != "'" and text[k] != "\n":
+                k += 1
+            return k + 1 if k < n and text[k] == "'" else i
+        if k + 1 < n and text[k + 1] == "'":
+            return k + 2
+        return i
+    if ch == "'":
+        # Rust char literal (e.g. '"', '\'', '\u{22}') — distinguish from lifetimes like 'a.
+        k = i + 1
+        if k < n and text[k] == "\\":
+            k += 2
+            while k < n and text[k] != "'" and text[k] != "\n":
+                k += 1
+            return k + 1 if k < n and text[k] == "'" else i
+        if k + 1 < n and text[k] != "\n" and text[k + 1] == "'":
+            return k + 2
+        return i
     if ch == '"':
         i += 1
         while i < n:
@@ -119,8 +141,15 @@ def find_remove_dir_all_calls(text: str) -> list[tuple[int, str]]:
             next_ok = after >= n or not IDENT_CHAR_RE.match(text[after])
             if prev_ok and next_ok:
                 j = after
-                while j < n and text[j].isspace():
-                    j += 1
+                while j < n:
+                    if text[j].isspace():
+                        j += 1
+                        continue
+                    sk = _skip_rust_trivia(text, j)
+                    if sk > j and (text[j] == "/" and j + 1 < n and text[j + 1] in ("/", "*")):
+                        j = sk
+                        continue
+                    break
                 if j < n and text[j] == "(":
                     call_line = line
                     start = j + 1

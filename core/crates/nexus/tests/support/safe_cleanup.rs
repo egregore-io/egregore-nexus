@@ -2,6 +2,10 @@
 //!
 //! Refuses to recursively delete anything outside an explicitly owned temporary root,
 //! any symlink, the filesystem root, or any path equal to / containing user or toolchain homes.
+//!
+//! Rule for all tests in this repository: no test may ever pass a real path (`HOME`, its
+//! parents, or `/`) to a deleting function, not even to prove that it refuses. Test refusal
+//! using a pure predicate or a synthetic home inside an `OwnedTempDir`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,14 +29,14 @@ fn protected_env_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
-fn ensure_not_protected(target: &Path) -> io::Result<()> {
+fn ensure_not_protected_against(target: &Path, protected_dirs: &[PathBuf]) -> io::Result<()> {
     if target.as_os_str().is_empty() || target.parent().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("refusing to remove root or empty path: {}", target.display()),
         ));
     }
-    for protected in protected_env_dirs() {
+    for protected in protected_dirs {
         if target == protected || protected.starts_with(target) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -45,6 +49,10 @@ fn ensure_not_protected(target: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn ensure_not_protected(target: &Path) -> io::Result<()> {
+    ensure_not_protected_against(target, &protected_env_dirs())
 }
 
 fn validate_prefix(prefix: &str) -> io::Result<()> {
@@ -205,12 +213,15 @@ mod tests {
     }
 
     #[test]
-    fn remove_dir_all_within_refuses_protected_home_or_ancestor() {
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let home_path = PathBuf::from(home);
-            if let Some(parent) = home_path.parent() {
-                assert!(remove_dir_all_within(parent, &home_path).is_err());
-            }
-        }
+    fn protected_predicate_refuses_home_ancestor_and_root_without_touching_real_paths() {
+        let protected = vec![PathBuf::from("/synthetic/home")];
+        assert!(ensure_not_protected_against(Path::new("/synthetic/home"), &protected).is_err());
+        assert!(ensure_not_protected_against(Path::new("/synthetic"), &protected).is_err());
+        assert!(ensure_not_protected_against(Path::new("/"), &protected).is_err());
+        assert!(ensure_not_protected_against(Path::new(""), &protected).is_err());
+        assert!(
+            ensure_not_protected_against(Path::new("/synthetic/home/tmp-owned"), &protected)
+                .is_ok()
+        );
     }
 }
