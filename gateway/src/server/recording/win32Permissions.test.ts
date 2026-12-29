@@ -793,4 +793,21 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
       },
     });
   });
+
+  it("HotCacheStore creates and protects a missing root directory on win32", async () => {
+    const base = await makeTempDir("gw-win32-missing-root-");
+    const rootDir = join(base, "hotcache");
+    const protectedDirs: Win32ProtectEntry[] = [];
+    await withWin32Platform(async () => {
+      const store = new HotCacheStore({ rootDir });
+      await store.close();
+      expect(protectedDirs).toContainEqual({ path: rootDir, isDir: true });
+    }, {
+      inspect: () => ({ ok: true }),
+      protect: (entries) => {
+        protectedDirs.push(...entries);
+        return { ok: true };
+      },
+    });
+  });
 });

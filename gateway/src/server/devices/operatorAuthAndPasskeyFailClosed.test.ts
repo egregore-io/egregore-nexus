@@ -1965,6 +1965,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       relayUrl: "https://node.egregorelabs.io",
       relayConsentAt: null,
       relayConsentHost: null,
+      chosenAt: null,
       policyRevision: 4,
       updatedAt: Date.now(),
     });
@@ -1977,6 +1978,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       relayUrl: "https://evil-relay.example.test",
       relayConsentAt: Date.now(),
       relayConsentHost: "relay.example.test",
+      chosenAt: Date.now(),
       policyRevision: 5,
       updatedAt: Date.now(),
     });

@@ -487,6 +487,8 @@ export interface DispatchDeps {
   remoteAccessEnabled?: () => Promise<boolean> | boolean;
   /** Optional WebAuthn origin allowlist resolver for tests. */
   allowedWebAuthnOrigins?: (request: Request, policy: RemoteAccessPolicyState) => readonly string[];
+  /** Optional Nexus home directory override for device and relay policy resolution. */
+  nexusHome?: string;
   /** Optional live remote-device WS/SSE teardown registry. */
   deviceSessionHub?: DeviceSessionHub;
   /** Optional Core device-authority IPC sync client (defaulted in realDispatchDeps). */
