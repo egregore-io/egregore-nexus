@@ -971,17 +971,47 @@ pub(super) async fn handle_pending_questions(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let items = match state
+    let mut items: Vec<Value> = match state
         .hook_decisions
         .as_ref()
         .or_else(|| state.shared_hook_decisions.get())
     {
-        Some(broker) => match session_id {
-            Some(sid) => broker.open_pending_for_session(sid),
-            None => broker.open_pending_all(),
-        },
+        Some(broker) => {
+            let pending = match session_id {
+                Some(sid) => broker.open_pending_for_session(sid),
+                None => broker.open_pending_all(),
+            };
+            pending
+                .into_iter()
+                .filter_map(|item| serde_json::to_value(item).ok())
+                .collect()
+        }
         None => Vec::new(),
     };
+    if session_id.is_none() {
+        if let Ok(proposals) = nexus_store::repos::scheduled_jobs::ScheduledJobs::new(&state.store)
+            .list_pending_proposals()
+            .await
+        {
+            for job in proposals {
+                items.push(json!({
+                    "requestId": format!("job_proposal:{}", job.id),
+                    "kind": "job_proposal",
+                    "promptKind": "job_proposal",
+                    "jobId": job.id,
+                    "jobKind": job.kind,
+                    "title": format!("Approve proposed {} job: {}", job.kind, job.name),
+                    "summary": job.name,
+                    "program": job.program,
+                    "args": job.args,
+                    "cwd": job.cwd,
+                    "target": job.target,
+                    "proposedBy": job.proposed_by_actor_id,
+                    "createdAtMs": job.created_at_ms,
+                }));
+            }
+        }
+    }
     DaemonIpcResponse::success(
         request_id,
         json!({

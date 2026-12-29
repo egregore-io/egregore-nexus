@@ -473,6 +473,7 @@ pub struct AppState {
     /// Boot-local operator shutdown wake; handled by the same drain as OS signals.
     pub(crate) shutdown_requested: Arc<tokio::sync::Notify>,
     pub(crate) jobs_wake: Arc<tokio::sync::Notify>,
+    pub job_exec: Arc<crate::daemon::jobs_exec::JobExecutionRuntime>,
     /// Shutdown signal and join handle for the periodic presence-reconciler task so daemon
     /// shutdown can freeze and join stale-presence sweeps before capturing revive state.
     presence_reconciler_shutdown: tokio_util::sync::CancellationToken,
@@ -795,6 +796,7 @@ impl AppState {
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
             jobs_wake: Arc::new(tokio::sync::Notify::new()),
+            job_exec: Arc::new(crate::daemon::jobs_exec::JobExecutionRuntime::new()),
             presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
             presence_reconciler: Arc::new(Mutex::new(None)),
             setup_monitor_shutdown: tokio_util::sync::CancellationToken::new(),
