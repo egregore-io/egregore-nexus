@@ -318,6 +318,19 @@ impl StoreClient {
             .await
     }
 
+    /// Best-effort lookup of approved peer nodes that share `target` as a thread.
+    /// Used after a local-only `msg send --to`/`msg dm` call so the CLI warns when a message
+    /// stayed on this computer instead of mirroring through the Gateway REST post path.
+    pub(crate) async fn shared_thread_peers_if_local_only(&self, target: &str) -> Vec<String> {
+        let StoreClientBackend::Daemon(home) = &self.backend else {
+            return Vec::new();
+        };
+        let Ok(Some(gateway)) = GatewayReadClient::discover_if_present(home) else {
+            return Vec::new();
+        };
+        shared_thread_peers_for_gateway(&gateway, target).await
+    }
+
     /// Send to an exact ID through the running Gateway, as this caller.
     pub async fn send_to_id(
         &self,
@@ -866,6 +879,48 @@ fn is_remote_dm_target(target: &SendTarget) -> bool {
         target,
         SendTarget::Dm { name: Some(name), .. } if is_remote_qualified_name(name)
     )
+}
+
+async fn shared_thread_peers_for_gateway(gateway: &GatewayReadClient, target: &str) -> Vec<String> {
+    let Ok(links_json) = gateway.get_link_json("/api/v1/links").await else {
+        return Vec::new();
+    };
+    let Some(links) = links_json.get("links").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut peers = Vec::new();
+    for link in links {
+        if link.get("approvalState").and_then(|v| v.as_str()) != Some("approved") {
+            continue;
+        }
+        let Some(node) = link
+            .get("node")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let path = format!(
+            "/api/v1/links/{}/threads",
+            crate::cli::gateway_read_client::encode_component(node)
+        );
+        let Ok(threads_json) = gateway.get_link_json(&path).await else {
+            continue;
+        };
+        let matched = threads_json
+            .get("threads")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.get("threadName").and_then(|v| v.as_str()) == Some(target)
+                })
+            });
+        if matched {
+            peers.push(node.to_string());
+        }
+    }
+    peers
 }
 
 fn new_command_id(kind: &str) -> String {

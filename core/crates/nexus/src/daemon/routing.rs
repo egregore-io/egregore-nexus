@@ -1379,6 +1379,19 @@ async fn resolve_dm_recipient_availability(
         .unwrap_or(caller.session.0.as_str());
 
     let Some(row) = target_row else {
+        if target_agent_id.is_none() {
+            if let Some(name) = target_name {
+                if nexus_store::repos::Threads::new(&state.store)
+                    .find_any_by_name(name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
         let recipient_key = target_agent_id
             .map(|id| id.0.clone())
             .or_else(|| target_name.map(str::to_string))?;
@@ -6100,5 +6113,37 @@ mod pre_write_settlement_tests {
                 .expect("subsequent not_responding pause must notify again");
         assert_eq!(after_recovery.state, "unreachable");
         assert!(!after_recovery.suppressed);
+    }
+
+    #[tokio::test]
+    async fn resolve_dm_recipient_availability_skips_thread_names() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        nexus_store::repos::Threads::new(&store)
+            .create(
+                &nexus_contracts::ThreadId("t_shared_room_test".into()),
+                "shared-room",
+                "default",
+                "root",
+            )
+            .await
+            .unwrap();
+        let caller = Caller {
+            agent_id: Some(nexus_contracts::AgentId("a_sender_thread_test".into())),
+            session: SessionId("s_sender_thread_test".into()),
+            name: "sender-thread".into(),
+            project: "default".into(),
+            tier: nexus_contracts::Tier::Agent,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+        };
+        assert!(
+            resolve_dm_recipient_availability(&state, &caller, Some("shared-room"), None, false)
+                .await
+                .is_none(),
+            "sending to a thread name must not report an unavailable agent"
+        );
     }
 }

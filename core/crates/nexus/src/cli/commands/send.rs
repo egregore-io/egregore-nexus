@@ -93,10 +93,40 @@ fn format_recipient_availability_notice(
     }
 }
 
+fn format_local_only_shared_thread_notice(target: &str, peers: &[String]) -> Option<String> {
+    if peers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "only on this computer, not sent to {} (use 'nexus msg post {target}' to send to linked computers)",
+        peers.join(", ")
+    ))
+}
+
 async fn do_send(client: &StoreClient, req: SendRequest, json: bool) -> ExitCode {
+    let local_dm_name = if !json {
+        match &req.to {
+            SendTarget::Dm {
+                name: Some(name),
+                agent_id: None,
+            } if !nexus_contracts::is_remote_qualified_name(name) => Some(name.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let res: Result<Ack, ContractError> = client.message_post_send(&req).await;
+    let shared_peers = match (&res, local_dm_name.as_deref()) {
+        (Ok(_), Some(target)) => client.shared_thread_peers_if_local_only(target).await,
+        _ => Vec::new(),
+    };
     finish_with(res, json, |a| {
-        if let Some(note) = a
+        if let Some(note) = local_dm_name
+            .as_deref()
+            .and_then(|target| format_local_only_shared_thread_notice(target, &shared_peers))
+        {
+            format!("{}\n{note}", a.message_id.0)
+        } else if let Some(note) = a
             .recipient_availability
             .as_ref()
             .and_then(format_recipient_availability_notice)
