@@ -15,15 +15,17 @@ use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::Engine;
 use ed25519_dalek::{Signer, SigningKey};
 use nexus::daemon::app::AppState;
+use nexus::daemon::core_events::{CoreEventFilter, EVENT_LIVE_THREAD};
 use nexus::daemon::daemon_ipc;
 use nexus::daemon::operator_proof::{
     canonical_target_digest, OperatorKeyAttestation, SignedOperatorProof,
 };
+use nexus_agent::{AdapterRegistry, MockAdapter};
 use nexus_common::config::Config;
 use nexus_common::now;
 use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, SessionId, Tier,
-    DAEMON_IPC_PROTOCOL_VERSION,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, HarnessId, Kind,
+    SessionId, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::daemon_store::DaemonStore;
 use nexus_store::repos::scheduled_jobs::{
@@ -975,4 +977,1020 @@ async fn chat_send_persists_terminal_outcome_and_reconciles_checking_across_rest
         "retrying an unsent chat.send after crash must actually deliver and settle to done, last status: {last_status}"
     );
     drop(ipc2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_new_split_store_crash_before_routing_repairs_and_emits_thread_created() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("nexus.db");
+    let db_str = db_path.to_str().unwrap();
+
+    // Boot 1 on a split store: create a real member agent and create a channel via live.command,
+    // observing both WsEvent::ThreadCreated and live.thread (oldName must be null, never threadId).
+    let crashed_call_id = "call-thread-split-crash";
+    let crashed_name = "split-crash-channel";
+    let crashed_params = json!({ "name": crashed_name, "members": ["member-alpha"] });
+    let normal_call_id = "call-thread-normal";
+    let normal_name = "normal-channel";
+    let normal_params = json!({ "name": normal_name, "members": ["member-alpha"] });
+
+    {
+        let ds = DaemonStore::open(db_str).await.unwrap();
+        let store = Arc::new(ds.compatibility_store());
+        assert!(store.has_split_authority(), "expected split store");
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: "a_member_alpha".into(),
+                project: "default".into(),
+                name: Some("member-alpha".into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire(store.clone(), &cfg)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let mut ws_rx = state.ws.subscribe();
+        let (live_sub, _snap) = state.core_events.subscribe(CoreEventFilter {
+            events: std::iter::once(EVENT_LIVE_THREAD.to_string()).collect(),
+            sessions: None,
+            agents: None,
+        });
+
+        let boot_id = "boot-thread-crash-1";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc thread boot 1");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let resp = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, normal_call_id, "thread.new", &normal_params),
+        )
+        .await;
+        assert!(resp.error.is_none(), "thread.new failed: {:?}", resp.error);
+
+        // Verify live.thread carries threadId and oldName == null (never threadId as oldName).
+        let live_ev = tokio::time::timeout(Duration::from_secs(2), live_sub.next())
+            .await
+            .expect("live.thread frame");
+        let live_json = live_ev.to_wire_json();
+        assert_eq!(live_json["event"], EVENT_LIVE_THREAD);
+        assert_eq!(live_json["data"]["action"], "created");
+        assert_eq!(live_json["data"]["name"], normal_name);
+        assert!(
+            live_json["data"]["threadId"].as_str().is_some_and(|s| !s.is_empty()),
+            "live.thread created must carry threadId: {live_json}"
+        );
+        assert!(
+            live_json["data"]["oldName"].is_null(),
+            "live.thread created must NOT pass threadId as oldName: {live_json}"
+        );
+
+        // Verify WsEvent::ThreadCreated was emitted (parity with nexus-bus::Bus::create_thread).
+        let mut saw_thread_created = false;
+        while let Ok(Ok(note)) =
+            tokio::time::timeout(Duration::from_millis(200), ws_rx.recv()).await
+        {
+            if note.method == "thread.created" {
+                saw_thread_created = true;
+                break;
+            }
+        }
+        assert!(
+            saw_thread_created,
+            "live.command thread.new must emit WsEvent::ThreadCreated"
+        );
+
+        // Simulate crash strictly after transport.db commit (threads + thread_members +
+        // live_command_outcomes committed) and BEFORE split routing_threads / routing_thread_members
+        // were written to identity.db.
+        let crashed_target_digest = canonical_target_digest(&json!({
+            "callId": crashed_call_id,
+            "method": "thread.new",
+            "params": crashed_params,
+        }));
+        let crashed_tid = nexus_common::new_thread_id();
+        let outcome_json = serde_json::to_string(&json!({
+            "ok": true,
+            "callId": crashed_call_id,
+            "status": "done",
+            "result": Value::Null,
+        }))
+        .unwrap();
+        let ts = now();
+        store
+            .conn
+            .execute(
+                "INSERT INTO threads (thread_id, name, project, created_by, created_at, archived_at) \
+                 VALUES (?1, ?2, 'default', 'Local Operator', ?3, NULL)",
+                libsql::params![crashed_tid.0.as_str(), crashed_name, ts],
+            )
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO thread_members (thread_id, session_name, agent_id, joined_at) \
+                 VALUES (?1, 'Local Operator', NULL, ?2)",
+                libsql::params![crashed_tid.0.as_str(), ts],
+            )
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO thread_members (thread_id, session_name, agent_id, joined_at) \
+                 VALUES (?1, 'member-alpha', 'a_member_alpha', ?2)",
+                libsql::params![crashed_tid.0.as_str(), ts],
+            )
+            .await
+            .unwrap();
+        LiveCommandOutcomes::new(&store)
+            .upsert(&LiveCommandOutcomeRow {
+                call_id: crashed_call_id.to_string(),
+                method: "thread.new".to_string(),
+                target_digest: crashed_target_digest,
+                resource_id: Some(crashed_tid.0.clone()),
+                outcome_json,
+                created_at_ms: ts,
+            })
+            .await
+            .unwrap();
+        drop(ipc);
+    }
+
+    // Boot 2: replay thread.new with crashed_call_id and query channels.list.
+    // Must repair split routing_threads + routing_thread_members instead of returning done
+    // while leaving the channel missing in channels.list.
+    {
+        let ds = DaemonStore::open(db_str).await.unwrap();
+        let store = Arc::new(ds.compatibility_store());
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire(store.clone(), &cfg)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let boot_id = "boot-thread-crash-2";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc thread boot 2");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let replay = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, crashed_call_id, "thread.new", &crashed_params),
+        )
+        .await;
+        assert!(replay.error.is_none(), "thread.new replay failed: {:?}", replay.error);
+
+        let channels = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "channels.list",
+            json!({}),
+        )
+        .await;
+        assert!(channels.error.is_none(), "channels.list failed: {:?}", channels.error);
+        let list = channels.result.unwrap()["threads"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let found = list
+            .iter()
+            .find(|c| c["name"].as_str() == Some(crashed_name))
+            .expect("split-crash channel must be repaired and visible in channels.list");
+        let member_names: Vec<&str> = found["members"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.as_str().or_else(|| m["name"].as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            member_names.contains(&"member-alpha"),
+            "split-crash channel must preserve initial members in routing_thread_members, got: {found}"
+        );
+        drop(ipc);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_send_recovers_after_crash_when_idempotency_key_differs_from_call_id() {
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("nexus.db");
+    let db_str = db_path.to_str().unwrap();
+
+    let call_id_cmid = "call-send-c1";
+    let client_msg_id = "cmid-m1";
+    let params_cmid = json!({
+        "name": "chat-target",
+        "text": "hello under distinct clientMessageId",
+        "clientMessageId": client_msg_id,
+    });
+
+    let call_id_explicit = "call-send-c2";
+    let explicit_key = "idem-explicit-k2";
+    let params_explicit = json!({
+        "to": { "verb": "dm", "name": "chat-target" },
+        "body": "hello under explicit idempotencyKey",
+        "idempotencyKey": explicit_key,
+    });
+
+    // Boot 1: send both messages, wait for commit in `messages`, then simulate a crash
+    // strictly after `messages` commit and BEFORE terminal outcome upsert by reverting
+    // `live_command_outcomes` to its pre-commit state (deleted terminal row / checking row).
+    let (msg_id_1, msg_id_2) = {
+        let store = Arc::new(Store::open(db_str).await.unwrap());
+        store.migrate().await.unwrap();
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: "a_chat_target".into(),
+                project: "default".into(),
+                name: Some("chat-target".into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId("s_chat_target".into()),
+                name: Some("chat-target".into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: None,
+                cwd: None,
+                project: "default".into(),
+                transport: Some("acp".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&SessionId("s_chat_target".into()), "a_chat_target")
+            .await
+            .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire(store.clone(), &cfg)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let boot_id = "boot-send-key-1";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc send boot 1");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let r1 = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, call_id_cmid, "chat.send", &params_cmid),
+        )
+        .await;
+        assert!(r1.error.is_none());
+        let r2 = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, call_id_explicit, "chat.send", &params_explicit),
+        )
+        .await;
+        assert!(r2.error.is_none());
+
+        let mut mid1 = None;
+        let mut mid2 = None;
+        for _ in 0..50 {
+            if mid1.is_none() {
+                mid1 = LiveCommandOutcomes::new(&store)
+                    .find_committed_operator_message_by_idempotency_key("local-operator", client_msg_id)
+                    .await
+                    .unwrap();
+            }
+            if mid2.is_none() {
+                mid2 = LiveCommandOutcomes::new(&store)
+                    .find_committed_operator_message_by_idempotency_key("local-operator", explicit_key)
+                    .await
+                    .unwrap();
+            }
+            if mid1.is_some() && mid2.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let mid1 = mid1.expect("message 1 must commit under clientMessageId");
+        let mid2 = mid2.expect("message 2 must commit under explicit idempotencyKey");
+
+        // Simulate crash strictly after `messages` commit and BEFORE the background task wrote
+        // the terminal "done" row: revert both persisted rows back to pre-terminal "checking"
+        // (preserving whatever resource_id dispatch_chat_send wrote before send).
+        for cid in [call_id_cmid, call_id_explicit] {
+            if let Some(mut row) = LiveCommandOutcomes::new(&store).get(cid).await.unwrap() {
+                // Only keep what would have existed before terminal upsert: if dispatch_chat_send
+                // didn't persist checking with the idempotency key, simulate lost post-send write.
+                if row.resource_id.as_deref() == Some(mid1.as_str())
+                    || row.resource_id.as_deref() == Some(mid2.as_str())
+                {
+                    row.outcome_json = serde_json::to_string(&json!({
+                        "ok": true,
+                        "callId": cid,
+                        "status": "checking",
+                        "message": "being checked",
+                    }))
+                    .unwrap();
+                    // Keep any non-message idempotency key stored in outcome metadata if present;
+                    // clear message_id from resource_id to simulate pre-terminal state.
+                    row.resource_id = None;
+                    LiveCommandOutcomes::new(&store).upsert(&row).await.unwrap();
+                }
+            }
+        }
+        // Also simulate total absence of terminal write by deleting outcome row for call_id_explicit
+        // when the message itself wasn't tagged with callId.
+        LiveCommandOutcomes::new(&store)
+            .delete(call_id_explicit)
+            .await
+            .unwrap();
+        drop(ipc);
+        (mid1, mid2)
+    };
+
+    // Boot 2: fresh AppState on same DB -> live.command.status(C) must recover BOTH committed
+    // messages even though clientMessageId / idempotencyKey differed from callId!
+    {
+        let store = Arc::new(Store::open(db_str).await.unwrap());
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire(store.clone(), &cfg)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let boot_id = "boot-send-key-2";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc send boot 2");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let st1 = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command.status",
+            sign_live_command_status(&key, &att, boot_id, call_id_cmid),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(
+            st1["found"], true,
+            "status(callId) must recover committed chat.send when clientMessageId != callId: {st1}"
+        );
+        assert_eq!(st1["outcome"]["status"], "done");
+        assert_eq!(st1["outcome"]["result"]["messageId"].as_str(), Some(msg_id_1.as_str()));
+
+        let st2 = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command.status",
+            sign_live_command_status(&key, &att, boot_id, call_id_explicit),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(
+            st2["found"], true,
+            "status(callId) must recover committed chat.send when explicit idempotencyKey != callId: {st2}"
+        );
+        assert_eq!(st2["outcome"]["status"], "done");
+        assert_eq!(st2["outcome"]["result"]["messageId"].as_str(), Some(msg_id_2.as_str()));
+        drop(ipc);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_spawn_unnamed_commits_outcome_atomically_with_registration_and_never_duplicates() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = home.path().join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let db_path = home.path().join("nexus.db");
+    let db_str = db_path.to_str().unwrap();
+
+    let call_id = "call-unnamed-spawn-1";
+    let spawn_params = json!({
+        "kind": "claude",
+        "headless": true,
+        "cwd": cwd.to_string_lossy(),
+    });
+
+    let boot1_launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawned_session_id = {
+        let store = Arc::new(Store::open(db_str).await.unwrap());
+        store.migrate().await.unwrap();
+
+        let mut registry = AdapterRegistry::new();
+        let counter = boot1_launches.clone();
+        registry.register(
+            &HarnessId::new("claude").unwrap(),
+            Arc::new(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Arc::new(MockAdapter::new())
+            }),
+        );
+
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire_pty_with_registry(store.clone(), &cfg, registry)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.skip_revive_readiness_for_test();
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        // Observe WsEvent::AgentSpawned emitted inside bind_member (BEFORE launch_agent returns
+        // to live_command.rs's post-dispatch handler) and verify live_command_outcomes ALREADY
+        // contains the committed outcome at that exact instant!
+        let mut ws_rx = state.ws.subscribe();
+        let store_check = store.clone();
+        let call_id_check = call_id.to_string();
+        let observed_at_spawn = tokio::spawn(async move {
+            while let Ok(note) = ws_rx.recv().await {
+                if note.method == "agent.spawned" {
+                    let row = LiveCommandOutcomes::new(&store_check)
+                        .get(&call_id_check)
+                        .await
+                        .unwrap();
+                    return row;
+                }
+            }
+            None
+        });
+
+        let boot_id = "boot-unnamed-spawn-1";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc spawn boot 1");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let resp = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, call_id, "agent.spawn", &spawn_params),
+        )
+        .await;
+        assert!(resp.error.is_none(), "agent.spawn failed: {:?}", resp.error);
+        let sid = resp.result.unwrap()["result"]["sessionId"]
+            .as_str()
+            .expect("spawned sessionId")
+            .to_string();
+
+        let outcome_at_spawn = tokio::time::timeout(Duration::from_secs(2), observed_at_spawn)
+            .await
+            .expect("agent.spawned observer timeout")
+            .unwrap();
+        assert!(
+            outcome_at_spawn.is_some(),
+            "agent.spawn must commit live_command_outcomes atomically with registration (before launch_agent returns)"
+        );
+        let row = outcome_at_spawn.unwrap();
+        assert_eq!(row.resource_id.as_deref(), Some(sid.as_str()));
+        assert_eq!(boot1_launches.load(std::sync::atomic::Ordering::SeqCst), 1);
+        drop(ipc);
+        sid
+    };
+
+    // Boot 2: fresh AppState on same DB -> retry same unnamed agent.spawn callId must replay
+    // the exact sessionId with ZERO second launch!
+    {
+        let store = Arc::new(Store::open(db_str).await.unwrap());
+        let boot2_launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = AdapterRegistry::new();
+        let counter = boot2_launches.clone();
+        registry.register(
+            &HarnessId::new("claude").unwrap(),
+            Arc::new(move |_| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Arc::new(MockAdapter::new())
+            }),
+        );
+
+        let mut cfg = Config::default();
+        cfg.db_path = db_str.to_string();
+        let state = AppState::wire_pty_with_registry(store.clone(), &cfg, registry)
+            .with_nexus_home(home.path().to_string_lossy().into_owned());
+        state.skip_revive_readiness_for_test();
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let boot_id = "boot-unnamed-spawn-2";
+        let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+            .expect("spawn_daemon_ipc spawn boot 2");
+        let sock = ipc.endpoint().path.clone();
+        let token = ipc.endpoint().token.clone();
+        let (key, att) = register_operator(&sock, &token).await;
+
+        let retry = send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(&key, &att, boot_id, call_id, "agent.spawn", &spawn_params),
+        )
+        .await;
+        assert!(retry.error.is_none(), "unnamed spawn retry failed: {:?}", retry.error);
+        assert_eq!(
+            retry.result.unwrap()["result"]["sessionId"].as_str(),
+            Some(spawned_session_id.as_str())
+        );
+        assert_eq!(
+            boot2_launches.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "retrying unnamed agent.spawn across restart must never launch a second agent"
+        );
+        drop(ipc);
+    }
+}
+
+#[tokio::test]
+async fn live_command_status_preserves_in_flight_agent_spawn_guard() {
+    use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutcomes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("nexus.db");
+    let store = Arc::new(Store::open(&db_path.to_string_lossy()).await.unwrap());
+    store.migrate().await.unwrap();
+
+    let mut cfg = Config::default();
+    cfg.db_path = db_path.to_string_lossy().into_owned();
+    let state = AppState::wire_pty_with_registry(
+        store.clone(),
+        &cfg,
+        nexus_agent::AdapterRegistry::new(),
+    )
+    .with_nexus_home(dir.path().to_string_lossy().into_owned());
+    let boot_id = "boot-inflight-spawn-status";
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), dir.path())
+        .expect("spawn_daemon_ipc inflight status");
+    let sock = ipc.endpoint().path.clone();
+    let token = ipc.endpoint().token.clone();
+    let (key, att) = register_operator(&sock, &token).await;
+
+    let call_id = "call-inflight-spawn-guard";
+    let digest = "digest-inflight-spawn-guard";
+    let reserved_sid = "s_reserved_inflight_guard";
+
+    // Simulate an active agent.spawn that holds the same-boot single-flight slot and has
+    // persisted its "spawning" crash-guard row, before any session/runtime row exists yet.
+    let flight_slot = state
+        .operator_proofs
+        .begin_command(call_id, digest)
+        .expect("begin_command slot");
+    LiveCommandOutcomes::new(&store)
+        .record_if_absent(&LiveCommandOutcomeRow {
+            call_id: call_id.to_string(),
+            method: "agent.spawn".to_string(),
+            target_digest: digest.to_string(),
+            resource_id: Some(reserved_sid.to_string()),
+            outcome_json: json!({
+                "ok": true,
+                "callId": call_id,
+                "status": "spawning",
+                "resourceId": reserved_sid,
+            })
+            .to_string(),
+            created_at_ms: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+
+    // Concurrent live.command.status poll MUST report found=true, status="spawning",
+    // and MUST NOT delete the live SQLite "spawning" guard row.
+    let status_while_running = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, call_id),
+    )
+    .await;
+    assert!(
+        status_while_running.error.is_none(),
+        "live.command.status failed: {:?}",
+        status_while_running.error
+    );
+    let body = status_while_running.result.unwrap();
+    assert_eq!(body["found"], json!(true));
+    assert_eq!(body["outcome"]["status"], json!("spawning"));
+    assert_eq!(body["outcome"]["resourceId"], json!(reserved_sid));
+
+    let still_present = LiveCommandOutcomes::new(&store)
+        .get(call_id)
+        .await
+        .unwrap();
+    assert!(
+        still_present.is_some(),
+        "live.command.status must never delete an in-flight agent.spawn guard row"
+    );
+
+    // Once the in-flight guard drops (simulating a crash before session creation), polling
+    // live.command.status cleans up the orphaned "spawning" row and reports found=false.
+    drop(flight_slot);
+    let status_after_abort = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, call_id),
+    )
+    .await;
+    assert!(status_after_abort.error.is_none());
+    assert_eq!(status_after_abort.result.unwrap()["found"], json!(false));
+    assert!(
+        LiveCommandOutcomes::new(&store)
+            .get(call_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "orphaned non-in-flight spawning guard with no session must be cleaned up"
+    );
+    drop(ipc);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconcile_preserves_guards_on_lookup_errors_and_keeps_thread_syncing_on_routing_failure() {
+    use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutcomes};
+
+    let home = tempfile::tempdir().unwrap();
+    let db_path = home.path().join("nexus.db");
+    let db_str = db_path.to_str().unwrap();
+    let ds = DaemonStore::open(db_str).await.unwrap();
+    let store = Arc::new(ds.compatibility_store());
+    assert!(store.has_split_authority(), "expected split store");
+
+    let mut cfg = Config::default();
+    cfg.db_path = db_str.to_string();
+    let state = AppState::wire_pty_with_registry(
+        store.clone(),
+        &cfg,
+        nexus_agent::AdapterRegistry::new(),
+    )
+    .with_nexus_home(home.path().to_string_lossy().into_owned());
+    let boot_id = "boot-transient-errors";
+    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), boot_id.into(), home.path())
+        .expect("spawn_daemon_ipc transient errors");
+    let sock = ipc.endpoint().path.clone();
+    let token = ipc.endpoint().token.clone();
+    let (key, att) = register_operator(&sock, &token).await;
+
+    // 1. thread.new with failing split routing sync MUST stay "syncing" (never report "done")
+    //    and MUST transition to "done" once routing recovers.
+    let thread_name = "sync-retry-room";
+    let thread_params = json!({ "name": thread_name });
+    let thread_call_id = "call-thread-sync-fail";
+    let tid = nexus_contracts::ThreadId("thr-sync-fail".into());
+    store
+        .conn
+        .execute(
+            "INSERT INTO threads (thread_id, name, created_by, project, created_at)
+             VALUES (?1, ?2, 'local-operator', 'default', ?3)",
+            libsql::params![tid.0.clone(), thread_name, nexus_common::now()],
+        )
+        .await
+        .unwrap();
+    let thread_digest = canonical_target_digest(&json!({
+        "callId": thread_call_id,
+        "method": "thread.new",
+        "params": &thread_params,
+    }));
+    LiveCommandOutcomes::new(&store)
+        .upsert(&LiveCommandOutcomeRow {
+            call_id: thread_call_id.to_string(),
+            method: "thread.new".to_string(),
+            target_digest: thread_digest,
+            resource_id: Some(tid.0.clone()),
+            outcome_json: json!({
+                "ok": true,
+                "callId": thread_call_id,
+                "status": "syncing",
+                "result": Value::Null,
+            })
+            .to_string(),
+            created_at_ms: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    store
+        .identity_conn()
+        .execute(
+            "CREATE TRIGGER fail_routing_sync
+             BEFORE INSERT ON routing_threads
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated routing sync failure');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let st_sync_fail = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, thread_call_id),
+    )
+    .await;
+    assert_eq!(
+        st_sync_fail.result.unwrap()["outcome"]["status"],
+        json!("syncing"),
+        "failed routing sync must keep syncing status rather than reporting done"
+    );
+    let replay_fail = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(
+            &key,
+            &att,
+            boot_id,
+            thread_call_id,
+            "thread.new",
+            &thread_params,
+        ),
+    )
+    .await;
+    assert!(
+        replay_fail
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("syncing routing state")),
+        "replaying thread.new while routing sync fails must report syncing error, got: {:?}",
+        replay_fail.error
+    );
+
+    store
+        .identity_conn()
+        .execute("DROP TRIGGER fail_routing_sync", ())
+        .await
+        .unwrap();
+    let st_sync_ok = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, thread_call_id),
+    )
+    .await;
+    assert_eq!(
+        st_sync_ok.result.unwrap()["outcome"]["status"],
+        json!("done"),
+        "thread.new must transition to done once routing sync succeeds"
+    );
+
+    // 2. agent.spawn and chat.send lookup errors MUST preserve their guard rows (never delete).
+    let spawn_call = "call-spawn-lookup-err";
+    let spawn_params = json!({ "harness": "claude" });
+    LiveCommandOutcomes::new(&store)
+        .upsert(&LiveCommandOutcomeRow {
+            call_id: spawn_call.to_string(),
+            method: "agent.spawn".to_string(),
+            target_digest: canonical_target_digest(&json!({
+                "callId": spawn_call,
+                "method": "agent.spawn",
+                "params": &spawn_params,
+            })),
+            resource_id: Some("s_missing_under_err".to_string()),
+            outcome_json: json!({
+                "ok": true,
+                "callId": spawn_call,
+                "status": "spawning",
+                "resourceId": "s_missing_under_err",
+            })
+            .to_string(),
+            created_at_ms: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+    let chat_call = "call-chat-lookup-err";
+    let chat_params = json!({ "to": "s_missing", "text": "hello" });
+    LiveCommandOutcomes::new(&store)
+        .upsert(&LiveCommandOutcomeRow {
+            call_id: chat_call.to_string(),
+            method: "chat.send".to_string(),
+            target_digest: canonical_target_digest(&json!({
+                "callId": chat_call,
+                "method": "chat.send",
+                "params": &chat_params,
+            })),
+            resource_id: Some("idem-chat-err".to_string()),
+            outcome_json: json!({
+                "ok": true,
+                "callId": chat_call,
+                "status": "checking",
+                "idempotencyKey": "idem-chat-err",
+            })
+            .to_string(),
+            created_at_ms: nexus_common::now(),
+        })
+        .await
+        .unwrap();
+
+    store
+        .conn
+        .execute("ALTER TABLE sessions RENAME TO sessions_hidden", ())
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute("ALTER TABLE messages RENAME TO messages_hidden", ())
+        .await
+        .unwrap();
+
+    // Retry BEFORE status while lookup tables are unavailable: must preserve guard rows
+    // and must NOT cache unresolved "spawning"/"checking" outcomes as completed.
+    let retry_spawn_err = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, spawn_call, "agent.spawn", &spawn_params),
+    )
+    .await;
+    assert_eq!(retry_spawn_err.result.unwrap()["status"], json!("spawning"));
+    assert!(LiveCommandOutcomes::new(&store).get(spawn_call).await.unwrap().is_some());
+
+    let retry_chat_err = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, chat_call, "chat.send", &chat_params),
+    )
+    .await;
+    assert_eq!(retry_chat_err.result.unwrap()["status"], json!("checking"));
+    assert!(LiveCommandOutcomes::new(&store).get(chat_call).await.unwrap().is_some());
+
+    let st_spawn_err = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, spawn_call),
+    )
+    .await;
+    assert_eq!(st_spawn_err.result.unwrap()["found"], json!(true));
+    assert!(LiveCommandOutcomes::new(&store).get(spawn_call).await.unwrap().is_some());
+
+    let st_chat_err = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, chat_call),
+    )
+    .await;
+    assert_eq!(st_chat_err.result.unwrap()["found"], json!(true));
+    assert!(LiveCommandOutcomes::new(&store).get(chat_call).await.unwrap().is_some());
+
+    // Initial agent.spawn dispatch error while `sessions` is unavailable must preserve its
+    // durable "spawning" guard instead of treating the lookup error as absence.
+    let spawn_dispatch_call = "call-spawn-dispatch-lookup-err";
+    let spawn_dispatch_params = json!({ "harness": "claude" });
+    let spawn_dispatch_resp = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(
+            &key,
+            &att,
+            boot_id,
+            spawn_dispatch_call,
+            "agent.spawn",
+            &spawn_dispatch_params,
+        ),
+    )
+    .await;
+    assert!(spawn_dispatch_resp.error.is_some());
+    assert!(
+        LiveCommandOutcomes::new(&store)
+            .get(spawn_dispatch_call)
+            .await
+            .unwrap()
+            .is_some(),
+        "dispatch_agent_spawn must preserve spawning guard on session lookup error"
+    );
+
+    store
+        .conn
+        .execute("ALTER TABLE sessions_hidden RENAME TO sessions", ())
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute("ALTER TABLE messages_hidden RENAME TO messages", ())
+        .await
+        .unwrap();
+
+    // After DB recovery on the SAME boot, both stale spawn guards reconcile cleanly.
+    let st_spawn_dispatch_recovered = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, spawn_dispatch_call),
+    )
+    .await;
+    assert_eq!(st_spawn_dispatch_recovered.result.unwrap()["found"], json!(false));
+
+    // After DB recovery on the SAME boot, status reconciles cleanly (nothing cached as completed).
+    let st_spawn_recovered = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command.status",
+        sign_live_command_status(&key, &att, boot_id, spawn_call),
+    )
+    .await;
+    assert_eq!(st_spawn_recovered.result.unwrap()["found"], json!(false));
+    assert!(LiveCommandOutcomes::new(&store).get(spawn_call).await.unwrap().is_none());
+
+    // 3. Initial thread.new with failing split routing sync must return an error, leave the
+    //    durable row in "syncing" (never caching "failed"), and succeed on same-boot retry.
+    let init_call = "call-thread-init-sync-fail";
+    let init_params = json!({ "name": "init-sync-room" });
+    store
+        .identity_conn()
+        .execute(
+            "CREATE TRIGGER fail_init_routing_sync
+             BEFORE INSERT ON routing_threads
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated initial routing sync failure');
+             END",
+            (),
+        )
+        .await
+        .unwrap();
+    let init_resp = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, init_call, "thread.new", &init_params),
+    )
+    .await;
+    assert!(init_resp.error.is_some(), "initial thread.new must fail while routing sync fails");
+    let init_row = LiveCommandOutcomes::new(&store).get(init_call).await.unwrap().unwrap();
+    let init_json: Value = serde_json::from_str(&init_row.outcome_json).unwrap();
+    assert_eq!(init_json["status"], json!("syncing"));
+
+    store
+        .identity_conn()
+        .execute("DROP TRIGGER fail_init_routing_sync", ())
+        .await
+        .unwrap();
+    let init_retry = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(&key, &att, boot_id, init_call, "thread.new", &init_params),
+    )
+    .await;
+    assert_eq!(
+        init_retry.result.unwrap()["status"],
+        json!("done"),
+        "same-boot retry after routing recovery must transition initial thread.new to done"
+    );
+    drop(ipc);
 }

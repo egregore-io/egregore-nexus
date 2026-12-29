@@ -28,7 +28,7 @@ use uuid::Uuid;
 mod account_bindings;
 mod events;
 mod lens_store;
-mod live_command;
+pub(crate) mod live_command;
 pub use live_command::all_live_command_methods;
 mod live_stream;
 mod local_bridge;

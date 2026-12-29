@@ -110,7 +110,19 @@ impl<'a> Threads<'a> {
         }
 
         let ts = now();
-        let outcome_json = serde_json::to_string(&serde_json::json!({
+        let initial_status = if self.store.has_split_authority() {
+            "syncing"
+        } else {
+            "done"
+        };
+        let initial_outcome_json = serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "callId": call_id,
+            "status": initial_status,
+            "result": serde_json::Value::Null,
+        }))
+        .map_err(|e| NexusError::Store(e.to_string()))?;
+        let done_outcome_json = serde_json::to_string(&serde_json::json!({
             "ok": true,
             "callId": call_id,
             "status": "done",
@@ -232,7 +244,7 @@ impl<'a> Threads<'a> {
                     call_id,
                     target_digest,
                     thread_id.0.as_str(),
-                    outcome_json.as_str(),
+                    initial_outcome_json.as_str(),
                     ts,
                 ],
             )
@@ -245,18 +257,147 @@ impl<'a> Threads<'a> {
         tx.commit().await?;
 
         if self.store.has_split_authority() {
-            let routing = RoutingThreads::new(self.store);
-            routing
-                .upsert_thread(thread_id, name, project, Some(created_by), None)
-                .await?;
-            for (member_name, agent_id) in &resolved_members {
-                routing
-                    .add_member(thread_id, member_name, agent_id.as_deref())
-                    .await?;
+            if !self.sync_thread_to_split_routing(thread_id).await? {
+                return Err(NexusError::Store(format!(
+                    "thread {} committed but split routing sync could not locate it",
+                    thread_id.0
+                )));
             }
+            let tx_done = self
+                .store
+                .begin_write_txn("threads.create_idempotent_mark_done")
+                .await?;
+            if let Err(err) = tx_done
+                .execute(
+                    "UPDATE live_command_outcomes SET outcome_json = ?1 WHERE call_id = ?2",
+                    params![done_outcome_json.as_str(), call_id],
+                )
+                .await
+            {
+                let _ = tx_done.rollback(&err).await;
+                return Err(err);
+            }
+            tx_done.commit().await?;
         }
 
         Ok(ThreadIdempotentCreate::Created)
+    }
+
+    /// Idempotently copy a committed `threads` row and all of its `thread_members` rows from
+    /// `transport.db` into `identity.db`'s `routing_threads` / `routing_thread_members` tables
+    /// on split stores. Safe to call repeatedly after crashes or replays.
+    pub async fn sync_thread_to_split_routing(
+        &self,
+        thread_id: &ThreadId,
+    ) -> Result<bool, NexusError> {
+        if !self.store.has_split_authority() {
+            return Ok(true);
+        }
+        let mut t_rows = self
+            .store
+            .conn
+            .query(
+                "SELECT name, project, created_by, archived_at FROM threads WHERE thread_id = ?1 LIMIT 1",
+                params![thread_id.0.as_str()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = t_rows.next().await.map_err(store_err)? else {
+            return Ok(false);
+        };
+        let name: String = row.get(0).map_err(store_err)?;
+        let project: String = row.get(1).map_err(store_err)?;
+        let created_by: Option<String> = row.get(2).ok();
+        let archived_at: Option<i64> = row.get(3).ok();
+        drop(t_rows);
+
+        let mut m_rows = self
+            .store
+            .conn
+            .query(
+                "SELECT session_name, agent_id FROM thread_members WHERE thread_id = ?1",
+                params![thread_id.0.as_str()],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut members: Vec<(String, Option<String>)> = Vec::new();
+        while let Some(mrow) = m_rows.next().await.map_err(store_err)? {
+            let member_name: String = mrow.get(0).map_err(store_err)?;
+            let agent_id: Option<String> = mrow.get(1).ok();
+            members.push((member_name, agent_id));
+        }
+        drop(m_rows);
+
+        let routing = RoutingThreads::new(self.store);
+        routing
+            .upsert_thread(
+                thread_id,
+                &name,
+                &project,
+                created_by.as_deref(),
+                archived_at,
+            )
+            .await?;
+        for (member_name, agent_id) in &members {
+            routing
+                .add_member(thread_id, member_name, agent_id.as_deref())
+                .await?;
+        }
+        Ok(true)
+    }
+
+    /// Reconcile any split-store `thread.new` rows whose crash interrupted writing into
+    /// `routing_threads` / `routing_thread_members` after `transport.db` committed.
+    pub async fn sync_pending_split_threads(&self) -> Result<(), NexusError> {
+        if !self.store.has_split_authority() {
+            return Ok(());
+        }
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT call_id, resource_id FROM live_command_outcomes \
+                 WHERE method = 'thread.new' AND resource_id IS NOT NULL \
+                   AND outcome_json LIKE '%\"syncing\"%'",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut pending: Vec<(String, String)> = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let call_id: String = row.get(0).map_err(store_err)?;
+            let resource_id: String = row.get(1).map_err(store_err)?;
+            pending.push((call_id, resource_id));
+        }
+        drop(rows);
+
+        for (call_id, tid) in pending {
+            if self.sync_thread_to_split_routing(&ThreadId(tid)).await? {
+                let done_json = serde_json::to_string(&serde_json::json!({
+                    "ok": true,
+                    "callId": call_id,
+                    "status": "done",
+                    "result": serde_json::Value::Null,
+                }))
+                .map_err(|e| NexusError::Store(e.to_string()))?;
+                let tx = self
+                    .store
+                    .begin_write_txn("threads.sync_pending_mark_done")
+                    .await?;
+                if let Err(err) = tx
+                    .execute(
+                        "UPDATE live_command_outcomes SET outcome_json = ?1 WHERE call_id = ?2",
+                        params![done_json.as_str(), call_id.as_str()],
+                    )
+                    .await
+                {
+                    let _ = tx.rollback(&err).await;
+                    return Err(err);
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
     }
 
     /// Legacy scoped lookup. Runtime thread identity should use `find_any_by_name` because thread

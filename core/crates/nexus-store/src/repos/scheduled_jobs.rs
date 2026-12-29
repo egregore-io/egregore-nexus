@@ -430,7 +430,8 @@ impl<'a> LiveCommandOutcomes<'a> {
             .conn
             .query(
                 "SELECT message_id FROM messages \
-                 WHERE sender_session_id = ?1 AND idempotency_key = ?2 \
+                 WHERE sender_session_id = ?1 \
+                   AND (idempotency_key = ?2 OR json_extract(metadata_json, '$.liveCommandCallId') = ?2) \
                  ORDER BY created_at DESC LIMIT 1",
                 libsql::params![sender_session_id, idempotency_key],
             )
@@ -440,6 +441,29 @@ impl<'a> LiveCommandOutcomes<'a> {
             Some(row) => Ok(Some(row.get::<String>(0).map_err(store_err)?)),
             None => Ok(None),
         }
+    }
+
+    /// Reconcile whether an operator send committed under either its signed `call_id`
+    /// (`metadata_json.liveCommandCallId` or `idempotency_key`) or a distinct `extra_key`
+    /// (`clientMessageId` / explicit `idempotencyKey`).
+    pub async fn find_committed_operator_message_by_call_or_key(
+        &self,
+        sender_session_id: &str,
+        call_id: &str,
+        extra_key: Option<&str>,
+    ) -> Result<Option<String>, NexusError> {
+        if let Some(mid) = self
+            .find_committed_operator_message_by_idempotency_key(sender_session_id, call_id)
+            .await?
+        {
+            return Ok(Some(mid));
+        }
+        if let Some(key) = extra_key.map(str::trim).filter(|k| !k.is_empty() && *k != call_id) {
+            return self
+                .find_committed_operator_message_by_idempotency_key(sender_session_id, key)
+                .await;
+        }
+        Ok(None)
     }
 }
 

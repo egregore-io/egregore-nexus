@@ -412,6 +412,10 @@ impl OperatorProofService {
             .map(|(_, outcome)| outcome.clone())
     }
 
+    pub fn is_command_in_flight(&self, call_id: &str) -> bool {
+        lock(&self.state).in_flight.contains_key(call_id)
+    }
+
     /// Look up an earlier outcome for `call_id`, refusing if `call_id` was originally executed
     /// with a different canonical target digest.
     pub fn lookup_command_outcome_for_digest(

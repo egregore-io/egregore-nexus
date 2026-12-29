@@ -1142,7 +1142,8 @@ impl AppState {
 
         // (1) Mint the canonical session id daemon-side so the member row, the adapter binding, and
         // the event loop all key on the SAME id.
-        let session = nexus_common::new_session_id();
+        let session = crate::daemon::daemon_ipc::live_command::take_reserved_live_spawn_session()
+            .unwrap_or_else(nexus_common::new_session_id);
         let client_key = Self::new_client_key();
         let identity = self
             .resolve_launch_identity_for_session(&req, &project, &session)
@@ -1587,7 +1588,8 @@ impl AppState {
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_else(|| "nexus".to_string());
 
-        let session = nexus_common::new_session_id();
+        let session = crate::daemon::daemon_ipc::live_command::take_reserved_live_spawn_session()
+            .unwrap_or_else(nexus_common::new_session_id);
         let client_key = Self::new_client_key();
         let mut resume_identity = None;
         if req.initial_prompt.is_some() && req.resume.is_some() {

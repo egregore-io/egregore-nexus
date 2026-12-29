@@ -502,6 +502,96 @@ impl<'a> Sessions<'a> {
         Ok(session_id)
     }
 
+    /// Atomically insert a new session row (with `agent_id`) and commit the terminal
+    /// `live_command_outcomes` row for `agent.spawn` in a single `transport.db` write transaction.
+    /// Guarantees that any crash after registration commits never loses the receipt or allows
+    /// a duplicate unnamed launch on retry.
+    pub async fn create_with_live_command_outcome(
+        &self,
+        s: NewSession,
+        agent_id: &str,
+        call_id: &str,
+        target_digest: &str,
+    ) -> Result<SessionId, NexusError> {
+        let is_agent = is_agent_kind(&s.kind)?;
+        let kind = canonical_kind(&s.kind)?;
+        let session_id = s.session_id.clone();
+        let ts = now();
+        let outcome_json = serde_json::to_string(&serde_json::json!({
+            "ok": true,
+            "callId": call_id,
+            "status": "done",
+            "result": {
+                "sessionId": session_id.0.as_str(),
+            },
+        }))
+        .map_err(|e| NexusError::Store(e.to_string()))?;
+
+        let tx = self
+            .store
+            .begin_write_txn("sessions.create_with_live_command_outcome")
+            .await?;
+        if let Err(err) = tx
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, role, tier, \
+                 harness_session_id, client_key, cwd, project, presence, paused, created_at, \
+                 transport, metadata_json, agent_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'online', 0, ?11, ?12, NULL, ?13)",
+                params![
+                    s.session_id.0.clone(),
+                    s.name.clone(),
+                    s.agent.clone(),
+                    kind,
+                    s.role.clone(),
+                    s.tier.clone(),
+                    s.harness_session_id.clone(),
+                    s.client_key.as_deref().map(crate::client_key::to_stored),
+                    s.cwd.clone(),
+                    s.project.clone(),
+                    ts,
+                    s.transport.clone(),
+                    agent_id,
+                ],
+            )
+            .await
+        {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        if let Err(err) = tx
+            .execute(
+                "INSERT INTO live_command_outcomes (
+                    call_id, method, target_digest, resource_id, outcome_json, created_at_ms
+                 ) VALUES (?1, 'agent.spawn', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(call_id) DO UPDATE SET
+                    outcome_json = excluded.outcome_json,
+                    resource_id = excluded.resource_id",
+                params![
+                    call_id,
+                    target_digest,
+                    session_id.0.as_str(),
+                    outcome_json.as_str(),
+                    ts,
+                ],
+            )
+            .await
+        {
+            let _ = tx.rollback(&err).await;
+            return Err(err);
+        }
+        tx.commit().await?;
+
+        self.store.events().runtime_activated().signal();
+        if is_agent {
+            if let Some(name) = s.name.as_deref() {
+                self.append_lifecycle(name, &session_id, "started", None, ts)
+                    .await?;
+            }
+        }
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(session_id)
+    }
+
     /// Insert the compatibility row for a registration without publishing lifecycle truth yet.
     ///
     /// Identity registration spans the transport and identity authorities in split-store mode.
