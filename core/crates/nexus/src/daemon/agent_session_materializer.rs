@@ -539,6 +539,11 @@ fn replay_stream_event(
         let mut interrupted = false;
         match serde_json::from_str::<Value>(&row.data) {
             Ok(data) => {
+                // Standalone settlements belong to another admitted prompt on the same lane and
+                // must never mark the enclosing foreground turn interrupted or attach its errors.
+                if data.get("standaloneSettlement").and_then(Value::as_bool) == Some(true) {
+                    return Ok(false);
+                }
                 interrupted = turn_end_is_interrupted(&data);
                 if data.get("outcome").and_then(Value::as_str) == Some("error") {
                     push_turn_error_block(&mut assistant.content, &data, row.id);
