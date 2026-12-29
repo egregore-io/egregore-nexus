@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use nexus_store::repos::StreamEvents;
+use nexus_store::repos::{ChildStreamEvents, StreamEvents};
 use nexus_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -175,6 +175,10 @@ pub struct DaemonProcessMemory {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rss_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_anon_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_file_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_rss_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swap_bytes: Option<u64>,
@@ -197,6 +201,12 @@ pub struct DaemonStoreMemory {
     pub stream_events_rows: usize,
     pub stream_events_bytes: usize,
     pub stream_events_sessions: usize,
+    #[serde(default)]
+    pub child_stream_rows: usize,
+    #[serde(default)]
+    pub child_stream_bytes: usize,
+    #[serde(default)]
+    pub child_stream_sessions: usize,
 }
 
 /// In-memory projection and tool-call buffer accounting.
@@ -248,6 +258,8 @@ pub fn parse_proc_status_memory(raw: &str) -> DaemonProcessMemory {
         let value = rest.trim();
         match key.trim() {
             "VmRSS" => mem.rss_bytes = parse_proc_kib(value),
+            "RssAnon" => mem.rss_anon_bytes = parse_proc_kib(value),
+            "RssFile" => mem.rss_file_bytes = parse_proc_kib(value),
             "VmHWM" => mem.peak_rss_bytes = parse_proc_kib(value),
             "VmSwap" => mem.swap_bytes = parse_proc_kib(value),
             "VmSize" => mem.virtual_bytes = parse_proc_kib(value),
@@ -301,6 +313,10 @@ pub async fn collect_daemon_memory_report(state: &AppState) -> DaemonMemoryRepor
         .stats()
         .await
         .unwrap_or_default();
+    let child_stream_stats = ChildStreamEvents::new(&state.store)
+        .stats()
+        .await
+        .unwrap_or_default();
 
     let buffers = match state.ws.gateway_stream_publisher() {
         Some(gw) => {
@@ -330,6 +346,9 @@ pub async fn collect_daemon_memory_report(state: &AppState) -> DaemonMemoryRepor
             stream_events_rows: stream_stats.rows,
             stream_events_bytes: stream_stats.bytes,
             stream_events_sessions: stream_stats.sessions,
+            child_stream_rows: child_stream_stats.rows,
+            child_stream_bytes: child_stream_stats.bytes,
+            child_stream_sessions: child_stream_stats.sessions,
         },
         buffers,
         runtimes,
@@ -367,22 +386,39 @@ pub fn format_memory_report_lines(report: &DaemonMemoryReport) -> Vec<String> {
     };
 
     let mut lines = Vec::with_capacity(4);
-    lines.push(format!(
+    let mut process_line = format!(
         "memory: rss={} peak_rss={} swap={} threads={} fds={}",
         opt_bytes(report.process.rss_bytes),
         opt_bytes(report.process.peak_rss_bytes),
         opt_bytes(report.process.swap_bytes),
         opt_u32(report.process.threads),
         opt_u32(report.process.open_fds),
-    ));
-    lines.push(format!(
+    );
+    if report.process.rss_anon_bytes.is_some() || report.process.rss_file_bytes.is_some() {
+        process_line.push_str(&format!(
+            " anon={} file={}",
+            opt_bytes(report.process.rss_anon_bytes),
+            opt_bytes(report.process.rss_file_bytes),
+        ));
+    }
+    lines.push(process_line);
+    let mut store_line = format!(
         "  store: transport={} identity={} stream_events={} rows ({}, {} sessions)",
         opt_bytes(report.store.transport_db_bytes),
         opt_bytes(report.store.identity_db_bytes),
         report.store.stream_events_rows,
         format_memory_bytes(report.store.stream_events_bytes as u64),
         report.store.stream_events_sessions,
-    ));
+    );
+    if report.store.child_stream_rows > 0 || report.store.child_stream_bytes > 0 {
+        store_line.push_str(&format!(
+            " child_stream={} rows ({}, {} sessions)",
+            report.store.child_stream_rows,
+            format_memory_bytes(report.store.child_stream_bytes as u64),
+            report.store.child_stream_sessions,
+        ));
+    }
+    lines.push(store_line);
     lines.push(format!(
         "  buffers: projection={} events ({}, seen={}, dropped={}) tool_calls={} topics ({} events) fleet={} events",
         report.buffers.projection_events,

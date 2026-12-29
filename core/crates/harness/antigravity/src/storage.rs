@@ -1051,10 +1051,37 @@ fn read_launch_settings_file(
     let mut file = opts.open(&path).map_err(|err| {
         NexusError::Store(format!("open launch settings {}: {err}", path.display()))
     })?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|err| {
-        NexusError::Store(format!("read launch settings {}: {err}", path.display()))
+    const MAX_LAUNCH_SETTINGS_BYTES: u64 = 1024 * 1024;
+    let meta = file.metadata().map_err(|err| {
+        NexusError::Store(format!("stat launch settings {}: {err}", path.display()))
     })?;
+    if !meta.file_type().is_file() {
+        return Err(NexusError::Store(format!(
+            "invalid launch settings {}: not a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_LAUNCH_SETTINGS_BYTES {
+        return Err(NexusError::Store(format!(
+            "launch settings {} exceeds {} byte limit",
+            path.display(),
+            MAX_LAUNCH_SETTINGS_BYTES
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_LAUNCH_SETTINGS_BYTES) as usize);
+    (&mut file)
+        .take(MAX_LAUNCH_SETTINGS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            NexusError::Store(format!("read launch settings {}: {err}", path.display()))
+        })?;
+    if (bytes.len() as u64) > MAX_LAUNCH_SETTINGS_BYTES {
+        return Err(NexusError::Store(format!(
+            "launch settings {} exceeds {} byte limit",
+            path.display(),
+            MAX_LAUNCH_SETTINGS_BYTES
+        )));
+    }
     let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| {
         NexusError::Store(format!("parse launch settings {}: {err}", path.display()))
     })?;
@@ -1158,44 +1185,235 @@ fn regular_file_len(path: &Path) -> i64 {
     }
 }
 
+const HOOK_RECOVER_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_HOOK_RECOVER_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HOOK_RECOVER_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
+fn open_regular_hook_log(path: &Path) -> std::io::Result<(std::fs::File, u64)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "hook log is not a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_hook_log_window(
+    file: &mut std::fs::File,
+    start_offset: u64,
+    max_bytes: u64,
+    mut skip_partial_head: bool,
+    stop_after_pinned: bool,
+    pinned: &mut Option<String>,
+    brain_root: Option<&Path>,
+    transcript_path: &mut Option<PathBuf>,
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut pending_base = start_offset;
+    let mut scanned: u64 = 0;
+    let mut chunk = [0u8; HOOK_RECOVER_CHUNK_BYTES];
+
+    loop {
+        let remaining = max_bytes.saturating_sub(scanned);
+        let to_read = (chunk.len() as u64).min(remaining) as usize;
+        let read = if to_read == 0 {
+            0
+        } else {
+            file.read(&mut chunk[..to_read])?
+        };
+        let at_limit_or_eof = read == 0;
+        if read > 0 {
+            scanned = scanned.saturating_add(read as u64);
+            pending.extend_from_slice(&chunk[..read]);
+        }
+
+        if skip_partial_head {
+            if let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+                pending.drain(..=nl);
+                pending_base += (nl + 1) as u64;
+                skip_partial_head = false;
+            } else {
+                pending_base += pending.len() as u64;
+                pending.clear();
+                if at_limit_or_eof {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let mut consumed = 0usize;
+        let mut subslice_base = 0usize;
+        let mut stream =
+            serde_json::Deserializer::from_slice(&pending).into_iter::<serde_json::Value>();
+        let mut done = false;
+        while let Some(item) = stream.next() {
+            let value = match item {
+                Ok(v) => {
+                    consumed = subslice_base + stream.byte_offset();
+                    v
+                }
+                Err(err) if err.is_eof() => break,
+                Err(_) => {
+                    if let Some(nl) = pending[consumed..].iter().position(|&b| b == b'\n') {
+                        consumed += nl + 1;
+                        subslice_base = consumed;
+                        stream = serde_json::Deserializer::from_slice(&pending[subslice_base..])
+                            .into_iter::<serde_json::Value>();
+                        continue;
+                    }
+                    if at_limit_or_eof || pending.len() >= MAX_HOOK_RECOVER_PENDING_BYTES {
+                        done = true;
+                    }
+                    break;
+                }
+            };
+            let offset = pending_base + consumed as u64;
+            let record = crate::native::transcript::parse_hook_record(&value, offset);
+            if !record.valid {
+                continue;
+            }
+            let Some(conv_id) = record.conversation_id else {
+                continue;
+            };
+            if let Some(root) = pinned.as_deref() {
+                if conv_id != root {
+                    continue;
+                }
+            } else {
+                *pinned = Some(conv_id.clone());
+            }
+            if let (Some(root_dir), Some(raw_path)) =
+                (brain_root, record.transcript_path.as_deref())
+            {
+                if let Some(valid_path) =
+                    crate::native::bridge::validate_transcript_path_under_brain_root(
+                        root_dir,
+                        &conv_id,
+                        Path::new(raw_path),
+                    )
+                {
+                    *transcript_path = Some(valid_path);
+                }
+            }
+            if stop_after_pinned && pinned.is_some() {
+                done = true;
+                break;
+            }
+        }
+
+        if consumed > 0 {
+            pending.drain(..consumed);
+            pending_base += consumed as u64;
+        }
+        if done || at_limit_or_eof || pending.len() > MAX_HOOK_RECOVER_PENDING_BYTES {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn recover_source_from_hook_log(
     hook_path: &Path,
     known_session_id: Option<&str>,
     brain_root: Option<&Path>,
 ) -> (Option<String>, Option<PathBuf>) {
+    use std::io::{Read, Seek, SeekFrom};
+
     let mut pinned = known_session_id.map(str::to_string);
     let mut transcript_path = None;
-    let Ok(bytes) = std::fs::read(hook_path) else {
+    if brain_root.is_none() && pinned.is_some() {
+        return (pinned, None);
+    }
+    let Ok((mut file, file_len)) = open_regular_hook_log(hook_path) else {
         return (pinned, None);
     };
-    let mut stream = serde_json::Deserializer::from_slice(&bytes).into_iter::<serde_json::Value>();
-    while let Some(Ok(value)) = stream.next() {
-        let offset = stream.byte_offset() as u64;
-        let record = crate::native::transcript::parse_hook_record(&value, offset);
-        if !record.valid {
-            continue;
-        }
-        let Some(conv_id) = record.conversation_id else {
-            continue;
-        };
-        if let Some(root) = pinned.as_deref() {
-            if conv_id != root {
-                continue;
-            }
-        } else {
-            pinned = Some(conv_id.clone());
-        }
-        if let (Some(root_dir), Some(raw_path)) = (brain_root, record.transcript_path.as_deref()) {
-            if let Some(valid_path) =
-                crate::native::bridge::validate_transcript_path_under_brain_root(
-                    root_dir,
-                    &conv_id,
-                    Path::new(raw_path),
-                )
-            {
-                transcript_path = Some(valid_path);
-            }
-        }
+    if file_len == 0 {
+        return (pinned, None);
     }
+
+    if brain_root.is_none() {
+        let _ = scan_hook_log_window(
+            &mut file,
+            0,
+            file_len.min(MAX_HOOK_RECOVER_PENDING_BYTES as u64),
+            false,
+            true,
+            &mut pinned,
+            None,
+            &mut transcript_path,
+        );
+        return (pinned, None);
+    }
+
+    if file_len <= MAX_HOOK_RECOVER_SCAN_BYTES {
+        let _ = scan_hook_log_window(
+            &mut file,
+            0,
+            file_len,
+            false,
+            false,
+            &mut pinned,
+            brain_root,
+            &mut transcript_path,
+        );
+        return (pinned, transcript_path);
+    }
+
+    // Large hook log (> 16 MiB): establish the authoritative root conversation id (and any
+    // initial SessionStart transcript path) from the bounded head prefix first so a tail-window
+    // subagent hook cannot hijack `pinned`, then stream the last 16 MiB for any newer validated
+    // transcript path belonging to that same pinned root.
+    if pinned.is_none() || transcript_path.is_none() {
+        let _ = scan_hook_log_window(
+            &mut file,
+            0,
+            MAX_HOOK_RECOVER_PENDING_BYTES as u64,
+            false,
+            true,
+            &mut pinned,
+            brain_root,
+            &mut transcript_path,
+        );
+    }
+    if pinned.is_none() {
+        return (None, None);
+    }
+
+    let tail_start = file_len - MAX_HOOK_RECOVER_SCAN_BYTES;
+    let skip_partial_head = if tail_start > 0 {
+        let mut prev = [0u8; 1];
+        file.seek(SeekFrom::Start(tail_start - 1)).is_err()
+            || file.read(&mut prev).map(|n| n == 0 || prev[0] != b'\n').unwrap_or(true)
+    } else {
+        false
+    };
+    let _ = scan_hook_log_window(
+        &mut file,
+        tail_start,
+        MAX_HOOK_RECOVER_SCAN_BYTES,
+        skip_partial_head,
+        false,
+        &mut pinned,
+        brain_root,
+        &mut transcript_path,
+    );
     (pinned, transcript_path)
 }

@@ -397,18 +397,13 @@ async fn archive_file_once_locked(req: ArchiveFileRequest) -> Result<ArchiveOutc
     }
 
     let tail_len = source_len - archived_len;
-    let tail = tokio::task::spawn_blocking({
-        let source_path = source_path.clone();
-        move || read_file_range(&source_path, archived_len, tail_len)
-    })
-    .await
-    .map_err(|e| NexusError::Internal(format!("join transcript tail read task: {e}")))??;
     tokio::task::spawn_blocking({
+        let source_path = source_path.clone();
         let archive_path = archive_path.clone();
-        move || append_tail(&archive_path, &tail)
+        move || copy_file_range_to_archive(&source_path, archived_len, tail_len, &archive_path)
     })
     .await
-    .map_err(|e| NexusError::Internal(format!("join transcript archive task: {e}")))??;
+    .map_err(|e| NexusError::Internal(format!("join transcript archive copy task: {e}")))??;
     let bytes_archived = i64::try_from(source_len)
         .map_err(|_| NexusError::Invalid("source transcript too large".to_string()))?;
     let prefix_sha256 = tokio::task::spawn_blocking({
@@ -459,17 +454,48 @@ fn file_len_if_exists(path: &Path) -> Result<u64, NexusError> {
     }
 }
 
-fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>, NexusError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| NexusError::Adapter(format!("read transcript {}: {e}", path.display())))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| NexusError::Adapter(format!("seek {}: {e}", path.display())))?;
-    let len = usize::try_from(len)
-        .map_err(|_| NexusError::Invalid("file range too large".to_string()))?;
-    let mut bytes = vec![0; len];
-    file.read_exact(&mut bytes)
-        .map_err(|e| NexusError::Adapter(format!("read transcript {}: {e}", path.display())))?;
-    Ok(bytes)
+const ARCHIVE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn copy_file_range_to_archive(
+    source_path: &Path,
+    offset: u64,
+    len: u64,
+    archive_path: &Path,
+) -> Result<(), NexusError> {
+    let mut source = std::fs::File::open(source_path).map_err(|e| {
+        NexusError::Adapter(format!("read transcript {}: {e}", source_path.display()))
+    })?;
+    source
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| NexusError::Adapter(format!("seek {}: {e}", source_path.display())))?;
+    if let Some(parent) = archive_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            NexusError::Adapter(format!("create archive dir {}: {e}", parent.display()))
+        })?;
+    }
+    let mut archive = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(archive_path)
+        .map_err(|e| {
+            NexusError::Adapter(format!("open archive {}: {e}", archive_path.display()))
+        })?;
+    let mut remaining = len;
+    let mut buf = vec![0_u8; ARCHIVE_STREAM_CHUNK_BYTES];
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        source.read_exact(&mut buf[..want]).map_err(|e| {
+            NexusError::Adapter(format!("read transcript {}: {e}", source_path.display()))
+        })?;
+        archive.write_all(&buf[..want]).map_err(|e| {
+            NexusError::Adapter(format!("append archive {}: {e}", archive_path.display()))
+        })?;
+        remaining -= want as u64;
+    }
+    archive
+        .sync_data()
+        .map_err(|e| NexusError::Adapter(format!("sync archive {}: {e}", archive_path.display())))?;
+    Ok(())
 }
 
 fn hash_file_range(path: &Path, offset: u64, len: u64) -> Result<String, NexusError> {
@@ -522,24 +548,6 @@ fn ranges_equal(
         remaining -= want as u64;
     }
     Ok(true)
-}
-
-fn append_tail(path: &Path, tail: &[u8]) -> Result<(), NexusError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            NexusError::Adapter(format!("create archive dir {}: {e}", parent.display()))
-        })?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| NexusError::Adapter(format!("open archive {}: {e}", path.display())))?;
-    file.write_all(tail)
-        .map_err(|e| NexusError::Adapter(format!("append archive {}: {e}", path.display())))?;
-    file.sync_data()
-        .map_err(|e| NexusError::Adapter(format!("sync archive {}: {e}", path.display())))?;
-    Ok(())
 }
 
 fn hex_digest(digest: impl AsRef<[u8]>) -> String {

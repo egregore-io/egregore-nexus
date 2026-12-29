@@ -18,7 +18,7 @@
 //! remains authoritative. Credentials and configuration are never copied.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -4203,7 +4203,6 @@ fn migrate_rollout(source_home: &Path, target_home: &Path, source: &Path) -> std
             format!("rollout source is not a regular file: {}", source.display()),
         ));
     }
-    let bytes = std::fs::read(source)?;
     let target_root = target_home.join("sessions");
     let destination = target_root.join(relative);
     let parent = destination.parent().ok_or_else(|| {
@@ -4221,7 +4220,8 @@ fn migrate_rollout(source_home: &Path, target_home: &Path, source: &Path) -> std
         Ok(destination_metadata) => {
             if !destination_metadata.file_type().is_file()
                 || destination_metadata.file_type().is_symlink()
-                || std::fs::read(&destination)? != bytes
+                || destination_metadata.len() != metadata.len()
+                || !files_equal_streaming(source, &destination)?
             {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::AlreadyExists,
@@ -4240,11 +4240,19 @@ fn migrate_rollout(source_home: &Path, target_home: &Path, source: &Path) -> std
         .as_nanos();
     let temporary = parent.join(format!(".nexus-rollout-{}-{nonce}.tmp", std::process::id()));
     let publish = (|| -> std::io::Result<()> {
+        let mut src_file = std::fs::File::open(source)?;
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            let read = src_file.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read])?;
+        }
         file.sync_all()?;
         std::fs::rename(&temporary, &destination)?;
         #[cfg(unix)]
@@ -4255,6 +4263,35 @@ fn migrate_rollout(source_home: &Path, target_home: &Path, source: &Path) -> std
         let _ = std::fs::remove_file(&temporary);
     }
     publish
+}
+
+fn files_equal_streaming(left: &Path, right: &Path) -> std::io::Result<bool> {
+    let mut left_file = std::fs::File::open(left)?;
+    let mut right_file = std::fs::File::open(right)?;
+    let mut left_buf = vec![0_u8; 64 * 1024];
+    let mut right_buf = vec![0_u8; 64 * 1024];
+    loop {
+        let left_read = read_full_or_eof(&mut left_file, &mut left_buf)?;
+        let right_read = read_full_or_eof(&mut right_file, &mut right_buf)?;
+        if left_read != right_read || left_buf[..left_read] != right_buf[..right_read] {
+            return Ok(false);
+        }
+        if left_read == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn read_full_or_eof(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = file.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
 fn create_contained_directories(root: &Path, relative: &Path) -> std::io::Result<()> {
