@@ -640,7 +640,10 @@ mod tests {
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let oc = bin_dir.join("opencode");
-        std::fs::write(&oc, "#!/bin/sh\necho 'opencode v2.6.7'\n").unwrap();
+        // Version discovery reads the adjacent marker without running the program.
+        std::fs::write(&oc, "#!/bin/sh\nexit 1\n").unwrap();
+        let marker = oc.with_extension("version");
+        std::fs::write(&marker, "2.6.7").unwrap();
         let mut perms = std::fs::metadata(&oc).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&oc, perms).unwrap();
@@ -655,7 +658,7 @@ mod tests {
         assert!(!probe_harness_headed_launchable_with_roots(
             "opencode", true, &env, &roots, true
         ));
-        std::fs::write(&oc, "#!/bin/sh\necho '1.14.3'\n").unwrap();
+        std::fs::write(&marker, "1.14.3").unwrap();
         assert!(probe_harness_headed_launchable_with_roots(
             "opencode", true, &env, &roots, false
         ));

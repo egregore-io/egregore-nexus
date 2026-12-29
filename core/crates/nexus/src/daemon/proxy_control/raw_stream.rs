@@ -1703,8 +1703,11 @@ mod tests {
             .await;
 
         // Split the JSON-escaped payload across two request pieces.
-        let payload = serde_json::json!({"payload": "prefix hello \"world\"\nline two suffix"}).to_string();
-        let mid = payload.len() / 2;
+        let payload = serde_json::json!({
+            "messages": [{"role": "user", "content": "hello \"world\"\nline two"}]
+        })
+        .to_string();
+        let mid = payload.find("world").unwrap();
         let p1 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[..mid]);
         let p2 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[mid..]);
 

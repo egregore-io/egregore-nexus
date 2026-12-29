@@ -85,7 +85,7 @@ name core/crates/nexus/src/daemon/app.rs|19
 name core/crates/nexus/src/daemon/app/acp_host.rs|7
 name core/crates/nexus/src/daemon/app/adoption.rs|85
 name core/crates/nexus/src/daemon/app/agents_doctor.rs|11
-name core/crates/nexus/src/daemon/app/harness_availability.rs|94
+name core/crates/nexus/src/daemon/app/harness_availability.rs|93
 name core/crates/nexus/src/daemon/app/harness_models.rs|72
 name core/crates/nexus/src/daemon/app/launch_orchestration.rs|98
 name core/crates/nexus/src/daemon/app/presence_lifecycle.rs|41
