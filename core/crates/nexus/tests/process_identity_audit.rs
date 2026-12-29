@@ -1420,3 +1420,178 @@ async fn registered_service_resolves_before_operator_tty_check() {
     assert_eq!(who["name"], "registered-svc");
     assert_eq!(who["tier"], "system");
 }
+
+#[tokio::test]
+async fn gateway_service_capability_token_preserves_app_kind_under_enforced_provenance() {
+    let state = test_state().await;
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_provenance_kind = true;
+        p.enforce_operator_tty = true;
+        p.enforce_script_identity = true;
+    }
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        901,
+        Some(1),
+        "node",
+        vec!["node".into(), "gateway-serve.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(9001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 901, tpgid: -1 }),
+    );
+    probe.add_proc(
+        902,
+        Some(1),
+        "node",
+        vec!["node".into(), "gateway-serve.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-acp-worker-1.scope\n".into()),
+        Some("/usr/bin/node"),
+        Some(9002),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 902, tpgid: -1 }),
+    );
+    probe.add_proc(
+        903,
+        Some(1),
+        "node",
+        vec!["node".into(), "other.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/other-app.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(9003),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 903, tpgid: -1 }),
+    );
+    probe.add_proc(
+        904,
+        Some(1),
+        "node",
+        vec!["node".into(), "spoof.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/fake-nexus-gateway.service.scope\n".into()),
+        Some("/usr/bin/node"),
+        Some(9004),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 904, tpgid: -1 }),
+    );
+
+    let gw_caller = DaemonIpcCaller {
+        name: Some("gateway".into()),
+        project: "default".into(),
+        session_id: Some(daemon_ipc::GATEWAY_SERVICE_SESSION_ID.into()),
+        runtime_id: Some(daemon_ipc::GATEWAY_SERVICE_SESSION_ID.into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::App,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+
+    // 1. Daemon-verified exact `nexus-gateway.service` peer succeeds on `plugin.db.capability_token`
+    //    probe and returns the expected structured status when no gateway plugin is active yet.
+    let gw_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-gw-cap",
+            gw_caller.clone(),
+            "plugin.db.capability_token",
+            json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(901), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(gw_resp.error.is_none(), "verified gateway service probe must succeed: {gw_resp:?}");
+    let gw_result = gw_resp.result.expect("probe result");
+    assert_eq!(gw_result["status"], "migrating");
+    assert_eq!(gw_result["pluginId"], "gateway");
+    assert_eq!(gw_result["migrationCompleted"], false);
+
+    // 2. Managed agent scope claiming `gateway-service` is strictly refused.
+    let agent_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-agent-cap",
+            gw_caller.clone(),
+            "plugin.db.capability_token",
+            json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(902), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(agent_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+    // 3. Unverified non-agent `.service` claiming `gateway-service` is strictly refused.
+    let other_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-other-cap",
+            gw_caller.clone(),
+            "plugin.db.capability_token",
+            json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(903), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(other_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert!(
+        other_resp
+            .error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("requires strict local operator or local service provenance")),
+        "unverified service must be refused for capability_token: {other_resp:?}"
+    );
+
+    // 4. Spoofed `fake-nexus-gateway.service.scope` cgroup is strictly refused by exact segment match.
+    let spoof_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-spoof-cap",
+            gw_caller.clone(),
+            "plugin.db.capability_token",
+            json!({ "capability": "gateway.remote", "probe": true, "waitMs": 0 }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(904), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(spoof_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+
+    // 5. Unrelated method from unverified service records enforced provenance rewriting in audit.
+    let _who_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-other-who", gw_caller, "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(903), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let snap = state.process_identity_auditor.snapshot(100);
+    assert!(
+        snap.events.iter().any(|e| {
+            e.event_kind == IdentityAuditEventKind::ProvenanceEnforced
+                && e.method == "whoami"
+                && e.peer.pid == Some(903)
+                && e.enforced
+        }),
+        "expected ProvenanceEnforced audit event for unverified service whoami: {:?}",
+        snap.events
+    );
+}
