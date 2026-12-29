@@ -56,17 +56,53 @@ test('evaluateIncarnationTransition rejects no-op restart with identical PIDs', 
   const res = evaluateIncarnationTransition({
     beforePids: [410],
     afterPids: [410],
+    expectedCount: 1,
     elapsedMs: 120,
     maxMs: 5000,
   });
   assert.equal(res.ok, false);
-  assert.match(res.reason, /no-op/i);
+  assert.match(res.reason, /survived/i);
+});
+
+test('evaluateIncarnationTransition rejects partial swap where old server PID stays alive', () => {
+  const res = evaluateIncarnationTransition({
+    beforePids: [100, 101],
+    afterPids: [100, 102],
+    expectedCount: 2,
+    elapsedMs: 200,
+    maxMs: 5000,
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /surviving=\[100\]/);
+});
+
+test('evaluateIncarnationTransition rejects duplicate or extra processes', () => {
+  const dupSingle = evaluateIncarnationTransition({
+    beforePids: [100],
+    afterPids: [200, 201],
+    expectedCount: 1,
+    elapsedMs: 200,
+    maxMs: 5000,
+  });
+  assert.equal(dupSingle.ok, false);
+  assert.match(dupSingle.reason, /count mismatch/i);
+
+  const dupPair = evaluateIncarnationTransition({
+    beforePids: [100, 101],
+    afterPids: [200, 201, 202],
+    expectedCount: 2,
+    elapsedMs: 200,
+    maxMs: 5000,
+  });
+  assert.equal(dupPair.ok, false);
+  assert.match(dupPair.reason, /count mismatch/i);
 });
 
 test('evaluateIncarnationTransition rejects slow restart exceeding 5s bound', () => {
   const res = evaluateIncarnationTransition({
     beforePids: [410],
     afterPids: [520],
+    expectedCount: 1,
     elapsedMs: 5400,
     maxMs: 5000,
   });
@@ -74,13 +110,25 @@ test('evaluateIncarnationTransition rejects slow restart exceeding 5s bound', ()
   assert.match(res.reason, /5000ms/);
 });
 
-test('evaluateIncarnationTransition passes swapped incarnation within 5s bound', () => {
-  const res = evaluateIncarnationTransition({
+test('evaluateIncarnationTransition passes full swap within 5s bound and explicit pooled server exception', () => {
+  const fullSwap = evaluateIncarnationTransition({
     beforePids: [410, 415],
-    afterPids: [410, 522],
+    afterPids: [521, 522],
+    expectedCount: 2,
     elapsedMs: 850,
     maxMs: 5000,
   });
-  assert.equal(res.ok, true);
-  assert.deepEqual(res.newlySpawned, [522]);
+  assert.equal(fullSwap.ok, true);
+  assert.deepEqual(fullSwap.newlySpawned, [521, 522]);
+
+  const pooledCodex = evaluateIncarnationTransition({
+    beforePids: [100, 101],
+    afterPids: [100, 102],
+    expectedCount: 2,
+    elapsedMs: 400,
+    maxMs: 5000,
+    sharedServerPids: [100],
+  });
+  assert.equal(pooledCodex.ok, true);
+  assert.deepEqual(pooledCodex.newlySpawned, [102]);
 });

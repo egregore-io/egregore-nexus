@@ -34,6 +34,7 @@ import {
   runLifecycleCase4Soak20,
   runLifecycleCase5Messages,
   runLifecycleCase6DaemonRestart,
+  runLifecycleCase8OpenTerminalReconnect,
   runLifecycleCase8RefusalAndTerminal,
   runLifecycleCase9GatewayOffEnforced,
 } from './stop-resume-restart-cases.mjs';
@@ -3745,6 +3746,7 @@ const CASES = [
   ['lifecycle-case6-daemon-restart', () => runLifecycleCase6DaemonRestart(lifecycleCtx())],
   ['lifecycle-case7-account-switch', runSwitchAccount],
   ['lifecycle-case8-refusal-and-terminal', () => runLifecycleCase8RefusalAndTerminal(lifecycleCtx())],
+  ['lifecycle-case8-open-terminal-reconnect', () => runLifecycleCase8OpenTerminalReconnect(lifecycleCtx())],
   ['lifecycle-case9-gateway-off', () => runLifecycleCase9GatewayOffEnforced(lifecycleCtx())],
   ['agy-headless-silent-hub', runHeadlessAgySilentToolServer],
   ['healthy-matrix', runHealthyAllAgentsMatrix],

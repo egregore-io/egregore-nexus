@@ -1234,12 +1234,24 @@ export function evaluateTerminalAttachOutput({
   return { ok: true, matched };
 }
 
+function findPooledCodexAppServerPids(nexusHome) {
+  const marker = `${nexusHome}/codex-app-server/codex.sock`;
+  const pids = [];
+  for (const p of scanProcEntries()) {
+    if (p.cmdline.includes('standin-codex.mjs') && p.cmdline.includes('app-server') && p.cmdline.includes(marker)) {
+      pids.push(p.pid);
+    }
+  }
+  return pids;
+}
+
 export function evaluateIncarnationTransition({
   beforePids,
   afterPids,
+  expectedCount,
   elapsedMs,
   maxMs = FAST_LIMIT_MS,
-  requireAllOldGone = false,
+  sharedServerPids = [],
 }) {
   const before = Array.isArray(beforePids) ? beforePids : [];
   const after = Array.isArray(afterPids) ? afterPids : [];
@@ -1249,15 +1261,22 @@ export function evaluateIncarnationTransition({
       reason: `missing live process pids (before=[${before.join(',')}] after=[${after.join(',')}])`,
     };
   }
-  const beforeSet = new Set(before);
-  const afterSet = new Set(after);
-  const survivingOld = before.filter((p) => afterSet.has(p));
-  const newlySpawned = after.filter((p) => !beforeSet.has(p));
-  const oldExited = requireAllOldGone ? survivingOld.length === 0 : survivingOld.length < before.length;
-  if (!oldExited || newlySpawned.length === 0) {
+  if (typeof expectedCount === 'number' && expectedCount > 0 && after.length !== expectedCount) {
     return {
       ok: false,
-      reason: `no-op incarnation transition (before=[${before.join(',')}] after=[${after.join(',')}])`,
+      reason: `process count mismatch after transition (after=[${after.join(',')}], want ${expectedCount})`,
+    };
+  }
+  const beforeSet = new Set(before);
+  const afterSet = new Set(after);
+  const sharedSet = new Set(Array.isArray(sharedServerPids) ? sharedServerPids : []);
+  const survivingOld = before.filter((p) => afterSet.has(p));
+  const disallowedSurviving = survivingOld.filter((p) => !sharedSet.has(p));
+  const newlySpawned = after.filter((p) => !beforeSet.has(p));
+  if (disallowedSurviving.length > 0 || newlySpawned.length === 0) {
+    return {
+      ok: false,
+      reason: `old process(es) survived transition (before=[${before.join(',')}] after=[${after.join(',')}] surviving=[${disallowedSurviving.join(',')}])`,
     };
   }
   if (typeof elapsedMs !== 'number' || elapsedMs > maxMs) {
@@ -1270,10 +1289,12 @@ export function evaluateIncarnationTransition({
 }
 
 // ---------------------------------------------------------------------------
-// Case 8: Refusal carries its reason, and open terminal attaches again after restart
+// Case 8: Refusal carries its reason, and terminal re-attaches after restart
 // ---------------------------------------------------------------------------
-export async function runLifecycleCase8RefusalAndTerminal(ctx) {
-  const caseName = 'lifecycle-case8-refusal-and-terminal';
+export async function runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReconnect = false } = {}) {
+  const caseName = includeOpenReconnect
+    ? 'lifecycle-case8-open-terminal-reconnect'
+    : 'lifecycle-case8-refusal-and-terminal';
   const {
     resetHome,
     startDaemon,
@@ -1294,192 +1315,215 @@ export async function runLifecycleCase8RefusalAndTerminal(ctx) {
   installPlugins(['mcp-hub']);
   await startHub('healthy');
 
-  // 8a. Refusal carries explicit plain reason on headed Claude/Agy with composer draft.
-  for (const harness of HARNESSES.filter((h) => h === 'claude' || h === 'agy')) {
-    const name = `c8-refuse-${harness}`;
-    const launchRes = runCmd(nexusBin(), launchArgsFor(harness, 'headed', name), { timeoutMs: 30_000 });
-    const member = (await waitMemberPresence(name, 'online', 8_000)).member;
-    if (launchRes.status !== 0 || !member?.sessionId) {
-      recordResult(caseName, `${harness}-headed:refusal-carries-reason`, false, launchRes.elapsedMs, 'launch failed');
-      continue;
+  if (!includeOpenReconnect) {
+    // 8a. Refusal carries explicit plain reason on headed Claude/Agy with composer draft.
+    for (const harness of HARNESSES.filter((h) => h === 'claude' || h === 'agy')) {
+      const name = `c8-refuse-${harness}`;
+      const launchRes = runCmd(nexusBin(), launchArgsFor(harness, 'headed', name), { timeoutMs: 30_000 });
+      const member = (await waitMemberPresence(name, 'online', 8_000)).member;
+      if (launchRes.status !== 0 || !member?.sessionId) {
+        recordResult(caseName, `${harness}-headed:refusal-carries-reason`, false, launchRes.elapsedMs, 'launch failed');
+        continue;
+      }
+
+      const warm = await verifyPromptRoundTrip(member, harness, 'headed', `c8warm-${harness}`);
+      const draftWatch = waitForSessionReply(member.sessionId, 'draft-ready', '', {
+        nexusHome,
+        timeoutMs: 10_000,
+      });
+      await sendPromptFire(member, '[enter-draft:unsent operator draft]', `c8draft_${harness}`);
+      const ready = await draftWatch;
+      await sleep(300);
+      const { res: rstRes, elapsedMs } = await restartAgent(member, `c8refuse_${harness}`);
+      const errMsg = String(rstRes.error?.message || '');
+      const hasReason = Boolean(rstRes.error) && /draft|typing|composer/i.test(errMsg);
+      recordResult(
+        caseName,
+        `${harness}-headed:refusal-carries-reason`,
+        warm.ok && ready.ok && hasReason,
+        elapsedMs,
+        hasReason
+          ? `refusal carries clear reason: ${errMsg.slice(0, 140)}`
+          : `warm=${warm.ok} ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)}`,
+      );
+
+      await stopAgent(member, `c8refuse_clean_${harness}`).catch(() => null);
+      await waitMemberStopped(name, 8_000);
     }
-
-    const warm = await verifyPromptRoundTrip(member, harness, 'headed', `c8warm-${harness}`);
-    const draftWatch = waitForSessionReply(member.sessionId, 'draft-ready', '', {
-      nexusHome,
-      timeoutMs: 10_000,
-    });
-    await sendPromptFire(member, '[enter-draft:unsent operator draft]', `c8draft_${harness}`);
-    const ready = await draftWatch;
-    await sleep(300);
-    const { res: rstRes, elapsedMs } = await restartAgent(member, `c8refuse_${harness}`);
-    const errMsg = String(rstRes.error?.message || '');
-    const hasReason = Boolean(rstRes.error) && /draft|typing|composer/i.test(errMsg);
-    recordResult(
-      caseName,
-      `${harness}-headed:refusal-carries-reason`,
-      warm.ok && ready.ok && hasReason,
-      elapsedMs,
-      hasReason
-        ? `refusal carries clear reason: ${errMsg.slice(0, 140)}`
-        : `warm=${warm.ok} ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)}`,
-    );
-
-    await stopAgent(member, `c8refuse_clean_${harness}`).catch(() => null);
-    await waitMemberStopped(name, 8_000);
   }
 
-  // 8b & 8c. Across all headed harnesses: open an attach client BEFORE restart to verify
-  // whether the already-open terminal reconnects across restart, and verify a fresh attach
-  // after restart emits positive terminal output from the NEW incarnation (never silent timeout).
+  // Across all headed harnesses: verify mux-host swap + incarnation transition, and either
+  // live already-open reconnect (includeOpenReconnect=true) or fresh attach to the new
+  // incarnation (includeOpenReconnect=false, default automatic CI gate).
   for (const harness of HARNESSES) {
     const name = `c8-term-${harness}`;
     const tag = `${harness}-headed`;
     const launchRes = runCmd(nexusBin(), launchArgsFor(harness, 'headed', name), { timeoutMs: 30_000 });
     const member = (await waitMemberPresence(name, 'online', 8_000)).member;
     if (launchRes.status !== 0 || !member?.sessionId) {
-      recordResult(caseName, `${tag}:open-terminal-reconnects`, false, launchRes.elapsedMs, 'launch failed');
-      recordResult(caseName, `${tag}:fresh-attach-new-incarnation`, false, 0, 'skipped');
+      recordResult(
+        caseName,
+        includeOpenReconnect ? `${tag}:open-terminal-reconnects` : `${tag}:fresh-attach-new-incarnation`,
+        false,
+        launchRes.elapsedMs,
+        'launch failed',
+      );
       continue;
     }
 
     const prePrompt = await verifyPromptRoundTrip(member, harness, 'headed', `c8pre-${harness}`);
     if (!prePrompt.ok) {
-      recordResult(caseName, `${tag}:open-terminal-reconnects`, false, prePrompt.elapsedMs, `pre-prompt failed: ${prePrompt.detail}`);
-      recordResult(caseName, `${tag}:fresh-attach-new-incarnation`, false, 0, 'skipped');
+      recordResult(
+        caseName,
+        includeOpenReconnect ? `${tag}:open-terminal-reconnects` : `${tag}:fresh-attach-new-incarnation`,
+        false,
+        prePrompt.elapsedMs,
+        `pre-prompt failed: ${prePrompt.detail}`,
+      );
       await stopAgent(member, `c8pre_clean_${harness}`).catch(() => null);
       await waitMemberStopped(name, 8_000);
       continue;
     }
 
-    // Open an attach client BEFORE restarting.
     const t0 = Date.now();
     const pidsBefore = findLiveStandinPids(harness, 'headed');
+    const sharedBefore = harness === 'codex' ? findPooledCodexAppServerPids(nexusHome) : [];
     const muxBefore = findLiveMuxHosts().map((m) => m.pid);
+
+    let openClient = null;
     let openClientOut = '';
     let openClientExit = null;
-    const openClient = spawn(
-      'script',
-      ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
-      { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
-    );
-    openClient.stdout.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
-    openClient.stderr.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
-    openClient.on('exit', (code, sig) => { openClientExit = { code, sig }; });
+    let sawOldIncarnation = false;
+    let openOutLenBeforeRestart = 0;
 
-    // Wait for the open client to attach to the OLD incarnation and render output.
-    const oldAttachDeadline = Date.now() + 4_000;
-    while (Date.now() < oldAttachDeadline && openClientExit === null) {
-      if (openClientOut.includes('mux terminal') || openClientOut.includes(`standin-${harness}`) || openClientOut.includes(prePrompt.token)) {
-        break;
+    if (includeOpenReconnect) {
+      openClient = spawn(
+        'script',
+        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      openClient.stdout.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
+      openClient.stderr.on('data', (chunk) => { openClientOut += chunk.toString('utf8'); });
+      openClient.on('exit', (code, sig) => { openClientExit = { code, sig }; });
+
+      const oldAttachDeadline = Date.now() + 4_000;
+      while (Date.now() < oldAttachDeadline && openClientExit === null) {
+        if (openClientOut.includes('mux terminal') || openClientOut.includes(`standin-${harness}`) || openClientOut.includes(prePrompt.token)) {
+          break;
+        }
+        await sleep(100);
       }
-      await sleep(100);
+      sawOldIncarnation =
+        openClientOut.includes(`standin-${harness}`) ||
+        openClientOut.includes(prePrompt.token) ||
+        openClientOut.includes('mux terminal');
+      openOutLenBeforeRestart = openClientOut.length;
     }
-    const sawOldIncarnation =
-      openClientOut.includes(`standin-${harness}`) ||
-      openClientOut.includes(prePrompt.token) ||
-      openClientOut.includes('mux terminal');
-    const openOutLenBeforeRestart = openClientOut.length;
 
-    // Trigger restart while the attach client is open.
     const tRst = Date.now();
     const { res: rstOk } = await restartAgent(member, `c8reattach_${harness}`);
     const after = (await waitMemberPresence(name, 'online', 8_000)).member;
     const rstMs = Date.now() - tRst;
+    const nonSharedOld = pidsBefore.filter((pid) => !sharedBefore.includes(pid));
+    await waitPidsGone(nonSharedOld, 4_000);
     const pidsAfter = findLiveStandinPids(harness, 'headed');
     const oldMuxGone = await waitPidsGone(muxBefore, 4_000);
     const muxAfter = findLiveMuxHosts().map((m) => m.pid);
-    const newMuxSpawned = muxAfter.length >= 1 && muxAfter.some((pid) => !muxBefore.includes(pid));
+    const newMuxSpawned = muxAfter.length === 1 && !muxBefore.includes(muxAfter[0]);
     const incCheck = evaluateIncarnationTransition({
       beforePids: pidsBefore,
       afterPids: pidsAfter,
+      expectedCount: expectedStandinCount(harness, 'headed'),
       elapsedMs: rstMs,
       maxMs: FAST_LIMIT_MS,
+      sharedServerPids: sharedBefore,
     });
 
-    // Send a unique post-restart prompt so the NEW incarnation emits a fresh token to its PTY.
     const pAfter = after?.presence === 'online'
       ? await verifyPromptRoundTrip(after, harness, 'headed', `c8post-${harness}`)
       : { ok: false, token: '', detail: 'offline' };
-    await sleep(600);
 
-    // Capture what the ALREADY-OPEN client received after restart, then close it.
-    const postRestartClientOut = openClientOut.slice(openOutLenBeforeRestart);
-    const clientStayedAlive = openClientExit === null;
-    try { openClient.kill('SIGTERM'); } catch {}
-    await sleep(200);
+    if (includeOpenReconnect && openClient) {
+      await sleep(600);
+      const postRestartClientOut = openClientOut.slice(openOutLenBeforeRestart);
+      const clientStayedAlive = openClientExit === null;
+      try { openClient.kill('SIGTERM'); } catch {}
+      await sleep(200);
 
-    const liveReconnectEval = evaluateTerminalAttachOutput({
-      output: postRestartClientOut,
-      expectedTokens: [pAfter.token].filter(Boolean),
-      forbidClosed: true,
-    });
-    const liveReconnectOk =
-      !rstOk.error &&
-      oldMuxGone.ok &&
-      newMuxSpawned &&
-      incCheck.ok &&
-      sawOldIncarnation &&
-      clientStayedAlive &&
-      pAfter.ok &&
-      liveReconnectEval.ok;
-    recordResult(
-      caseName,
-      `${tag}:open-terminal-reconnects`,
-      liveReconnectOk,
-      Date.now() - t0,
-      liveReconnectOk
-        ? `open attach client stayed connected across mux-host swap (${muxBefore.join(',')}->${muxAfter.join(',')}, ${rstMs}ms) and rendered new incarnation token ${pAfter.token}`
-        : `rstErr=${JSON.stringify(rstOk.error || null)} inc=${incCheck.ok ? 'ok' : incCheck.reason} sawOld=${sawOldIncarnation} stayedAlive=${clientStayedAlive} exit=${JSON.stringify(openClientExit)} eval=${liveReconnectEval.ok ? 'ok' : liveReconnectEval.reason} postOut=${JSON.stringify(postRestartClientOut.slice(-180))}`,
-    );
-
-    // 8c. Fresh attach AFTER restart must render positive terminal output from the NEW incarnation
-    // (never passing on silent timeout 124 with zero output).
-    const freshStart = Date.now();
-    let freshOut = '';
-    const freshClient = spawn(
-      'script',
-      ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
-      { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
-    );
-    freshClient.stdout.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
-    freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
-    const freshPrompt = after?.presence === 'online'
-      ? await verifyPromptRoundTrip(after, harness, 'headed', `c8fresh-${harness}`)
-      : { ok: false, token: '', detail: 'offline' };
-    const newPidMarkers = (incCheck.newlySpawned || []).map((pid) => `pid=${pid}`);
-    const freshDeadline = Date.now() + 4_000;
-    while (Date.now() < freshDeadline) {
-      if (
-        (freshPrompt.token && freshOut.includes(freshPrompt.token)) ||
-        newPidMarkers.some((marker) => freshOut.includes(marker))
-      ) {
-        break;
+      const liveReconnectEval = evaluateTerminalAttachOutput({
+        output: postRestartClientOut,
+        expectedTokens: [pAfter.token].filter(Boolean),
+        forbidClosed: true,
+      });
+      const liveReconnectOk =
+        !rstOk.error &&
+        oldMuxGone.ok &&
+        newMuxSpawned &&
+        incCheck.ok &&
+        sawOldIncarnation &&
+        clientStayedAlive &&
+        pAfter.ok &&
+        liveReconnectEval.ok;
+      recordResult(
+        caseName,
+        `${tag}:open-terminal-reconnects`,
+        liveReconnectOk,
+        Date.now() - t0,
+        liveReconnectOk
+          ? `open attach client stayed connected across mux-host swap (${muxBefore.join(',')}->${muxAfter.join(',')}, ${rstMs}ms) and rendered new incarnation token ${pAfter.token}`
+          : `rstErr=${JSON.stringify(rstOk.error || null)} inc=${incCheck.ok ? 'ok' : incCheck.reason} sawOld=${sawOldIncarnation} stayedAlive=${clientStayedAlive} exit=${JSON.stringify(openClientExit)} eval=${liveReconnectEval.ok ? 'ok' : liveReconnectEval.reason} postOut=${JSON.stringify(postRestartClientOut.slice(-180))}`,
+      );
+    } else {
+      const freshStart = Date.now();
+      let freshOut = '';
+      const freshClient = spawn(
+        'script',
+        ['-q', '-e', '-c', `${nexusBin()} attach ${member.sessionId}`, '/dev/null'],
+        { env: { ...process.env, NEXUS_HOME: nexusHome }, stdio: ['pipe', 'pipe', 'pipe'] },
+      );
+      freshClient.stdout.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
+      freshClient.stderr.on('data', (chunk) => { freshOut += chunk.toString('utf8'); });
+      const freshPrompt = after?.presence === 'online'
+        ? await verifyPromptRoundTrip(after, harness, 'headed', `c8fresh-${harness}`)
+        : { ok: false, token: '', detail: 'offline' };
+      const newPidMarkers = (incCheck.newlySpawned || []).map((pid) => `pid=${pid}`);
+      const freshDeadline = Date.now() + 4_000;
+      while (Date.now() < freshDeadline) {
+        if (
+          (freshPrompt.token && freshOut.includes(freshPrompt.token)) ||
+          newPidMarkers.some((marker) => freshOut.includes(marker))
+        ) {
+          break;
+        }
+        await sleep(100);
       }
-      await sleep(100);
-    }
-    try { freshClient.kill('SIGTERM'); } catch {}
-    await sleep(150);
+      try { freshClient.kill('SIGTERM'); } catch {}
+      await sleep(150);
 
-    const freshEval = evaluateTerminalAttachOutput({
-      output: freshOut,
-      expectedTokens: [freshPrompt.token, pAfter.token, ...newPidMarkers].filter(Boolean),
-      forbidClosed: true,
-    });
-    const freshOk = !rstOk.error && incCheck.ok && freshPrompt.ok && freshEval.ok;
-    recordResult(
-      caseName,
-      `${tag}:fresh-attach-new-incarnation`,
-      freshOk,
-      Date.now() - freshStart,
-      freshOk
-        ? `fresh attach rendered new incarnation output (${freshEval.matched}) after mux-host swap`
-        : `inc=${incCheck.ok ? 'ok' : incCheck.reason} freshPrompt=${freshPrompt.detail} eval=${freshEval.ok ? 'ok' : freshEval.reason} out=${JSON.stringify(freshOut.slice(-180))}`,
-    );
+      const freshEval = evaluateTerminalAttachOutput({
+        output: freshOut,
+        expectedTokens: [freshPrompt.token, pAfter.token, ...newPidMarkers].filter(Boolean),
+        forbidClosed: true,
+      });
+      const freshOk = !rstOk.error && oldMuxGone.ok && newMuxSpawned && incCheck.ok && freshPrompt.ok && freshEval.ok;
+      recordResult(
+        caseName,
+        `${tag}:fresh-attach-new-incarnation`,
+        freshOk,
+        Date.now() - freshStart,
+        freshOk
+          ? `fresh attach rendered new incarnation output (${freshEval.matched}) after mux-host swap (${muxBefore.join(',')}->${muxAfter.join(',')}, ${rstMs}ms)`
+          : `rstErr=${JSON.stringify(rstOk.error || null)} oldMuxAlive=[${oldMuxGone.alive.join(',')}] muxAfter=[${muxAfter.join(',')}] inc=${incCheck.ok ? 'ok' : incCheck.reason} freshPrompt=${freshPrompt.detail} eval=${freshEval.ok ? 'ok' : freshEval.reason} out=${JSON.stringify(freshOut.slice(-180))}`,
+      );
+    }
 
     await stopAgent(after || member, `c8clean_${harness}`).catch(() => null);
     await waitMemberStopped(name, 8_000);
   }
+}
+
+export async function runLifecycleCase8OpenTerminalReconnect(ctx) {
+  return runLifecycleCase8RefusalAndTerminal(ctx, { includeOpenReconnect: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -1688,8 +1732,10 @@ export async function runLifecycleCase9GatewayOffEnforced(ctx) {
           continue;
         }
 
+        const wantCount = expectedStandinCount(harness, mode);
         const p1 = await ptyPrompt(m, harness, mode, `c9p1_${tag}`);
         const pidsBeforeRestart = findLiveStandinPids(harness, mode);
+        const sharedBeforeRestart = harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
         const tRestart = Date.now();
         const { res: rstRes } = runIpcInOperatorPty(
           {
@@ -1703,17 +1749,21 @@ export async function runLifecycleCase9GatewayOffEnforced(ctx) {
         );
         const mRst = await ptyWaitOnline(name, 8_000);
         const restartMs = Date.now() - tRestart;
+        await waitPidsGone(pidsBeforeRestart.filter((p) => !sharedBeforeRestart.includes(p)), 4_000);
         const pidsAfterRestart = findLiveStandinPids(harness, mode);
         const restartInc = evaluateIncarnationTransition({
           beforePids: pidsBeforeRestart,
           afterPids: pidsAfterRestart,
+          expectedCount: wantCount,
           elapsedMs: restartMs,
           maxMs: FAST_LIMIT_MS,
+          sharedServerPids: sharedBeforeRestart,
         });
         const sameIdAfterRestart = Boolean(mRst?.agentId === m.agentId && mRst?.sessionId === m.sessionId);
         const p2 = mRst?.presence === 'online' ? await ptyPrompt(mRst, harness, mode, `c9p2_${tag}`) : { ok: false, detail: 'offline after restart' };
 
         const pidsBeforeStop = findLiveStandinPids(harness, mode);
+        const sharedBeforeStop = harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
         const { res: stopRes } = runIpcInOperatorPty(
           {
             mode: 'command',
@@ -1725,6 +1775,7 @@ export async function runLifecycleCase9GatewayOffEnforced(ctx) {
           20_000,
         );
         const offOk = await ptyWaitStopped(name, 8_000);
+        await waitPidsGone(pidsBeforeStop.filter((p) => !sharedBeforeStop.includes(p)), 4_000);
         const tResume = Date.now();
         const resCmd = runInOperatorPty(`${shellQuote(nexusBin())} resume --json ${shellQuote(name)}`, enforcedEnv, 25_000);
         const mRes = await ptyWaitOnline(name, 8_000);
@@ -1733,8 +1784,10 @@ export async function runLifecycleCase9GatewayOffEnforced(ctx) {
         const resumeInc = evaluateIncarnationTransition({
           beforePids: pidsBeforeStop,
           afterPids: pidsAfterResume,
+          expectedCount: wantCount,
           elapsedMs: resumeMs,
           maxMs: FAST_LIMIT_MS,
+          sharedServerPids: sharedBeforeStop,
         });
         const sameIdAfterResume = Boolean(mRes?.agentId === m.agentId && mRes?.sessionId === m.sessionId);
         const p3 = mRes?.presence === 'online' ? await ptyPrompt(mRes, harness, mode, `c9p3_${tag}`) : { ok: false, detail: 'offline after resume' };
