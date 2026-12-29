@@ -2393,7 +2393,6 @@ impl EventSink for WsSink {
             if matches!(admission, TurnAdmission::Drop) {
                 return;
             }
-            let is_late_after_end = matches!(admission, TurnAdmission::LateAfterEnd);
             let is_non_turn_compaction = matches!(admission, TurnAdmission::NonTurn)
                 && *kind == nexus_contracts::AgentUpdateKind::Compaction;
             let preserve_active_foreground = matches!(
@@ -2401,8 +2400,9 @@ impl EventSink for WsSink {
                 TurnAdmission::LateAfterEnd | TurnAdmission::StandaloneSettlement
             );
 
-            // 2. Step stamping (never overwrites Core's authoritative `turnId`).
-            if !is_late_after_end && !is_non_turn_compaction {
+            // 2. Step stamping (never overwrites Core's authoritative `turnId`, and never clears
+            //    an unrelated active foreground turn's open step cache on a standalone settlement).
+            if !preserve_active_foreground && !is_non_turn_compaction {
                 stamp_agent_update_step(
                     store,
                     &self.step_cache,
@@ -2488,7 +2488,7 @@ impl EventSink for WsSink {
                             stamped_data,
                         );
                     }
-                    if !store.has_split_authority() && !is_late_after_end {
+                    if !store.has_split_authority() && !preserve_active_foreground {
                         match crate::daemon::agent_session_materializer::materialize_agent_update_with_receipt(
                             store,
                             session_id,
@@ -3347,5 +3347,113 @@ mod step_stamping_tests {
         })
         .await;
         assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(false));
+    }
+
+    #[tokio::test]
+    async fn standalone_settlement_preserves_open_step_cache_and_skips_materializer_fold() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let sid = SessionId("s_standalone_settle".to_string());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: sid.clone(),
+                name: Some("standalone-settle".into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_standalone_settle".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        let sink = WsSink::new(32, Some(store.clone()));
+        let mut rx = sink.subscribe();
+
+        // A input, B admitted on same lane, A ID-less text.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt A", "clientMessageId": "cm_a" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt B", "clientMessageId": "cm_b" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: serde_json::json!({ "text": "A first chunk" }),
+        })
+        .await;
+
+        // B settles as a proven interrupted TurnEnd while A still owns the active turn.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "interrupted",
+                "reason": "interrupted",
+                "clientMessageId": "cm_b",
+                "_provenBoundary": true,
+            }),
+        })
+        .await;
+
+        // A continues streaming ID-less text on the same turn and open step.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: serde_json::json!({ "text": "A second chunk" }),
+        })
+        .await;
+
+        let mut a_chunks = Vec::new();
+        let mut b_ends = 0usize;
+        while let Ok(notif) = rx.try_recv() {
+            if let Some(Ok(WsEvent::AgentUpdate { kind, data, .. })) =
+                notif.params.map(serde_json::from_value::<WsEvent>)
+            {
+                if kind == AgentUpdateKind::Text {
+                    a_chunks.push((
+                        data["turnId"].as_str().unwrap().to_string(),
+                        data["stepNumber"].as_u64().unwrap(),
+                    ));
+                } else if kind == AgentUpdateKind::TurnEnd && data["clientMessageId"] == "cm_b" {
+                    b_ends += 1;
+                }
+            }
+        }
+        assert_eq!(b_ends, 1, "B's proven interrupted TurnEnd must publish");
+        assert_eq!(a_chunks.len(), 2);
+        assert_eq!(
+            a_chunks[0].0, a_chunks[1].0,
+            "A's active turnId must not be sealed by B's standalone settlement"
+        );
+        assert_eq!(
+            a_chunks[0].1, a_chunks[1].1,
+            "A's open step cache must not be cleared by B's standalone settlement"
+        );
+        assert_eq!(sink.is_foreground_turn_active(&sid.0), Some(true));
+
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM agent_session_messages WHERE session_id = ?1",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let count: i64 = rows.next().await.unwrap().unwrap().get(0).unwrap();
+        assert_eq!(
+            count, 0,
+            "B's standalone settlement must not fold A's buffered events as interrupted"
+        );
     }
 }
