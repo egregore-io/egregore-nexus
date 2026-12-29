@@ -1286,7 +1286,7 @@ migrate_recording_root_config() {
   fi
 
   local migrate_out=""
-  if ! migrate_out="$(python3 - "${nexus_home}" "${systemd_user_dir}" "${HOME}" "${live_env}" <<'PY'
+  if ! migrate_out="$(_NEXUS_GW_LIVE_ENV="${live_env}" python3 - "${nexus_home}" "${systemd_user_dir}" "${HOME}" <<'PY'
 import json
 import os
 import re
@@ -1295,18 +1295,44 @@ import stat
 import sys
 import tempfile
 
-nexus_home, systemd_user_dir, home_dir, live_env = sys.argv[1:5]
-target = os.path.join(nexus_home, "recording-root.json")
+nexus_home, systemd_user_dir, home_dir = sys.argv[1:4]
+live_env = os.environ.get("_NEXUS_GW_LIVE_ENV", "")
+target = os.path.join(nexus_home, "nexus.toml")
 
 # Refuse symlinks or non-regular files at the target path before touching services.
 if os.path.islink(target):
     print(f"ERROR: refusing to follow symlink {target}", file=sys.stderr)
     sys.exit(1)
+existing_text = ""
 if os.path.exists(target):
     st = os.lstat(target)
     if not stat.S_ISREG(st.st_mode):
         print(f"ERROR: {target} is not a regular file", file=sys.stderr)
         sys.exit(1)
+    with open(target, "r", encoding="utf-8") as fh:
+        existing_text = fh.read()
+
+def has_recording_root(toml_text: str) -> bool:
+    in_recording = False
+    in_top = True
+    for raw_line in toml_text.splitlines():
+        s = raw_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        m = re.match(r"^\[([^\]]+)\]\s*(?:#.*)?$", s)
+        if m:
+            in_top = False
+            in_recording = (m.group(1).strip() == "recording")
+            continue
+        if in_recording and re.match(r"^root\s*=", s):
+            return True
+        if in_top and re.match(r"^recording\.root\s*=", s):
+            return True
+        if in_top and re.match(r"^recording\s*=\s*\{", s) and re.search(r"\broot\s*=", s):
+            return True
+    return False
+
+if existing_text and has_recording_root(existing_text):
     print("preserved")
     sys.exit(0)
 
@@ -1319,6 +1345,16 @@ def parse_assignments(raw: str) -> list[tuple[str, str]]:
         if "=" in tok:
             k, v = tok.split("=", 1)
             out.append((k, expand_specifiers(v)))
+    return out
+
+def parse_unset_tokens(raw: str) -> list[tuple[str, str | None]]:
+    out = []
+    for tok in shlex.split(raw, comments=False, posix=True):
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out.append((k, expand_specifiers(v)))
+        else:
+            out.append((tok, None))
     return out
 
 def parse_env_file(path: str, optional: bool, env_map: dict[str, str]) -> None:
@@ -1359,7 +1395,7 @@ def iter_unit_lines(path: str):
         if buf:
             yield buf
 
-def parse_systemd_service_env(unit_dir: str) -> dict[str, str]:
+def resolve_systemd_service_env(unit_dir: str) -> tuple[dict[str, str], bool, bool]:
     files = []
     main_unit = os.path.join(unit_dir, "nexus-gateway.service")
     if os.path.isfile(main_unit):
@@ -1371,8 +1407,13 @@ def parse_systemd_service_env(unit_dir: str) -> dict[str, str]:
                 full = os.path.join(dropin_dir, name)
                 if os.path.isfile(full):
                     files.append(full)
+
     env_inline: dict[str, str] = {}
-    env_files: dict[str, str] = {}
+    env_file_specs: list[tuple[str, bool]] = []
+    unset_specs: list[tuple[str, str | None]] = []
+    saw_root_in_unit = False
+
+    # Pass 1: collect directives and apply empty resets before opening any EnvironmentFile.
     for path in files:
         in_service = False
         for line in iter_unit_lines(path):
@@ -1393,32 +1434,56 @@ def parse_systemd_service_env(unit_dir: str) -> dict[str, str]:
                     env_inline.clear()
                 else:
                     for k, v in parse_assignments(val):
+                        if k == "NEXUS_RECORDING_ROOT":
+                            saw_root_in_unit = True
                         env_inline[k] = v
             elif key == "EnvironmentFile":
                 if not val:
-                    env_files.clear()
+                    env_file_specs.clear()
                 else:
                     optional = val.startswith("-")
                     fpath = val[1:] if optional else val
                     if len(fpath) >= 2 and fpath[0] == fpath[-1] and fpath[0] in ("'", '"'):
                         fpath = fpath[1:-1]
-                    parse_env_file(fpath, optional, env_files)
-    # In systemd, Environment= takes precedence over EnvironmentFile=.
-    merged = dict(env_files)
-    merged.update(env_inline)
-    return merged
+                    env_file_specs.append((fpath, optional))
+            elif key == "UnsetEnvironment":
+                if not val:
+                    unset_specs.clear()
+                else:
+                    unset_specs.extend(parse_unset_tokens(val))
 
-unit_env = parse_systemd_service_env(systemd_user_dir)
+    # Pass 2: per systemd.exec(5), Environment= is applied first, then EnvironmentFile= overrides it.
+    merged = dict(env_inline)
+    for fpath, optional in env_file_specs:
+        before = merged.get("NEXUS_RECORDING_ROOT")
+        parse_env_file(fpath, optional, merged)
+        if merged.get("NEXUS_RECORDING_ROOT") != before:
+            saw_root_in_unit = True
+
+    # Pass 3: apply final UnsetEnvironment= directives.
+    unset_root = False
+    for k, expected in unset_specs:
+        if expected is None:
+            if k == "NEXUS_RECORDING_ROOT":
+                unset_root = True
+            merged.pop(k, None)
+        elif merged.get(k) == expected:
+            if k == "NEXUS_RECORDING_ROOT":
+                unset_root = True
+            merged.pop(k, None)
+
+    return merged, saw_root_in_unit, unset_root
+
+unit_env, saw_root_in_unit, unset_root = resolve_systemd_service_env(systemd_user_dir)
 source = "default"
-root = unit_env.get("NEXUS_RECORDING_ROOT")
-if root is not None:
-    root = root.strip()
-    if root:
+root = None
+if not unset_root and "NEXUS_RECORDING_ROOT" in unit_env:
+    candidate = unit_env["NEXUS_RECORDING_ROOT"].strip()
+    if candidate:
+        root = candidate
         source = "gateway_unit"
-    else:
-        root = None
 
-if root is None and live_env.strip():
+if root is None and not unset_root and not saw_root_in_unit and live_env.strip():
     try:
         live_map = dict(parse_assignments(live_env))
         candidate = live_map.get("NEXUS_RECORDING_ROOT", "").strip()
@@ -1436,14 +1501,38 @@ if "\x00" in root or "\n" in root or "\r" in root or not root.startswith("/"):
     print(f"ERROR: invalid NEXUS_RECORDING_ROOT (must be absolute path): {root!r}", file=sys.stderr)
     sys.exit(1)
 
-os.makedirs(nexus_home, mode=0o700, exist_ok=True)
-payload = json.dumps({"root": root}, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+# Never write a missing directory as the configured setting or create an empty one.
+if not os.path.isdir(root):
+    print(f"skipped_missing:{source}:{root}")
+    sys.exit(0)
 
-fd, tmp_path = tempfile.mkstemp(prefix=".recording-root.json.", dir=nexus_home)
+escaped_root = json.dumps(root, ensure_ascii=False)
+entry = f"root = {escaped_root}\n"
+
+def insert_recording_root(text: str) -> str:
+    if not text:
+        return f"[recording]\n{entry}"
+    lines = text.splitlines(keepends=True)
+    for idx, raw_line in enumerate(lines):
+        if re.match(r"^\s*\[\s*recording\s*\]\s*(?:#.*)?\r?\n?$", raw_line):
+            newline = "" if raw_line.endswith("\n") else "\n"
+            lines[idx] = raw_line + newline + entry
+            return "".join(lines)
+    suffix = ""
+    if not text.endswith("\n"):
+        suffix = "\n\n"
+    elif not text.endswith("\n\n"):
+        suffix = "\n"
+    return f"{text}{suffix}[recording]\n{entry}"
+
+updated_text = insert_recording_root(existing_text)
+os.makedirs(nexus_home, mode=0o700, exist_ok=True)
+
+fd, tmp_path = tempfile.mkstemp(prefix=".nexus.toml.", dir=nexus_home)
 try:
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "wb") as fh:
-        fh.write(payload)
+        fh.write(updated_text.encode("utf-8"))
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp_path, target)
@@ -1457,14 +1546,17 @@ except BaseException:
 print(f"wrote:{source}:{root}")
 PY
 )"; then
-    set_last_failure "recording_root_migration" "failed to migrate ${nexus_home}/recording-root.json"
-    echo "ERROR: failed to migrate ${nexus_home}/recording-root.json" >&2
+    set_last_failure "recording_root_migration" "failed to migrate [recording].root in ${nexus_home}/nexus.toml"
+    echo "ERROR: failed to migrate [recording].root in ${nexus_home}/nexus.toml" >&2
     return 1
   fi
 
   case "${migrate_out}" in
     preserved)
       log_step "recording_root_preserved" 0
+      ;;
+    skipped_missing:*)
+      log_step "recording_root_skipped_missing:${migrate_out#skipped_missing:}" 0
       ;;
     wrote:*)
       log_step "recording_root_migrated:${migrate_out#wrote:}" 0
@@ -1541,7 +1633,7 @@ do_install() {
   (cd "${RELEASE_DIR}/runtime.staging" && sha256sum --check --strict --quiet SHA256SUMS)
   log_step "stage_runtime" 0
 
-  # Migrate recording-root.json BEFORE stopping or modifying any services.
+  # Migrate [recording].root in nexus.toml BEFORE stopping or modifying any services.
   migrate_recording_root_config
 
   # Guard the entire stopped-service window (stop -> backup -> swap -> daemon-reload):
