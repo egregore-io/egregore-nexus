@@ -418,6 +418,10 @@ impl TurnLaneRegistry {
             .and_then(|obj| obj.remove("_provenPreWriteSettlement"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // Reserved strictly for internal TurnAdmission::StandaloneSettlement stream_events rows.
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("standaloneSettlement");
+        }
         let scoped_after_end = data
             .get("scopedAfterEnd")
             .and_then(serde_json::Value::as_bool)
@@ -3496,5 +3500,66 @@ mod step_stamping_tests {
             vec!["final".to_string()],
             "A's successful TurnEnd must materialize as final despite B's earlier standalone interrupted TurnEnd"
         );
+
+        // Verify an ordinary incoming TurnEnd cannot smuggle standaloneSettlement to suppress fold.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: serde_json::json!({ "text": "prompt C", "clientMessageId": "cm_c" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: serde_json::json!({
+                "status": "interrupted",
+                "clientMessageId": "cm_c",
+                "standaloneSettlement": true,
+            }),
+        })
+        .await;
+        let mut turn_rows = store
+            .conn
+            .query(
+                "SELECT status FROM agent_session_turns WHERE session_id = ?1 ORDER BY last_stream_event_id ASC, id ASC",
+                [sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        let mut statuses = Vec::new();
+        while let Some(row) = turn_rows.next().await.unwrap() {
+            statuses.push(row.get::<String>(0).unwrap());
+        }
+        assert_eq!(
+            statuses,
+            vec!["final".to_string(), "interrupted".to_string()],
+            "ordinary TurnEnd must never inherit reserved standaloneSettlement marker"
+        );
+
+        // Verify stored row for B carries standaloneSettlement internally, while catch-up replay
+        // strips it before forwarding on reconnect.
+        let (rows, _) = nexus_store::repos::StreamEvents::new(&store)
+            .since_with_eviction(&sid, 0)
+            .await
+            .unwrap();
+        let mut saw_b_stored = false;
+        let mut saw_c_stored = false;
+        for row in &rows {
+            let raw: serde_json::Value = serde_json::from_str(&row.data).unwrap();
+            let replay = crate::daemon::gateway_stream_socket::decode_agent_catchup_data(row);
+            assert!(
+                replay.get("standaloneSettlement").is_none(),
+                "standaloneSettlement must not leak on catch-up replay: {replay}"
+            );
+            if raw["clientMessageId"] == "cm_b" && row.kind == "turn_end" {
+                assert_eq!(raw["standaloneSettlement"], serde_json::json!(true));
+                saw_b_stored = true;
+            }
+            if raw["clientMessageId"] == "cm_c" && row.kind == "turn_end" {
+                assert!(raw.get("standaloneSettlement").is_none());
+                saw_c_stored = true;
+            }
+        }
+        assert!(saw_b_stored && saw_c_stored);
     }
 }
