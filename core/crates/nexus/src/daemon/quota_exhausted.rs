@@ -1050,6 +1050,50 @@ pub async fn clear_quota_exhausted_if_active(
     true
 }
 
+/// Clear active quota exhaustion and cancel any pending reset timer for every active runtime of
+/// `(agent_id, harness)` (for example after switching or detaching an account binding), then wake
+/// queued delivery.
+pub async fn clear_for_agent_harness(
+    state: &AppState,
+    agent_id: &str,
+    harness: &str,
+    resolution: &str,
+) -> usize {
+    let runtimes = match AgentRuntimes::new(&state.store)
+        .list_for_agent(agent_id, false)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            tracing::warn!(
+                target: "nexus::presence",
+                agent_id = %agent_id,
+                harness = %harness,
+                error = %err,
+                "failed to list runtimes when clearing quota_exhausted after account binding change"
+            );
+            return 0;
+        }
+    };
+    let target_harness = harness.trim().to_ascii_lowercase();
+    let mut cleared = 0usize;
+    for rt in runtimes {
+        if rt.harness.trim().to_ascii_lowercase() != target_harness {
+            continue;
+        }
+        let sid = SessionId(rt.runtime_id);
+        expired_resets()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&sid.0);
+        if clear_quota_exhausted_if_active(state, &sid, resolution).await {
+            wake_session_after_quota_lift(state, &sid);
+            cleared += 1;
+        }
+    }
+    cleared
+}
+
 /// Reconcile durable `quota_exhausted` sessions against persisted reset times (called on daemon
 /// boot and periodic presence reconciliation):
 /// - Prunes persisted quota records for sessions that no longer exist or are no longer in

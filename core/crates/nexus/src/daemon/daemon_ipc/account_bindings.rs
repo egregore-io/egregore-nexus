@@ -199,21 +199,31 @@ pub(super) async fn handle_query(
                 Ok(pk) => pk,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            let bindings = match AccountBindings::new(&state.store)
-                .sync(
-                    &req.agent_id,
-                    &provider_id,
-                    &req.signed_attachments,
-                    &req.resolved_by_harness,
-                    &operator_pub,
-                    nexus_home,
-                    now(),
+            let (bindings, canonical_agent_id, changed_harnesses) =
+                match AccountBindings::new(&state.store)
+                    .sync_returning_changes(
+                        &req.agent_id,
+                        &provider_id,
+                        &req.signed_attachments,
+                        &req.resolved_by_harness,
+                        &operator_pub,
+                        nexus_home,
+                        now(),
+                    )
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(error) => return store_failure(request_id, error.to_contract_error()),
+                };
+            for harness in changed_harnesses {
+                crate::daemon::quota_exhausted::clear_for_agent_harness(
+                    state,
+                    &canonical_agent_id,
+                    &harness,
+                    "account_binding_changed",
                 )
-                .await
-            {
-                Ok(bindings) => bindings,
-                Err(error) => return store_failure(request_id, error.to_contract_error()),
-            };
+                .await;
+            }
             DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
         }
         "account_binding.set_account_status" | "local.accountBinding.setAccountStatus" => {
@@ -410,13 +420,22 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let cleared = match AccountBindings::new(&state.store)
-                .clear_provider(&req.provider_id)
+            let (cleared, affected) = match AccountBindings::new(&state.store)
+                .clear_provider_returning_affected(&req.provider_id)
                 .await
             {
-                Ok(n) => n,
+                Ok(out) => out,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+            for (agent_id, harness) in affected {
+                crate::daemon::quota_exhausted::clear_for_agent_harness(
+                    state,
+                    &agent_id,
+                    &harness,
+                    "account_binding_cleared",
+                )
+                .await;
+            }
             DaemonIpcResponse::success(request_id, json!({ "clearedCount": cleared }))
         }
         "account_binding.get" | "local.accountBinding.get" => {
