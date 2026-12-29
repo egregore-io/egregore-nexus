@@ -2368,14 +2368,25 @@ fn multiple_episodes_settle_in_transcript_order() {
 
 #[test]
 fn hook_command_writes_receive_time_as_a_json_number_or_null() {
-    let command = hook_command(std::path::Path::new("/bridge"), "PreCompact");
-    let script = command.split_once(" sh -lc ").unwrap().1.replace("'\\''", "'");
-    assert!(script.contains(
-        r#"flock 9; at=$(date +%s%3N 2>/dev/null); case "$at" in ''|*[!0-9]*) at=null;; esac"#
-    ));
-    assert!(script.contains(
-        r#"printf '{"event":"%s","at":%s,"payload":' "$NEXUS_CLAUDE_HOOK_EVENT" "$at""#
-    ));
+    use std::process::{Command, Stdio};
+
+    let dir = tempdir();
+    let paths = ClaudeNativeBridgePaths::new(dir.path(), &SessionId("s_hooks".into()));
+    let payload = json!({"session_id": NATIVE_SESSION, "trigger": "manual"});
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg(hook_command(&paths.bridge_dir, "PreCompact"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    let record: Value = serde_json::from_slice(&std::fs::read(paths.hook_log_path).unwrap()).unwrap();
+    assert_eq!(record["event"], "PreCompact");
+    assert_eq!(record["payload"], payload);
+    let at = record.get("at").expect("hook receipt timestamp field");
+    assert!(at.is_u64() || at.is_null(), "invalid receipt time: {at}");
 }
 
 #[test]
@@ -2927,19 +2938,16 @@ async fn summary_arriving_during_boundary_grace_persists_until_grace_emits_ended
 
     // Confirm compaction took effect via SessionStart(source="compact"), then emit a prompt hook
     // to enter the boundary-flush grace window (still active, no last_ended yet).
-    std::fs::write(
-        &fixture.hooks,
-        format!(
-            "{}\n{}\n",
-            json!({
-                "event": "SessionStart",
-                "at": CUTOFF + 100,
-                "payload": {"session_id": NATIVE_SESSION, "source": "compact"},
-            }),
-            prompt_hook(Some(CUTOFF + 200)),
-        ),
-    )
-    .unwrap();
+    let hook_log = &fixture.paths.hook_log_path;
+    append_record(
+        hook_log,
+        &json!({
+            "event": "SessionStart",
+            "at": CUTOFF + 100,
+            "payload": {"session_id": NATIVE_SESSION, "source": "compact"},
+        }),
+    );
+    append_record(hook_log, &prompt_hook(Some(CUTOFF + 200)));
     let grace_summary = "Summary persisted while awaiting boundary flush.";
     append_record(
         &fixture.transcript,
