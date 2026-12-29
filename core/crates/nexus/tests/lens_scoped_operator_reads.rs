@@ -409,7 +409,7 @@ for line in sys.stdin:
         &token,
         Some(local_operator_caller()),
         "local.operator.proof.register",
-        json!({ "publicKey": pub_b64 }),
+        json!({ "pubkey": pub_b64 }),
     )
     .await;
     assert!(reg.error.is_none(), "register operator proof key: {reg:?}");

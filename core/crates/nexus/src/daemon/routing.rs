@@ -201,7 +201,7 @@ where
         meta_patch.insert("displayName".into(), v);
     }
     if let Some(v) = avatar_patch {
-        meta_patch.insert(nexus_store::repos::AGENT_AVATAR_METADATA_KEY.into(), v);
+        meta_patch.insert(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY.into(), v);
     }
     let updated_meta = if !meta_patch.is_empty() {
         meta_repo
@@ -245,7 +245,7 @@ where
         "ownerId": owner.agent_id,
         "name": active_name,
         "displayName": updated_meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
-        "avatar": updated_meta.metadata.get(nexus_store::repos::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
+        "avatar": updated_meta.metadata.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
         "email": updated_row.as_ref().and_then(|row| row.email.clone()),
         "shareEmailWithPeers": updated_row.as_ref().is_some_and(|row| row.share_email_with_peers),
         "revision": updated_meta.revision,
@@ -3172,7 +3172,7 @@ async fn route_request_inner(
                 "ownerId": owner.agent_id,
                 "name": owner.name,
                 "displayName": meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
-                "avatar": meta.metadata.get(nexus_store::repos::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
+                "avatar": meta.metadata.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
                 "email": profile.as_ref().and_then(|row| row.email.clone()),
                 "shareEmailWithPeers": profile.as_ref().is_some_and(|row| row.share_email_with_peers),
                 "revision": meta.revision,
