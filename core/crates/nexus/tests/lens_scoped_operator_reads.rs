@@ -475,8 +475,8 @@ for line in sys.stdin:
     assert!(replay_resp.error.is_none(), "replay failed: {replay_resp:?}");
     assert_eq!(replay_resp.result.unwrap()["result"]["email"], json!("op@example.com"));
 
-    // 3c. Omit displayName, avatar, email preserves all three.
-    let omit_params = json!({ "shareEmailWithPeers": false });
+    // 3c. Omit displayName, avatar, email preserves all three AND advances revision for shareEmailWithPeers.
+    let omit_params = json!({ "shareEmailWithPeers": false, "expectedRevision": next_rev });
     let omit_resp = send_ipc_query(
         &sock,
         &token,
@@ -490,6 +490,77 @@ for line in sys.stdin:
     assert_eq!(omit_res["result"]["displayName"], json!("Owner Display"));
     assert_eq!(omit_res["result"]["avatar"]["kind"], json!("identicon"));
     assert_eq!(omit_res["result"]["email"], json!("op@example.com"));
+    let rev_after_share = omit_res["result"]["revision"]
+        .as_i64()
+        .expect("revision after share change");
+    assert!(
+        rev_after_share > next_rev,
+        "shareEmailWithPeers change must advance revision (before={next_rev}, after={rev_after_share})"
+    );
+
+    // 3c-bis. Stale expectedRevision after shareEmailWithPeers MUST fail with CONFLICT (competing writer).
+    let stale_after_share = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(
+            &key,
+            &att,
+            boot_id,
+            "op-prof-stale-share",
+            "owner.profile.update",
+            &json!({ "email": "loser@example.com", "expectedRevision": next_rev }),
+        ),
+    )
+    .await;
+    assert_eq!(
+        stale_after_share.error.as_ref().map(|e| e.code),
+        Some(codes::CONFLICT),
+        "stale expectedRevision after share change must fail with CONFLICT: {stale_after_share:?}"
+    );
+
+    // 3c-ter. Concurrent competing writers with the same expectedRevision: exactly 1 succeeds, 1 conflicts.
+    let (w1, w2) = tokio::join!(
+        send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(
+                &key,
+                &att,
+                boot_id,
+                "op-prof-race-1",
+                "owner.profile.update",
+                &json!({ "email": "race1@example.com", "expectedRevision": rev_after_share }),
+            ),
+        ),
+        send_ipc_query(
+            &sock,
+            &token,
+            Some(local_operator_caller()),
+            "live.command",
+            sign_live_command(
+                &key,
+                &att,
+                boot_id,
+                "op-prof-race-2",
+                "owner.profile.update",
+                &json!({ "email": "race2@example.com", "expectedRevision": rev_after_share }),
+            ),
+        ),
+    );
+    let ok_count = usize::from(w1.error.is_none()) + usize::from(w2.error.is_none());
+    let conflict_count = usize::from(w1.error.as_ref().map(|e| e.code) == Some(codes::CONFLICT))
+        + usize::from(w2.error.as_ref().map(|e| e.code) == Some(codes::CONFLICT));
+    assert_eq!((ok_count, conflict_count), (1, 1), "w1={w1:?} w2={w2:?}");
+    let rev_after_race = w1
+        .result
+        .or(w2.result)
+        .unwrap()["result"]["revision"]
+        .as_i64()
+        .expect("revision after race");
 
     // 3d. Mismatched proof/target MUST be rejected.
     let mut tampered = sign_live_command(
@@ -515,12 +586,12 @@ for line in sys.stdin:
         "tampered params must be refused: {tampered_resp:?}"
     );
 
-    // 3e. Explicit null clears displayName, avatar, and email.
+    // 3e. Explicit null clears displayName, avatar, and email using the latest revision.
     let clear_params = json!({
         "displayName": null,
         "avatar": null,
         "email": null,
-        "expectedRevision": next_rev,
+        "expectedRevision": rev_after_race,
     });
     let clear_resp = send_ipc_query(
         &sock,

@@ -140,29 +140,7 @@ async fn apply_owner_profile_update<F>(
 where
     F: FnOnce(&str) -> Result<String, NexusError>,
 {
-    let agents = Agents::new(store);
-    let owner = agents
-        .find_human_owner()
-        .await?
-        .ok_or_else(|| NexusError::NotFound("owner identity not found".into()))?;
-    let profile_repo = nexus_store::repos::OwnerProfile::new(store);
-    let existing = profile_repo.get(&owner.agent_id).await?;
-    let meta_repo = nexus_store::repos::Metadata::new(store);
-    let existing_meta = meta_repo
-        .get(
-            &owner.project,
-            nexus_store::repos::MetadataEntity::Agent,
-            &owner.agent_id,
-        )
-        .await?;
-    if let Some(expected) = req.expected_revision {
-        if existing_meta.revision != expected {
-            return Err(NexusError::Conflict(format!(
-                "owner profile revision mismatch: expected {expected}, current {}",
-                existing_meta.revision
-            )));
-        }
-    }
+    // Pre-validate field formats before starting the atomic write transaction.
     let next_name = match req.name.as_deref() {
         Some(raw) => Some(nexus_store::repos::normalize_owner_display_name(raw)?),
         None => None,
@@ -181,75 +159,191 @@ where
             }
         }
     };
-    let avatar_patch = match req.avatar {
-        None => None,
-        Some(None) => Some(Value::Null),
-        Some(Some(val)) => Some(val),
-    };
     let email_provided = req.email.is_some();
-    let next_email = match req.email {
-        None => existing.as_ref().and_then(|row| row.email.clone()),
-        Some(None) => None,
-        Some(Some(raw)) => nexus_store::repos::normalize_owner_email(Some(&raw))?,
+    let parsed_email = match req.email {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => Some(nexus_store::repos::normalize_owner_email(Some(&raw))?),
     };
-    let next_share = req
-        .share_email_with_peers
-        .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.share_email_with_peers));
 
-    let mut meta_patch = serde_json::Map::new();
-    if let Some(v) = display_name_patch {
-        meta_patch.insert("displayName".into(), v);
-    }
-    if let Some(v) = avatar_patch {
-        meta_patch.insert(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY.into(), v);
-    }
-    let updated_meta = if !meta_patch.is_empty() {
-        meta_repo
-            .merge_patch(
-                &owner.project,
-                nexus_store::repos::MetadataEntity::Agent,
-                &owner.agent_id,
-                &Value::Object(meta_patch),
-                req.expected_revision,
+    // Perform owner lookup, revision check, metadata merge, rename, owner_profile upsert, and
+    // revision advance inside ONE atomic identity write transaction. `WriteTxn` auto-rolls back
+    // on drop if any step (including `write_name`) fails before `commit()`.
+    let txn = store.begin_identity_write_txn("owner_profile_update").await?;
+
+    let (owner_id, prev_name, cur_meta_json, cur_rev) = {
+        let mut rows = txn
+            .query(
+                "SELECT agent_id, name, metadata_json, metadata_revision \
+                 FROM agents \
+                 WHERE agent_id LIKE 'h_%' AND role = 'owner' AND disabled_at IS NULL \
+                 ORDER BY created_at ASC, agent_id ASC LIMIT 1",
+                (),
             )
-            .await?
-    } else {
-        existing_meta
+            .await
+            .map_err(nexus_store::error::store_err)?;
+        let Some(row) = rows.next().await.map_err(nexus_store::error::store_err)? else {
+            return Err(NexusError::NotFound("owner identity not found".into()));
+        };
+        let agent_id: String = row.get(0).map_err(nexus_store::error::store_err)?;
+        let name: Option<String> = row.get(1).map_err(nexus_store::error::store_err)?;
+        let meta_json: Option<String> = row.get(2).map_err(nexus_store::error::store_err)?;
+        let rev: Option<i64> = row.get(3).map_err(nexus_store::error::store_err)?;
+        (agent_id, name, meta_json, rev.unwrap_or(0))
     };
 
-    let mut active_name = owner.name.clone().unwrap_or_default();
-    let mut renamed = false;
-    if let Some(target_name) = next_name {
-        if owner.name.as_deref() != Some(target_name.as_str()) {
-            agents.rename(&owner.agent_id, &target_name).await?;
-            if let Err(err) = write_name(&target_name) {
-                if let Some(prev) = owner.name.as_deref() {
-                    let _ = agents.rename(&owner.agent_id, prev).await;
-                }
-                return Err(err);
-            }
-            active_name = target_name;
-            renamed = true;
+    if let Some(expected) = req.expected_revision {
+        if cur_rev != expected {
+            return Err(NexusError::Conflict(format!(
+                "owner profile revision mismatch: expected {expected}, current {cur_rev}"
+            )));
         }
     }
-    let updated_row = if email_provided || req.share_email_with_peers.is_some() {
-        Some(
-            profile_repo
-                .upsert(&owner.agent_id, next_email.as_deref(), next_share, now_ms)
-                .await?,
-        )
-    } else {
-        existing
+
+    let existing_profile = {
+        let mut rows = txn
+            .query(
+                "SELECT email, share_email_with_peers, updated_at_ms \
+                 FROM owner_profile WHERE owner_id = ?1 LIMIT 1",
+                libsql::params![owner_id.clone()],
+            )
+            .await
+            .map_err(nexus_store::error::store_err)?;
+        match rows.next().await.map_err(nexus_store::error::store_err)? {
+            Some(row) => Some((
+                row.get::<Option<String>>(0)
+                    .map_err(nexus_store::error::store_err)?,
+                row.get::<i64>(1).map_err(nexus_store::error::store_err)? != 0,
+                row.get::<i64>(2).map_err(nexus_store::error::store_err)?,
+            )),
+            None => None,
+        }
     };
+    let prev_email = existing_profile.as_ref().and_then(|(e, _, _)| e.clone());
+    let prev_share = existing_profile.as_ref().is_some_and(|(_, s, _)| *s);
+    let prev_updated_at = existing_profile.as_ref().map(|(_, _, t)| *t);
+
+    let next_email = match parsed_email {
+        None => prev_email.clone(),
+        Some(val) => val,
+    };
+    let next_share = req.share_email_with_peers.unwrap_or(prev_share);
+    let email_changed = next_email != prev_email;
+    let share_changed = next_share != prev_share;
+
+    let mut meta_val: Value = cur_meta_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| json!({}));
+    if !meta_val.is_object() {
+        meta_val = json!({});
+    }
+    let prev_meta_val = meta_val.clone();
+    if let Some(obj) = meta_val.as_object_mut() {
+        if let Some(v) = display_name_patch {
+            if v.is_null() {
+                obj.remove("displayName");
+            } else {
+                obj.insert("displayName".into(), v);
+            }
+        }
+        if let Some(v) = req.avatar {
+            match v {
+                None => {
+                    obj.remove(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY);
+                }
+                Some(av) => {
+                    obj.insert(
+                        nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY.into(),
+                        av,
+                    );
+                }
+            }
+        }
+    }
+    nexus_store::repos::metadata::normalize_and_validate_agent_avatar(&mut meta_val)?;
+    let meta_changed = meta_val != prev_meta_val;
+
+    let (active_name, renamed) = match next_name {
+        Some(target_name) if prev_name.as_deref() != Some(target_name.as_str()) => {
+            (target_name, true)
+        }
+        _ => (prev_name.clone().unwrap_or_default(), false),
+    };
+
+    let any_changed = renamed || meta_changed || email_changed || share_changed;
+    let next_rev = if any_changed { cur_rev + 1 } else { cur_rev };
+
+    if any_changed {
+        let next_meta_json = serde_json::to_string(&meta_val)
+            .map_err(|err| NexusError::Invalid(format!("serialize owner metadata: {err}")))?;
+        let updated = txn
+            .execute(
+                "UPDATE agents \
+                 SET name = ?1, metadata_json = ?2, metadata_revision = ?3 \
+                 WHERE agent_id = ?4 AND metadata_revision = ?5",
+                libsql::params![
+                    active_name.clone(),
+                    next_meta_json,
+                    next_rev,
+                    owner_id.clone(),
+                    cur_rev
+                ],
+            )
+            .await
+            .map_err(nexus_store::error::store_err)?;
+        if updated == 0 {
+            return Err(NexusError::Conflict(format!(
+                "owner profile revision conflict on {owner_id} (expected {cur_rev})"
+            )));
+        }
+    }
+
+    let (out_email, out_share, out_updated_at) = if email_provided || share_changed {
+        let share_flag = if next_share { 1i64 } else { 0i64 };
+        txn.execute(
+            "INSERT INTO owner_profile (owner_id, email, share_email_with_peers, updated_at_ms) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(owner_id) DO UPDATE SET \
+               email = excluded.email, \
+               share_email_with_peers = excluded.share_email_with_peers, \
+               updated_at_ms = excluded.updated_at_ms",
+            libsql::params![owner_id.clone(), next_email.as_deref(), share_flag, now_ms],
+        )
+        .await
+        .map_err(nexus_store::error::store_err)?;
+        (next_email, next_share, Some(now_ms))
+    } else {
+        (prev_email, prev_share, prev_updated_at)
+    };
+
+    // Sync the host operator display-name file BEFORE committing so a failure rolls back ALL
+    // database writes (`agents.name`, `metadata_json`, `metadata_revision`, and `owner_profile`).
+    let wrote_name = if renamed {
+        write_name(&active_name)?;
+        true
+    } else {
+        false
+    };
+
+    if let Err(err) = txn.commit().await {
+        if wrote_name {
+            if let Some(prev) = prev_name.as_deref() {
+                let _ = write_name(prev);
+            }
+        }
+        return Err(err);
+    }
+
     Ok(json!({
-        "ownerId": owner.agent_id,
+        "ownerId": owner_id,
         "name": active_name,
-        "displayName": updated_meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
-        "avatar": updated_meta.metadata.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
-        "email": updated_row.as_ref().and_then(|row| row.email.clone()),
-        "shareEmailWithPeers": updated_row.as_ref().is_some_and(|row| row.share_email_with_peers),
-        "revision": updated_meta.revision,
-        "updatedAtMs": updated_row.as_ref().map(|row| row.updated_at_ms),
+        "displayName": meta_val.get("displayName").cloned().unwrap_or(Value::Null),
+        "avatar": meta_val.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
+        "email": out_email,
+        "shareEmailWithPeers": out_share,
+        "revision": next_rev,
+        "updatedAtMs": out_updated_at,
         "renamed": renamed,
     }))
 }
@@ -5857,6 +5951,49 @@ mod pre_write_settlement_tests {
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(stored.email, None);
+        assert_eq!(stored.share_email_with_peers, true);
+
+        let rev_before_fail = after_clear["revision"].as_i64().unwrap();
+        let fail_params: OwnerProfileUpdateParams = serde_json::from_value(json!({
+            "name": "Should Roll Back",
+            "displayName": "Rolled Back Display",
+            "avatar": { "kind": "identicon", "seed": "rb-seed" },
+            "email": "rolledback@example.com",
+            "shareEmailWithPeers": false,
+            "expectedRevision": rev_before_fail,
+        }))
+        .unwrap();
+        let err = apply_owner_profile_update(&store, fail_params, 400, |_| {
+            Err(NexusError::Io("simulated write_name failure".into()))
+        })
+        .await
+        .expect_err("write_name failure must roll back entire profile update");
+        assert!(err.to_string().contains("simulated write_name failure"));
+
+        // Verify ZERO partial writes across agents.name, metadata_json, metadata_revision, and owner_profile.
+        let mut rows = store
+            .identity_conn()
+            .query(
+                "SELECT name, metadata_json, metadata_revision FROM agents WHERE agent_id = 'h_op1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "Renamed Owner");
+        assert_eq!(row.get::<i64>(2).unwrap(), rev_before_fail);
+        let meta: Value =
+            serde_json::from_str(&row.get::<String>(1).unwrap()).unwrap();
+        assert!(meta.get("displayName").is_none());
+        assert!(meta.get("avatar").is_none());
+        let after_fail_profile = nexus_store::repos::OwnerProfile::new(&store)
+            .get("h_op1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_fail_profile.email, None);
+        assert_eq!(after_fail_profile.share_email_with_peers, true);
         assert_eq!(stored.email, None);
     }
 
