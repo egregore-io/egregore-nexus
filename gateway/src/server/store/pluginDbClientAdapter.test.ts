@@ -1088,7 +1088,9 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
           acpDelayEntered();
           await acpGate;
           return {
-            authorize: async () => ({ ok: false as const, status: 403, message: "unused" }),
+            authorize: async () => {
+              throw new Error("unused");
+            },
             open: async () => {
               throw new Error("unused");
             },
