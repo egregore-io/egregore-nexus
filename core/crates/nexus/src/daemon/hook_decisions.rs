@@ -391,6 +391,11 @@ pub enum OpenedHookWaiter {
     },
 }
 
+enum OpenSyncHookError {
+    Bypass(String),
+    Port(HookPortError),
+}
+
 struct ActivePending {
     item: PendingAcpRequestItem,
     responder: OneShotPermissionResponder,
@@ -1927,6 +1932,33 @@ impl HookDecisionBroker {
         payload: &Value,
         deadline_ms: Option<u64>,
     ) -> Result<OpenedHookWaiter, HookPortError> {
+        self.open_synchronous_hook_request_inner(
+            translator,
+            event,
+            agent_id,
+            session_id,
+            runtime_id,
+            payload,
+            deadline_ms,
+        )
+        .await
+        .map_err(|err| match err {
+            OpenSyncHookError::Bypass(reason) => HookPortError::RecordAppendFailed(reason),
+            OpenSyncHookError::Port(port_err) => port_err,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_synchronous_hook_request_inner(
+        &self,
+        translator: &dyn SynchronousHookTranslator,
+        event: &str,
+        agent_id: &str,
+        session_id: &str,
+        runtime_id: &str,
+        payload: &Value,
+        deadline_ms: Option<u64>,
+    ) -> Result<OpenedHookWaiter, OpenSyncHookError> {
         let created_at_ms = now_ms();
         let effective_deadline_ms =
             deadline_ms.map(|ms| ms.clamp(1, MAX_SYNCHRONOUS_HOOK_DEADLINE_MS));
@@ -1941,7 +1973,13 @@ impl HookDecisionBroker {
                 created_at_ms,
                 effective_deadline_ms,
             )
-            .map_err(HookPortError::RecordAppendFailed)?;
+            .map_err(|raw| {
+                if raw.starts_with("bypassing ") {
+                    OpenSyncHookError::Bypass(raw)
+                } else {
+                    OpenSyncHookError::Port(HookPortError::RecordAppendFailed(raw))
+                }
+            })?;
 
         let (method, hook_record, perm_record, acp_params, is_elicitation) = match translated {
             TranslatedHookRequest::Permission {
@@ -1968,7 +2006,7 @@ impl HookDecisionBroker {
             ),
         };
 
-        validate_acp_request(&request_id, method, &acp_params)?;
+        validate_acp_request(&request_id, method, &acp_params).map_err(OpenSyncHookError::Port)?;
 
         let item = PendingAcpRequestItem {
             request_id: request_id.clone(),
@@ -1998,7 +2036,7 @@ impl HookDecisionBroker {
                     outcome_kind: "selected".to_string(),
                     selected_option_id: Some(option_id.clone()),
                     cancel_reason: None,
-                    state: DecisionLifecycleState::ResponseWrittenLocally,
+                    state: DecisionLifecycleState::WriteAuthorized,
                     recorded_at_ms: settled_at_ms,
                     native_evidence: None,
                     reason: None,
@@ -2074,15 +2112,18 @@ impl HookDecisionBroker {
                     for ev in expired {
                         self.publish_settled(ev);
                     }
-                    return Err(HookPortError::DecisionUnavailable(
+                    return Err(OpenSyncHookError::Port(HookPortError::DecisionUnavailable(
                         "max open pending decisions reached".into(),
-                    ));
+                    )));
                 }
             }
 
-            self.append_hook_record_under_io_lock(&io_guard, &hook_record)?;
+            self.append_hook_record_under_io_lock(&io_guard, &hook_record)
+                .map_err(OpenSyncHookError::Port)?;
             append_jsonl_synced_locked(&self.pending_path, &opened_entry, MAX_LINE_BYTES)
-                .map_err(|e| HookPortError::RecordAppendFailed(e.to_string()))?;
+                .map_err(|e| {
+                    OpenSyncHookError::Port(HookPortError::RecordAppendFailed(e.to_string()))
+                })?;
 
             {
                 let mut guard = self.state.lock().unwrap();
@@ -5441,7 +5482,7 @@ where
             let deadline = deadline_ms.map(Duration::from_millis);
 
             let opened = match broker
-                .open_synchronous_hook_request(
+                .open_synchronous_hook_request_inner(
                     translator.as_ref(),
                     event,
                     agent_id,
@@ -5453,29 +5494,36 @@ where
                 .await
             {
                 Ok(opened) => opened,
-                Err(err) => {
+                Err(OpenSyncHookError::Bypass(reason)) => {
+                    tracing::debug!(
+                        harness = %harness,
+                        event = %event,
+                        agent_id = %agent_id,
+                        session_id = %session_id,
+                        runtime_id = %runtime_id,
+                        reason = %reason,
+                        "synchronous hook request bypassed"
+                    );
+                    write_line_bounded(
+                        &mut write_half,
+                        &json!({ "fallback": true, "bypassed": true, "reason": reason }),
+                        &shutdown,
+                        config.write_timeout,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                Err(OpenSyncHookError::Port(err)) => {
                     let msg = err.to_string();
-                    if msg.starts_with("bypassing ") {
-                        tracing::debug!(
-                            harness = %harness,
-                            event = %event,
-                            agent_id = %agent_id,
-                            session_id = %session_id,
-                            runtime_id = %runtime_id,
-                            reason = %msg,
-                            "synchronous hook request bypassed"
-                        );
-                    } else {
-                        tracing::warn!(
-                            harness = %harness,
-                            event = %event,
-                            agent_id = %agent_id,
-                            session_id = %session_id,
-                            runtime_id = %runtime_id,
-                            error = %msg,
-                            "synchronous hook request fell back"
-                        );
-                    }
+                    tracing::warn!(
+                        harness = %harness,
+                        event = %event,
+                        agent_id = %agent_id,
+                        session_id = %session_id,
+                        runtime_id = %runtime_id,
+                        error = %msg,
+                        "synchronous hook request fell back"
+                    );
                     write_line_bounded(
                         &mut write_half,
                         &json!({ "fallback": true, "error": msg }),

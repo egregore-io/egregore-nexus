@@ -556,12 +556,114 @@ async fn pretool_hook_answers_2000_and_3000_char_commands_and_logs_failures_body
     );
     let audits = broker.read_audit_records().expect("read audit records");
     assert!(
-        audits
-            .iter()
-            .any(|a| a.tool_call_id == "agy-pretool-call_2000"
-                && a.answered_by == "policy:auto-approve"),
-        "hook auto-approve must be recorded in decision_audit.jsonl: {audits:?}"
+        audits.iter().any(|a| {
+            a.tool_call_id == "agy-pretool-call_2000"
+                && a.answered_by == "policy:auto-approve"
+                && a.state == nexus_harness_core::DecisionLifecycleState::WriteAuthorized
+        }),
+        "hook auto-approve must record WriteAuthorized (not ResponseWrittenLocally) in decision_audit.jsonl: {audits:?}"
     );
+
+    // 1b. Routine safe in-workspace read_file and interactive ask_user_question bypasses stay quiet.
+    let safe_read = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "toolCall": {
+            "id": "call_safe_read",
+            "name": "read_file",
+            "args": { "Path": cwd.join("sample.txt") }
+        }
+    });
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = safe_read.to_string().into_bytes();
+    let bypass_read_out = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    })
+    .await
+    .unwrap();
+    assert!(bypass_read_out.status.success());
+    assert!(bypass_read_out.stdout.is_empty());
+
+    let interactive_bypass = json!({
+        "hookEventName": "PreToolUse",
+        "cwd": cwd,
+        "workspacePaths": [cwd],
+        "toolCall": {
+            "id": "call_ask_bypass",
+            "name": "ask_user_question",
+            "args": {}
+        }
+    });
+    let sc = paths.hook_script_path.clone();
+    let sid = session.0.clone();
+    let p_bytes = interactive_bypass.to_string().into_bytes();
+    let bypass_ask_out = tokio::task::spawn_blocking(move || {
+        run_hook_pretool_raw(&sc, name, &sid, agent_id, &p_bytes)
+    })
+    .await
+    .unwrap();
+    assert!(bypass_ask_out.status.success());
+    assert!(bypass_ask_out.stdout.is_empty());
+    assert!(
+        !err_log.exists(),
+        "routine translator bypasses must never write pretool_hook_errors.log"
+    );
+
+    // 1c. Raw client disconnect before reading reply must never claim ResponseWrittenLocally.
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt as _;
+        let sock_path = ep_json["socketPath"].as_str().unwrap();
+        let mut stream = tokio::net::UnixStream::connect(sock_path).await.unwrap();
+        let frame = json!({
+            "token": secret_token,
+            "op": "hook_request",
+            "harness": "agy",
+            "event": "PreToolUse",
+            "agentId": agent_id,
+            "sessionId": session.0,
+            "runtimeId": session.0,
+            "payload": {
+                "hookEventName": "PreToolUse",
+                "cwd": cwd,
+                "workspacePaths": [cwd],
+                "toolCall": {
+                    "id": "call_disconnect_audit",
+                    "name": "run_command",
+                    "args": { "CommandLine": "echo hi" }
+                }
+            }
+        });
+        let mut wire = serde_json::to_vec(&frame).unwrap();
+        wire.push(b'\n');
+        stream.write_all(&wire).await.unwrap();
+        stream.flush().await.unwrap();
+        drop(stream);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let audit = loop {
+            let found = broker
+                .read_audit_records()
+                .expect("read audit records")
+                .into_iter()
+                .find(|a| a.tool_call_id == "agy-pretool-call_disconnect_audit");
+            if let Some(rec) = found {
+                break rec;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected audit record for disconnected auto-approved hook request"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(
+            audit.state,
+            nexus_harness_core::DecisionLifecycleState::WriteAuthorized,
+            "disconnected client must never record ResponseWrittenLocally"
+        );
+    }
 
     // 2. 3000-character CommandLine in ApprovalMode::Ask reaches broker as a string (not _truncated).
     *approval_mode.lock().unwrap() = ApprovalMode::Ask;

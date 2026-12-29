@@ -2939,6 +2939,8 @@ def _main():
         sys.stdout.write(json.dumps(hook_out, separators=(",", ":")) + "\n")
         sys.stdout.flush()
     else:
+        if resp.get("bypassed") is True:
+            return
         err_code = resp.get("error") or resp.get("reason")
         if isinstance(err_code, str) and err_code.startswith("bypassing "):
             return
