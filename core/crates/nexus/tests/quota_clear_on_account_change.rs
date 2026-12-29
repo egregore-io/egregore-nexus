@@ -180,7 +180,11 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         }),
     )
     .await;
-    assert!(resp.error.is_none(), "initial sync failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "initial sync failed: {:?}",
+        resp.error
+    );
 
     // Mark session quota_exhausted with a future reset timer.
     quota_exhausted::report_quota_exhausted(
@@ -218,7 +222,11 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         }),
     )
     .await;
-    assert!(resp_same.error.is_none(), "same-account sync failed: {:?}", resp_same.error);
+    assert!(
+        resp_same.error.is_none(),
+        "same-account sync failed: {:?}",
+        resp_same.error
+    );
     assert!(quota_exhausted::active_for_session(&sid).is_some());
     assert!(quota_exhausted::has_reset_timer(&sid));
 
@@ -240,10 +248,17 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         }),
     )
     .await;
-    assert!(resp_switch.error.is_none(), "switch sync failed: {:?}", resp_switch.error);
+    assert!(
+        resp_switch.error.is_none(),
+        "switch sync failed: {:?}",
+        resp_switch.error
+    );
     assert!(quota_exhausted::active_for_session(&sid).is_none());
     assert!(!quota_exhausted::has_reset_timer(&sid));
-    let persisted = DaemonState::new(&store).list_quota_exhausted().await.unwrap();
+    let persisted = DaemonState::new(&store)
+        .list_quota_exhausted()
+        .await
+        .unwrap();
     assert!(persisted.iter().all(|r| r.session_id != sid.0));
 
     // Re-arm quota_exhausted and verify detach (empty attachments) with padded agentId lifts
@@ -279,10 +294,17 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         }),
     )
     .await;
-    assert!(resp_detach.error.is_none(), "detach sync failed: {:?}", resp_detach.error);
+    assert!(
+        resp_detach.error.is_none(),
+        "detach sync failed: {:?}",
+        resp_detach.error
+    );
     assert!(quota_exhausted::active_for_session(&sid).is_none());
     assert!(!quota_exhausted::has_reset_timer(&sid));
-    let persisted = DaemonState::new(&store).list_quota_exhausted().await.unwrap();
+    let persisted = DaemonState::new(&store)
+        .list_quota_exhausted()
+        .await
+        .unwrap();
     assert!(persisted.iter().all(|r| r.session_id != sid.0));
 
     // Re-attach acc_two, re-arm quota_exhausted, and verify clear_provider with padded
@@ -300,7 +322,11 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         }),
     )
     .await;
-    assert!(resp_reattach.error.is_none(), "reattach sync failed: {:?}", resp_reattach.error);
+    assert!(
+        resp_reattach.error.is_none(),
+        "reattach sync failed: {:?}",
+        resp_reattach.error
+    );
     quota_exhausted::report_quota_exhausted(
         &state,
         quota_exhausted::QuotaExhaustedInfo {
@@ -328,10 +354,17 @@ async fn account_binding_switch_detach_and_clear_provider_lift_quota_exhausted()
         json!({ "providerId": " accounts " }),
     )
     .await;
-    assert!(resp_clear.error.is_none(), "clear_provider failed: {:?}", resp_clear.error);
+    assert!(
+        resp_clear.error.is_none(),
+        "clear_provider failed: {:?}",
+        resp_clear.error
+    );
     assert!(quota_exhausted::active_for_session(&sid).is_none());
     assert!(!quota_exhausted::has_reset_timer(&sid));
-    let persisted = DaemonState::new(&store).list_quota_exhausted().await.unwrap();
+    let persisted = DaemonState::new(&store)
+        .list_quota_exhausted()
+        .await
+        .unwrap();
     assert!(persisted.iter().all(|r| r.session_id != sid.0));
 }
 
@@ -370,7 +403,11 @@ async fn sync_response_read_failure_rolls_back_so_retry_clears_quota() {
         }),
     )
     .await;
-    assert!(resp1.error.is_none(), "initial sync failed: {:?}", resp1.error);
+    assert!(
+        resp1.error.is_none(),
+        "initial sync failed: {:?}",
+        resp1.error
+    );
 
     quota_exhausted::report_quota_exhausted(
         &state,
@@ -451,7 +488,11 @@ async fn sync_response_read_failure_rolls_back_so_retry_clears_quota() {
         }),
     )
     .await;
-    assert!(resp_retry.error.is_none(), "retry sync failed: {:?}", resp_retry.error);
+    assert!(
+        resp_retry.error.is_none(),
+        "retry sync failed: {:?}",
+        resp_retry.error
+    );
     let updated = nexus_store::repos::AccountBindings::new(&store)
         .get(agent_id, None)
         .await
@@ -460,6 +501,9 @@ async fn sync_response_read_failure_rolls_back_so_retry_clears_quota() {
     assert_eq!(updated[0].account_id, "acc_two");
     assert!(quota_exhausted::active_for_session(&sid).is_none());
     assert!(!quota_exhausted::has_reset_timer(&sid));
-    let persisted = DaemonState::new(&store).list_quota_exhausted().await.unwrap();
+    let persisted = DaemonState::new(&store)
+        .list_quota_exhausted()
+        .await
+        .unwrap();
     assert!(persisted.iter().all(|r| r.session_id != sid.0));
 }
