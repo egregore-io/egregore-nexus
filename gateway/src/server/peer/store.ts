@@ -1268,6 +1268,7 @@ export async function setPeerLinkMetadata(
     remoteNexusVersion?: string;
     wireNodeName?: string;
     approvalState?: PeerLinkApprovalState;
+    mode?: PeerLinkMode;
     expectedGeneration?: number;
     now?: number;
   },
@@ -1295,6 +1296,10 @@ export async function setPeerLinkMetadata(
   if (input.approvalState !== undefined) {
     sets.push("approval_state = ?");
     args.push(input.approvalState);
+  }
+  if (input.mode !== undefined) {
+    sets.push("mode = ?");
+    args.push(input.mode);
   }
   const genClause = input.expectedGeneration !== undefined ? " AND generation = ?" : "";
   args.push(node);

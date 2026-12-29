@@ -84,7 +84,7 @@ const peerNodeUuidSchema = z
 // Missing/legacy declarations must remain parseable; admission enforces the floor separately.
 const linkProtocolVersionSchema = z.number().int().min(1).optional();
 
-export type PeerCapability = "roster" | "session-proxy" | "bus" | "owner-profile" | "peer-remove";
+export type PeerCapability = "roster" | "session-proxy" | "bus" | "owner-profile" | "peer-remove" | "peer-mode";
 export type PeerLinkMode = "owner" | "talk";
 export type PeerLinkApprovalState = "approved" | "pending" | "refused";
 
@@ -187,6 +187,7 @@ export const DEFAULT_PEER_CAPABILITIES: readonly PeerCapability[] = [
   "bus",
   "owner-profile",
   "peer-remove",
+  "peer-mode",
 ];
 
 /** Canonical representation of one local agent exported by its home Gateway over a peer link. */
@@ -259,6 +260,14 @@ const peerOwnerFrameSchema = z.object({
   t: z.literal("peer.owner"),
   ownerName: z.string().trim().min(1).max(128),
   ownerEmail: z.string().trim().min(1).max(254).optional(),
+});
+
+const peerModeFrameSchema = z.object({
+  t: z.literal("peer.mode"),
+  mode: z.enum(["owner", "talk"]),
+  phase: z.enum(["request", "applied", "declined"]),
+  nodeId: peerNodeUuidSchema.optional(),
+  updatedAt: z.number().finite(),
 });
 
 const peerRemovedFrameSchema = z.object({
@@ -344,6 +353,7 @@ export const peerFrameSchema = z.discriminatedUnion("t", [
   peerWelcomeFrameSchema,
   peerApprovalFrameSchema,
   peerOwnerFrameSchema,
+  peerModeFrameSchema,
   peerRemovedFrameSchema,
   peerPingFrameSchema,
   peerPongFrameSchema,

@@ -386,6 +386,7 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/links/:node/approve", projection: { command: "gateway.peer.link.approve" }, handler: h.postLinkApprove },
   { method: "POST", pattern: "/links/:node/refuse", projection: { command: "gateway.peer.link.refuse" }, handler: h.postLinkRefuse },
   { method: "POST", pattern: "/links/:node/rename", projection: { command: "gateway.peer.link.rename" }, handler: h.postLinkRename },
+  { method: "POST", pattern: "/links/:node/mode", projection: { command: "gateway.peer.link.mode" }, handler: h.postLinkMode },
   { method: "POST", pattern: "/links/:node/visibility", projection: { command: "gateway.peer.link.visibility" }, handler: h.postLinkVisibility },
   { method: "DELETE", pattern: "/links/:node", projection: { command: "gateway.peer.link.remove" }, handler: h.deleteLink },
   { method: "GET", pattern: "/links/:node/threads", projection: { read: "peer.link.threads.list" }, handler: h.getLinkThreads },

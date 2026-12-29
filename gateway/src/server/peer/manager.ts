@@ -482,6 +482,19 @@ export class PeerLinkManager {
   private readonly renameListeners = new Set<
     (event: { fromLabel: string; toLabel: string }) => void
   >();
+  private readonly modeListeners = new Set<
+    (event: { node: string; mode: PeerLinkMode }) => Promise<void> | void
+  >();
+  private readonly pendingModeRequests = new Map<
+    string,
+    {
+      direction: "inbound" | "outbound";
+      mode: "owner";
+      requestedAt: number;
+      generation: number;
+      linkId: string;
+    }
+  >();
   private readonly activePresence = new Map<string, PeerActiveSessionPresence>();
   private readonly lastPrompters = new Map<string, PeerLastPrompter>();
 
@@ -1009,6 +1022,30 @@ export class PeerLinkManager {
     this.renameListeners.add(listener);
     return () => {
       this.renameListeners.delete(listener);
+    };
+  }
+
+  onLinkModeChanged(
+    listener: (event: { node: string; mode: PeerLinkMode }) => Promise<void> | void,
+  ): () => void {
+    this.modeListeners.add(listener);
+    return () => {
+      this.modeListeners.delete(listener);
+    };
+  }
+
+  getPendingModeUpgrade(node: string): {
+    direction: "inbound" | "outbound";
+    mode: "owner";
+    requestedAt: number;
+  } | null {
+    const normalized = node.trim().toLowerCase();
+    const pending = this.pendingModeRequests.get(normalized);
+    if (!pending) return null;
+    return {
+      direction: pending.direction,
+      mode: pending.mode,
+      requestedAt: pending.requestedAt,
     };
   }
 
@@ -2451,6 +2488,11 @@ export class PeerLinkManager {
           entry.peerNode = cleanTo;
         }
       }
+      const pendingMode = this.pendingModeRequests.get(cleanFrom);
+      if (pendingMode) {
+        this.pendingModeRequests.delete(cleanFrom);
+        this.pendingModeRequests.set(cleanTo, pendingMode);
+      }
       for (const listener of [...this.renameListeners]) {
         try {
           listener({ fromLabel: cleanFrom, toLabel: cleanTo });
@@ -2462,6 +2504,181 @@ export class PeerLinkManager {
 
     this.notifyRosterChanged();
     return result.link;
+  }
+
+  /**
+   * Switch an approved peer link between `"owner"` and `"talk"` in place without removing
+   * the link or losing history.
+   * - Downgrading (`owner` -> `talk`) applies immediately locally and notifies the peer.
+   * - Upgrading (`talk` -> `owner`) requires mutual consent: the first side sends a request
+   *   (`status: "pending"`); the peer accepts by calling `setLinkMode(peer, "owner")`
+   *   (`status: "applied"`) or declines by calling `setLinkMode(peer, "talk")` (`status: "declined"`).
+   */
+  async setLinkMode(
+    node: string,
+    targetMode: PeerLinkMode,
+  ): Promise<{
+    link: PeerLinkRow;
+    status: "applied" | "pending" | "declined";
+    pendingModeUpgrade: { direction: "inbound" | "outbound"; mode: "owner"; requestedAt: number } | null;
+  }> {
+    const normalized = node.trim().toLowerCase();
+    if (!normalized) {
+      throw new PeerLinkError("invalid_node", "peer node name is required", 400);
+    }
+    const db = await this.getDb();
+    const existing = await getPeerLink(db, normalized);
+    if (!existing) {
+      throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
+    }
+    if (existing.approvalState !== "approved" || !existing.linkId) {
+      throw new PeerLinkError(
+        "forbidden",
+        "link mode can only be changed after both computers approve the link",
+        403,
+      );
+    }
+    if (targetMode === "talk") {
+      this.assertModeAllowed("talk");
+      const pending = this.pendingModeRequests.get(normalized);
+      const conn = this.active.get(normalized);
+      // Declining an inbound upgrade request leaves the link in talk mode without altering DB.
+      if (existing.mode === "talk" && pending?.direction === "inbound") {
+        this.pendingModeRequests.delete(normalized);
+        if (conn && conn.capabilities?.has("peer-mode") && conn.ws.readyState === WebSocket.OPEN) {
+          this.sendFrame(conn.ws, {
+            t: "peer.mode",
+            mode: "talk",
+            phase: "declined",
+            nodeId: this.localNodeId,
+            updatedAt: this.now(),
+          });
+        }
+        this.changeBus.publish("peer-links");
+        return { link: existing, status: "declined", pendingModeUpgrade: null };
+      }
+      this.pendingModeRequests.delete(normalized);
+      const updated = await this.applyLinkModeChange(normalized, "talk", existing.generation);
+      if (conn && conn.capabilities?.has("peer-mode") && conn.ws.readyState === WebSocket.OPEN) {
+        this.sendFrame(conn.ws, {
+          t: "peer.mode",
+          mode: "talk",
+          phase: "applied",
+          nodeId: this.localNodeId,
+          updatedAt: this.now(),
+        });
+      }
+      return { link: updated, status: "applied", pendingModeUpgrade: null };
+    }
+
+    // Upgrading to owner mode requires mutual consent over a live peer-mode connection.
+    if (existing.mode === "owner") {
+      this.pendingModeRequests.delete(normalized);
+      return { link: existing, status: "applied", pendingModeUpgrade: null };
+    }
+    const conn = this.active.get(normalized);
+    if (!conn || !conn.handshakeComplete || conn.ws.readyState !== WebSocket.OPEN) {
+      throw new PeerLinkError(
+        "peer_unreachable",
+        `peer node ${normalized} must be connected to upgrade a link to owner mode`,
+        503,
+      );
+    }
+    if (!conn.capabilities?.has("peer-mode")) {
+      throw new PeerLinkError(
+        "peer_upgrade_required",
+        `peer node ${normalized} must update Nexus before switching link mode in place`,
+        409,
+      );
+    }
+    const pending = this.pendingModeRequests.get(normalized);
+    if (
+      pending &&
+      pending.direction === "inbound" &&
+      pending.mode === "owner" &&
+      pending.generation === existing.generation &&
+      pending.linkId === existing.linkId
+    ) {
+      this.pendingModeRequests.delete(normalized);
+      const updated = await this.applyLinkModeChange(normalized, "owner", existing.generation);
+      this.sendFrame(conn.ws, {
+        t: "peer.mode",
+        mode: "owner",
+        phase: "applied",
+        nodeId: this.localNodeId,
+        updatedAt: this.now(),
+      });
+      return { link: updated, status: "applied", pendingModeUpgrade: null };
+    }
+    const requestedAt = this.now();
+    this.pendingModeRequests.set(normalized, {
+      direction: "outbound",
+      mode: "owner",
+      requestedAt,
+      generation: existing.generation,
+      linkId: existing.linkId,
+    });
+    this.sendFrame(conn.ws, {
+      t: "peer.mode",
+      mode: "owner",
+      phase: "request",
+      nodeId: this.localNodeId,
+      updatedAt: requestedAt,
+    });
+    this.changeBus.publish("peer-links");
+    return {
+      link: existing,
+      status: "pending",
+      pendingModeUpgrade: { direction: "outbound", mode: "owner", requestedAt },
+    };
+  }
+
+  private async applyLinkModeChange(
+    node: string,
+    mode: PeerLinkMode,
+    expectedGeneration: number,
+  ): Promise<PeerLinkRow> {
+    const db = await this.getDb();
+    const ok = await setPeerLinkMetadata(db, node, {
+      mode,
+      expectedGeneration,
+      now: this.now(),
+    });
+    if (!ok) {
+      throw new PeerLinkError("conflict", `peer link ${node} changed before mode update`, 409);
+    }
+    const conn = this.active.get(node);
+    if (conn && conn.generation === expectedGeneration) {
+      conn.mode = mode;
+    }
+    this.changeBus.publish("peer-links");
+    this.notifyRosterChanged();
+    await Promise.allSettled(
+      [...this.modeListeners].map((listener) => listener({ node, mode })),
+    );
+    const updated = await getPeerLink(db, node);
+    if (!updated) {
+      throw new PeerLinkError("not_found", `peer link not found: ${node}`, 404);
+    }
+    return updated;
+  }
+
+  private sendTalkModeReconciliationIfDowngraded(conn: ActivePeerConnection): void {
+    // Reconcile offline owner->talk downgrades on reconnect. Sending `talk` is strictly
+    // lower-privilege and idempotent, so it can never silently upgrade either side.
+    if (
+      conn.mode === "talk" &&
+      conn.capabilities?.has("peer-mode") &&
+      conn.ws.readyState === WebSocket.OPEN
+    ) {
+      this.sendFrame(conn.ws, {
+        t: "peer.mode",
+        mode: "talk",
+        phase: "applied",
+        nodeId: this.localNodeId,
+        updatedAt: this.now(),
+      });
+    }
   }
 
   private clearRemoteRemovalRetry(node: string): void {
@@ -2600,6 +2817,7 @@ export class PeerLinkManager {
     if (existing) {
       this.active.delete(normalized);
     }
+    this.pendingModeRequests.delete(normalized);
 
     let notified = false;
     if (existing) {
@@ -4644,6 +4862,7 @@ export class PeerLinkManager {
         frame.t === "peer.welcome" ||
         frame.t === "peer.approval" ||
         frame.t === "peer.owner" ||
+        frame.t === "peer.mode" ||
         frame.t === "peer.removed"
       ) {
         conn.controlChain = conn.controlChain
@@ -4810,6 +5029,7 @@ export class PeerLinkManager {
         });
         this.changeBus.publish("peer-links");
         if (conn.approvalState === "approved") {
+          this.sendTalkModeReconciliationIfDowngraded(conn);
           await this.pushLocalRosterTo(conn);
           this.notifyPeerConnected(conn.node);
         }
@@ -4870,6 +5090,7 @@ export class PeerLinkManager {
           return;
         }
         if (nextApproval === "approved") {
+          this.sendTalkModeReconciliationIfDowngraded(conn);
           await this.pushLocalRosterTo(conn);
           this.notifyPeerConnected(conn.node);
         }
@@ -4900,6 +5121,110 @@ export class PeerLinkManager {
         });
         this.changeBus.publish("peer-links");
         this.notifyRosterChanged();
+        return;
+      }
+      case "peer.mode": {
+        if (!conn.handshakeComplete || conn.approvalState !== "approved") {
+          return;
+        }
+        if (frame.nodeId && conn.remoteNodeId && frame.nodeId !== conn.remoteNodeId) {
+          void closeWebSocketQuietly(conn.ws, 1008, "peer mode node identity mismatch");
+          return;
+        }
+        const db = await this.getDb();
+        const link = await getPeerLink(db, conn.node);
+        if (
+          !link ||
+          link.generation !== conn.generation ||
+          link.approvalState !== "approved" ||
+          !link.linkId
+        ) {
+          return;
+        }
+        const pending = this.pendingModeRequests.get(conn.node);
+        if (frame.mode === "talk") {
+          if (frame.phase === "declined") {
+            if (pending?.direction === "outbound") {
+              this.pendingModeRequests.delete(conn.node);
+              this.changeBus.publish("peer-links");
+            }
+            return;
+          }
+          if (frame.phase === "applied") {
+            this.pendingModeRequests.delete(conn.node);
+            if (conn.mode !== "talk" || link.mode !== "talk") {
+              await this.applyLinkModeChange(conn.node, "talk", conn.generation);
+            } else {
+              this.changeBus.publish("peer-links");
+            }
+          }
+          return;
+        }
+        // frame.mode === "owner": never allow unsolicited silent upgrade.
+        if (frame.phase === "request") {
+          if (conn.mode === "owner" && link.mode === "owner") {
+            if (conn.ws.readyState === WebSocket.OPEN) {
+              this.sendFrame(conn.ws, {
+                t: "peer.mode",
+                mode: "owner",
+                phase: "applied",
+                nodeId: this.localNodeId,
+                updatedAt: this.now(),
+              });
+            }
+            return;
+          }
+          if (
+            pending &&
+            pending.direction === "outbound" &&
+            pending.mode === "owner" &&
+            pending.generation === conn.generation &&
+            pending.linkId === link.linkId
+          ) {
+            this.pendingModeRequests.delete(conn.node);
+            await this.applyLinkModeChange(conn.node, "owner", conn.generation);
+            if (conn.ws.readyState === WebSocket.OPEN) {
+              this.sendFrame(conn.ws, {
+                t: "peer.mode",
+                mode: "owner",
+                phase: "applied",
+                nodeId: this.localNodeId,
+                updatedAt: this.now(),
+              });
+            }
+            return;
+          }
+          this.pendingModeRequests.set(conn.node, {
+            direction: "inbound",
+            mode: "owner",
+            requestedAt: this.now(),
+            generation: conn.generation,
+            linkId: link.linkId,
+          });
+          this.changeBus.publish("peer-links");
+          return;
+        }
+        if (frame.phase === "applied") {
+          // Crossed simultaneous owner upgrade requests both clear outbound pending when
+          // handling each other's request frame and both emit `applied`; accept idempotently
+          // when already in owner mode, while still refusing unsolicited upgrades from talk.
+          if (conn.mode === "owner" && link.mode === "owner") {
+            this.pendingModeRequests.delete(conn.node);
+            return;
+          }
+          const matched =
+            pending &&
+            pending.direction === "outbound" &&
+            pending.mode === "owner" &&
+            pending.generation === conn.generation &&
+            pending.linkId === link.linkId;
+          if (!matched) {
+            void closeWebSocketQuietly(conn.ws, 1008, "unsolicited owner mode upgrade refused");
+            return;
+          }
+          this.pendingModeRequests.delete(conn.node);
+          await this.applyLinkModeChange(conn.node, "owner", conn.generation);
+        }
         return;
       }
       case "peer.approval": {
@@ -5467,6 +5792,7 @@ export class PeerLinkManager {
     if (options.clearSharedPresence === false) {
       return;
     }
+    this.pendingModeRequests.delete(conn.node);
     let clearedPresence = false;
     for (const [key, entry] of [...this.activePresence.entries()]) {
       if (entry.peerNode === conn.node) {
