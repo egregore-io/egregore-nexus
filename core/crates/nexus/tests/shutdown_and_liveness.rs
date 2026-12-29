@@ -35,16 +35,7 @@ use nexus_store::{DaemonStore, Store};
 const PROJECT: &str = "default";
 
 async fn explicit_revive_response(state: &AppState, session: &SessionId) -> Response {
-    let operator = Caller {
-        agent_id: None,
-        session: SessionId::from("local-operator"),
-        name: "operator".into(),
-        project: PROJECT.into(),
-        tier: Tier::Admin,
-        locality: Locality::Local,
-        access: None,
-        principal_id: None,
-    };
+    let operator = local_operator();
     route_request(
         state,
         Some(operator),
@@ -57,6 +48,19 @@ async fn explicit_revive_response(state: &AppState, session: &SessionId) -> Resp
         .unwrap(),
     )
     .await
+}
+
+fn local_operator() -> Caller {
+    Caller {
+        agent_id: None,
+        session: SessionId::from("local-operator"),
+        name: "operator".into(),
+        project: PROJECT.into(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+    }
 }
 
 struct HangingObservedHeadedInput;
@@ -683,11 +687,8 @@ impl PtyBackend for FakeTestPtyBackend {
     }
 }
 
-/// P0-2 & P1-1 regression: `retire_exited_harnesses` must NOT kill/unbind a live session whose
-/// input health is `Unresponsive` (`is_alive() == true`), and must preserve `not_responding`
-/// instead of overwriting it to `offline` when reaping an exited backend.
 #[tokio::test]
-async fn retire_exited_harnesses_preserves_unresponsive_and_not_responding() {
+async fn first_probe_preserves_live_unresponsive_but_retires_exited_harnesses() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let config = Config::default();
@@ -742,58 +743,24 @@ async fn retire_exited_harnesses_preserves_unresponsive_and_not_responding() {
         "retire_exited_harnesses must not kill a live Unresponsive backend"
     );
 
-    // Proof #5 regression: when a heartbeat-monitored session's backend dies while DB presence is
-    // still `online`, `retire_exited_harnesses` must NOT race ahead of `heartbeat_keeper` and
-    // clobber presence to `offline` before `heartbeat_keeper` can auto-recover / mark
-    // `not_responding`.
+    // A confirmed exit must retire the binding even when another keeper watches it.
     input.alive.store(false, Ordering::SeqCst);
     state.reconcile_stale_presence_once().await.unwrap();
-    let row_before = Sessions::new(&store)
+    let retired = Sessions::new(&store)
         .find_by_session_id(&sid)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        row_before.presence.as_deref(),
-        Some("online"),
-        "retire_exited_harnesses must yield dead heartbeat-monitored sessions to heartbeat_keeper instead of clobbering to offline"
-    );
-    assert!(
-        sup.transport().is_bound(&sid),
-        "retire_exited_harnesses must leave dead heartbeat-monitored backend for heartbeat_keeper"
-    );
-
-    // Once `heartbeat_keeper` (or startup-revive) has marked the session `not_responding` with an
-    // exited (`Dead`) backend, reconcile MUST reap and unbind the exited handle while preserving
-    // `not_responding` (never clobber to `offline`).
-    Sessions::new(&store)
-        .set_presence(&sid, Presence::NotResponding)
-        .await
-        .unwrap();
-    AgentRuntimes::new(&store)
-        .set_presence(&sid.0, Presence::NotResponding)
-        .await
-        .unwrap();
-
-    state.reconcile_stale_presence_once().await.unwrap();
-    assert!(
-        !sup.transport().is_bound(&sid),
-        "retire_exited_harnesses must unbind the exited Dead backend"
-    );
-    assert!(
-        backend.killed.load(Ordering::SeqCst),
-        "retire_exited_harnesses must reap the exited Dead backend"
-    );
-    let row = Sessions::new(&store)
-        .find_by_session_id(&sid)
+    assert_eq!(retired.presence.as_deref(), Some("offline"));
+    assert!(!sup.transport().is_bound(&sid));
+    assert!(backend.killed.load(Ordering::SeqCst));
+    let runtime = AgentRuntimes::new(&store)
+        .find_by_runtime_id(&sid.0)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(
-        row.presence.as_deref(),
-        Some("not_responding"),
-        "retire_exited_harnesses must preserve not_responding instead of overwriting to offline"
-    );
+    assert!(!runtime.active);
+    assert_eq!(runtime.presence.as_deref(), Some("offline"));
 
     state.teardown_owned_transports_for_shutdown().await;
 }
@@ -1515,4 +1482,135 @@ async fn startup_revive_terminal_failure_unbound_pty_with_none_health_marks_not_
     drop(state);
     drop(daemon);
     cleanup_db(&path);
+}
+
+struct EmptyConversation {
+    alive: Arc<AtomicBool>,
+    key: String,
+}
+
+#[async_trait]
+impl Adapter for EmptyConversation {
+    async fn open_session(&self) -> Result<(), NexusError> {
+        self.alive.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn resume(&self, _: &str) -> Result<(), NexusError> {
+        Err(NexusError::Adapter("no conversation found".into()))
+    }
+    async fn inject(&self, _: String) -> Result<(), AdapterInjectError> {
+        Ok(())
+    }
+    async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
+        Ok(Vec::new())
+    }
+    async fn kill(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+    }
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+    async fn acp_session_id(&self) -> Option<String> {
+        Some(self.key.clone())
+    }
+}
+
+#[tokio::test]
+async fn stopped_before_first_message_reopens_same_agent_without_loading_missing_chat() {
+    let home = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.db_path = home.path().join("nexus.db").to_string_lossy().into_owned();
+    let store = Arc::new(Store::open(&config.db_path).await.unwrap());
+    store.migrate().await.unwrap();
+    let mut registry = AdapterRegistry::new();
+    let mut processes = std::collections::HashMap::new();
+    let harnesses = ["claude", "agy", "codex", "opencode"];
+    for harness in harnesses {
+        let alive = Arc::new(AtomicBool::new(false));
+        processes.insert(harness, alive.clone());
+        let sequence = AtomicUsize::new(0);
+        registry.register(
+            &HarnessId::new(harness).unwrap(),
+            Arc::new(move |_| {
+                Arc::new(EmptyConversation {
+                    alive: alive.clone(),
+                    key: format!(
+                        "{harness}-empty-{}",
+                        sequence.fetch_add(1, Ordering::SeqCst)
+                    ),
+                }) as Arc<dyn Adapter>
+            }),
+        );
+    }
+    let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    // Injected adapters do not use a desktop keyring.
+    state.skip_revive_readiness_for_test();
+    for harness in harnesses {
+        let req: SpawnRequest = serde_json::from_value(serde_json::json!({
+            "kind": harness, "name": format!("empty-{harness}"), "project": PROJECT,
+            "cwd": home.path(), "headless": true,
+            "launchConfig": {"instructions": {"text": "Use the project guide"}}
+        }))
+        .unwrap();
+        let sid = state
+            .launch_agent(req, PROJECT, Some(&local_operator()))
+            .await
+            .unwrap()
+            .session_id;
+        let original = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        state
+            .stop_agent_session(&local_operator(), &sid)
+            .await
+            .unwrap();
+        if harness == "codex" {
+            let models = nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&store);
+            models
+                .set_explicit_model(&sid, Some("gpt-5.4-mini"))
+                .await
+                .unwrap();
+            let blocked = explicit_revive_response(&state, &sid).await;
+            assert!(blocked.error.is_some());
+            assert!(!processes[harness].load(Ordering::SeqCst));
+            let unchanged = Sessions::new(&store)
+                .find_by_session_id(&sid)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unchanged.harness_session_id, original.harness_session_id);
+            assert_eq!(
+                models.find_explicit_model(&sid).await.unwrap().as_deref(),
+                Some("gpt-5.4-mini")
+            );
+            models.set_explicit_model(&sid, None).await.unwrap();
+        }
+        let result = explicit_revive_response(&state, &sid).await;
+        assert!(result.error.is_none(), "{harness}: {:?}", result.error);
+        let resumed = Sessions::new(&store)
+            .find_by_session_id(&sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.agent_id, original.agent_id);
+        assert_eq!(resumed.presence.as_deref(), Some("online"));
+        assert_ne!(resumed.harness_session_id, original.harness_session_id);
+        let saved = nexus_common::load_launch_config_snapshot(home.path(), &sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.instructions.unwrap().text, "Use the project guide");
+        processes[harness].store(false, Ordering::SeqCst);
+        state.reconcile_stale_presence_once().await.unwrap();
+        let retired = AgentRuntimes::new(&store)
+            .find_by_runtime_id(&sid.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!retired.active, "{harness}");
+        assert_eq!(retired.presence.as_deref(), Some("offline"), "{harness}");
+    }
+    state.teardown_owned_transports_for_shutdown().await;
 }

@@ -1261,6 +1261,23 @@ impl AppState {
             return Err(error);
         }
 
+        if req.initial_prompt.is_none()
+            && req.resume.is_none()
+            && req.harness_args.is_empty()
+            && matches!(
+                headed_runtime_kind(&req.kind),
+                HeadedRuntimeKind::ClaudeNative
+                    | HeadedRuntimeKind::AntigravityNative
+                    | HeadedRuntimeKind::CodexAppServer
+                    | HeadedRuntimeKind::OpenCodePlugin
+            )
+        {
+            self.ds()
+                .set_awaiting_first_input(&session.0, true)
+                .await
+                .map_err(|error| error.to_contract_error())?;
+        }
+
         // (5) Open + bind the adapter under that id + project. An init failure retains the (errored)
         // session and surfaces `agent.status=errored`, then propagates — the member row + loop remain.
         let committed = if let Some(observer) = observation.as_ref() {
@@ -1843,6 +1860,17 @@ impl AppState {
         } else {
             headed_runtime_kind(&req.kind)
         };
+
+        if !is_resume_launch
+            && req.initial_prompt.is_none()
+            && req.harness_args.is_empty()
+            && headed_runtime == HeadedRuntimeKind::ClaudeNative
+        {
+            self.ds()
+                .set_awaiting_first_input(&session.0, true)
+                .await
+                .map_err(|error| error.to_contract_error())?;
+        }
 
         // Headed OpenCode's serve/attach shim carries the captured identity in per-child config.
         // Never write shared project opencode.json; streaming and delivery use the plugin bridge.

@@ -1436,6 +1436,9 @@ fn rootless_open_never_discards_observed_invalid_foreign_or_interrupted_restore_
         Some(&awaiting),
         Some(&profile)
     ));
+    let mut moved = absent.clone();
+    moved.cwd = Some("/moved".into());
+    assert!(!rootless_acp_open_allowed(&row, Some(&moved), None));
     absent.agent_id = "foreign-owner".into();
     assert!(!rootless_acp_open_allowed(&row, Some(&absent), None));
 }
@@ -2125,4 +2128,72 @@ async fn headless_codex_resume_ignores_observed_report_and_rollout_unless_explic
         .shutdown(std::time::Duration::from_secs(2))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn empty_headed_launch_preserves_exact_targets_and_native_input() {
+    use nexus_harness_claude::storage::{ClaudeRuntimeLaunch, ClaudeRuntimeStateRepo};
+    let (store, _, mut row, _) = resume_store_fixture().await;
+    let state = crate::daemon::AppState::wire(store.clone(), &nexus_common::Config::default());
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("conversation.jsonl");
+    let sid = &row.session_id;
+    ClaudeRuntimeStateRepo::new(&store)
+        .upsert_launch(ClaudeRuntimeLaunch {
+            runtime_id: sid.clone(),
+            bridge_dir: dir.path().to_owned(),
+            claude_session_id: Some("provisional".into()),
+            launch_cwd: dir.path().to_owned(),
+            transcript_path: Some(transcript.clone()),
+            bridge_pid: None,
+            hook_pids_json: None,
+        })
+        .await
+        .unwrap();
+    row.transport = Some("pty".into());
+    row.agent = Some("claude".into());
+    let claude = HarnessId::new("claude").unwrap();
+    assert!(state
+        .unstarted_headed_tail(&row, &claude, None)
+        .await
+        .unwrap()
+        .is_none());
+    state
+        .ds()
+        .set_awaiting_first_input(&sid.0, true)
+        .await
+        .unwrap();
+    for token in ["claude", "agy", "codex", "opencode"] {
+        let kind = HarnessId::new(token).unwrap();
+        let tail = state
+            .unstarted_headed_tail(&row, &kind, None)
+            .await
+            .unwrap();
+        if token == "claude" {
+            assert!(tail.unwrap().is_empty());
+        } else {
+            assert!(tail.is_none());
+        }
+        assert!(state
+            .unstarted_headed_tail(&row, &kind, Some("exact"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+    std::fs::write(&transcript, b"{\"type\":\"user\"}\n").unwrap();
+    assert!(state
+        .unstarted_headed_tail(&row, &claude, None)
+        .await
+        .unwrap()
+        .is_none());
+    ClaudeRuntimeStateRepo::new(&store)
+        .set_transcript_cursor(sid, 16)
+        .await
+        .unwrap();
+    std::fs::write(&transcript, b"").unwrap();
+    assert!(state
+        .unstarted_headed_tail(&row, &claude, None)
+        .await
+        .unwrap()
+        .is_none());
 }

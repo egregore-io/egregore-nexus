@@ -1039,6 +1039,42 @@ impl<'a> DaemonState<'a> {
         .await
     }
 
+    /// Only an explicitly recorded empty launch can be reopened without native history.
+    /// Older runtimes and incomplete state keep their exact-resume requirement.
+    pub async fn awaiting_first_input(&self, session: &str) -> Result<bool, NexusError> {
+        Ok(self
+            .get_raw(&format!("awaiting_first_input:{session}"))
+            .await?
+            .as_deref()
+            == Some("1"))
+    }
+
+    pub async fn set_awaiting_first_input(
+        &self,
+        session: &str,
+        empty: bool,
+    ) -> Result<(), NexusError> {
+        let key = format!("awaiting_first_input:{session}");
+        let tx = self.store.begin_identity_write_txn("first_input").await?;
+        let result = if empty {
+            tx.execute(
+                "INSERT OR IGNORE INTO daemon_state (key, value, updated_at) VALUES (?1, '1', ?2)",
+                params![key, nexus_common::now()],
+            )
+            .await
+        } else {
+            tx.execute("DELETE FROM daemon_state WHERE key = ?1", params![key])
+                .await
+        };
+        match result {
+            Ok(_) => tx.commit().await,
+            Err(error) => {
+                let _ = tx.rollback(&error).await;
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
         let mut rows = self
             .store
