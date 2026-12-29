@@ -233,7 +233,7 @@ async function exerciseLocalFacet(
     env: isolatedEnv({
       HOME: home,
       NEXUS_HOME: nexusHome,
-      NEXUS_GATEWAY_DB: `file:${join(nexusHome, "gateway.db")}`,
+      NEXUS_GATEWAY_DB: `file:${join(home, "packed-gateway.db")}`,
       NEXUS_GATEWAY_BIND: "127.0.0.1",
       NEXUS_GATEWAY_PORT: String(port),
       NEXUS_GATEWAY_CLOSE_TIMEOUT_MS: "1000",
@@ -297,7 +297,7 @@ async function exerciseRemotePackedLanes(
   const home = join(temporaryRoot, "remote-home");
   const nexusHome = join(home, ".nexus");
   await mkdir(nexusHome, { recursive: true });
-  const gatewayPath = join(nexusHome, "gateway.db");
+  const gatewayPath = join(home, "packed-gateway.db");
   const gatewayDb = `file:${gatewayPath}`;
   const port = await reservePort();
   const discovery = join(nexusHome, "gateway.json");
@@ -648,13 +648,14 @@ async function exerciseRemotePackedLanes(
     });
     expect(postResponse.status).toBe(201);
     expect(ipc.count("message.post.send")).toBe(2);
+    const liveNow = Date.now();
     push.send({
       t: "projection",
       event: {
         eventId: "message:m_live_packed",
         daemonEpoch: "boot-packed",
         seq: 1,
-        occurredAt: 1_780_000_000_100,
+        occurredAt: liveNow,
         kind: "message.accepted",
         version: 1,
         payload: {
@@ -665,7 +666,7 @@ async function exerciseRemotePackedLanes(
           threadName: "packed-smoke",
           toName: "packed-smoke",
           body: "distinctive packed live wake",
-          createdAt: 1_780_000_000_100,
+          createdAt: liveNow,
           provenance: { caller: "human:packed-human" },
         },
       },
@@ -1103,6 +1104,9 @@ function isolatedEnv(overrides: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   }
   delete env.NODE_PATH;
   delete env.INIT_CWD;
+  delete env.VITEST;
+  delete env.VITEST_POOL_ID;
+  delete env.VITEST_WORKER_ID;
   return { ...env, ...overrides };
 }
 
