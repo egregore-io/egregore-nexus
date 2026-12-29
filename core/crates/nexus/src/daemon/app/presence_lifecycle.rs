@@ -239,6 +239,11 @@ impl AppState {
         self.boot_readiness.wait_ingress().await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn wait_for_boot_completed(&self) -> Result<(), NexusError> {
+        self.boot_readiness.wait_boot_completed().await
+    }
+
     /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
     /// is bound to `"local-operator"`, and has been projected to Gateway.
     pub async fn ensure_owner_identity(&self) -> Result<Option<nexus_contracts::AgentId>, NexusError> {
@@ -1532,21 +1537,30 @@ impl AppState {
                     );
                 }
             } else if runtime_presence_token != Some(target_token)
-                && runtime_row.as_ref().is_some_and(|rt| rt.active)
+                && runtime_row
+                    .as_ref()
+                    .is_some_and(|rt| rt.active && rt.stopped_at.is_none())
             {
-                // Keep agent_runtimes.presence strictly in sync with sessions.presence (T-1864).
-                let _ = runtimes.set_presence(&sid.0, target_presence).await;
-                tracing::warn!(
-                    target: "nexus::presence",
-                    event = "presence.reconcile.drift",
-                    outcome = "ok",
-                    session_id = %sid.0,
-                    agent = %row.display_name(),
-                    drift = "runtime_presence_synced",
-                    from = runtime_presence_token.unwrap_or("unknown"),
-                    to = target_token,
-                    "reconciled agent_runtimes presence mismatch with sessions"
-                );
+                // Keep agent_runtimes.presence strictly in sync with sessions.presence, gated at
+                // write time so stopped or un-reactivated runtimes are never overwritten.
+                if matches!(
+                    runtimes
+                        .set_presence_if_running(&sid.0, target_presence)
+                        .await,
+                    Ok(true)
+                ) {
+                    tracing::warn!(
+                        target: "nexus::presence",
+                        event = "presence.reconcile.drift",
+                        outcome = "ok",
+                        session_id = %sid.0,
+                        agent = %row.display_name(),
+                        drift = "runtime_presence_synced",
+                        from = runtime_presence_token.unwrap_or("unknown"),
+                        to = target_token,
+                        "reconciled agent_runtimes presence mismatch with sessions"
+                    );
+                }
             }
 
             // Separate evidence-backed wedge check for sessions sitting busy with no recent

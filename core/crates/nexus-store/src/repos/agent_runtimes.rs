@@ -993,6 +993,29 @@ impl<'a> AgentRuntimes<'a> {
         Ok(())
     }
 
+    /// Update runtime presence and heartbeat only while the runtime is actively running
+    /// (`active = 1 AND stopped_at IS NULL`). Never mutates a stopped or un-reactivated runtime.
+    pub async fn set_presence_if_running(
+        &self,
+        runtime_id: &str,
+        presence: Presence,
+    ) -> Result<bool, NexusError> {
+        let changed = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE agent_runtimes SET presence = ?2, last_heartbeat = ?3 \
+                 WHERE runtime_id = ?1 AND active = 1 AND stopped_at IS NULL",
+                params![runtime_id, presence_token(presence), now()],
+            )
+            .await
+            .map_err(store_err)?;
+        if changed > 0 {
+            self.store.events().session_lifecycle_changed().signal();
+        }
+        Ok(changed > 0)
+    }
+
     /// Refresh an existing runtime as live and freshly heartbeated without clobbering explicit
     /// live presence states (`busy`, `needs_setup`, `not_responding`). Only flips `NULL` or
     /// `'offline'` back to `'online'`.

@@ -78,8 +78,10 @@ mod boot_readiness {
             assert!(futures::poll!(&mut directory_started).is_pending());
             let mut ingress_wait = Box::pin(readiness.wait_ingress());
             let mut presence_wait = Box::pin(readiness.wait_initial_presence());
+            let mut completed_wait = Box::pin(readiness.wait_boot_completed());
             assert!(futures::poll!(&mut ingress_wait).is_pending());
             assert!(futures::poll!(&mut presence_wait).is_pending());
+            assert!(futures::poll!(&mut completed_wait).is_pending());
             model_release.send(()).unwrap();
             directory_started.await.unwrap();
             assert!(futures::poll!(&mut ingress_wait).is_pending());
@@ -103,7 +105,12 @@ mod boot_readiness {
             );
             assert_eq!(completed.stale, Err("best effort stale failure".into()));
             assert_eq!(presence(&readiness).await.unwrap(), completed);
+            assert!(
+                futures::poll!(&mut completed_wait).is_pending(),
+                "boot completion must wait for backlog phase"
+            );
             backlog_release.send(()).unwrap();
+            completed_wait.await.unwrap();
             task.await.unwrap().unwrap();
             assert_eq!(
                 closed.load(Ordering::SeqCst),
