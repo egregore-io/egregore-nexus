@@ -611,7 +611,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       });
       ws.once("error", () => {});
     });
-    expect(replayStatus).toBe(401);
+    expect(replayStatus).toBe(409);
   });
 
   it("pairs two Gateways, projects remote agents as name@node, propagates live presence, marks unreachable on drop, and recovers on reconnect", async () => {
@@ -2367,6 +2367,148 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       db2?.close();
       peerDb.close();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns plain sentences for malformed, expired, revoked, used, and unknown invitations on both direct and relay auth paths", async () => {
+    let clock = 1_700_000_000_000;
+    const host = await createNode("host", { allowTalkMode: true });
+    const peer = await createNode("peer", { allowTalkMode: true });
+    (host.manager as unknown as { now: () => number }).now = () => clock;
+    (peer.manager as unknown as { now: () => number }).now = () => clock;
+
+    await expect(peer.manager.previewInvite({ inviteCode: "nxinvite_not-valid" })).rejects.toMatchObject({
+      code: "invite_malformed",
+      status: 400,
+      message: "This invitation code is incomplete or wrong. Copy the full code again.",
+    });
+    await expect(peer.manager.acceptInvite({ inviteCode: "nxinvite_not-valid" })).rejects.toMatchObject({
+      code: "invite_malformed",
+      status: 400,
+      message: "This invitation code is incomplete or wrong. Copy the full code again.",
+    });
+
+    const expiring = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+      expiresInMs: 5_000,
+    });
+    const revoking = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+      expiresInMs: 60_000,
+    });
+    const used = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+      expiresInMs: 60_000,
+    });
+
+    await host.manager.revokeInvite(revoking.invite.inviteId);
+    await host.db.execute({
+      sql: "UPDATE gateway_peer_invites SET consumed_at = ? WHERE invite_id = ?",
+      args: [clock, used.invite.inviteId],
+    });
+
+    clock += 10_000;
+
+    // Host-side verifyInboundPeerAuth returns distinct HTTP statuses + plain wsReason strings.
+    const verify = (token: string) =>
+      (host.manager as unknown as {
+        verifyInboundPeerAuth: (
+          tok: string,
+          node?: string,
+          nodeId?: string,
+          transport?: "direct" | "relay",
+        ) => Promise<{ ok: boolean; httpStatus: number; wsReason: string }>;
+      }).verifyInboundPeerAuth(token, "peer", peer.manager.localNodeId, "relay");
+
+    const expiredAuth = await verify(expiring.token);
+    expect(expiredAuth).toMatchObject({
+      ok: false,
+      httpStatus: 410,
+      wsReason: "This invitation has expired. Ask the other computer for a new invitation.",
+    });
+
+    const usedAuth = await verify(used.token);
+    expect(usedAuth).toMatchObject({
+      ok: false,
+      httpStatus: 409,
+      wsReason: "This invitation has already been used. Ask the other computer for a new invitation.",
+    });
+
+    const revokedAuth = await verify(revoking.token);
+    expect(revokedAuth).toMatchObject({
+      ok: false,
+      httpStatus: 403,
+      wsReason: "This invitation was revoked or refused. Ask the other computer for a new invitation.",
+    });
+
+    const unknownAuth = await verify("unknown-token-0123456789abcdef");
+    expect(unknownAuth).toMatchObject({
+      ok: false,
+      httpStatus: 401,
+      wsReason: "This invitation code is not valid for this computer.",
+    });
+
+    // Accept-side rejects expired invite locally before dialing.
+    await expect(peer.manager.acceptInvite({ inviteCode: expiring.inviteCode })).rejects.toMatchObject({
+      code: "invite_expired",
+      status: 410,
+      message: "This invitation has expired. Ask the other computer for a new invitation.",
+    });
+
+    // End-to-end direct WebSocket acceptance of a revoked invite displays the plain sentence
+    // and stops retrying (never replaced by "Unexpected server response: 403").
+    await peer.manager.acceptInvite({ inviteCode: revoking.inviteCode });
+    await waitFor(async () => {
+      const link = await getPeerLink(peer.db, "host");
+      return (
+        link?.status === "error" &&
+        link?.lastError === "This invitation was revoked or refused. Ask the other computer for a new invitation."
+      );
+    });
+
+    // Untagged HTTP 409 preserves the exact HTTP status after ws.close() and still reconnects.
+    let conflictAttempts = 0;
+    const conflictServer = createServer((_req, res) => {
+      res.statusCode = 404;
+      res.end();
+    });
+    conflictServer.on("upgrade", (_req, socket) => {
+      conflictAttempts += 1;
+      socket.write("HTTP/1.1 409 Conflict\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      socket.end();
+    });
+    await new Promise<void>((resolve, reject) => {
+      conflictServer.once("error", reject);
+      conflictServer.listen(0, "127.0.0.1", () => {
+        conflictServer.removeListener("error", reject);
+        resolve();
+      });
+    });
+    try {
+      const addr = conflictServer.address() as AddressInfo;
+      const conflictUrl = `http://127.0.0.1:${addr.port}`;
+      const conflictPeer = await createNode("conflict-peer", { allowTalkMode: true });
+      await conflictPeer.manager.addOutboundLink(
+        "conflict-host",
+        conflictUrl,
+        "untagged-conflict-token-0123456789",
+        "talk",
+      );
+      await waitFor(async () => {
+        const link = await getPeerLink(conflictPeer.db, "conflict-host");
+        return conflictAttempts >= 2 && link?.lastError === "Unexpected server response: 409";
+      });
+      const finalLink = await getPeerLink(conflictPeer.db, "conflict-host");
+      expect(finalLink?.lastError).toBe("Unexpected server response: 409");
+      expect(conflictAttempts).toBeGreaterThanOrEqual(2);
+    } finally {
+      await new Promise<void>((resolve) => conflictServer.close(() => resolve()));
     }
   });
 });

@@ -3552,6 +3552,28 @@ export async function listInboundPeerCandidatePsks(
  * rejection. They are never application authentication or invite credentials.
  * Refused links and all invites are excluded; excess legacy rows fail closed.
  */
+export async function listInactiveInviteRejectionPsks(
+  db: Client,
+  now = Date.now(),
+): Promise<Buffer[]> {
+  if (!(await peerTablesExist(db))) return [];
+  const result = await db.execute({
+    sql: `SELECT token_hash FROM gateway_peer_invites
+          WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION}
+            AND (consumed_at IS NOT NULL OR revoked_at IS NOT NULL OR expires_at <= ?)
+          ORDER BY expires_at DESC
+          LIMIT 513`,
+    args: [now],
+  });
+  if (result.rows.length > 512) return [];
+  const hashes = new Set<string>();
+  for (const row of result.rows) {
+    const hex = typeof row.token_hash === "string" ? row.token_hash.trim().toLowerCase() : "";
+    if (/^[0-9a-f]{64}$/.test(hex)) hashes.add(hex);
+  }
+  return [...hashes].map((hex) => Buffer.from(hex, "hex"));
+}
+
 export async function listLegacyPeerRejectionPsks(db: Client): Promise<Buffer[]> {
   if (!(await peerTablesExist(db))) return [];
   const result = await db.execute(`

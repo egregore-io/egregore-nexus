@@ -103,6 +103,7 @@ import {
   insertPeerLink,
   inspectInboundPeerInvite,
   listInboundPeerCandidatePsks,
+  listInactiveInviteRejectionPsks,
   listLegacyPeerRejectionPsks,
   listPeerInvites,
   listPeerLinks,
@@ -312,6 +313,7 @@ type InboundPeerAuthResult =
       httpText: string;
       wsCloseCode: number;
       wsReason: string;
+      extraHeaders?: Record<string, string>;
     };
 
 export class PeerLinkError extends Error {
@@ -2001,12 +2003,20 @@ export class PeerLinkManager {
   }): Promise<PeerInvitePreviewResult> {
     const decoded = decodePeerInviteCode(input.inviteCode);
     if (!decoded) {
-      throw new PeerLinkError("invite_malformed", "malformed or incomplete peer invite code", 400);
+      throw new PeerLinkError(
+        "invite_malformed",
+        "This invitation code is incomplete or wrong. Copy the full code again.",
+        400,
+      );
     }
     if (!isCompatibleLinkProtocol(decoded.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
     const now = this.now();
     if (decoded.expiresAt !== undefined && decoded.expiresAt <= now) {
-      throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+      throw new PeerLinkError(
+        "invite_expired",
+        "This invitation has expired. Ask the other computer for a new invitation.",
+        410,
+      );
     }
     let owner = decoded.owner;
     let fingerprint = decoded.fingerprint;
@@ -2043,16 +2053,32 @@ export class PeerLinkManager {
         if (!isCompatibleLinkProtocol(data?.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
         const status = typeof data?.status === "string" ? data.status : undefined;
         if (status === "expired") {
-          throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+          throw new PeerLinkError(
+            "invite_expired",
+            "This invitation has expired. Ask the other computer for a new invitation.",
+            410,
+          );
         }
         if (status === "used") {
-          throw new PeerLinkError("invite_used", "peer invite has already been used", 409);
+          throw new PeerLinkError(
+            "invite_used",
+            "This invitation has already been used. Ask the other computer for a new invitation.",
+            409,
+          );
         }
         if (status === "refused") {
-          throw new PeerLinkError("invite_refused", "peer invite was refused or cancelled", 403);
+          throw new PeerLinkError(
+            "invite_refused",
+            "This invitation was revoked or refused. Ask the other computer for a new invitation.",
+            403,
+          );
         }
         if (status === "invalid" || (!res.ok && res.status === 400)) {
-          throw new PeerLinkError("invite_malformed", "peer invite is invalid", 400);
+          throw new PeerLinkError(
+            "invite_malformed",
+            "This invitation code is not valid for this computer.",
+            400,
+          );
         }
         if (status === "valid") {
           if (typeof data?.owner === "string" && data.owner.trim()) owner = data.owner.trim();
@@ -2113,11 +2139,19 @@ export class PeerLinkManager {
     if (input.inviteCode) {
       const decoded = decodePeerInviteCode(input.inviteCode);
       if (!decoded) {
-        throw new PeerLinkError("invite_malformed", "malformed peer invite code", 400);
+        throw new PeerLinkError(
+          "invite_malformed",
+          "This invitation code is incomplete or wrong. Copy the full code again.",
+          400,
+        );
       }
       if (!isCompatibleLinkProtocol(decoded.linkProtocolVersion)) throw new PeerLinkError("link_protocol_upgrade_required", LINK_PROTOCOL_UPDATE_MESSAGE, 426);
       if (decoded.expiresAt !== undefined && decoded.expiresAt <= this.now()) {
-        throw new PeerLinkError("invite_expired", "peer invite has expired", 410);
+        throw new PeerLinkError(
+          "invite_expired",
+          "This invitation has expired. Ask the other computer for a new invitation.",
+          410,
+        );
       }
       node = decoded.node;
       url = url || decoded.url;
@@ -2464,7 +2498,7 @@ export class PeerLinkManager {
 
     const auth = await this.verifyInboundPeerAuth(token, claimedNodeHeader, claimedNodeIdHeader, "direct");
     if (!auth.ok) {
-      rejectUpgrade(socket, auth.httpStatus, auth.httpText);
+      rejectUpgrade(socket, auth.httpStatus, auth.httpText, auth.extraHeaders);
       return;
     }
 
@@ -2633,19 +2667,50 @@ export class PeerLinkManager {
       };
     }
     if (!link) {
+      let httpStatus = 401;
+      let httpText = "Unauthorized";
+      let reason = "invalid_or_used_token";
+      let wsReason = "This invitation code is not valid for this computer.";
+      let inviteErrorCode: "expired" | "used" | "refused" | "invalid" = "invalid";
+      try {
+        const db = await this.getDb();
+        const inspection = await inspectInboundPeerInvite(db, cleanToken, this.now());
+        if (inspection.status === "expired") {
+          httpStatus = 410;
+          httpText = "Gone";
+          reason = "invite_expired";
+          inviteErrorCode = "expired";
+          wsReason = "This invitation has expired. Ask the other computer for a new invitation.";
+        } else if (inspection.status === "used") {
+          httpStatus = 409;
+          httpText = "Conflict";
+          reason = "invite_used";
+          inviteErrorCode = "used";
+          wsReason = "This invitation has already been used. Ask the other computer for a new invitation.";
+        } else if (inspection.status === "refused") {
+          httpStatus = 403;
+          httpText = "Forbidden";
+          reason = "invite_refused";
+          inviteErrorCode = "refused";
+          wsReason = "This invitation was revoked or refused. Ask the other computer for a new invitation.";
+        }
+      } catch {
+        // Keep generic refusal if inspection fails.
+      }
       this.logInboundAuthRefusal({
         transport,
-        reason: "invalid_or_used_token",
-        httpStatus: 401,
+        reason,
+        httpStatus,
         wsCloseCode: 4401,
         claimedNode: cleanClaimedNode,
       });
       return {
         ok: false,
-        httpStatus: 401,
-        httpText: "Unauthorized",
+        httpStatus,
+        httpText,
         wsCloseCode: 4401,
-        wsReason: "",
+        wsReason,
+        extraHeaders: { "x-nexus-invite-error": inviteErrorCode },
       };
     }
     if (link.approvalState === "refused") {
@@ -3652,9 +3717,14 @@ export class PeerLinkManager {
       encrypted = await acceptEncryptedPeerSocket(ws, {
         candidatePsks: async () => {
           const db = await this.getDb();
-          // A retired application's transport PSK can decrypt only the pre-auth explanation.
-          // The durable protocol fence below still refuses all application authentication.
-          return [...await listInboundPeerCandidatePsks(db, this.now()), ...await listLegacyPeerRejectionPsks(db)];
+          const now = this.now();
+          // Inactive invite and legacy PSKs can decrypt only the pre-auth refusal frame so
+          // peers immediately receive a plain-language reason (expired/used/revoked).
+          return [
+            ...await listInboundPeerCandidatePsks(db, now),
+            ...await listInactiveInviteRejectionPsks(db, now),
+            ...await listLegacyPeerRejectionPsks(db),
+          ];
         },
         handshakeTimeoutMs: this.e2eHandshakeTimeoutMs,
         maxFrameBytes: MAX_PEER_FRAME_BYTES,
@@ -4096,8 +4166,53 @@ export class PeerLinkManager {
         });
     });
 
+    let unexpectedResponseHandled = false;
+    ws.on("unexpected-response", (_req, res) => {
+      const rawInviteErr = res.headers["x-nexus-invite-error"];
+      const inviteErr = typeof rawInviteErr === "string" ? rawInviteErr.trim() : "";
+      const plain =
+        inviteErr === "expired"
+          ? "This invitation has expired. Ask the other computer for a new invitation."
+          : inviteErr === "used"
+            ? "This invitation has already been used. Ask the other computer for a new invitation."
+            : inviteErr === "refused"
+              ? "This invitation was revoked or refused. Ask the other computer for a new invitation."
+              : inviteErr === "invalid"
+                ? "This invitation code is not valid for this computer."
+                : undefined;
+      res.resume();
+      if (plain && !attached && ownsDial()) {
+        unexpectedResponseHandled = true;
+        dialErrorRecorded = true;
+        this.clearDialTimer(link.node);
+        consumeEarlyFrames();
+        this.pendingDialSockets.delete(ws);
+        this.dialOwners.delete(link.node);
+        this.cancelReconnect(link.node);
+        this.outboundTargets.delete(link.node);
+        this.notifyConnectAttemptSettled(link.node);
+        void this.markStatusBestEffort(link.node, gen, "error", {
+          lastError: plain,
+          resetRosterSync: true,
+        }).then((updated) => {
+          if (updated) this.notifyRosterChanged();
+        });
+        ws.close();
+        return;
+      }
+      if (!attached && ownsDial() && res.statusCode) {
+        unexpectedResponseHandled = true;
+        dialErrorRecorded = true;
+        this.markDialStatus(link.node, gen, "error", {
+          lastError: `Unexpected server response: ${res.statusCode}`,
+          resetRosterSync: true,
+        });
+      }
+      ws.close();
+    });
+
     ws.on("error", (error) => {
-      if (attached || !ownsDial()) return;
+      if (attached || !ownsDial() || unexpectedResponseHandled) return;
       dialErrorRecorded = true;
       this.markDialStatus(link.node, gen, "error", {
         lastError: sanitizePeerDiagnosticText(error.message || "peer connection error"),
@@ -5495,6 +5610,7 @@ function parseUpgradeHttpStatus(error: Error): number | undefined {
 
 function isNonReconnectablePeerClose(code: number, detail: string): boolean {
   if (code === 4403) return true;
+  if (code === 4401 && detail.startsWith("This invitation")) return true;
   if (
     code === 4409 &&
     (detail === "node_id_conflict" ||
@@ -5556,6 +5672,7 @@ function describePeerCloseError(
   if (code === 1000 || code === 1001) return undefined;
   const detail = sanitizePeerDiagnosticText(reason.toString("utf8"));
   if (code === 4401) {
+    if (detail.startsWith("This invitation")) return detail;
     if (isRelay && detail.toLowerCase().startsWith("relay member revoked")) {
       return detail.includes("4401") ? detail : `${detail} (4401)`;
     }
@@ -5589,9 +5706,21 @@ function describePeerCloseError(
   }
 }
 
-function rejectUpgrade(socket: Duplex, status: number, text: string): void {
+function rejectUpgrade(
+  socket: Duplex,
+  status: number,
+  text: string,
+  extraHeaders?: Record<string, string>,
+): void {
   try {
-    socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    let headerBlock = `HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n`;
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        if (!/^[\w-]+$/.test(key) || /[\r\n]/.test(value)) continue;
+        headerBlock += `${key}: ${value}\r\n`;
+      }
+    }
+    socket.write(`${headerBlock}\r\n`);
   } catch {
     // Ignore write failure on already-closed socket.
   }

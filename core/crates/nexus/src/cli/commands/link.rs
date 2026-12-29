@@ -154,6 +154,11 @@ impl LinkError {
                             | "relay_unavailable"
                             | "relay_env_override"
                             | "local_operator_token_timeout"
+                            | "invite_malformed"
+                            | "invite_expired"
+                            | "invite_used"
+                            | "invite_refused"
+                            | "peer_removed"
                     )
                 ) {
                     return err.message.clone();
