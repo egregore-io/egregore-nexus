@@ -6,7 +6,7 @@
 // - `opencode attach <url> ...` (interactive headed PTY viewer)
 // Zero network, zero real logins.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -211,7 +211,35 @@ if (args[0] === 'acp') {
           const bgMatch = promptText.match(/\[spawn-bg:([A-Za-z0-9_-]+)\]/);
           const streamToolMatch = promptText.match(/\[bridge-stream-tool:([A-Za-z0-9_-]+)\]/);
           const selfStartMatch = promptText.match(/\[bridge-self-start:([A-Za-z0-9_-]+)\]/);
-          if (bgMatch) {
+          const selfRestartMatch = promptText.match(/\[self-restart:([A-Za-z0-9_-]+)(?::(now))?\]/);
+          if (selfRestartMatch) {
+            const target = selfRestartMatch[1];
+            const isNow = selfRestartMatch[2] === 'now';
+            const cli = process.env.NEXUS_CLI || 'nexus';
+            const args = ['restart', target];
+            if (isNow) args.push('--now');
+            args.push('--json');
+            const res = spawnSync(cli, args, {
+              encoding: 'utf8',
+              timeout: 15_000,
+              env: process.env,
+            });
+            record('self_restart_called', {
+              target,
+              now: isNow,
+              status: res.status ?? 1,
+              stdout: (res.stdout || '').trim().slice(0, 400),
+              stderr: (res.stderr || '').trim().slice(0, 300),
+              pid: process.pid,
+            });
+            await bridgeCall('/event', {
+              method: 'POST',
+              body: { kind: 'text', data: { itemId: `item_${turn.id}`, text: `self-restart-ack:${target}:${res.status ?? 1}` } },
+            });
+            await bridgeCall('/event', { method: 'POST', body: { kind: 'turn_end', data: {} } });
+            await bridgeCall('/status', { method: 'POST', body: { busy: false } });
+            await bridgeCall(`/turn/${turnId}/complete`, { method: 'POST', body: {} });
+          } else if (bgMatch) {
             const tag = bgMatch[1];
             const bg = spawn('sleep', ['120'], {
               env: { ...process.env, NEXUS_BG_TAG: tag },

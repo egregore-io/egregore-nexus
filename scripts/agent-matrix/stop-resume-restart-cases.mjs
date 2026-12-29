@@ -545,7 +545,7 @@ export async function runLifecycleCase2Resume(ctx) {
             emptyResumeMs,
             emptyOk
               ? `stopped before first turn and resumed in ${emptyResumeMs}ms`
-              : `stopErr=${JSON.stringify(emptyStopRes.error || null)} stopTimedOut=${emptyOff.timedOut} resumeRc=${emptyResumeCmd.status} ms=${emptyResumeMs} presence=${emptyResumed?.presence} p=${emptyPrompt.detail} stderr=${(emptyResumeCmd.stderr || emptyResumeCmd.stdout).trim().slice(0, 200)}`,
+              : `stopErr=${JSON.stringify(emptyStopRes.error || null)} stopTimedOut=${emptyOff.timedOut} resumeRc=${emptyResumeCmd.status} ms=${emptyResumeMs} presence=${emptyResumed?.presence} p=${emptyPrompt.detail} stderr=${cleanDiagnosticStderr(emptyResumeCmd.stderr || emptyResumeCmd.stdout, 200)}`,
           );
           if (emptyResumed?.sessionId) {
             await stopAgent(emptyResumed, `c2empty_clean_${tag}`).catch(() => null);
@@ -557,7 +557,7 @@ export async function runLifecycleCase2Resume(ctx) {
             `${tag}:stop-resume-before-first-turn`,
             false,
             emptyLaunchRes.elapsedMs,
-            `launch failed (rc=${emptyLaunchRes.status}): ${(emptyLaunchRes.stderr || emptyLaunchRes.stdout).trim().slice(0, 220)}`,
+            `launch failed (rc=${emptyLaunchRes.status}): ${cleanDiagnosticStderr(emptyLaunchRes.stderr || emptyLaunchRes.stdout, 220)}`,
           );
         }
       }
@@ -623,40 +623,54 @@ export async function runLifecycleCase3Restart(ctx) {
         continue;
       }
 
-      // 3a. Restart while idle.
+      const sharedServerPids = () =>
+        harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
+      const wantPids = expectedStandinCount(harness, mode);
+
+      // 3a. Restart while idle via dedicated `nexus restart <name> --json` CLI (without Gateway).
       {
         const p0 = await verifyPromptRoundTrip(member, harness, mode, `c3p0-${tag}`);
         const oldPids = findLiveStandinPids(harness, mode);
-        const { res: rstRes, elapsedMs } = await restartAgent(member, `c3idle_${tag}`);
+        const rstCmd = await runCmdAsync(nexusBin(), ['restart', '--json', name], { timeoutMs: 30_000 });
+        const parsed = parseRestartCliJson(rstCmd.stdout);
         const after = (await waitMemberPresence(name, 'online', 8_000)).member;
-        const oldGone = await waitPidsGone(oldPids, 4_000);
+        const exempt = sharedServerPids();
+        const nonSharedOld = oldPids.filter((pid) => !exempt.includes(pid));
+        await waitPidsGone(nonSharedOld, 4_000);
         const newPids = findLiveStandinPids(harness, mode);
-        const wantPids = expectedStandinCount(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: rstCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: exempt,
+        });
         const p1 = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3p1-${tag}`)
           : { ok: false, detail: 'offline' };
         const ok =
           p0.ok &&
-          !rstRes.error &&
+          rstCmd.status === 0 &&
+          parsed?.sessionId === member.sessionId &&
+          parsed?.scheduled !== true &&
           after?.presence === 'online' &&
           after.agentId === member.agentId &&
           after.sessionId === member.sessionId &&
-          elapsedMs <= FAST_LIMIT_MS &&
-          oldGone.ok &&
-          newPids.length === wantPids &&
+          inc.ok &&
           p1.ok;
         recordResult(
           caseName,
           `${tag}:restart-idle`,
           ok,
-          elapsedMs,
+          rstCmd.elapsedMs,
           ok
-            ? `restarted idle in ${elapsedMs}ms oldPidGone newPids=${newPids.length}/${wantPids} answered prompt`
-            : `p0=${p0.ok} err=${JSON.stringify(rstRes.error || null)} ms=${elapsedMs} oldAlive=[${oldGone.alive.join(',')}] newPids=[${newPids.join(',')}](want ${wantPids}) p1=${p1.detail}`,
+            ? `restarted idle via nexus restart in ${rstCmd.elapsedMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] answered prompt`
+            : `p0=${p0.ok} rc=${rstCmd.status} ms=${rstCmd.elapsedMs} parsed=${JSON.stringify(parsed)} inc=${inc.ok ? 'ok' : inc.reason} p1=${p1.detail} stderr=${cleanDiagnosticStderr(rstCmd.stderr, 160)}`,
         );
       }
 
-      // 3b. Restart while busy (2.5s active turn fired WITHOUT awaiting first!) -> must WAIT until turn completes.
+      // 3b. Restart while busy (2.5s active turn) via `nexus restart <name>` -> must WAIT and explain why.
       {
         const tok = `c3busy_${harness}_${mode}_${crypto.randomBytes(2).toString('hex')}`;
         const tSend = Date.now();
@@ -664,30 +678,50 @@ export async function runLifecycleCase3Restart(ctx) {
           nexusHome,
           timeoutMs: 12_000,
         });
+        const oldPids = findLiveStandinPids(harness, mode);
         const promptPromise = sendPromptFire(member, `[bridge-hold:${tok}:2500]`, `c3busy_${tag}`);
         const sawPrompt = await waitForJournalPrompt(readJournalSince, harness, tSend - 200, tok, 8_000);
-        await sleep(250);
-        const { res: rstRes, elapsedMs } = await restartAgent(member, `c3busy_${tag}`);
+        await sleep(300);
+        const rstCmd = await runCmdAsync(nexusBin(), ['restart', name], { timeoutMs: 30_000 });
         await promptPromise.catch(() => null);
         const finished = await holdDone;
         const after = (await waitMemberPresence(name, 'online', 8_000)).member;
+        const exempt = sharedServerPids();
+        await waitPidsGone(oldPids.filter((pid) => !exempt.includes(pid)), 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: rstCmd.elapsedMs,
+          maxMs: 15_000,
+          sharedServerPids: exempt,
+        });
         const pAfter = after?.presence === 'online'
           ? await verifyPromptRoundTrip(after, harness, mode, `c3busy-after-${tag}`)
           : { ok: false, detail: 'offline' };
-        const waitedForTurn = elapsedMs >= 1_500 && finished.ok;
-        const ok = sawPrompt && !rstRes.error && waitedForTurn && after?.presence === 'online' && pAfter.ok;
+        const waitedForTurn = rstCmd.elapsedMs >= 1_500 && finished.ok;
+        const explainsWait = /waiting for .* to become idle:/i.test(rstCmd.stderr);
+        const ok =
+          sawPrompt &&
+          rstCmd.status === 0 &&
+          waitedForTurn &&
+          explainsWait &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          pAfter.ok;
         recordResult(
           caseName,
           `${tag}:restart-while-busy-waits`,
           ok,
-          elapsedMs,
+          rstCmd.elapsedMs,
           ok
-            ? `waited ${elapsedMs}ms for active turn to finish before restarting, then answered prompt`
-            : `sawPrompt=${sawPrompt} err=${JSON.stringify(rstRes.error || null)} elapsed=${elapsedMs}ms holdDone=${finished.ok} presence=${after?.presence} pAfter=${pAfter.detail}`,
+            ? `waited ${rstCmd.elapsedMs}ms for active turn (${cleanDiagnosticStderr(rstCmd.stderr, 100)}), then answered prompt`
+            : `sawPrompt=${sawPrompt} rc=${rstCmd.status} elapsed=${rstCmd.elapsedMs}ms holdDone=${finished.ok} explainsWait=${explainsWait} inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail} stderr=${cleanDiagnosticStderr(rstCmd.stderr, 160)}`,
         );
       }
 
-      // 3c. Restart while headed composer has half-typed draft -> must refuse & say why (draft/typing).
+      // 3c. Restart while headed composer has half-typed draft -> refuses naming draft, while `--now` overrides.
       if (mode === 'headed' && (harness === 'claude' || harness === 'agy')) {
         const draftWatch = waitForSessionReply(member.sessionId, 'draft-ready', '', {
           nexusHome,
@@ -699,15 +733,134 @@ export async function runLifecycleCase3Restart(ctx) {
         const { res: rstRes, elapsedMs } = await restartAgent(member, `c3draft_${tag}`);
         const errMsg = String(rstRes.error?.message || '');
         const explainsDraft = Boolean(rstRes.error) && /draft|typing|human|input|composer/i.test(errMsg);
-        const ok = ready.ok && explainsDraft;
+        const oldPids = findLiveStandinPids(harness, mode);
+        const nowCmd = await runCmdAsync(nexusBin(), ['restart', '--now', '--json', name], { timeoutMs: 25_000 });
+        const afterNow = (await waitMemberPresence(name, 'online', 8_000)).member;
+        await waitPidsGone(oldPids, 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const nowInc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: nowCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: [],
+        });
+        const pNow = afterNow?.presence === 'online'
+          ? await verifyPromptRoundTrip(afterNow, harness, mode, `c3draft-now-${tag}`)
+          : { ok: false, detail: 'offline' };
+        const ok = ready.ok && explainsDraft && nowCmd.status === 0 && nowInc.ok && pNow.ok;
         recordResult(
           caseName,
           `${tag}:restart-busy-draft-explains`,
           ok,
           elapsedMs,
           ok
-            ? `refused with clear reason: ${errMsg.slice(0, 140)}`
-            : `ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)} (expected refusal naming draft/typing)`,
+            ? `refused (${errMsg.slice(0, 90)}); --now overrode draft in ${nowCmd.elapsedMs}ms and answered prompt`
+            : `ready=${ready.ok} err=${JSON.stringify(rstRes.error || null)} nowRc=${nowCmd.status} nowInc=${nowInc.ok ? 'ok' : nowInc.reason} pNow=${pNow.detail} stderr=${cleanDiagnosticStderr(nowCmd.stderr, 140)}`,
+        );
+      }
+
+      // 3d. `nexus restart <name> --now` while busy with a 15s turn -> does NOT wait.
+      {
+        const tok = `c3now_${harness}_${mode}_${crypto.randomBytes(2).toString('hex')}`;
+        const tSend = Date.now();
+        const oldPids = findLiveStandinPids(harness, mode);
+        const promptPromise = sendPromptFire(member, `[bridge-hold:${tok}:15000]`, `c3now_${tag}`);
+        const sawPrompt = await waitForJournalPrompt(readJournalSince, harness, tSend - 200, tok, 8_000);
+        await sleep(250);
+        const nowCmd = await runCmdAsync(nexusBin(), ['restart', '--now', '--json', name], { timeoutMs: 25_000 });
+        await promptPromise.catch(() => null);
+        const parsed = parseRestartCliJson(nowCmd.stdout);
+        const after = (await waitMemberPresence(name, 'online', 8_000)).member;
+        const exempt = sharedServerPids();
+        await waitPidsGone(oldPids.filter((pid) => !exempt.includes(pid)), 4_000);
+        const newPids = findLiveStandinPids(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: nowCmd.elapsedMs,
+          maxMs: FAST_LIMIT_MS,
+          sharedServerPids: exempt,
+        });
+        const pAfter = after?.presence === 'online'
+          ? await verifyPromptRoundTrip(after, harness, mode, `c3now-after-${tag}`)
+          : { ok: false, detail: 'offline' };
+        const ok =
+          sawPrompt &&
+          nowCmd.status === 0 &&
+          parsed?.now === true &&
+          parsed?.sessionId === member.sessionId &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          after.agentId === member.agentId &&
+          after.sessionId === member.sessionId &&
+          pAfter.ok;
+        recordResult(
+          caseName,
+          `${tag}:restart-now-does-not-wait`,
+          ok,
+          nowCmd.elapsedMs,
+          ok
+            ? `--now restarted mid-15s-turn in ${nowCmd.elapsedMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] and answered prompt`
+            : `sawPrompt=${sawPrompt} rc=${nowCmd.status} ms=${nowCmd.elapsedMs} parsed=${JSON.stringify(parsed)} inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail} stderr=${cleanDiagnosticStderr(nowCmd.stderr, 160)}`,
+        );
+      }
+
+      // 3e. Self-restart: privileged agent invokes `nexus restart <self> --now --json` from its own process and comes back.
+      if (mode === 'headless' || harness !== 'codex') {
+        const grantCmd = runCmd(nexusBin(), ['admin', 'grant-tier', name, 'admin'], { timeoutMs: 10_000 });
+        const oldPids = findLiveStandinPids(harness, mode);
+        const tSelf = Date.now();
+        await sendPromptFire(member, `[self-restart:${name}:now]`, `c3self_${tag}`).catch(() => null);
+        let selfEntry = null;
+        const callDeadline = Date.now() + 10_000;
+        while (Date.now() < callDeadline) {
+          const hits = readJournalSince(tSelf - 200).filter(
+            (e) => e.event === 'self_restart_called' && e.target === name,
+          );
+          if (hits.length > 0) {
+            selfEntry = hits[hits.length - 1];
+            break;
+          }
+          await sleep(100);
+        }
+        const selfParsed = selfEntry ? parseRestartCliJson(selfEntry.stdout) : null;
+        const gone = await waitPidsGone(oldPids, 10_000);
+        const after = (await waitMemberPresence(name, 'online', 10_000)).member;
+        const selfMs = Date.now() - tSelf;
+        const newPids = findLiveStandinPids(harness, mode);
+        const inc = evaluateIncarnationTransition({
+          beforePids: oldPids,
+          afterPids: newPids,
+          expectedCount: wantPids,
+          elapsedMs: selfMs,
+          maxMs: 10_000,
+          sharedServerPids: [],
+        });
+        const pAfter = after?.presence === 'online'
+          ? await verifyPromptRoundTrip(after, harness, mode, `c3self-after-${tag}`)
+          : { ok: false, detail: 'offline' };
+        const ok =
+          grantCmd.status === 0 &&
+          selfEntry?.status === 0 &&
+          selfParsed?.scheduled === true &&
+          selfParsed?.sessionId === member.sessionId &&
+          gone.ok &&
+          inc.ok &&
+          after?.presence === 'online' &&
+          after.agentId === member.agentId &&
+          after.sessionId === member.sessionId &&
+          pAfter.ok;
+        recordResult(
+          caseName,
+          `${tag}:self-restart`,
+          ok,
+          selfMs,
+          ok
+            ? `self-restarted detached in ${selfMs}ms pids=[${oldPids.join(',')}]->[${newPids.join(',')}] same identity and answered prompt`
+            : `grantRc=${grantCmd.status} selfStatus=${selfEntry?.status ?? 'missing'} parsed=${JSON.stringify(selfParsed)} selfStderr=${cleanDiagnosticStderr(selfEntry?.stderr || '', 120)} oldAlive=[${gone.alive.join(',')}] inc=${inc.ok ? 'ok' : inc.reason} presence=${after?.presence} pAfter=${pAfter.detail}`,
         );
       }
 
@@ -1210,6 +1363,78 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
 // ---------------------------------------------------------------------------
 // Pure verification helpers (unit-tested in stop-resume-restart-cases.test.mjs)
 // ---------------------------------------------------------------------------
+export function cleanDiagnosticStderr(raw, maxLen = 200) {
+  const cleaned = String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/weak version [`']?GLIBC_[\d.]+[`']? not found/i.test(line))
+    .join(' | ');
+  return cleaned.slice(0, maxLen);
+}
+
+export function parseRestartCliJson(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(text.slice(start, end + 1));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+function runCmdAsync(cmd, args, opts = {}) {
+  const started = Date.now();
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      env: { ...process.env, ...(opts.env || {}) },
+      cwd: opts.cwd || '/work',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const finish = (status, signal = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        status: status ?? (signal ? 128 : 1),
+        signal,
+        stdout,
+        stderr,
+        elapsedMs: Date.now() - started,
+      });
+    };
+    child.stdout?.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr?.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', (err) => {
+      stderr += String(err?.message || err);
+      finish(1, null);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {}
+      finish(124, 'SIGKILL');
+    }, timeoutMs);
+  });
+}
+
 export function evaluateTerminalAttachOutput({
   output,
   expectedTokens,

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  cleanDiagnosticStderr,
   evaluateIncarnationTransition,
   evaluateTerminalAttachOutput,
   isPooledCodexAppServerArgv,
+  parseRestartCliJson,
 } from './stop-resume-restart-cases.mjs';
 
 test('evaluateTerminalAttachOutput rejects silent timeout with zero output', () => {
@@ -171,4 +173,25 @@ test('isPooledCodexAppServerArgv matches only app-server --listen with exact poo
   });
   assert.equal(staleViewer.ok, false);
   assert.match(staleViewer.reason, /surviving=\[101\]/);
+});
+
+test('cleanDiagnosticStderr strips glibc weak-version loader noise while preserving real errors', () => {
+  const noisy = [
+    "/work/nexus-active/bin/nexus: /lib/x86_64-linux-gnu/libc.so.6: weak version `GLIBC_2.39' not found (required by /work/nexus-active/bin/nexus)",
+    'Error: session has no persisted transcript to resume',
+  ].join('\n');
+  assert.equal(cleanDiagnosticStderr(noisy), 'Error: session has no persisted transcript to resume');
+  assert.equal(cleanDiagnosticStderr(''), '');
+});
+
+test('parseRestartCliJson parses clean and prefixed JSON payloads from nexus restart --json', () => {
+  assert.deepEqual(
+    parseRestartCliJson('{"name":"demo","sessionId":"s_1","scheduled":true,"now":true}\n'),
+    { name: 'demo', sessionId: 's_1', scheduled: true, now: true },
+  );
+  assert.deepEqual(
+    parseRestartCliJson('notice line\n{"sessionId":"s_2","scheduled":false}\n'),
+    { sessionId: 's_2', scheduled: false },
+  );
+  assert.equal(parseRestartCliJson('not json'), null);
 });

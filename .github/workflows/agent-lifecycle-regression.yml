@@ -35,7 +35,7 @@ on:
       filter:
         description: 'Comma-separated matrix case filter'
         required: false
-        default: 'lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off'
+        default: 'lifecycle-case3-restart,lifecycle-case5-messages,lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off'
       harnesses:
         description: 'Comma-separated harnesses (empty = all four: claude,codex,agy,opencode)'
         required: false
@@ -100,11 +100,11 @@ jobs:
 
       - name: Run offline stand-in lifecycle regression matrix
         env:
-          MATRIX_FILTER: ${{ inputs.filter || 'lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off' }}
+          MATRIX_FILTER: ${{ inputs.filter || 'lifecycle-case3-restart,lifecycle-case5-messages,lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off' }}
           NEXUS_MATRIX_HARNESSES: ${{ inputs.harnesses || '' }}
           NEXUS_MATRIX_SOAK_CYCLES: ${{ inputs.soak_cycles || '20' }}
         run: |
           bash scripts/nexus-agent-matrix.sh \
             --stage "${RUNNER_TEMP}/nexus-lifecycle-stage" \
             --filter "${MATRIX_FILTER}" \
-            --timeout 480
+            --timeout 600
