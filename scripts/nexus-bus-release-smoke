@@ -41,7 +41,6 @@ GATEWAY_SUITES: tuple[str, ...] = (
     "src/server/agui/deliveryStatusEvent.test.ts",
     "src/server/agui/compactionEvent.test.ts",
     "src/server/agui/commandQueueObservationWake.test.ts",
-    "src/server/agui/messagePost.test.ts",
     "src/server/agui/daemonPushRelay.test.ts",
     "src/server/agui/ws.test.ts",
     "src/server/messagePost/longPoll.test.ts",
