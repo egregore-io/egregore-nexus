@@ -8,6 +8,7 @@ import {
   evaluateTerminalAttachOutput,
   isPooledCodexAppServerArgv,
   parseRestartCliJson,
+  waitForRestartTeardownWindow,
 } from './stop-resume-restart-cases.mjs';
 
 test('evaluateTerminalAttachOutput rejects silent timeout with zero output', () => {
@@ -316,4 +317,74 @@ test('evaluateCase5MessageOutcome rejects accepted-but-lost, refused-but-deliver
   );
   assert.equal(doubledStopped.ok, false);
   assert.match(doubledStopped.reason, /delivered 2 times/i);
+});
+
+test('waitForRestartTeardownWindow fails on deadline when old PID stays alive past timeout', async () => {
+  let clock = 0;
+  let sentCount = 0;
+  const res = await waitForRestartTeardownWindow({
+    nonSharedOldPids: [77],
+    isRestartSettled: () => false,
+    // PID 77 stays alive past the 6000ms deadline and only exits later at 7000ms.
+    isPidAlive: (pid) => pid === 77 && clock < 7_000,
+    timeoutMs: 6_000,
+    pollMs: 500,
+    nowFn: () => clock,
+    sleepFn: async (ms) => {
+      clock += ms;
+    },
+  });
+  assert.equal(res.observedExit, false);
+  assert.match(res.reason, /timed out after 6000ms/i);
+  if (res.observedExit) sentCount += 1;
+  assert.equal(sentCount, 0);
+
+  const gate = evaluateCase5MessageOutcome(
+    validCase5Input({
+      sentWhileRestartInFlight: res.observedExit,
+      teardownSyncReason: res.reason,
+    }),
+  );
+  assert.equal(gate.ok, false);
+  assert.match(gate.reason, /timed out after 6000ms/i);
+});
+
+test('waitForRestartTeardownWindow rejects settled restart and empty PID list, and passes on observed exit while pending', async () => {
+  let clock = 0;
+  const settled = await waitForRestartTeardownWindow({
+    nonSharedOldPids: [77],
+    isRestartSettled: () => clock >= 100,
+    isPidAlive: () => true,
+    timeoutMs: 6_000,
+    pollMs: 50,
+    nowFn: () => clock,
+    sleepFn: async (ms) => {
+      clock += ms;
+    },
+  });
+  assert.equal(settled.observedExit, false);
+  assert.match(settled.reason, /settled/i);
+
+  const noPids = await waitForRestartTeardownWindow({
+    nonSharedOldPids: [],
+    isRestartSettled: () => false,
+    isPidAlive: () => false,
+  });
+  assert.equal(noPids.observedExit, false);
+  assert.match(noPids.reason, /no non-shared old/i);
+
+  let okClock = 0;
+  const observed = await waitForRestartTeardownWindow({
+    nonSharedOldPids: [77],
+    isRestartSettled: () => false,
+    isPidAlive: (pid) => pid === 77 && okClock < 150,
+    timeoutMs: 6_000,
+    pollMs: 50,
+    nowFn: () => okClock,
+    sleepFn: async (ms) => {
+      okClock += ms;
+    },
+  });
+  assert.equal(observed.observedExit, true);
+  assert.deepEqual(observed.exitedPids, [77]);
 });

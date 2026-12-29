@@ -1130,10 +1130,6 @@ export async function runLifecycleCase5Messages(ctx) {
 
       // 2. DURING restart (synchronize with daemon entering restart / tearing down old PID).
       const duringTok = `tok_c5during_${tag}_${crypto.randomBytes(3).toString('hex')}`;
-      const duringWatch = waitForSessionReply(member.sessionId, '', duringTok, {
-        nexusHome,
-        timeoutMs: 18_000,
-      });
       const sharedExempt =
         harness === 'codex' && mode === 'headed' ? findPooledCodexAppServerPids(nexusHome) : [];
       const oldPids = findLiveStandinPids(harness, mode);
@@ -1143,17 +1139,26 @@ export async function runLifecycleCase5Messages(ctx) {
         rstSettled = true;
       });
       // Wait until restart_runtime has passed its idle gate, acquired the restart fence,
-      // and torn down the old stand-in PID (never fire before teardown starts, which would
-      // race ahead of the idle check on non-`--now` restart).
-      const syncDeadline = Date.now() + 6_000;
-      while (!rstSettled && Date.now() < syncDeadline) {
-        if (nonSharedOld.length > 0 && nonSharedOld.some((pid) => !pidAlive(pid))) break;
-        await sleep(5);
+      // and torn down the old non-shared stand-in PID while restart is still pending.
+      // On timeout or premature settlement, fail without sending the prompt.
+      const teardownSync = await waitForRestartTeardownWindow({
+        nonSharedOldPids: nonSharedOld,
+        isRestartSettled: () => rstSettled,
+        timeoutMs: 6_000,
+        pollMs: 5,
+      });
+      const sentWhileRestartInFlight = teardownSync.observedExit && !rstSettled;
+      let duringWatch = null;
+      let duringRes = null;
+      if (sentWhileRestartInFlight) {
+        duringWatch = waitForSessionReply(member.sessionId, '', duringTok, {
+          nexusHome,
+          timeoutMs: 18_000,
+        });
+        duringRes = await sendPromptFire(member, duringTok, `c5during_${tag}`).catch((e) => ({
+          transportError: String(e?.message || e),
+        }));
       }
-      const sentWhileRestartInFlight = !rstSettled;
-      const duringRes = await sendPromptFire(member, duringTok, `c5during_${tag}`).catch((e) => ({
-        transportError: String(e?.message || e),
-      }));
       const { res: rstRes, elapsedMs: rstMs } = await rstPromise;
       await waitMemberPresence(name, 'online', 8_000);
       await waitPidsGone(nonSharedOld, 4_000);
@@ -1166,7 +1171,9 @@ export async function runLifecycleCase5Messages(ctx) {
         maxMs: 15_000,
         sharedServerPids: sharedExempt,
       });
-      const duringReply = await duringWatch;
+      const duringReply = duringWatch
+        ? await duringWatch
+        : { ok: false, detail: teardownSync.reason || 'restart teardown not observed' };
 
       // 3. WHILE STOPPED (require clean stop + verify exact outcome and matching delivery count).
       const { res: stopRes } = await stopAgent(member, `c5stop_${tag}`).catch((e) => ({
@@ -1202,6 +1209,7 @@ export async function runLifecycleCase5Messages(ctx) {
         restartOk: !rstRes?.error && !rstRes?.transportError && rstInc.ok,
         restartReason: rstRes?.error?.message || rstRes?.transportError || (rstInc.ok ? '' : rstInc.reason),
         sentWhileRestartInFlight,
+        teardownSyncReason: teardownSync.reason,
         duringOutcome,
         duringReplyOk: duringReply.ok,
         duringCount,
@@ -1414,6 +1422,50 @@ export async function runLifecycleCase6DaemonRestart(ctx) {
 // ---------------------------------------------------------------------------
 // Pure verification helpers (unit-tested in stop-resume-restart-cases.test.mjs)
 // ---------------------------------------------------------------------------
+export async function waitForRestartTeardownWindow({
+  nonSharedOldPids,
+  isRestartSettled,
+  isPidAlive = pidAlive,
+  timeoutMs = 6_000,
+  pollMs = 5,
+  nowFn = Date.now,
+  sleepFn = sleep,
+}) {
+  const pids = Array.isArray(nonSharedOldPids) ? nonSharedOldPids : [];
+  if (pids.length === 0) {
+    return { observedExit: false, exitedPids: [], reason: 'no non-shared old stand-in PID to observe' };
+  }
+  const deadline = nowFn() + timeoutMs;
+  while (true) {
+    if (isRestartSettled()) {
+      return {
+        observedExit: false,
+        exitedPids: [],
+        reason: 'restart settled before old stand-in PID exit was observed',
+      };
+    }
+    const exitedPids = pids.filter((pid) => !isPidAlive(pid));
+    if (exitedPids.length > 0) {
+      if (isRestartSettled()) {
+        return {
+          observedExit: false,
+          exitedPids: [],
+          reason: 'restart settled before old stand-in PID exit was observed',
+        };
+      }
+      return { observedExit: true, exitedPids, reason: '' };
+    }
+    if (nowFn() >= deadline) {
+      return {
+        observedExit: false,
+        exitedPids: [],
+        reason: `timed out after ${timeoutMs}ms waiting for old stand-in PID(s) [${pids.join(',')}] to exit while restart pending`,
+      };
+    }
+    await sleepFn(pollMs);
+  }
+}
+
 export function classifyPromptOutcome(res) {
   if (!res || typeof res !== 'object' || res.transportError) {
     return 'transport_error';
@@ -1430,6 +1482,7 @@ export function evaluateCase5MessageOutcome({
   restartOk,
   restartReason = '',
   sentWhileRestartInFlight,
+  teardownSyncReason = '',
   duringOutcome,
   duringReplyOk,
   duringCount,
@@ -1451,7 +1504,12 @@ export function evaluateCase5MessageOutcome({
     return { ok: false, reason: `restart failed (${restartReason || 'error'})` };
   }
   if (!sentWhileRestartInFlight) {
-    return { ok: false, reason: 'during-restart prompt was not sent while restart was in flight' };
+    return {
+      ok: false,
+      reason: teardownSyncReason
+        ? `during-restart prompt was not sent while restart was in flight (${teardownSyncReason})`
+        : 'during-restart prompt was not sent while restart was in flight',
+    };
   }
   if (duringOutcome === 'transport_error') {
     return { ok: false, reason: 'during-restart prompt hit a transport error' };
