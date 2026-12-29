@@ -7,6 +7,8 @@
 //! fail-closed empty-stdout timeout/disconnect/absent-socket fallback ->
 //! TUI-first race dismissal (`409 already_settled`).
 
+#![cfg(unix)]
+
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
