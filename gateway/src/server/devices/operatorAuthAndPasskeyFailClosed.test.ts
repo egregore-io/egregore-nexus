@@ -854,6 +854,8 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       const dir = await mkdtemp(join(tmpdir(), `nexus-t1108-c-${name}-`));
       tempDirs.push(dir);
       const db = createClient({ url: pathToFileURL(join(dir, "gw.sqlite")).href });
+      await db.execute("PRAGMA busy_timeout = 5000");
+      await db.execute("PRAGMA journal_mode = WAL");
       await migrateGatewayStore(db);
   await applyGatewayDurableTestSchema(db);
       cleanups.push(() => db.close());
@@ -989,16 +991,16 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
 
     // Register owner passkey on Node A via HTTP
     const passkey = generateEs256Passkey("cred_replicated_owner");
-    const chgA = (await (
-      await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/devices/owner/challenge`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-nexus-operator-token": nodeA.opToken,
-        },
-        body: JSON.stringify({ ownerName: "Owner", label: "Synced Owner Key" }),
-      })
-    ).json()) as { challengeId: string; challengeB64: string };
+    const chgARes = await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/devices/owner/challenge`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-nexus-operator-token": nodeA.opToken,
+      },
+      body: JSON.stringify({ ownerName: "Owner", label: "Synced Owner Key" }),
+    });
+    expect(chgARes.status).toBe(200);
+    const chgA = (await chgARes.json()) as { challengeId: string; challengeB64: string };
     const regA = await fetch(`http://127.0.0.1:${nodeA.port}/api/v1/devices/owner/register`, {
       method: "POST",
       headers: {

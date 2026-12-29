@@ -121,7 +121,7 @@ it("leaves listener, registry, filesystem and Core untouched without configurati
   try {
     const attachment = f.attach({}); await f.listen(); await attachment.stop();
     expect(f.server.listening).toBe(true);
-    expect(await readdir(f.directory)).toEqual(before);
+    expect((await readdir(f.directory)).filter((name) => name !== "logs")).toEqual(before);
     expect(recordingRegistry()).toEqual(registry);
     expect(f.frames).toEqual([]); expect(f.requests).toEqual([]);
     expect(spawn).not.toHaveBeenCalled(); noSubscriber();

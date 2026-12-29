@@ -249,9 +249,8 @@ describe("Gateway member reconciliation against daemon durable agents (read-only
       ]);
   });
 
-  it("reconciles newly-stale ghosts periodically in nowStore and stops its timer cleanly on close", async () => {
-    vi.useFakeTimers();
-    const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-periodic-"));
+  it("reconciles newly-stale ghosts on reconnect bootstrap in nowStore and stops cleanly on close", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-reconnect-"));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
     const nowStore = createGatewayNowStore();
     const bus = new GatewayChangeBus();
@@ -262,7 +261,6 @@ describe("Gateway member reconciliation against daemon durable agents (read-only
     const service = new GatewayProjectionService(db, stub.connection, bus, {
       nowStore,
       fetchDurableAgentIds,
-      reconcileIntervalMs: 1_000,
     });
 
     cleanups.push(async () => {
@@ -278,14 +276,30 @@ describe("Gateway member reconciliation against daemon durable agents (read-only
     expect(fetchDurableAgentIds).toHaveBeenCalledTimes(1);
     expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).toContain("a_orbit");
 
-    daemonAgents = ["a_live", "a_offline"];
-    await vi.advanceTimersByTimeAsync(1_000);
+    const bootstrapFrame = {
+      t: "bootstrap.snapshot",
+      identities: [
+        { agentId: "a_live", name: "alpha", tier: "agent", metadata: { project: "default", kind: "agent" } },
+        { agentId: "a_offline", name: "grace", tier: "agent", metadata: { project: "ops", kind: "local.agent" } },
+        { agentId: "a_orbit", name: "orbit", tier: "agent", metadata: { project: "default", kind: "agent" } },
+      ],
+      runtimes: [],
+    } as unknown as ProjectionFrame;
 
-    expect(fetchDurableAgentIds).toHaveBeenCalledTimes(2);
+    // Initial bootstrap establishes baseline; reconnect bootstrap triggers member reconciliation.
+    stub.receive(bootstrapFrame);
+    expect(fetchDurableAgentIds).toHaveBeenCalledTimes(1);
+
+    daemonAgents = ["a_live", "a_offline"];
+    stub.receive(bootstrapFrame);
+
+    await vi.waitFor(() => {
+      expect(fetchDurableAgentIds).toHaveBeenCalledTimes(2);
+    });
     expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).not.toContain("a_orbit");
 
     await service.close();
-    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await service.reconcileMembersNow()).toEqual({ status: "aborted", droppedAgentIds: [] });
     expect(fetchDurableAgentIds).toHaveBeenCalledTimes(2);
   });
 

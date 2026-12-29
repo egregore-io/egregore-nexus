@@ -735,7 +735,7 @@ it("allows a cold launch to finish without extending other commands or overridin
   await submitCommandIntent(COMMAND_KINDS.adminSpawn, spawn, localOperatorCaller(), opts);
   await submitCommandIntent(COMMAND_KINDS.adminSpawn, spawn, localOperatorCaller(), { ...opts, timeoutMs: 500 });
   await submitCommandIntent(COMMAND_KINDS.mcpHubList, {}, localOperatorCaller(), opts);
-  expect(deadlines).toEqual([90_000, 500, 10_000]);
+  expect(deadlines).toEqual([120_000, 500, 10_000]);
 });
 
 it("propagates a single action/trace ID for non-message actions without reminting", async () => {

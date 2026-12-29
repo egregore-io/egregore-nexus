@@ -22,6 +22,7 @@ import { GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS } from "./durableExtendedSch
 import { allocateDurableSequenceId } from "./durableSequences";
 import { addMultisetDigests, LEGACY_GATEWAY_IMPORT_MARKER, LEGACY_GATEWAY_INGRESS_CALLER_PRINCIPAL_MARKER } from "./legacyImport";
 import {
+  CURRENT_GATEWAY_SCHEMA_NAME,
   CURRENT_GATEWAY_SCHEMA_VERSION,
   parseExpectedGatewaySchemaTables,
   runGatewayPluginLifecycleMigration,
@@ -614,7 +615,7 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
         nexusHome: mock.nexusHome,
       });
       mock.state.inMigrationHook = false;
-      expect(firstRun.schemaVersion).toBe(14);
+      expect(firstRun.schemaVersion).toBe(CURRENT_GATEWAY_SCHEMA_VERSION);
       expect(firstRun.legacyImport.imported).toBe(true);
       expect(firstRun.legacyImport.alreadyImported).toBe(false);
       expect(firstRun.legacyImport.rowsImported).toBeGreaterThanOrEqual(8);
@@ -686,10 +687,11 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
 
       // 4. Simulate daemon restart rotating boot-scoped token -> Gateway refreshes transparently.
       mock.state.activeToken = "nx_plg_gateway_boot_2";
-      const mig = await db.execute(
-        "SELECT version, name FROM gateway_schema_migrations WHERE version = 14",
-      );
-      expect(mig.rows).toMatchObject([{ version: 14, name: "gateway_ingress_caller_principal_v14" }]);
+      const mig = await db.execute({
+        sql: "SELECT version, name FROM gateway_schema_migrations WHERE version = ?",
+        args: [CURRENT_GATEWAY_SCHEMA_VERSION],
+      });
+      expect(mig.rows).toMatchObject([{ version: CURRENT_GATEWAY_SCHEMA_VERSION, name: CURRENT_GATEWAY_SCHEMA_NAME }]);
       expect(mock.state.capabilityTokenCalls).toBe(2);
     } finally {
       await closeGatewayStore();
@@ -1293,7 +1295,7 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
       ).rejects.toThrow(/gateway_ingress.*caller_principal_id/i);
       await expect(
         verifyGatewayPluginDbSchemaReady(hookClient, { nexusHome: mock.nexusHome }),
-      ).rejects.toThrow(/expected version >= 14/i);
+      ).rejects.toThrow(new RegExp(`expected version >= ${CURRENT_GATEWAY_SCHEMA_VERSION}`, "i"));
 
       // Run 0.3.1 on-upgrade lifecycle migration while enforcing that every schema probe uses
       // table-qualified `g."col" FROM <table> AS g WHERE 0 = 1` (immune to SQLite DQS_DML=1).
@@ -1330,10 +1332,10 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
       // Boot schema check passes across all 57 declared gateway_* tables (fresh DB without retired
       // gateway_mcp_acl AND upgraded DB that still carries a leftover gateway_mcp_acl table).
       const ready = await verifyGatewayPluginDbSchemaReady(hookClient, { nexusHome: mock.nexusHome });
-      expect(ready.schemaVersion).toBe(14);
+      expect(ready.schemaVersion).toBe(CURRENT_GATEWAY_SCHEMA_VERSION);
       mock.db.exec(`CREATE TABLE IF NOT EXISTS gateway_mcp_acl (id INTEGER PRIMARY KEY, revision INTEGER, doc_json TEXT, updated_at INTEGER, updated_by TEXT)`);
       const readyWithRetiredTable = await verifyGatewayPluginDbSchemaReady(hookClient, { nexusHome: mock.nexusHome });
-      expect(readyWithRetiredTable.schemaVersion).toBe(14);
+      expect(readyWithRetiredTable.schemaVersion).toBe(CURRENT_GATEWAY_SCHEMA_VERSION);
       const adapter = createPluginDbClientAdapter(hookClient, { nexusHome: mock.nexusHome });
       const created = await beginIngress(adapter, {
         idempotencyKey: "k_live_write",
