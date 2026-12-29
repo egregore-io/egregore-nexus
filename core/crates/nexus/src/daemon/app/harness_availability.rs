@@ -380,6 +380,21 @@ mod tests {
         }
     }
 
+    fn clear_harness_override_env() -> crate::cli::ambient::TestEnvGuard {
+        crate::cli::ambient::TestEnvGuard::cleared(&[
+            "NEXUS_CLAUDE_BIN",
+            "CLAUDE_CODE_EXECUTABLE",
+            "NEXUS_CODEX_BIN",
+            "CODEX_PATH",
+            "NEXUS_OPENCODE_BIN",
+            "NEXUS_AGY_BIN",
+            "NEXUS_ANTIGRAVITY_BIN",
+            "NEXUS_HERMES_BIN",
+            "NEXUS_CLAUDE_ACP_CMD",
+            "NEXUS_CLAUDE_ACP_PACKAGE",
+        ])
+    }
+
     async fn test_state() -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("nexus.db");
@@ -397,6 +412,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_path_reports_all_five_harnesses_uninstalled_and_unknown_without_leaking_paths() {
+        let _env = clear_harness_override_env();
         let (_dir, state) = test_state().await;
         let env = vec![("PATH".to_string(), String::new())];
         let resp = compute_harness_availability_with_env(&state, &env, 1_700_000_000_000).await;
@@ -414,6 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn installed_binaries_launchability_signed_in_metadata_and_no_path_leak() {
+        let _env = clear_harness_override_env();
         let (dir, state) = test_state().await;
         let fake_bin = dir.path().join("secret-local-bin-dir");
         fs::create_dir_all(&fake_bin).unwrap();
@@ -541,6 +558,7 @@ mod tests {
 
     #[tokio::test]
     async fn harness_availability_caches_response_within_ttl() {
+        let _env = clear_harness_override_env();
         let (_dir, state) = test_state().await;
         let first = state.harness_availability().await.unwrap();
         let second = state.harness_availability().await.unwrap();
@@ -550,6 +568,7 @@ mod tests {
 
     #[tokio::test]
     async fn split_authority_reads_accounts_items_from_persistent_identity_db() {
+        let _env = clear_harness_override_env();
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("nexus.db");
         let mut cfg = nexus_common::Config::default();
@@ -636,6 +655,7 @@ mod tests {
     #[test]
     fn newer_opencode_reports_headed_false_and_headless_true() {
         use std::os::unix::fs::PermissionsExt;
+        let _env = clear_harness_override_env();
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
@@ -684,6 +704,7 @@ mod tests {
     #[tokio::test]
     async fn with_nexus_cli_path_availability_and_launch_agree_for_all_five_harnesses_installed_after_boot(
     ) {
+        let _env = clear_harness_override_env();
         let (dir, state) = test_state().await;
         let runtime_bin = dir.path().join("runtime").join("bin");
         let empty_system_path = dir.path().join("system-path");
