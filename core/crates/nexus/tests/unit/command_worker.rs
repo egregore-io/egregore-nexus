@@ -1858,15 +1858,11 @@ async fn prompt_timeout_closes_real_preflight_before_prompt_or_slash_compact_ent
     ] {
         for text in ["hello", "/compact"] {
             let exec = Arc::new(ExactDispatchSpy::default());
-            let state = test_state_with_turn_exec(exec.clone()).await;
-            let boot_refs = Arc::strong_count(&state.agent);
-            tokio::time::timeout(Duration::from_secs(1), async {
-                while Arc::strong_count(&state.agent) >= boot_refs {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .expect("fixture boot task must drain before measuring detached work");
+            let mut state = test_state_with_turn_exec(exec.clone()).await;
+            state.wait_for_runtime_identity_ready().await.unwrap();
+            // Boot and scheduler tasks also retain the executor. Give this worker its
+            // own empty hold map so its last clone drops when detached work finishes.
+            state.boot_wait_prompt_holds = Arc::default();
             let caller = state
                 .identity
                 .register(human_register("Alex Morgan", "ck_gate_operator"))
@@ -1902,7 +1898,7 @@ async fn prompt_timeout_closes_real_preflight_before_prompt_or_slash_compact_ent
             // Caller authentication awaits this real presence gate. Claims and terminal
             // settlement use a different gate and remain able to make progress.
             let preflight = state.store.lock_presence_transition().await;
-            let baseline_refs = Arc::strong_count(&state.agent);
+            let baseline_refs = Arc::strong_count(&state.boot_wait_prompt_holds);
             tokio::time::timeout(Duration::from_secs(1), process_next_for_lane(&state, lane))
                 .await
                 .expect("every prompt claim path needs a bounded report deadline")
@@ -1910,7 +1906,7 @@ async fn prompt_timeout_closes_real_preflight_before_prompt_or_slash_compact_ent
             let terminal = repo.get("blocked").await.unwrap().unwrap();
             drop(preflight);
             tokio::time::timeout(Duration::from_secs(1), async {
-                while Arc::strong_count(&state.agent) != baseline_refs {
+                while Arc::strong_count(&state.boot_wait_prompt_holds) != baseline_refs {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1934,15 +1930,11 @@ async fn prompt_timeout_closes_real_preflight_before_prompt_or_slash_compact_ent
 async fn prompt_entered_timeout_retains_uncertainty_after_late_completion() {
     for lane in [WorkerLane::HarnessPrompt, WorkerLane::HarnessSteer] {
         let exec = Arc::new(PromptDispatchBarrier::default());
-        let state = test_state_with_turn_exec(exec.clone()).await;
-        let boot_refs = Arc::strong_count(&state.agent);
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while Arc::strong_count(&state.agent) >= boot_refs {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let mut state = test_state_with_turn_exec(exec.clone()).await;
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        // Boot and scheduler tasks also retain the executor. Give this worker its
+        // own empty hold map so its last clone drops when detached work finishes.
+        state.boot_wait_prompt_holds = Arc::default();
         let caller = state
             .identity
             .register(human_register("Alex Morgan", "ck_late_operator"))
@@ -1966,7 +1958,7 @@ async fn prompt_entered_timeout_retains_uncertainty_after_late_completion() {
             intent.kind = command_kinds::harness::STEER.into();
         }
         repo.insert_pending(intent).await.unwrap();
-        let baseline_refs = Arc::strong_count(&state.agent);
+        let baseline_refs = Arc::strong_count(&state.boot_wait_prompt_holds);
         let worker_state = state.clone();
         let worker = tokio::spawn(async move { process_next_for_lane(&worker_state, lane).await });
         exec.entered.notified().await;
@@ -1982,7 +1974,7 @@ async fn prompt_entered_timeout_retains_uncertainty_after_late_completion() {
         );
         exec.release.notify_one();
         tokio::time::timeout(Duration::from_secs(1), async {
-            while Arc::strong_count(&state.agent) != baseline_refs {
+            while Arc::strong_count(&state.boot_wait_prompt_holds) != baseline_refs {
                 tokio::task::yield_now().await;
             }
         })
