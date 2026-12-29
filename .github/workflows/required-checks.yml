@@ -3,7 +3,7 @@ name: required-checks
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, nightly]
 
 permissions:
   contents: read
