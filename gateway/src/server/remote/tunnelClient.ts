@@ -3,7 +3,7 @@ import { Duplex, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import * as tls from "node:tls";
 import type { Client } from "@libsql/client";
-import WebSocket, { type RawData } from "ws";
+import WebSocket from "ws";
 
 import { runWithSocketLocality, type SocketLocalityContext } from "../auth/requestIdentity";
 import { trackTunnelTrace, noteTunnelClose, type LensTunnelTrace } from "./lensTunnelTrace";
@@ -30,12 +30,10 @@ import {
   TUNNEL_INTERACTIVE_CHUNK_BYTES,
   TUNNEL_WS_BULK_HIGH_WATER_BYTES,
   TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES,
-  MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
   REMOTE_TUNNEL_WS_PATH,
   sanitizeTunneledRequestHeaders,
-  sanitizeWsCloseCode,
   serializeTunnelFrame,
   type TunnelFrame,
   type TunnelHeaderPair,
@@ -75,25 +73,6 @@ export interface TunnelClientOptions {
   reconnectMaxMs?: number;
 }
 
-interface ActiveHttpStream {
-  kind: "http";
-  streamId: string;
-  abortController: AbortController;
-  bodyController?: ReadableStreamDefaultController<Uint8Array>;
-  bodyBytesReceived: number;
-  bodyClosed: boolean;
-  ended: boolean;
-}
-
-interface ActiveWsStream {
-  trace?: LensTunnelTrace;
-  kind: "ws";
-  streamId: string;
-  clientWs: WebSocket;
-  locality: SocketLocalityContext;
-  ended: boolean;
-}
-
 interface ActiveTcpStream {
   writer?: TcpWriteWindow;
   trace?: LensTunnelTrace;
@@ -109,7 +88,7 @@ interface ActiveTcpStream {
   ended: boolean;
 }
 
-type ActiveClientStream = ActiveHttpStream | ActiveWsStream | ActiveTcpStream;
+type ActiveClientStream = ActiveTcpStream;
 
 function normalizeRelayHost(relayUrl: string | null | undefined): string | null {
   if (typeof relayUrl !== "string" || !relayUrl.trim()) return null;
@@ -167,6 +146,7 @@ export class TunnelClient {
   private registeredPublicUrl: string | null = null;
   private activeRelayUrl: string | null = null;
   private lastError: string | null = null;
+  private pendingRefusalError: string | null = null;
   private connectedAt: string | null = null;
   private relayBlindNegotiated = false;
 
@@ -176,7 +156,6 @@ export class TunnelClient {
   private reconnectAttempt = 0;
   private generation = 0;
   private readonly streams = new Map<string, ActiveClientStream>();
-  private readonly localHttpServer = createServer();
   private readonly localTlsHttpServer = createServer();
   private readonly tlsSocketContexts = new WeakMap<
     object,
@@ -259,8 +238,6 @@ export class TunnelClient {
   async stop(): Promise<void> {
     this.stopped = true;
     this.teardownActiveConnection("disabled", null);
-    this.localHttpServer.removeAllListeners("upgrade");
-    this.localHttpServer.close();
     this.localTlsHttpServer.removeAllListeners("request");
     this.localTlsHttpServer.removeAllListeners("upgrade");
     this.localTlsHttpServer.close();
@@ -354,6 +331,7 @@ export class TunnelClient {
     this.state = nextState;
     this.registeredPublicUrl = null;
     this.relayBlindNegotiated = false;
+    this.pendingRefusalError = null;
     this.connectedAt = null;
     this.lastError = errorMessage;
     if (nextState === "disabled") {
@@ -374,6 +352,7 @@ export class TunnelClient {
     }
 
     this.state = "connecting";
+    this.pendingRefusalError = null;
     this.activeRelayUrl = relayUrl;
 
     const headers: Record<string, string> = {};
@@ -424,8 +403,10 @@ export class TunnelClient {
       this.registeredPublicUrl = null;
       this.relayBlindNegotiated = false;
       this.connectedAt = null;
+      const refusalError = this.pendingRefusalError;
+      this.pendingRefusalError = null;
       const reason = reasonBuf.toString("utf8");
-      this.lastError = reason || `tunnel closed (${code})`;
+      this.lastError = refusalError || reason || `tunnel closed (${code})`;
       this.state = "error";
 
       if (hasConsentedRelayPolicy(this.policy)) {
@@ -503,8 +484,10 @@ export class TunnelClient {
       if (!validatedPublicUrl) {
         this.state = "error";
         this.registeredPublicUrl = null;
+        this.relayBlindNegotiated = false;
         this.connectedAt = null;
-        this.lastError = "relay returned mismatched publicUrl";
+        this.pendingRefusalError = "relay returned mismatched publicUrl";
+        this.lastError = this.pendingRefusalError;
         try {
           if (ws.readyState === WebSocket.OPEN) {
             ws.close(1008, "invalid registered publicUrl");
@@ -517,14 +500,35 @@ export class TunnelClient {
         return;
       }
 
+      if (frame.relayBlind !== true) {
+        this.state = "error";
+        this.registeredPublicUrl = null;
+        this.relayBlindNegotiated = false;
+        this.connectedAt = null;
+        this.pendingRefusalError =
+          "relay does not support encrypted blind TLS passthrough (relayBlind required)";
+        this.lastError = this.pendingRefusalError;
+        try {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.close(1008, "relay_blind_required");
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          }
+        } catch {
+          // Ignore close errors.
+        }
+        return;
+      }
+
       this.reconnectAttempt = 0;
       this.state = "connected";
       this.registeredPublicUrl = validatedPublicUrl;
-      this.relayBlindNegotiated = frame.relayBlind === true;
+      this.relayBlindNegotiated = true;
+      this.pendingRefusalError = null;
       this.lastError = null;
       this.connectedAt = new Date(this.now()).toISOString();
 
-      if (this.relayBlindNegotiated && this.tlsCertManager) {
+      if (this.tlsCertManager) {
         const expectedHost = new URL(validatedPublicUrl).hostname;
         void this.tlsCertManager.ensureCertificate(expectedHost).catch((error) => {
           if (gen === this.generation && !this.stopped) {
@@ -552,32 +556,38 @@ export class TunnelClient {
       return;
     }
 
+    if (frame.t === "http.req.start") {
+      sendFrame(ws, {
+        t: "http.res.error",
+        streamId: frame.streamId,
+        status: 503,
+        code: "relay_blind_required",
+        message: "plaintext http tunnel frames are refused; encrypted relayBlind TLS passthrough is required",
+      });
+      return;
+    }
+    if (frame.t === "ws.open") {
+      sendFrame(ws, {
+        t: "ws.close",
+        streamId: frame.streamId,
+        code: 1008,
+        reason: "relay_blind_required",
+      });
+      return;
+    }
+
     const tunnelReady =
       this.state === "connected" &&
+      this.relayBlindNegotiated &&
       Boolean(this.registeredPublicUrl) &&
       this.policy.enabled === true &&
       this.policy.carrierMode === "relay";
     if (!tunnelReady) {
-      if (frame.t === "http.req.start") {
-        sendFrame(ws, {
-          t: "http.res.error",
-          streamId: frame.streamId,
-          status: 503,
-          code: "tunnel_not_registered",
-          message: "tunnel is not registered",
-        });
-      } else if (frame.t === "ws.open") {
-        sendFrame(ws, {
-          t: "ws.close",
-          streamId: frame.streamId,
-          code: 1008,
-          reason: "tunnel is not registered",
-        });
-      } else if (frame.t === "tcp.open") {
+      if (frame.t === "tcp.open") {
         sendFrame(ws, {
           t: "tcp.close",
           streamId: frame.streamId,
-          reason: "tunnel is not registered",
+          reason: "tunnel_not_registered",
         });
       }
       return;
@@ -611,664 +621,6 @@ export class TunnelClient {
       }
       return;
     }
-
-    if (frame.t === "http.req.start") {
-      this.handleHttpStart(ws, gen, frame);
-      return;
-    }
-    if (frame.t === "http.req.body") {
-      const stream = this.streams.get(frame.streamId);
-      if (!stream || stream.kind !== "http" || stream.ended || stream.bodyClosed) return;
-      const chunk = Buffer.from(frame.chunkB64, "base64");
-      stream.bodyBytesReceived += chunk.length;
-      if (stream.bodyBytesReceived > MAX_REQ_BODY_BYTES) {
-        this.abortClientStream(stream, "request_body_too_large");
-        sendFrame(ws, {
-          t: "http.res.error",
-          streamId: frame.streamId,
-          status: 413,
-          code: "payload_too_large",
-          message: "request body exceeds tunnel limit",
-        });
-        return;
-      }
-      stream.bodyController?.enqueue(new Uint8Array(chunk));
-      return;
-    }
-    if (frame.t === "http.req.end") {
-      const stream = this.streams.get(frame.streamId);
-      if (!stream || stream.kind !== "http" || stream.bodyClosed) return;
-      stream.bodyClosed = true;
-      try {
-        stream.bodyController?.close();
-      } catch {
-        // Already closed.
-      }
-      return;
-    }
-    if (frame.t === "http.req.abort") {
-      const stream = this.streams.get(frame.streamId);
-      if (stream && stream.kind === "http") {
-        this.abortClientStream(stream, frame.reason ?? "client_aborted");
-      }
-      return;
-    }
-
-    if (frame.t === "ws.open") {
-      this.handleWsOpen(ws, gen, frame);
-      return;
-    }
-    if (frame.t === "ws.frame") {
-      const stream = this.streams.get(frame.streamId);
-      if (!stream || stream.kind !== "ws" || stream.ended) return;
-      if (stream.clientWs.readyState !== WebSocket.OPEN) return;
-      if (stream.clientWs.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
-        this.abortClientStream(stream, "stream_buffer_overflow");
-        sendFrame(ws, {
-          t: "ws.close",
-          streamId: frame.streamId,
-          code: 4413,
-          reason: "stream buffer overflow",
-        });
-        return;
-      }
-      const data = Buffer.from(frame.dataB64, "base64");
-      runWithSocketLocality(stream.locality, () => {
-        stream.clientWs.send(data, { binary: frame.isBinary });
-      });
-      return;
-    }
-    if (frame.t === "ws.close") {
-      const stream = this.streams.get(frame.streamId);
-      if (stream && stream.kind === "ws") {
-        noteTunnelClose(stream.trace, "relay_closed");
-        stream.ended = true;
-        this.streams.delete(frame.streamId);
-        try {
-          if (stream.clientWs.readyState === WebSocket.CONNECTING) {
-            stream.clientWs.terminate();
-          } else if (stream.clientWs.readyState === WebSocket.OPEN) {
-            stream.clientWs.close(sanitizeWsCloseCode(frame.code), frame.reason ?? "");
-          }
-        } catch {
-          // Ignore close errors.
-        }
-      }
-    }
-  }
-
-  private handleHttpStart(
-    ws: WebSocket,
-    gen: number,
-    frame: Extract<TunnelFrame, { t: "http.req.start" }>,
-  ): void {
-    if (this.relayBlindNegotiated) {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 503,
-        code: "relay_blind_required",
-        message: "plaintext http tunnel frames are refused when relayBlind is active",
-      });
-      return;
-    }
-    if (
-      this.state !== "connected" ||
-      !this.registeredPublicUrl ||
-      !this.policy.enabled ||
-      this.policy.carrierMode !== "relay"
-    ) {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 503,
-        code: "tunnel_not_registered",
-        message: "tunnel is not registered",
-      });
-      return;
-    }
-
-    if (!isValidTunnelPathAndQuery(frame.pathAndQuery) || hasRawPathTraversal(frame.pathAndQuery)) {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 403,
-        code: "forbidden",
-        message: "path traversal or invalid path refused",
-      });
-      return;
-    }
-    const baseUrl = this.resolveEffectiveBaseUrl(frame.proto);
-    const baseOrigin = new URL(baseUrl).origin;
-    let requestUrl: URL;
-    try {
-      requestUrl = new URL(frame.pathAndQuery, baseUrl);
-    } catch {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 400,
-        code: "bad_request",
-        message: "invalid tunnel request URL",
-      });
-      return;
-    }
-
-    if (requestUrl.origin !== baseOrigin) {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 403,
-        code: "forbidden",
-        message: "tunneled request origin mismatch",
-      });
-      return;
-    }
-
-    const routeClass = classifyTunnelHttpRoute(frame.method, requestUrl.pathname);
-    if (routeClass === "denied") {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 403,
-        code: "forbidden",
-        message: "route is not reachable over remote tunnel",
-      });
-      return;
-    }
-
-    if (routeClass === "device_auth" || routeClass === "owner_auth") {
-      const authCheck = inspectTunnelAuthHeaders(frame.headers);
-      if (authCheck.hasDisallowedAuth) {
-        sendFrame(ws, {
-          t: "http.res.error",
-          streamId: frame.streamId,
-          status: 403,
-          code: "forbidden",
-          message: "only owner device credentials are permitted over remote tunnel",
-        });
-        return;
-      }
-      if (!authCheck.hasDeviceCred) {
-        sendFrame(ws, {
-          t: "http.res.error",
-          streamId: frame.streamId,
-          status: 401,
-          code: "unauthorized",
-          message: "owner device authentication required over remote tunnel",
-        });
-        return;
-      }
-    }
-
-    if (this.streams.size >= MAX_CONCURRENT_STREAMS) {
-      sendFrame(ws, {
-        t: "http.res.error",
-        streamId: frame.streamId,
-        status: 503,
-        code: "tunnel_overloaded",
-        message: "too many concurrent tunnel streams",
-      });
-      return;
-    }
-
-    const abortController = new AbortController();
-    const stream: ActiveHttpStream = {
-      kind: "http",
-      streamId: frame.streamId,
-      abortController,
-      bodyBytesReceived: 0,
-      bodyClosed: !frame.hasBody,
-      ended: false,
-    };
-    this.streams.set(frame.streamId, stream);
-
-    const headers = buildSanitizedHeaders(frame.headers, requestUrl.host);
-    const body = frame.hasBody
-      ? new ReadableStream<Uint8Array>({
-          start: (controller) => {
-            stream.bodyController = controller;
-          },
-          cancel: () => {
-            stream.bodyClosed = true;
-          },
-        })
-      : undefined;
-
-    const request = new Request(requestUrl, {
-      method: frame.method,
-      headers,
-      signal: abortController.signal,
-      ...(body ? { body, duplex: "half" } : {}),
-    } as RequestInit & { duplex?: "half" });
-
-    if (!this.registeredPublicUrl) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1008,
-        reason: "tunnel is not registered",
-      });
-      return;
-    }
-    const locality: SocketLocalityContext = {
-      remoteAddress: `tunnel:${frame.remoteIp}`,
-      forwarded: true,
-      tunnelPublicOrigin: new URL(this.registeredPublicUrl).origin,
-    };
-
-    void (async () => {
-      try {
-        if (routeClass === "owner_auth") {
-          const ownerAuth = await this.authorizeOwnerTunnelHeaders(frame.headers);
-          if (!ownerAuth.ok) {
-            if (!stream.ended && !abortController.signal.aborted && gen === this.generation) {
-              sendFrame(ws, {
-                t: "http.res.error",
-                streamId: frame.streamId,
-                status: ownerAuth.status,
-                code: ownerAuth.code,
-                message: ownerAuth.message,
-              });
-            }
-            return;
-          }
-        }
-        const response = await runWithSocketLocality(locality, () => this.fetchHandler(request));
-        if (stream.ended || abortController.signal.aborted || gen !== this.generation) {
-          await response.body?.cancel?.().catch(() => undefined);
-          return;
-        }
-
-        const outHeaders: TunnelHeaderPair[] = [];
-        const setCookies =
-          (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
-        response.headers.forEach((value, key) => {
-          const lower = key.toLowerCase();
-          if (lower === "set-cookie" || isHopByHopHeader(lower)) return;
-          outHeaders.push([key, value]);
-        });
-        for (const cookie of setCookies) {
-          outHeaders.push(["set-cookie", cookie]);
-        }
-
-        sendFrame(ws, {
-          t: "http.res.start",
-          streamId: frame.streamId,
-          status: response.status,
-          headers: outHeaders,
-          hasBody: Boolean(response.body),
-        });
-
-        if (!response.body) {
-          stream.ended = true;
-          this.streams.delete(frame.streamId);
-          return;
-        }
-
-        const reader = response.body.getReader();
-        const onAbort = () => {
-          void reader.cancel().catch(() => undefined);
-        };
-        if (abortController.signal.aborted) {
-          await reader.cancel().catch(() => undefined);
-          return;
-        }
-        abortController.signal.addEventListener("abort", onAbort, { once: true });
-        try {
-          for (;;) {
-            if (abortController.signal.aborted || stream.ended || gen !== this.generation) {
-              await reader.cancel().catch(() => undefined);
-              break;
-            }
-            const { value, done } = await reader.read();
-            if (done || abortController.signal.aborted || stream.ended || gen !== this.generation) {
-              break;
-            }
-            if (!value || value.byteLength === 0) continue;
-            if (ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
-              await reader.cancel().catch(() => undefined);
-              sendFrame(ws, {
-                t: "http.res.error",
-                streamId: frame.streamId,
-                status: 503,
-                code: "tunnel_backpressure",
-                message: "tunnel outbound buffer overflow",
-              });
-              break;
-            }
-            for (let offset = 0; offset < value.byteLength; offset += MAX_TUNNEL_CHUNK_BYTES) {
-              const slice = value.subarray(offset, offset + MAX_TUNNEL_CHUNK_BYTES);
-              sendFrame(ws, {
-                t: "http.res.body",
-                streamId: frame.streamId,
-                chunkB64: Buffer.from(slice).toString("base64"),
-              });
-            }
-          }
-          if (!abortController.signal.aborted && !stream.ended && gen === this.generation) {
-            sendFrame(ws, { t: "http.res.end", streamId: frame.streamId });
-          }
-        } finally {
-          abortController.signal.removeEventListener("abort", onAbort);
-          try {
-            reader.releaseLock();
-          } catch {
-            // Ignore.
-          }
-        }
-      } catch (error) {
-        if (!abortController.signal.aborted && !stream.ended && gen === this.generation) {
-          sendFrame(ws, {
-            t: "http.res.error",
-            streamId: frame.streamId,
-            status: 502,
-            code: "tunnel_upstream_error",
-            message: error instanceof Error ? error.message : "gateway request failed",
-          });
-        }
-      } finally {
-        stream.ended = true;
-        this.streams.delete(frame.streamId);
-      }
-    })();
-  }
-
-  private handleWsOpen(
-    ws: WebSocket,
-    gen: number,
-    frame: Extract<TunnelFrame, { t: "ws.open" }>,
-  ): void {
-    if (this.relayBlindNegotiated) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1008,
-        reason: "relay_blind_required",
-      });
-      return;
-    }
-    if (
-      this.state !== "connected" ||
-      !this.registeredPublicUrl ||
-      !this.policy.enabled ||
-      this.policy.carrierMode !== "relay"
-    ) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1008,
-        reason: "tunnel is not registered",
-      });
-      return;
-    }
-
-    if (!isValidTunnelPathAndQuery(frame.pathAndQuery) || hasRawPathTraversal(frame.pathAndQuery)) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4403,
-        reason: "path traversal or invalid websocket path refused",
-      });
-      return;
-    }
-
-    const baseUrl = this.resolveEffectiveBaseUrl(frame.proto);
-    const baseOrigin = new URL(baseUrl).origin;
-    let targetUrl: URL;
-    try {
-      targetUrl = new URL(frame.pathAndQuery, baseUrl);
-    } catch {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1008,
-        reason: "invalid websocket URL",
-      });
-      return;
-    }
-
-    if (targetUrl.origin !== baseOrigin) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4403,
-        reason: "websocket origin mismatch",
-      });
-      return;
-    }
-
-    const wsClass = classifyTunnelWsPath(targetUrl.pathname);
-    if (wsClass === "denied") {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4403,
-        reason: "forbidden websocket path",
-      });
-      return;
-    }
-
-    const authCheck = inspectTunnelAuthHeaders(frame.headers);
-    if (authCheck.hasDisallowedAuth) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4403,
-        reason: "only owner device credentials are permitted",
-      });
-      return;
-    }
-    if (!authCheck.hasDeviceCred) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4401,
-        reason: "owner device authentication required",
-      });
-      return;
-    }
-
-    if (wsClass === "owner_auth") {
-      void this.authorizeOwnerTunnelHeaders(frame.headers)
-        .then((ownerAuth) => {
-          if (gen !== this.generation || this.stopped) return;
-          if (!ownerAuth.ok) {
-            sendFrame(ws, {
-              t: "ws.close",
-              streamId: frame.streamId,
-              code: ownerAuth.status === 401 ? 4401 : 4403,
-              reason: ownerAuth.code,
-            });
-            return;
-          }
-          this.openAuthenticatedTunnelWs(ws, gen, frame, targetUrl);
-        })
-        .catch(() => {
-          if (gen !== this.generation || this.stopped) return;
-          sendFrame(ws, {
-            t: "ws.close",
-            streamId: frame.streamId,
-            code: 4403,
-            reason: "forbidden",
-          });
-        });
-      return;
-    }
-
-    this.openAuthenticatedTunnelWs(ws, gen, frame, targetUrl);
-  }
-
-  private openAuthenticatedTunnelWs(
-    ws: WebSocket,
-    gen: number,
-    frame: Extract<TunnelFrame, { t: "ws.open" }>,
-    targetUrl: URL,
-  ): void {
-
-    if (!this.wsUpgradeHandler) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1011,
-        reason: "websocket handler unavailable",
-      });
-      return;
-    }
-
-    if (this.streams.size >= MAX_CONCURRENT_STREAMS) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 4413,
-        reason: "too many concurrent tunnel streams",
-      });
-      return;
-    }
-
-    if (!this.registeredPublicUrl) {
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code: 1008,
-        reason: "tunnel is not registered",
-      });
-      return;
-    }
-    const locality: SocketLocalityContext = {
-      remoteAddress: `tunnel:${frame.remoteIp}`,
-      forwarded: true,
-      tunnelPublicOrigin: new URL(this.registeredPublicUrl).origin,
-    };
-
-    const trace = trackTunnelTrace(locality, frame.streamId);
-    const [clientSide, serverSide] = createInMemoryDuplexPair(locality);
-    const upgradeHandler = this.wsUpgradeHandler;
-
-    const onRequest = (req: IncomingMessage, res: { end: (s?: string) => void; statusCode: number }) => {
-      if (req.socket !== serverSide) return;
-      res.statusCode = 404;
-      res.end();
-    };
-    const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-      if (socket !== serverSide) return;
-      cleanupServerListeners();
-      runWithSocketLocality(locality, () => {
-        upgradeHandler(req, socket, head, { publicOrigin: targetUrl.origin });
-      });
-    };
-    const cleanupServerListeners = () => {
-      this.localHttpServer.removeListener("request", onRequest);
-      this.localHttpServer.removeListener("upgrade", onUpgrade);
-    };
-    serverSide.once("close", cleanupServerListeners);
-    this.localHttpServer.on("request", onRequest);
-    this.localHttpServer.on("upgrade", onUpgrade);
-    this.localHttpServer.emit("connection", serverSide);
-
-    const sanitizedPairs = sanitizeTunneledRequestHeaders(frame.headers, { isWebSocket: true });
-    const headerRecord: Record<string, string | string[]> = {};
-    for (const [k, v] of sanitizedPairs) {
-      if (k === "host") continue;
-      const existing = headerRecord[k];
-      if (existing === undefined) {
-        headerRecord[k] = v;
-      } else if (Array.isArray(existing)) {
-        existing.push(v);
-      } else {
-        headerRecord[k] = [existing, v];
-      }
-    }
-    headerRecord.host = targetUrl.host;
-
-    const localWsUrl = `ws://${targetUrl.host}${targetUrl.pathname}${targetUrl.search}`;
-    const clientWs = new WebSocket(localWsUrl, frame.protocols, {
-      createConnection: () => clientSide as unknown as import("node:net").Socket,
-      headers: headerRecord,
-      maxPayload: MAX_TUNNEL_FRAME_BYTES,
-      perMessageDeflate: false,
-    });
-
-    const stream: ActiveWsStream = {
-      trace,
-      kind: "ws",
-      streamId: frame.streamId,
-      clientWs,
-      locality,
-      ended: false,
-    };
-    this.streams.set(frame.streamId, stream);
-
-    let opened = false;
-    clientWs.once("open", () => {
-      if (stream.ended || gen !== this.generation) {
-        try {
-          clientWs.close(1001, "tunnel closed");
-        } catch {
-          // Ignore.
-        }
-        return;
-      }
-      opened = true;
-      sendFrame(ws, {
-        t: "ws.opened",
-        streamId: frame.streamId,
-        ...(clientWs.protocol ? { protocol: clientWs.protocol } : {}),
-      });
-    });
-
-    clientWs.on("message", (data, isBinary) => {
-      if (stream.ended || gen !== this.generation || ws.readyState !== WebSocket.OPEN) return;
-      const buf = rawDataToBuffer(data);
-      sendFrame(ws, {
-        t: "ws.frame",
-        streamId: frame.streamId,
-        isBinary,
-        dataB64: buf.toString("base64"),
-      });
-    });
-
-    clientWs.once("unexpected-response", (_req, res) => {
-      if (stream.ended) return;
-      stream.ended = true;
-      this.streams.delete(frame.streamId);
-      const code = res.statusCode === 401 ? 4401 : res.statusCode === 403 ? 4403 : 1008;
-      res.resume();
-      sendFrame(ws, {
-        t: "ws.close",
-        streamId: frame.streamId,
-        code,
-        reason: `HTTP ${res.statusCode ?? 403}`,
-      });
-    });
-
-    clientWs.on("error", () => {
-      if (stream.ended) return;
-      stream.ended = true;
-      this.streams.delete(frame.streamId);
-      if (gen === this.generation && ws.readyState === WebSocket.OPEN) {
-        sendFrame(ws, {
-          t: "ws.close",
-          streamId: frame.streamId,
-          code: opened ? 1011 : 1008,
-          reason: "local websocket error",
-        });
-      }
-    });
-
-    clientWs.once("close", (code, reasonBuf) => {
-      if (stream.ended) return;
-      stream.ended = true;
-      this.streams.delete(frame.streamId);
-      if (gen === this.generation && ws.readyState === WebSocket.OPEN) {
-        sendFrame(ws, {
-          t: "ws.close",
-          streamId: frame.streamId,
-          code: sanitizeWsCloseCode(code),
-          reason: reasonBuf.toString("utf8") || undefined,
-        });
-      }
-    });
   }
 
   private handleTcpOpen(
@@ -1809,38 +1161,14 @@ export class TunnelClient {
 
   private abortClientStream(stream: ActiveClientStream, reason: string): void {
     if (stream.ended) return;
-    if (stream.kind !== "http") noteTunnelClose(stream.trace, reason === "stream_buffer_overflow" ? reason : "tunnel_closed");
+    noteTunnelClose(stream.trace, reason === "stream_buffer_overflow" ? reason : "tunnel_closed");
     stream.ended = true;
-    if (stream.kind === "tcp") {
-      stream.writer?.cancel();
-      if (stream.tlsSocket && !stream.tlsSocket.destroyed) {
-        stream.tlsSocket.destroy();
-      }
-      if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
-        stream.rawDuplex.destroy();
-      }
-      return;
+    stream.writer?.cancel();
+    if (stream.tlsSocket && !stream.tlsSocket.destroyed) {
+      stream.tlsSocket.destroy();
     }
-    if (stream.kind === "http") {
-      if (!stream.bodyClosed) {
-        stream.bodyClosed = true;
-        try {
-          stream.bodyController?.error(new Error(reason));
-        } catch {
-          // Ignore.
-        }
-      }
-      stream.abortController.abort(reason);
-      return;
-    }
-    try {
-      if (stream.clientWs.readyState === WebSocket.CONNECTING) {
-        stream.clientWs.terminate();
-      } else if (stream.clientWs.readyState === WebSocket.OPEN) {
-        stream.clientWs.close(1001, reason.slice(0, 120));
-      }
-    } catch {
-      // Ignore.
+    if (stream.rawDuplex && !stream.rawDuplex.destroyed) {
+      stream.rawDuplex.destroy();
     }
   }
 
@@ -1906,20 +1234,6 @@ export class TunnelClient {
         message: "owner passkey session verification failed",
       };
     }
-  }
-
-  private resolveEffectiveBaseUrl(proto: "http" | "https"): string {
-    const base =
-      this.registeredPublicUrl ??
-      this.policy.publicUrl ??
-      (this.policy.relayUrl
-        ? buildTunnelPublicUrl(this.policy.relayUrl, this.getSigningIdentity().nodeId)
-        : "https://localhost");
-    const parsed = new URL(base);
-    if (proto === "https") {
-      parsed.protocol = "https:";
-    }
-    return parsed.origin;
   }
 }
 
@@ -2037,76 +1351,6 @@ function patchInMemorySocket(sock: Duplex): void {
   s.destroySoon = () => sock.destroy();
   s.ref = () => sock;
   s.unref = () => sock;
-}
-
-function createInMemoryDuplexPair(locality: SocketLocalityContext): [Duplex, Duplex] {
-  let aClosed = false;
-  let bClosed = false;
-
-  const clientSide = new Duplex({
-    read() {},
-    write(chunk, _enc, cb) {
-      if (!bClosed) {
-        runWithSocketLocality(locality, () => {
-          serverSide.push(chunk);
-        });
-      }
-      cb();
-    },
-    final(cb) {
-      bClosed = true;
-      runWithSocketLocality(locality, () => {
-        serverSide.push(null);
-      });
-      cb();
-    },
-  });
-
-  const serverSide = new Duplex({
-    read() {},
-    write(chunk, _enc, cb) {
-      if (!aClosed) clientSide.push(chunk);
-      cb();
-    },
-    final(cb) {
-      aClosed = true;
-      clientSide.push(null);
-      cb();
-    },
-  });
-
-  const patchSocket = (sock: Duplex) => {
-    const s = sock as Duplex & {
-      setNoDelay?: () => Duplex;
-      setTimeout?: () => Duplex;
-      setKeepAlive?: () => Duplex;
-      destroySoon?: () => void;
-    };
-    s.setNoDelay = () => sock;
-    s.setTimeout = () => sock;
-    s.setKeepAlive = () => sock;
-    s.destroySoon = () => sock.destroy();
-  };
-  patchSocket(clientSide);
-  patchSocket(serverSide);
-
-  clientSide.once("close", () => {
-    aClosed = true;
-    if (!serverSide.destroyed) serverSide.destroy();
-  });
-  serverSide.once("close", () => {
-    bClosed = true;
-    if (!clientSide.destroyed) clientSide.destroy();
-  });
-
-  return [clientSide, serverSide];
-}
-
-function rawDataToBuffer(data: RawData): Buffer {
-  if (Buffer.isBuffer(data)) return data;
-  if (typeof data === "string") return Buffer.from(data, "utf8");
-  if (Array.isArray(data)) return Buffer.concat(data);
-  return Buffer.from(data);
 }
 
 function sendFrame(ws: WebSocket, frame: TunnelFrame): void {
