@@ -17,13 +17,14 @@ use nexus_harness_claude::native::transcript::{
 use serde_json::{json, Value};
 
 /// Adding a compaction phase must add it here, so the sweep below keeps covering every phase.
-fn all_compaction_phases() -> [CompactionPhase; 5] {
+fn all_compaction_phases() -> [CompactionPhase; 6] {
     let phases = [
         CompactionPhase::Pre,
         CompactionPhase::Post,
         CompactionPhase::Transcript,
         CompactionPhase::Boundary,
         CompactionPhase::CommandOutput,
+        CompactionPhase::Summary,
     ];
     for phase in phases {
         match phase {
@@ -31,7 +32,8 @@ fn all_compaction_phases() -> [CompactionPhase; 5] {
             | CompactionPhase::Post
             | CompactionPhase::Transcript
             | CompactionPhase::Boundary
-            | CompactionPhase::CommandOutput => {}
+            | CompactionPhase::CommandOutput
+            | CompactionPhase::Summary => {}
         }
     }
     phases

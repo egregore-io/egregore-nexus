@@ -13,7 +13,8 @@ describe("compaction agent.update", () => {
       update("compaction", {
         operationId: "cc-1", phase: "ended", source: "claude-hook", trigger: "manual",
         startedAt: 1, endedAt: 9, durationMs: 8, preTokens: 900, postTokens: 100,
-        sessionId: "s_foreign", summary: "not forwarded",
+        summary: "Condensed history for resumed context",
+        sessionId: "s_foreign", unknownExtra: "not forwarded",
       }),
       newBracket(),
     );
@@ -24,6 +25,7 @@ describe("compaction agent.update", () => {
     expect(ev.value).toEqual({
       sessionId: "s_lane", operationId: "cc-1", phase: "ended", source: "claude-hook", trigger: "manual",
       startedAt: 1, endedAt: 9, durationMs: 8, preTokens: 900, postTokens: 100,
+      summary: "Condensed history for resumed context",
     });
   });
 

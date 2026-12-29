@@ -94,6 +94,10 @@ fn a_typed_compact_and_its_checkpoint_pair_on_one_operation_id() {
         ]
     );
     assert_eq!(events[1].data["preTokens"], 139230);
+    assert_eq!(events[1].data["summary"], "# Resuming from a compaction\n\n...");
+    let cp = checkpoint(6384);
+    assert!(cp.content.is_none());
+    assert!(cp.user_prompt.is_none());
     assert!(!dir.0.join("compaction-active.json").exists());
 }
 

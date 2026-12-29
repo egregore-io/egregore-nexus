@@ -857,3 +857,215 @@ fn opencode_forward_state_bounds_retained_messages_and_parts() {
     );
     assert_eq!(restored.tracked_part_count(), MAX_OPENCODE_TRACKED_PARTS);
 }
+
+#[test]
+fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_final_summary() {
+    let mut state = OpenCodeForwardState::default();
+    let start = translate_event_row(
+        &row(
+            1,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_cmp_1",
+                    "messageID": "msg_parent_1",
+                    "type": "compaction",
+                    "auto": true
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert_eq!(start.len(), 1);
+    assert_eq!(start[0].kind, AgentUpdateKind::Compaction);
+    assert_eq!(start[0].data["operationId"], "opencode-msg_parent_1");
+    assert_eq!(start[0].data["phase"], "started");
+    assert_eq!(start[0].data["trigger"], "auto");
+
+    // Distinct assistant summary message referencing the compaction start's parentID.
+    let role_events = translate_event_row(
+        &row(
+            2,
+            "message.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "info": {
+                    "id": "msg_asst_summary_1",
+                    "parentID": "msg_parent_1",
+                    "role": "assistant",
+                    "summary": true
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(role_events.is_empty());
+
+    // Reasoning parts on the compaction summary message must never emit ended or thinking.
+    let reasoning = translate_event_row(
+        &row(
+            3,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_reason_1",
+                    "messageID": "msg_asst_summary_1",
+                    "type": "reasoning",
+                    "text": "Internal compaction reasoning that must not become summary."
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(reasoning.is_empty(), "reasoning must not emit: {reasoning:?}");
+
+    // Two growing text updates on the same part must buffer without emitting partial ends.
+    let text_partial = translate_event_row(
+        &row(
+            4,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_sum_1",
+                    "messageID": "msg_asst_summary_1",
+                    "type": "text",
+                    "text": "OpenCode compacted"
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(text_partial.is_empty(), "partial text must not emit: {text_partial:?}");
+
+    let text_final = translate_event_row(
+        &row(
+            5,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_sum_1",
+                    "messageID": "msg_asst_summary_1",
+                    "type": "text",
+                    "text": "OpenCode compacted conversation summary."
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(text_final.is_empty(), "streaming text update must wait for finish: {text_final:?}");
+
+    // Completion emits exactly one ended event correlated to the parent compaction operationId
+    // with only the final summary text.
+    let ended = translate_event_row(
+        &row(
+            6,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_finish_1",
+                    "messageID": "msg_asst_summary_1",
+                    "type": "step-finish",
+                    "reason": "stop"
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert_eq!(ended.len(), 1, "expected single ended compaction event: {ended:?}");
+    assert_eq!(ended[0].kind, AgentUpdateKind::Compaction);
+    assert_eq!(ended[0].data["operationId"], "opencode-msg_parent_1");
+    assert_eq!(ended[0].data["phase"], "ended");
+    assert_eq!(
+        ended[0].data["summary"],
+        "OpenCode compacted conversation summary."
+    );
+
+    // Subsequent message.updated completion metadata must not emit a duplicate ended event.
+    let duplicate = translate_event_row(
+        &row(
+            7,
+            "message.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "info": {
+                    "id": "msg_asst_summary_1",
+                    "parentID": "msg_parent_1",
+                    "role": "assistant",
+                    "summary": true,
+                    "time": { "created": 1000, "completed": 2000 }
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(duplicate.is_empty(), "must not duplicate ended event: {duplicate:?}");
+}
+
+#[test]
+fn compaction_summary_settles_once_on_message_completed_when_no_step_finish() {
+    let mut state = OpenCodeForwardState::default();
+    let _ = translate_event_row(
+        &row(
+            1,
+            "message.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "info": {
+                    "id": "msg_asst_summary_2",
+                    "parentID": "msg_parent_2",
+                    "role": "assistant",
+                    "summary": true
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert!(translate_event_row(
+        &row(
+            2,
+            "message.part.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "part": {
+                    "id": "prt_sum_2",
+                    "messageID": "msg_asst_summary_2",
+                    "type": "text",
+                    "text": "Final summary via message completion."
+                }
+            }),
+        ),
+        &mut state,
+    )
+    .is_empty());
+
+    let ended = translate_event_row(
+        &row(
+            3,
+            "message.updated.1",
+            json!({
+                "sessionID": "ses_cmp",
+                "info": {
+                    "id": "msg_asst_summary_2",
+                    "parentID": "msg_parent_2",
+                    "role": "assistant",
+                    "summary": true,
+                    "time": { "created": 1000, "completed": 2500 }
+                }
+            }),
+        ),
+        &mut state,
+    );
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].kind, AgentUpdateKind::Compaction);
+    assert_eq!(ended[0].data["operationId"], "opencode-msg_parent_2");
+    assert_eq!(ended[0].data["phase"], "ended");
+    assert_eq!(
+        ended[0].data["summary"],
+        "Final summary via message completion."
+    );
+}

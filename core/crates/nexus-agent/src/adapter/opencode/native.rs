@@ -6,7 +6,7 @@
 //! records carry cumulative text per part, so the translator keeps a small per-part cursor and emits
 //! only the newly appended suffix.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use nexus_acp_stream::{sanitize_tool_value, StreamEvent};
 use nexus_contracts::AgentUpdateKind;
@@ -150,6 +150,12 @@ pub struct OpenCodeForwardState {
     part_order: VecDeque<String>,
     #[serde(default)]
     user_part_emit_count: HashMap<String, u32>,
+    #[serde(default)]
+    compaction_parent_ids: HashMap<String, String>,
+    #[serde(default)]
+    compaction_summary_parts: HashMap<String, Vec<(String, String)>>,
+    #[serde(default)]
+    compaction_ended: HashSet<String>,
 }
 
 impl OpenCodeForwardState {
@@ -221,11 +227,20 @@ impl OpenCodeForwardState {
                 break;
             };
             self.message_roles.remove(&oldest);
+            self.compaction_parent_ids.remove(&oldest);
+            self.compaction_summary_parts.remove(&oldest);
+            self.compaction_ended.remove(&oldest);
         }
         if self.message_role_order.len() > MAX_OPENCODE_TRACKED_MESSAGES.saturating_mul(2) {
             self.message_role_order
                 .retain(|id| self.message_roles.contains_key(id));
         }
+        self.compaction_parent_ids
+            .retain(|id, _| self.message_roles.contains_key(id));
+        self.compaction_summary_parts
+            .retain(|id, _| self.message_roles.contains_key(id));
+        self.compaction_ended
+            .retain(|id| self.message_roles.contains_key(id));
     }
 
     fn insert_part_text(&mut self, part_id: String, text: String) {
@@ -305,10 +320,7 @@ fn decode_event_row(row: &OpenCodeEventRow, state: &mut OpenCodeForwardState) ->
     state.last_seq = state.last_seq.max(row.seq);
 
     match row.event_type.as_str() {
-        "message.updated.1" => {
-            remember_message_role(state, row.data.get("info"));
-            Vec::new()
-        }
+        "message.updated.1" => remember_message_role(state, row.data.get("info")),
         "message.part.updated.1" => translate_part(row.data.get("part"), state),
         _ => Vec::new(),
     }
@@ -320,19 +332,88 @@ fn remember_session_id(state: &mut OpenCodeForwardState, session_id: Option<&str
     }
 }
 
-fn remember_message_role(state: &mut OpenCodeForwardState, info: Option<&Value>) {
-    let Some(info) = info else { return };
-    let Some(id) = info.get("id").and_then(Value::as_str) else {
-        return;
+fn finish_compaction_summary(
+    state: &mut OpenCodeForwardState,
+    message_id: &str,
+) -> Option<StreamEvent> {
+    if message_id.is_empty() || state.compaction_ended.contains(message_id) {
+        return None;
+    }
+    let parts = state.compaction_summary_parts.get(message_id)?;
+    let combined = parts
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let summary = combined.trim();
+    if summary.is_empty() {
+        return None;
+    }
+    let summary = summary.to_string();
+    state.compaction_summary_parts.remove(message_id);
+    state.compaction_ended.insert(message_id.to_string());
+    let op_key = state
+        .compaction_parent_ids
+        .get(message_id)
+        .map(String::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(message_id);
+    Some(StreamEvent {
+        kind: AgentUpdateKind::Compaction,
+        data: json!({
+            "operationId": format!("opencode-{op_key}"),
+            "phase": "ended",
+            "source": "opencode",
+            "summary": summary,
+        }),
+    })
+}
+
+fn remember_message_role(
+    state: &mut OpenCodeForwardState,
+    info: Option<&Value>,
+) -> Vec<StreamEvent> {
+    let Some(info) = info else {
+        return Vec::new();
     };
-    let Some(role) = info
-        .get("role")
-        .and_then(Value::as_str)
-        .and_then(MessageRole::parse)
-    else {
-        return;
+    let Some(id) = info.get("id").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let is_summary = info.get("summary").and_then(Value::as_bool) == Some(true);
+    let role = if is_summary {
+        MessageRole::CompactionSummary
+    } else {
+        let Some(role) = info
+            .get("role")
+            .and_then(Value::as_str)
+            .and_then(MessageRole::parse)
+        else {
+            return Vec::new();
+        };
+        role
     };
     state.insert_message_role(id.to_string(), role);
+    if is_summary {
+        if let Some(parent_id) = info
+            .get("parentID")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+        {
+            state
+                .compaction_parent_ids
+                .insert(id.to_string(), parent_id.to_string());
+        }
+        let completed = info
+            .get("time")
+            .and_then(|t| t.get("completed"))
+            .is_some_and(|v| !v.is_null());
+        if completed {
+            if let Some(ev) = finish_compaction_summary(state, id) {
+                return vec![ev];
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn translate_part(part: Option<&Value>, state: &mut OpenCodeForwardState) -> Vec<StreamEvent> {
@@ -341,10 +422,56 @@ fn translate_part(part: Option<&Value>, state: &mut OpenCodeForwardState) -> Vec
     match part_type {
         "text" | "reasoning" => translate_text_part(part, state, part_type),
         "tool" => translate_tool_part(part),
-        "step-finish" => vec![StreamEvent {
-            kind: AgentUpdateKind::TurnEnd,
-            data: json!({ "reason": part.get("reason").and_then(Value::as_str).unwrap_or("stop") }),
-        }],
+        "compaction" => {
+            let message_id = part
+                .get("messageID")
+                .or_else(|| part.get("id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let trigger = match part.get("auto").and_then(Value::as_bool) {
+                Some(true) => Some("auto"),
+                Some(false) => Some("manual"),
+                None => None,
+            };
+            let mut data = json!({
+                "operationId": format!("opencode-{message_id}"),
+                "phase": "started",
+                "source": "opencode",
+            });
+            if let Some(trigger) = trigger {
+                data["trigger"] = json!(trigger);
+            }
+            vec![StreamEvent {
+                kind: AgentUpdateKind::Compaction,
+                data,
+            }]
+        }
+        "step-finish" => {
+            let message_id = part
+                .get("messageID")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let reason = part
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("stop");
+            if matches!(
+                state.message_roles.get(message_id),
+                Some(MessageRole::CompactionSummary)
+            ) {
+                if reason != "tool-calls" {
+                    if let Some(ev) = finish_compaction_summary(state, message_id) {
+                        return vec![ev];
+                    }
+                }
+                return Vec::new();
+            }
+            vec![StreamEvent {
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({ "reason": reason }),
+            }]
+        }
         _ => Vec::new(),
     }
 }
@@ -409,6 +536,21 @@ fn translate_text_part(
             kind: AgentUpdateKind::Text,
             data: json!({ "text": delta, "itemId": part_id }),
         }],
+        Some(MessageRole::CompactionSummary) => {
+            if part_type != "text" || message_id.is_empty() || state.compaction_ended.contains(message_id) {
+                return Vec::new();
+            }
+            let entry = state
+                .compaction_summary_parts
+                .entry(message_id.to_string())
+                .or_default();
+            if let Some((_, existing)) = entry.iter_mut().find(|(id, _)| id == part_id) {
+                *existing = text.to_string();
+            } else {
+                entry.push((part_id.to_string(), text.to_string()));
+            }
+            Vec::new()
+        }
         None => Vec::new(),
     }
 }
@@ -500,6 +642,7 @@ fn normalize_status(status: &str) -> &'static str {
 enum MessageRole {
     User,
     Assistant,
+    CompactionSummary,
 }
 
 impl MessageRole {

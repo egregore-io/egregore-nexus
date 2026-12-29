@@ -79,6 +79,18 @@ fn compaction_event(started: bool, params: &Value) -> Option<StreamEvent> {
         "source": CODEX_COMPACTION_SOURCE,
     });
     data[if started { "startedAt" } else { "endedAt" }] = json!(now);
+    if !started {
+        if let Some(summary) = params
+            .pointer("/item/summary")
+            .or_else(|| params.pointer("/item/text"))
+            .or_else(|| params.pointer("/item/content"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            data["summary"] = json!(sanitize_str(summary));
+        }
+    }
     Some(StreamEvent {
         kind: AgentUpdateKind::Compaction,
         data,

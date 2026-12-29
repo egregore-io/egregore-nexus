@@ -442,6 +442,7 @@ fn compaction_phase_wire(phase: CompactionPhase) -> &'static str {
         CompactionPhase::Transcript => "transcript",
         CompactionPhase::Boundary => "boundary",
         CompactionPhase::CommandOutput => "command_output",
+        CompactionPhase::Summary => "summary",
     }
 }
 

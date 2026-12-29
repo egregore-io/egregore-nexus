@@ -429,6 +429,9 @@ pub enum CompactionPhase {
     /// compact."). The printed text is in [`CompactionMarker::summary`]. A successful `/compact`
     /// writes its output as a `user` record after its `compact_boundary`, never as this.
     CommandOutput,
+    /// Transcript `user` record marked `isCompactSummary: true` carrying the generated compaction
+    /// summary text. Never operator input.
+    Summary,
 }
 
 /// Parse one Claude transcript or hook-like JSONL line.
@@ -925,6 +928,19 @@ fn transcript_compaction(value: &Value) -> Option<CompactionMarker> {
             at_ms: transcript_timestamp_ms(value),
         });
     }
+    if record_type == "user" && is_compaction_summary_user_row(value) {
+        let summary = extract_user_content_text(value)?;
+        return Some(CompactionMarker {
+            phase: CompactionPhase::Summary,
+            trigger: None,
+            custom_instructions: None,
+            summary: Some(summary),
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+            at_ms: transcript_timestamp_ms(value),
+        });
+    }
     // Newer Claude records what a command printed as a user row. Only an effort answer is read
     // from it: compaction settles on its own records.
     if record_type == "user" {
@@ -1057,8 +1073,43 @@ pub fn transcript_user_input_row(value: &Value) -> Option<TranscriptUserInputRow
 /// `commandMode: "prompt"` and the input as its `prompt` (a string, or content blocks). That row
 /// is the agent's own record of the input too. Other queued commands (task notifications) are not
 /// operator input.
+/// True when a transcript `user` row carries Claude's synthetic compaction summary.
+pub fn is_compaction_summary_user_row(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("user")
+        && value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+}
+
+/// True when a transcript row is internal/transcript-only (e.g. a compaction summary or
+/// `isVisibleInTranscriptOnly`) and must never be treated as operator input.
+pub fn is_transcript_only_user_row(value: &Value) -> bool {
+    value.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        || value
+            .get("isVisibleInTranscriptOnly")
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+fn extract_content_text(content: &Value) -> Option<String> {
+    let text = if let Some(text) = content.as_str() {
+        text.to_owned()
+    } else {
+        content
+            .as_array()?
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+fn extract_user_content_text(value: &Value) -> Option<String> {
+    extract_content_text(value.pointer("/message/content")?)
+}
+
 pub fn transcript_user_input(value: &Value) -> Option<TranscriptUserInput> {
-    if sidechain_mark(value).is_some() {
+    if sidechain_mark(value).is_some() || is_transcript_only_user_row(value) {
         return None;
     }
     let content = match value.get("type").and_then(Value::as_str) {
@@ -1074,20 +1125,7 @@ pub fn transcript_user_input(value: &Value) -> Option<TranscriptUserInput> {
         }
         _ => return None,
     };
-    let text = if let Some(text) = content.as_str() {
-        text.to_owned()
-    } else {
-        content
-            .as_array()?
-            .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("")
-    };
-    if text.is_empty() {
-        return None;
-    }
+    let text = extract_content_text(content)?;
     Some(TranscriptUserInput {
         session_id: string_field(value, &["sessionId", "session_id"]),
         text,

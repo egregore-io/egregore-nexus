@@ -2636,3 +2636,286 @@ async fn same_pass_session_start_compact_boundary_and_queued_prompt_settles_ende
     assert_eq!(pass2[0].data["postTokens"], 26916);
     assert!(!fixture.compaction_path().exists());
 }
+
+#[test]
+fn compact_summary_and_transcript_only_user_rows_are_never_operator_input() {
+    use nexus_harness_claude::native::transcript::{
+        parse_transcript_value, transcript_user_input, transcript_user_input_row, CompactionPhase,
+    };
+    use nexus_harness_claude::native::turn_observation::{
+        parse_native_turn_record, ClaudeNativeTurnRecordKind,
+    };
+
+    let summary_row = json!({
+        "type": "user",
+        "isSidechain": false,
+        "isCompactSummary": true,
+        "isVisibleInTranscriptOnly": true,
+        "sessionId": NATIVE_SESSION,
+        "uuid": "sum-1",
+        "parentUuid": "b-1",
+        "promptId": "p-should-not-open-turn",
+        "timestamp": "2026-11-25T15:41:05Z",
+        "message": {
+            "role": "user",
+            "content": "This session is being continued from a previous conversation..."
+        }
+    });
+    assert!(transcript_user_input(&summary_row).is_none());
+    assert!(transcript_user_input_row(&summary_row).is_none());
+    let turn_rec = parse_native_turn_record(&summary_row).unwrap();
+    assert_eq!(turn_rec.kind, ClaudeNativeTurnRecordKind::Link);
+    let parsed = parse_transcript_value(&summary_row).unwrap();
+    let marker = parsed.compaction.expect("compaction summary marker");
+    assert_eq!(marker.phase, CompactionPhase::Summary);
+    assert_eq!(
+        marker.summary.as_deref(),
+        Some("This session is being continued from a previous conversation...")
+    );
+
+    let transcript_only_row = json!({
+        "type": "user",
+        "isSidechain": false,
+        "isVisibleInTranscriptOnly": true,
+        "sessionId": NATIVE_SESSION,
+        "uuid": "vis-1",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": "internal transcript-only note"}]
+        }
+    });
+    assert!(transcript_user_input(&transcript_only_row).is_none());
+    assert!(transcript_user_input_row(&transcript_only_row).is_none());
+}
+
+#[tokio::test]
+async fn same_pass_compact_boundary_and_summary_row_attach_summary_without_user_input() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let op_id = fixture.open_a(&store).await;
+    let summary_text = "This session is being continued from a previous conversation: summary body.";
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": null,
+            "logicalParentUuid": "p1",
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b-same-pass",
+            "timestamp": "1970-01-01T00:00:29.950Z",
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "manual",
+                "preTokens": 120000,
+                "postTokens": 18000,
+                "durationMs": 4200,
+            }
+        }),
+    );
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": "b-same-pass",
+            "isSidechain": false,
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "type": "user",
+            "uuid": "sum-same-pass",
+            "timestamp": "1970-01-01T00:00:29.960Z",
+            "sessionId": NATIVE_SESSION,
+            "message": {
+                "role": "user",
+                "content": summary_text
+            }
+        }),
+    );
+    let events = fixture.pass(&store, CUTOFF).await;
+    assert_eq!(events.len(), 1, "expected single ended compaction event: {events:?}");
+    assert_eq!(events[0].data["operationId"], op_id);
+    assert_eq!(events[0].data["phase"], "ended");
+    assert_eq!(events[0].data["summary"], summary_text);
+    assert_eq!(events[0].data["preTokens"], 120000);
+    assert!(!fixture.compaction_path().exists());
+}
+
+#[tokio::test]
+async fn split_pass_compact_summary_row_attaches_to_previous_operation_id() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let op_id = fixture.open_a(&store).await;
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b-split-pass",
+            "timestamp": "1970-01-01T00:00:29.950Z",
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "auto",
+                "preTokens": 140000,
+                "postTokens": 21000,
+                "durationMs": 5100,
+            }
+        }),
+    );
+    let pass1 = fixture.pass(&store, CUTOFF).await;
+    assert_eq!(pass1.len(), 1, "pass 1 ended: {pass1:?}");
+    assert_eq!(pass1[0].data["operationId"], op_id);
+    assert_eq!(pass1[0].data["phase"], "ended");
+    assert!(pass1[0].data.get("summary").is_none());
+    assert!(!fixture.compaction_path().exists());
+
+    let summary_text = "Split-pass compaction summary attached by operationId.";
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": "b-split-pass",
+            "isSidechain": false,
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "type": "user",
+            "uuid": "sum-split-pass",
+            "timestamp": "1970-01-01T00:00:29.980Z",
+            "sessionId": NATIVE_SESSION,
+            "message": {
+                "role": "user",
+                "content": summary_text
+            }
+        }),
+    );
+    let pass2 = fixture.pass(&store, CUTOFF + 1000).await;
+    assert_eq!(pass2.len(), 1, "pass 2 summary update: {pass2:?}");
+    assert_eq!(pass2[0].data["operationId"], op_id);
+    assert_eq!(pass2[0].data["phase"], "ended");
+    assert_eq!(pass2[0].data["summary"], summary_text);
+    assert_eq!(pass2[0].data["preTokens"], 140000);
+}
+
+#[tokio::test]
+async fn split_pass_summary_for_previous_episode_does_not_attach_to_next_episode_boundary() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let op_a = fixture.open_a(&store).await;
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": null,
+            "logicalParentUuid": "p1",
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b-first",
+            "timestamp": "1970-01-01T00:00:29.950Z",
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "manual",
+                "preTokens": 110000,
+                "postTokens": 19000,
+                "durationMs": 3100,
+            }
+        }),
+    );
+    let pass1 = fixture.pass(&store, CUTOFF).await;
+    assert_eq!(pass1.len(), 1, "pass 1 ended A: {pass1:?}");
+    assert_eq!(pass1[0].data["operationId"], op_a);
+    assert_eq!(pass1[0].data["phase"], "ended");
+    assert!(pass1[0].data.get("summary").is_none());
+
+    // Pass 2 reads A's split-pass summary FIRST, followed in transcript order by episode B's
+    // PreCompact + compact_boundary (without B's summary yet). A's summary must stay on op_a
+    // and never land on op_b.
+    let summary_a = "Summary belonging strictly to first compaction.";
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": "b-first",
+            "isSidechain": false,
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "type": "user",
+            "uuid": "sum-first",
+            "timestamp": "1970-01-01T00:00:29.980Z",
+            "sessionId": NATIVE_SESSION,
+            "message": {
+                "role": "user",
+                "content": summary_a
+            }
+        }),
+    );
+    append_record(
+        &fixture.paths.hook_log_path,
+        &json!({
+            "event": "PreCompact",
+            "at": CUTOFF + 200,
+            "payload": {
+                "hook_event_name": "PreCompact",
+                "session_id": NATIVE_SESSION,
+                "transcript_path": fixture.transcript,
+                "trigger": "manual",
+            }
+        }),
+    );
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": "sum-first",
+            "isSidechain": false,
+            "type": "system",
+            "subtype": "compact_boundary",
+            "content": "Conversation compacted",
+            "uuid": "b-second",
+            "timestamp": "1970-01-01T00:00:30.400Z",
+            "sessionId": NATIVE_SESSION,
+            "compactMetadata": {
+                "trigger": "manual",
+                "preTokens": 130000,
+                "postTokens": 22000,
+                "durationMs": 4200,
+            }
+        }),
+    );
+    let pass2 = fixture.pass(&store, CUTOFF + 1000).await;
+    assert_eq!(pass2.len(), 3, "expected A summary + B started + B ended: {pass2:?}");
+    assert_eq!(pass2[0].data["operationId"], op_a);
+    assert_eq!(pass2[0].data["phase"], "ended");
+    assert_eq!(pass2[0].data["summary"], summary_a);
+    assert_eq!(pass2[1].data["phase"], "started");
+    let op_b = pass2[1].data["operationId"].as_str().unwrap().to_string();
+    assert_ne!(op_a, op_b);
+    assert_eq!(pass2[2].data["operationId"], op_b);
+    assert_eq!(pass2[2].data["phase"], "ended");
+    assert!(
+        pass2[2].data.get("summary").is_none(),
+        "A's summary must never attach to B's boundary: {:?}",
+        pass2[2]
+    );
+
+    // Pass 3: B's own summary arrives and attaches to op_b.
+    let summary_b = "Summary belonging strictly to second compaction.";
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "parentUuid": "b-second",
+            "isSidechain": false,
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "type": "user",
+            "uuid": "sum-second",
+            "timestamp": "1970-01-01T00:00:30.450Z",
+            "sessionId": NATIVE_SESSION,
+            "message": {
+                "role": "user",
+                "content": summary_b
+            }
+        }),
+    );
+    let pass3 = fixture.pass(&store, CUTOFF + 2000).await;
+    assert_eq!(pass3.len(), 1, "pass 3 summary B: {pass3:?}");
+    assert_eq!(pass3[0].data["operationId"], op_b);
+    assert_eq!(pass3[0].data["phase"], "ended");
+    assert_eq!(pass3[0].data["summary"], summary_b);
+}

@@ -107,7 +107,8 @@ pub fn parse_native_turn_record(value: &Value) -> Option<ClaudeNativeTurnRecord>
                         .iter()
                         .any(|item| item.get("type") == Some(&Value::String("tool_result".into())))
                 });
-            let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
+            let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true)
+                || crate::native::transcript::is_transcript_only_user_row(value);
             let valid_input_row_source = match value.get("rowSource") {
                 None => true,
                 Some(raw) => raw.as_str() == Some("recorded"),
