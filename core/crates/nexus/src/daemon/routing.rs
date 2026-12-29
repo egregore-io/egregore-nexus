@@ -1412,7 +1412,7 @@ async fn resolve_dm_recipient_availability(
         ("quota_limit", quota_info.and_then(|q| q.reset_at))
     } else if presence == Some("offline") {
         ("stopped", None)
-    } else if presence == Some("unreachable") {
+    } else if presence == Some("not_responding") {
         ("unreachable", None)
     } else {
         let _ = evaluate_availability_suppression(sender_key, &recipient_key, None, from_script);
@@ -5836,5 +5836,84 @@ mod pre_write_settlement_tests {
             by_aid.is_none(),
             "store error on agent_id lookup must return None, not stopped: {by_aid:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_dm_recipient_availability_maps_not_responding_suppresses_repeat_and_recovers() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let recipient_sid = SessionId("s_nr_recipient_avail".into());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: recipient_sid.clone(),
+                name: Some("nr-target".into()),
+                agent: Some("other".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_nr_target".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&recipient_sid, nexus_contracts::Presence::NotResponding)
+            .await
+            .unwrap();
+
+        let caller = Caller {
+            agent_id: Some(nexus_contracts::AgentId("a_sender_nr_test".into())),
+            session: SessionId("s_sender_nr_test".into()),
+            name: "sender-nr".into(),
+            project: "default".into(),
+            tier: nexus_contracts::Tier::Agent,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+        };
+
+        // First DM while Presence::NotResponding ("not_responding") surfaces unsuppressed "unreachable".
+        let first =
+            resolve_dm_recipient_availability(&state, &caller, Some("nr-target"), None, false)
+                .await
+                .expect("not_responding recipient must return availability notice");
+        assert_eq!(first.state, "unreachable");
+        assert_eq!(first.until, None);
+        assert!(!first.suppressed);
+
+        // Repeat DM in the same pause is suppressed.
+        let second =
+            resolve_dm_recipient_availability(&state, &caller, Some("nr-target"), None, false)
+                .await
+                .expect("repeat not_responding DM must still carry availability metadata");
+        assert_eq!(second.state, "unreachable");
+        assert!(second.suppressed);
+
+        // Recovery clears availability notice and resets suppression.
+        Sessions::new(&store)
+            .set_presence(&recipient_sid, nexus_contracts::Presence::Online)
+            .await
+            .unwrap();
+        assert!(
+            resolve_dm_recipient_availability(&state, &caller, Some("nr-target"), None, false)
+                .await
+                .is_none()
+        );
+
+        // A new NotResponding pause generates a fresh unsuppressed notice.
+        Sessions::new(&store)
+            .set_presence(&recipient_sid, nexus_contracts::Presence::NotResponding)
+            .await
+            .unwrap();
+        let after_recovery =
+            resolve_dm_recipient_availability(&state, &caller, Some("nr-target"), None, false)
+                .await
+                .expect("subsequent not_responding pause must notify again");
+        assert_eq!(after_recovery.state, "unreachable");
+        assert!(!after_recovery.suppressed);
     }
 }
