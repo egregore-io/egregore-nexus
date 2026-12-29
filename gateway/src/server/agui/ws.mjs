@@ -22,7 +22,7 @@ import {
   renderHarnessInvocation,
   validateCommandArgs,
 } from "./commandRegistry.mjs";
-import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
+import { bindWebSocketCsrf, browserMutationCsrfFailure } from "../auth/browserMutationAuth.mjs";
 import {
   HUB_GRANT_PROOF_HEADER,
   LOCAL_CLIENT_KEY_HEADER,
@@ -37,7 +37,7 @@ import {
   resolveGatewayCaller,
   runWithRequestLocality,
 } from "../auth/requestIdentity";
-import { webAuthModeFromEnv } from "../auth/webAuthMode";
+import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "../auth/webAuthMode";
 import {
   handleTerminalWs,
   isAuthorizedLocalTerminalCaller,
@@ -5607,6 +5607,18 @@ function proveLocalSocketIdentity(request, deps, closeSocket) {
   const locality = deps.socketLocality;
   if (!locality || locality.forwarded || !isLoopbackSocketAddress(locality.remoteAddress)) return undefined;
   if (!isDirectLoopbackRequest(request, { remoteAddress: locality.remoteAddress })) return undefined;
+  const authMode = deps.authMode ?? webAuthModeFromEnv(process.env);
+  // Never replace a human-cookie socket with a proven local identity unless its
+  // handshake carried valid browser CSRF proof; stripping the cookie otherwise
+  // lets loopback cross-site WebSockets bypass browserMutationCsrfFailure.
+  if (
+    browserMutationCsrfFailure(
+      new Request(request.url, { method: "POST", headers: request.headers }),
+      { enforce: !isLocalOperatorWebAuthMode(authMode) },
+    )
+  ) {
+    return undefined;
+  }
   const storeOf = deps.canonicalDb;
   if (typeof storeOf !== "function") return undefined;
   const identityDeps = {
@@ -5616,7 +5628,7 @@ function proveLocalSocketIdentity(request, deps, closeSocket) {
       return db;
     },
     canonicalDb: deps.canonicalDb,
-    authMode: deps.authMode ?? webAuthModeFromEnv(process.env),
+    authMode,
     remoteAddress: locality.remoteAddress,
     ...(typeof deps.now === "function" ? { now: deps.now } : {}),
   };

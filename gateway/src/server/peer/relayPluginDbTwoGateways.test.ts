@@ -496,26 +496,23 @@ describe("two real Gateways over local relay with PluginDbClientAdapter", () => 
     });
 
     // 6. A third computer trying to reuse the already-consumed invite code is rejected cleanly:
-    //    inviter logs refusal without leaking token/code, joiner records a plain lastError (4401).
+    //    inviter logs refusal without leaking token/code, joiner records a plain-language lastError.
     const intruder = await startRealGatewayNode("studio-third", "Operator Third", relay.httpUrl);
     const reuseAccept = await intruder.requestJson("POST", "/api/v1/links/accept", { inviteCode });
     expect(reuseAccept.status).toBe(201);
     await waitFor(async () => {
       const link = await getPeerLink(intruder.db, "studio-east");
-      return Boolean(link?.lastError?.includes("4401"));
+      return Boolean(link?.status === "error" && link.lastError?.includes("already been used"));
     });
     const warnOutput = warnSpy.mock.calls.map((args) => args.map(String).join(" ")).join("\n");
     expect(warnOutput).toContain("inbound peer rejected");
     expect(warnOutput).not.toContain(inviteToken);
     expect(warnOutput).not.toContain(inviteCode);
 
-    // 7. Remove the link on studio-east -> link is removed and studio-west drops to disconnected.
+    // 7. Remove the link on studio-east -> mutual removal deletes the link on studio-west too.
     const deleteRes = await east.requestJson("DELETE", "/api/v1/links/studio-west");
     expect(deleteRes.status).toBe(200);
     expect(await getPeerLink(east.db, "studio-west")).toBeUndefined();
-    await waitFor(async () => {
-      const linkOnWest = await getPeerLink(west.db, "studio-east");
-      return linkOnWest !== undefined && linkOnWest.status !== "connected";
-    });
+    await waitFor(async () => (await getPeerLink(west.db, "studio-east")) === undefined);
   }, 20_000);
 });
