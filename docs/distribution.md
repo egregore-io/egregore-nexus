@@ -270,10 +270,10 @@ Use the exact withdrawal commands and versioned artifact-evidence procedure in
 
 Standard packages omit the recorder. The draft [official plugin list](../plugins/official.json) records the expected source revision. A null revision means the entry has no build pin yet. Repository and package names identify intended destinations and do not imply publication.
 
-Use a clean local recorder checkout at the listed commit and a sibling pactree checkout as required by its Cargo manifest. From the Nexus root, build into a fresh directory. Run plugin installation as the operator against the intended Nexus home.
+Use a clean local `egregore-lens` checkout at the listed commit and a sibling `pactree` checkout alongside it as required by `nexus-pact-recorder/plugins/pact-recorder/Cargo.toml`. From the Nexus root, build into a fresh directory. Run plugin installation as the operator against the intended Nexus home.
 
 ```sh
-node scripts/recorder-package.mjs ../nexus-pact-recorder ./out/pact-recorder
+node scripts/recorder-package.mjs ../egregore-lens ./out/pact-recorder
 nexus plugins add ./out/pact-recorder
 nexus plugins status pact-recorder
 ```
