@@ -7,6 +7,9 @@ import { z } from "zod";
 
 import { Kind, Locality, Tier } from "@shared/types/contracts.gen";
 import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "@server/daemon/ipc";
+import { sharedDeviceSessionHub } from "@server/devices/sessionHub";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import { broadcastOwnerCredentialsToOwnerPeers } from "@server/peer/sessionProxy";
 import { updateGatewayOwnerDisplayName } from "@server/store/ownerIdBackfill";
 import { GatewayError, fail, ok, type ApiDeps, type Handler } from "./http";
 
@@ -129,7 +132,19 @@ export const patchOwnerProfile: Handler = async ({ deps, req }) => {
   setCachedLocalOwnerProfile(updated);
   if (updated.renamed && deps.canonicalDb) {
     const db = await deps.canonicalDb();
-    await updateGatewayOwnerDisplayName(db, updated.ownerId, updated.name);
+    await updateGatewayOwnerDisplayName(db, updated.ownerId, updated.name, updated.updatedAtMs ?? Date.now());
+    const manager = gatewayPeerLinkManager();
+    if (manager) {
+      await manager.broadcastLocalOwnerProfile(updated.name).catch(() => undefined);
+      await broadcastOwnerCredentialsToOwnerPeers(manager, db, {
+        deviceSessionHub: sharedDeviceSessionHub,
+      }).catch(() => undefined);
+    }
+  } else if (parsed.data.email !== undefined || parsed.data.shareEmailWithPeers !== undefined) {
+    const manager = gatewayPeerLinkManager();
+    if (manager) {
+      await manager.broadcastLocalOwnerProfile(updated.name).catch(() => undefined);
+    }
   }
   return ok(updated);
 };
