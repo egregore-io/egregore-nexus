@@ -290,24 +290,33 @@ fn opencode_acp_db_and_adapter_new_never_write_into_workspace_cwd() {
         db_path.display()
     );
 
-    let adapter = nexus_agent::adapter::opencode::OpenCodeAdapter::new(LaunchCtx {
+    let ctx = LaunchCtx {
         cwd: Some(ws.to_string_lossy().into_owned()),
         bus_project: Some("proj".to_string()),
         bus_name: Some("agent1".to_string()),
         ..Default::default()
+    };
+    // An unattached launch leaves OpenCode's own sign-in database available.
+    let adapter = opencode_harness::OpenCodeAdapter::new(ctx.clone());
+    assert!(!adapter.command().env.iter().any(|(k, _)| k == "OPENCODE_DB"));
+
+    // A mode switch explicitly hands the existing session database to ACP.
+    let resumed = opencode_harness::OpenCodeAdapter::new(LaunchCtx {
+        env: vec![(
+            "NEXUS_OPENCODE_DB_PATH".into(),
+            db_path.to_string_lossy().into_owned(),
+        )],
+        ..ctx
     });
-    let env_db = adapter
+    let env_db = resumed
         .command()
         .env
         .iter()
         .rev()
         .find(|(k, _)| k == "OPENCODE_DB")
-        .map(|(_, v)| v.clone())
-        .expect("OPENCODE_DB should be set");
-    assert!(
-        std::path::Path::new(&env_db).starts_with(&nexus_home),
-        "OPENCODE_DB must live inside NEXUS_HOME, got: {env_db}"
-    );
+        .map(|(_, v)| Path::new(v))
+        .expect("an explicit database handoff must set OPENCODE_DB");
+    assert_eq!(env_db, db_path);
     assert_eq!(
         std::fs::read_dir(&ws).unwrap().count(),
         0,
