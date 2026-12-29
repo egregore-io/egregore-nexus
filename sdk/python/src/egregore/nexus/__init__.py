@@ -16,6 +16,13 @@ if TYPE_CHECKING:
     from .acp import AcpError, SessionAcp
     from .mcp import Mcp, McpError, McpProviderError, ToolContext
     from .im import ImAdapter, ImAdapterContext, DeliveryOutcome, receipt as im_receipt, retry as im_retry, uncertain as im_uncertain, reject as im_reject
+    from .program import (
+        DaemonIpcStructuredError, GatewayToken, OperatorSessionLockedError, ProgramIdentity,
+        ProgramIdentityError, canonical_target_digest, clear_program_cache, connect_program,
+        connect_program_sync, discover_operator_signer_socket, encode_operator_proof,
+        sign_operator_action, sign_operator_action_proof, sign_operator_action_proof_sync,
+        sign_operator_action_sync,
+    )
     from .reader import (
         BufferLimitError, Client, Delivery, EventStream, GatewayError, NexusError,
         ProtocolError, RetryPolicy, StreamGap, StreamLimits, StreamRemoteError,
@@ -32,6 +39,11 @@ __all__ = [
     "AcpError", "SessionAcp",
     "Mcp", "McpError", "McpProviderError", "ToolContext",
     "ImAdapter", "ImAdapterContext", "DeliveryOutcome", "im_receipt", "im_retry", "im_uncertain", "im_reject",
+    "DaemonIpcStructuredError", "GatewayToken", "OperatorSessionLockedError", "ProgramIdentity",
+    "ProgramIdentityError", "canonical_target_digest", "clear_program_cache", "connect_program",
+    "connect_program_sync", "discover_operator_signer_socket", "encode_operator_proof",
+    "sign_operator_action", "sign_operator_action_proof", "sign_operator_action_proof_sync",
+    "sign_operator_action_sync",
     "BufferLimitError", "Client", "Delivery", "EventStream", "GatewayError", "NexusError",
     "ProtocolError", "RetryPolicy", "StreamGap", "StreamLimits", "StreamRemoteError",
     "StreamSource", "TransportError",
@@ -88,6 +100,15 @@ def __getattr__(name):
     elif name in ("AcpError", "SessionAcp"):
         from . import acp
         value = getattr(acp, name)
+    elif name in (
+        "DaemonIpcStructuredError", "GatewayToken", "OperatorSessionLockedError", "ProgramIdentity",
+        "ProgramIdentityError", "canonical_target_digest", "clear_program_cache", "connect_program",
+        "connect_program_sync", "discover_operator_signer_socket", "encode_operator_proof",
+        "sign_operator_action", "sign_operator_action_proof", "sign_operator_action_proof_sync",
+        "sign_operator_action_sync",
+    ):
+        from . import program
+        value = getattr(program, name)
     else:
         from . import reader
         value = getattr(reader, name)
