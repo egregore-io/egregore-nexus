@@ -25,7 +25,7 @@ const SOURCE: &str = "signed-ci";
 const TOPIC: &str = "signed-builds";
 const COMMAND_ID: &str = "cmd_signed_source_reclaim";
 const COMMAND_KEY: &str = "source-push:signed-ci:1777777777000:sha256=fixture";
-const MARKER: &str = "SIGNED-SOURCE-RECLAIM-MARKER-91";
+const MARKER: &str = "@cold-source-target SIGNED-SOURCE-RECLAIM-MARKER-91";
 
 fn fake_command() -> HarnessCommand {
     HarnessCommand {

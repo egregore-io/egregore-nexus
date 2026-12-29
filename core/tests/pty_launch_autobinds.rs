@@ -2,7 +2,7 @@
 //!
 //! A passive native test process launched through `launch_agent_with_program` must auto-bind the
 //! daemon-owned PTY, but durable bus delivery must fail closed because raw PTY bytes cannot prove
-//! harness context acceptance. Direct operator prompts remain supported and prove the PTY reply
+//! harness context acceptance. Direct terminal input exercises the PTY reply
 //! reader feeds `stream_events`.
 
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use nexus::daemon::{dispatch, AppState};
 use nexus_common::Config;
 use nexus_contracts::{
-    Caller, Kind, PromptRequest, RegisterRequest, RegisterResponse, Request, RequestId,
+    Caller, Kind, RegisterRequest, RegisterResponse, Request, RequestId,
     SendRequest, SendTarget, SpawnRequest, Tier,
 };
 use nexus_store::repos::StreamEvents;
@@ -100,10 +100,11 @@ async fn wait_for_terminal_contract_error(
             if row.get::<String>(0).unwrap() == "error" {
                 assert_eq!(row.get::<i64>(1).unwrap(), 1);
                 assert_eq!(row.get::<String>(2).unwrap(), "contract_error");
-                assert!(row
-                    .get::<String>(3)
-                    .unwrap()
-                    .contains("cannot observe context acceptance"));
+                let reason = row.get::<String>(3).unwrap();
+                assert!(
+                    reason.contains("session owner does not support ACP; raw PTY fallback is disabled"),
+                    "unexpected terminal refusal: {reason}"
+                );
                 return;
             }
         }
@@ -214,7 +215,7 @@ async fn launch_autobinds_pty_but_durable_dm_fails_before_raw_write() {
     wait_for_terminal_contract_error(&state, &ack.message_id, &launched.session_id).await;
 }
 
-/// After a headed passive-process launch + prompt, the PTY renders the injected text as PTY bytes.
+/// After a headed passive-process launch + terminal input, the PTY renders the injected text as PTY bytes.
 /// The PtyReplyReader (wired into `launch_agent_with_program`) must pick those bytes up, run them
 /// through `ScreenText`, and emit a `text` AgentUpdate that is persisted into `stream_events` by
 /// the `WsSink`. This test asserts that marker appears in `stream_events` — proof the reader is
@@ -255,32 +256,20 @@ async fn passive_pty_text_reaches_stream_events() {
         .await
         .expect("pty launch");
 
-    // (2) Directly prompt alpha with the marker text. Unlike durable bus delivery, an operator prompt
-    // is allowed to write to a raw PTY. The native process renders it as PTY bytes →
-    // PtyReplyReader → ScreenText strips ANSI → Text AgentUpdate → WsSink persists to
-    // stream_events.
-    let _: nexus_contracts::PromptResponse = call(
-        &state,
-        Some(Caller {
-            agent_id: None,
-            session: nexus_contracts::SessionId("local-operator".into()),
-            name: "Local Operator".into(),
-            project: PROJECT.into(),
-            tier: Tier::Admin,
-            locality: Default::default(),
-            access: None,
-            principal_id: None,
-        }),
-        "prompt",
-        PromptRequest {
-            expected_session_id: None,
-            agent_id: None,
-            name: "alpha".into(),
-            text: marker.clone(),
-            client_message_id: None,
-        },
-    )
-    .await;
+    // A passive terminal has no prompt parser. Type through the attached terminal
+    // so the process itself produces the output observed by the reply reader.
+    use nexus::daemon::terminal_socket::{read_terminal_frame, write_terminal_frame, TerminalFrame};
+    let endpoint = state.pty_supervisor().unwrap().terminal_endpoint(&launched.session_id).unwrap();
+    #[cfg(unix)]
+    let mut terminal = tokio::net::UnixStream::connect(&endpoint.path).await.unwrap();
+    #[cfg(windows)]
+    let mut terminal = tokio::net::windows::named_pipe::ClientOptions::new().open(&endpoint.path).unwrap();
+    write_terminal_frame(&mut terminal, TerminalFrame::Auth(endpoint.token)).await.unwrap();
+    let hello = tokio::time::timeout(std::time::Duration::from_secs(3), read_terminal_frame(&mut terminal))
+        .await.unwrap().unwrap();
+    assert_eq!(hello, TerminalFrame::Hello { session_id: launched.session_id.0.clone() });
+    write_terminal_frame(&mut terminal, TerminalFrame::Input(format!("{marker}\r").into_bytes()))
+        .await.unwrap();
 
     // (3) Poll stream_events for up to 5 s. The marker must appear as a `text` row — proof the
     // PtyReplyReader (NOT any ~/.claude tailer) is wired into the launch path.
