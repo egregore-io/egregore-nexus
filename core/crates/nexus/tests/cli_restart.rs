@@ -79,7 +79,7 @@ fn new_prompt_intent(id: &str, session_id: &SessionId, text: &str, created_at: i
         caller_tier: Some("admin".into()),
         idempotency_key: None,
         request_json: json!({
-            "sessionId": session_id.0,
+            "expectedSessionId": session_id.0,
             "prompt": text,
             "clientMessageId": format!("msg_{id}"),
         })
