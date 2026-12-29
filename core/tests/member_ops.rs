@@ -178,8 +178,7 @@ async fn removed_agent_leaves_default_members_and_remains_offline_for_audit() {
     .await
     .ok();
 
-    d.rpc_as(
-        "owner",
+    d.rpc_local_operator(
         PROJECT,
         "admin.remove",
         RemoveRequest {

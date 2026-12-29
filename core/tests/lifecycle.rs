@@ -132,7 +132,7 @@ async fn launch_without_name_stages_id_only_identity() {
 async fn launch_makes_agent_addressable_and_wakeable_then_remove() {
     let d = TestDaemon::start().await;
 
-    // An admin caller does the launch + remove; also a registered sender so the DM resolves.
+    // An admin caller launches the worker; also a registered sender so the DM resolves.
     d.rpc_anon("register", reg_admin("boss", "ck_boss", PROJECT))
         .await
         .ok();
@@ -205,7 +205,7 @@ async fn launch_makes_agent_addressable_and_wakeable_then_remove() {
 
     // (4) Remove tears the loop binding down (store retained).
     let removed: RemoveResponse = d
-        .rpc_as("boss", PROJECT, "admin.remove", remove("worker1"))
+        .rpc_local_operator(PROJECT, "admin.remove", remove("worker1"))
         .await
         .result();
     assert_eq!(removed.status, "removed");

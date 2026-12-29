@@ -105,7 +105,7 @@ async fn call<P: serde::Serialize, T: serde::de::DeserializeOwned>(
     serde_json::from_value(resp.result.expect("a result")).unwrap()
 }
 
-/// Collect the `kind` of the first `count` `agent.update` notifications, in order, up to a timeout.
+/// Collect the `kind` of the first `count` input and ACP updates, in order, up to a timeout.
 async fn collect_agent_update_kinds(
     rx: &mut broadcast::Receiver<Notification>,
     count: usize,
@@ -123,6 +123,10 @@ async fn collect_agent_update_kinds(
                         .and_then(|p| p.get("kind"))
                         .and_then(|k| k.as_str())
                     {
+                        // Delivery receipts share the stream but are not part of the ACP reply.
+                        if kind == "delivery_status" {
+                            continue;
+                        }
                         kinds.push(kind.to_string());
                         if kinds.len() >= count {
                             return kinds;
