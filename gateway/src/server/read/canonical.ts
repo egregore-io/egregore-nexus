@@ -137,15 +137,18 @@ function liveSubagentsFor(
   return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
 }
 
-function backgroundTasksCountFor(subagents: RuntimeSubagentSummary[] | undefined): number | undefined {
-  if (!subagents || subagents.length === 0) return undefined;
+function splitBackgroundWork(entries: RuntimeSubagentSummary[] | undefined) {
+  const subagents = [] as RuntimeSubagentSummary[];
   let count = 0;
-  for (const entry of subagents) {
-    if (entry.live && (entry.kind === "background_process" || entry.kind === "codex_exec")) {
-      count += 1;
+  for (const entry of entries ?? []) {
+    if (!entry) continue;
+    if (entry.kind === "background_process" || entry.kind === "codex_exec") {
+      if (entry.live) count += 1;
+    } else {
+      subagents.push(entry);
     }
   }
-  return count > 0 ? count : undefined;
+  return { subagents: subagents.length ? subagents : undefined, backgroundTasks: count || undefined };
 }
 
 function effectivePresenceWithBackgroundWork(
@@ -168,9 +171,9 @@ function buildMemberRowFromDb(
   const kind = optionalString(metadata.kind) ?? "agent";
   const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
   const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
-  const subagents = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
-  const backgroundTasks = backgroundTasksCountFor(subagents);
-  const presence = effectivePresenceWithBackgroundWork(status, subagents);
+  const work = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
+  const { subagents, backgroundTasks } = splitBackgroundWork(work);
+  const presence = effectivePresenceWithBackgroundWork(status, work);
   return {
     name: optionalString(row.name) ?? agentId,
     sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
@@ -874,9 +877,9 @@ export async function canonicalRuntimes(
         ? rawStartedAt
         : 0;
     const runtimeId = String(row.runtime_id);
-    const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
-    const backgroundTasks = backgroundTasksCountFor(subagents);
-    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(row.status), subagents);
+    const work = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
+    const { subagents, backgroundTasks } = splitBackgroundWork(work);
+    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(row.status), work);
     const accountLoginHandle = active && normalizedStatus !== "stale"
       ? optionalString(row.account_login_handle)
       : undefined;

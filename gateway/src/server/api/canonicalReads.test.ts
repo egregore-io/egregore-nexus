@@ -324,14 +324,14 @@ describe("public canonical Gateway reads", () => {
     db.close();
   });
 
-  it("attaches live daemon subagents to canonical runtime endpoints and fails open on error", async () => {
+  it("separates live helpers from command counts on canonical endpoints and fails open on error", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
     await applyGatewayDurableTestSchema(db);
     await seedTestIdentity(db, { agentId: "a_alpha", name: "alpha", role: "agent", tier: "agent" });
     await seedTestRuntime(db, { runtimeId: "r_live", agentId: "a_alpha", sessionId: "s_live", harness: "codex", mode: "pty", backend: "native", status: "online", updatedAt: 2 });
     await seedTestRuntime(db, { runtimeId: "r_stopped", agentId: "a_alpha", sessionId: "s_stopped", harness: "claude", mode: "pty", backend: "native", status: "stopped", updatedAt: 1 });
-    const subagent = {
+    const command = {
       id: "codex-exec-42-99",
       who: "codex exec",
       kind: RuntimeSubagentKind.CodexExec,
@@ -340,9 +340,15 @@ describe("public canonical Gateway reads", () => {
       model: "gpt-5.4",
       live: true,
     };
+    const subagent = {
+      ...command,
+      id: "codex-thread-42",
+      who: "reviewer",
+      kind: RuntimeSubagentKind.CodexThread,
+    };
     const fetchRuntimeSubagents = vi.fn(async () => ({
-      r_live: [subagent],
-      r_stopped: [subagent],
+      r_live: [subagent, command],
+      r_stopped: [subagent, command],
     }));
     const caller = { name: "operator", project: "default", sessionId: "s_operator" };
     const deps = { db: vi.fn(), canonicalDb: () => db, fetchRuntimeSubagents };
@@ -357,11 +363,13 @@ describe("public canonical Gateway reads", () => {
     expect(runtimes.status).toBe(200);
     expect(runtimes.body).toMatchObject({
       runtimes: [
-        { runtimeId: "r_live", subagents: [subagent] },
+        { runtimeId: "r_live", subagents: [subagent], backgroundTasks: 1 },
         { runtimeId: "r_stopped" },
       ],
     });
-    expect(((runtimes.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1])).not.toHaveProperty("subagents");
+    const runtimesStopped = (runtimes.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1];
+    expect(runtimesStopped).not.toHaveProperty("subagents");
+    expect(runtimesStopped).not.toHaveProperty("backgroundTasks");
 
     const agent = await handle({
       method: "GET",
@@ -373,14 +381,16 @@ describe("public canonical Gateway reads", () => {
     expect(agent.status).toBe(200);
     expect(agent.body).toMatchObject({
       agent: {
-        activeRuntime: { runtimeId: "r_live", subagents: [subagent] },
+        activeRuntime: { runtimeId: "r_live", subagents: [subagent], backgroundTasks: 1 },
       },
       runtimes: [
-        { runtimeId: "r_live", subagents: [subagent] },
+        { runtimeId: "r_live", subagents: [subagent], backgroundTasks: 1 },
         { runtimeId: "r_stopped" },
       ],
     });
-    expect(((agent.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1])).not.toHaveProperty("subagents");
+    const agentStopped = (agent.body as { runtimes: Array<Record<string, unknown>> }).runtimes[1];
+    expect(agentStopped).not.toHaveProperty("subagents");
+    expect(agentStopped).not.toHaveProperty("backgroundTasks");
 
     const members = await handle({
       method: "GET",
@@ -391,7 +401,7 @@ describe("public canonical Gateway reads", () => {
     }, deps);
     expect(members.status).toBe(200);
     expect(members.body).toMatchObject([
-      { name: "alpha", subagents: [subagent] },
+      { name: "alpha", subagents: [subagent], backgroundTasks: 1 },
     ]);
 
     const failingDeps = {
@@ -413,7 +423,9 @@ describe("public canonical Gateway reads", () => {
       agentId: "a_alpha",
       runtimes: [{ runtimeId: "r_live" }],
     });
-    expect(((degraded.body as { runtimes: Array<Record<string, unknown>> }).runtimes[0])).not.toHaveProperty("subagents");
+    const degradedRuntime = (degraded.body as { runtimes: Array<Record<string, unknown>> }).runtimes[0];
+    expect(degradedRuntime).not.toHaveProperty("subagents");
+    expect(degradedRuntime).not.toHaveProperty("backgroundTasks");
 
     db.close();
   });

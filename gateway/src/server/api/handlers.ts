@@ -459,7 +459,8 @@ async function loadSubagentsByRuntimeId(
   try {
     return await deps.fetchRuntimeSubagents();
   } catch {
-    return {};
+    // A failed observation differs from a successful empty registry.
+    return undefined;
   }
 }
 

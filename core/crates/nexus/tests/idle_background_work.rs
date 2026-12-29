@@ -541,3 +541,54 @@ async fn ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then_trans
     assert_eq!(p5[0]["presence"], "online");
     assert_eq!(p5[0]["turnActive"], false);
 }
+
+#[test]
+fn queued_completion_retires_only_the_finished_shell_before_submit_and_on_rebind() {
+    use nexus_harness_claude::native::transcript::transcript_queue_operation;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("commands.jsonl");
+    let notification = json!({
+        "type": "queue-operation", "operation": "enqueue", "sessionId": "native",
+        "content": "<task-notification>\n<task-id>build</task-id>\n<status>completed</status>\n</task-notification>"
+    });
+    std::fs::write(&path, format!("{notification}\n")).unwrap();
+    for adopted in [false, true] {
+        let registry = Arc::new(RuntimeSubagentRegistry::new());
+        let completion = ClaudeTurnCompletion::new(Some("native".into()), None);
+        completion.attach_subagent_registry("runtime", None, registry.clone());
+        let stop = parse_claude_hook(
+            &json!({
+                "event":"Stop", "payload":{"session_id":"native", "background_tasks":[
+                    {"type":"shell", "id":"build", "status":"running"},
+                    {"type":"shell", "id":"watch", "status":"running"},
+                    {"type":"subagent", "id":"helper", "status":"running"}
+                ]}
+            }),
+            100,
+        );
+        if adopted {
+            completion.observe_transcript_source(
+                &path,
+                Some("source"),
+                path.metadata().unwrap().len(),
+            );
+        }
+        completion.observe_hooks(&[stop], Some(100), true);
+        let counts = || split_live_background_work(&registry.snapshot_for_runtime("runtime", &[]));
+        let expected = if adopted { (1, 1) } else { (1, 2) };
+        assert_eq!(counts(), expected);
+        let mut op = transcript_queue_operation(&notification).unwrap();
+        op.session_id = Some("other".into());
+        completion.observe_queue_operations(&[op]);
+        assert_eq!(counts(), expected);
+        if !adopted {
+            completion
+                .observe_queue_operations(&[transcript_queue_operation(&notification).unwrap()]);
+        }
+        assert_eq!(counts(), (1, 1), "adopted={adopted}");
+        assert!(registry
+            .snapshot_for_runtime("runtime", &[])
+            .iter()
+            .any(|s| s.id == "claude-bg-watch"));
+    }
+}

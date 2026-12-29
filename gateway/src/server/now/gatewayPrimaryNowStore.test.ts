@@ -735,7 +735,10 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
               modelReportRevision: 4,
               modelReport: { reportRevision: 4, model: "gpt-5.4" },
               supervisionReport: { revision: 3, state: "healthy" },
-              subagents: [{ id: "sub_1", status: "running" }],
+              subagents: [
+                { id: "sub_1", status: "running" },
+                { id: "shell", kind: "background_process", live: true },
+              ],
             },
             {
               runtimeId: "rt_relay_stopped",
@@ -831,6 +834,10 @@ describe("Gateway-primary NowStore, resume ring, and durable_events", () => {
     const liveMember = nowStore.getMembers()[0]!;
     expect(liveMember.currentWork).toBe("wire-check");
     expect(liveMember.subagents).toEqual([{ id: "sub_1", status: "running" }]);
+    expect(liveMember.backgroundTasks).toBe(1);
+    const cleared = { subagentsByRuntimeId: {} };
+    expect(nowStore.getMembers(cleared)[0]?.backgroundTasks).toBeUndefined();
+    expect(nowStore.getRuntimes(cleared)[0]?.subagents).toBeUndefined();
     expect(
       nowStore.canObserveSync(
         { agentId: "u_triage", sessionId: "s_triage", name: "Triage", project: "proj-p1", kind: Kind.Human, tier: Tier.Agent },

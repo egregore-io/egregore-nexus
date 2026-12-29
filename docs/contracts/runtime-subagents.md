@@ -9,8 +9,12 @@ This contract defines how the Nexus daemon and Gateway observe and expose live r
 Live subagents are projected as `subagents?: RuntimeSubagentSummary[]` on:
 - `AgentRuntimeSummary` (daemon `agent.list`, `agent.show`, `agent.runtimes`; Gateway `/api/v1/runtimes`, `/api/v1/agents/:id`, `/api/agui/ws` `runtime.snapshot`)
 - `MemberSummary` (Gateway `/api/v1/members`)
+Command entries (`background_process` and `codex_exec`) contribute to background counts and busy status but are excluded from these subagent lists. The combined observation feed includes both kinds of work.
+
 - Local daemon IPC query `local.runtime.subagents` (requires local operator authority; returns `{ byRuntimeId: Record<runtimeId, RuntimeSubagentSummary[]> }`)
 - Gateway projection wakeup kind `RuntimeSubagentsChanged` (`"runtime.subagents.changed"`) with payload `{ runtimeId, agentId }`
+
+Claude command completion is event-driven. A terminal task notification in the current native session’s queue retires the matching command immediately, even before another prompt. Rebinding reads the existing 64 KiB transcript tail. The last 256 finished command IDs prevent late stop snapshots from restoring those commands. Without provider evidence in the observed stream or replay window, Nexus cannot infer an exit from silence.
 
 ### `RuntimeSubagentSummary` Fields & Units
 

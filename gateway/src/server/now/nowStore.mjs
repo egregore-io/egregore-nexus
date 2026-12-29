@@ -382,15 +382,18 @@ export function createGatewayNowStore(options = {}) {
     return list;
   }
 
-  function backgroundTasksCountFor(subagents) {
-    if (!Array.isArray(subagents) || subagents.length === 0) return undefined;
+  function splitBackgroundWork(entries) {
+    const subagents = [];
     let count = 0;
-    for (const entry of subagents) {
-      if (entry && entry.live === true && (entry.kind === "background_process" || entry.kind === "codex_exec")) {
-        count += 1;
+    for (const entry of entries ?? []) {
+      if (!entry) continue;
+      if (entry.kind === "background_process" || entry.kind === "codex_exec") {
+        if (entry.live) count += 1;
+      } else {
+        subagents.push(entry);
       }
     }
-    return count > 0 ? count : undefined;
+    return { subagents: subagents.length ? subagents : undefined, backgroundTasks: count || undefined };
   }
 
   function effectivePresenceWithBackgroundWork(presence, subagents) {
@@ -409,11 +412,11 @@ export function createGatewayNowStore(options = {}) {
     const runtimeId = rt?.runtimeId ?? rt?.sessionId;
     const sessionId = rt?.sessionId ?? rt?.runtimeId ?? "";
     const rawSubagents = status !== "offline"
-      ? (subagentsByRuntimeId?.[runtimeId] ?? rt?.subagents)
+      ? (subagentsByRuntimeId ? subagentsByRuntimeId[runtimeId] : rt?.subagents)
       : undefined;
-    const subagents = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
-    const backgroundTasks = backgroundTasksCountFor(subagents);
-    const presence = effectivePresenceWithBackgroundWork(status, subagents);
+    const work = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
+    const { subagents, backgroundTasks } = splitBackgroundWork(work);
+    const presence = effectivePresenceWithBackgroundWork(status, work);
     const turnActive = status !== "offline" && typeof rt?.turnActive === "boolean" ? rt.turnActive : undefined;
     const currentWork = str(rt?.currentWork) ?? str(metadata.currentWork);
     return {
@@ -434,11 +437,11 @@ export function createGatewayNowStore(options = {}) {
   function buildRuntimeRow(rt, identity, subagentsByRuntimeId) {
     const active = Boolean(rt.active) && canonicalPresence(rt.presence) !== "offline";
     const rawSubagents = active
-      ? (subagentsByRuntimeId?.[rt.runtimeId] ?? rt.subagents)
+      ? (subagentsByRuntimeId ? subagentsByRuntimeId[rt.runtimeId] : rt.subagents)
       : undefined;
-    const subagents = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
-    const backgroundTasks = backgroundTasksCountFor(subagents);
-    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(rt.presence), subagents);
+    const work = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
+    const { subagents, backgroundTasks } = splitBackgroundWork(work);
+    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(rt.presence), work);
     const turnActive = active && typeof rt.turnActive === "boolean" ? rt.turnActive : undefined;
     const accountLoginHandle = active
       && String(rt.presence ?? "").toLowerCase() !== "stale"

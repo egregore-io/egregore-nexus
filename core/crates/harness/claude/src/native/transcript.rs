@@ -1289,6 +1289,18 @@ impl ClaudeTranscriptQueueState {
     ///   `last_end_offset` so subsequent forwarder passes never double-apply seeded records.
     /// - Returns `true` if seeding discovered at least one user-visible queued entry.
     pub fn bind_source(&mut self, path: &Path, file_id: Option<&str>, file_len: u64) -> bool {
+        self.bind_source_with_queue_observer(path, file_id, file_len, |_| {})
+    }
+
+    /// Replay the same bounded input on adoption to observers that also need
+    /// internal enqueues, even if a dequeue already consumed the prompt.
+    pub fn bind_source_with_queue_observer(
+        &mut self,
+        path: &Path,
+        file_id: Option<&str>,
+        file_len: u64,
+        mut observer: impl FnMut(&TranscriptQueueOperation),
+    ) -> bool {
         let Some(fid) = file_id else {
             self.bound_source = None;
             self.entries.clear();
@@ -1302,11 +1314,15 @@ impl ClaudeTranscriptQueueState {
         self.bound_source = Some(key);
         self.entries.clear();
         self.last_end_offset = 0;
-        self.seed_from_tail(path);
+        self.seed_from_tail(path, &mut observer);
         self.entries.iter().any(|e| !e.internal)
     }
 
-    fn seed_from_tail(&mut self, path: &Path) {
+    fn seed_from_tail(
+        &mut self,
+        path: &Path,
+        observer: &mut impl FnMut(&TranscriptQueueOperation),
+    ) {
         let Ok(mut file) = std::fs::File::open(path) else {
             return;
         };
@@ -1343,6 +1359,7 @@ impl ClaudeTranscriptQueueState {
                     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
                         if let Some(mut op) = transcript_queue_operation(&value) {
                             op.end_offset = abs_end;
+                            observer(&op);
                             let _ = self.apply_operation(&op);
                         } else if let Some(user_input) = transcript_user_input(&value) {
                             self.reconcile_user_input(&user_input.text);

@@ -168,7 +168,7 @@ impl IdentityAdminService {
         let supervision_report = supervision_by_owner
             .get(&(row.runtime_id.clone(), row.agent_id.clone()))
             .cloned();
-        let live_subagents = if row.active && row.stopped_at.is_none() {
+        let mut live_subagents = if row.active && row.stopped_at.is_none() {
             subagents_by_runtime
                 .get(&row.runtime_id)
                 .cloned()
@@ -178,6 +178,7 @@ impl IdentityAdminService {
         };
         let has_live_bg = live_subagents.iter().any(|s| s.live);
         let background_tasks = crate::daemon::idle::background_tasks_wire_count(&live_subagents);
+        live_subagents.retain(|entry| !entry.kind.is_background_process());
         let stored_presence = Self::presence_from_store(row.presence.as_deref(), row.active);
         let presence = if stored_presence == Presence::Online && has_live_bg {
             Presence::Busy
