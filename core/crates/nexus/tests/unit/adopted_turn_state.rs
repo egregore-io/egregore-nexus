@@ -768,8 +768,53 @@ fn forced_restart_resume_ignores_killed_open_turn_and_settles_on_session_start()
     claude_owner.observe_hooks(&[parse_claude_hook(&claude_val, claude_len)], Some(claude_len), true);
     assert_eq!(
         claude_owner.observe_turn().state,
+        TurnState::Unknown,
+        "fresh SessionStart after an unclosed killed turn must stay non-busy Unknown rather than reloading NativeOpen"
+    );
+
+    let claude_submit = claude_hook_line(
+        "UserPromptSubmit",
+        3000,
+        json!({
+            "session_id": sid,
+            "prompt_id": "p-after-restart",
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "post-restart turn"
+        }),
+    );
+    let submit_len = append_line(&claude_hooks, &claude_submit);
+    let submit_val: serde_json::Value = serde_json::from_str(&claude_submit).unwrap();
+    claude_owner.observe_hooks(
+        &[parse_claude_hook(&submit_val, submit_len)],
+        Some(submit_len),
+        true,
+    );
+    assert_eq!(
+        claude_owner.observe_turn().state,
+        TurnState::NativeOpen,
+        "post-restart UserPromptSubmit must open a fresh Claude turn"
+    );
+
+    let claude_stop = claude_hook_line(
+        "Stop",
+        4000,
+        json!({
+            "session_id": sid,
+            "prompt_id": "p-after-restart",
+            "hook_event_name": "Stop"
+        }),
+    );
+    let stop_len = append_line(&claude_hooks, &claude_stop);
+    let stop_val: serde_json::Value = serde_json::from_str(&claude_stop).unwrap();
+    claude_owner.observe_hooks(
+        &[parse_claude_hook(&stop_val, stop_len)],
+        Some(stop_len),
+        true,
+    );
+    assert_eq!(
+        claude_owner.observe_turn().state,
         TurnState::VerifiedIdle,
-        "fresh SessionStart after forced restart must settle Claude to VerifiedIdle"
+        "post-restart Stop must settle Claude cleanly to VerifiedIdle"
     );
 }
 
