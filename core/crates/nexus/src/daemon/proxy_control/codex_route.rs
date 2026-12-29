@@ -128,6 +128,35 @@ pub async fn prepare_proxied_codex_home_for_session(
     source_codex_home: Option<&Path>,
     target_thread_id: Option<&str>,
 ) -> Result<PathBuf, String> {
+    prepare_proxied_codex_home_inner(
+        server_dir,
+        Some(placeholder_api_key),
+        source_codex_home,
+        target_thread_id,
+    )
+    .await
+}
+
+pub use nexus_harness_codex::skill::{
+    reconcile_unattached_auth_file_copy, reconcile_unattached_auth_json,
+};
+
+/// Prepare an owner-only (`0o700`) proxy-routed session home for an unbound account (links host
+/// `auth.json` instead of writing a placeholder token so pass-through traffic avoids HTTP 401).
+pub async fn prepare_unattached_codex_home_for_session(
+    server_dir: &Path,
+    source_codex_home: Option<&Path>,
+    target_thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    prepare_proxied_codex_home_inner(server_dir, None, source_codex_home, target_thread_id).await
+}
+
+async fn prepare_proxied_codex_home_inner(
+    server_dir: &Path,
+    placeholder_api_key: Option<&str>,
+    source_codex_home: Option<&Path>,
+    target_thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
     let proxied_dir = server_dir.join("codex-home-proxied");
     if let Ok(meta) = std::fs::symlink_metadata(&proxied_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -201,8 +230,13 @@ pub async fn prepare_proxied_codex_home_for_session(
         }
     }
 
-    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     let auth_path = proxied_dir.join("auth.json");
+    let Some(placeholder_api_key) = placeholder_api_key else {
+        reconcile_unattached_auth_json(real_codex_home.as_deref(), &auth_path)?;
+        return Ok(proxied_dir);
+    };
+
+    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(&auth_path).map_err(|e| {

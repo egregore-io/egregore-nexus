@@ -12969,17 +12969,26 @@ impl PtySupervisor {
 
         let codex_home = if use_proxy_isolated_auth {
             let proxy_url = effective_proxy_url.as_deref().unwrap_or("");
-            // Proxy ON: isolate `CODEX_HOME` away from machine `~/.codex/auth.json` using a
-            // placeholder-only `auth.json` while symlinking shared non-auth state (`sessions`,
-            // `config.toml`, etc.) so thread resume continues working with zero real secrets in
-            // the Codex app-server or viewer environment/CODEX_HOME!
-            let placeholder_key = opts_env
+            let env_api_key = opts_env
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "OPENAI_API_KEY")
                 .map(|(_, v)| v.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
+                .filter(|v| !v.trim().is_empty());
+            let has_attached_account = resolved_account
+                .account_ref
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty())
+                || env_api_key.is_some();
+            // Proxy ON with an attached account (or explicit `OPENAI_API_KEY`): isolate
+            // `CODEX_HOME` away from machine `~/.codex/auth.json` using a placeholder-only
+            // `auth.json` while symlinking shared non-auth state so thread resume works with zero
+            // real secrets in the Codex app-server or viewer environment/CODEX_HOME.
+            // Proxy ON with NO attached account: keep traffic routed through the pass-through
+            // proxy (`OPENAI_BASE_URL`), but symlink the machine's real `auth.json` instead of
+            // synthesizing `nx_proxy_placeholder_*` (which upstream rejects with HTTP 401).
+            let placeholder_key = if has_attached_account {
+                Some(env_api_key.unwrap_or_else(|| {
                     format!(
                         "nx_proxy_placeholder_{}",
                         resolved_account
@@ -12987,17 +12996,14 @@ impl PtySupervisor {
                             .as_deref()
                             .unwrap_or(t.agent_id)
                     )
-                });
-            let proxied_home = if adopt_only {
-                let existing = server_dir.join("codex-home-proxied");
-                if existing.is_dir() {
-                    existing
-                } else {
-                    prepare_proxied_codex_home(&server_dir, &placeholder_key)?
-                }
+                }))
             } else {
-                prepare_proxied_codex_home(&server_dir, &placeholder_key)?
+                None
             };
+            // Always reconcile `auth.json` (even on `adopt_only`) so switching between attached
+            // placeholder isolation and unattached host auth never leaves a stale file or symlink.
+            let proxied_home =
+                prepare_proxied_codex_home(&server_dir, placeholder_key.as_deref())?;
             let real_codex_home = std::env::var_os("NEXUS_ACCOUNTS_HOST_HOME")
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".codex"))
@@ -13015,7 +13021,9 @@ impl PtySupervisor {
             let proxied_home_str = proxied_home.to_string_lossy().into_owned();
             for env_vec in [&mut opts_env, &mut viewer_env] {
                 upsert_env_pair(env_vec, "CODEX_HOME", proxied_home_str.clone());
-                upsert_env_pair(env_vec, "OPENAI_API_KEY", placeholder_key.clone());
+                if let Some(key) = placeholder_key.as_ref() {
+                    upsert_env_pair(env_vec, "OPENAI_API_KEY", key.clone());
+                }
                 if !proxy_url.is_empty() {
                     upsert_env_pair(env_vec, "OPENAI_BASE_URL", proxy_url.to_string());
                 }
@@ -14205,7 +14213,7 @@ fn apply_codex_account_env(
 /// while `auth.json` (`0o600`) contains strictly the non-secret `nx_proxy_placeholder_*` token.
 fn prepare_proxied_codex_home(
     server_dir: &Path,
-    placeholder_api_key: &str,
+    placeholder_api_key: Option<&str>,
 ) -> Result<PathBuf, PtyError> {
     let proxied_dir = server_dir.join("codex-home-proxied");
     if let Ok(meta) = std::fs::symlink_metadata(&proxied_dir) {
@@ -14271,8 +14279,17 @@ fn prepare_proxied_codex_home(
         }
     }
 
-    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     let auth_path = proxied_dir.join("auth.json");
+    let Some(placeholder_api_key) = placeholder_api_key else {
+        crate::daemon::proxy_control::codex_route::reconcile_unattached_auth_json(
+            real_codex_home.as_deref(),
+            &auth_path,
+        )
+        .map_err(PtyError::Io)?;
+        return Ok(proxied_dir);
+    };
+
+    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
     if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
         if meta.file_type().is_symlink() {
             std::fs::remove_file(&auth_path).map_err(|e| {

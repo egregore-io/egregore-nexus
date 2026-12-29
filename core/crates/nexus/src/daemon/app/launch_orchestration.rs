@@ -732,21 +732,63 @@ impl AppState {
                             }
                         }
                     }
-                    // Provision an isolated proxied CODEX_HOME that symlinks sessions/config (never
-                    // auth.json) and carries a WAL-safe state_*.sqlite snapshot so headless
-                    // codex-acp starts in <1s without backfilling gigabytes of rollouts.
+                    // Provision a single proxied session home: placeholder auth when bound to an
+                    // account or explicit key; otherwise link host auth so pass-through works.
                     let server_dir = std::path::Path::new(self.nexus_home())
                         .join("codex-sessions")
                         .join(&session.0);
-                    let placeholder_key = format!("nx_proxy_placeholder_{agent_id}");
-                    match crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
-                        &server_dir,
-                        &placeholder_key,
-                        Some(store_home),
-                        resume_key,
-                    )
-                    .await
-                    {
+                    let account_ref =
+                        match crate::daemon::account_launch::lookup_account_ref_checked(
+                            &self.store,
+                            agent_id,
+                            kind.as_str(),
+                        )
+                        .await
+                        {
+                            Ok(binding) => binding,
+                            Err(err) => {
+                                let _ = route.retire().await;
+                                self.clear_session_proxy_slot(session);
+                                self.delivery_confirmation
+                                    .set_session_proxy_routed(&session.0, false);
+                                return Err(nexus_contracts::ContractError {
+                                    code: -32004,
+                                    message: format!(
+                                        "failed to confirm account binding state (refusing host auth fallback): {err}"
+                                    ),
+                                });
+                            }
+                        };
+                    let has_env_api_key = env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "OPENAI_API_KEY")
+                        .is_some_and(|(_, v)| !v.trim().is_empty());
+                    let placeholder_key = (account_ref
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+                        || has_env_api_key)
+                        .then(|| format!("nx_proxy_placeholder_{agent_id}"));
+                    let prep_res = match placeholder_key.as_deref() {
+                        Some(key) => {
+                            crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+                                &server_dir,
+                                key,
+                                Some(store_home),
+                                resume_key,
+                            )
+                            .await
+                        }
+                        None => {
+                            crate::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+                                &server_dir,
+                                Some(store_home),
+                                resume_key,
+                            )
+                            .await
+                        }
+                    };
+                    match prep_res {
                         Ok(proxied_home) => {
                             env.retain(|(k, _)| k != "CODEX_HOME");
                             env.push((

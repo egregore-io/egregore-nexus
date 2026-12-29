@@ -312,3 +312,137 @@ fn detect_codex_rollout_model_provider_reads_session_meta_from_codex_home() {
         None
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unattached_codex_home_symlinks_host_auth_and_clears_stale_placeholder() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host_codex = dir.path().join("host-codex");
+    std::fs::create_dir_all(&host_codex).expect("mkdir host codex");
+    let real_auth = json!({
+        "tokens": { "access_token": "real-chatgpt-token-keep-me", "account_id": "acct_host" }
+    })
+    .to_string();
+    std::fs::write(host_codex.join("auth.json"), &real_auth).expect("write host auth.json");
+
+    let server_dir = dir.path().join("server");
+    let proxied_dir = server_dir.join("codex-home-proxied");
+    std::fs::create_dir_all(&proxied_dir).expect("mkdir proxied dir");
+    std::fs::write(
+        proxied_dir.join("auth.json"),
+        json!({ "OPENAI_API_KEY": "nx_proxy_placeholder_stale_agent" }).to_string(),
+    )
+    .expect("seed stale placeholder auth.json");
+
+    let out =
+        nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+            &server_dir,
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("prepare unattached codex home");
+    let auth_path = out.join("auth.json");
+    assert!(
+        std::fs::symlink_metadata(&auth_path)
+            .expect("auth metadata")
+            .file_type()
+            .is_symlink(),
+        "unattached proxied CODEX_HOME must symlink host auth.json"
+    );
+    let resolved = std::fs::read_to_string(&auth_path).expect("read linked auth.json");
+    assert_eq!(resolved, real_auth);
+    assert!(!resolved.contains("nx_proxy_placeholder_"));
+
+    // Switching back to an attached account MUST replace the symlink with a placeholder-only file.
+    let attached =
+        nexus::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+            &server_dir,
+            "nx_proxy_placeholder_attached_acct",
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("prepare attached codex home");
+    let attached_auth_path = attached.join("auth.json");
+    assert!(
+        !std::fs::symlink_metadata(&attached_auth_path)
+            .expect("attached auth metadata")
+            .file_type()
+            .is_symlink(),
+        "attached proxied CODEX_HOME must never symlink host auth.json"
+    );
+    let attached_auth =
+        std::fs::read_to_string(&attached_auth_path).expect("read attached auth.json");
+    assert!(attached_auth.contains("nx_proxy_placeholder_attached_acct"));
+    assert!(!attached_auth.contains("real-chatgpt-token-keep-me"));
+
+    // Switching back from attached -> unattached MUST restore the host symlink.
+    let back_unattached =
+        nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+            &server_dir,
+            Some(&host_codex),
+            None,
+        )
+        .await
+        .expect("switch back to unattached codex home");
+    assert!(
+        std::fs::symlink_metadata(back_unattached.join("auth.json"))
+            .expect("unattached auth metadata")
+            .file_type()
+            .is_symlink()
+    );
+
+    // Host logout MUST clear the unattached auth.json symlink instead of leaving it dangling.
+    std::fs::remove_file(host_codex.join("auth.json")).expect("simulate host logout");
+    nexus::daemon::proxy_control::codex_route::prepare_unattached_codex_home_for_session(
+        &server_dir,
+        Some(&host_codex),
+        None,
+    )
+    .await
+    .expect("reconcile after host logout");
+    assert!(
+        std::fs::symlink_metadata(back_unattached.join("auth.json")).is_err(),
+        "logout must remove stale auth.json symlink"
+    );
+
+    // Non-Unix copy helper MUST refresh on login/update and delete on logout.
+    let copy_src = dir.path().join("copy-src-auth.json");
+    let copy_dst = dir.path().join("copy-dst-auth.json");
+    std::fs::write(&copy_src, r#"{"OPENAI_API_KEY":"v1"}"#).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("initial copy");
+    assert_eq!(std::fs::read_to_string(&copy_dst).unwrap(), r#"{"OPENAI_API_KEY":"v1"}"#);
+    std::fs::write(&copy_src, r#"{"OPENAI_API_KEY":"v2"}"#).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("refresh copy");
+    assert_eq!(std::fs::read_to_string(&copy_dst).unwrap(), r#"{"OPENAI_API_KEY":"v2"}"#);
+    std::fs::remove_file(&copy_src).unwrap();
+    nexus::daemon::proxy_control::codex_route::reconcile_unattached_auth_file_copy(
+        &copy_src, &copy_dst,
+    )
+    .expect("clear copy on logout");
+    assert!(!copy_dst.exists(), "logout must remove copied auth.json");
+
+    // lookup_account_ref_checked MUST distinguish confirmed unbound (Ok(None)) from store errors (Err).
+    let migrated = nexus_store::Store::open(":memory:").await.unwrap();
+    migrated.migrate().await.unwrap();
+    assert_eq!(
+        nexus::daemon::account_launch::lookup_account_ref_checked(&migrated, "a_unbound", "codex")
+            .await
+            .expect("migrated lookup"),
+        None
+    );
+    let unmigrated = nexus_store::Store::open(":memory:").await.unwrap();
+    assert!(
+        nexus::daemon::account_launch::lookup_account_ref_checked(&unmigrated, "a_err", "codex")
+            .await
+            .is_err(),
+        "store lookup failure must return Err instead of Ok(None)"
+    );
+}
