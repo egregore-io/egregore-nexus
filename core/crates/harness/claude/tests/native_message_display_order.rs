@@ -1415,9 +1415,41 @@ async fn an_answer_that_only_begins_like_the_last_one_is_given_out_whole() {
     let given = answers(&sink);
     assert_eq!(given[0].1, "Done. All green.");
     assert!(
+        given[0].2.is_empty(),
+        "divergent hook copy must never be aliased to earlier transcript answer: {given:?}"
+    );
+    assert!(
         given
             .iter()
             .any(|(id, text, _)| id == "hook-B" && text == "Done. One test fails."),
+        "{given:?}"
+    );
+
+    // The real hook copy for `model-A` arriving afterwards must still pair as its alias.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-A", 0, true, "Done. All green.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    let given = answers(&sink);
+    assert_eq!(given[0].2, vec!["hook-A".to_owned()], "{given:?}");
+
+    // A shorter finished hook copy that only shares the transcript prefix must emit whole
+    // under its own id with zero alias emitted.
+    let (store, sid, paths, sink) = setup("shorter-prefix-finished").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    append_lines(&transcript, &[transcript_assistant_row("model-S", "Done. All green.")]);
+    one_pass(&store, &sid, &paths, &sink).await;
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("owned", "hook-S", 0, true, "Done.")],
+    );
+    one_pass(&store, &sid, &paths, &sink).await;
+    let given = answers(&sink);
+    assert_eq!(given[0].1, "Done. All green.");
+    assert!(given[0].2.is_empty(), "{given:?}");
+    assert!(
+        given.iter().any(|(id, text, _)| id == "hook-S" && text == "Done."),
         "{given:?}"
     );
 }
