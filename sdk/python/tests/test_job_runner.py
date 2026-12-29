@@ -438,6 +438,199 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(sent[2]["idempotencyKey"], key_a)
             self.assertEqual(restarted_runner.statuses()[0]["state"], "ok")
 
+    async def test_failed_owner_alert_retries_with_same_key_and_exposes_error(self) -> None:
+        now = 1_000
+        alert_attempts = []
+        fail_alert = True
+
+        async def _send(p):
+            if p["body"].startswith("Job '"):
+                alert_attempts.append(p)
+                if fail_alert:
+                    raise _NexusError("gateway down during alert")
+                return {"messageId": "m_alert_ok"}
+            raise _NexusError("job boom")
+
+        runner = create_job_runner(
+            client=_FakeClient(_send),
+            state_store=MemoryJobStateStore(),
+            clock=lambda: now,
+        )
+        async def _always_fail(_ctx):
+            raise _NexusError("job boom")
+
+        runner.register(
+            define_job(
+                id="alert-retry",
+                interval_ms=60_000,
+                backoff_ms=(10_000,),
+                owner={"kind": "name", "name": "owner"},
+                run=_always_fail,
+            )
+        )
+        await runner.tick()
+        for _ in range(3):
+            now += 60_000
+            await runner.tick()
+
+        st = runner.statuses()[0]
+        self.assertEqual(st["state"], "failed")
+        self.assertFalse(st["ownerNotified"])
+        self.assertEqual(st["ownerAlertError"], "gateway down during alert")
+        self.assertEqual(st["ownerAlertNextRetryAtMs"], now + 10_000)
+        self.assertEqual(len(alert_attempts), 1)
+        self.assertEqual(runner._next_delay_s(now), 10.0)
+
+        # Before retry window elapses, alert is not resent.
+        now += 5_000
+        await runner.tick()
+        self.assertEqual(len(alert_attempts), 1)
+
+        # Once retry window arrives and Nexus recovers, alert retries with exact same key.
+        fail_alert = False
+        now += 5_000
+        await runner.tick()
+        self.assertEqual(len(alert_attempts), 2)
+        self.assertEqual(alert_attempts[0]["idempotencyKey"], alert_attempts[1]["idempotencyKey"])
+        st_after = runner.statuses()[0]
+        self.assertTrue(st_after["ownerNotified"])
+        self.assertIsNone(st_after["ownerAlertError"])
+        self.assertIsNone(st_after["ownerAlertNextRetryAtMs"])
+
+    async def test_task_persists_pending_return_body_and_key_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "task-state.json"
+            now = 1_000
+            fail_returned = True
+            sent = []
+            handler_runs = 0
+
+            async def _send(p):
+                sent.append(p)
+                if p["body"] == "task-B" and fail_returned:
+                    raise _NexusError("lost ack")
+                return {"messageId": f"m_{len(sent)}"}
+
+            async def _task_handler(ctx):
+                nonlocal handler_runs
+                handler_runs += 1
+                await ctx.send({"kind": "name", "name": "pm"}, "task-A")
+                return {"target": {"kind": "name", "name": "pm"}, "body": "task-B"}
+
+            runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            runner.register(
+                define_job(id="task-combo", owner={"kind": "name", "name": "owner"}, backoff_ms=(5_000,), run=_task_handler)
+            )
+            await runner.schedule_task("task-combo", "t1", due_at_ms=now)
+            await runner.tick()
+            self.assertEqual(handler_runs, 1)
+            self.assertEqual([c["body"] for c in sent], ["task-A", "task-B"])
+            key_a, key_b = sent[0]["idempotencyKey"], sent[1]["idempotencyKey"]
+            self.assertNotEqual(key_a, key_b)
+
+            # Restart and retry replays task-B directly with key_b without rerunning handler.
+            fail_returned = False
+            now += 5_000
+            restarted = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            restarted.register(
+                define_job(id="task-combo", owner={"kind": "name", "name": "owner"}, backoff_ms=(5_000,), run=_task_handler)
+            )
+            await restarted.tick()
+            self.assertEqual(handler_runs, 1)
+            self.assertEqual([c["body"] for c in sent], ["task-A", "task-B", "task-B"])
+            self.assertEqual(sent[2]["idempotencyKey"], key_b)
+            self.assertEqual(restarted.statuses()[0]["pendingTasks"], 0)
+
+    async def test_timeout_does_not_starve_other_jobs_and_reset_job_recovers(self) -> None:
+        now = 1_000
+        fast_runs = 0
+        slow_should_hang = True
+
+        async def _send(_p):
+            return {"messageId": "m_ok"}
+
+        async def _slow(_ctx):
+            if slow_should_hang:
+                await asyncio.sleep(5)
+            return {"skip": True}
+
+        async def _fast(_ctx):
+            nonlocal fast_runs
+            fast_runs += 1
+            return {"skip": True}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+        runner.register(
+            define_job(
+                id="slow",
+                interval_ms=60_000,
+                max_failures=1,
+                timeout_ms=20,
+                run_on_start=True,
+                owner={"kind": "name", "name": "owner"},
+                run=_slow,
+            )
+        )
+        runner.register(define_job(id="fast", interval_ms=60_000, run_on_start=True, run=_fast))
+
+        await runner.tick()
+        self.assertEqual(fast_runs, 1)
+        by_id = {row["id"]: row for row in runner.statuses()}
+        self.assertEqual(by_id["slow"]["state"], "failed")
+        self.assertTrue(by_id["slow"]["ownerNotified"])
+        self.assertEqual(by_id["fast"]["state"], "skipped")
+
+        slow_should_hang = False
+        await runner.reset_job("slow", run_now=True)
+        await runner.tick()
+        by_id = {row["id"]: row for row in runner.statuses()}
+        self.assertEqual(by_id["slow"]["state"], "skipped")
+        self.assertEqual(by_id["slow"]["consecutiveFailures"], 0)
+        self.assertFalse(by_id["slow"]["ownerNotified"])
+
+    async def test_corrupt_state_file_alerts_owner_and_reports_startup_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "corrupt.json"
+            state_path.write_text("{not-json", encoding="utf-8")
+            sent = []
+            errors = []
+
+            async def _send(p):
+                sent.append(p)
+                return {"messageId": "m_startup"}
+
+            runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                on_startup_error=errors.append,
+            )
+            runner.register(
+                define_job(
+                    id="watch",
+                    interval_ms=60_000,
+                    owner={"kind": "name", "name": "owner"},
+                    run=lambda _ctx: asyncio.sleep(0, result={"skip": True}),
+                )
+            )
+            with self.assertRaises(ValueError) as ctx:
+                await runner.load()
+            self.assertIn("Corrupt job state file", str(ctx.exception))
+            self.assertEqual(len(errors), 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("did not start (startup error)", sent[0]["body"])
+            self.assertIn("Corrupt job state file", sent[0]["body"])
+            self.assertEqual(runner.statuses()[0]["lastStartupError"], str(ctx.exception))
+            # Corrupt file is preserved for inspection rather than silently overwritten.
+            self.assertEqual(state_path.read_text(encoding="utf-8"), "{not-json")
+
 
 if __name__ == "__main__":
     unittest.main()
