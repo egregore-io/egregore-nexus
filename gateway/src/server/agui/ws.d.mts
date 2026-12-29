@@ -118,6 +118,8 @@ export interface AguiWsDeps {
   pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
   sessionModels?: import("./sessionModels").SessionModelSource;
   authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
+  /** Called synchronously right before attaching the server's `upgrade` listener. */
+  beforeAttachUpgrade?: () => void;
   resolveCaller?: (request: Request) => Promise<import("../now/nowStore.mjs").NowStoreCaller | undefined>;
   caller?: import("../now/nowStore.mjs").NowStoreCaller;
   canonicalDb?: () => import("@libsql/client").Client | undefined | Promise<import("@libsql/client").Client | undefined>;
