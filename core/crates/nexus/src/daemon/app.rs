@@ -263,6 +263,13 @@ pub(crate) struct SessionStopFence {
 pub(crate) struct SessionStopState {
     epoch: u64,
     in_flight: usize,
+    restart_in_flight: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopFenceTrip {
+    Stopped,
+    Restarting,
 }
 
 impl SessionStopFence {
@@ -277,7 +284,7 @@ impl SessionStopFence {
     pub(crate) fn epoch_if_idle(&self, session_id: &str) -> Option<u64> {
         let sessions = self.sessions.lock().unwrap();
         match sessions.get(session_id) {
-            Some(state) if state.in_flight > 0 => None,
+            Some(state) if state.in_flight > 0 || state.restart_in_flight > 0 => None,
             Some(state) => Some(state.epoch),
             None => Some(0),
         }
@@ -288,33 +295,73 @@ impl SessionStopFence {
             .lock()
             .unwrap()
             .iter()
-            .filter_map(|(session_id, state)| (state.in_flight > 0).then(|| session_id.clone()))
+            .filter_map(|(session_id, state)| {
+                (state.in_flight > 0 || state.restart_in_flight > 0).then(|| session_id.clone())
+            })
             .collect()
     }
 
-    pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
+    /// Sessions currently undergoing a restart/mode-switch teardown and respawn. Exempt from the
+    /// transient `agent_runtimes.active == 0` DLQ sweep so queued mail survives restarts.
+    pub(crate) fn restarting_sessions(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(session_id, state)| {
+                (state.restart_in_flight > 0).then(|| session_id.clone())
+            })
+            .collect()
+    }
+
+    pub(crate) fn is_restarting(&self, session_id: &str) -> bool {
         self.sessions
             .lock()
             .unwrap()
             .get(session_id)
-            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch)
+            .is_some_and(|state| state.restart_in_flight > 0)
     }
 
+    pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
+        self.sessions.lock().unwrap().get(session_id).is_some_and(
+            |state| state.in_flight > 0 || state.restart_in_flight > 0 || state.epoch != claimed_epoch,
+        )
+    }
+
+    /// True only when a non-destructive restart fence (and NOT an operator Stop) currently blocks
+    /// delivery for this claimed epoch. An operator Stop always wins over a restart defer.
+    pub(crate) fn should_defer_for_restart(&self, session_id: &str, claimed_epoch: u64) -> bool {
+        self.sessions.lock().unwrap().get(session_id).is_some_and(
+            |state| state.in_flight == 0 && state.epoch == claimed_epoch && state.restart_in_flight > 0,
+        )
+    }
+
+    pub(crate) fn with_idle_since_outcome<T>(
+        &self,
+        session_id: &str,
+        claimed_epoch: u64,
+        f: impl FnOnce() -> T,
+    ) -> Result<T, StopFenceTrip> {
+        let sessions = self.sessions.lock().unwrap();
+        if let Some(state) = sessions.get(session_id) {
+            if state.in_flight > 0 || state.epoch != claimed_epoch {
+                return Err(StopFenceTrip::Stopped);
+            }
+            if state.restart_in_flight > 0 {
+                return Err(StopFenceTrip::Restarting);
+            }
+        }
+        Ok(f())
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn with_idle_since<T>(
         &self,
         session_id: &str,
         claimed_epoch: u64,
         f: impl FnOnce() -> T,
     ) -> Option<T> {
-        let sessions = self.sessions.lock().unwrap();
-        let interrupted = sessions
-            .get(session_id)
-            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch);
-        if interrupted {
-            None
-        } else {
-            Some(f())
-        }
+        self.with_idle_since_outcome(session_id, claimed_epoch, f).ok()
     }
 
     fn begin(&self, session_id: &str) {
@@ -330,17 +377,35 @@ impl SessionStopFence {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
     }
+
+    fn begin_restart(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let entry = sessions.entry(session_id.to_string()).or_default();
+        entry.restart_in_flight += 1;
+    }
+
+    fn finish_restart(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.restart_in_flight = entry.restart_in_flight.saturating_sub(1);
+        }
+    }
 }
 
 pub(crate) struct StopFenceGuard {
     fence: Arc<SessionStopFence>,
     session_id: String,
     store: Arc<Store>,
+    is_restart: bool,
 }
 
 impl Drop for StopFenceGuard {
     fn drop(&mut self) {
-        self.fence.finish(&self.session_id);
+        if self.is_restart {
+            self.fence.finish_restart(&self.session_id);
+        } else {
+            self.fence.finish(&self.session_id);
+        }
         self.store.notify_command_intent_inserted();
     }
 }
@@ -1410,6 +1475,7 @@ impl AppState {
             fence: self.stop_fence.clone(),
             session_id: session_id.to_string(),
             store: self.store.clone(),
+            is_restart: false,
         }
     }
 
@@ -1436,7 +1502,65 @@ impl AppState {
             fence: self.stop_fence.clone(),
             session_id: session_id.to_string(),
             store: self.store.clone(),
+            is_restart: false,
         }
+    }
+
+    /// Hold a non-destructive restart fence across teardown and respawn: blocks new prompt claims
+    /// and defers in-flight deliveries before native writes without bumping the Stop epoch or
+    /// dropping queued mail. An operator Stop always takes precedence if both overlap.
+    pub(crate) fn begin_session_restart_fence(&self, session_id: &str) -> StopFenceGuard {
+        self.stop_fence.begin_restart(session_id);
+        StopFenceGuard {
+            fence: self.stop_fence.clone(),
+            session_id: session_id.to_string(),
+            store: self.store.clone(),
+            is_restart: true,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn begin_session_restart_fence_for_test(&self, session_id: &str) -> impl Drop + Send + Sync + 'static {
+        self.begin_session_restart_fence(session_id)
+    }
+
+    #[doc(hidden)]
+    pub fn begin_session_stop_for_test(&self, session_id: &str) -> impl Drop + Send + Sync + 'static {
+        self.begin_session_stop(session_id)
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_snapshot_for_test(
+        &self,
+        session_id: &str,
+        claimed_epoch: u64,
+    ) -> (Option<u64>, bool, bool, bool) {
+        (
+            self.stop_fence.epoch_if_idle(session_id),
+            self.stop_fence.in_flight_sessions().iter().any(|s| s == session_id),
+            self.stop_fence.was_interrupted_since(session_id, claimed_epoch),
+            self.stop_fence.should_defer_for_restart(session_id, claimed_epoch),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_epoch_for_test(&self, session_id: &str) -> u64 {
+        self.stop_fence.epoch(session_id)
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_in_flight_sessions_for_test(&self) -> Vec<String> {
+        self.stop_fence.in_flight_sessions()
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_restarting_sessions_for_test(&self) -> Vec<String> {
+        self.stop_fence.restarting_sessions()
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_is_restarting_for_test(&self, session_id: &str) -> bool {
+        self.stop_fence.is_restarting(session_id)
     }
 
     /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).

@@ -1849,7 +1849,7 @@ async fn route_restart(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    require_operator_authority(state, caller, "restart").await?;
+    let actor = require_operator_authority(state, caller, "restart").await?;
     let request: nexus_contracts::RestartRequest = parse(&req.params)?;
     if request.launch_config.is_some()
         && caller
@@ -1860,8 +1860,68 @@ async fn route_restart(
             "launchConfig is restricted to owner operator restarts",
         ));
     }
+    tracing::info!(
+        target: "nexus::lifecycle",
+        actor = %actor.name,
+        actor_agent_id = actor.agent_id.as_ref().map(|a| a.0.as_str()).unwrap_or(""),
+        actor_session_id = %actor.session.0,
+        target_session_id = %request.session_id.0,
+        now = request.now,
+        detached = request.detached,
+        "runtime restart requested"
+    );
+    if request.detached {
+        let state_clone = state.clone();
+        let sid = request.session_id.clone();
+        let launch_cfg = request.launch_config.clone();
+        let force_now = request.now;
+        let caller_pid = request.caller_pid.filter(|&pid| pid > 1);
+        let command_id = match &req.id {
+            Some(nexus_contracts::RequestId::Str(id)) => id.trim().to_string(),
+            Some(nexus_contracts::RequestId::Num(id)) => id.to_string(),
+            None => String::new(),
+        };
+        if command_id.is_empty() {
+            return Err(RpcError {
+                code: nexus_contracts::codes::INVALID_PARAMS,
+                message: "detached restart requires a durable command id".into(),
+                data: None,
+            });
+        }
+        let actor_name = actor.name.clone();
+        tokio::spawn(async move {
+            if !wait_for_detached_restart_barrier(&state_clone, &command_id, &sid, caller_pid).await
+            {
+                tracing::warn!(
+                    target: "nexus::lifecycle",
+                    actor = %actor_name,
+                    target_session_id = %sid.0,
+                    command_id = %command_id,
+                    "detached runtime restart aborted before teardown: command did not complete or invoking CLI did not exit"
+                );
+                return;
+            }
+            if let Err(err) = state_clone
+                .restart_runtime(&sid, launch_cfg.as_ref(), force_now)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::lifecycle",
+                    actor = %actor_name,
+                    target_session_id = %sid.0,
+                    error = %err.message,
+                    "detached runtime restart failed"
+                );
+            }
+        });
+        return Ok(json!({
+            "sessionId": request.session_id,
+            "scheduled": true,
+            "now": request.now,
+        }));
+    }
     let response = state
-        .restart_runtime(&request.session_id, request.launch_config.as_ref())
+        .restart_runtime(&request.session_id, request.launch_config.as_ref(), request.now)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
@@ -1889,6 +1949,82 @@ async fn route_apply_launch_config(
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Wait (bounded) until the detached restart's command intent succeeds (`done`) and the invoking
+/// CLI process (when known and distinct from the runtime's own root PID) has exited before
+/// starting runtime teardown. Returns `false` if the intent failed/cancelled/timed out or if the
+/// invoking CLI is still alive past the exit budget.
+pub async fn wait_for_detached_restart_barrier(
+    state: &AppState,
+    command_id: &str,
+    target_session: &nexus_contracts::SessionId,
+    caller_pid: Option<u32>,
+) -> bool {
+    wait_for_detached_restart_barrier_with_timeouts(
+        state,
+        command_id,
+        target_session,
+        caller_pid,
+        std::time::Duration::from_secs(2),
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn wait_for_detached_restart_barrier_with_timeouts(
+    state: &AppState,
+    command_id: &str,
+    target_session: &nexus_contracts::SessionId,
+    caller_pid: Option<u32>,
+    command_timeout: std::time::Duration,
+    pid_exit_timeout: std::time::Duration,
+) -> bool {
+    if command_id.trim().is_empty() {
+        return false;
+    }
+    let cmd_deadline = tokio::time::Instant::now() + command_timeout;
+    loop {
+        match nexus_store::repos::CommandIntents::new(&state.store)
+            .get(command_id)
+            .await
+        {
+            Ok(Some(row)) if row.status == "done" => break,
+            Ok(Some(row)) if matches!(row.status.as_str(), "error" | "failed" | "cancelled") => {
+                return false;
+            }
+            Ok(Some(_)) => {
+                if tokio::time::Instant::now() >= cmd_deadline {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Ok(None) => return false,
+            Err(_) => return false,
+        }
+    }
+    let Some(cli_pid) = caller_pid else {
+        return true;
+    };
+    let runtime_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&target_session.0)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|rt| rt.os_pid)
+        .and_then(|pid| u32::try_from(pid).ok());
+    if Some(cli_pid) == runtime_pid {
+        return true;
+    }
+    let pid_deadline = tokio::time::Instant::now() + pid_exit_timeout;
+    while nexus_common::process_ids::is_pid_alive(cli_pid) {
+        if tokio::time::Instant::now() >= pid_deadline {
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    true
 }
 
 /// Exact-session operator stop: `admin.remove --kill` teardown that keeps grants and identity.
@@ -2209,6 +2345,21 @@ async fn route_prompt(
             })
         }
     };
+    let restart_fence_deferred = {
+        let stop_fence = state.stop_fence().clone();
+        let fence_claim = attempt.and_then(|attempt| attempt.stop_fence().cloned());
+        move || {
+            fence_claim.as_ref().is_some_and(|(session_id, epoch)| {
+                stop_fence.should_defer_for_restart(session_id, *epoch)
+            })
+        }
+    };
+    if restart_fence_deferred() {
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::PRECONDITION_FAILED,
+            message: nexus_pty::headed_pre_entry_deferred_error("runtime restart in progress"),
+        }));
+    }
     if stop_fence_tripped() {
         settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
             .await
@@ -2291,6 +2442,14 @@ async fn route_prompt(
         headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
+            if restart_fence_deferred() {
+                return Err(ContractError {
+                    code: nexus_contracts::codes::PRECONDITION_FAILED,
+                    message: nexus_pty::headed_pre_entry_deferred_error(
+                        "runtime restart in progress",
+                    ),
+                });
+            }
             if stop_fence_tripped() {
                 return Err(ContractError {
                     code: -32004,

@@ -264,7 +264,7 @@ pub fn flag_and_schedule_proxy_relaunch(
         // Relaunch in-place in the session's exact remembered mode (`headed` vs `headless`)
         // through the unified proxy/credential resolver (`restart_runtime`). If the stale child is
         // wedged on the dead route or on a non-switchable harness, retire the stale mux and revive.
-        let restart_res = app.restart_runtime(&session_id, None).await;
+        let restart_res = app.restart_runtime(&session_id, None, false).await;
         match restart_res {
             Ok(_) => {
                 tracing::info!(

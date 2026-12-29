@@ -1684,6 +1684,38 @@ impl<'a> CommandIntents<'a> {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<Vec<CommandIntentRow>, NexusError> {
+        self.dead_letter_undeliverable_prompt_steers_excluding(now_ms, ttl_ms, &[])
+            .await
+    }
+
+    /// Same as [`Self::dead_letter_undeliverable_prompt_steers`], except sessions in
+    /// `restarting_sessions` are exempt from the transient `agent_runtimes.active == 0` DLQ check
+    /// while a restart/mode-switch tears down and respawns their runtime. TTL expiration still
+    /// applies so stuck commands never linger indefinitely.
+    pub async fn dead_letter_undeliverable_prompt_steers_excluding(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+        restarting_sessions: &[String],
+    ) -> Result<Vec<CommandIntentRow>, NexusError> {
+        self.dead_letter_undeliverable_prompt_steers_if(now_ms, ttl_ms, |sid| {
+            restarting_sessions.iter().any(|s| s == sid)
+        })
+        .await
+    }
+
+    /// Same as [`Self::dead_letter_undeliverable_prompt_steers`], consulting `is_restarting`
+    /// both during the initial scan and again under the split-identity write lock immediately
+    /// before moving a row to DLQ so a restart beginning mid-scan never dead-letters queued mail.
+    pub async fn dead_letter_undeliverable_prompt_steers_if<F>(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+        is_restarting: F,
+    ) -> Result<Vec<CommandIntentRow>, NexusError>
+    where
+        F: Fn(&str) -> bool,
+    {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
         let mut rows = self
             .store
@@ -1736,18 +1768,22 @@ impl<'a> CommandIntents<'a> {
                 .or_else(|| candidate.idempotency_key.clone());
 
             let runtime_dead = if let Some(sid) = target_sid.as_deref() {
-                let mut rt_rows = self
-                    .store
-                    .identity_conn()
-                    .query(
-                        "SELECT active FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
-                        params![sid],
-                    )
-                    .await
-                    .map_err(store_err)?;
-                match rt_rows.next().await.map_err(store_err)? {
-                    Some(r) => r.get::<i64>(0).map_err(store_err)? == 0,
-                    None => false,
+                if is_restarting(sid) {
+                    false
+                } else {
+                    let mut rt_rows = self
+                        .store
+                        .identity_conn()
+                        .query(
+                            "SELECT active FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
+                            params![sid],
+                        )
+                        .await
+                        .map_err(store_err)?;
+                    match rt_rows.next().await.map_err(store_err)? {
+                        Some(r) => r.get::<i64>(0).map_err(store_err)? == 0,
+                        None => false,
+                    }
                 }
             } else {
                 false
@@ -1787,24 +1823,57 @@ impl<'a> CommandIntents<'a> {
             })
             .to_string();
 
-            let _identity_guard = self.store.lock_split_identity_write().await;
-            let mut updated_rows = self
-                .store
-                .identity_conn()
-                .query(
-                    &format!(
-                        "UPDATE command_intents \
-                         SET status = 'error', error_json = ?1, completed_at = ?2, \
-                             claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
-                         WHERE command_id = ?3 \
-                           AND status = 'pending' \
-                           AND started_at IS NULL \
-                         RETURNING {COLUMNS}"
-                    ),
-                    params![error_json, now_ms, candidate.command_id.clone()],
-                )
-                .await
-                .map_err(store_err)?;
+            let _identity_guard = self.store.lock_identity_write().await;
+            // Revalidate under the write lock so a restart fence acquired mid-scan wins over a
+            // stale `active == 0` read and queued mail survives teardown/respawn.
+            if !expired_by_ttl && target_sid.as_deref().is_some_and(&is_restarting) {
+                continue;
+            }
+            // When dead-lettering for `runtime_stopped` (not TTL expiry), also require the target
+            // runtime to STILL be inactive inside the atomic UPDATE so a restart that completes and
+            // flips `active = 1` (and drops its fence) before commit cannot lose queued mail.
+            let mut updated_rows = if !expired_by_ttl && runtime_dead {
+                let Some(sid) = target_sid.as_deref() else {
+                    continue;
+                };
+                self.store
+                    .identity_conn()
+                    .query(
+                        &format!(
+                            "UPDATE command_intents \
+                             SET status = 'error', error_json = ?1, completed_at = ?2, \
+                                 claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
+                             WHERE command_id = ?3 \
+                               AND status = 'pending' \
+                               AND started_at IS NULL \
+                               AND EXISTS ( \
+                                   SELECT 1 FROM agent_runtimes \
+                                   WHERE runtime_id = ?4 AND active = 0 \
+                               ) \
+                             RETURNING {COLUMNS}"
+                        ),
+                        params![error_json, now_ms, candidate.command_id.clone(), sid],
+                    )
+                    .await
+                    .map_err(store_err)?
+            } else {
+                self.store
+                    .identity_conn()
+                    .query(
+                        &format!(
+                            "UPDATE command_intents \
+                             SET status = 'error', error_json = ?1, completed_at = ?2, \
+                                 claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
+                             WHERE command_id = ?3 \
+                               AND status = 'pending' \
+                               AND started_at IS NULL \
+                             RETURNING {COLUMNS}"
+                        ),
+                        params![error_json, now_ms, candidate.command_id.clone()],
+                    )
+                    .await
+                    .map_err(store_err)?
+            };
             let updated = match updated_rows.next().await.map_err(store_err)? {
                 Some(row) => Some(row_to_command_intent(&row)?),
                 None => None,

@@ -158,7 +158,7 @@ impl AppState {
         )
         .ok()
         .flatten();
-        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, false)).await?;
+        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, false, false)).await?;
         if did_respawn {
             let _ = crate::daemon::role_delivery::commit_spawned_launch_config(
                 std::path::Path::new(&self.nexus_home),
@@ -177,11 +177,13 @@ impl AppState {
     /// Operator restart (`harness.restart`): the mode-switch path targeting the runtime's current
     /// mode with `force_cycle`, so a live runtime is waited to idle, torn down under the same
     /// guards and respawned under its exact session. A stopped runtime is revived like a
-    /// same-mode switch (`switched: false`).
+    /// same-mode switch (`switched: false`). When `force_now` is true (`--now`), skips idle,
+    /// background-work, and draft waits before teardown.
     pub(crate) async fn restart_runtime(
         &self,
         session: &SessionId,
         launch_config: Option<&nexus_contracts::LaunchConfig>,
+        force_now: bool,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
         let row = Sessions::new(&self.store)
             .find_by_session_id(session)
@@ -234,7 +236,7 @@ impl AppState {
             session_id: session.clone(),
             headless: effective_transport.as_deref() == Some("acp"),
         };
-        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, true)).await?;
+        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, true, force_now)).await?;
         if let Some(ref mut guard) = launch_cfg_guard {
             guard.commit_with_respawn(did_respawn);
         } else if did_respawn {
@@ -312,6 +314,7 @@ impl AppState {
         &self,
         req: nexus_contracts::SwitchModeRequest,
         force_cycle: bool,
+        force_now: bool,
     ) -> Result<(nexus_contracts::SwitchModeResponse, bool), ContractError> {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum SwitchableHarness {
@@ -683,6 +686,9 @@ impl AppState {
                     }
                 }
             }
+            if force_now {
+                break lease.revocation_epoch();
+            }
             // Wait (bounded) for transient busy / unknown / subagent / bus-hold states to settle
             // to idle before running the readiness probe; non-waitable states (Unavailable,
             // degraded input, human draft) fail closed immediately. Authoritative teardown
@@ -906,16 +912,18 @@ impl AppState {
         }
 
         if same_mode_stopped {
-            if self.agent.bus_delivery_held(session) {
+            if !force_now && self.agent.bus_delivery_held(session) {
                 return Err(conflict(
                     "a bus delivery or operator prompt is held; wait until the agent is idle",
                 ));
             }
-            if crate::daemon::idle::has_live_background_work(
-                &self.subagents,
-                &session.0,
-                runtime_os_pid,
-            ) {
+            if !force_now
+                && crate::daemon::idle::has_live_background_work(
+                    &self.subagents,
+                    &session.0,
+                    runtime_os_pid,
+                )
+            {
                 return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
             }
             let revocation_epoch = lease.revocation_epoch();
@@ -984,21 +992,35 @@ impl AppState {
         // Final fenced teardown admission (ZERO awaits between guard acquisition and teardown):
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
-        // `teardown_harness_row`.
-        let teardown_guard =
-            acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
-        if self.agent.bus_delivery_held(session) {
-            return Err(conflict(
-                "a bus delivery or operator prompt is held; wait until the agent is idle",
-            ));
-        }
-        if crate::daemon::idle::has_live_background_work(
-            &self.subagents,
-            &session.0,
-            runtime_os_pid,
-        ) {
-            return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
-        }
+        // `teardown_harness_row`. Explicit `--now` restarts bypass idle/draft/background waits.
+        // In both paths, hold a non-destructive restart fence across teardown and respawn so
+        // concurrent delivery is deferred (never dropped) and transient `active = 0` never
+        // dead-letters queued mail.
+        let teardown_guard = if force_now {
+            LiveTeardownGuard::None
+        } else {
+            let guard =
+                acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
+            if self.agent.bus_delivery_held(session) {
+                return Err(conflict(
+                    "a bus delivery or operator prompt is held; wait until the agent is idle",
+                ));
+            }
+            if crate::daemon::idle::has_live_background_work(
+                &self.subagents,
+                &session.0,
+                runtime_os_pid,
+            ) {
+                return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
+            }
+            guard
+        };
+        let _restart_fence = {
+            // Serialize restart-fence acquisition against the identity/DLQ write lock so no
+            // concurrent `runtime_stopped` sweep can commit after observing a stale `active == 0`.
+            let _dlq_sync = self.store.lock_identity_write().await;
+            self.begin_session_restart_fence(&session.0)
+        };
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != initial_revocation_epoch
         {

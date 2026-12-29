@@ -4095,6 +4095,11 @@ impl headed_delivery::OperatorWriteFence for ObservedOperatorWriteFence {
     fn check_unlocked(&self) -> Result<(), String> {
         if let Some(stop_fence) = &self.stop_fence {
             if stop_fence.is_tripped() {
+                if stop_fence.should_defer_for_restart() {
+                    return Err(nexus_pty::headed_pre_entry_deferred_error(
+                        "runtime restart in progress",
+                    ));
+                }
                 return Err(crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into());
             }
         }

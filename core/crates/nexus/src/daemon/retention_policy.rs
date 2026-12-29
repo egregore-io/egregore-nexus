@@ -450,7 +450,9 @@ async fn reap_operational_tables_with_presence(
     // Reconcile undeliverable `harness.prompt` / `harness.steer` rows into the existing DLQ
     // before clearing orphaned initial prompts so days-old steers never fire late.
     let dead_lettered_prompts = CommandIntents::new(store)
-        .dead_letter_undeliverable_prompt_steers(ts, policy.prompt_steer_dlq_ttl_ms)
+        .dead_letter_undeliverable_prompt_steers_if(ts, policy.prompt_steer_dlq_ttl_ms, |sid| {
+            state.is_some_and(|s| s.stop_fence().is_restarting(sid))
+        })
         .await?;
     if !dead_lettered_prompts.is_empty() {
         tracing::warn!(

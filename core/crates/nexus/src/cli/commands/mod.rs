@@ -31,6 +31,7 @@ pub mod presence;
 pub mod pty_attach;
 pub mod remote_access;
 pub mod resolve;
+pub mod restart;
 pub mod resume;
 pub mod send;
 pub mod source;
