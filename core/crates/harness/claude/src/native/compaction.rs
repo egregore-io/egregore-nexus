@@ -191,6 +191,9 @@ struct Active {
     /// Set when a subsequent `Clear` arrived after `compact_confirmed_at` while awaiting the
     /// transcript `compact_boundary` flush.
     clear_pending_since_ms: Option<u64>,
+    /// Summary observed while this episode is still active (e.g. during boundary grace before
+    /// `ended` is emitted) so a subsequent poll past grace preserves it.
+    pending_summary: Option<String>,
 }
 
 impl Active {
@@ -207,6 +210,9 @@ impl Active {
         if let Some(since) = self.clear_pending_since_ms {
             obj["clearPendingSinceMs"] = json!(since);
         }
+        if let Some(summary) = self.pending_summary.as_deref() {
+            obj["pendingSummary"] = json!(summary);
+        }
         obj
     }
 
@@ -221,6 +227,10 @@ impl Active {
             native_started_at: value.get("nativeStartedAt").and_then(Value::as_u64),
             compact_confirmed_at: value.get("compactConfirmedAt").and_then(Value::as_u64),
             clear_pending_since_ms: value.get("clearPendingSinceMs").and_then(Value::as_u64),
+            pending_summary: value
+                .get("pendingSummary")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 }
@@ -673,6 +683,7 @@ fn ended(active: &Active, end: &CompactionMarker) -> ClaudeNativeEvent {
     if let Some(summary) = end
         .summary
         .as_deref()
+        .or(active.pending_summary.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
@@ -687,6 +698,14 @@ fn ended_without_boundary(active: &Active) -> ClaudeNativeEvent {
     data.insert("endedAt".into(), json!(ended_at));
     let duration = ended_at.saturating_sub(active.started_at);
     data.insert("durationMs".into(), json!(duration));
+    if let Some(summary) = active
+        .pending_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        data.insert("summary".into(), json!(summary));
+    }
     event(data)
 }
 
@@ -749,6 +768,7 @@ fn apply_hook(
                 native_started_at: *at,
                 compact_confirmed_at: None,
                 clear_pending_since_ms: None,
+                pending_summary: None,
             };
             out.push(started(&open));
             *active = Some(open);
@@ -1013,6 +1033,11 @@ pub fn settle(
     for summary in leading_summaries {
         if let Some(prev) = last_ended.take() {
             out.push(prev.to_summary_event(&summary));
+        } else if let Some(open) = active
+            .as_mut()
+            .filter(|open| open.pending_summary.is_none())
+        {
+            open.pending_summary = Some(summary);
         } else if unconsumed_leading_summary.is_none() {
             unconsumed_leading_summary = Some(summary);
         }
@@ -1129,9 +1154,11 @@ pub fn settle(
         if grace_elapsed {
             if let Some(open) = active.take() {
                 let mut ev = ended_without_boundary(&open);
-                if let Some(summary) = unconsumed_leading_summary.take() {
-                    if let Some(obj) = ev.data.as_object_mut() {
-                        obj.insert("summary".into(), json!(summary));
+                if ev.data.get("summary").is_none() {
+                    if let Some(summary) = unconsumed_leading_summary.take() {
+                        if let Some(obj) = ev.data.as_object_mut() {
+                            obj.insert("summary".into(), json!(summary));
+                        }
                     }
                 }
                 out.push(ev);

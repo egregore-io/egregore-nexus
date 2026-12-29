@@ -2919,3 +2919,56 @@ async fn split_pass_summary_for_previous_episode_does_not_attach_to_next_episode
     assert_eq!(pass3[0].data["phase"], "ended");
     assert_eq!(pass3[0].data["summary"], summary_b);
 }
+
+#[tokio::test]
+async fn summary_arriving_during_boundary_grace_persists_until_grace_emits_ended() {
+    let (fixture, store) = ForwarderFixture::new().await;
+    let op_id = fixture.open_a(&store).await;
+
+    // Confirm compaction took effect via SessionStart(source="compact"), then emit a prompt hook
+    // to enter the boundary-flush grace window (still active, no last_ended yet).
+    std::fs::write(
+        &fixture.hooks,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "event": "SessionStart",
+                "at": CUTOFF + 100,
+                "payload": {"session_id": NATIVE_SESSION, "source": "compact"},
+            }),
+            prompt_hook(Some(CUTOFF + 200)),
+        ),
+    )
+    .unwrap();
+    let grace_summary = "Summary persisted while awaiting boundary flush.";
+    append_record(
+        &fixture.transcript,
+        &json!({
+            "isSidechain": false,
+            "isCompactSummary": true,
+            "isVisibleInTranscriptOnly": true,
+            "type": "user",
+            "uuid": "sum-during-grace",
+            "timestamp": "1970-01-01T00:00:30.250Z",
+            "sessionId": NATIVE_SESSION,
+            "message": {
+                "role": "user",
+                "content": grace_summary
+            }
+        }),
+    );
+
+    // Poll 1: inside boundary grace (200..5200 ms) — must hold operation open without losing summary.
+    let during_grace = fixture.pass(&store, CUTOFF + 1000).await;
+    assert!(
+        during_grace.is_empty(),
+        "expected operation to stay open during grace, got {during_grace:?}"
+    );
+
+    // Poll 2: past boundary grace (>= 5200 ms) — emits ended WITH the persisted summary.
+    let after_grace = fixture.pass(&store, CUTOFF + 6000).await;
+    assert_eq!(after_grace.len(), 1, "expected single ended event: {after_grace:?}");
+    assert_eq!(after_grace[0].data["operationId"], op_id);
+    assert_eq!(after_grace[0].data["phase"], "ended");
+    assert_eq!(after_grace[0].data["summary"], grace_summary);
+}
