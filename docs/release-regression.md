@@ -182,6 +182,43 @@ delivery failure, unexplained participant loss, identity mismatch, or dead-lette
 Only one endurance container may run at a time. Bound its CPU, memory, and process count so the host
 remains usable.
 
+## Peer relay update
+
+When a release changes the Gateway peer-relay protocol, storage schema, or plugin contract, update
+the deployed peer relay as part of the release before qualifying linked computers across versions:
+
+1. **Audit (read-only):** Record the running image digest, container/compose path, volume path,
+   public auth-error header behavior, signing-key hash, and durable row **counts only** (never
+   export user or member names). Confirm the candidate schema preserves existing members, enrolled
+   nodes, sessions, and signing identity.
+2. **Build with plugin manifest and path:** Ensure the packaged Gateway bundle includes
+   `nexus-plugin.json.template` and the container sets `NEXUS_GATEWAY_PACKAGE_DIR` to the packaged
+   Gateway directory. Without both, plugin auto-registration fails and the Gateway stays in
+   `migrating` without opening the relay or SNI listener.
+3. **Isolated smoke tests (zero downtime):** Before stopping the live relay, run two
+   `--network none` containers against the candidate image:
+   - Fresh empty state: verify `/api/v1/health` returns `"status":"ok"` (not `migrating`), the SNI
+     listener opens, and `GET /api/v1/peer/relay` with `x-nexus-relay-auth: node-v1`,
+     `x-nexus-relay-role: listen`, and a valid `x-nexus-relay-slot` returns `401` with
+     `X-Nexus-Relay-Auth-Error`.
+   - Synthetic legacy `gateway.db` matching the live table schemas: verify durable rows migrate
+     into `nexus.db` `gateway_*` tables intact while the legacy file remains untouched for
+     rollback.
+4. **Stop, seal backup, and cut over:** Keep the previous image cached. Stop the relay, copy the
+   compose file and state volume into a staging backup directory, generate `MANIFEST.sha256`
+   excluding `MANIFEST.sha256` itself, verify the checksums, atomically rename into place, swap
+   the image tag, and start the new container.
+5. **Post-cutover verification:** Wait for `healthy`. Confirm:
+   - `nexus --version` matches the target release;
+   - migrated durable row counts match the pre-cutover counts (counts only);
+   - the node signing-key SHA-256 is unchanged;
+   - the public `node-v1` WebSocket upgrade returns `401` with `X-Nexus-Relay-Auth-Error`;
+   - live linking succeeds across all supported client versions (e.g., current and prior desktop
+     and daemon releases).
+6. **Rollback:** If health fails, any durable count drops, identity changes, or live linking fails
+   within 15 minutes, stop the container, restore the sealed backup volume and compose file, start
+   the cached previous image, and wait for `healthy`.
+
 ## Release decision
 
 Publish only when the exact candidate has:
