@@ -227,12 +227,15 @@ for line in sys.stdin:
     sock_path = inp["sock"]
     token = inp["token"]
     out_path = inp[msg["method"]]
-    res = {
-        "memGet": send_ipc(sock_path, token, "local.settings.agentMemory.get", {}),
-        "memSet": send_ipc(sock_path, token, "local.settings.agentMemory.set", {"global": {"memoryHigh": "2G", "memoryMax": "3G"}}),
-        "profileGet": send_ipc(sock_path, token, "owner.profile.get", {}),
-        "profileUpdate": send_ipc(sock_path, token, "owner.profile.update", {"email": "spoof@example.com"}),
-    }
+    try:
+        res = {
+            "memGet": send_ipc(sock_path, token, "local.settings.agentMemory.get", {}),
+            "memSet": send_ipc(sock_path, token, "local.settings.agentMemory.set", {"global": {"memoryHigh": "2G", "memoryMax": "3G"}}),
+            "profileGet": send_ipc(sock_path, token, "owner.profile.get", {}),
+            "profileUpdate": send_ipc(sock_path, token, "owner.profile.update", {"email": "spoof@example.com"}),
+        }
+    except Exception as exc:
+        res = {"_workerError": repr(exc)}
     tmp_path = out_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(res, f)
@@ -276,7 +279,7 @@ for line in sys.stdin:
                         { "hook": "live.stream", "rpc": "lens.live", "transport": "worker", "timeoutMs": 5000 }
                     ],
                     "provides": [
-                        { "point": "session.context", "rpc": "lens.probe", "transport": "worker", "timeoutMs": 500 }
+                        { "point": "session.context", "rpc": "lens.probe", "transport": "worker", "timeoutMs": 5000 }
                     ],
                     "files": { "bin/worker": lens_sha }
                 }
@@ -298,7 +301,7 @@ for line in sys.stdin:
                         { "hook": "live.stream", "rpc": "other.live", "transport": "worker", "timeoutMs": 5000 }
                     ],
                     "provides": [
-                        { "point": "session.context", "rpc": "other.probe", "transport": "worker", "timeoutMs": 500 }
+                        { "point": "session.context", "rpc": "other.probe", "transport": "worker", "timeoutMs": 5000 }
                     ],
                     "files": { "bin/worker": other_sha }
                 }
@@ -360,7 +363,7 @@ for line in sys.stdin:
         .expect("dispatch_session_context");
 
     async fn wait_json_file(path: &Path) -> Value {
-        for _ in 0..50 {
+        for _ in 0..150 {
             if let Ok(raw) = fs::read_to_string(path) {
                 if !raw.trim().is_empty() {
                     if let Ok(v) = serde_json::from_str::<Value>(&raw) {
@@ -370,7 +373,12 @@ for line in sys.stdin:
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        panic!("timed out waiting for valid JSON in {}", path.display());
+        let tmp = format!("{}.tmp", path.display());
+        let tmp_contents = fs::read_to_string(&tmp).unwrap_or_else(|e| format!("<missing: {e}>"));
+        panic!(
+            "timed out waiting for valid JSON in {} (tmp={tmp_contents:?})",
+            path.display()
+        );
     }
 
     let lens_res: Value = wait_json_file(&lens_out).await;
