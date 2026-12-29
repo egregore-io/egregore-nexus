@@ -759,10 +759,21 @@ async fn wait_for_archive(
 
 fn cleanup_archive(path: &str) {
     let path = std::path::PathBuf::from(path);
-    let _ = std::fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::remove_dir_all(parent);
+    if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+        return;
     }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !parent
+        .components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new("archives"))
+        || parent.file_name().and_then(|n| n.to_str()) == Some("archives")
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(parent);
 }
 
 fn default_archive_path_for_test(agent_id: &str, session: &SessionId) -> std::path::PathBuf {
