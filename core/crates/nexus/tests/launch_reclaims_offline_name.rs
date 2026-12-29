@@ -145,6 +145,7 @@ impl nexus_contracts::BusPort for MockBus {
         Ok(Ack {
             message_id: MessageId("m_test".into()),
             fanout: None,
+            recipient_availability: None,
         })
     }
 

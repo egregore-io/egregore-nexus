@@ -1266,6 +1266,7 @@ async fn store_client_polls_done_result_json_into_typed_ack() {
     let internal_ack = Ack {
         message_id: MessageId("m_done".into()),
         fanout: Some(2),
+        recipient_availability: None,
     };
     CommandIntents::new(&store)
         .mark_done(
@@ -1281,6 +1282,7 @@ async fn store_client_polls_done_result_json_into_typed_ack() {
         Ack {
             message_id: MessageId("m_done".into()),
             fanout: None,
+            recipient_availability: None,
         },
         "the store client must preserve the public ack shape without internal fanout"
     );

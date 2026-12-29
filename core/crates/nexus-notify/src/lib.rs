@@ -148,6 +148,7 @@ mod tests {
             Ok(Ack {
                 message_id: MessageId("m_sent".into()),
                 fanout: None,
+                recipient_availability: None,
             })
         }
         async fn create_thread(&self, _c: &Caller, _r: CreateThreadRequest) -> PortResult<()> {

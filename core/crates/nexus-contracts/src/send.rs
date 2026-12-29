@@ -136,6 +136,25 @@ impl SendRequest {
     }
 }
 
+/// Availability fact attached to a DM send acknowledgement when the recipient cannot work right
+/// now. Wording is owned by SDK, CLI, and Lens callers.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecipientAvailability {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Reason token: `"quota_limit"`, `"project_paused"`, `"stopped"`, or `"unreachable"`.
+    pub state: String,
+    /// Optional declared reset / return time hint (e.g. `"17:09"` or `"5:09 AM"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    /// True when sent by a script, job, or notification source.
+    pub from_script: bool,
+    /// True when this sender was already notified for the recipient's current pause window.
+    pub suppressed: bool,
+}
+
 /// Public send acknowledgement. Routing and recipient counts stay internal; callers receive only
 /// the durable message identity they can use for reads, receipts, and diagnostics.
 #[typeshare]
@@ -149,6 +168,9 @@ pub struct Ack {
     #[typeshare(skip)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fanout: Option<u32>,
+    /// Present only on DM sends to an unavailable recipient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_availability: Option<RecipientAvailability>,
 }
 
 pub const EMPTY_SEND_BODY_MESSAGE: &str =

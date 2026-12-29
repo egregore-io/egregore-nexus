@@ -220,6 +220,7 @@ impl BusPort for MockBus {
         let ack = Ack {
             message_id: MessageId(format!("m_sent_{}", calls.targets.len())),
             fanout: None,
+            recipient_availability: None,
         };
         drop(calls);
         if let Some(key) = request.idempotency_key {

@@ -1195,7 +1195,11 @@ impl Bus {
         };
 
         self.events.emit(event).await;
-        Ok(Ack { message_id, fanout })
+        Ok(Ack {
+            message_id,
+            fanout,
+            recipient_availability: None,
+        })
     }
 
     /// Resolve a thread's name from its id for the provenance tag.
@@ -1611,6 +1615,7 @@ impl Bus {
                 return Ok(Some(Ack {
                     message_id: MessageId(row.get(0).map_err(store_row_err)?),
                     fanout: Some(1),
+                    recipient_availability: None,
                 }));
             }
         }
@@ -1698,6 +1703,7 @@ impl Bus {
         Ok(Ack {
             message_id,
             fanout: Some(fanout.max(0) as u32),
+            recipient_availability: None,
         })
     }
 

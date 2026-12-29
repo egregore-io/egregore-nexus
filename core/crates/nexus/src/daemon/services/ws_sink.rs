@@ -1221,6 +1221,13 @@ impl WsSink {
         let _ = AgentRuntimes::new(store)
             .set_presence_if_running(&session_id.0, target)
             .await;
+        if matches!(target, Presence::Online | Presence::Busy) {
+            crate::daemon::routing::clear_availability_notices_for_recipient(
+                session.agent_id.as_deref(),
+                &session_id.0,
+                session.name.as_deref(),
+            );
+        }
         if let Ok(mut cache) = self.turn_presence_cache.lock() {
             if cache.len() >= 1024 {
                 cache.clear();

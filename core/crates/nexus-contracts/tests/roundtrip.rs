@@ -54,6 +54,7 @@ fn full_flow_uses_consistent_top_level_names() {
     let ack = Ack {
         message_id: MessageId("m_01".into()),
         fanout: None,
+        recipient_availability: None,
     };
     assert_eq!(serde_json::to_value(&ack).unwrap()["messageId"], "m_01");
 
