@@ -20,6 +20,107 @@ import {
   ownerNameUpdatedAtKey,
 } from "../store/ownerIdBackfill";
 import type { DeviceSessionHub } from "./sessionHub";
+import { listPeerLinks } from "../peer/store";
+
+export const PENDING_REVOCATION_PREFIX = "pending_device_revocation:";
+
+export interface PendingDeviceRevocation {
+  deviceId: string;
+  linkId: string;
+  node: string;
+  queuedAt: number;
+}
+
+function pendingRevocationKey(deviceId: string, linkId: string): string {
+  return `${PENDING_REVOCATION_PREFIX}${deviceId}:${linkId}`;
+}
+
+function parsePendingRevocationKey(raw: string): { deviceId: string; linkId: string } | null {
+  if (!raw.startsWith(PENDING_REVOCATION_PREFIX)) return null;
+  const rest = raw.slice(PENDING_REVOCATION_PREFIX.length);
+  const sep = rest.lastIndexOf(":");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  return { deviceId: rest.slice(0, sep), linkId: rest.slice(sep + 1) };
+}
+
+/**
+ * Durably record pending device revocations for every approved owner-mode peer link so
+ * revocations survive restarts and remain visible until each peer confirms receipt.
+ */
+export async function recordPendingRevocations(
+  db: Client,
+  deviceIds: readonly string[],
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const uniqueIds = [...new Set(deviceIds.map((id) => id.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) return;
+  const links = await listPeerLinks(db);
+  const ownerLinks = links.filter(
+    (link) => link.mode === "owner" && link.approvalState === "approved" && link.linkId,
+  );
+  if (ownerLinks.length === 0) return;
+  const stmts = uniqueIds.flatMap((deviceId) =>
+    ownerLinks.map((link) => ({
+      sql: `INSERT INTO gateway_id_sequences (name, next_id)
+            VALUES (?, ?)
+            ON CONFLICT(name) DO NOTHING`,
+      args: [pendingRevocationKey(deviceId, link.linkId), Math.trunc(nowMs)],
+    })),
+  );
+  await db.batch(stmts, "write");
+}
+
+/** Clear pending revocations for a peer link once it acknowledges a snapshot containing them. */
+export async function clearConfirmedRevocationsForPeer(
+  db: Client,
+  linkId: string,
+  confirmedRevokedDeviceIds: readonly string[],
+): Promise<void> {
+  const cleanLinkId = linkId.trim();
+  if (!cleanLinkId || confirmedRevokedDeviceIds.length === 0) return;
+  const stmts = [...new Set(confirmedRevokedDeviceIds)]
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .map((deviceId) => ({
+      sql: `DELETE FROM gateway_id_sequences WHERE name = ?`,
+      args: [pendingRevocationKey(deviceId, cleanLinkId)],
+    }));
+  if (stmts.length === 0) return;
+  await db.batch(stmts, "write");
+}
+
+/** List pending device revocations joined to active approved owner-mode peer links. */
+export async function listPendingRevocations(db: Client): Promise<PendingDeviceRevocation[]> {
+  const [res, links] = await Promise.all([
+    db.execute({
+      sql: `SELECT name, next_id FROM gateway_id_sequences WHERE name LIKE ?`,
+      args: [`${PENDING_REVOCATION_PREFIX}%`],
+    }),
+    listPeerLinks(db),
+  ]);
+  const nodeByLinkId = new Map<string, string>();
+  for (const link of links) {
+    if (link.mode === "owner" && link.approvalState === "approved" && link.linkId) {
+      nodeByLinkId.set(link.linkId, link.node);
+    }
+  }
+  const out: PendingDeviceRevocation[] = [];
+  for (const row of res.rows) {
+    const key = typeof row.name === "string" ? row.name : "";
+    const parsed = parsePendingRevocationKey(key);
+    if (!parsed) continue;
+    const node = nodeByLinkId.get(parsed.linkId);
+    if (!node) continue;
+    const queuedAt = Number(row.next_id ?? 0);
+    out.push({
+      deviceId: parsed.deviceId,
+      linkId: parsed.linkId,
+      node,
+      queuedAt: Number.isFinite(queuedAt) ? Math.trunc(queuedAt) : 0,
+    });
+  }
+  return out;
+}
 
 export type ReplicatedOwnerDeviceSnapshot = OwnerDeviceRecord & {
   ownerNameUpdatedAt?: number;

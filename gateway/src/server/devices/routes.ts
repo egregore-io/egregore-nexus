@@ -25,6 +25,7 @@ import {
 import type { PeerLinkManager } from "../peer/manager";
 import { gatewayPeerLinkManager } from "../peer/registry";
 import { broadcastOwnerCredentialsToOwnerPeers } from "../peer/sessionProxy";
+import { listPendingRevocations, recordPendingRevocations } from "./replication";
 import { gatewayTunnelClient } from "../remote/registry";
 import type { TunnelClient, TunnelStatusSnapshot } from "../remote/tunnelClient";
 import { buildTunnelPublicUrl } from "../remote/tunnelProtocol";
@@ -538,12 +539,23 @@ async function dispatchLocalDeviceAdmin(
   const policyReadOptions = deps.nexusHome ? { nexusHome: deps.nexusHome } : undefined;
 
   if (path === "/api/v1/devices" && method === "GET") {
-    const [devices, enrollments, remoteAccess, ownerSummary] = await Promise.all([
+    const [devices, enrollments, remoteAccess, ownerSummary, pendingRevocations] = await Promise.all([
       listOwnerDevices(db),
       listDeviceEnrollments(db),
       readRemoteAccessPolicy(db, policyReadOptions),
       getOwnerEnrollmentSummary(db),
+      listPendingRevocations(db),
     ]);
+    const pendingPeersByDevice = new Map<string, string[]>();
+    for (const entry of pendingRevocations) {
+      const list = pendingPeersByDevice.get(entry.deviceId) ?? [];
+      list.push(entry.node);
+      pendingPeersByDevice.set(entry.deviceId, list);
+    }
+    const devicesWithPending = devices.map((device) => ({
+      ...device,
+      pendingRevocationPeers: pendingPeersByDevice.get(device.deviceId) ?? [],
+    }));
     const tunnelStatus = resolveTunnelStatusSnapshot(remoteAccess, tunnelClient);
     const effectivePublicUrl = resolveEffectivePublicUrl(remoteAccess, tunnelStatus, signing.nodeId);
     const pairing = resolveRemoteAccessPairing(remoteAccess, tunnelStatus);
@@ -563,7 +575,8 @@ async function dispatchLocalDeviceAdmin(
         tunnelStatus,
         pairing,
       },
-      devices,
+      devices: devicesWithPending,
+      pendingRevocations,
       enrollments,
     });
   }
@@ -689,6 +702,7 @@ async function dispatchLocalDeviceAdmin(
       },
     });
     if (scope === "everywhere") {
+      await recordPendingRevocations(db, result.revokedDeviceIds, now);
       const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
       if (peerManager) {
         void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
@@ -696,7 +710,12 @@ async function dispatchLocalDeviceAdmin(
         );
       }
     }
-    return json({ ok: true, scope, ...result });
+    return json({
+      ok: true,
+      scope,
+      pendingRevocations: scope === "everywhere" ? await listPendingRevocations(db) : [],
+      ...result,
+    });
   }
 
   if (path === "/api/v1/devices/enrollments" && method === "POST") {
@@ -849,6 +868,7 @@ async function dispatchLocalDeviceAdmin(
       },
     });
     if (scope === "everywhere") {
+      await recordPendingRevocations(db, [deviceId], now);
       const peerManager = (deps.peerLinks ?? gatewayPeerLinkManager)();
       if (peerManager) {
         void broadcastOwnerCredentialsToOwnerPeers(peerManager, db, { deviceSessionHub: hub }).catch(
@@ -856,7 +876,16 @@ async function dispatchLocalDeviceAdmin(
         );
       }
     }
-    return json({ ok: true, scope, ...result });
+    const pendingRevocations =
+      scope === "everywhere"
+        ? (await listPendingRevocations(db)).filter((entry) => entry.deviceId === deviceId)
+        : [];
+    return json({
+      ok: true,
+      scope,
+      pendingRevocationPeers: pendingRevocations.map((entry) => entry.node),
+      ...result,
+    });
   }
 
   return json({ error: { code: "not_found", message: `no route for ${method} ${path}` } }, 404);
