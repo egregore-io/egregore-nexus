@@ -355,12 +355,11 @@ async function exerciseRemotePackedLanes(
         },
         {
           sql: `INSERT INTO gateway_principal_aliases
-                (alias, principal_id, created_at)
-                VALUES (?, ?, ?)`,
+                (alias, principal_id)
+                VALUES (?, ?)`,
           args: [
             "human:hu_aaaaaaaaaaaaaaaaaaaaaaaa",
             "h_aaaaaaaaaaaaaaaaaaaaaaaa",
-            1_780_000_000_000,
           ],
         },
         {

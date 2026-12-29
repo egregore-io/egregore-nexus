@@ -94,6 +94,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v4
+      - name: Warm uv wheel build cache for offline hook tests
+        run: uv build --python python3 --wheel --out-dir /tmp/uv-warm sdk/python && rm -rf /tmp/uv-warm
       - uses: pnpm/action-setup@v4
         with:
           version: 10
