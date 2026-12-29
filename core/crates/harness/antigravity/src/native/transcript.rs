@@ -581,6 +581,7 @@ pub struct AntigravityTranscriptRecord {
     pub thinking: Option<String>,
     pub content: Option<String>,
     pub user_prompt: Option<String>,
+    pub compaction_summary: Option<String>,
     pub input_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -617,13 +618,14 @@ pub fn parse_transcript_value(value: &Value) -> Option<AntigravityTranscriptReco
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let (content, user_prompt) = match record_type.as_deref() {
+    let (content, user_prompt, compaction_summary) = match record_type.as_deref() {
         Some("USER_INPUT") => {
             let prompt = raw_content.as_deref().map(extract_user_request);
-            (None, prompt.filter(|s| !s.is_empty()))
+            (None, prompt.filter(|s| !s.is_empty()), None)
         }
-        Some("PLANNER_RESPONSE") => (raw_content, None),
-        _ => (None, None),
+        Some("PLANNER_RESPONSE") => (raw_content, None, None),
+        Some("CHECKPOINT") => (None, None, raw_content),
+        _ => (None, None, None),
     };
 
     Some(AntigravityTranscriptRecord {
@@ -635,6 +637,7 @@ pub fn parse_transcript_value(value: &Value) -> Option<AntigravityTranscriptReco
         thinking,
         content,
         user_prompt,
+        compaction_summary,
         input_tokens: obj.get("input_tokens").and_then(Value::as_u64),
         cache_read_tokens: obj.get("cache_read_tokens").and_then(Value::as_u64),
         output_tokens: obj.get("output_tokens").and_then(Value::as_u64),

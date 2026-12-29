@@ -664,3 +664,27 @@ fn started_tool_items_emit_in_progress_tool_calls_with_matching_id_and_metadata(
     )
     .is_none());
 }
+
+#[test]
+fn context_compaction_completion_carries_summary_when_present() {
+    let ended = ev(
+        method::ITEM_COMPLETED,
+        serde_json::json!({
+            "threadId": "t",
+            "turnId": "u",
+            "item": {
+                "type": "contextCompaction",
+                "id": "item-cmp-summary",
+                "summary": "Compacted prior steps into handoff state."
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(ended.kind, AgentUpdateKind::Compaction);
+    assert_eq!(ended.data["operationId"], "codex-item-cmp-summary");
+    assert_eq!(ended.data["phase"], "ended");
+    assert_eq!(
+        ended.data["summary"],
+        "Compacted prior steps into handoff state."
+    );
+}

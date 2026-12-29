@@ -38,6 +38,7 @@ use crate::native::transcript::{CompactionMarker, CompactionPhase};
 pub const CLAUDE_COMPACTION_SOURCE: &str = "claude-hook";
 
 const ACTIVE_FILE: &str = "compaction-active.json";
+const LAST_ENDED_FILE: &str = "compaction-last-ended.json";
 const MAX_PENDING_COMPLETIONS: usize = 32;
 const MAX_TRAIL_HOOKS: usize = 64;
 /// How long a `SessionStart(source="compact")`-confirmed episode waits across a queued
@@ -84,30 +85,45 @@ pub enum TranscriptCompactionSignal {
         detail: Option<String>,
         at_ms: Option<u64>,
     },
+    Summary {
+        summary: String,
+        at_ms: Option<u64>,
+    },
 }
 
 impl TranscriptCompactionSignal {
     fn at_ms(&self) -> Option<u64> {
         match self {
             Self::End(marker) => marker.at_ms,
-            Self::Output { at_ms, .. } => *at_ms,
+            Self::Output { at_ms, .. } | Self::Summary { at_ms, .. } => *at_ms,
         }
     }
 
     fn to_json(&self) -> Value {
         match self {
-            Self::End(marker) => json!({
-                "kind": "end",
-                "at_ms": marker.at_ms,
-                "trigger": marker.trigger,
-                "preTokens": marker.pre_tokens,
-                "postTokens": marker.post_tokens,
-                "durationMs": marker.duration_ms,
-            }),
+            Self::End(marker) => {
+                let mut obj = json!({
+                    "kind": "end",
+                    "at_ms": marker.at_ms,
+                    "trigger": marker.trigger,
+                    "preTokens": marker.pre_tokens,
+                    "postTokens": marker.post_tokens,
+                    "durationMs": marker.duration_ms,
+                });
+                if let Some(summary) = marker.summary.as_deref() {
+                    obj["summary"] = json!(summary);
+                }
+                obj
+            }
             Self::Output { detail, at_ms } => json!({
                 "kind": "output",
                 "at_ms": at_ms,
                 "detail": detail,
+            }),
+            Self::Summary { summary, at_ms } => json!({
+                "kind": "summary",
+                "at_ms": at_ms,
+                "summary": summary,
             }),
         }
     }
@@ -121,7 +137,7 @@ impl TranscriptCompactionSignal {
                 phase: CompactionPhase::Boundary,
                 trigger: string("trigger"),
                 custom_instructions: None,
-                summary: None,
+                summary: string("summary"),
                 pre_tokens: number("preTokens"),
                 post_tokens: number("postTokens"),
                 duration_ms: number("durationMs"),
@@ -129,6 +145,10 @@ impl TranscriptCompactionSignal {
             })),
             "output" => Some(Self::Output {
                 detail: string("detail"),
+                at_ms,
+            }),
+            "summary" => Some(Self::Summary {
+                summary: string("summary")?,
                 at_ms,
             }),
             _ => None,
@@ -171,6 +191,9 @@ struct Active {
     /// Set when a subsequent `Clear` arrived after `compact_confirmed_at` while awaiting the
     /// transcript `compact_boundary` flush.
     clear_pending_since_ms: Option<u64>,
+    /// Summary observed while this episode is still active (e.g. during boundary grace before
+    /// `ended` is emitted) so a subsequent poll past grace preserves it.
+    pending_summary: Option<String>,
 }
 
 impl Active {
@@ -187,6 +210,9 @@ impl Active {
         if let Some(since) = self.clear_pending_since_ms {
             obj["clearPendingSinceMs"] = json!(since);
         }
+        if let Some(summary) = self.pending_summary.as_deref() {
+            obj["pendingSummary"] = json!(summary);
+        }
         obj
     }
 
@@ -201,6 +227,10 @@ impl Active {
             native_started_at: value.get("nativeStartedAt").and_then(Value::as_u64),
             compact_confirmed_at: value.get("compactConfirmedAt").and_then(Value::as_u64),
             clear_pending_since_ms: value.get("clearPendingSinceMs").and_then(Value::as_u64),
+            pending_summary: value
+                .get("pendingSummary")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 }
@@ -352,6 +382,127 @@ impl HookTrail {
 
 fn active_path(bridge_dir: &Path) -> PathBuf {
     bridge_dir.join(ACTIVE_FILE)
+}
+
+fn last_ended_path(bridge_dir: &Path) -> PathBuf {
+    bridge_dir.join(LAST_ENDED_FILE)
+}
+
+/// The most recent settled `ended` episode that did not yet carry a compaction summary,
+/// persisted in a separate sidecar so a split-pass `isCompactSummary` transcript row can still
+/// attach its summary to the exact `operationId` without disturbing `compaction-active.json`.
+#[derive(Debug, Clone)]
+struct LastEnded {
+    operation_id: String,
+    trigger: Option<String>,
+    started_at: u64,
+    ended_at: u64,
+    duration_ms: u64,
+    pre_tokens: Option<u64>,
+    post_tokens: Option<u64>,
+}
+
+impl LastEnded {
+    fn from_event(ev: &ClaudeNativeEvent) -> Option<Self> {
+        if ev.kind != AgentUpdateKind::Compaction
+            || ev.data.get("phase").and_then(Value::as_str) != Some("ended")
+        {
+            return None;
+        }
+        Some(Self {
+            operation_id: ev.data.get("operationId")?.as_str()?.to_owned(),
+            trigger: ev
+                .data
+                .get("trigger")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            started_at: ev.data.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
+            ended_at: ev.data.get("endedAt").and_then(Value::as_u64).unwrap_or(0),
+            duration_ms: ev.data.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+            pre_tokens: ev.data.get("preTokens").and_then(Value::as_u64),
+            post_tokens: ev.data.get("postTokens").and_then(Value::as_u64),
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "operationId": self.operation_id,
+            "startedAt": self.started_at,
+            "endedAt": self.ended_at,
+            "durationMs": self.duration_ms,
+        });
+        if let Some(trigger) = self.trigger.as_deref() {
+            obj["trigger"] = json!(trigger);
+        }
+        if let Some(pre) = self.pre_tokens {
+            obj["preTokens"] = json!(pre);
+        }
+        if let Some(post) = self.post_tokens {
+            obj["postTokens"] = json!(post);
+        }
+        obj
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            operation_id: value.get("operationId")?.as_str()?.to_owned(),
+            trigger: value
+                .get("trigger")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            started_at: value.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
+            ended_at: value.get("endedAt").and_then(Value::as_u64).unwrap_or(0),
+            duration_ms: value.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+            pre_tokens: value.get("preTokens").and_then(Value::as_u64),
+            post_tokens: value.get("postTokens").and_then(Value::as_u64),
+        })
+    }
+
+    fn to_summary_event(&self, summary: &str) -> ClaudeNativeEvent {
+        let mut data = Map::new();
+        data.insert("operationId".into(), json!(self.operation_id));
+        data.insert("phase".into(), json!("ended"));
+        data.insert("source".into(), json!(CLAUDE_COMPACTION_SOURCE));
+        if let Some(trigger) = self
+            .trigger
+            .as_deref()
+            .filter(|t| matches!(*t, "auto" | "manual"))
+        {
+            data.insert("trigger".into(), json!(trigger));
+        }
+        data.insert("startedAt".into(), json!(self.started_at));
+        data.insert("endedAt".into(), json!(self.ended_at));
+        data.insert("durationMs".into(), json!(self.duration_ms));
+        if let Some(pre) = self.pre_tokens {
+            data.insert("preTokens".into(), json!(pre));
+        }
+        if let Some(post) = self.post_tokens {
+            data.insert("postTokens".into(), json!(post));
+        }
+        data.insert("summary".into(), json!(summary));
+        event(data)
+    }
+}
+
+fn load_last_ended(bridge_dir: &Path) -> Option<LastEnded> {
+    let text = std::fs::read_to_string(last_ended_path(bridge_dir)).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    LastEnded::from_json(&value)
+}
+
+fn store_last_ended(bridge_dir: &Path, last_ended: Option<&LastEnded>) {
+    let path = last_ended_path(bridge_dir);
+    match last_ended {
+        Some(entry) => {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, entry.to_json().to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -529,6 +680,15 @@ fn ended(active: &Active, end: &CompactionMarker) -> ClaudeNativeEvent {
     if let Some(post) = end.post_tokens {
         data.insert("postTokens".into(), json!(post));
     }
+    if let Some(summary) = end
+        .summary
+        .as_deref()
+        .or(active.pending_summary.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        data.insert("summary".into(), json!(summary));
+    }
     event(data)
 }
 
@@ -538,6 +698,14 @@ fn ended_without_boundary(active: &Active) -> ClaudeNativeEvent {
     data.insert("endedAt".into(), json!(ended_at));
     let duration = ended_at.saturating_sub(active.started_at);
     data.insert("durationMs".into(), json!(duration));
+    if let Some(summary) = active
+        .pending_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        data.insert("summary".into(), json!(summary));
+    }
     event(data)
 }
 
@@ -600,6 +768,7 @@ fn apply_hook(
                 native_started_at: *at,
                 compact_confirmed_at: None,
                 clear_pending_since_ms: None,
+                pending_summary: None,
             };
             out.push(started(&open));
             *active = Some(open);
@@ -780,6 +949,7 @@ pub fn settle(
         coverage_unknown,
         mut drop_completions,
     } = load(bridge_dir);
+    let mut last_ended = load_last_ended(bridge_dir);
     let mut out = Vec::new();
     let unread_transcript = !signals.transcript_complete;
     // An older sidecar cannot prove that the previous pass read these records' predecessors.
@@ -789,6 +959,7 @@ pub fn settle(
         trail = None;
         was_backlogged = false;
         drop_completions = false;
+        last_ended = None;
         if let Some(open) = active.take() {
             out.push(if open.compact_confirmed_at.is_some() {
                 ended_without_boundary(&open)
@@ -798,20 +969,46 @@ pub fn settle(
         }
     }
 
+    // Preserve transcript order:
+    // - A summary that appears before any boundary/output in this pass belongs to the previous
+    //   pass's `last_ended` episode (or an active episode that settles via grace without a
+    //   boundary), never to a later boundary read in this pass.
+    // - A summary immediately following an `End` without a summary folds directly onto that
+    //   boundary marker so same-pass (or pending+fresh) boundary + summary emit one `ended` event.
+    let mut combined: Vec<(TranscriptCompactionSignal, bool)> = Vec::new();
+    let mut leading_summaries: Vec<String> = Vec::new();
+    if !drop_completions {
+        let pending_iter = pending.into_iter().map(|record| (record, true));
+        let new_iter = signals.transcript.into_iter().map(|record| (record, false));
+        for (record, was_pending) in pending_iter.chain(new_iter) {
+            if let TranscriptCompactionSignal::Summary { summary, .. } = record {
+                let trimmed = summary.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((TranscriptCompactionSignal::End(marker), _)) = combined.last_mut() {
+                    if marker.summary.is_none() {
+                        marker.summary = Some(trimmed.to_owned());
+                    }
+                } else if combined.is_empty() {
+                    leading_summaries.push(trimmed.to_owned());
+                }
+                continue;
+            }
+            combined.push((record, was_pending));
+        }
+    }
+
     let mut eligible = Vec::new();
     let mut deferred = Vec::new();
-    if !drop_completions {
-        let pending = pending.into_iter().map(|record| (record, true));
-        let new = signals.transcript.into_iter().map(|record| (record, false));
-        for (record, was_pending) in pending.chain(new) {
-            let Some(at) = record.at_ms() else {
-                continue;
-            };
-            if signals.hook_horizon_ms.is_some_and(|horizon| at < horizon) {
-                eligible.push((record, at, was_pending));
-            } else {
-                deferred.push(record);
-            }
+    for (record, was_pending) in combined {
+        let Some(at) = record.at_ms() else {
+            continue;
+        };
+        if signals.hook_horizon_ms.is_some_and(|horizon| at < horizon) {
+            eligible.push((record, at, was_pending));
+        } else {
+            deferred.push(record);
         }
     }
     let keep_trail = unread_transcript || !deferred.is_empty();
@@ -821,12 +1018,29 @@ pub fn settle(
         .is_some_and(|open| open.clear_pending_since_ms.is_some());
     if no_signals
         && eligible.is_empty()
+        && leading_summaries.is_empty()
         && !has_pending_clear_grace
         && !drop_completions
         && !coverage_unknown
         && was_backlogged == backlog_retained
     {
         return out;
+    }
+
+    // Attach leading summaries (read before any boundary in this pass) to the previous pass's
+    // ended episode BEFORE applying this pass's hooks/boundaries, preserving transcript order.
+    let mut unconsumed_leading_summary: Option<String> = None;
+    for summary in leading_summaries {
+        if let Some(prev) = last_ended.take() {
+            out.push(prev.to_summary_event(&summary));
+        } else if let Some(open) = active
+            .as_mut()
+            .filter(|open| open.pending_summary.is_none())
+        {
+            open.pending_summary = Some(summary);
+        } else if unconsumed_leading_summary.is_none() {
+            unconsumed_leading_summary = Some(summary);
+        }
     }
 
     if drop_completions {
@@ -904,10 +1118,15 @@ pub fn settle(
         next_hook = gap;
         if target_gap.is_some() {
             if let Some(open) = active.take() {
-                out.push(match record {
-                    TranscriptCompactionSignal::End(marker) => ended(&open, &marker),
-                    TranscriptCompactionSignal::Output { detail, .. } => cleared(&open, detail),
-                });
+                if let Some(ev) = match record {
+                    TranscriptCompactionSignal::End(marker) => Some(ended(&open, &marker)),
+                    TranscriptCompactionSignal::Output { detail, .. } => {
+                        Some(cleared(&open, detail))
+                    }
+                    TranscriptCompactionSignal::Summary { .. } => None,
+                } {
+                    out.push(ev);
+                }
             }
         }
     }
@@ -934,10 +1153,39 @@ pub fn settle(
         });
         if grace_elapsed {
             if let Some(open) = active.take() {
-                out.push(ended_without_boundary(&open));
+                let mut ev = ended_without_boundary(&open);
+                if ev.data.get("summary").is_none() {
+                    if let Some(summary) = unconsumed_leading_summary.take() {
+                        if let Some(obj) = ev.data.as_object_mut() {
+                            obj.insert("summary".into(), json!(summary));
+                        }
+                    }
+                }
+                out.push(ev);
             }
         }
     }
+
+    // Track the most recent `ended` episode that still lacks a summary so a next-pass summary row
+    // can tie to its `operationId`; clear if a newer episode started or already carried a summary.
+    for ev in &out {
+        if ev.kind != AgentUpdateKind::Compaction {
+            continue;
+        }
+        match ev.data.get("phase").and_then(Value::as_str) {
+            Some("started") => last_ended = None,
+            Some("ended") => {
+                if ev.data.get("summary").is_some() {
+                    last_ended = None;
+                } else {
+                    last_ended = LastEnded::from_event(ev);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    store_last_ended(bridge_dir, last_ended.as_ref());
     store(
         bridge_dir,
         active.as_ref(),

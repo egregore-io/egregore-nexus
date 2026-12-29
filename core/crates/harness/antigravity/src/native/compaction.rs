@@ -34,6 +34,7 @@ struct Checkpoint {
     step: u64,
     created_at_ms: Option<u64>,
     input_tokens: Option<u64>,
+    summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +133,14 @@ fn ended(
             if let Some(pre) = checkpoint.input_tokens {
                 data.insert("preTokens".into(), json!(pre));
             }
+            if let Some(summary) = checkpoint
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data.insert("summary".into(), json!(summary));
+            }
         },
     )
 }
@@ -184,6 +193,7 @@ pub fn settle(
                 step: record.step_index?,
                 created_at_ms: record.created_at.as_deref().and_then(parse_ms),
                 input_tokens: record.input_tokens,
+                summary: record.compaction_summary.clone(),
             })
         })
         .collect();

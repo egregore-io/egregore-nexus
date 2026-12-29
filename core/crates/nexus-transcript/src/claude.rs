@@ -38,11 +38,36 @@ pub fn parse_claude_line(line: &str) -> Vec<TranscriptEvent> {
                     });
                 }
             }
-            if let Some(text) = first_text(&v) {
-                out.push(TranscriptEvent {
-                    kind: "user_input".into(),
-                    data: json!({ "text": text }),
-                });
+            let is_compact_summary =
+                v.get("isCompactSummary").and_then(Value::as_bool) == Some(true);
+            let is_transcript_only =
+                v.get("isVisibleInTranscriptOnly").and_then(Value::as_bool) == Some(true);
+            let is_meta = v.get("isMeta").and_then(Value::as_bool) == Some(true);
+            if is_compact_summary {
+                if let Some(summary) = first_text(&v).filter(|s| !s.trim().is_empty()) {
+                    let op_suffix = v
+                        .get("parentUuid")
+                        .or_else(|| v.get("uuid"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("summary");
+                    out.push(TranscriptEvent {
+                        kind: "compaction".into(),
+                        data: json!({
+                            "operationId": format!("claude-transcript-{op_suffix}"),
+                            "phase": "ended",
+                            "source": "claude-transcript",
+                            "summary": summary,
+                        }),
+                    });
+                }
+            } else if !is_transcript_only && !is_meta {
+                if let Some(text) = first_text(&v) {
+                    out.push(TranscriptEvent {
+                        kind: "user_input".into(),
+                        data: json!({ "text": text }),
+                    });
+                }
             }
         }
         "assistant" => {
@@ -214,6 +239,33 @@ mod tests {
             "not json at all",
         ] {
             assert!(parse_claude_line(line).is_empty(), "skip: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod compaction_summary_tests {
+    use super::parse_claude_line;
+
+    #[test]
+    fn compact_summary_user_row_becomes_compaction_event_never_user_input() {
+        let line = r#"{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"uuid":"u-sum","parentUuid":"b-1","message":{"role":"user","content":"This session is being continued..."}}"#;
+        let events = parse_claude_line(line);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, "compaction");
+        assert_eq!(events[0].data["phase"], "ended");
+        assert_eq!(events[0].data["operationId"], "claude-transcript-b-1");
+        assert_eq!(events[0].data["summary"], "This session is being continued...");
+    }
+
+    #[test]
+    fn transcript_only_or_meta_user_rows_never_emit_user_input() {
+        for line in [
+            r#"{"type":"user","isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"internal only"}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta note"}}"#,
+        ] {
+            let events = parse_claude_line(line);
+            assert!(events.is_empty(), "unexpected events for {line}: {events:?}");
         }
     }
 }

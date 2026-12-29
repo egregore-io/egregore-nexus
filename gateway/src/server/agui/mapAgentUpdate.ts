@@ -70,7 +70,7 @@ export const NEXUS_COMMANDS_EVENT = "nexus.commands";
 export const NEXUS_COMPACTION_EVENT = "nexus.compaction";
 const COMPACTION_FIELDS = [
   "operationId", "phase", "source", "trigger", "startedAt", "endedAt", "durationMs", "preTokens", "postTokens",
-  "detail",
+  "detail", "summary",
 ] as const;
 /** T-1422: tiered delivery confirmation & structured proxy/turn error stream. */
 export const NEXUS_DELIVERY_STATUS_EVENT = "nexus.delivery_status";

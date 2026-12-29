@@ -3622,6 +3622,18 @@ async fn emit_transcript_record_slice(
                                 at_ms: marker.at_ms,
                             });
                     }
+                    CompactionPhase::Summary => {
+                        if let Some(summary) =
+                            marker.summary.clone().filter(|s| !s.trim().is_empty())
+                        {
+                            compaction
+                                .transcript
+                                .push(TranscriptCompactionSignal::Summary {
+                                    summary,
+                                    at_ms: marker.at_ms,
+                                });
+                        }
+                    }
                     CompactionPhase::Pre | CompactionPhase::Post | CompactionPhase::Transcript => {}
                 }
             }
@@ -3914,7 +3926,9 @@ fn record_hook_compaction_signals(values: &[Value], compaction: &mut CompactionS
                         at: record.hook_at_ms,
                     });
                 }
-                CompactionPhase::Transcript | CompactionPhase::CommandOutput => {}
+                CompactionPhase::Transcript
+                | CompactionPhase::CommandOutput
+                | CompactionPhase::Summary => {}
             }
         }
         // T-141: Claude fires `SessionStart` with `source == "compact"` synchronously when
@@ -4033,7 +4047,9 @@ fn child_events_for(record: &TranscriptRecord, value: &Value) -> Vec<ClaudeNativ
 /// Text of a transcript `user` row: a string content or its `text` blocks. Tool results are
 /// tool updates, not user text.
 fn user_row_text(value: &Value) -> Option<String> {
-    if value.get("type").and_then(Value::as_str) != Some("user") {
+    if value.get("type").and_then(Value::as_str) != Some("user")
+        || crate::native::transcript::is_transcript_only_user_row(value)
+    {
         return None;
     }
     let content = value.pointer("/message/content")?;
