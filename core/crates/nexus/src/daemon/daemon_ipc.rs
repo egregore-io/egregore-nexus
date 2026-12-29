@@ -7062,6 +7062,8 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "jobs.list"
             | "jobs.get"
             | "jobs.runs"
+            | "jobs.for_agent"
+            | "jobs.recent_messages"
             | "daemon.memory"
             | "local.daemon.storeStatus"
             | "local.daemon.gatewayStatus"

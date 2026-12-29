@@ -20,7 +20,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{watch, Notify, Semaphore};
 
 use crate::daemon::app::AppState;
-use crate::daemon::jobs::{deliver_job_message, now_ms};
+use crate::daemon::jobs::{deliver_job_message_for_source, now_ms};
 
 pub const MAX_SCRIPT_OUTPUT_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_SCRIPTS: usize = 4;
@@ -1078,8 +1078,11 @@ async fn supervise_watcher_loop(
                                         .await;
                                     if !job.target.trim().is_empty() {
                                         if limiter.record_line(&parsed.body) {
-                                            let _ = deliver_job_message(
+                                            let _ = deliver_job_message_for_source(
                                                 &state,
+                                                Some(&job.id),
+                                                Some(&job.name),
+                                                Some(&job.message),
                                                 &job.target,
                                                 &parsed.summary,
                                                 &parsed.body,
@@ -1104,8 +1107,11 @@ async fn supervise_watcher_loop(
                         burst_flush_deadline = None;
                         if let Some((summary, body)) = limiter.take_summary(&job.name) {
                             if !job.target.trim().is_empty() {
-                                let _ = deliver_job_message(
+                                let _ = deliver_job_message_for_source(
                                     &state,
+                                    Some(&job.id),
+                                    Some(&job.name),
+                                    Some(&job.message),
                                     &job.target,
                                     &summary,
                                     &body,
@@ -1147,8 +1153,11 @@ async fn supervise_watcher_loop(
                                             .await;
                                         if !job.target.trim().is_empty() {
                                             if limiter.record_line(&parsed.body) {
-                                                let _ = deliver_job_message(
+                                                let _ = deliver_job_message_for_source(
                                                     &state,
+                                                    Some(&job.id),
+                                                    Some(&job.name),
+                                                    Some(&job.message),
                                                     &job.target,
                                                     &parsed.summary,
                                                     &parsed.body,
@@ -1181,8 +1190,17 @@ async fn supervise_watcher_loop(
         // Flush any pending rate-limit summary before exiting or restarting.
         if let Some((summary, body)) = limiter.take_summary(&job.name) {
             if !job.target.trim().is_empty() {
-                let _ = deliver_job_message(&state, &job.target, &summary, &body, &job.delivery)
-                    .await;
+                let _ = deliver_job_message_for_source(
+                    &state,
+                    Some(&job.id),
+                    Some(&job.name),
+                    Some(&job.message),
+                    &job.target,
+                    &summary,
+                    &body,
+                    &job.delivery,
+                )
+                .await;
             }
         }
 

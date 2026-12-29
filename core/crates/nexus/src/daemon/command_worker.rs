@@ -1765,14 +1765,146 @@ async fn execute_rpc(
         // Resolve the immutable recipient, authorize policy, and execute `before_send` before the
         // runtime registry is touched. The returned preparation freezes that exact delivery set;
         // commit cannot re-resolve a renamed alias or execute the hook a second time.
-        let prepared = state
+        let notify_source = request
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&caller.name)
+            .to_string();
+        let notify_kind_label = if notify_source.starts_with("lens.") {
+            "plugin_notice"
+        } else {
+            "notify_source"
+        };
+        let proven_sender = notify_provenance.kind.is_some() || caller.agent_id.is_some();
+        let explicit_agent_id = match &request.target {
+            nexus_contracts::NotifyTarget::Agent { agent_id } => Some(agent_id.0.clone()),
+            nexus_contracts::NotifyTarget::Name { .. }
+            | nexus_contracts::NotifyTarget::Auto { .. }
+            | nexus_contracts::NotifyTarget::Group { .. }
+            | nexus_contracts::NotifyTarget::Thread { .. } => None,
+        };
+        let body_text = request.body.clone();
+        // Resolve the recipient through the bus first so `Auto` routing, thread precedence, and
+        // same-spelling ambiguity errors match actual delivery before checking mute or writing
+        // receiver history.
+        let prepared = match state
             .bus
             .prepare_notify_with_provenance(caller, request, notify_provenance)
-            .await?;
-        if let Some(agent_id) = state.bus.prepared_hold_agent(caller, &prepared).await? {
-            state.hold_cold_dm_target(None, Some(&agent_id)).await;
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(ref agent_id) = explicit_agent_id {
+                    let now = super::jobs::now_ms();
+                    let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
+                        &state.store,
+                    )
+                    .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                        source: &notify_source,
+                        agent_id,
+                        kind: notify_kind_label,
+                        from_outside: true,
+                        title: None,
+                        summary: None,
+                        proven_sender,
+                        text: &body_text,
+                        reason: &err.message,
+                        now_ms: now,
+                    })
+                    .await;
+                    state
+                        .core_events
+                        .publish_jobs_updated(agent_id, &notify_source, "failed", now);
+                }
+                return Err(err.into());
+            }
+        };
+        let notify_agent_id = state
+            .bus
+            .prepared_hold_agent(caller, &prepared)
+            .await?
+            .map(|id| id.0);
+        if let Some(ref agent_id) = notify_agent_id {
+            let muted = match nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
+                &state.store,
+            )
+            .is_muted(&notify_source, agent_id)
+            .await
+            {
+                Ok(muted) => muted,
+                Err(e) => {
+                    let _ = state.bus.discard_prepared(caller, prepared).await;
+                    return Err(ContractError {
+                        code: codes::INTERNAL_ERROR,
+                        message: format!("failed to read mute state: {e}"),
+                    }
+                    .into());
+                }
+            };
+            if muted {
+                let _ = state.bus.discard_prepared(caller, prepared).await;
+                return Ok(serde_json::json!({
+                    "delivered": false,
+                    "status": "muted_for_agent",
+                    "source": notify_source,
+                    "agentId": agent_id,
+                }));
+            }
+            state
+                .hold_cold_dm_target(None, Some(&nexus_contracts::AgentId(agent_id.clone())))
+                .await;
         }
-        let response = state.bus.commit_prepared(caller, prepared).await?;
+        let response = match state.bus.commit_prepared(caller, prepared).await {
+            Ok(ack) => ack,
+            Err(err) => {
+                if let Some(ref agent_id) = notify_agent_id {
+                    let now = super::jobs::now_ms();
+                    let _ = nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(
+                        &state.store,
+                    )
+                    .record_failure(nexus_store::repos::job_receiver_prefs::RecordJobFailure {
+                        source: &notify_source,
+                        agent_id,
+                        kind: notify_kind_label,
+                        from_outside: true,
+                        title: None,
+                        summary: None,
+                        proven_sender,
+                        text: &body_text,
+                        reason: &err.message,
+                        now_ms: now,
+                    })
+                    .await;
+                    state
+                        .core_events
+                        .publish_jobs_updated(agent_id, &notify_source, "failed", now);
+                }
+                return Err(err.into());
+            }
+        };
+        if let Some(ref agent_id) = notify_agent_id {
+            let now = super::jobs::now_ms();
+            let _ =
+                nexus_store::repos::job_receiver_prefs::JobReceiverPrefs::new(&state.store)
+                    .record_delivery(nexus_store::repos::job_receiver_prefs::RecordJobDelivery {
+                        source: &notify_source,
+                        agent_id,
+                        kind: notify_kind_label,
+                        from_outside: true,
+                        title: None,
+                        summary: None,
+                        proven_sender,
+                        message_id: Some(&response.message_id.0),
+                        text: &body_text,
+                        now_ms: now,
+                    })
+                    .await;
+            state
+                .core_events
+                .publish_jobs_updated(agent_id, &notify_source, "delivered", now);
+        }
         state
             .wake_notification_recipients(&response.message_id)
             .await;

@@ -562,9 +562,16 @@ impl Store {
 
     async fn ensure_scheduled_jobs_schema(&self) -> Result<(), NexusError> {
         let tx = self.begin_write_txn("scheduled_jobs_schema").await?;
-        let res = tx
+        let res = match tx
             .execute_batch(crate::repos::scheduled_jobs::SCHEDULED_JOBS_SCHEMA_SQL)
-            .await;
+            .await
+        {
+            Ok(()) => {
+                tx.execute_batch(crate::repos::job_receiver_prefs::JOB_RECEIVER_PREFS_SCHEMA_SQL)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         match res {
             Ok(()) => tx.commit().await,
             Err(error) => rollback_error(tx, error).await,
@@ -677,6 +684,8 @@ impl Store {
             tx.execute_batch(crate::repos::SESSION_MINT_CHECKPOINT_SCHEMA_SQL)
                 .await?;
             tx.execute_batch(crate::repos::scheduled_jobs::SCHEDULED_JOBS_SCHEMA_SQL)
+                .await?;
+            tx.execute_batch(crate::repos::job_receiver_prefs::JOB_RECEIVER_PREFS_SCHEMA_SQL)
                 .await?;
             tx.execute_batch(crate::repos::CONVERSATION_STEPS_SCHEMA_SQL)
                 .await?;

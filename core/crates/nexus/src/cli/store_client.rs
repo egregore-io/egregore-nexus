@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use nexus_common::now;
@@ -33,6 +33,20 @@ use crate::local_operator::{
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HARNESS_LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Typed result of `notification.send`, preserving muted suppression without fabricating an `Ack`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NotificationSendOutcome {
+    Delivered(Ack),
+    Muted {
+        delivered: bool,
+        status: String,
+        source: String,
+        #[serde(rename = "agentId")]
+        agent_id: String,
+    },
+}
 const RESTART_AWARE_KINDS: &[&str] = &[
     command_kinds::inbox::CONSUME,
     command_kinds::inbox::SUBSCRIPTION_NEXT,
@@ -416,8 +430,13 @@ impl StoreClient {
         })
     }
 
-    /// Submit one explicitly targeted notification through the daemon-owned message spine.
-    pub async fn notification_send(&self, req: &NotifySendRequest) -> Result<Ack, ContractError> {
+    /// Outcome of submitting a targeted notification via `notification.send`.
+    /// When the target agent has muted the source, the daemon returns a muted outcome
+    /// without inventing a synthetic `messageId`.
+    pub async fn notification_send(
+        &self,
+        req: &NotifySendRequest,
+    ) -> Result<NotificationSendOutcome, ContractError> {
         self.command_with_idempotency(
             command_kinds::notification::SEND,
             req,
