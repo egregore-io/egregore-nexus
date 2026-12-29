@@ -1963,12 +1963,18 @@ async fn execute_rpc(
             .into()
         });
     }
+    let request_id = if matches!(method, "harness.restart" | "restart") {
+        (!row.command_id.is_empty())
+            .then(|| nexus_contracts::RequestId::Str(row.command_id.clone()))
+    } else {
+        None
+    };
     let response = route_request_for_prompt_attempt_boxed(
         state,
         caller,
         Request {
             jsonrpc: JSONRPC_VERSION.to_string(),
-            id: None,
+            id: request_id,
             method: method.to_string(),
             params: Some(params),
         },

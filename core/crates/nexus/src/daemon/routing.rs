@@ -1877,10 +1877,17 @@ async fn route_restart(
         let force_now = request.now;
         let caller_pid = request.caller_pid.filter(|&pid| pid > 1);
         let command_id = match &req.id {
-            Some(nexus_contracts::RequestId::Str(id)) => id.clone(),
+            Some(nexus_contracts::RequestId::Str(id)) => id.trim().to_string(),
             Some(nexus_contracts::RequestId::Num(id)) => id.to_string(),
             None => String::new(),
         };
+        if command_id.is_empty() {
+            return Err(RpcError {
+                code: codes::INVALID_PARAMS,
+                message: "detached restart requires a durable command id".into(),
+                data: None,
+            });
+        }
         let actor_name = actor.name.clone();
         tokio::spawn(async move {
             if !wait_for_detached_restart_barrier(&state_clone, &command_id, &sid, caller_pid).await
@@ -1974,26 +1981,27 @@ pub async fn wait_for_detached_restart_barrier_with_timeouts(
     command_timeout: std::time::Duration,
     pid_exit_timeout: std::time::Duration,
 ) -> bool {
-    if !command_id.is_empty() {
-        let cmd_deadline = tokio::time::Instant::now() + command_timeout;
-        loop {
-            match nexus_store::repos::CommandIntents::new(&state.store)
-                .get(command_id)
-                .await
-            {
-                Ok(Some(row)) if row.status == "done" => break,
-                Ok(Some(row)) if matches!(row.status.as_str(), "error" | "failed" | "cancelled") => {
+    if command_id.trim().is_empty() {
+        return false;
+    }
+    let cmd_deadline = tokio::time::Instant::now() + command_timeout;
+    loop {
+        match nexus_store::repos::CommandIntents::new(&state.store)
+            .get(command_id)
+            .await
+        {
+            Ok(Some(row)) if row.status == "done" => break,
+            Ok(Some(row)) if matches!(row.status.as_str(), "error" | "failed" | "cancelled") => {
+                return false;
+            }
+            Ok(Some(_)) => {
+                if tokio::time::Instant::now() >= cmd_deadline {
                     return false;
                 }
-                Ok(Some(_)) => {
-                    if tokio::time::Instant::now() >= cmd_deadline {
-                        return false;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Ok(None) => return false,
-                Err(_) => return false,
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            Ok(None) => return false,
+            Err(_) => return false,
         }
     }
     let Some(cli_pid) = caller_pid else {

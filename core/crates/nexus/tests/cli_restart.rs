@@ -261,6 +261,86 @@ async fn detached_self_restart_waits_for_command_done_and_caller_exit_before_tea
     )
     .await;
     assert!(!missing_ready, "barrier must abort teardown when expected intent is missing");
+
+    // Empty command_id MUST return false (never skip the intent check).
+    let empty_ready = wait_for_detached_restart_barrier_with_timeouts(
+        &state,
+        "",
+        &target.session_id,
+        None,
+        Duration::from_millis(200),
+        Duration::from_millis(120),
+    )
+    .await;
+    assert!(!empty_ready, "barrier must abort teardown when command_id is empty");
+
+    // `route_request` MUST reject detached restart without a durable request id.
+    let no_id_resp = route_request(
+        &state,
+        Some(operator_caller()),
+        Request {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "restart".into(),
+            params: Some(json!({
+                "sessionId": target.session_id.0,
+                "now": true,
+                "detached": true
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        no_id_resp.error.as_ref().map(|e| e.code),
+        Some(codes::INVALID_PARAMS),
+        "detached restart with missing id must be rejected: {no_id_resp:?}"
+    );
+
+    // Real worker dispatch (`command_worker::process_next`) MUST pass `row.command_id` through
+    // to `route_restart` so detached restarts do not fail with missing id or skip the barrier.
+    let mut dead_cli = std::process::Command::new("true").spawn().unwrap();
+    let _ = dead_cli.wait().unwrap();
+    let dead_pid = dead_cli.id();
+    repo.insert_pending(NewCommandIntent {
+        command_id: "cmd_worker_detached".into(),
+        kind: "harness.restart".into(),
+        project: "default".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some("local-operator".into()),
+        caller_agent_id: None,
+        caller_runtime_id: None,
+        caller_client_key: None,
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: json!({
+            "sessionId": target.session_id.0,
+            "now": true,
+            "detached": true,
+            "callerPid": dead_pid
+        })
+        .to_string(),
+        created_at: now_ms + 100,
+    })
+    .await
+    .unwrap();
+    let processed = nexus::daemon::command_worker::process_next(&state)
+        .await
+        .expect("worker process_next");
+    assert!(processed, "worker must claim and execute harness.restart");
+    let worker_row = repo
+        .get("cmd_worker_detached")
+        .await
+        .unwrap()
+        .expect("worker row present");
+    assert_eq!(
+        worker_row.status, "done",
+        "worker must succeed with durable command_id passed to detached restart: {worker_row:?}"
+    );
+    let worker_result: serde_json::Value =
+        serde_json::from_str(worker_row.result_json.as_deref().unwrap_or("{}")).unwrap();
+    assert_eq!(worker_result["scheduled"], json!(true));
 }
 
 #[tokio::test]
