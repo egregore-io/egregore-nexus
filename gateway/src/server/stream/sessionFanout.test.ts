@@ -2,10 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   SessionFanoutHub,
+  daemonSessionUpstream,
   encodeCursor,
   type SessionCatchupEndInfo,
   type SessionFanoutFrame,
 } from "./sessionFanout";
+import type { DaemonPushConnection } from "../agui/daemonPushRelay.mjs";
 
 describe("agent-session fanout", () => {
   it("uses one upstream for Nexus and AG-UI subscribers and replays its bounded cursor ring", async () => {
@@ -340,6 +342,67 @@ describe("agent-session fanout", () => {
 
     reconnect.close();
     keeper.close();
+  });
+
+  it("maps raw catchup.end to terminal through daemonSessionUpstream and preserves agent stale_cursor in both orders", async () => {
+    const runOrder = async (order: "raw-first" | "agent-first") => {
+      const catchupHandlers: Record<string, (frame: unknown) => void> = {};
+      const fakeConnection = {
+        ready: Promise.resolve(),
+        daemonBootId: "boot-a",
+        subscribe(
+          sub: { lane: string; sessionId: string; afterId: number },
+          handlers: {
+            onFrame(raw: unknown): void;
+            onError(err: unknown): void;
+            onCatchupEnd?(raw: unknown): void;
+          },
+        ) {
+          catchupHandlers[sub.lane] = (frame) => handlers.onCatchupEnd?.(frame);
+          return () => {};
+        },
+      } as unknown as DaemonPushConnection;
+
+      const hub = new SessionFanoutHub((sessionId, handlers) =>
+        daemonSessionUpstream(sessionId, handlers, fakeConnection),
+      );
+      const keeper = hub.subscribe("s_alpha", { view: "nexus", onFrame() {} });
+      await keeper.ready;
+
+      const received = vi.fn();
+      const reconnect = hub.subscribe("s_alpha", {
+        view: "nexus",
+        after: encodeCursor("boot-a", 50),
+        onFrame: received,
+      });
+      await reconnect.ready;
+
+      const fireRaw = () =>
+        catchupHandlers.raw?.({ daemonBootId: "boot-a", afterId: 0 });
+      const fireAgent = () =>
+        catchupHandlers.agent?.({ daemonBootId: "boot-a", afterId: 0, evictedThrough: 100 });
+
+      if (order === "raw-first") {
+        fireRaw();
+        fireAgent();
+      } else {
+        fireAgent();
+        fireRaw();
+      }
+
+      expect(received).toHaveBeenCalledTimes(1);
+      expect(received).toHaveBeenCalledWith(expect.objectContaining({
+        lane: "gap",
+        epoch: "boot-a",
+        reason: "stale_cursor",
+      }));
+
+      reconnect.close();
+      keeper.close();
+    };
+
+    await runOrder("raw-first");
+    await runOrder("agent-first");
   });
 });
 

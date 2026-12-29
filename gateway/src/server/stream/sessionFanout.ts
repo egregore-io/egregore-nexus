@@ -740,15 +740,16 @@ export function decodeCursor(value: string | undefined): SessionCursor | null {
   }
 }
 
-function daemonSessionUpstream(
+export function daemonSessionUpstream(
   sessionId: string,
   handlers: {
     onFrame(frame: SessionFanoutFrame): void;
     onError(error: unknown): void;
     onCatchupEnd?(info: SessionCatchupEndInfo): void;
   },
+  connectionOverride?: DaemonPushConnection,
 ): SessionUpstream {
-  const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
+  const connection = connectionOverride ?? (sharedDaemonPushConnector() as DaemonPushConnection | undefined);
   if (!connection) return { ready: Promise.resolve(), close() {} };
   const epoch = () => connection.daemonBootId || "unavailable";
   const unsubAgent = connection.subscribe({ lane: "agent", sessionId, afterId: 0 }, {
@@ -846,7 +847,7 @@ function daemonSessionUpstream(
       const evictedThrough = Number.isSafeInteger(frame.evictedThrough) && Number(frame.evictedThrough) > 0
         ? Number(frame.evictedThrough)
         : undefined;
-      handlers.onCatchupEnd?.({ lane: "agent", epoch: boot, afterId, evictedThrough });
+      handlers.onCatchupEnd?.({ lane: "terminal", epoch: boot, afterId, evictedThrough });
     },
   });
   return {
