@@ -35,8 +35,12 @@ const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 8 * 1024 * 1024;
 const LINE_COUNT_CHUNK_BYTES: usize = 64 * 1024;
 /// Polling cadence for direct/no-proxy transcript confirmation watch.
 const TRANSCRIPT_WATCH_POLL: Duration = Duration::from_millis(100);
-/// Upper bound on how long a direct/no-proxy watch polls for one delivered message.
-const TRANSCRIPT_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on how long a transcript watch polls for one delivered message.
+const TRANSCRIPT_WATCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// Grace window after sighting a delivered message in a headless proxy-routed session's
+/// transcript before falling back to transcript confirmation, so proxy `input_seen` stays
+/// the primary fast signal when it fires.
+const HEADLESS_PROXY_FALLBACK_DELAY: Duration = Duration::from_secs(5);
 /// Allowed timestamp skew (ms) between daemon submit time and harness ISO timestamp.
 const TRANSCRIPT_TS_SKEW_MS: i64 = 5_000;
 
@@ -941,6 +945,17 @@ impl DeliveryConfirmationTracker {
     ) -> Option<DeliveryConfirmation> {
         let provider = harness_order_provider(input.harness);
         let decision = provider.resolve_order_key(input)?;
+        self.emit_confirmed_with_trace(ws, input, decision, trace)
+            .await
+    }
+
+    async fn emit_confirmed_with_trace(
+        &self,
+        ws: &WsSink,
+        input: &DeliveryConfirmationInput<'_>,
+        decision: DeliveryConfirmation,
+        trace: Option<&str>,
+    ) -> Option<DeliveryConfirmation> {
         if !self.mark_confirmed_once(
             input.session_id,
             input.client_message_id,
@@ -1011,11 +1026,12 @@ impl DeliveryConfirmationTracker {
         Some(decision)
     }
 
-    /// Spawn a bounded read-only transcript-JSON confirmation watcher after a prompt is written
-    /// to a session that is NOT routed through the proxy (e.g. a direct Codex session) or is headed.
+    /// Spawn a bounded read-only transcript-JSON confirmation watcher after a prompt is written.
     ///
-    /// Headless sessions confirmed to be proxy-routed do NOT start a transcript watch; proxy
-    /// `input_seen` is their authoritative confirmation signal.
+    /// Direct (non-proxy) and headed sessions confirm as soon as the delivered user message
+    /// appears in the harness transcript. Headless proxy-routed sessions still treat proxy
+    /// `input_seen` as the primary signal and wait through [`HEADLESS_PROXY_FALLBACK_DELAY`]
+    /// after sighting the message in the transcript before emitting a fallback confirmation.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_transcript_watch_if_needed(
         self: &Arc<Self>,
@@ -1045,19 +1061,16 @@ impl DeliveryConfirmationTracker {
                     harness_session_id.as_deref(),
                 )
         });
-        // Headless proxy-routed sessions confirm via proxy `input_seen` only.
-        if inferred_proxy && !headed {
-            return;
-        }
         let tracker = Arc::clone(self);
         let submitted_at_ms = nexus_common::now();
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + TRANSCRIPT_WATCH_TIMEOUT;
+            let watch_deadline = tokio::time::Instant::now() + TRANSCRIPT_WATCH_TIMEOUT;
             let mut last_stat: Option<(PathBuf, u64, Option<std::time::SystemTime>)> = baseline
                 .as_ref()
                 .map(|b| (b.path.clone(), b.len, b.modified));
+            let mut pending_fallback: Option<(NativeDeliveryPosition, tokio::time::Instant)> = None;
             loop {
-                // Stop early if already confirmed (e.g. proxy confirmed a headed session first).
+                // Stop early if already confirmed (e.g. proxy confirmed first).
                 if let Some(cid) = client_message_id.as_deref().filter(|s| !s.is_empty()) {
                     let key = format!("{session_id}\0{cid}");
                     if tracker
@@ -1072,88 +1085,144 @@ impl DeliveryConfirmationTracker {
                 let proxy_routed = tracker
                     .is_session_proxy_routed(&session_id)
                     .unwrap_or(inferred_proxy);
-                if proxy_routed && !headed {
-                    return;
-                }
-                let explicit_path = tracker.session_transcript_path(&session_id);
-                let harness_c = harness.clone();
-                let nexus_home_c = nexus_home.clone();
-                let sid_c = session_id.clone();
-                let hsid_c = harness_session_id.clone();
-                let text_c = clean_text.clone();
-                let baseline_c = baseline.clone();
-                let prev_stat = last_stat.clone();
-                let probe_outcome = tokio::task::spawn_blocking(move || {
-                    let path = explicit_path.or_else(|| {
-                        resolve_transcript_path_for_session(
-                            &nexus_home_c,
-                            &harness_c,
-                            &sid_c,
-                            hsid_c.as_deref(),
-                        )
-                    })?;
-                    let meta = std::fs::symlink_metadata(&path).ok()?;
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return None;
-                    }
-                    let cur_stat = (path.clone(), meta.len(), meta.modified().ok());
-                    if prev_stat.as_ref() == Some(&cur_stat) {
-                        return Some((cur_stat, None));
-                    }
-                    let (after_offset, line_base, min_ts) = match baseline_c.as_ref() {
-                        Some(b) if b.path == path && meta.len() >= b.len => {
-                            // Scan strictly newly appended bytes after the pre-submit baseline.
-                            (b.len, b.line_count, None)
-                        }
-                        _ => {
-                            // Brand-new or rotated file: enforce post-submit timestamp fence.
-                            (
-                                0,
-                                0,
-                                Some(submitted_at_ms.saturating_sub(TRANSCRIPT_TS_SKEW_MS)),
+                let mut found_pos = pending_fallback.as_ref().map(|(pos, _)| pos.clone());
+                if found_pos.is_none() {
+                    let explicit_path = tracker.session_transcript_path(&session_id);
+                    let harness_c = harness.clone();
+                    let nexus_home_c = nexus_home.clone();
+                    let sid_c = session_id.clone();
+                    let hsid_c = harness_session_id.clone();
+                    let text_c = clean_text.clone();
+                    let baseline_c = baseline.clone();
+                    let prev_stat = last_stat.clone();
+                    let probe_outcome = tokio::task::spawn_blocking(move || {
+                        let path = explicit_path.or_else(|| {
+                            resolve_transcript_path_for_session(
+                                &nexus_home_c,
+                                &harness_c,
+                                &sid_c,
+                                hsid_c.as_deref(),
                             )
+                        })?;
+                        let meta = std::fs::symlink_metadata(&path).ok()?;
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return None;
                         }
-                    };
-                    let found = find_user_message_in_transcript_json_after(
-                        &harness_c,
-                        &path,
-                        &text_c,
-                        min_ts,
-                        after_offset,
-                        line_base,
-                    );
-                    Some((cur_stat, found))
-                })
-                .await
-                .ok()
-                .flatten();
-
-                if let Some((cur_stat, found)) = probe_outcome {
-                    last_stat = Some(cur_stat);
-                    if let Some(pos) = found {
-                        let input = DeliveryConfirmationInput {
-                            harness: &harness,
-                            session_id: &session_id,
-                            agent_id: agent_id.as_deref(),
-                            client_message_id: client_message_id.as_deref(),
-                            provider: None,
-                            proxy_routed,
-                            headed,
-                            proxy_input_seen: None,
-                            transcript_seen: Some(pos),
+                        let cur_stat = (path.clone(), meta.len(), meta.modified().ok());
+                        if prev_stat.as_ref() == Some(&cur_stat) {
+                            return Some((cur_stat, None));
+                        }
+                        let (after_offset, line_base, min_ts) = match baseline_c.as_ref() {
+                            Some(b) if b.path == path && meta.len() >= b.len => {
+                                // Scan strictly newly appended bytes after the pre-submit baseline.
+                                (b.len, b.line_count, None)
+                            }
+                            _ => {
+                                // Brand-new or rotated file: enforce post-submit timestamp fence.
+                                (
+                                    0,
+                                    0,
+                                    Some(submitted_at_ms.saturating_sub(TRANSCRIPT_TS_SKEW_MS)),
+                                )
+                            }
                         };
-                        if tracker.confirm_and_emit(&ws, &input).await.is_none() {
+                        let found = find_user_message_in_transcript_json_after(
+                            &harness_c,
+                            &path,
+                            &text_c,
+                            min_ts,
+                            after_offset,
+                            line_base,
+                        );
+                        Some((cur_stat, found))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+
+                    if let Some((cur_stat, found)) = probe_outcome {
+                        last_stat = Some(cur_stat);
+                        if let Some(pos) = found {
+                            found_pos = Some(pos);
+                        }
+                    }
+                }
+
+                let now = tokio::time::Instant::now();
+                if let Some(pos) = found_pos {
+                    let input = DeliveryConfirmationInput {
+                        harness: &harness,
+                        session_id: &session_id,
+                        agent_id: agent_id.as_deref(),
+                        client_message_id: client_message_id.as_deref(),
+                        provider: None,
+                        proxy_routed,
+                        headed,
+                        proxy_input_seen: None,
+                        transcript_seen: Some(pos.clone()),
+                    };
+                    if let Some(decision) =
+                        harness_order_provider(&harness).resolve_order_key(&input)
+                    {
+                        let _ = tracker
+                            .emit_confirmed_with_trace(&ws, &input, decision, None)
+                            .await;
+                        return;
+                    }
+                    if proxy_routed && !headed {
+                        // Without a stable client_message_id, mark_confirmed_once cannot dedupe
+                        // a delayed transcript fallback against proxy input_seen. Keep proxy-only
+                        // confirmation for unkeyed headless proxy dispatches.
+                        if !client_message_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
                             tracing::debug!(
                                 target: "nexus::delivery",
+                                event = "delivery.transcript.fallback_skipped_unkeyed",
                                 session_id = %session_id,
                                 harness = %harness,
-                                "transcript watch probe skipped by unified confirmation policy"
+                                "headless proxy-routed dispatch lacks client_message_id; keeping proxy-only confirmation"
                             );
+                            return;
                         }
+                        let fallback_at = match pending_fallback {
+                            Some((_, deadline)) => deadline,
+                            None => {
+                                let deadline = now + HEADLESS_PROXY_FALLBACK_DELAY;
+                                pending_fallback = Some((pos.clone(), deadline));
+                                deadline
+                            }
+                        };
+                        if now >= fallback_at {
+                            let decision = DeliveryConfirmation {
+                                confirmed_by: DeliveryConfirmationSource::Transcript,
+                                native_position: pos,
+                            };
+                            tracing::info!(
+                                target: "nexus::delivery",
+                                event = "delivery.transcript.fallback",
+                                session_id = %session_id,
+                                harness = %harness,
+                                client_message_id = client_message_id.as_deref().unwrap_or(""),
+                                "headless proxy-routed session missed proxy confirmation; confirming via transcript fallback"
+                            );
+                            let _ = tracker
+                                .emit_confirmed_with_trace(&ws, &input, decision, None)
+                                .await;
+                            return;
+                        }
+                    } else {
+                        tracing::debug!(
+                            target: "nexus::delivery",
+                            session_id = %session_id,
+                            harness = %harness,
+                            "transcript watch probe skipped by unified confirmation policy"
+                        );
                         return;
                     }
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if pending_fallback.is_none() && now >= watch_deadline {
                     return;
                 }
                 tokio::time::sleep(TRANSCRIPT_WATCH_POLL).await;
