@@ -65,6 +65,49 @@ async fn managed_admin_agent_mcp_grant_requires_proof_and_attributes_agent() {
     let state_dir = nexus_home.join("mcp-hub");
     std::fs::create_dir_all(&state_dir).unwrap();
 
+    // Register a mock enabled `mcp.hub` plugin so `plugin.mcp.grants` resolves it in `nexus_home`.
+    let install_dir = nexus_home.join("plugins").join("mcp-hub");
+    let bin_dir = install_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let bin_path = bin_dir.join("nexus-mcp-hub");
+    std::fs::write(&bin_path, b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let digest = nexus::operator_provenance::compute_file_sha256(&bin_path).expect("sha256");
+    let registry = json!({
+        "schemaVersion": 1,
+        "plugins": {
+            "mcp-hub": {
+                "id": "mcp-hub",
+                "state": "enabled",
+                "installDir": install_dir.display().to_string(),
+                "stateDir": "mcp-hub",
+                "installedAt": 1,
+                "updatedAt": 1,
+                "manifest": {
+                    "schemaVersion": 2,
+                    "id": "mcp-hub",
+                    "package": "@egregore/nexus-mcp-hub",
+                    "version": "0.3.0",
+                    "binary": "bin/nexus-mcp-hub",
+                    "stateDir": "mcp-hub",
+                    "capabilities": ["mcp.hub"],
+                    "files": {
+                        "bin/nexus-mcp-hub": digest
+                    }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        nexus_home.join("plugins").join("registry.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let state = AppState::wire(store, &Config::default())
