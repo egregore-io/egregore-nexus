@@ -1883,7 +1883,7 @@ async fn route_restart(
         };
         if command_id.is_empty() {
             return Err(RpcError {
-                code: codes::INVALID_PARAMS,
+                code: nexus_contracts::codes::INVALID_PARAMS,
                 message: "detached restart requires a durable command id".into(),
                 data: None,
             });
