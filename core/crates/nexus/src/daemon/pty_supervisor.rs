@@ -4281,6 +4281,10 @@ impl ClaudeNativeHarness {
         // held (still delivering in the background), or deferred unwritten and retried; never
         // left for the command worker to settle uncertain.
         let (report_by, prewrite) = operator_deadlines(started);
+        #[cfg(test)]
+        if operator {
+            self.completion.record_test_operator_report_by(report_by);
+        }
         let prewrite = operator.then_some(prewrite);
         let source_wait = prewrite.map_or(CLAUDE_RAW_PROMPT_READY_TIMEOUT, |limit| {
             CLAUDE_RAW_PROMPT_READY_TIMEOUT.min(limit.saturating_duration_since(Instant::now()))
