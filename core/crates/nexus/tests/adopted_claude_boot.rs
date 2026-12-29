@@ -247,7 +247,7 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
     //    `attach_claude_model_reporting` -> `resolve_model_source` -> `notify_model_state`.
     tokio::time::timeout(Duration::from_secs(5), state.wait_for_runtime_identity_ready())
         .await
-        .expect("wait_for_runtime_identity_ready timed out (T-1161 boot deadlock!)")
+        .expect("wait_for_runtime_identity_ready timed out (boot deadlock)")
         .unwrap();
 
     // 4. Concurrently exercise `active_turn_sessions()`, real `daemon-ipc.sock` `whoami`,

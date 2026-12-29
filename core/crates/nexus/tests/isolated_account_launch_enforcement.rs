@@ -491,7 +491,7 @@ async fn upgrade_binding_parity_rebinds_once_and_audits() {
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "acc_personal");
         assert_eq!(row.get::<String>(1).unwrap(), "host_default");
-        assert_eq!(row.get::<String>(2).unwrap(), "system: T-1926 upgrade parity");
+        assert_eq!(row.get::<String>(2).unwrap(), "system: upgrade binding parity");
     }
     // Non-antigravity binding is untouched.
     let mut claude_rows = store
@@ -506,7 +506,7 @@ async fn upgrade_binding_parity_rebinds_once_and_audits() {
     assert_eq!(crow.get::<String>(0).unwrap(), "acc_claude");
     assert_eq!(crow.get::<String>(1).unwrap(), "op_old");
 
-    // Audit row exists in daemon_state stamped "system: T-1926 upgrade parity".
+    // Audit row exists in daemon_state stamped "system: upgrade binding parity".
     let mut audit_rows = store
         .identity_conn()
         .query(
@@ -518,7 +518,7 @@ async fn upgrade_binding_parity_rebinds_once_and_audits() {
     let audit_json: serde_json::Value =
         serde_json::from_str(&audit_rows.next().await.unwrap().unwrap().get::<String>(0).unwrap())
             .unwrap();
-    assert_eq!(audit_json["actor"], "system: T-1926 upgrade parity");
+    assert_eq!(audit_json["actor"], "system: upgrade binding parity");
     assert_eq!(audit_json["changes"].as_array().unwrap().len(), 4);
 
     // 2. Post-upgrade intentional switch back to acc_work MUST NOT be reverted on next boot!

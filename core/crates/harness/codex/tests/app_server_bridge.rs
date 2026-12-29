@@ -3340,7 +3340,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
                 .filter(|event| event["method"].as_str() == Some("thread/unarchive"))
                 .count();
             if row.0 == "notified" && unarchive_now > unarchive_before {
-                assert_eq!(row.1, 0, "T-1249: deferred archive retry must not inflate attempt_count");
+                assert_eq!(row.1, 0, "deferred archive retry must not inflate attempt_count");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -6354,7 +6354,7 @@ async fn unarchive_not_archived_error_settles_obligation_and_resumes_peer() {
             },
         )
         .await
-        .expect("T-1285: not-archived error with live rollout must settle obligation and resume Bravo");
+        .expect("not-archived error with live rollout must settle obligation and resume Bravo");
 
     assert!(
         !bridge2.has_pending_archive_restoration(

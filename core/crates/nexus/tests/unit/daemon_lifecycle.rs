@@ -273,8 +273,8 @@ fn launchd_plist_pins_and_xml_escapes_the_service_path() {
 #[test]
 fn windows_task_xml_escapes_special_characters_and_omits_shell_wrappers() {
     let xml = windows_task_xml(
-        Path::new(r"C:\Users\A&B\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe"),
-        Path::new(r"C:\Users\A&B\.nexus"),
+        Path::new(r"C:\Users\operator\A&B\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe"),
+        Path::new(r"C:\Users\operator\A&B\.nexus"),
         Some(r"DOM\A&B"),
     );
 

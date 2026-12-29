@@ -4918,7 +4918,7 @@ async fn headed_claude_compact_succeeds_after_reused_prompt_id_stop() {
     rig.harness
         .compact()
         .await
-        .expect("T-1255: headed Claude compact must succeed after reused-prompt_id queued turn finishes");
+        .expect("headed Claude compact must succeed after reused-prompt_id queued turn finishes");
     assert_eq!(
         rig.fake.snapshot(|s| s.submitted_log.clone()),
         vec!["/compact".to_string()]

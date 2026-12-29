@@ -859,7 +859,7 @@ pub async fn reconcile_upgrade_binding_parity(
     target_antigravity_default_account_id: Option<&str>,
 ) -> Result<(), NexusError> {
     const MARKER_KEY: &str = "t1926.upgrade_binding_parity.v1";
-    const AUDIT_ACTOR: &str = "system: T-1926 upgrade parity";
+    const AUDIT_ACTOR: &str = "system: upgrade binding parity";
 
     let conn = store.identity_conn();
     let mut done_rows = conn
