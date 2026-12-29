@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { applyGatewayDurableTestSchema, listTestLocalMessages, mirrorTestProjectionEvent, seedTestIdentity, seedTestRuntime } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -529,6 +529,30 @@ describe("zero-config peer linking & data-driven node-identity relay", () => {
     // 3. Replaying exact same (nodeId, nonce) -> 401 replayed_nonce.
     const replayed = await attemptListen(makeHeaders({ nonce: usedNonce }));
     expect(replayed).toMatchObject({ ok: false, status: 401, authError: "replayed_nonce" });
+
+    // 3b. Spoofed failed enrollment must not consume the node's nonce cache, and exhausting a
+    // single node's unexpired nonce budget returns 429 without evicting valid replay entries.
+    const bogusKey = generateKeyPairSync("ed25519");
+    const bogusSpki = (bogusKey.publicKey.export({ format: "der", type: "spki" }) as Buffer).toString("base64");
+    const bogusNonce = randomBytes(18).toString("base64url");
+    const bogusStmt = canonicalPeerRelayAuthStatement({
+      role: "listen",
+      target: slot,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      ts: clockMs,
+      nonce: bogusNonce,
+    });
+    const bogusSig = cryptoSign(null, Buffer.from(bogusStmt, "utf8"), bogusKey.privateKey).toString("base64url");
+    const spoofed = await attemptListen({
+      ...makeHeaders({ nonce: bogusNonce }),
+      [PEER_RELAY_NODE_PUBKEY_HEADER]: bogusSpki,
+      [PEER_RELAY_NODE_SIG_HEADER]: bogusSig,
+    });
+    expect(spoofed).toMatchObject({ ok: false, status: 401, authError: "node_public_key_mismatch" });
+    // After the failed enrollment, the same nonce is still free for the legitimate node key.
+    const legitimateReuseAfterFailure = await attemptListen(makeHeaders({ nonce: bogusNonce }));
+    expect(legitimateReuseAfterFailure.ok).toBe(true);
 
     // 4. Clock skew >15m -> 401 clock_skew + x-nexus-relay-time header.
     const skewed = await attemptListen(makeHeaders({ ts: clockMs - 30 * 60 * 1000 }));

@@ -254,6 +254,9 @@ export function emptyPeerRelayStats(enabled = false): PeerRelayStats {
   };
 }
 
+const MAX_SEEN_NONCES_PER_NODE = 256;
+const MAX_NONCE_TRACKED_NODES = 4_096;
+
 export class PeerRelay {
   readonly enabled: boolean;
   readonly requireToken: boolean;
@@ -278,7 +281,7 @@ export class PeerRelay {
   private readonly revokedMemberIds = new Set<string>();
   private readonly revokingMembers = new Map<string, number>();
   private readonly memberRevocationGen = new Map<string, number>();
-  private readonly seenNodeNonces = new Map<string, number>();
+  private readonly seenNodeNonces = new Map<string, Map<string, number>>();
   private totalPendingBufferedBytes = 0;
   private readonly stats: PeerRelayStats;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -607,8 +610,8 @@ export class PeerRelay {
     }
 
     this.pruneSeenNodeNonces(now);
-    const nonceKey = `${nodeId}:${nonce}`;
-    if (this.seenNodeNonces.has(nonceKey)) {
+    const reserved = this.reserveNodeNonce(nodeId, nonce, now + PEER_RELAY_NODE_AUTH_MAX_SKEW_MS);
+    if (reserved === "replayed") {
       return {
         ok: false,
         status: 401,
@@ -616,7 +619,14 @@ export class PeerRelay {
         headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "replayed_nonce" },
       };
     }
-    this.seenNodeNonces.set(nonceKey, now + PEER_RELAY_NODE_AUTH_MAX_SKEW_MS);
+    if (reserved === "limit") {
+      return {
+        ok: false,
+        status: 429,
+        text: "Too Many Requests",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "nonce_limit_exceeded" },
+      };
+    }
 
     let enrolled: Awaited<ReturnType<typeof verifyAndEnrollPeerRelayNode>>;
     try {
@@ -631,9 +641,11 @@ export class PeerRelay {
         ...(prevSig ? { previousKeySignatureB64: prevSig } : {}),
       });
     } catch {
+      this.releaseNodeNonce(nodeId, nonce);
       return { ok: false, status: 503, text: "Service Unavailable" };
     }
     if (!enrolled.ok) {
+      this.releaseNodeNonce(nodeId, nonce);
       return {
         ok: false,
         status: enrolled.status,
@@ -642,6 +654,7 @@ export class PeerRelay {
       };
     }
     if (this.isMemberRevoked(enrolled.member.memberId)) {
+      this.releaseNodeNonce(nodeId, nonce);
       return {
         ok: false,
         status: 403,
@@ -652,17 +665,48 @@ export class PeerRelay {
     return { ok: true, member: enrolled.member };
   }
 
-  private pruneSeenNodeNonces(now: number): void {
-    const MAX_SEEN_NONCES = 16_384;
-    for (const [key, expiresAt] of this.seenNodeNonces) {
-      if (expiresAt <= now) {
-        this.seenNodeNonces.delete(key);
+  private reserveNodeNonce(
+    nodeId: string,
+    nonce: string,
+    expiresAt: number,
+  ): "ok" | "replayed" | "limit" {
+    let nodeMap = this.seenNodeNonces.get(nodeId);
+    if (!nodeMap) {
+      if (this.seenNodeNonces.size >= MAX_NONCE_TRACKED_NODES) {
+        return "limit";
       }
+      nodeMap = new Map<string, number>();
+      this.seenNodeNonces.set(nodeId, nodeMap);
     }
-    while (this.seenNodeNonces.size >= MAX_SEEN_NONCES) {
-      const oldest = this.seenNodeNonces.keys().next().value;
-      if (oldest === undefined) break;
-      this.seenNodeNonces.delete(oldest);
+    if (nodeMap.has(nonce)) {
+      return "replayed";
+    }
+    if (nodeMap.size >= MAX_SEEN_NONCES_PER_NODE) {
+      return "limit";
+    }
+    nodeMap.set(nonce, expiresAt);
+    return "ok";
+  }
+
+  private releaseNodeNonce(nodeId: string, nonce: string): void {
+    const nodeMap = this.seenNodeNonces.get(nodeId);
+    if (!nodeMap) return;
+    nodeMap.delete(nonce);
+    if (nodeMap.size === 0) {
+      this.seenNodeNonces.delete(nodeId);
+    }
+  }
+
+  private pruneSeenNodeNonces(now: number): void {
+    for (const [nodeId, nodeMap] of this.seenNodeNonces) {
+      for (const [nonce, expiresAt] of nodeMap) {
+        if (expiresAt <= now) {
+          nodeMap.delete(nonce);
+        }
+      }
+      if (nodeMap.size === 0) {
+        this.seenNodeNonces.delete(nodeId);
+      }
     }
   }
 
