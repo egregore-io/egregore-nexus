@@ -247,12 +247,9 @@ fn core_binding_has_direct_isolation(row: &nexus_store::repos::AccountBindingRow
     };
     match row.harness.as_str() {
         "claude" => {
-            has_non_empty(&["ANTHROPIC_API_KEY"])
-                || has_existing_dir(&["CLAUDE_CONFIG_DIR"])
+            has_non_empty(&["ANTHROPIC_API_KEY"]) || has_existing_dir(&["CLAUDE_CONFIG_DIR"])
         }
-        "codex" => {
-            has_non_empty(&["OPENAI_API_KEY"]) || has_existing_dir(&["CODEX_HOME"])
-        }
+        "codex" => has_non_empty(&["OPENAI_API_KEY"]) || has_existing_dir(&["CODEX_HOME"]),
         "antigravity" => has_existing_dir(&["HOME"]),
         "opencode" => has_existing_dir(&["XDG_DATA_HOME", "XDG_CONFIG_HOME"]),
         "hermes" => has_existing_dir(&["HERMES_HOME"]),
@@ -452,7 +449,10 @@ pub async fn resolve_launch_account_with_runtime(
 ///    `envSet` / `envUnset` without ever overriding `HOME`.
 /// 2. When NO plugin provides `session.credentials` (zero-plugin stock Nexus), falls through to
 ///    the existing legacy `resolve_launch_account_binding` with identical behavior.
-fn accounts_provider_binding_tables(nexus_home: &Path, rt: &crate::daemon::plugin_runtime::PluginRuntime) -> Vec<String> {
+fn accounts_provider_binding_tables(
+    nexus_home: &Path,
+    rt: &crate::daemon::plugin_runtime::PluginRuntime,
+) -> Vec<String> {
     let mut tables = Vec::new();
     let mut seen = BTreeSet::new();
     let mut plugin_ids: Vec<String> = rt
@@ -608,7 +608,14 @@ pub async fn resolve_launch_account_with_proxy_context(
         {
             if failed_session_credentials_plugins_are_accounts_only(nexus_home, rt) {
                 let has_attached = canonical_harness_name(harness).is_ok()
-                    && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                    && agent_has_attached_account_binding(
+                        store,
+                        nexus_home,
+                        rt,
+                        agent_id,
+                        eff_harness,
+                    )
+                    .await;
                 if !has_attached {
                     let notice_key = format!("session.credentials:degraded:{}", fence_err.message);
                     if rt.record_degraded_passthrough_notice_once(&notice_key) {
@@ -626,7 +633,8 @@ pub async fn resolve_launch_account_with_proxy_context(
             }
             return Err(NexusError::Invalid(fence_err.message));
         }
-        if rt.has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials) {
+        if rt.has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials)
+        {
             let proxy_slot = agent_proxy_choice_in_store(store, agent_id).await;
             let decision = resolve_launch_proxy_decision_for_agent_slot(
                 eff_harness,
@@ -684,7 +692,14 @@ pub async fn resolve_launch_account_with_proxy_context(
                 }
                 Err(err) if err.message.contains("no account bound or adopted") => {
                     let has_attached = canonical_harness_name(harness).is_ok()
-                        && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                        && agent_has_attached_account_binding(
+                            store,
+                            nexus_home,
+                            rt,
+                            agent_id,
+                            eff_harness,
+                        )
+                        .await;
                     if !has_attached {
                         if rt.record_degraded_passthrough_notice_once(
                             "session.credentials:passthrough_unattached",
@@ -711,7 +726,14 @@ pub async fn resolve_launch_account_with_proxy_context(
                 && creds.env_set.is_empty()
             {
                 let has_attached = canonical_harness_name(harness).is_ok()
-                    && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                    && agent_has_attached_account_binding(
+                        store,
+                        nexus_home,
+                        rt,
+                        agent_id,
+                        eff_harness,
+                    )
+                    .await;
                 if !has_attached {
                     if rt.record_degraded_passthrough_notice_once(
                         "session.credentials:passthrough_unattached",
@@ -811,9 +833,8 @@ pub async fn resolve_launch_account_with_proxy_context(
                     && binding_row
                         .as_ref()
                         .is_some_and(|row| row.profile_mode == AccountProfileMode::Isolated));
-            let proxy_swapped =
-                decision.proxy_routing_enabled
-                    && matches!(eff_harness, "claude" | "codex" | "antigravity");
+            let proxy_swapped = decision.proxy_routing_enabled
+                && matches!(eff_harness, "claude" | "codex" | "antigravity");
             if proxy_swapped && (eff_harness != "antigravity" || !has_home_override) {
                 // Under active proxy credential-swap (Claude/Codex placeholder tokens or shared-
                 // install `agy` vault swap), the harness CLI sees placeholder/swapped credentials
@@ -1245,9 +1266,8 @@ pub async fn verify_harness_account_prelaunch(
         _ => return Ok(()),
     };
 
-    let unknown = || {
-        format!("{canonical} status probe could not confirm {expected}: sign in as {expected}")
-    };
+    let unknown =
+        || format!("{canonical} status probe could not confirm {expected}: sign in as {expected}");
     let mut cmd = Command::new(program);
     cmd.args(status_args)
         .stdin(Stdio::null())
@@ -1297,7 +1317,10 @@ pub async fn verify_harness_account_prelaunch(
         String::from_utf8_lossy(&out),
         String::from_utf8_lossy(&err)
     );
-    if combined.to_ascii_lowercase().contains(&expected.to_ascii_lowercase()) {
+    if combined
+        .to_ascii_lowercase()
+        .contains(&expected.to_ascii_lowercase())
+    {
         return Ok(());
     }
     // Without the proxy the accounts plugin hands the login of this very account over by the
@@ -1336,21 +1359,34 @@ mod prelaunch_sign_in_tests {
             Vec::new()
         };
         let program = program.to_str().unwrap();
-        verify_harness_account_prelaunch("claude", program, None, &env, &[], Some("sender@example.com"))
-            .await
+        verify_harness_account_prelaunch(
+            "claude",
+            program,
+            None,
+            &env,
+            &[],
+            Some("sender@example.com"),
+        )
+        .await
     }
 
     #[tokio::test]
     async fn a_login_handed_over_counts_although_claude_names_nobody() {
         assert_eq!(check(r#"{"loggedIn": true}"#, true).await, Ok(()));
         assert!(check(r#"{"loggedIn": false}"#, true).await.is_err());
-        assert!(check(r#"{"loggedIn": true, "email": "peer@example.com"}"#, true).await.is_err());
+        assert!(
+            check(r#"{"loggedIn": true, "email": "peer@example.com"}"#, true)
+                .await
+                .is_err()
+        );
         assert!(check(r#"{"loggedIn": true}"#, false).await.is_err());
     }
 }
 
 fn extract_email_token(text: &str) -> Option<String> {
-    for raw in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')) {
+    for raw in text.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')
+    }) {
         let token = raw.trim_matches(|c: char| matches!(c, '.' | ':'));
         let Some((user, domain)) = token.split_once('@') else {
             continue;
@@ -1494,7 +1530,11 @@ pub async fn find_unlinked_agents(
         if !row.is_agent() {
             continue;
         }
-        let Some(agent_id) = row.agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let Some(agent_id) = row
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         else {
             continue;
         };
@@ -1573,6 +1613,60 @@ pub async fn find_unlinked_agents(
     Ok(out)
 }
 
+/// Read-only identity-DB variant of [`find_unlinked_agents`] used by offline `status`/`doctor`
+/// checks. Reads only `account_bindings` and `agents` from `nexus.db` and never opens
+/// `transport.db` or touches `sessions`.
+pub async fn find_unlinked_agents_from_identity(
+    store: &Store,
+    nexus_home: &Path,
+) -> Result<Vec<UnlinkedAgent>, NexusError> {
+    if !has_enabled_accounts_provider(nexus_home) {
+        return Ok(Vec::new());
+    }
+    let bindings = AccountBindings::new(store).list(None).await?;
+    let bound: BTreeSet<(String, String)> = bindings
+        .into_iter()
+        .map(|row| (row.agent_id, row.harness))
+        .collect();
+    let agents = Agents::new(store).list(None, false).await?;
+    let mut out = Vec::new();
+    for agent in agents {
+        if agent.disabled_at.is_some() {
+            continue;
+        }
+        let Some(raw_harness) = agent.default_harness.as_deref() else {
+            continue;
+        };
+        let Ok(canonical_harness) = canonical_harness_name(raw_harness) else {
+            continue;
+        };
+        let harness = canonical_harness.to_string();
+        if bound.contains(&(agent.agent_id.clone(), harness.clone())) {
+            continue;
+        }
+        let name = agent
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| agent.agent_id.clone());
+        out.push(UnlinkedAgent {
+            agent_id: agent.agent_id,
+            name,
+            harness,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+            .then_with(|| a.harness.cmp(&b.harness))
+    });
+    Ok(out)
+}
+
 fn provider_rpc_spec(nexus_home: &Path) -> Option<(String, PathBuf, Vec<String>)> {
     let rec = enabled_accounts_provider(nexus_home)?;
     let bin = Path::new(&rec.install_dir).join(&rec.manifest.binary);
@@ -1619,12 +1713,15 @@ async fn call_accounts_provider_rpc(
             cmd.env("NEXUS_ACCOUNTS_CLAUDE_BIN", claude_bin);
         }
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn accounts provider {}: {e}", binary.display()))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn accounts provider {}: {e}",
+            binary.display()
+        )
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
-        let payload = serde_json::to_vec(req)
-            .map_err(|e| format!("serialize provider RPC request: {e}"))?;
+        let payload =
+            serde_json::to_vec(req).map_err(|e| format!("serialize provider RPC request: {e}"))?;
         if let Err(err) = stdin.write_all(&payload).await {
             tracing::debug!(error = %err, "failed writing accounts provider RPC stdin");
         }
@@ -1744,7 +1841,10 @@ pub async fn resolve_default_provider_account_for_harness(
     canonical_harness: &str,
 ) -> Result<Option<String>, String> {
     let options = list_active_provider_accounts_for_harness(nexus_home, canonical_harness).await?;
-    Ok(options.into_iter().find(|opt| opt.is_default).map(|opt| opt.id))
+    Ok(options
+        .into_iter()
+        .find(|opt| opt.is_default)
+        .map(|opt| opt.id))
 }
 
 /// Run the one-time T-1926 upgrade binding-parity migration by resolving the host-default
@@ -1929,7 +2029,10 @@ pub async fn try_autolink_single_account(
         return Ok(None);
     };
     if let Some(store) = store {
-        if let Ok(Some(_)) = AccountBindings::new(store).get_one(agent_id, canonical).await {
+        if let Ok(Some(_)) = AccountBindings::new(store)
+            .get_one(agent_id, canonical)
+            .await
+        {
             return Ok(None);
         }
     }
@@ -1941,8 +2044,7 @@ pub async fn try_autolink_single_account(
     // Fail closed if operator-signed attachment via the `identities` plugin fails; never bypass
     // `identities` authorization or falsely report that the agent was linked.
     attach_account_via_identities(nexus_home, agent_id, &sole.id).await?;
-    let fallback_proj =
-        resolve_provider_launch_projection(nexus_home, &sole.id, canonical).await?;
+    let fallback_proj = resolve_provider_launch_projection(nexus_home, &sole.id, canonical).await?;
     Ok(Some((sole, fallback_proj)))
 }
 
@@ -2068,7 +2170,8 @@ mod catalog_probe_context_tests {
             .await
             .expect_err("unknown non-host account must fail closed");
         assert!(
-            err.to_string().contains("refusing to probe host environment"),
+            err.to_string()
+                .contains("refusing to probe host environment"),
             "unexpected error: {err}"
         );
     }
@@ -2108,7 +2211,10 @@ mod catalog_probe_context_tests {
             .await
             .expect("bound isolated claude account should resolve");
         assert_eq!(
-            ctx.env.iter().find(|(k, _)| k == "CLAUDE_CONFIG_DIR").map(|(_, v)| v.as_str()),
+            ctx.env
+                .iter()
+                .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+                .map(|(_, v)| v.as_str()),
             Some(profile_dir.to_string_lossy().as_ref())
         );
     }

@@ -644,6 +644,55 @@ impl<'a> Sessions<'a> {
         Ok(())
     }
 
+    /// Atomically insert a session row with its durable `agent_id` already bound in the same
+    /// `INSERT` statement, then append its `started` lifecycle event and signal watchers.
+    /// Guarantees concurrent lookups and task cancellation can never observe or strand an unbound
+    /// (`agent_id IS NULL`) row.
+    pub async fn create_bound_agent_session(
+        &self,
+        s: NewSession,
+        agent_id: &str,
+    ) -> Result<SessionId, NexusError> {
+        let ts = now();
+        let session_id = s.session_id.clone();
+        let kind = canonical_kind(&s.kind)?;
+        let is_agent = is_agent_kind(&kind)?;
+        self.store
+            .conn
+            .execute(
+                "INSERT INTO sessions (session_id, name, agent, kind, role, tier, \
+                 harness_session_id, client_key, cwd, project, presence, paused, created_at, \
+                 transport, metadata_json, agent_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'online', 0, ?11, ?12, NULL, ?13)",
+                params![
+                    s.session_id.0.clone(),
+                    s.name.clone(),
+                    s.agent,
+                    kind,
+                    s.role,
+                    s.tier,
+                    s.harness_session_id,
+                    s.client_key.as_deref().map(crate::client_key::to_stored),
+                    s.cwd,
+                    s.project,
+                    ts,
+                    s.transport,
+                    agent_id,
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        self.store.events().runtime_activated().signal();
+        if is_agent {
+            if let Some(name) = s.name.as_deref() {
+                self.append_lifecycle(name, &session_id, "started", None, ts)
+                    .await?;
+            }
+        }
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(session_id)
+    }
+
     async fn insert(
         &self,
         s: NewSession,
@@ -733,7 +782,8 @@ impl<'a> Sessions<'a> {
         } else {
             crate::client_key::hash(stored)
         };
-        self.query_one("WHERE client_key = ?1", params![stored]).await
+        self.query_one("WHERE client_key = ?1", params![stored])
+            .await
     }
 
     /// Find a session by its unique `name`, scoped to the project.
@@ -1750,7 +1800,8 @@ impl<'a> Sessions<'a> {
         &self,
         name: &str,
     ) -> Result<Option<SessionRow>, NexusError> {
-        self.find_unique_by_name_where("WHERE name = ?1", name).await
+        self.find_unique_by_name_where("WHERE name = ?1", name)
+            .await
     }
 
     /// Exact-first [`Self::find_unique_by_name_any_project`] with case-insensitive fallback,

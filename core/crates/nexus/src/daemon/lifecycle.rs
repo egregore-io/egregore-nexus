@@ -334,13 +334,17 @@ pub fn preflight_configured_db_url(config: &Config) -> Result<(), LifecycleError
     Ok(())
 }
 
-/// Open the daemon's exclusive embedded libSQL file.
+/// Open the daemon's exclusive embedded libSQL store after the caller has acquired the
+/// `NEXUS_HOME` singleton lock (`DaemonSingleton`).
 ///
 /// Legacy `db_url`/auth settings remain parseable for pre-v0.1 config compatibility but are not
 /// consulted here. CLI, MCP, and gateway producers reach this owner through daemon IPC instead of
 /// opening a shared sqld/Hrana endpoint.
-pub async fn open_daemon_owned_store(config: &Config) -> Result<Store, nexus_common::NexusError> {
-    let stores = DaemonStore::open(&config.daemon_store_path()).await?;
+pub async fn open_daemon_owned_store_with_lock(
+    config: &Config,
+    _singleton: &crate::daemon::process_guard::DaemonSingleton,
+) -> Result<Store, nexus_common::NexusError> {
+    let stores = DaemonStore::open_for_daemon_boot(&config.daemon_store_path()).await?;
     Ok(stores.compatibility_store())
 }
 
@@ -653,7 +657,9 @@ async fn install_service_inner(
                     .arg(&paths.home)
                     .output()
                     .await
-                    .map_err(|e| LifecycleError::Command(format!("MCP hub plugin install failed: {e}")))?;
+                    .map_err(|e| {
+                        LifecycleError::Command(format!("MCP hub plugin install failed: {e}"))
+                    })?;
                 if !out.status.success() {
                     return Err(LifecycleError::Command(format!(
                         "MCP hub plugin install failed: {}",
@@ -728,7 +734,9 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
             let out = std::process::Command::new(&hub_bin)
                 .arg("uninstall")
                 .output()
-                .map_err(|e| LifecycleError::Command(format!("MCP hub plugin uninstall failed: {e}")))?;
+                .map_err(|e| {
+                    LifecycleError::Command(format!("MCP hub plugin uninstall failed: {e}"))
+                })?;
             if !out.status.success() {
                 return Err(LifecycleError::Command(format!(
                     "MCP hub plugin uninstall failed: {}",
@@ -824,9 +832,10 @@ async fn pre_restart_check_unlinked_agents(nexus_home: &Path, daemon_running: bo
     if !crate::cli::plugin_registry::has_enabled_accounts_provider(nexus_home) {
         return;
     }
-    let unlinked = if daemon_running {
-        let (_, _, _, _, _, _, _, unlinked, _) = collect_store_status().await;
-        unlinked
+    let lock_held = crate::daemon::process_guard::DaemonSingleton::is_lock_held(nexus_home);
+    let unlinked = if daemon_running || lock_held {
+        let probe = collect_store_status().await;
+        probe.unlinked_agents
     } else {
         collect_offline_unlinked_agents(nexus_home).await
     };
@@ -869,12 +878,11 @@ async fn offer_link_unlinked_agents(
         let accounts = if let Some(cached) = cache.get(&agent.harness) {
             cached.clone()
         } else {
-            let fetched =
-                crate::daemon::account_launch::list_active_provider_accounts_for_harness(
-                    nexus_home,
-                    &agent.harness,
-                )
-                .await;
+            let fetched = crate::daemon::account_launch::list_active_provider_accounts_for_harness(
+                nexus_home,
+                &agent.harness,
+            )
+            .await;
             cache.insert(agent.harness.clone(), fetched.clone());
             fetched
         };
@@ -993,18 +1001,23 @@ async fn collect_offline_unlinked_agents(
     if !crate::cli::plugin_registry::has_enabled_accounts_provider(nexus_home) {
         return Vec::new();
     }
+    if crate::daemon::process_guard::DaemonSingleton::is_lock_held(nexus_home) {
+        return Vec::new();
+    }
     let db_path = Config::load().daemon_store_path();
     if !Path::new(&db_path).is_file() {
         return Vec::new();
     }
-    let store = match DaemonStore::open(&db_path).await {
-        Ok(stores) => stores.compatibility_store(),
+    let store = match DaemonStore::open_identity_read_only(&db_path).await {
+        Ok(store) => store,
         Err(err) => {
-            tracing::debug!(error = %err, "offline unlinked-agent scan skipped: store unavailable");
+            tracing::debug!(error = %err, "offline unlinked-agent scan skipped: read-only store unavailable");
             return Vec::new();
         }
     };
-    match crate::daemon::account_launch::find_unlinked_agents(&store, nexus_home).await {
+    match crate::daemon::account_launch::find_unlinked_agents_from_identity(&store, nexus_home)
+        .await
+    {
         Ok(list) => list,
         Err(err) => {
             tracing::debug!(error = %err, "offline unlinked-agent scan failed");
@@ -1887,11 +1900,52 @@ pub struct DeadLetterStatus {
     pub oldest_age_hint: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreStatusOutcome {
+    Ok,
+    /// The daemon answered and refused the query (for example, agent scope lacking operator
+    /// authority). A refusal is NOT offline and must never open any store directly.
+    Refused,
+    /// The daemon IPC endpoint could not be reached.
+    Unreachable,
+}
+
+struct StoreStatusProbe {
+    outcome: StoreStatusOutcome,
+    node_id: Option<String>,
+    lane_depths: Vec<nexus_store::repos::CommandIntentDepth>,
+    wedged_intents: i64,
+    dead_letters: DeadLetterStatus,
+    transport_pairs: Vec<TransportPairStatus>,
+    startup_revive: Option<nexus_contracts::StartupReviveStatus>,
+    memory: Option<crate::daemon::memory::DaemonMemoryReport>,
+    unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
+    store_error: Option<String>,
+}
+
+impl StoreStatusProbe {
+    fn failed(outcome: StoreStatusOutcome, message: String) -> Self {
+        Self {
+            outcome,
+            node_id: None,
+            lane_depths: Vec::new(),
+            wedged_intents: 0,
+            dead_letters: DeadLetterStatus::default(),
+            transport_pairs: Vec::new(),
+            startup_revive: None,
+            memory: None,
+            unlinked_agents: Vec::new(),
+            store_error: Some(message),
+        }
+    }
+}
+
 async fn collect_status() -> DaemonStatus {
     let paths = DaemonPaths::resolve();
     let supervisor = select_control_supervisor(&paths, current_exe().unwrap_or_default());
     let pid = read_pid(&paths.pid_file).ok().flatten();
-    let running = pid.is_some_and(process_alive);
+    let lock_held = crate::daemon::process_guard::DaemonSingleton::is_lock_held(&paths.home);
+    let running = pid.is_some_and(process_alive) || lock_held;
     let gateway = gateway_status(&paths.gateway_file);
     let (gateway_storage, gateway_retention) = match &gateway {
         GatewayStatus::Live { url: Some(url), .. } => {
@@ -1899,20 +1953,27 @@ async fn collect_status() -> DaemonStatus {
         }
         _ => crate::gateway_lifecycle::read_offline_gateway_storage(&paths.home),
     };
-    let (
-        snapshot_node_id,
-        lane_depths,
-        wedged_intents,
-        dead_letters,
-        transport_pairs,
-        startup_revive,
-        memory,
-        mut unlinked_agents,
-        store_error,
-    ) = collect_store_status().await;
-    if !running && unlinked_agents.is_empty() {
+    let probe = collect_store_status().await;
+    let running = running
+        || matches!(
+            probe.outcome,
+            StoreStatusOutcome::Ok | StoreStatusOutcome::Refused
+        );
+    let mut unlinked_agents = probe.unlinked_agents;
+    if !running
+        && matches!(probe.outcome, StoreStatusOutcome::Unreachable)
+        && unlinked_agents.is_empty()
+    {
         unlinked_agents = collect_offline_unlinked_agents(&paths.home).await;
     }
+    let snapshot_node_id = probe.node_id;
+    let lane_depths = probe.lane_depths;
+    let wedged_intents = probe.wedged_intents;
+    let dead_letters = probe.dead_letters;
+    let transport_pairs = probe.transport_pairs;
+    let startup_revive = probe.startup_revive;
+    let memory = probe.memory;
+    let store_error = probe.store_error;
     let node_id = snapshot_node_id.or_else(|| nexus_common::derive_node_id().ok());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
@@ -1983,12 +2044,9 @@ async fn collect_failed_plugins(nexus_home: &Path, running: bool) -> Vec<FailedP
                     params: serde_json::json!({}),
                 },
             };
-            if let Ok(resp) = crate::daemon::daemon_ipc::call_daemon_ipc(
-                nexus_home,
-                req,
-                Duration::from_secs(3),
-            )
-            .await
+            if let Ok(resp) =
+                crate::daemon::daemon_ipc::call_daemon_ipc(nexus_home, req, Duration::from_secs(3))
+                    .await
             {
                 if let Some(entries) = resp
                     .result
@@ -2026,17 +2084,7 @@ async fn collect_failed_plugins(nexus_home: &Path, running: bool) -> Vec<FailedP
     by_id.into_values().collect()
 }
 
-async fn collect_store_status() -> (
-    Option<String>,
-    Vec<nexus_store::repos::CommandIntentDepth>,
-    i64,
-    DeadLetterStatus,
-    Vec<TransportPairStatus>,
-    Option<nexus_contracts::StartupReviveStatus>,
-    Option<crate::daemon::memory::DaemonMemoryReport>,
-    Vec<crate::daemon::account_launch::UnlinkedAgent>,
-    Option<String>,
-) {
+async fn collect_store_status() -> StoreStatusProbe {
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
         &nexus_home(),
         DaemonIpcRequest {
@@ -2071,52 +2119,29 @@ async fn collect_store_status() -> (
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            return (
-                None,
-                Vec::new(),
-                0,
-                DeadLetterStatus::default(),
-                Vec::new(),
-                None,
-                None,
-                Vec::new(),
-                Some(format!("daemon IPC unavailable: {error}")),
-            )
+            return StoreStatusProbe::failed(
+                StoreStatusOutcome::Unreachable,
+                format!("daemon IPC unavailable: {error}"),
+            );
         }
     };
     if let Some(error) = response.error {
-        return (
-            None,
-            Vec::new(),
-            0,
-            DeadLetterStatus::default(),
-            Vec::new(),
-            None,
-            None,
-            Vec::new(),
-            Some(error.message),
-        );
+        return StoreStatusProbe::failed(StoreStatusOutcome::Refused, error.message);
     }
     let snapshot: crate::daemon::daemon_ipc::DaemonStoreStatusSnapshot =
         match serde_json::from_value(response.result.unwrap_or(serde_json::Value::Null)) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                return (
-                    None,
-                    Vec::new(),
-                    0,
-                    DeadLetterStatus::default(),
-                    Vec::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                    Some(format!("invalid daemon status response: {error}")),
-                )
+                return StoreStatusProbe::failed(
+                    StoreStatusOutcome::Refused,
+                    format!("invalid daemon status response: {error}"),
+                );
             }
         };
-    (
-        snapshot.node_id,
-        snapshot
+    StoreStatusProbe {
+        outcome: StoreStatusOutcome::Ok,
+        node_id: snapshot.node_id,
+        lane_depths: snapshot
             .lane_depths
             .into_iter()
             .map(|depth| nexus_store::repos::CommandIntentDepth {
@@ -2125,14 +2150,14 @@ async fn collect_store_status() -> (
                 claimed: depth.claimed,
             })
             .collect(),
-        snapshot.wedged_intents,
-        DeadLetterStatus {
+        wedged_intents: snapshot.wedged_intents,
+        dead_letters: DeadLetterStatus {
             count: snapshot.dead_letter_count,
             oldest_age_hint: snapshot
                 .dead_letter_oldest_created_at
                 .and_then(dead_letter_age_hint),
         },
-        snapshot
+        transport_pairs: snapshot
             .transport_pairs
             .into_iter()
             .map(|pair| TransportPairStatus {
@@ -2142,11 +2167,11 @@ async fn collect_store_status() -> (
                 count: pair.count,
             })
             .collect(),
-        snapshot.startup_revive,
-        snapshot.memory,
-        snapshot.unlinked_agents,
-        None,
-    )
+        startup_revive: snapshot.startup_revive,
+        memory: snapshot.memory,
+        unlinked_agents: snapshot.unlinked_agents,
+        store_error: None,
+    }
 }
 
 fn print_status(status: &DaemonStatus) {

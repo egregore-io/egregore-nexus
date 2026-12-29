@@ -20,8 +20,8 @@ pub(super) async fn wait_for_daemon_ready_paths(
         if expected_pid.is_some_and(|expected| expected != pid) || !process_alive(pid) {
             return false;
         }
-        let (.., error) = collect_store_status().await;
-        error.is_none()
+        let probe = collect_store_status().await;
+        probe.store_error.is_none()
             && read_pid(&paths.pid_file).ok().flatten() == Some(pid)
             && process_alive(pid)
     })
