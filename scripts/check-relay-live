@@ -1,0 +1,1114 @@
+#!/usr/bin/env python3
+"""Verify live peer-relay linking, round-trip messaging, and link removal.
+
+Runs two ephemeral isolated Nexus homes inside separate Docker containers with
+distinct OS machine IDs so both nodes derive distinct node UUIDs while reaching
+the real relay over the network. Neither ~/.nexus nor port 4100 is ever touched.
+
+Never prints, logs, or persists raw invite codes, tokens, or relay fragments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+
+DEFAULT_RELAY_URL = "https://node.egregorelabs.io"
+DEFAULT_IMAGE = "ubuntu:24.04"
+DEFAULT_TIMEOUT = 60.0
+FORBIDDEN_PORT = 4100
+CONTAINER_GATEWAY_PORT = 4101
+SCRIPT_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass
+class StepResult:
+    step: str
+    status: str  # PASS | FAIL
+    detail: str = ""
+
+
+class Redactor:
+    """Tracks sensitive values that must never appear in stdout, stderr, or errors."""
+
+    def __init__(self) -> None:
+        self._secrets: list[str] = []
+
+    def add(self, value: str) -> None:
+        clean = value.strip()
+        if clean and clean not in self._secrets:
+            self._secrets.append(clean)
+
+    def scrub(self, text: str) -> str:
+        out = text
+        for secret in self._secrets:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        # Also redact any stray nxinvite_ codes or relay URL fragments.
+        out = _scrub_tokens(out)
+        return out
+
+
+def _scrub_tokens(text: str) -> str:
+    import re
+
+    out = re.sub(
+        r"\b(?:nxinv|nxinvite|nxlink|nxrelay|nxl|nx_pair|nx_dev|nx_br|nx_op)_[A-Za-z0-9_-]+",
+        "[REDACTED]",
+        text,
+    )
+    out = re.sub(
+        r"(relay\+wss?://[^/\s\"']+/[^\s\"'#]*)#[^\s\"']+",
+        r"\1#[REDACTED]",
+        out,
+    )
+    out = re.sub(
+        r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+",
+        r"\1[REDACTED]",
+        out,
+    )
+    out = re.sub(
+        r'(?i)("(?:token|tokenSecret|inviteCode|secret|accessToken|refreshToken)"\s*:\s*)"[^"]*"',
+        r'\1"[REDACTED]"',
+        out,
+    )
+    return out
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--relay-url",
+        default=DEFAULT_RELAY_URL,
+        help=f"Relay base URL to test (default: {DEFAULT_RELAY_URL}).",
+    )
+    parser.add_argument(
+        "--nexus-bin",
+        help="Path to the nexus binary to run inside both containers.",
+    )
+    parser.add_argument(
+        "--gateway-dir",
+        help="Path to the built gateway directory containing scripts/nexus-gateway.mjs.",
+    )
+    parser.add_argument(
+        "--runtime-dir",
+        help="Path to a staged Nexus runtime directory (bin/nexus, gateway/, optional node-runtime/).",
+    )
+    parser.add_argument(
+        "--node-bin",
+        help="Optional host node binary to bind-mount when the container image lacks node.",
+    )
+    parser.add_argument(
+        "--image",
+        default=DEFAULT_IMAGE,
+        help=f"Docker image used for isolated nodes (default: {DEFAULT_IMAGE}).",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        help=f"Timeout in seconds per readiness/delivery wait (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    parser.add_argument(
+        "--probe-only",
+        action="store_true",
+        help="Run only the fast HTTP/1.1 WebSocket auth-header probe against the relay.",
+    )
+    parser.add_argument(
+        "--require-mutual-remove",
+        action="store_true",
+        help="Fail if the remote peer still lists the link after the initiator removes it.",
+    )
+    parser.add_argument(
+        "--keep-tmp",
+        action="store_true",
+        help="Retain the temporary host working directory for inspection.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Print container command progress (always redacted).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline self-tests for URL validation, redaction, link parsing, and cleanup.",
+    )
+    return parser.parse_args(argv)
+
+
+def normalize_relay_url(raw: str) -> urllib.parse.SplitResult:
+    parsed = urllib.parse.urlsplit(raw.strip())
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise ValueError("relay URL must use http:// or https:// with a valid host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("relay URL must not contain credentials")
+    if parsed.fragment:
+        raise ValueError("relay URL must not contain a fragment")
+    if parsed.query:
+        raise ValueError("relay URL must not contain a query string")
+    port = parsed.port
+    if port == FORBIDDEN_PORT:
+        raise ValueError(f"relay URL must not use forbidden port {FORBIDDEN_PORT}")
+    return parsed
+
+
+def effective_port(parsed: urllib.parse.SplitResult) -> int:
+    if parsed.port is not None:
+        return parsed.port
+    if parsed.scheme in ("https", "wss", "relay+wss"):
+        return 443
+    return 80
+
+
+def validate_connected_relay_url(link_url: str, relay_url: str) -> None:
+    clean = link_url.strip()
+    if not clean:
+        raise AssertionError("connected link is missing its URL")
+    parsed_link = urllib.parse.urlsplit(clean)
+    parsed_relay = normalize_relay_url(relay_url)
+    expected_scheme = "relay+wss" if parsed_relay.scheme == "https" else "relay+ws"
+    expected_host = (parsed_relay.hostname or "").lower()
+    expected_port = effective_port(parsed_relay)
+    if parsed_link.scheme != expected_scheme:
+        raise AssertionError(
+            f"connected link scheme {parsed_link.scheme!r} != expected {expected_scheme!r}"
+        )
+    if (parsed_link.hostname or "").lower() != expected_host:
+        raise AssertionError(
+            f"connected link host {parsed_link.hostname!r} != expected {expected_host!r}"
+        )
+    if effective_port(parsed_link) != expected_port:
+        raise AssertionError(
+            f"connected link port {effective_port(parsed_link)} != expected {expected_port}"
+        )
+
+
+def probe_relay_auth_header(relay_url: str, timeout: float) -> str:
+    """Verify the relay rejects an unsigned node-v1 listen upgrade with invalid_node_auth.
+
+    A bare 401 without x-nexus-relay-auth-error indicates a misconfigured relay
+    that is rejecting all nodes instead of validating node-v1 credentials.
+    """
+    parsed = normalize_relay_url(relay_url)
+    host = parsed.hostname or ""
+    use_tls = parsed.scheme == "https"
+    port = parsed.port or (443 if use_tls else 80)
+    host_header = host if (use_tls and port == 443) or (not use_tls and port == 80) else f"{host}:{port}"
+    slot = secrets.token_hex(16)
+    ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+    path = parsed.path.rstrip("/") + "/api/v1/peer/relay"
+
+    request = (
+        f"GET {path} HTTP/1.1\r\n"
+        f"Host: {host_header}\r\n"
+        "Connection: Upgrade\r\n"
+        "Upgrade: websocket\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        f"Sec-WebSocket-Key: {ws_key}\r\n"
+        "x-nexus-relay-role: listen\r\n"
+        f"x-nexus-relay-slot: {slot}\r\n"
+        "x-nexus-relay-auth: node-v1\r\n"
+        "\r\n"
+    ).encode("ascii")
+
+    raw_sock = socket.create_connection((host, port), timeout=timeout)
+    try:
+        sock: socket.socket = (
+            ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host)
+            if use_tls
+            else raw_sock
+        )
+        with sock:
+            sock.settimeout(timeout)
+            sock.sendall(request)
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) < 16384:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+    except Exception:
+        raw_sock.close()
+        raise
+
+    head_bytes = data.split(b"\r\n\r\n", 1)[0]
+    lines = head_bytes.decode("latin-1", errors="replace").split("\r\n")
+    if not lines or not lines[0].startswith("HTTP/"):
+        raise AssertionError(f"unexpected relay response: {head_bytes!r}")
+
+    parts = lines[0].split()
+    status_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+
+    auth_error = headers.get("x-nexus-relay-auth-error", "")
+    if status_code != 401 or auth_error != "invalid_node_auth":
+        raise AssertionError(
+            f"expected HTTP 401 with x-nexus-relay-auth-error: invalid_node_auth, "
+            f"got HTTP {status_code} with x-nexus-relay-auth-error={auth_error!r}"
+        )
+    return f"HTTP {status_code} x-nexus-relay-auth-error={auth_error}"
+
+
+def resolve_paths(args: argparse.Namespace) -> tuple[Path, Optional[Path], Optional[Path]]:
+    runtime_dir: Optional[Path] = None
+    if args.runtime_dir:
+        runtime_dir = Path(args.runtime_dir).expanduser().resolve()
+        if not runtime_dir.is_dir():
+            raise FileNotFoundError(f"runtime directory not found: {runtime_dir}")
+
+    nexus_bin: Optional[Path] = None
+    if args.nexus_bin:
+        nexus_bin = Path(args.nexus_bin).expanduser().resolve()
+    elif runtime_dir is not None and (runtime_dir / "bin" / "nexus").is_file():
+        nexus_bin = (runtime_dir / "bin" / "nexus").resolve()
+    elif os.environ.get("NEXUS_BIN"):
+        nexus_bin = Path(os.environ["NEXUS_BIN"]).expanduser().resolve()
+    else:
+        for candidate in (
+            SCRIPT_REPO_ROOT / "core" / "target" / "release" / "nexus",
+            SCRIPT_REPO_ROOT / "core" / "target" / "debug" / "nexus",
+        ):
+            if candidate.is_file():
+                nexus_bin = candidate.resolve()
+                break
+        if nexus_bin is None:
+            found = shutil.which("nexus")
+            if found:
+                nexus_bin = Path(found).resolve()
+
+    if nexus_bin is None or not nexus_bin.is_file():
+        raise FileNotFoundError(
+            "could not locate nexus binary; pass --nexus-bin or --runtime-dir"
+        )
+
+    gateway_dir: Optional[Path] = None
+    if args.gateway_dir:
+        gateway_dir = Path(args.gateway_dir).expanduser().resolve()
+    elif runtime_dir is not None and (runtime_dir / "gateway").is_dir():
+        gateway_dir = (runtime_dir / "gateway").resolve()
+    else:
+        candidate_gw = SCRIPT_REPO_ROOT / "gateway"
+        if (candidate_gw / "scripts" / "nexus-gateway.mjs").is_file():
+            gateway_dir = candidate_gw.resolve()
+
+    if gateway_dir is not None and not (gateway_dir / "scripts" / "nexus-gateway.mjs").is_file():
+        raise FileNotFoundError(
+            f"gateway directory missing scripts/nexus-gateway.mjs: {gateway_dir}"
+        )
+
+    node_bin: Optional[Path] = None
+    if args.node_bin:
+        node_bin = Path(args.node_bin).expanduser().resolve()
+    elif runtime_dir is not None:
+        for rel in ("node-runtime/bin/node", "node-runtime/node"):
+            if (runtime_dir / rel).is_file():
+                node_bin = (runtime_dir / rel).resolve()
+                break
+    if node_bin is None:
+        found_node = shutil.which("node")
+        if found_node:
+            node_bin = Path(found_node).resolve()
+
+    if node_bin is not None and not node_bin.is_file():
+        raise FileNotFoundError(f"node binary not found: {node_bin}")
+
+    return nexus_bin, gateway_dir, node_bin
+
+
+def decode_invite_payload(invite_code: str) -> dict[str, Any]:
+    clean = invite_code.strip()
+    if not clean.startswith("nxinvite_"):
+        raise AssertionError("invite code does not start with nxinvite_")
+    encoded = clean[len("nxinvite_") :]
+    padding = "=" * ((4 - len(encoded) % 4) % 4)
+    raw = base64.urlsafe_b64decode(encoded + padding)
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise AssertionError("decoded invite payload is not a JSON object")
+    return payload
+
+
+def verify_relay_only_invite(invite_code: str, relay_url: str) -> dict[str, Any]:
+    payload = decode_invite_payload(invite_code)
+    url = str(payload.get("url", "")).strip()
+    validate_connected_relay_url(url, relay_url)
+    parsed_relay = normalize_relay_url(relay_url)
+    expected_scheme = "relay+wss" if parsed_relay.scheme == "https" else "relay+ws"
+    expected_host = (parsed_relay.hostname or "").lower()
+    parsed_invite_url = urllib.parse.urlsplit(url)
+    if not parsed_invite_url.fragment:
+        raise AssertionError("invite relay URL is missing relay slot fragment")
+    return {
+        "node": str(payload.get("node", "")),
+        "nodeId": str(payload.get("nodeId", "")),
+        "mode": str(payload.get("mode", "")),
+        "token": str(payload.get("token", "")),
+        "fragment": parsed_invite_url.fragment,
+        "host": expected_host,
+        "scheme": expected_scheme,
+    }
+
+
+class ContainerNode:
+    def __init__(
+        self,
+        label: str,
+        name: str,
+        host_dir: Path,
+        machine_id: str,
+        nexus_bin: Path,
+        gateway_dir: Optional[Path],
+        runtime_dir: Optional[Path],
+        node_bin: Optional[Path],
+        image: str,
+        redactor: Redactor,
+        verbose: bool,
+        run_id: str = "",
+    ) -> None:
+        self.label = label
+        self.name = name
+        self.run_id = run_id or name
+        self.host_dir = host_dir
+        self.machine_id = machine_id
+        self.nexus_bin = nexus_bin
+        self.gateway_dir = gateway_dir
+        self.runtime_dir = runtime_dir
+        self.node_bin = node_bin
+        self.image = image
+        self.redactor = redactor
+        self.verbose = verbose
+        self.started = False
+        self.container_id: Optional[str] = None
+        self.home_dir = host_dir / "home"
+        self.nexus_home_dir = host_dir / "nexus-home"
+        self.machine_id_file = host_dir / "machine-id"
+
+    def start_container(self) -> None:
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        self.nexus_home_dir.mkdir(parents=True, exist_ok=True)
+        self.machine_id_file.write_text(f"{self.machine_id}\n", encoding="utf-8")
+
+        cmd = [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            self.name,
+            "--label",
+            f"io.egregore.relay-check.run={self.run_id}",
+            "--label",
+            f"io.egregore.relay-check.role={self.label}",
+            "-e",
+            "HOME=/tmp/nrl-home",
+            "-e",
+            "NEXUS_HOME=/tmp/nrl-nexus",
+            "-e",
+            "NEXUS_NO_SETUP=1",
+            "-e",
+            f"NEXUS_GATEWAY_PORT={CONTAINER_GATEWAY_PORT}",
+            "-e",
+            "PATH=/opt/nexus/runtime/bin:/opt/nexus/bin:/opt/nexus/wrap:/usr/local/bin:/usr/bin:/bin",
+            "-v",
+            f"{self.nexus_bin}:/opt/nexus/bin/nexus:ro",
+            "-v",
+            f"{self.machine_id_file}:/etc/machine-id:ro",
+            "-v",
+            f"{self.machine_id_file}:/var/lib/dbus/machine-id:ro",
+        ]
+        if self.runtime_dir is not None:
+            cmd.extend(["-v", f"{self.runtime_dir}:/opt/nexus/runtime:ro"])
+            cmd.extend(["-e", "NEXUS_RUNTIME_DIR=/opt/nexus/runtime"])
+        if self.gateway_dir is not None:
+            cmd.extend(["-v", f"{self.gateway_dir}:/opt/nexus/gateway:ro"])
+            cmd.extend(["-e", "NEXUS_GATEWAY_BIN=/opt/nexus/wrap/nexus-gateway"])
+        if self.node_bin is not None:
+            cmd.extend(["-v", f"{self.node_bin}:/usr/local/bin/node:ro"])
+        if Path("/etc/ssl/certs").is_dir():
+            cmd.extend(["-v", "/etc/ssl/certs:/etc/ssl/certs:ro"])
+        cmd.extend([self.image, "sleep", "infinity"])
+
+        # Record startup attempt with unique run/role labels BEFORE spawning so timeout
+        # recovery finds only containers owned by this run (never an unrelated name conflict).
+        self.started = True
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"failed to start container {self.name}: {res.stderr.strip() or res.stdout.strip()}"
+            )
+        cid = (res.stdout or "").strip()
+        if cid:
+            self.container_id = cid
+
+        # Create isolated container-local HOME and NEXUS_HOME so ownership always
+        # matches the container user and nothing is left behind on the host.
+        self.exec_shell(
+            "mkdir -p -m 0700 /tmp/nrl-home /tmp/nrl-nexus",
+            timeout=15,
+        )
+
+        # Prepare gateway wrapper inside the container if a built gateway dir was mounted.
+        if self.gateway_dir is not None:
+            gw_root = "/opt/nexus/runtime/gateway" if self.runtime_dir is not None else "/opt/nexus/gateway"
+            setup_cmd = (
+                "mkdir -p /opt/nexus/wrap && "
+                f"printf '#!/bin/sh\\nexec node {gw_root}/scripts/nexus-gateway.mjs \"$@\"\\n' "
+                "> /opt/nexus/wrap/nexus-gateway && "
+                "chmod +x /opt/nexus/wrap/nexus-gateway"
+            )
+            self.exec_shell(setup_cmd, timeout=15)
+
+    def exec_shell(self, script: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+        res = subprocess.run(
+            ["docker", "exec", self.name, "sh", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return res
+
+    def nexus_exe(self) -> str:
+        if self.runtime_dir is not None:
+            return "/opt/nexus/runtime/bin/nexus"
+        return "/opt/nexus/bin/nexus"
+
+    def nexus(
+        self,
+        *args: str,
+        timeout: float = 60.0,
+    ) -> subprocess.CompletedProcess[str]:
+        if self.verbose:
+            safe_args = [self.redactor.scrub(a) for a in args]
+            print(f"    [{self.label}] nexus {' '.join(safe_args)}", flush=True)
+        res = subprocess.run(
+            ["docker", "exec", self.name, self.nexus_exe(), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return res
+
+    def nexus_json(self, *args: str, timeout: float = 60.0) -> dict[str, Any]:
+        res = self.nexus("--json", *args, timeout=timeout)
+        safe_cmd = " ".join(self.redactor.scrub(a) for a in args)
+        if res.returncode != 0:
+            err = self.redactor.scrub((res.stderr or "").strip())
+            raise AssertionError(
+                f"[{self.label}] nexus {safe_cmd} exited {res.returncode}: {err[:300] or 'command failed'}"
+            )
+        raw = (res.stdout or "").strip()
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(
+                f"[{self.label}] nexus {safe_cmd} returned invalid JSON ({exc.msg})"
+            ) from exc
+        if isinstance(data, dict) and data.get("ok") is False:
+            err_obj = data.get("error")
+            code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            msg = err_obj.get("message") if isinstance(err_obj, dict) else None
+            detail = self.redactor.scrub(
+                f"{code}: {msg}" if code or msg else "command reported ok=false"
+            )
+            raise AssertionError(f"[{self.label}] nexus {safe_cmd} failed: {detail[:300]}")
+        if isinstance(data, dict) and "data" in data and isinstance(data["data"], dict):
+            return data["data"]
+        if not isinstance(data, dict):
+            raise AssertionError(f"[{self.label}] nexus {safe_cmd} returned non-object JSON")
+        return data
+
+    def start_daemon_and_gateway(self, relay_url: str, timeout: float) -> str:
+        # Start daemon detached inside the container.
+        exe = self.nexus_exe()
+        start_daemon = (
+            f"nohup {exe} daemon run "
+            ">/tmp/nrl-nexus/daemon-stdout.log 2>&1 </dev/null &"
+        )
+        res = self.exec_shell(start_daemon, timeout=15)
+        if res.returncode != 0:
+            raise RuntimeError(f"[{self.label}] failed to launch daemon: {res.stderr}")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = self.nexus("daemon", "status", timeout=15)
+            if st.returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            log = self.exec_shell("tail -n 30 /tmp/nrl-nexus/daemon-stdout.log", timeout=10).stdout
+            raise AssertionError(f"[{self.label}] daemon not ready in {timeout}s: {log}")
+
+        # Activate bundled identities plugin so identities_directory_v1 exists on fresh homes.
+        if self.runtime_dir is not None and (self.runtime_dir / "plugins" / "identities").is_dir():
+            self.nexus("plugins", "enable", "identities", timeout=timeout)
+
+        # Configure the relay URL explicitly before creating/accepting invites.
+        self.nexus_json("link", "relay", relay_url, timeout=timeout)
+
+        # Ensure Gateway is started (link relay may start it, otherwise start explicitly).
+        self.nexus("gateway", "start", timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = self.nexus("gateway", "status", timeout=15)
+            if st.returncode == 0:
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError(f"[{self.label}] gateway not ready in {timeout}s")
+
+        info_res = self.nexus("daemon", "status", timeout=15)
+        node_id = ""
+        if info_res.returncode == 0:
+            for line in (info_res.stdout or "").splitlines():
+                if line.startswith("node_id:"):
+                    node_id = line.split(":", 1)[1].strip().lower()
+                    break
+        return node_id
+
+    def tail_logs(self) -> str:
+        if not self.started:
+            return ""
+        res = self.exec_shell(
+            "echo '--- gateway.log ---'; tail -n 30 /tmp/nrl-nexus/gateway.log 2>/dev/null; "
+            "echo '--- daemon errors ---'; grep -E 'WARN|ERROR|error_code' /tmp/nrl-nexus/daemon-stdout.log 2>/dev/null | tail -n 15",
+            timeout=10,
+        )
+        return self.redactor.scrub((res.stdout or "").strip())
+
+    def _list_owned_container_ids(self) -> tuple[Optional[list[str]], Optional[str]]:
+        try:
+            ps_res = subprocess.run(
+                [
+                    "docker",
+                    "ps",
+                    "-a",
+                    "--filter",
+                    f"label=io.egregore.relay-check.run={self.run_id}",
+                    "--filter",
+                    f"label=io.egregore.relay-check.role={self.label}",
+                    "--format",
+                    "{{.ID}}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if ps_res.returncode != 0:
+                return None, f"docker ps verify exit {ps_res.returncode}: {(ps_res.stderr or '').strip()[:200]}"
+            ids = [line.strip() for line in (ps_res.stdout or "").splitlines() if line.strip()]
+            return ids, None
+        except Exception as exc:
+            return None, f"docker ps verify failed: {exc}"
+
+    def stop(self) -> Optional[str]:
+        """Remove ONLY containers owned by this run/role label (by ID) and verify removal."""
+        if not self.started and not self.container_id:
+            return None
+        errors: list[str] = []
+        owned_ids: list[str] = []
+        if self.container_id:
+            owned_ids.append(self.container_id)
+        else:
+            found_ids, find_err = self._list_owned_container_ids()
+            if find_err:
+                errors.append(find_err)
+            elif found_ids:
+                owned_ids.extend(found_ids)
+
+        for cid in dict.fromkeys(owned_ids):
+            try:
+                rm_res = subprocess.run(
+                    ["docker", "rm", "-f", cid],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if rm_res.returncode != 0:
+                    stderr = (rm_res.stderr or "").strip()
+                    if "No such container" not in stderr:
+                        errors.append(f"docker rm -f {cid[:12]} exit {rm_res.returncode}: {stderr[:200]}")
+            except Exception as exc:
+                errors.append(f"docker rm -f {cid[:12]} failed: {exc}")
+
+        remaining_ids, verify_err = self._list_owned_container_ids()
+        if verify_err:
+            errors.append(verify_err)
+        elif remaining_ids:
+            errors.append(f"owned container(s) still exist after removal: {', '.join(i[:12] for i in remaining_ids)}")
+
+        self.started = False
+        self.container_id = None
+        if errors:
+            return f"[{self.label}] cleanup unverified for {self.name}: {'; '.join(errors)}"
+        return None
+
+
+def extract_links(data: dict[str, Any]) -> list[dict[str, Any]]:
+    if not isinstance(data, dict) or "links" not in data:
+        raise AssertionError("link list response missing 'links' field")
+    links = data["links"]
+    if not isinstance(links, list):
+        raise AssertionError("link list response 'links' field is not a list")
+    parsed: list[dict[str, Any]] = []
+    for idx, item in enumerate(links):
+        if not isinstance(item, dict):
+            raise AssertionError(f"link entry {idx} is not an object")
+        node = item.get("node")
+        if not isinstance(node, str) or not node.strip() or node != node.strip():
+            raise AssertionError(f"link entry {idx} is missing a valid unpadded 'node' label")
+        parsed.append(item)
+    return parsed
+
+
+def wait_for_connected_relay_link(
+    node: ContainerNode,
+    expected_remote_node_id: Optional[str],
+    relay_url: str,
+    timeout: float,
+    *,
+    require_relay_url: bool = True,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last_summary = "no links"
+    while time.monotonic() < deadline:
+        data = node.nexus_json("link", "list", timeout=20)
+        links = extract_links(data)
+        summaries = []
+        for link in links:
+            peer_label = str(link.get("node", "")).strip()
+            status = str(link.get("status", ""))
+            direction = str(link.get("direction", "")).strip().lower()
+            remote_id = str(link.get("remoteNodeId", "")).lower()
+            url = str(link.get("url") or "").strip()
+            summaries.append(f"{peer_label}:{status}:{remote_id[:8]}")
+            if status != "connected":
+                continue
+            if expected_remote_node_id and remote_id and remote_id != expected_remote_node_id:
+                continue
+            if require_relay_url or direction == "outbound" or url:
+                validate_connected_relay_url(url, relay_url)
+            elif direction != "inbound":
+                raise AssertionError(
+                    f"[{node.label}] connected link {peer_label!r} is missing both relay URL and direction=inbound"
+                )
+            return link
+        last_summary = ", ".join(summaries) if summaries else "no links"
+        time.sleep(1.0)
+    raise AssertionError(
+        f"[{node.label}] link did not reach connected relay state in {timeout}s (last: {last_summary})"
+    )
+
+
+def wait_for_message_in_thread(
+    node: ContainerNode,
+    thread: str,
+    marker: str,
+    timeout: float,
+) -> None:
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        res = node.nexus("--json", "msg", "history", "--thread", thread, "--limit", "50", timeout=20)
+        if res.returncode == 0:
+            raw = res.stdout or ""
+            if marker in raw:
+                return
+            last = raw[:200]
+        else:
+            last = (res.stderr or res.stdout or "")[:200]
+        time.sleep(1.0)
+    raise AssertionError(
+        f"[{node.label}] marker not observed in #{thread} within {timeout}s (last: {last})"
+    )
+
+
+def run_self_tests() -> int:
+    """Offline fixture checks covering URL validation, redaction, link parsing, and cleanup."""
+    from unittest import mock
+
+    # 1. Unsafe relay URLs must be rejected before any network call without echoing secrets.
+    import contextlib
+    import io
+
+    for bad in (
+        "https://user:secretpass@node.egregorelabs.io",
+        "https://node.egregorelabs.io#secretfrag",
+        "https://node.egregorelabs.io?x=1",
+        "http://127.0.0.1:4100",
+        "ws://user:secretpass@node.egregorelabs.io#secretfrag",
+    ):
+        try:
+            normalize_relay_url(bad)
+        except ValueError as exc:
+            msg = str(exc)
+            if "secretpass" in msg or "secretfrag" in msg:
+                raise AssertionError(f"invalid URL error leaked sensitive content: {msg!r}")
+        else:
+            raise AssertionError(f"expected ValueError for unsafe relay URL: {bad}")
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = main(["--relay-url", "ws://user:secretpass@example.com#secretfrag"])
+    if rc != 1 or "secretpass" in buf.getvalue() or "secretfrag" in buf.getvalue():
+        raise AssertionError(f"main() leaked invalid URL output: rc={rc} out={buf.getvalue()!r}")
+
+    # 2. Connected relay URL check requires scheme, host, port, and non-empty URL.
+    validate_connected_relay_url(
+        "relay+wss://node.egregorelabs.io/api/v1/peer/relay#abc",
+        "https://node.egregorelabs.io",
+    )
+    for bad_link_url in (
+        "",
+        "wss://node.egregorelabs.io/api/v1/peer/ws",
+        "relay+wss://evil.example/node.egregorelabs.io",
+        "relay+wss://node.egregorelabs.io:8443/api/v1/peer/relay#abc",
+    ):
+        try:
+            validate_connected_relay_url(bad_link_url, "https://node.egregorelabs.io")
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"expected AssertionError for bad link URL: {bad_link_url}")
+
+    # 3. Link list parser must reject missing/malformed lists and missing/padded node labels.
+    for bad_links in (
+        {},
+        {"links": "none"},
+        {"links": ["bad"]},
+        {"links": [{"status": "connected"}]},
+        {"links": [{"node": " peer ", "status": "connected"}]},
+    ):
+        try:
+            extract_links(bad_links)  # type: ignore[arg-type]
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"expected AssertionError for malformed links payload: {bad_links}")
+
+    # 4. Redactor scrubs standalone tokens, invite codes, Bearer headers, and fragments.
+    r = Redactor()
+    r.add("super-secret-standalone-tok")
+    scrubbed = r.scrub(
+        '{"token":"abc123SECRET","inviteCode":"nxinvite_XYZ","msg":"Bearer tok_999 '
+        'relay+wss://node.egregorelabs.io/api/v1/peer/relay#slot123 super-secret-standalone-tok"}'
+    )
+    for leak in ("abc123SECRET", "nxinvite_XYZ", "tok_999", "slot123", "super-secret-standalone-tok"):
+        if leak in scrubbed:
+            raise AssertionError(f"redactor leaked sensitive value: {leak!r} in {scrubbed!r}")
+
+    # 5. Cleanup removes ONLY containers matching this run/role label by ID (never name conflict).
+    fake_node = ContainerNode(
+        label="A",
+        name="nrl-test-a",
+        host_dir=Path("/tmp"),
+        machine_id="0" * 32,
+        nexus_bin=Path("/bin/true"),
+        gateway_dir=None,
+        runtime_dir=None,
+        node_bin=None,
+        image="ubuntu:24.04",
+        redactor=r,
+        verbose=False,
+        run_id="run1234",
+    )
+    # Name conflict: no container matches our run/role label -> docker rm is NEVER called.
+    fake_node.started = True
+    fake_node.container_id = None
+    with mock.patch("subprocess.run") as m_run:
+        m_run.side_effect = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        err = fake_node.stop()
+        if err is not None:
+            raise AssertionError(f"expected clean no-op on unrelated name conflict, got: {err!r}")
+        for call in m_run.call_args_list:
+            if "rm" in call.args[0]:
+                raise AssertionError(f"cleanup must not rm unrelated container: {call.args[0]}")
+
+    # Timeout recovery: docker run timed out without container_id, label query returns owned ID -> removed by ID.
+    fake_node.started = True
+    fake_node.container_id = None
+    with mock.patch("subprocess.run") as m_run:
+        m_run.side_effect = [
+            subprocess.CompletedProcess([], 0, "deadbeef1234\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        err = fake_node.stop()
+        if err is not None:
+            raise AssertionError(f"expected clean timeout recovery by owned ID, got: {err!r}")
+        rm_cmds = [c.args[0] for c in m_run.call_args_list if "rm" in c.args[0]]
+        if rm_cmds != [["docker", "rm", "-f", "deadbeef1234"]]:
+            raise AssertionError(f"expected rm by owned container ID, got: {rm_cmds!r}")
+
+    # Leftover container after rm reports failure.
+    fake_node.started = True
+    fake_node.container_id = "deadbeef1234"
+    with mock.patch("subprocess.run") as m_run:
+        m_run.side_effect = [
+            subprocess.CompletedProcess([], 0, "", ""),
+            subprocess.CompletedProcess([], 0, "deadbeef1234\n", ""),
+        ]
+        err = fake_node.stop()
+        if not err or "still exist" not in err:
+            raise AssertionError(f"expected leftover container cleanup error, got: {err!r}")
+
+    # rm timeout reports failure.
+    fake_node.started = True
+    fake_node.container_id = "deadbeef1234"
+    with mock.patch("subprocess.run") as m_run:
+        m_run.side_effect = [
+            subprocess.TimeoutExpired(["docker", "rm", "-f", "deadbeef1234"], 30),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        err = fake_node.stop()
+        if not err or "docker rm -f deadbeef1234 failed" not in err:
+            raise AssertionError(f"expected docker rm timeout error, got: {err!r}")
+
+    # 6. Outbound link without URL must fail; inbound link without URL is valid.
+    fake_node.nexus_json = lambda *a, **k: {"links": [{"node": "peer", "status": "connected", "direction": "outbound"}]}  # type: ignore[method-assign]
+    try:
+        wait_for_connected_relay_link(fake_node, None, "https://node.egregorelabs.io", 0.5, require_relay_url=True)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("expected AssertionError when outbound link omits URL")
+    fake_node.nexus_json = lambda *a, **k: {"links": [{"node": "peer", "status": "connected", "direction": "inbound"}]}  # type: ignore[method-assign]
+    wait_for_connected_relay_link(fake_node, None, "https://node.egregorelabs.io", 0.5, require_relay_url=False)
+
+    print("[PASS] self-test -- URL, redaction, link parsing, and cleanup fixtures passed", flush=True)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.self_test:
+        return run_self_tests()
+    if CONTAINER_GATEWAY_PORT == FORBIDDEN_PORT:
+        raise RuntimeError("refusing to use forbidden port 4100")
+
+    results: list[StepResult] = []
+    redactor = Redactor()
+
+    def record(step: str, fn: Any) -> bool:
+        try:
+            detail = fn()
+            msg = str(detail) if detail else ""
+            results.append(StepResult(step, "PASS", msg))
+            print(f"[PASS] {step}" + (f" -- {msg}" if msg else ""), flush=True)
+            return True
+        except Exception as exc:
+            err = redactor.scrub(str(exc))
+            results.append(StepResult(step, "FAIL", err))
+            print(f"[FAIL] {step} -- {err}", flush=True)
+            return False
+
+    try:
+        normalize_relay_url(args.relay_url)
+    except ValueError as exc:
+        print(f"[FAIL] relay-url -- {exc}", flush=True)
+        return 1
+
+    if not record(
+        "relay-endpoint-auth",
+        lambda: probe_relay_auth_header(args.relay_url, min(args.timeout, 15.0)),
+    ):
+        return 1
+
+    if args.probe_only:
+        return 0
+
+    nexus_bin, gateway_dir, node_bin = resolve_paths(args)
+    if gateway_dir is None:
+        print(
+            "[FAIL] setup -- gateway directory not found; pass --gateway-dir or --runtime-dir",
+            flush=True,
+        )
+        return 1
+
+    runtime_dir = (
+        Path(args.runtime_dir).expanduser().resolve() if args.runtime_dir else None
+    )
+    run_id = secrets.token_hex(4)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"nrl-{run_id}-"))
+    node_a = ContainerNode(
+        label="A",
+        name=f"nrl-a-{run_id}",
+        host_dir=tmp_root / "node-a",
+        machine_id=secrets.token_hex(16),
+        nexus_bin=nexus_bin,
+        gateway_dir=gateway_dir,
+        runtime_dir=runtime_dir,
+        node_bin=node_bin,
+        image=args.image,
+        redactor=redactor,
+        verbose=args.verbose,
+        run_id=run_id,
+    )
+    node_b = ContainerNode(
+        label="B",
+        name=f"nrl-b-{run_id}",
+        host_dir=tmp_root / "node-b",
+        machine_id=secrets.token_hex(16),
+        nexus_bin=nexus_bin,
+        gateway_dir=gateway_dir,
+        runtime_dir=runtime_dir,
+        node_bin=node_bin,
+        image=args.image,
+        redactor=redactor,
+        verbose=args.verbose,
+        run_id=run_id,
+    )
+
+    exit_code = 1
+    try:
+        state: dict[str, Any] = {}
+
+        def step_start_nodes() -> str:
+            node_a.start_container()
+            node_b.start_container()
+            id_a = node_a.start_daemon_and_gateway(args.relay_url, args.timeout)
+            id_b = node_b.start_daemon_and_gateway(args.relay_url, args.timeout)
+            if id_a and id_b and id_a == id_b:
+                raise AssertionError(f"nodes derived identical node ID {id_a}")
+            state["id_a"] = id_a
+            state["id_b"] = id_b
+            return f"A={id_a[:8] or 'unknown'} B={id_b[:8] or 'unknown'}"
+
+        if not record("start-nodes", step_start_nodes):
+            return 1
+
+        def step_create_invite() -> str:
+            data = node_a.nexus_json("link", "invite", "--mode", "talk", timeout=args.timeout)
+            invite_code = str(data.get("inviteCode") or "").strip()
+            standalone_token = str(data.get("token") or "").strip()
+            if standalone_token:
+                redactor.add(standalone_token)
+            if not invite_code:
+                raise AssertionError("invite response missing inviteCode")
+            redactor.add(invite_code)
+            meta = verify_relay_only_invite(invite_code, args.relay_url)
+            if meta.get("token"):
+                redactor.add(meta["token"])
+            if meta.get("fragment"):
+                redactor.add(meta["fragment"])
+            state["invite_code"] = invite_code
+            state["invite_meta"] = meta
+            if meta["nodeId"]:
+                state["id_a"] = meta["nodeId"].lower()
+            return f"relay={meta['scheme']}://{meta['host']} mode={meta['mode']}"
+
+        if not record("create-relay-invite", step_create_invite):
+            if args.verbose:
+                print(node_a.tail_logs(), flush=True)
+            return 1
+
+        def step_accept_invite() -> str:
+            invite_code = state["invite_code"]
+            node_b.nexus_json("link", "accept", invite_code, timeout=args.timeout)
+            link_a = wait_for_connected_relay_link(
+                node_a,
+                state.get("id_b") or None,
+                args.relay_url,
+                args.timeout,
+                require_relay_url=False,
+            )
+            link_b = wait_for_connected_relay_link(
+                node_b,
+                state.get("id_a") or None,
+                args.relay_url,
+                args.timeout,
+                require_relay_url=True,
+            )
+            state["peer_b_on_a"] = str(link_a.get("node", "")).strip()
+            state["peer_a_on_b"] = str(link_b.get("node", "")).strip()
+            if not state["peer_b_on_a"] or not state["peer_a_on_b"]:
+                raise AssertionError("connected links missing peer label")
+            return f"A->{state['peer_b_on_a']} B->{state['peer_a_on_b']}"
+
+        if not record("accept-and-connect", step_accept_invite):
+            return 1
+
+        def step_roundtrip_messages() -> str:
+            thread = f"relay-probe-{run_id}"
+            marker_ab = f"probe-a-to-b-{secrets.token_hex(6)}"
+            marker_ba = f"probe-b-to-a-{secrets.token_hex(6)}"
+            thr_res = node_a.nexus("--json", "thread", "new", thread, timeout=30)
+            if thr_res.returncode != 0:
+                raise AssertionError(
+                    f"[A] nexus thread new failed (exit {thr_res.returncode})"
+                )
+            node_a.nexus_json(
+                "link", "share-thread", state["peer_b_on_a"], thread, timeout=30
+            )
+            node_a.nexus_json("msg", "post", thread, "-m", marker_ab, timeout=30)
+            wait_for_message_in_thread(node_b, thread, marker_ab, args.timeout)
+            node_b.nexus_json("msg", "post", thread, "-m", marker_ba, timeout=30)
+            wait_for_message_in_thread(node_a, thread, marker_ba, args.timeout)
+            return f"#{thread} A->B and B->A verified"
+
+        if not record("roundtrip-messages", step_roundtrip_messages):
+            return 1
+
+        def step_remove_link() -> str:
+            peer_b = state["peer_b_on_a"].strip()
+            peer_a = state["peer_a_on_b"].strip()
+            node_a.nexus_json("link", "remove", peer_b, timeout=30)
+            links_a = extract_links(node_a.nexus_json("link", "list", timeout=20))
+            if any(str(l.get("node", "")).strip() == peer_b for l in links_a):
+                raise AssertionError(f"node A still lists removed peer {peer_b!r}")
+
+            time.sleep(2.0)
+            links_b = extract_links(node_b.nexus_json("link", "list", timeout=20))
+            b_still_has = any(str(l.get("node", "")).strip() == peer_a for l in links_b)
+            if b_still_has:
+                if args.require_mutual_remove:
+                    raise AssertionError(
+                        f"node B still lists peer {peer_a!r} after node A removed the link"
+                    )
+                return "local remove confirmed; remote peer still lists link"
+            return "mutual remove confirmed"
+
+        if not record("remove-link", step_remove_link):
+            return 1
+
+        exit_code = 0
+    finally:
+        cleanup_errors: list[str] = []
+        for node in (node_a, node_b):
+            err = node.stop()
+            if err:
+                cleanup_errors.append(err)
+                print(f"[FAIL] cleanup -- {redactor.scrub(err)}", flush=True)
+        if args.keep_tmp:
+            print(f"Retained temporary directory: {tmp_root}", flush=True)
+        else:
+            shutil.rmtree(tmp_root, ignore_errors=True)
+        if cleanup_errors:
+            exit_code = 1
+    return exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
