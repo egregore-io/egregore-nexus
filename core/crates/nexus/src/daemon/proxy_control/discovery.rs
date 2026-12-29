@@ -110,7 +110,8 @@ async fn inspect_inner(state: &AppState, plugin_id: &str) -> ProxyPluginStatus {
             "The Nexus Proxy grant has no verified installation identity; future separately reviewed setup must bind an installed artifact.",
         );
     }
-    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path()) {
+    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path())
+    {
         return unavailable_for(
             plugin_id,
             "The registered Nexus Proxy grant points outside this NEXUS_HOME and cannot be used.",
@@ -313,7 +314,8 @@ pub async fn resolve_ready_control_for(
             "The Nexus Proxy grant has no verified installation identity.",
         ));
     }
-    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path()) {
+    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path())
+    {
         return Err(err_unavailable(
             "The registered Nexus Proxy grant points outside this NEXUS_HOME and cannot be used.",
         ));
@@ -507,8 +509,8 @@ pub(super) fn verify_installation(
         for relative in expected.keys().filter(|path| !actual.contains_key(*path)) {
             // Distinguish a missing admitted file from extra files or altered bytes. Symlinks
             // and permission failures remain invalid identities, not absent installations.
-            let candidate =
-                join_proxy_package_rel_path(root, relative).map_err(|_| InstallationError::Invalid)?;
+            let candidate = join_proxy_package_rel_path(root, relative)
+                .map_err(|_| InstallationError::Invalid)?;
             proxy_owned_path_metadata(&candidate, false)?;
         }
         return Err(InstallationError::Invalid);

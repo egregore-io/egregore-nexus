@@ -66,8 +66,8 @@ pub fn read_snapshot(path: &Path) -> Result<Option<AntigravityStatuslineSnapshot
     if meta.len() as usize > MAX_SNAPSHOT_BYTES {
         return Err("statusline snapshot exceeds limit".into());
     }
-    let file =
-        std::fs::File::open(path).map_err(|err| format!("open statusline snapshot failed: {err}"))?;
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("open statusline snapshot failed: {err}"))?;
     let mut buf = Vec::with_capacity(meta.len().min(MAX_SNAPSHOT_BYTES as u64) as usize);
     file.take((MAX_SNAPSHOT_BYTES + 1) as u64)
         .read_to_end(&mut buf)
@@ -118,7 +118,9 @@ fn token_value(
     Ok(ContextTokenValue {
         value: TelemetryCounter::new(n).map_err(|_| ())?,
         provenance,
-        basis: basis.map(|b| TelemetryId::new(b).map_err(|_| ())).transpose()?,
+        basis: basis
+            .map(|b| TelemetryId::new(b).map_err(|_| ()))
+            .transpose()?,
     })
 }
 
@@ -130,7 +132,9 @@ fn pct_value(
     Ok(ContextPercentageValue {
         value: TelemetryQuantity::new(n).map_err(|_| ())?,
         provenance,
-        basis: basis.map(|b| TelemetryId::new(b).map_err(|_| ())).transpose()?,
+        basis: basis
+            .map(|b| TelemetryId::new(b).map_err(|_| ()))
+            .transpose()?,
     })
 }
 
@@ -482,7 +486,10 @@ mod tests {
         let obs = decode_context(&snap, "conv-root-1")
             .unwrap()
             .expect("matching root must decode");
-        assert_eq!(obs.effective_capacity_tokens.unwrap().value.get(), 1_048_576);
+        assert_eq!(
+            obs.effective_capacity_tokens.unwrap().value.get(),
+            1_048_576
+        );
         assert_eq!(obs.used_tokens.unwrap().value.get(), 262_144);
         assert_eq!(obs.remaining_percent.unwrap().value.get(), 75.0);
 

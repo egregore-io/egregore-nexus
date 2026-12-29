@@ -77,7 +77,10 @@ pub enum ClientFrame {
         expected_viewer_seq: u64,
         data: Vec<u8>,
     },
-    Resize { cols: u16, rows: u16 },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     QueryScreen,
     Signal(i32),
     Kill,
@@ -245,9 +248,7 @@ pub async fn write_client_frame<W: AsyncWrite + Unpin>(
             write_raw_frame(writer, KIND_CLIENT_RESIZE, &buf).await
         }
         ClientFrame::QueryScreen => write_raw_frame(writer, KIND_QUERY_SCREEN, &[]).await,
-        ClientFrame::Signal(sig) => {
-            write_raw_frame(writer, KIND_SIGNAL, &sig.to_be_bytes()).await
-        }
+        ClientFrame::Signal(sig) => write_raw_frame(writer, KIND_SIGNAL, &sig.to_be_bytes()).await,
         ClientFrame::Kill => write_raw_frame(writer, KIND_KILL, &[]).await,
         ClientFrame::Ping => write_raw_frame(writer, KIND_PING, &[]).await,
     }

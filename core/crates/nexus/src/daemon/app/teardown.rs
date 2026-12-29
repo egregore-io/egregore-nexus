@@ -168,7 +168,8 @@ impl AppState {
                 }
             });
         } else {
-            let message = "Nexus MCP hub is not reachable; the agent will start without its Nexus tools.";
+            let message =
+                "Nexus MCP hub is not reachable; the agent will start without its Nexus tools.";
             tracing::warn!(
                 agent_id = %agent_id,
                 session_id = %session_id.0,
@@ -773,7 +774,10 @@ impl AppState {
             mode = stop_mode,
             "starting agent stop"
         );
-        match self.remove_selected_agent(caller, row, None, true, true).await {
+        match self
+            .remove_selected_agent(caller, row, None, true, true)
+            .await
+        {
             Ok(resp) => {
                 tracing::info!(
                     target: "nexus::launch",

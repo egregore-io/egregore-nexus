@@ -193,9 +193,7 @@ mod linux_keyctl {
             )
         };
         if rc < 0 {
-            Err(std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(-1))
+            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1))
         } else {
             Ok(rc as i32)
         }
@@ -321,11 +319,11 @@ async fn child_helper() {
             let child_ses_id = linux_keyctl::get_session_keyring_id(false).unwrap_or(-1);
             let probe_desc = std::env::var("NEXUS_KEYRING_PROBE_DESC")
                 .unwrap_or_else(|_| "nexus-t1108-parent-secret".to_string());
-            let (search_rc, search_errno) =
-                match linux_keyctl::search_session_user_key(&probe_desc) {
-                    Ok(key_id) => (i64::from(key_id), 0),
-                    Err(errno) => (-1, errno),
-                };
+            let (search_rc, search_errno) = match linux_keyctl::search_session_user_key(&probe_desc)
+            {
+                Ok(key_id) => (i64::from(key_id), 0),
+                Err(errno) => (-1, errno),
+            };
             let payload = serde_json::to_vec(&KeyringProbeOutput {
                 child_ses_id,
                 search_rc,
@@ -473,8 +471,7 @@ async fn red3_socket_rejects_caller_none_on_protected_command_before_durable_enq
     let state = test_state().await;
     let temp = tempfile::tempdir().unwrap();
     let ipc =
-        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-t1108-red3".into(), temp.path())
-            .unwrap();
+        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-t1108-red3".into(), temp.path()).unwrap();
 
     let resp = daemon_ipc::call_daemon_ipc(
         temp.path(),
@@ -515,12 +512,10 @@ async fn red3_socket_rejects_caller_none_on_protected_command_before_durable_enq
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn red4_mux_spawned_child_gets_isolated_session_keyring() {
-    let parent_ses_id =
-        linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
+    let parent_ses_id = linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
     let probe_desc = format!("nexus-mux-probe-{}", uuid::Uuid::new_v4().simple());
-    let secret_key_id =
-        linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
-            .expect("add secret key to parent session keyring");
+    let secret_key_id = linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
+        .expect("add secret key to parent session keyring");
     let _secret_guard = linux_keyctl::SessionKeyGuard(secret_key_id);
     assert_eq!(
         linux_keyctl::read_key_string(secret_key_id).unwrap(),
@@ -552,10 +547,9 @@ async fn red4_mux_spawned_child_gets_isolated_session_keyring() {
         ),
     ];
 
-    let (_manifest, client, _hello, _snapshot, _events) =
-        nexus_mux::spawn_detached_mux_host(req)
-            .await
-            .expect("spawn_detached_mux_host");
+    let (_manifest, client, _hello, _snapshot, _events) = nexus_mux::spawn_detached_mux_host(req)
+        .await
+        .expect("spawn_detached_mux_host");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !out_path.exists() && tokio::time::Instant::now() < deadline {
@@ -603,7 +597,10 @@ async fn clean_terminal_socket_peer_allows_local_operator() {
     .await
     .unwrap();
 
-    assert!(resp.error.is_none(), "clean terminal should succeed: {resp:?}");
+    assert!(
+        resp.error.is_none(),
+        "clean terminal should succeed: {resp:?}"
+    );
     let whoami = resp.result.unwrap();
     assert_eq!(whoami["sessionId"], "local-operator");
     assert_eq!(whoami["tier"], "admin");
@@ -852,7 +849,11 @@ async fn socket_peer_with_uid_mismatch_is_refused() {
         peer_pid: my_pid,
         euid: my_uid.wrapping_add(1),
         cgroup_text: "0::/user.slice/session-2.scope\n".into(),
-        ancestors: vec![(my_pid, "nexus".into(), vec!["nexus".into(), "whoami".into()])],
+        ancestors: vec![(
+            my_pid,
+            "nexus".into(),
+            vec!["nexus".into(), "whoami".into()],
+        )],
     });
     let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
         state,
@@ -888,12 +889,10 @@ async fn socket_peer_with_uid_mismatch_is_refused() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn pre_exec_keyring_isolation_gives_child_distinct_keyring() {
-    let parent_ses_id =
-        linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
+    let parent_ses_id = linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
     let probe_desc = format!("nexus-preexec-probe-{}", uuid::Uuid::new_v4().simple());
-    let secret_key_id =
-        linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
-            .expect("add secret key to parent session keyring");
+    let secret_key_id = linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
+        .expect("add secret key to parent session keyring");
     let _secret_guard = linux_keyctl::SessionKeyGuard(secret_key_id);
 
     let temp = tempfile::tempdir().unwrap();
@@ -948,8 +947,16 @@ async fn detached_child_of_any_managed_nexus_scope_is_refused_operator_authority
             ),
             // A detached shell: its parent is the systemd user manager, not the harness.
             ancestors: vec![
-                (my_pid, "sh".into(), vec!["sh".into(), "-c".into(), "nexus whoami".into()]),
-                (1414, "systemd".into(), vec!["/lib/systemd/systemd".into(), "--user".into()]),
+                (
+                    my_pid,
+                    "sh".into(),
+                    vec!["sh".into(), "-c".into(), "nexus whoami".into()],
+                ),
+                (
+                    1414,
+                    "systemd".into(),
+                    vec!["/lib/systemd/systemd".into(), "--user".into()],
+                ),
             ],
         });
         let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
@@ -1005,8 +1012,12 @@ fn managed_scope_rule_is_general_but_leaves_services_and_terminals_eligible() {
         "nexus-mux-s_z-3-1.scope",
         "nexus-anything-else-4-1.scope",
     ] {
-        let line = format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{managed}\n");
-        assert_eq!(classify_managed_scope_from_cgroup(&line).as_deref(), Some(managed));
+        let line =
+            format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{managed}\n");
+        assert_eq!(
+            classify_managed_scope_from_cgroup(&line).as_deref(),
+            Some(managed)
+        );
     }
     for allowed in [
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n",
@@ -1014,6 +1025,10 @@ fn managed_scope_rule_is_general_but_leaves_services_and_terminals_eligible() {
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n",
         "0::/user.slice/user-1000.slice/session-2.scope\n",
     ] {
-        assert_eq!(classify_managed_scope_from_cgroup(allowed), None, "{allowed}");
+        assert_eq!(
+            classify_managed_scope_from_cgroup(allowed),
+            None,
+            "{allowed}"
+        );
     }
 }

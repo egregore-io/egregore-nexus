@@ -1112,7 +1112,11 @@ impl<'a> ScheduledJobs<'a> {
         while let Some(row) = script_rows.next().await.map_err(store_err)? {
             out.push(decode_script_job_row(&row)?);
         }
-        out.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(out)
     }
 
@@ -1254,7 +1258,10 @@ impl<'a> ScheduledJobs<'a> {
     pub async fn delete(&self, id: &str) -> Result<bool, NexusError> {
         let tx = self.store.begin_write_txn("scheduled_jobs.delete").await?;
         let c1 = match tx
-            .execute("DELETE FROM scheduled_jobs WHERE id = ?1", libsql::params![id])
+            .execute(
+                "DELETE FROM scheduled_jobs WHERE id = ?1",
+                libsql::params![id],
+            )
             .await
         {
             Ok(count) => count,
@@ -1318,7 +1325,11 @@ impl<'a> ScheduledJobs<'a> {
         })
     }
 
-    pub async fn list_due(&self, now_ms: i64, limit: i64) -> Result<Vec<ScheduledJobRow>, NexusError> {
+    pub async fn list_due(
+        &self,
+        now_ms: i64,
+        limit: i64,
+    ) -> Result<Vec<ScheduledJobRow>, NexusError> {
         let sql = format!(
             "SELECT {JOB_SELECT_COLS} FROM scheduled_jobs
              WHERE enabled = 1 AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?1
@@ -1634,7 +1645,10 @@ impl<'a> ScheduledJobs<'a> {
         next_run_at_ms: Option<i64>,
         disable_after: bool,
     ) -> Result<(), NexusError> {
-        let tx = self.store.begin_write_txn("scheduled_jobs.record_run").await?;
+        let tx = self
+            .store
+            .begin_write_txn("scheduled_jobs.record_run")
+            .await?;
         let insert_run = tx
             .execute(
                 "INSERT INTO scheduled_job_runs (
@@ -1683,7 +1697,11 @@ impl<'a> ScheduledJobs<'a> {
         tx.commit().await
     }
 
-    pub async fn list_runs(&self, job_id: &str, limit: i64) -> Result<Vec<ScheduledJobRunRow>, NexusError> {
+    pub async fn list_runs(
+        &self,
+        job_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ScheduledJobRunRow>, NexusError> {
         let clamped = limit.clamp(1, 200);
         let mut rows = self
             .store
@@ -1746,7 +1764,11 @@ impl<'a> ScheduledJobs<'a> {
                 output_excerpt: row.get(11).map_err(store_err)?,
             });
         }
-        out.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then_with(|| b.id.cmp(&a.id)));
+        out.sort_by(|a, b| {
+            b.started_at_ms
+                .cmp(&a.started_at_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         out.truncate(clamped as usize);
         Ok(out)
     }

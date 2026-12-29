@@ -21,7 +21,10 @@ fn gateway_service_wires_bundled_recording_worker_when_present_and_omits_when_ab
 
     let spec = GatewayServiceSpec {
         executable: PathBuf::from("/usr/bin/node"),
-        args: vec![OsString::from(&gateway_script), OsString::from("--api-only")],
+        args: vec![
+            OsString::from(&gateway_script),
+            OsString::from("--api-only"),
+        ],
         home: nexus_home.clone(),
         log: nexus_home.join("gateway.log"),
         allow_talk_links: true,
@@ -52,7 +55,10 @@ fn gateway_service_wires_bundled_recording_worker_when_present_and_omits_when_ab
 
     let unit_with = systemd_unit(&spec);
     assert!(
-        unit_with.contains(&format!("NEXUS_RECORDING_PYTHON={}", worker_python.display())),
+        unit_with.contains(&format!(
+            "NEXUS_RECORDING_PYTHON={}",
+            worker_python.display()
+        )),
         "systemd unit missing NEXUS_RECORDING_PYTHON:\n{unit_with}"
     );
     assert!(

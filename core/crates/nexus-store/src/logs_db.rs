@@ -418,9 +418,7 @@ impl LogsDb {
             .build()
             .await
             .map_err(|e| format!("open logs.db: {e}"))?;
-        let conn = db
-            .connect()
-            .map_err(|e| format!("connect logs.db: {e}"))?;
+        let conn = db.connect().map_err(|e| format!("connect logs.db: {e}"))?;
 
         #[cfg(unix)]
         {
@@ -564,7 +562,12 @@ impl LogsDb {
             args.push(libsql::Value::Integer(min_level.rank() as i64));
             clauses.push(format!("level_rank >= ?{}", args.len()));
         }
-        if let Some(trace_id) = filter.trace_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(trace_id) = filter
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             args.push(libsql::Value::Text(trace_id.to_string()));
             clauses.push(format!("trace_id = ?{}", args.len()));
         }
@@ -577,7 +580,12 @@ impl LogsDb {
             args.push(libsql::Value::Text(cmid.to_string()));
             clauses.push(format!("client_message_id = ?{}", args.len()));
         }
-        if let Some(agent) = filter.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(agent) = filter
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let norm = agent.trim_start_matches('@').to_ascii_lowercase();
             args.push(libsql::Value::Text(norm.clone()));
             let idx_eq = args.len();
@@ -614,7 +622,12 @@ impl LogsDb {
             }
             clauses.push(format!("({})", event_ors.join(" OR ")));
         }
-        if let Some(search) = filter.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(search) = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let needle = format!("%{}%", search.to_ascii_lowercase());
             args.push(libsql::Value::Text(needle));
             let idx = args.len();
@@ -646,7 +659,11 @@ impl LogsDb {
             .map_err(|e| format!("query logs.db: {e}"))?;
 
         let mut results = Vec::new();
-        while let Some(row) = rows.next().await.map_err(|e| format!("read log row: {e}"))? {
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("read log row: {e}"))?
+        {
             let rec = row_to_record(&row)?;
             if !filter.events.is_empty()
                 && !filter
@@ -886,10 +903,9 @@ impl LogsDb {
                     .execute("PRAGMA auto_vacuum = INCREMENTAL", ())
                     .await
                     .map_err(|e| format!("set PRAGMA auto_vacuum=INCREMENTAL: {e}"))?;
-                self.conn
-                    .execute("VACUUM", ())
-                    .await
-                    .map_err(|e| format!("one-time VACUUM to enable incremental auto_vacuum: {e}"))?;
+                self.conn.execute("VACUUM", ()).await.map_err(|e| {
+                    format!("one-time VACUUM to enable incremental auto_vacuum: {e}")
+                })?;
                 auto_vacuum_code = self.query_single_i64("PRAGMA auto_vacuum").await;
                 if auto_vacuum_code == 2 {
                     auto_vacuum_migrated = true;
@@ -1210,7 +1226,13 @@ pub fn append_emergency_spool(
     fs::create_dir_all(logs_dir)?;
     let safe_comp: String = component
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let path = logs_dir.join(format!("spool-{safe_comp}.jsonl"));
     let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
@@ -1300,7 +1322,11 @@ async fn emit_retention_record(
     rec: StructuredLogRecord,
 ) {
     if let Some(handle) = db {
-        if handle.insert_batch(std::slice::from_ref(&rec)).await.is_ok() {
+        if handle
+            .insert_batch(std::slice::from_ref(&rec))
+            .await
+            .is_ok()
+        {
             return;
         }
     }
@@ -1500,7 +1526,9 @@ pub fn spawn_logs_db_writer_with_config(
                                         &ret_comp,
                                         &ret_node,
                                         "open_failed",
-                                        &format!("Automatic log retention could not open logs.db: {err}"),
+                                        &format!(
+                                            "Automatic log retention could not open logs.db: {err}"
+                                        ),
                                     );
                                     emit_retention_record(None, &ret_dir, &ret_comp, rec).await;
                                     wait_secs = retention_cfg.interval_secs;
@@ -1655,7 +1683,10 @@ mod tests {
 
     #[tokio::test]
     async fn insert_query_spool_and_archive_30_days() {
-        let dir = std::env::temp_dir().join(format!("nexus-logsdb-test-{}", nexus_common::new_trace_id()));
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-logsdb-test-{}",
+            nexus_common::new_trace_id()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let db = LogsDb::open(&dir.join("logs.db")).await.unwrap();
 
@@ -1705,7 +1736,9 @@ mod tests {
         fresh.client_message_id = Some("cm_42".into());
         fresh.outcome = Some(LogOutcome::Retry);
 
-        db.insert_batch(&[old_info, old_debug, fresh]).await.unwrap();
+        db.insert_batch(&[old_info, old_debug, fresh])
+            .await
+            .unwrap();
 
         // Filter by agent + event glob + level + trace_id
         let hit = db
@@ -1733,7 +1766,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(old_hit.len(), 1);
-        let tail = old_hit[0].error.as_ref().unwrap().stderr_tail.as_deref().unwrap();
+        let tail = old_hit[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .stderr_tail
+            .as_deref()
+            .unwrap();
         assert!(!tail.contains("supersecret123456"));
         assert!(tail.contains("[REDACTED]"));
 
@@ -1884,7 +1923,10 @@ mod tests {
         db.insert_batch(&batch).await.unwrap();
         let _ = db.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)", ()).await;
         let size_before = fs::metadata(&db_path).unwrap().len();
-        assert!(size_before > 200_000, "expected populated db >200 KiB, got {size_before}");
+        assert!(
+            size_before > 200_000,
+            "expected populated db >200 KiB, got {size_before}"
+        );
 
         // Cap pass 1 to 2 batches of 50 rows -> deletes 100 rows and signals has_more = true.
         let cfg = LogRetentionConfig {
@@ -2205,7 +2247,11 @@ mod tests {
             .lines()
             .map(String::from)
             .collect();
-        assert_eq!(lines.len(), 2, "archive must contain exactly 2 unique lines");
+        assert_eq!(
+            lines.len(),
+            2,
+            "archive must contain exactly 2 unique lines"
+        );
         assert!(
             !archive_dir.join(ARCHIVE_JOURNAL_FILE).exists(),
             "archive journal must be cleared after successful delete"
@@ -2251,7 +2297,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(saw_noop, "0-row no-op retention pass must still emit log.retention.run");
+        assert!(
+            saw_noop,
+            "0-row no-op retention pass must still emit log.retention.run"
+        );
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
 

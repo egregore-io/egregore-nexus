@@ -54,7 +54,8 @@ async fn reaped_root_never_signals_reused_group() {
 /// grandchild traps SIGTERM must trigger SIGKILL escalation on `-pgid` and terminate the
 /// grandchild without signaling unrelated process groups.
 #[tokio::test]
-async fn adopted_terminate_owner_escalates_sigkill_for_term_ignoring_grandchild_and_spares_unrelated() {
+async fn adopted_terminate_owner_escalates_sigkill_for_term_ignoring_grandchild_and_spares_unrelated(
+) {
     use std::os::unix::process::CommandExt as _;
 
     let mut unrelated = tokio::process::Command::new("sleep")

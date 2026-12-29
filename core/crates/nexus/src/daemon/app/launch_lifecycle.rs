@@ -512,11 +512,8 @@ impl AppState {
             if let Some(pty) = &self.pty {
                 let _ = pty.kill_and_wait(&registered.session).await;
             }
-            self.detach_headless_proxy_route(
-                harness_token(&registered.kind),
-                &registered.session,
-            )
-            .await;
+            self.detach_headless_proxy_route(harness_token(&registered.kind), &registered.session)
+                .await;
             self.revoke_mcp_hub_tokens_for_session(&registered.session)
                 .await;
         }
@@ -1029,7 +1026,10 @@ impl AppState {
                 for row in rows {
                     in_flight_ids.push(row.in_flight_id);
                     if let Some(session) = row.recipient_session {
-                        by_recipient.entry(session.0).or_default().push(row.message_id);
+                        by_recipient
+                            .entry(session.0)
+                            .or_default()
+                            .push(row.message_id);
                     }
                 }
                 for (session_id, msg_ids) in by_recipient {
@@ -1421,7 +1421,12 @@ impl AppState {
                     }
                     let reason = format!("target could not be revived: {}", error.message);
                     if !this
-                        .settle_delivery_if_target_dead(&message_id, &target, &reason, "bus_dm_revive")
+                        .settle_delivery_if_target_dead(
+                            &message_id,
+                            &target,
+                            &reason,
+                            "bus_dm_revive",
+                        )
                         .await
                     {
                         this.record_revive_failure_or_terminalize(
@@ -1606,13 +1611,10 @@ impl AppState {
                     // it is counted for its one-line away summary when a directly addressed message
                     // or explicit resume brings the agent back.
                     if let Some(message_body) = body {
-                        let away = agent_away_status(
-                            &self.store,
-                            m.agent_id.as_deref(),
-                            &m.session_id,
-                        )
-                        .await
-                        .unwrap_or(AgentAwayStatus::Live);
+                        let away =
+                            agent_away_status(&self.store, m.agent_id.as_deref(), &m.session_id)
+                                .await
+                                .unwrap_or(AgentAwayStatus::Live);
                         if matches!(away, AgentAwayStatus::Away | AgentAwayStatus::Archived)
                             && !nexus_bus::broadcast_messages::is_directly_addressed(
                                 nexus_contracts::Scope::Thread,

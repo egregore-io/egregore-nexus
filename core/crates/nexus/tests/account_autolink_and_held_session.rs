@@ -71,11 +71,7 @@ fn sign_attachments(
     payload
 }
 
-fn write_mock_plugins(
-    nexus_home: &Path,
-    accounts_script: &str,
-    identities_script: Option<&str>,
-) {
+fn write_mock_plugins(nexus_home: &Path, accounts_script: &str, identities_script: Option<&str>) {
     let plugins_dir = nexus_home.join("plugins");
     fs::create_dir_all(&plugins_dir).unwrap();
 
@@ -168,7 +164,9 @@ fn write_mock_plugins(
                     hooks: vec![],
                     lifecycle_states: vec![],
                     lifecycle: PluginLifecycleHooks::default(),
-                    capabilities: vec![nexus::cli::plugin_registry::IDENTITIES_CARRIER_CAPABILITY.into()],
+                    capabilities: vec![
+                        nexus::cli::plugin_registry::IDENTITIES_CARRIER_CAPABILITY.into()
+                    ],
                     files: id_files,
                     provider_protocol: None,
                 },
@@ -231,10 +229,7 @@ async fn find_unlinked_agents_lists_only_unlinked_active_agents_when_provider_en
             })
             .await
             .unwrap();
-        Sessions::new(&store)
-            .set_agent_id(&sid, aid)
-            .await
-            .unwrap();
+        Sessions::new(&store).set_agent_id(&sid, aid).await.unwrap();
     }
 
     // Bind vector to an active account.
@@ -317,7 +312,10 @@ esac
         .await
         .expect("sole active account should auto-link and resolve");
     assert_eq!(resolved.account_ref.as_deref(), Some("acc_sole_01"));
-    assert_eq!(resolved.expected_handle.as_deref(), Some("owner@example.com"));
+    assert_eq!(
+        resolved.expected_handle.as_deref(),
+        Some("owner@example.com")
+    );
     assert!(resolved.env_unset.iter().any(|k| k == "ANTHROPIC_API_KEY"));
 
     let recorded = fs::read_to_string(&attach_log).unwrap();
@@ -375,19 +373,26 @@ echo '{"result":{"accounts":[{"id":"acc_disabled","harness":"claude","label":"Ol
 
 #[test]
 fn detect_held_conversation_claude_background_session_and_rejects_injection() {
-    let raw = "That session is running in the background (a7656123). Run claude stop a7656123 first.";
+    let raw =
+        "That session is running in the background (a7656123). Run claude stop a7656123 first.";
     let claude_id = HarnessId::new("claude").unwrap();
     let conflict = harness_registry_by_id(&claude_id)
         .detect_held_conversation(raw)
         .expect("should detect held background session");
     assert_eq!(conflict.external_session_id, "a7656123");
     assert_eq!(conflict.stop_program, "claude");
-    assert_eq!(conflict.stop_args, vec!["stop".to_string(), "a7656123".to_string()]);
+    assert_eq!(
+        conflict.stop_args,
+        vec!["stop".to_string(), "a7656123".to_string()]
+    );
     assert_eq!(conflict.stop_command_display(), "claude stop a7656123");
-    assert!(conflict.summary.contains("already open in a separate Claude background session"));
+    assert!(conflict
+        .summary
+        .contains("already open in a separate Claude background session"));
 
     // Registry-wide scan should find the exact same conflict without knowing the harness.
-    let via_registry = detect_held_conversation_in_output(raw).expect("registry scan finds conflict");
+    let via_registry =
+        detect_held_conversation_in_output(raw).expect("registry scan finds conflict");
     assert_eq!(via_registry, conflict);
 
     // Reject shell metacharacters, CLI flag injection, and plain prose in session id.

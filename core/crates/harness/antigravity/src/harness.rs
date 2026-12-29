@@ -215,7 +215,11 @@ impl AntigravityAdapter {
 
             if needs_session_ws {
                 let session_ws_str = session_ws.to_string_lossy().into_owned();
-                if !ctx.extra_workspace_dirs.iter().any(|d| d == &session_ws_str) {
+                if !ctx
+                    .extra_workspace_dirs
+                    .iter()
+                    .any(|d| d == &session_ws_str)
+                {
                     ctx.extra_workspace_dirs.push(session_ws_str);
                 }
             }
@@ -678,7 +682,8 @@ impl Adapter for AntigravityAdapter {
 
     fn install_unsolicited_relay(
         &self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>> {
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>>
+    {
         Some(self.engine.install_unsolicited_relay())
     }
 
@@ -771,7 +776,8 @@ mod tests {
     }
 
     #[test]
-    fn headless_launch_materializes_standing_instructions_in_session_workspace_and_prunes_on_clear() {
+    fn headless_launch_materializes_standing_instructions_in_session_workspace_and_prunes_on_clear()
+    {
         let base = std::env::temp_dir().join(format!(
             "nexus-agy-headless-instr-{}-{}",
             std::process::id(),
@@ -799,7 +805,10 @@ mod tests {
             LaunchCtx {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 env: vec![
-                    ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+                    (
+                        "NEXUS_HOME".into(),
+                        nexus_home.to_string_lossy().into_owned(),
+                    ),
                     ("NEXUS_SESSION_ID".into(), "s_agy_headless_instr".into()),
                     ("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(), "1".into()),
                 ],
@@ -817,10 +826,17 @@ mod tests {
         // 1. Fresh launch with standing instructions materializes inside session plugin-workspace
         //    and appends --add-dir <plugin-workspace>, leaving project cwd untouched.
         let adapter = AntigravityAdapter::new(make_ctx(Some("Rule marker ONE")));
-        assert!(expected_rules.is_file(), "expected rules file at {}", expected_rules.display());
+        assert!(
+            expected_rules.is_file(),
+            "expected rules file at {}",
+            expected_rules.display()
+        );
         let first_text = std::fs::read_to_string(&expected_rules).unwrap();
         assert!(first_text.contains("Rule marker ONE"));
-        assert!(!cwd.join(".agents").exists(), "must never write rules into project cwd");
+        assert!(
+            !cwd.join(".agents").exists(),
+            "must never write rules into project cwd"
+        );
         let ws_str = expected_ws.to_string_lossy().into_owned();
         let has_add_dir = adapter
             .launch
@@ -848,7 +864,10 @@ mod tests {
 
         // 3. Resume/restart with instructions cleared prunes the stale rules file and omits --add-dir.
         let adapter3 = AntigravityAdapter::new(make_ctx(None));
-        assert!(!expected_rules.exists(), "cleared instructions must prune stale AGENTS.md");
+        assert!(
+            !expected_rules.exists(),
+            "cleared instructions must prune stale AGENTS.md"
+        );
         assert!(!adapter3
             .launch
             .command

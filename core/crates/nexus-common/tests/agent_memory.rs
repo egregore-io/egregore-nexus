@@ -69,7 +69,10 @@ fn defaults_and_response_match_wire_contract() {
         agy.env.get("GOMEMLIMIT").map(String::as_str),
         Some(DEFAULT_AGY_GOMEMLIMIT)
     );
-    assert_eq!(agy.env.get("GOGC").map(String::as_str), Some(DEFAULT_AGY_GOGC));
+    assert_eq!(
+        agy.env.get("GOGC").map(String::as_str),
+        Some(DEFAULT_AGY_GOGC)
+    );
     assert!(resp.agents.is_empty());
 
     let json = serde_json::to_value(&resp).unwrap();
@@ -119,7 +122,10 @@ fn resolve_precedence_merges_global_harness_and_agent_overrides() {
     let agy = settings.resolve("AGY", None);
     assert_eq!(agy.memory_high.as_deref(), Some("2.5G"));
     assert_eq!(agy.memory_max.as_deref(), Some("3G"));
-    assert_eq!(agy.env.get("GOMEMLIMIT").map(String::as_str), Some("1572864000B"));
+    assert_eq!(
+        agy.env.get("GOMEMLIMIT").map(String::as_str),
+        Some("1572864000B")
+    );
     assert_eq!(
         parse_go_mem_limit_bytes(agy.env.get("GOMEMLIMIT").unwrap()).unwrap(),
         1_572_864_000
@@ -130,7 +136,10 @@ fn resolve_precedence_merges_global_harness_and_agent_overrides() {
     let agent = settings.resolve("agy", Some("a_01JAGENT"));
     assert_eq!(agent.memory_high.as_deref(), Some("2.5G"));
     assert_eq!(agent.memory_max.as_deref(), Some("6G"));
-    assert_eq!(agent.env.get("GOMEMLIMIT").map(String::as_str), Some("3145728000B"));
+    assert_eq!(
+        agent.env.get("GOMEMLIMIT").map(String::as_str),
+        Some("3145728000B")
+    );
     assert_eq!(
         parse_go_mem_limit_bytes(agent.env.get("GOMEMLIMIT").unwrap()).unwrap(),
         3_145_728_000
@@ -387,12 +396,18 @@ fn persist_writes_0600_atomically_refuses_symlinks_and_loads_config_overlay() {
         assert_eq!(cfg.agent_memory.global.memory_high.as_deref(), Some("3G"));
         assert_eq!(cfg.agent_memory.global.memory_max.as_deref(), Some("5G"));
         let agy = cfg.agent_memory.resolve("agy", None);
-        assert_eq!(agy.env.get("GOMEMLIMIT").map(String::as_str), Some("1572864000B"));
+        assert_eq!(
+            agy.env.get("GOMEMLIMIT").map(String::as_str),
+            Some("1572864000B")
+        );
         assert_eq!(
             parse_go_mem_limit_bytes(agy.env.get("GOMEMLIMIT").unwrap()).unwrap(),
             1_572_864_000
         );
-        assert_eq!(agy.env.get("GOGC").map(String::as_str), Some(DEFAULT_AGY_GOGC));
+        assert_eq!(
+            agy.env.get("GOGC").map(String::as_str),
+            Some(DEFAULT_AGY_GOGC)
+        );
     }
 
     // Config::try_load loads TOML + agent-memory.json overlay (json wins over toml)
@@ -491,15 +506,16 @@ fn systemd_memory_property_normalizes_finite_values_to_decimal_bytes_and_keeps_i
         Some("2G"),
         Some("3G"),
     ));
-    let bad_with_opt_out = rt.block_on(systemd_scope::wrap_in_systemd_user_scope_with_memory_async(
-        "acp",
-        "agy",
-        "/usr/bin/agy",
-        &["acp".to_string()],
-        false,
-        Some("15M"),
-        None,
-    ));
+    let bad_with_opt_out =
+        rt.block_on(systemd_scope::wrap_in_systemd_user_scope_with_memory_async(
+            "acp",
+            "agy",
+            "/usr/bin/agy",
+            &["acp".to_string()],
+            false,
+            Some("15M"),
+            None,
+        ));
     match prev {
         Some(v) => std::env::set_var(systemd_scope::NO_SYSTEMD_SCOPE_ENV, v),
         None => std::env::remove_var(systemd_scope::NO_SYSTEMD_SCOPE_ENV),
@@ -952,7 +968,10 @@ fn per_agent_modes_effective_resolution_validation_and_legacy_json_migration() {
     let resolved_custom_agy = settings.resolve("agy", Some("a_custom"));
     assert_eq!(resolved_custom_agy.tasks_max, Some(1024));
     assert_eq!(
-        resolved_custom_agy.env.get("GOMEMLIMIT").map(String::as_str),
+        resolved_custom_agy
+            .env
+            .get("GOMEMLIMIT")
+            .map(String::as_str),
         Some("3145728000B")
     );
     assert_eq!(
@@ -1053,7 +1072,15 @@ fn per_agent_modes_effective_resolution_validation_and_legacy_json_migration() {
     .unwrap();
     assert!(bad_conflict.into_settings().is_err());
 
-    for bad_id in ["", "bad id", "../escape", "a/b", "a\\b", "a\nb", &"a".repeat(257)] {
+    for bad_id in [
+        "",
+        "bad id",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "a\nb",
+        &"a".repeat(257),
+    ] {
         assert!(
             validate_agent_id(bad_id).is_err(),
             "expected agent id {bad_id:?} to be rejected"

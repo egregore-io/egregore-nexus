@@ -316,7 +316,10 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    assert_eq!(discover_proxy_package_dir(&home).as_deref(), Some(pkg_dir.as_path()));
+    assert_eq!(
+        discover_proxy_package_dir(&home).as_deref(),
+        Some(pkg_dir.as_path())
+    );
 
     let store = Arc::new(
         Store::open(home.join("nexus.db").to_str().unwrap())
@@ -407,7 +410,10 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
         .args(["-9", "-f", &cfg_path_str])
         .status()
         .expect("pkill available");
-    assert!(kill_status.success(), "expected to kill supervised proxy child");
+    assert!(
+        kill_status.success(),
+        "expected to kill supervised proxy child"
+    );
 
     // Wait for supervisor to restart nexus-proxy with a new instanceId and rebind active routes.
     let mut restarted_instance = None;
@@ -420,8 +426,8 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
             }
         }
     }
-    let second_instance_id =
-        restarted_instance.expect("proxy supervisor must restart crashed proxy with new instanceId");
+    let second_instance_id = restarted_instance
+        .expect("proxy supervisor must restart crashed proxy with new instanceId");
     assert_ne!(second_instance_id, first_instance_id);
 
     // Give rebind loop a moment to attach updated route handles.
@@ -432,12 +438,14 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
             && pty.codex_proxy_base_url(&codex_sid).as_deref() == Some(original_codex_url.as_str())
         {
             // Confirm persisted route records now hold the new instanceId and ownershipRevision >= 2.
-            let c_rec_path = home
-                .join("runtime/claude-proxy-routes")
-                .join(format!("{}.json", nexus_common::sha256_hex(claude_sid.0.as_bytes())));
-            let x_rec_path = home
-                .join("runtime/codex-proxy-routes")
-                .join(format!("{}.json", nexus_common::sha256_hex(codex_sid.0.as_bytes())));
+            let c_rec_path = home.join("runtime/claude-proxy-routes").join(format!(
+                "{}.json",
+                nexus_common::sha256_hex(claude_sid.0.as_bytes())
+            ));
+            let x_rec_path = home.join("runtime/codex-proxy-routes").join(format!(
+                "{}.json",
+                nexus_common::sha256_hex(codex_sid.0.as_bytes())
+            ));
             let c_json: Value =
                 serde_json::from_slice(&std::fs::read(&c_rec_path).unwrap()).unwrap();
             let x_json: Value =
@@ -505,32 +513,26 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
         "Codex restore must reject mismatched agent owner"
     );
 
-    let restored_claude = claude_route::restore_proxy_route(
-        &state,
-        "agt_c1",
-        &claude_sid.0,
-        &claude_sid.0,
-    )
-    .await
-    .expect("AdoptMux Claude restore must succeed across new proxy instanceId");
+    let restored_claude =
+        claude_route::restore_proxy_route(&state, "agt_c1", &claude_sid.0, &claude_sid.0)
+            .await
+            .expect("AdoptMux Claude restore must succeed across new proxy instanceId");
     assert_eq!(restored_claude.base_url, original_claude_url);
 
-    let restored_codex = codex_route::restore_codex_proxy_route(
-        &state,
-        "agt_x1",
-        &codex_sid.0,
-        &codex_sid.0,
-    )
-    .await
-    .expect("AdoptMux Codex restore must succeed across new proxy instanceId");
+    let restored_codex =
+        codex_route::restore_codex_proxy_route(&state, "agt_x1", &codex_sid.0, &codex_sid.0)
+            .await
+            .expect("AdoptMux Codex restore must succeed across new proxy instanceId");
     assert_eq!(restored_codex.base_url, original_codex_url);
 
-    let c_rec_path = home
-        .join("runtime/claude-proxy-routes")
-        .join(format!("{}.json", nexus_common::sha256_hex(claude_sid.0.as_bytes())));
-    let x_rec_path = home
-        .join("runtime/codex-proxy-routes")
-        .join(format!("{}.json", nexus_common::sha256_hex(codex_sid.0.as_bytes())));
+    let c_rec_path = home.join("runtime/claude-proxy-routes").join(format!(
+        "{}.json",
+        nexus_common::sha256_hex(claude_sid.0.as_bytes())
+    ));
+    let x_rec_path = home.join("runtime/codex-proxy-routes").join(format!(
+        "{}.json",
+        nexus_common::sha256_hex(codex_sid.0.as_bytes())
+    ));
     let c_after: Value = serde_json::from_slice(&std::fs::read(&c_rec_path).unwrap()).unwrap();
     let x_after: Value = serde_json::from_slice(&std::fs::read(&x_rec_path).unwrap()).unwrap();
     assert_eq!(c_after["instanceId"], third_instance_id);
@@ -540,7 +542,9 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
 
     drop(restored_claude);
     drop(restored_codex);
-    restarted_handle.shutdown_with_budget(Duration::from_secs(3)).await;
+    restarted_handle
+        .shutdown_with_budget(Duration::from_secs(3))
+        .await;
 
     clear_proxy_env();
     match prev_nexus_home {
@@ -670,7 +674,10 @@ impl nexus::operator_provenance::ProcessProvenanceProbe for IsolatedDaemonServic
         Some(unsafe { libc::geteuid() })
     }
 
-    fn inspect_process(&self, pid: u32) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+    fn inspect_process(
+        &self,
+        pid: u32,
+    ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
         Ok(nexus::operator_provenance::ProcessSnapshot {
             pid,
             ppid: Some(1),
@@ -755,12 +762,9 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
         cfg.gateway_projection,
         boot_epoch.clone(),
     );
-    let _gw_sock = spawn_gateway_stream_socket(
-        store.clone(),
-        gateway_stream.clone(),
-        boot_epoch.clone(),
-    )
-    .expect("gateway stream socket");
+    let _gw_sock =
+        spawn_gateway_stream_socket(store.clone(), gateway_stream.clone(), boot_epoch.clone())
+            .expect("gateway stream socket");
 
     let state = AppState::wire_pty_with_gateway_stream(store.clone(), &cfg, Some(gateway_stream));
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -793,7 +797,8 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
     let gw_script = std::env::var("NEXUS_E2E_GATEWAY_SCRIPT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../gateway/scripts/nexus-gateway.mjs")
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../gateway/scripts/nexus-gateway.mjs")
         });
     let rec_python = std::env::var("NEXUS_E2E_RECORDING_PYTHON")
         .map(PathBuf::from)
@@ -858,7 +863,10 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        assert!(home.join("gateway.json").is_file(), "isolated gateway.json must appear");
+        assert!(
+            home.join("gateway.json").is_file(),
+            "isolated gateway.json must appear"
+        );
         eprintln!("E2E [2/5] PASS: isolated Gateway + PACT recorder listening on {gw_url}");
     }
 
@@ -1000,17 +1008,27 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
         codex_text.contains(codex_canary),
         "Codex reply must reflect Roles standingInstructions canary; got {codex_text:?}"
     );
-    assert!(claude_input_seen, "Claude turn must trigger proxy input_seen over daemon IPC");
-    assert!(codex_input_seen, "Codex turn must trigger proxy input_seen over daemon IPC");
-    eprintln!("E2E [3/5] PASS: Both Claude & Codex applied Roles canary and emitted proxy input_seen");
+    assert!(
+        claude_input_seen,
+        "Claude turn must trigger proxy input_seen over daemon IPC"
+    );
+    assert!(
+        codex_input_seen,
+        "Codex turn must trigger proxy input_seen over daemon IPC"
+    );
+    eprintln!(
+        "E2E [3/5] PASS: Both Claude & Codex applied Roles canary and emitted proxy input_seen"
+    );
 
     // 4. Verify proxy route records have firstRequestWitnessId acked for BOTH Claude and Codex!
-    let c_rec_path = home
-        .join("runtime/claude-proxy-routes")
-        .join(format!("{}.json", nexus_common::sha256_hex(claude_sid.as_bytes())));
-    let x_rec_path = home
-        .join("runtime/codex-proxy-routes")
-        .join(format!("{}.json", nexus_common::sha256_hex(codex_sid.as_bytes())));
+    let c_rec_path = home.join("runtime/claude-proxy-routes").join(format!(
+        "{}.json",
+        nexus_common::sha256_hex(claude_sid.as_bytes())
+    ));
+    let x_rec_path = home.join("runtime/codex-proxy-routes").join(format!(
+        "{}.json",
+        nexus_common::sha256_hex(codex_sid.as_bytes())
+    ));
     let mut c_witness = None;
     let mut x_witness = None;
     for _ in 0..40 {
@@ -1029,8 +1047,14 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    assert!(c_witness.is_some(), "Claude route must have acked firstRequestWitnessId");
-    assert!(x_witness.is_some(), "Codex route must have acked firstRequestWitnessId");
+    assert!(
+        c_witness.is_some(),
+        "Claude route must have acked firstRequestWitnessId"
+    );
+    assert!(
+        x_witness.is_some(),
+        "Codex route must have acked firstRequestWitnessId"
+    );
     eprintln!(
         "E2E [4/5] PASS: firstRequestWitnessId acked (claude={c_witness:?}, codex={x_witness:?})"
     );
@@ -1050,7 +1074,10 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
             "expected PACT recording artifacts under isolated {}",
             rec_root.display()
         );
-        eprintln!("E2E [5/5] PASS: {pact_count} PACT recording files committed under {}", rec_root.display());
+        eprintln!(
+            "E2E [5/5] PASS: {pact_count} PACT recording files committed under {}",
+            rec_root.display()
+        );
     }
 
     // Clean teardown

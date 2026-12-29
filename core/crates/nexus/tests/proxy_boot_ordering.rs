@@ -69,7 +69,10 @@ async fn daemon_boot_proxy_barrier_blocks_revive_without_deadlocking_ingress() {
             .await
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(!waiter.is_finished(), "waiter must stay parked until proxy settles");
+    assert!(
+        !waiter.is_finished(),
+        "waiter must stay parked until proxy settles"
+    );
 
     state.mark_proxy_boot_settled();
     assert!(state.is_proxy_boot_settled());
@@ -128,7 +131,9 @@ async fn daemon_boot_arms_boot_migration_barrier_while_standalone_wiring_does_no
         !daemon_no_proxy.plugin_manager.is_boot_migrations_settled(),
         "daemon boot must arm boot migration barrier even when proxy boot wait is disabled"
     );
-    daemon_no_proxy.plugin_manager.mark_boot_migrations_settled();
+    daemon_no_proxy
+        .plugin_manager
+        .mark_boot_migrations_settled();
     daemon_no_proxy
         .wait_for_runtime_identity_ready()
         .await
@@ -136,7 +141,9 @@ async fn daemon_boot_arms_boot_migration_barrier_while_standalone_wiring_does_no
 
     let daemon_with_proxy = AppState::wire_pty_for_daemon_boot(store, &cfg, None, None, true);
     assert!(
-        !daemon_with_proxy.plugin_manager.is_boot_migrations_settled(),
+        !daemon_with_proxy
+            .plugin_manager
+            .is_boot_migrations_settled(),
         "daemon boot must arm boot migration barrier when proxy boot wait is enabled"
     );
     daemon_with_proxy

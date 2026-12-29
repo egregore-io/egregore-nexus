@@ -158,7 +158,13 @@ fn spoofed_authority_and_unstructured_provider_text_are_refused() {
         Some(&key())
     ));
 
-    for bad_marker in [json!(false), json!("true"), json!(1), json!(null), json!({})] {
+    for bad_marker in [
+        json!(false),
+        json!("true"),
+        json!(1),
+        json!(null),
+        json!({}),
+    ] {
         let mut malformed = request();
         let mut malformed_body: Value =
             serde_json::from_str(malformed["body"].as_str().unwrap()).unwrap();
@@ -639,8 +645,11 @@ fn upgrade_replay_after_legacy_commit_and_origin_history_recovers_same_receipt()
         let report_done = "a".repeat(64);
         let legacy_done_params =
             legacy_request_for_report(&agent_id, &report_done, Some(json!(true)));
-        let legacy_done_intent =
-            new_peer_delivery_intent("cmd_legacy_done_lost_ack", &report_done, &legacy_done_params);
+        let legacy_done_intent = new_peer_delivery_intent(
+            "cmd_legacy_done_lost_ack",
+            &report_done,
+            &legacy_done_params,
+        );
         let legacy_done_request_bytes = legacy_done_intent.request_json.clone();
         commands.insert_pending(legacy_done_intent).await.unwrap();
         assert!(command_worker::process_next(&state).await.unwrap());
@@ -738,7 +747,10 @@ fn upgrade_replay_after_legacy_commit_and_origin_history_recovers_same_receipt()
         .await
         .unwrap();
         assert!(response_done.error.is_none(), "{:?}", response_done.error);
-        assert_eq!(response_done.result.unwrap()["messageId"], original_message_id);
+        assert_eq!(
+            response_done.result.unwrap()["messageId"],
+            original_message_id
+        );
         let persisted_done = commands
             .get("cmd_legacy_done_lost_ack")
             .await
@@ -894,12 +906,11 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
     use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
     use nexus_common::{now, Config};
     use nexus_contracts::{
-        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope,
-        SessionId,
+        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope, SessionId,
     };
     use nexus_store::repos::{
-        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime,
-        NewSession, Sessions,
+        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime, NewSession,
+        Sessions,
     };
     use nexus_store::Store;
     use std::sync::Arc;
@@ -1029,7 +1040,13 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
         }
     };
 
-    insert_dm("m_local_dead", "a_bravo_dead", "s_bravo_dead", "hi dead bravo").await;
+    insert_dm(
+        "m_local_dead",
+        "a_bravo_dead",
+        "s_bravo_dead",
+        "hi dead bravo",
+    )
+    .await;
     state.wake_dm_agent(
         Some("bravo-dead".into()),
         Some(AgentId("a_bravo_dead".into())),
@@ -1079,7 +1096,8 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
     assert!(
         alice_inbox
             .iter()
-            .any(|(_, msg)| msg.provenance.kind == Kind::Notification && msg.body.contains("target_dead")),
+            .any(|(_, msg)| msg.provenance.kind == Kind::Notification
+                && msg.body.contains("target_dead")),
         "local sender alice must receive target_dead failure notice in inbox, got: {alice_inbox:?}"
     );
     assert!(
@@ -1098,12 +1116,11 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
     use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
     use nexus_common::{now, Config};
     use nexus_contracts::{
-        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope,
-        SessionId,
+        AgentId, GatewayProjectionKind, Message, MessageId, ProjectId, Provenance, Scope, SessionId,
     };
     use nexus_store::repos::{
-        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime,
-        NewSession, Sessions,
+        AgentRuntimes, Agents, DaemonState, Inbox, Messages, NewAgent, NewAgentRuntime, NewSession,
+        Sessions,
     };
     use nexus_store::Store;
     use std::sync::Arc;
@@ -1114,8 +1131,18 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
 
     // Online sender alice + live dead-agent session for attempt=0 notification anti-loop check.
     for (aid, name, sid, presence) in [
-        ("a_alice_boot_t1032", "alice", "s_alice_boot_t1032", "online"),
-        ("a_bravo_dead_notif", "bravo-dead-notif", "s_bravo_dead_notif", "offline"),
+        (
+            "a_alice_boot_t1032",
+            "alice",
+            "s_alice_boot_t1032",
+            "online",
+        ),
+        (
+            "a_bravo_dead_notif",
+            "bravo-dead-notif",
+            "s_bravo_dead_notif",
+            "offline",
+        ),
     ] {
         Agents::new(&store)
             .create(NewAgent {
@@ -1222,7 +1249,11 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
         relay: None,
     };
     Messages::new(&store)
-        .insert_with_agents(&notif_msg, Some("a_alice_boot_t1032"), Some("a_bravo_dead_notif"))
+        .insert_with_agents(
+            &notif_msg,
+            Some("a_alice_boot_t1032"),
+            Some("a_bravo_dead_notif"),
+        )
         .await
         .unwrap();
     Inbox::new(&store)
@@ -1328,7 +1359,10 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
     boot_settled.sort();
     assert_eq!(
         boot_settled,
-        vec!["m_boot_dead_dm".to_string(), "m_boot_dead_notif".to_string()],
+        vec![
+            "m_boot_dead_dm".to_string(),
+            "m_boot_dead_notif".to_string()
+        ],
         "boot dead-lettering must project delivery.settled for both rows"
     );
 
@@ -1338,7 +1372,9 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
         .unwrap();
     let failure_notices: Vec<_> = alice_boot_inbox
         .iter()
-        .filter(|(_, msg)| msg.provenance.kind == Kind::Notification && msg.body.contains("target_dead"))
+        .filter(|(_, msg)| {
+            msg.provenance.kind == Kind::Notification && msg.body.contains("target_dead")
+        })
         .collect();
     assert_eq!(
         failure_notices.len(),

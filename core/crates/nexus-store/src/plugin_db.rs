@@ -191,7 +191,10 @@ pub fn validate_table_prefix_for_tier(
     }
     // Reject any prefix matching `<core_table>_` (e.g., `agents_`, `sessions_`, `sources_`)
     // OR that is a prefix of a known core table name!
-    if prefix.strip_suffix('_').is_some_and(is_core_protected_table) {
+    if prefix
+        .strip_suffix('_')
+        .is_some_and(is_core_protected_table)
+    {
         return Err(PluginDbError::Invalid(format!(
             "plugin storage prefix '{prefix}' matches protected core table name"
         )));
@@ -291,7 +294,10 @@ pub struct PluginDbPolicy {
 }
 
 impl PluginDbPolicy {
-    pub fn effective_write_budget(&self, mode: PluginBatchMode) -> Result<PluginWriteBudget, PluginDbError> {
+    pub fn effective_write_budget(
+        &self,
+        mode: PluginBatchMode,
+    ) -> Result<PluginWriteBudget, PluginDbError> {
         match mode {
             PluginBatchMode::Normal => Ok(self
                 .budget_override
@@ -347,7 +353,9 @@ impl SqlParam {
                     }
                     Ok(Self::Real(f))
                 } else {
-                    Err(PluginDbError::Invalid("unsupported numeric SQL param".into()))
+                    Err(PluginDbError::Invalid(
+                        "unsupported numeric SQL param".into(),
+                    ))
                 }
             }
             Value::String(s) => Ok(Self::Text(s.clone())),
@@ -360,7 +368,8 @@ impl SqlParam {
                     }
                 }
                 Err(PluginDbError::Invalid(
-                    "unsupported object SQL param (serialize JSON to text or use {$blobBase64})".into(),
+                    "unsupported object SQL param (serialize JSON to text or use {$blobBase64})"
+                        .into(),
                 ))
             }
             Value::Array(_) => Err(PluginDbError::Invalid(
@@ -395,7 +404,12 @@ impl SqlStatement {
     }
 
     fn approx_bytes(&self) -> usize {
-        self.sql.len() + self.params.iter().map(SqlParam::approx_bytes).sum::<usize>()
+        self.sql.len()
+            + self
+                .params
+                .iter()
+                .map(SqlParam::approx_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -498,8 +512,15 @@ impl PluginRateWindow {
         }
     }
 
-    fn admit(&mut self, budget: &PluginWriteBudget, bytes: usize, now: Instant) -> Result<(), PluginDbError> {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+    fn admit(
+        &mut self,
+        budget: &PluginWriteBudget,
+        bytes: usize,
+        now: Instant,
+    ) -> Result<(), PluginDbError> {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         self.tokens = (self.tokens + elapsed * (budget.max_writes_per_sec as f64))
             .min(budget.burst_writes as f64);
         self.last_refill = now;
@@ -864,10 +885,7 @@ impl PluginDbEngine {
         validate_table_prefix_for_tier(&policy.prefix, policy.tier)?;
         let token = generate_plugin_token(&policy.plugin_id);
         let token_hash = sha256_bytes(token.as_bytes());
-        let mut state = self
-            .credentials
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut state = self.credentials.write().unwrap_or_else(|p| p.into_inner());
         // Reject prefix overlap with any other registered plugin (`ab_` vs `ab_c_`).
         for (other_id, other_pol) in &state.policies {
             if other_id == &policy.plugin_id {
@@ -885,9 +903,7 @@ impl PluginDbEngine {
         if let Some(old) = state.by_plugin.remove(&policy.plugin_id) {
             state.by_hash.remove(&old.token_hash);
         }
-        state
-            .by_hash
-            .insert(token_hash, policy.plugin_id.clone());
+        state.by_hash.insert(token_hash, policy.plugin_id.clone());
         state
             .by_plugin
             .insert(policy.plugin_id.clone(), TokenRecord { token_hash });
@@ -901,10 +917,7 @@ impl PluginDbEngine {
         plugin_id: &str,
         updater: impl FnOnce(&mut PluginDbPolicy),
     ) -> Result<(), PluginDbError> {
-        let mut state = self
-            .credentials
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut state = self.credentials.write().unwrap_or_else(|p| p.into_inner());
         let policy = state.policies.get_mut(plugin_id).ok_or_else(|| {
             PluginDbError::Unauthorized(format!("no active credential for plugin '{plugin_id}'"))
         })?;
@@ -919,10 +932,7 @@ impl PluginDbEngine {
 
     /// Revoke a plugin's boot-scoped DB credential immediately (on disable/remove).
     pub fn revoke_credential(&self, plugin_id: &str) {
-        let mut state = self
-            .credentials
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut state = self.credentials.write().unwrap_or_else(|p| p.into_inner());
         if let Some(old) = state.by_plugin.remove(plugin_id) {
             state.by_hash.remove(&old.token_hash);
         }
@@ -945,10 +955,7 @@ impl PluginDbEngine {
             ));
         }
         let hash = sha256_bytes(token.as_bytes());
-        let state = self
-            .credentials
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
+        let state = self.credentials.read().unwrap_or_else(|p| p.into_inner());
         let plugin_id = state.by_hash.get(&hash).ok_or_else(|| {
             PluginDbError::Unauthorized("unknown or revoked plugin credential".into())
         })?;
@@ -1021,19 +1028,17 @@ impl PluginDbEngine {
                     .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(per_plugin_limit)))
                     .clone()
             };
-            let plugin_permit = tokio::time::timeout(
-                READ_PERMIT_WAIT_TIMEOUT,
-                plugin_sem.acquire_owned(),
-            )
-            .await
-            .map_err(|_| {
-                log_budget_hit(&policy.plugin_id, "read_concurrency_per_plugin");
-                PluginDbError::RateLimited(format!(
-                    "plugin '{}' concurrent read limit exceeded (max {})",
-                    policy.plugin_id, per_plugin_limit
-                ))
-            })?
-            .map_err(|_| PluginDbError::Store("plugin read semaphore closed".into()))?;
+            let plugin_permit =
+                tokio::time::timeout(READ_PERMIT_WAIT_TIMEOUT, plugin_sem.acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        log_budget_hit(&policy.plugin_id, "read_concurrency_per_plugin");
+                        PluginDbError::RateLimited(format!(
+                            "plugin '{}' concurrent read limit exceeded (max {})",
+                            policy.plugin_id, per_plugin_limit
+                        ))
+                    })?
+                    .map_err(|_| PluginDbError::Store("plugin read semaphore closed".into()))?;
             let global_permit = tokio::time::timeout(
                 READ_PERMIT_WAIT_TIMEOUT,
                 self.read_semaphore.clone().acquire_owned(),
@@ -1098,7 +1103,8 @@ impl PluginDbEngine {
                             .saturating_duration_since(Instant::now())
                             .as_millis()
                             .min(deadline_ms as u128)
-                            .clamp(1, i32::MAX as u128) as u64;
+                            .clamp(1, i32::MAX as u128)
+                            as u64;
                         opened_counter.fetch_add(1, Ordering::Relaxed);
                         let raw = open_raw_sqlite_with_busy_timeout(&db_path, true, open_busy_ms)?;
                         // Re-read file identity after open so a concurrent replacement before open
@@ -1150,8 +1156,9 @@ impl PluginDbEngine {
         )
         .await
         {
-            Ok(joined) => joined
-                .map_err(|e| PluginDbError::Store(format!("query worker panicked: {e}")))?,
+            Ok(joined) => {
+                joined.map_err(|e| PluginDbError::Store(format!("query worker panicked: {e}")))?
+            }
             Err(_) => {
                 log_deadline_hit(&timeout_plugin_id, "query", deadline_ms);
                 Err(PluginDbError::Timeout(format!(
@@ -1321,7 +1328,9 @@ impl PluginDbEngine {
         statements: Vec<SqlStatement>,
     ) -> Result<PluginBatchResult, PluginDbError> {
         if statements.is_empty() {
-            return Err(PluginDbError::Invalid("core write batch cannot be empty".into()));
+            return Err(PluginDbError::Invalid(
+                "core write batch cannot be empty".into(),
+            ));
         }
         let (tx, rx) = oneshot::channel();
         {
@@ -1373,9 +1382,11 @@ impl PluginDbEngine {
     ) -> Result<Option<String>, PluginDbError> {
         let plugin_id = plugin_id.to_string();
         let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || read_plugin_migration_completed_sync(&db_path, &plugin_id))
-            .await
-            .map_err(|e| PluginDbError::Store(format!("migration marker query join error: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            read_plugin_migration_completed_sync(&db_path, &plugin_id)
+        })
+        .await
+        .map_err(|e| PluginDbError::Store(format!("migration marker query join error: {e}")))?
     }
 
     /// Persist the durable core-owned migration completion marker for `plugin_id` in `nexus.db`
@@ -1440,11 +1451,13 @@ impl PluginDbEngine {
             if guard.shutdown {
                 return Err(PluginDbError::Store("writer queue is shut down".into()));
             }
-            guard.core_queue.push_back(CoreWriteOp::ClearVolatilePrefix {
-                prefix: prefix.to_string(),
-                enqueued_at: Instant::now(),
-                reply: tx,
-            });
+            guard
+                .core_queue
+                .push_back(CoreWriteOp::ClearVolatilePrefix {
+                    prefix: prefix.to_string(),
+                    enqueued_at: Instant::now(),
+                    reply: tx,
+                });
             cv.notify_one();
         }
         rx.await
@@ -1594,11 +1607,7 @@ fn take_idle_read_conn(
     outcome
 }
 
-fn return_idle_read_conn(
-    pool: &Arc<Mutex<ReadPoolState>>,
-    conn: PooledReadConn,
-    db_path: &Path,
-) {
+fn return_idle_read_conn(pool: &Arc<Mutex<ReadPoolState>>, conn: PooledReadConn, db_path: &Path) {
     let Some(conn_id) = conn.file_id else {
         drop(conn);
         return;
@@ -1654,11 +1663,8 @@ pub fn read_plugin_migration_completed_sync(
         if !has_table {
             return Ok(None);
         }
-        let stmt = prepare_single_statement(
-            raw,
-            "SELECT value FROM daemon_state WHERE key = ?1",
-        )
-        .map_err(|(_, m)| PluginDbError::Store(m))?;
+        let stmt = prepare_single_statement(raw, "SELECT value FROM daemon_state WHERE key = ?1")
+            .map_err(|(_, m)| PluginDbError::Store(m))?;
         bind_params(raw, stmt.0, &[SqlParam::Text(key)])?;
         match unsafe { ffi::sqlite3_step(stmt.0) } {
             ffi::SQLITE_ROW => Ok(Some(col_text(stmt.0, 0))),
@@ -1819,8 +1825,8 @@ pub fn compute_sqlite_table_digest_sync(
                             }
                             ffi::SQLITE_TEXT => {
                                 let ptr = unsafe { ffi::sqlite3_column_text(stmt.0, i) };
-                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0)
-                                    as usize;
+                                let len =
+                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0) as usize;
                                 let bytes = if ptr.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -1832,8 +1838,8 @@ pub fn compute_sqlite_table_digest_sync(
                             }
                             ffi::SQLITE_BLOB => {
                                 let ptr = unsafe { ffi::sqlite3_column_blob(stmt.0, i) };
-                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0)
-                                    as usize;
+                                let len =
+                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0) as usize;
                                 let bytes = if ptr.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -1850,9 +1856,8 @@ pub fn compute_sqlite_table_digest_sync(
                     }
                     let h = hasher.finalize();
                     for lane in 0..4 {
-                        let chunk: [u8; 8] = h[lane * 8..(lane + 1) * 8]
-                            .try_into()
-                            .unwrap_or([0u8; 8]);
+                        let chunk: [u8; 8] =
+                            h[lane * 8..(lane + 1) * 8].try_into().unwrap_or([0u8; 8]);
                         acc[lane] = acc[lane].wrapping_add(u64::from_le_bytes(chunk));
                     }
                 }
@@ -2042,13 +2047,17 @@ pub fn read_legacy_sqlite_table_page_sync(
                         let col_type = unsafe { ffi::sqlite3_column_type(stmt.0, i) };
                         let val = match col_type {
                             ffi::SQLITE_NULL => Value::Null,
-                            ffi::SQLITE_INTEGER => json!(unsafe { ffi::sqlite3_column_int64(stmt.0, i) }),
-                            ffi::SQLITE_FLOAT => json!(unsafe { ffi::sqlite3_column_double(stmt.0, i) }),
+                            ffi::SQLITE_INTEGER => {
+                                json!(unsafe { ffi::sqlite3_column_int64(stmt.0, i) })
+                            }
+                            ffi::SQLITE_FLOAT => {
+                                json!(unsafe { ffi::sqlite3_column_double(stmt.0, i) })
+                            }
                             ffi::SQLITE_TEXT => Value::String(col_text(stmt.0, i)),
                             ffi::SQLITE_BLOB => {
                                 let ptr = unsafe { ffi::sqlite3_column_blob(stmt.0, i) };
-                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0)
-                                    as usize;
+                                let len =
+                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0) as usize;
                                 let bytes = if ptr.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -2164,7 +2173,11 @@ fn writer_loop(
                 let wait_ms = enqueued_at.elapsed().as_millis() as u64;
                 let exec_start = Instant::now();
                 let res = execute_drop_plugin_prefix(raw, &prefix);
-                log_write_wait("core.purge", wait_ms, exec_start.elapsed().as_millis() as u64);
+                log_write_wait(
+                    "core.purge",
+                    wait_ms,
+                    exec_start.elapsed().as_millis() as u64,
+                );
                 let _ = reply.send(res);
             }
             QueuedOp::Core(CoreWriteOp::ClearVolatilePrefix {
@@ -2175,7 +2188,11 @@ fn writer_loop(
                 let wait_ms = enqueued_at.elapsed().as_millis() as u64;
                 let exec_start = Instant::now();
                 let res = execute_clear_volatile_prefix(raw, &prefix, &denial_log);
-                log_write_wait("core.volatile", wait_ms, exec_start.elapsed().as_millis() as u64);
+                log_write_wait(
+                    "core.volatile",
+                    wait_ms,
+                    exec_start.elapsed().as_millis() as u64,
+                );
                 let _ = reply.send(res);
             }
             QueuedOp::Plugin(PluginWriteOp {
@@ -2212,15 +2229,14 @@ fn writer_loop(
                         thread::sleep(Duration::from_millis(2));
                     }
                 }
-                let (res, hold_ms) =
-                    execute_plugin_write_batch(
-                        raw,
-                        &policy,
-                        &statements,
-                        max_txn_ms,
-                        &denial_log,
-                        &mut published,
-                    );
+                let (res, hold_ms) = execute_plugin_write_batch(
+                    raw,
+                    &policy,
+                    &statements,
+                    max_txn_ms,
+                    &denial_log,
+                    &mut published,
+                );
                 if !is_migration {
                     global_write_budget
                         .lock()
@@ -2320,13 +2336,12 @@ fn exec_raw_sql_with_busy_retry(
     sql: &str,
     max_attempts: usize,
 ) -> Result<(), PluginDbError> {
-    let c_sql = CString::new(sql)
-        .map_err(|_| PluginDbError::Invalid("SQL contains NUL byte".into()))?;
+    let c_sql =
+        CString::new(sql).map_err(|_| PluginDbError::Invalid("SQL contains NUL byte".into()))?;
     for attempt in 0..=max_attempts {
         let mut errmsg: *mut c_char = ptr::null_mut();
-        let rc = unsafe {
-            ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg)
-        };
+        let rc =
+            unsafe { ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
         if rc == ffi::SQLITE_OK {
             return Ok(());
         }
@@ -2350,12 +2365,10 @@ fn exec_raw_sql_with_busy_retry(
 }
 
 fn exec_raw_sql(raw: *mut ffi::sqlite3, sql: &str) -> Result<(), PluginDbError> {
-    let c_sql = CString::new(sql)
-        .map_err(|_| PluginDbError::Invalid("SQL contains NUL byte".into()))?;
+    let c_sql =
+        CString::new(sql).map_err(|_| PluginDbError::Invalid("SQL contains NUL byte".into()))?;
     let mut errmsg: *mut c_char = ptr::null_mut();
-    let rc = unsafe {
-        ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg)
-    };
+    let rc = unsafe { ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
     if rc != ffi::SQLITE_OK {
         let msg = if !errmsg.is_null() {
             let s = unsafe { CStr::from_ptr(errmsg).to_string_lossy().into_owned() };
@@ -2713,9 +2726,7 @@ fn evaluate_authorizer_rule(
                 _ => false,
             }
         }
-        ffi::SQLITE_CREATE_TABLE
-        | ffi::SQLITE_DROP_TABLE
-        | ffi::SQLITE_ANALYZE => {
+        ffi::SQLITE_CREATE_TABLE | ffi::SQLITE_DROP_TABLE | ffi::SQLITE_ANALYZE => {
             ctx.allow_write && is_main_db(db_name) && arg1.is_some_and(own)
         }
         ffi::SQLITE_REINDEX => {
@@ -2841,9 +2852,7 @@ fn prepare_single_statement(
         .map_err(|_| (ffi::SQLITE_MISUSE, "SQL statement contains NUL byte".into()))?;
     let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
     let mut tail: *const c_char = ptr::null();
-    let rc = unsafe {
-        ffi::sqlite3_prepare_v2(raw, c_sql.as_ptr(), -1, &mut stmt, &mut tail)
-    };
+    let rc = unsafe { ffi::sqlite3_prepare_v2(raw, c_sql.as_ptr(), -1, &mut stmt, &mut tail) };
     if rc != ffi::SQLITE_OK {
         if !stmt.is_null() {
             unsafe { ffi::sqlite3_finalize(stmt) };
@@ -2851,7 +2860,10 @@ fn prepare_single_statement(
         return Err((rc, last_sqlite_error(raw)));
     }
     if stmt.is_null() {
-        return Err((ffi::SQLITE_MISUSE, "SQL contained no executable statement".into()));
+        return Err((
+            ffi::SQLITE_MISUSE,
+            "SQL contained no executable statement".into(),
+        ));
     }
     let guard = StmtGuard(stmt);
     // Reject multi-statement smuggling in a single entry (trailing non-whitespace/semicolon SQL).
@@ -2893,7 +2905,9 @@ fn bind_params(
                 let bytes = URL_SAFE_NO_PAD
                     .decode(base64)
                     .or_else(|_| base64::engine::general_purpose::STANDARD.decode(base64))
-                    .map_err(|e| PluginDbError::Invalid(format!("invalid base64 blob param: {e}")))?;
+                    .map_err(|e| {
+                        PluginDbError::Invalid(format!("invalid base64 blob param: {e}"))
+                    })?;
                 unsafe {
                     ffi::sqlite3_bind_blob(
                         stmt,
@@ -3015,8 +3029,8 @@ fn execute_readonly_query(
                             }
                             ffi::SQLITE_TEXT => {
                                 let ptr = unsafe { ffi::sqlite3_column_text(stmt.0, i) };
-                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0)
-                                    as usize;
+                                let len =
+                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0) as usize;
                                 let bytes = if ptr.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -3027,8 +3041,8 @@ fn execute_readonly_query(
                             }
                             ffi::SQLITE_BLOB => {
                                 let ptr = unsafe { ffi::sqlite3_column_blob(stmt.0, i) };
-                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0)
-                                    as usize;
+                                let len =
+                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, i) }.max(0) as usize;
                                 let bytes = if ptr.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -3132,7 +3146,13 @@ fn execute_plugin_write_batch(
     let outcome: Result<Vec<u64>, PluginDbError> = {
         let _auth_guard = AuthorizerGuard::install(raw, &mut auth_ctx);
         let _prog_guard = ProgressDeadlineGuard::install(raw, &mut deadline_ctx);
-        step_statements(raw, statements, &mut auth_ctx, &policy.plugin_id, max_txn_ms)
+        step_statements(
+            raw,
+            statements,
+            &mut auth_ctx,
+            &policy.plugin_id,
+            max_txn_ms,
+        )
     };
 
     if !auth_ctx.denials.is_empty() {
@@ -3240,9 +3260,9 @@ fn step_statements(
             let targets = std::mem::take(&mut auth_ctx.reindex_targets);
             for target in targets {
                 let owner_table = lookup_object_owner_table(raw, auth_ctx, &target)?;
-                let owns_target = owner_table
-                    .as_deref()
-                    .is_some_and(|t| t.starts_with(&auth_ctx.own_prefix) && !is_core_protected_table(t));
+                let owns_target = owner_table.as_deref().is_some_and(|t| {
+                    t.starts_with(&auth_ctx.own_prefix) && !is_core_protected_table(t)
+                });
                 if !owns_target {
                     let denial = AuthorizerDenial {
                         plugin_id: auth_ctx.plugin_id.clone(),

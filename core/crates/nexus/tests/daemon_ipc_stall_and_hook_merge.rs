@@ -234,13 +234,8 @@ async fn optional_before_send_stall_must_not_exceed_ipc_budget_or_hol_block_cont
     .await;
     let subscribe_elapsed = subscribe_submit.elapsed();
 
-    let _send_done = wait_for_status(
-        &state,
-        "cmd_t1153_send",
-        "done",
-        Duration::from_secs(12),
-    )
-    .await;
+    let _send_done =
+        wait_for_status(&state, "cmd_t1153_send", "done", Duration::from_secs(12)).await;
     let send_elapsed = send_submit.elapsed();
 
     eprintln!(
@@ -464,7 +459,10 @@ fn default_hook_timeouts_stay_strictly_below_10s_ipc_deadline() {
     let req = GatewayMessageHookPort::default_timeout_for(HookGatewayMode::Required);
     assert!(opt < ipc_deadline, "Optional timeout {opt:?} must be < 10s");
     assert!(req < ipc_deadline, "Required timeout {req:?} must be < 10s");
-    assert!(opt < req, "Optional timeout {opt:?} should be shorter than Required {req:?}");
+    assert!(
+        opt < req,
+        "Optional timeout {opt:?} should be shorter than Required {req:?}"
+    );
 }
 
 #[tokio::test]
@@ -503,7 +501,12 @@ async fn split_authority_hook_metadata_merge_preserves_patch_is_idempotent_and_r
                 summary: None,
                 body: "settled before merge with non-empty patch".into(),
                 mention: vec![],
-                metadata: Some(serde_json::json!({ "origin": "sender" }).as_object().unwrap().clone()),
+                metadata: Some(
+                    serde_json::json!({ "origin": "sender" })
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
                 idempotency_key: None,
                 auto_reply: false,
             },
@@ -552,14 +555,28 @@ async fn split_authority_hook_metadata_merge_preserves_patch_is_idempotent_and_r
 
     // Replay twice (simulating Gateway SQLITE_BUSY ack retry): both succeed identically.
     let first = dispatch(&state, Some(gateway_admin()), merge_req()).await;
-    assert!(first.error.is_none(), "first merge error: {:?}", first.error);
+    assert!(
+        first.error.is_none(),
+        "first merge error: {:?}",
+        first.error
+    );
     let second = dispatch(&state, Some(gateway_admin()), merge_req()).await;
-    assert!(second.error.is_none(), "replay merge error: {:?}", second.error);
+    assert!(
+        second.error.is_none(),
+        "replay merge error: {:?}",
+        second.error
+    );
 
     let meta = &second.result.unwrap()["metadata"];
     assert_eq!(meta["origin"], "sender");
     assert_eq!(meta["indexed"], true);
-    assert_eq!(meta["_nexus"]["hooks"]["executedBy"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        meta["_nexus"]["hooks"]["executedBy"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // A genuinely unknown message ID must still fail with NOT_FOUND (-32003).
     let unknown = dispatch(
@@ -577,5 +594,8 @@ async fn split_authority_hook_metadata_merge_preserves_patch_is_idempotent_and_r
         },
     )
     .await;
-    assert_eq!(unknown.error.expect("unknown must fail").code, codes::NOT_FOUND);
+    assert_eq!(
+        unknown.error.expect("unknown must fail").code,
+        codes::NOT_FOUND
+    );
 }

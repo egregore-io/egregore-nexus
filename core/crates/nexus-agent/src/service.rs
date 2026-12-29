@@ -237,7 +237,19 @@ fn update_unsolicited_open_tools(
         .map(|s| s.trim().to_ascii_lowercase());
     let terminal = matches!(
         status.as_deref(),
-        Some("completed" | "done" | "succeeded" | "success" | "ok" | "error" | "failed" | "stopped" | "cancelled" | "canceled" | "rejected")
+        Some(
+            "completed"
+                | "done"
+                | "succeeded"
+                | "success"
+                | "ok"
+                | "error"
+                | "failed"
+                | "stopped"
+                | "cancelled"
+                | "canceled"
+                | "rejected"
+        )
     );
     if terminal {
         open_tools.remove(call_id);
@@ -292,7 +304,8 @@ fn spawn_unsolicited_acp_relay(
                         let mut slot = projection_tail.reserve();
                         slot.wait_for_predecessor().await;
                         active_slot = Some(slot);
-                        active_turn_key = Some(format!("acp_self_{}", uuid::Uuid::new_v4().simple()));
+                        active_turn_key =
+                            Some(format!("acp_self_{}", uuid::Uuid::new_v4().simple()));
                     }
                     if let (Some(key), Some(obj)) =
                         (active_turn_key.as_deref(), ev.data.as_object_mut())
@@ -370,10 +383,7 @@ fn spawn_unsolicited_acp_relay(
                 "source": "unsolicited_close",
             });
             if let (Some(key), Some(obj)) = (turn_key, data.as_object_mut()) {
-                obj.insert(
-                    "producerTurnId".to_string(),
-                    serde_json::Value::String(key),
-                );
+                obj.insert("producerTurnId".to_string(), serde_json::Value::String(key));
             }
             events
                 .emit(WsEvent::AgentUpdate {
@@ -2482,9 +2492,7 @@ impl AgentTurnExecutionPort for Agent {
     fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
         let sessions = self.sessions.lock().unwrap();
         let Some(entry) = sessions.get(recipient) else {
-            return nexus_contracts::PromptReadiness::NotReady(
-                "acp_session_not_registered".into(),
-            );
+            return nexus_contracts::PromptReadiness::NotReady("acp_session_not_registered".into());
         };
         if !entry.ready() {
             return nexus_contracts::PromptReadiness::NotReady("acp_session_not_ready".into());

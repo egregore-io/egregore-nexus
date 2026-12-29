@@ -70,7 +70,10 @@ fn linux_proc_stat_identity_separates_zombie_liveness_from_group_ownership() {
             }
         );
         assert_eq!(ident.start_time_ticks, Some(987654321));
-        assert!(!ident.is_live, "state {dead_state} must report is_live=false");
+        assert!(
+            !ident.is_live,
+            "state {dead_state} must report is_live=false"
+        );
     }
 
     for live_state in ["S", "R"] {

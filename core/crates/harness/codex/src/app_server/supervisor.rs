@@ -36,8 +36,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use nexus_common::process_ids::{probe_process_identity, process_identity_for_pid, ProcessIdentity};
 pub use nexus_common::process_ids::ProcessIdentityProbe;
+use nexus_common::process_ids::{
+    probe_process_identity, process_identity_for_pid, ProcessIdentity,
+};
 use nexus_common::RuntimeProcessIds;
 use tokio::process::Child;
 
@@ -184,45 +186,46 @@ pub fn classify_recorded_process_status(
     match probe {
         ProcessIdentityProbe::Unavailable(reason) => RecordedProcessStatus::Unknown(reason),
         ProcessIdentityProbe::NotFound => RecordedProcessStatus::ProvenDead(witness),
-        ProcessIdentityProbe::Found(ident) => match (record.start_time_ticks, ident.start_time_ticks)
-        {
-            (Some(expected_start), Some(actual_start)) if actual_start != expected_start => {
-                RecordedProcessStatus::ProvenDead(witness)
-            }
-            (Some(_), Some(_)) => {
-                if !ident.is_live {
-                    RecordedProcessStatus::Unknown(format!(
-                        "same-generation app-server pid {} is zombie or mid-exit",
-                        record.pid
-                    ))
-                } else if ident.ids.os_pgid == record.pgid {
-                    RecordedProcessStatus::Alive(ident.ids)
-                } else {
-                    RecordedProcessStatus::Unknown(format!(
+        ProcessIdentityProbe::Found(ident) => {
+            match (record.start_time_ticks, ident.start_time_ticks) {
+                (Some(expected_start), Some(actual_start)) if actual_start != expected_start => {
+                    RecordedProcessStatus::ProvenDead(witness)
+                }
+                (Some(_), Some(_)) => {
+                    if !ident.is_live {
+                        RecordedProcessStatus::Unknown(format!(
+                            "same-generation app-server pid {} is zombie or mid-exit",
+                            record.pid
+                        ))
+                    } else if ident.ids.os_pgid == record.pgid {
+                        RecordedProcessStatus::Alive(ident.ids)
+                    } else {
+                        RecordedProcessStatus::Unknown(format!(
                         "same-generation live app-server pid {} changed process group from {} to {}",
                         record.pid, record.pgid, ident.ids.os_pgid
                     ))
+                    }
                 }
-            }
-            (Some(_), None) => RecordedProcessStatus::Unknown(
-                "process probe lacked start_time_ticks for recorded generation".to_string(),
-            ),
-            (None, _) => {
-                if ident.ids.os_pgid == record.pgid && ident.is_live {
-                    RecordedProcessStatus::Alive(ident.ids)
-                } else if !ident.is_live {
-                    RecordedProcessStatus::Unknown(format!(
-                        "recorded legacy app-server pid {} is zombie or mid-exit",
-                        record.pid
-                    ))
-                } else {
-                    RecordedProcessStatus::Unknown(format!(
+                (Some(_), None) => RecordedProcessStatus::Unknown(
+                    "process probe lacked start_time_ticks for recorded generation".to_string(),
+                ),
+                (None, _) => {
+                    if ident.ids.os_pgid == record.pgid && ident.is_live {
+                        RecordedProcessStatus::Alive(ident.ids)
+                    } else if !ident.is_live {
+                        RecordedProcessStatus::Unknown(format!(
+                            "recorded legacy app-server pid {} is zombie or mid-exit",
+                            record.pid
+                        ))
+                    } else {
+                        RecordedProcessStatus::Unknown(format!(
                         "legacy app-server pid {} exists with different process group {} (expected {}); cannot certify death without start_time_ticks",
                         record.pid, ident.ids.os_pgid, record.pgid
                     ))
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -287,7 +290,10 @@ fn write_pid_file_atomic(
     let tmp_path = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
-        .join(format!(".app-server.pid.tmp.{}.{nonce}", std::process::id()));
+        .join(format!(
+            ".app-server.pid.tmp.{}.{nonce}",
+            std::process::id()
+        ));
     std::fs::write(&tmp_path, format!("{json}\n")).map_err(|e| {
         CodexRpcError::Connect(format!("write app-server pid file {tmp_path:?}: {e}"))
     })?;
@@ -427,8 +433,8 @@ pub fn build_scoped_command_args_with_limits(
         wrapped.push(format!("--property=MemoryMax={normalized}"));
     }
     if let Some(tasks_max) = limits.tasks_max {
-        let normalized =
-            nexus_common::format_systemd_tasks_max_property(tasks_max).map_err(CodexRpcError::Connect)?;
+        let normalized = nexus_common::format_systemd_tasks_max_property(tasks_max)
+            .map_err(CodexRpcError::Connect)?;
         wrapped.push(format!("--property=TasksMax={normalized}"));
     }
     wrapped.push("--".to_string());
@@ -939,7 +945,9 @@ fn read_stderr_log_bounded(stderr_path: &Path) -> String {
     let len = meta.len();
     let mut bytes = Vec::with_capacity(len.min(MAX_WINDOW_BYTES * 2) as usize);
     if len <= MAX_WINDOW_BYTES * 2 {
-        let _ = (&mut file).take(MAX_WINDOW_BYTES * 2).read_to_end(&mut bytes);
+        let _ = (&mut file)
+            .take(MAX_WINDOW_BYTES * 2)
+            .read_to_end(&mut bytes);
     } else {
         let _ = (&mut file).take(MAX_WINDOW_BYTES).read_to_end(&mut bytes);
         bytes.push(b'\n');
@@ -1508,8 +1516,7 @@ impl CodexAppServer {
         .map_err(|error| {
             CodexRpcError::Connect(format!("resolve native Codex executable: {error}"))
         })?;
-        let codex_args =
-            build_codex_app_server_args(&opts, &listen_url, &caller_launch_overrides);
+        let codex_args = build_codex_app_server_args(&opts, &listen_url, &caller_launch_overrides);
 
         let stderr_path = opts.session_dir.join("app-server.stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|error| {
@@ -1791,7 +1798,8 @@ impl CodexAppServer {
                         } else if explicit_codex_home {
                             let server_dir = sock.parent().unwrap_or_else(|| Path::new("."));
                             match resolve_machine_codex_home_from_env(server_dir) {
-                                Ok(machine_home) if codex_homes_match(&machine_home, &codex_home) => {}
+                                Ok(machine_home)
+                                    if codex_homes_match(&machine_home, &codex_home) => {}
                                 _ => {
                                     return Err(CodexRpcError::Connect(format!(
                                         "refusing to adopt unattested shared codex app-server for explicit CODEX_HOME {}",
@@ -1833,30 +1841,26 @@ impl CodexAppServer {
                             None => (None, None, None, None),
                         },
                         None => match pid_verified {
-                            Some((rec, dev, ino)) => match process_identity_for_pid(rec.pid)
-                                .filter(|ident| {
+                            Some((rec, dev, ino)) => {
+                                match process_identity_for_pid(rec.pid).filter(|ident| {
                                     ident.is_live
                                         && ident.ids.os_pgid == rec.pgid
                                         && rec
                                             .start_time_ticks
                                             .is_none_or(|s| Some(s) == ident.start_time_ticks)
                                 }) {
-                                Some(ident) => {
-                                    let witness = AdoptedProcessWitness {
-                                        ids: ident.ids,
-                                        start_time_ticks: ident.start_time_ticks,
-                                    };
-                                    let scope_unit =
-                                        linux_codex_scope_unit_for_pid(ident.ids.os_pid);
-                                    (
-                                        Some(witness),
-                                        scope_unit,
-                                        pid_file_path,
-                                        Some((dev, ino)),
-                                    )
+                                    Some(ident) => {
+                                        let witness = AdoptedProcessWitness {
+                                            ids: ident.ids,
+                                            start_time_ticks: ident.start_time_ticks,
+                                        };
+                                        let scope_unit =
+                                            linux_codex_scope_unit_for_pid(ident.ids.os_pid);
+                                        (Some(witness), scope_unit, pid_file_path, Some((dev, ino)))
+                                    }
+                                    None => (None, None, None, None),
                                 }
-                                None => (None, None, None, None),
-                            },
+                            }
                             None => (None, None, None, None),
                         },
                     };
@@ -2104,8 +2108,7 @@ impl CodexAppServer {
                     if result == 0 {
                         return unsafe { info.si_pid() } == 0;
                     }
-                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                    {
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                         return false;
                     }
                 }
@@ -2179,8 +2182,7 @@ impl CodexAppServer {
                     if result == 0 {
                         return Some(unsafe { info.si_pid() } == 0);
                     }
-                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
-                    {
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                         return None;
                     }
                 }
@@ -2198,8 +2200,14 @@ impl CodexAppServer {
     /// process-group identity until the existing zero-grace cleanup and try_wait complete.
     pub fn reap_exited_owned_child(&mut self) -> bool {
         if self.child.as_ref().and_then(Child::id).is_none()
-            || self.owned_child_alive() != Some(false) { return false; }
-        let child = self.child.as_mut().expect("owned waitable child checked above");
+            || self.owned_child_alive() != Some(false)
+        {
+            return false;
+        }
+        let child = self
+            .child
+            .as_mut()
+            .expect("owned waitable child checked above");
         terminate_child_process_group_sync(child, Duration::ZERO, "exited-owned-child");
         child.id().is_none()
     }
@@ -2239,8 +2247,7 @@ impl CodexAppServer {
         };
         if witness_matches_pid(witness) {
             let attested_scope = self.scope_unit.take().filter(|unit| {
-                linux_codex_scope_unit_for_pid(witness.ids.os_pid).as_deref()
-                    == Some(unit.as_str())
+                linux_codex_scope_unit_for_pid(witness.ids.os_pid).as_deref() == Some(unit.as_str())
             });
             #[cfg(unix)]
             let _ = terminate_adopted_process_group_async(
@@ -2619,7 +2626,10 @@ pub fn thread_launch_config_from_opts_with_launch_config(
 
     if let Some(bus) = opts.bus_mcp.as_ref() {
         let mut bus_obj = serde_json::Map::new();
-        bus_obj.insert("command".into(), serde_json::Value::String(bus.command.clone()));
+        bus_obj.insert(
+            "command".into(),
+            serde_json::Value::String(bus.command.clone()),
+        );
         bus_obj.insert(
             "args".into(),
             serde_json::Value::Array(
@@ -2754,7 +2764,10 @@ pub fn inspect_codex_mcp_servers(
         collect_codex_mcp_servers_from_toml(&home.join("config.toml"), &mut configured);
     }
     if let Some(dir) = cwd {
-        collect_codex_mcp_servers_from_toml(&dir.join(".codex").join("config.toml"), &mut configured);
+        collect_codex_mcp_servers_from_toml(
+            &dir.join(".codex").join("config.toml"),
+            &mut configured,
+        );
     }
     configured
 }

@@ -129,7 +129,10 @@ async fn collect_known_signed_in_harnesses(state: &AppState) -> HashSet<&'static
     if let Ok(mut rows) = state
         .store
         .identity_conn()
-        .query("SELECT DISTINCT harness FROM accounts_items WHERE harness IS NOT NULL", ())
+        .query(
+            "SELECT DISTINCT harness FROM accounts_items WHERE harness IS NOT NULL",
+            (),
+        )
         .await
     {
         while let Ok(Some(row)) = rows.next().await {
@@ -191,10 +194,7 @@ pub(crate) fn resolve_builtin_harness_executable_with_roots(
 ) -> Result<std::path::PathBuf, String> {
     match kind {
         "codex" => nexus_harness_codex::resolve_codex_executable_in_context_with_roots(
-            "codex",
-            cwd,
-            env,
-            host_roots,
+            "codex", cwd, env, host_roots,
         )
         .map(std::path::PathBuf::from),
         _ => resolve_harness_executable_in_context_with_roots(kind, cwd, env, host_roots),
@@ -239,8 +239,7 @@ fn probe_harness_headed_launchable_with_roots(
         return false;
     }
     if kind == "opencode" {
-        if let Ok(bin) =
-            resolve_builtin_harness_executable_with_roots(kind, None, env, host_roots)
+        if let Ok(bin) = resolve_builtin_harness_executable_with_roots(kind, None, env, host_roots)
         {
             if nexus_harness_opencode::opencode_requires_headless_mode(&bin) {
                 return false;
@@ -489,19 +488,28 @@ mod tests {
         // claude installed, headed=!cfg!(windows), signed_in from accounts_items
         assert!(by_kind["claude"].installed);
         assert_eq!(by_kind["claude"].launchable.headed, !cfg!(windows));
-        assert_eq!(by_kind["claude"].signed_in_state, HarnessSignedInState::SignedIn);
+        assert_eq!(
+            by_kind["claude"].signed_in_state,
+            HarnessSignedInState::SignedIn
+        );
 
         // codex installed, headed=true, headless=true, signed_in_state=unknown (never guesses signed_out)
         assert!(by_kind["codex"].installed);
         assert!(by_kind["codex"].launchable.headed);
         assert!(by_kind["codex"].launchable.headless);
-        assert_eq!(by_kind["codex"].signed_in_state, HarnessSignedInState::Unknown);
+        assert_eq!(
+            by_kind["codex"].signed_in_state,
+            HarnessSignedInState::Unknown
+        );
 
         // agy installed, signed_in via active runtime login handle ("antigravity" normalized to "agy")
         assert!(by_kind["agy"].installed);
         assert_eq!(by_kind["agy"].launchable.headed, !cfg!(windows));
         assert!(by_kind["agy"].launchable.headless);
-        assert_eq!(by_kind["agy"].signed_in_state, HarnessSignedInState::SignedIn);
+        assert_eq!(
+            by_kind["agy"].signed_in_state,
+            HarnessSignedInState::SignedIn
+        );
 
         // opencode & hermes not installed
         assert!(!by_kind["opencode"].installed);
@@ -696,7 +704,9 @@ mod tests {
             empty_system_path.to_str().unwrap(),
         );
         assert!(launch_env.iter().any(|(k, _)| k == "PATH"));
-        assert!(!launch_env.iter().any(|(k, _)| k == "HOME" || k == "USERPROFILE"));
+        assert!(!launch_env
+            .iter()
+            .any(|(k, _)| k == "HOME" || k == "USERPROFILE"));
 
         let host_roots = HostUserRoots {
             home: Some(host_home.clone()),
@@ -714,7 +724,10 @@ mod tests {
         .await;
         for kind in BUILTIN_HARNESS_KINDS {
             let entry = before.harnesses.iter().find(|h| h.kind == kind).unwrap();
-            assert!(!entry.installed, "{kind} should not be installed before install");
+            assert!(
+                !entry.installed,
+                "{kind} should not be installed before install"
+            );
             assert!(
                 resolve_builtin_harness_executable_with_roots(kind, None, &launch_env, &host_roots)
                     .is_err(),
@@ -773,13 +786,11 @@ mod tests {
                 entry.installed,
                 "{kind} should be reported installed after post-start install"
             );
-            let resolved = resolve_builtin_harness_executable_with_roots(
-                kind,
-                None,
-                &launch_env,
-                &host_roots,
-            )
-            .unwrap_or_else(|e| panic!("{kind} launch resolver failed with with_nexus_cli_path env: {e}"));
+            let resolved =
+                resolve_builtin_harness_executable_with_roots(kind, None, &launch_env, &host_roots)
+                    .unwrap_or_else(|e| {
+                        panic!("{kind} launch resolver failed with with_nexus_cli_path env: {e}")
+                    });
             assert!(resolved.is_file(), "{kind} resolved path must exist");
 
             // 4. Isolated account HOME in launch env still discovers the host binary.
@@ -805,17 +816,19 @@ mod tests {
         )
         .await;
         for kind in BUILTIN_HARNESS_KINDS {
-            let entry = empty_resp.harnesses.iter().find(|h| h.kind == kind).unwrap();
+            let entry = empty_resp
+                .harnesses
+                .iter()
+                .find(|h| h.kind == kind)
+                .unwrap();
             assert!(!entry.installed, "{kind} must fail closed on empty PATH");
-            assert!(
-                resolve_builtin_harness_executable_with_roots(
-                    kind,
-                    None,
-                    &empty_path_env,
-                    &host_roots
-                )
-                .is_err()
-            );
+            assert!(resolve_builtin_harness_executable_with_roots(
+                kind,
+                None,
+                &empty_path_env,
+                &host_roots
+            )
+            .is_err());
         }
     }
 }

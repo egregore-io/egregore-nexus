@@ -333,13 +333,19 @@ mod tests {
             assert!(!code.is_user_chat());
             let json = serde_json::to_string(&code).unwrap();
             assert_eq!(json, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<NonMessageActionCode>(&json).unwrap(), code);
+            assert_eq!(
+                serde_json::from_str::<NonMessageActionCode>(&json).unwrap(),
+                code
+            );
         }
         assert_eq!(
             NonMessageActionCode::from_command_kind("harness.stop"),
             Some(NonMessageActionCode::Stop)
         );
-        assert_eq!(NonMessageActionCode::from_command_kind("harness.prompt"), None);
+        assert_eq!(
+            NonMessageActionCode::from_command_kind("harness.prompt"),
+            None
+        );
     }
 
     #[test]
@@ -380,7 +386,10 @@ mod tests {
         );
         assert_eq!(normalize_action_id(Some("")), None);
         assert_eq!(normalize_action_id(Some("bad id with spaces")), None);
-        assert_eq!(normalize_action_id(Some(&"a".repeat(MAX_ACTION_ID_LEN + 1))), None);
+        assert_eq!(
+            normalize_action_id(Some(&"a".repeat(MAX_ACTION_ID_LEN + 1))),
+            None
+        );
 
         assert_eq!(
             resolve_action_id(Some("tr_existing"), || "tr_generated".into()),
@@ -392,7 +401,10 @@ mod tests {
         );
 
         let params = serde_json::json!({ "actionId": "tr_pref", "traceId": "tr_other" });
-        assert_eq!(extract_action_id_from_params(&params), Some("tr_pref".into()));
+        assert_eq!(
+            extract_action_id_from_params(&params),
+            Some("tr_pref".into())
+        );
         let trace_only = serde_json::json!({ "trace_id": "tr_snake" });
         assert_eq!(
             extract_action_id_from_params(&trace_only),
@@ -402,8 +414,14 @@ mod tests {
 
     #[test]
     fn normalize_slash_command_name_strips_prefix_and_args() {
-        assert_eq!(normalize_slash_command_name("/Compact now"), Some("compact".into()));
-        assert_eq!(normalize_slash_command_name("model gpt-5"), Some("model".into()));
+        assert_eq!(
+            normalize_slash_command_name("/Compact now"),
+            Some("compact".into())
+        );
+        assert_eq!(
+            normalize_slash_command_name("model gpt-5"),
+            Some("model".into())
+        );
         assert_eq!(normalize_slash_command_name("   /  "), None);
         assert_eq!(normalize_slash_command_name("/bad!cmd"), None);
     }

@@ -1401,7 +1401,10 @@ fn recover_source_from_hook_log(
     let skip_partial_head = if tail_start > 0 {
         let mut prev = [0u8; 1];
         file.seek(SeekFrom::Start(tail_start - 1)).is_err()
-            || file.read(&mut prev).map(|n| n == 0 || prev[0] != b'\n').unwrap_or(true)
+            || file
+                .read(&mut prev)
+                .map(|n| n == 0 || prev[0] != b'\n')
+                .unwrap_or(true)
     } else {
         false
     };

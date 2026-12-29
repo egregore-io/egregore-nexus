@@ -42,7 +42,13 @@ fn parses_nul_delimited_cmdline_bytes() {
     let bytes = b"/usr/local/bin/codex\0exec\0-m\0gpt-5.4\0review diff\0";
     assert_eq!(
         parse_cmdline_bytes(bytes),
-        vec!["/usr/local/bin/codex", "exec", "-m", "gpt-5.4", "review diff"]
+        vec![
+            "/usr/local/bin/codex",
+            "exec",
+            "-m",
+            "gpt-5.4",
+            "review diff"
+        ]
     );
     assert!(parse_cmdline_bytes(b"").is_empty());
 }
@@ -108,7 +114,12 @@ fn attributes_descendant_codex_exec_workers_and_stops_at_sibling_runtimes() {
                 ppid: 100,
                 state: 'S',
                 starttime: 1400,
-                argv: vec!["codex".into(), "app-server".into(), "--listen".into(), "unix:///tmp/c.sock".into()],
+                argv: vec![
+                    "codex".into(),
+                    "app-server".into(),
+                    "--listen".into(),
+                    "unix:///tmp/c.sock".into(),
+                ],
             },
             // Zombie worker under Runtime A must not surface
             ProcSnapshotEntry {
@@ -145,7 +156,10 @@ fn attributes_descendant_codex_exec_workers_and_stops_at_sibling_runtimes() {
     assert_eq!(a_workers[0].who, "codex exec (egregore-nexus)");
     assert_eq!(a_workers[0].kind, RuntimeSubagentKind::CodexExec);
     assert_eq!(a_workers[0].model.as_deref(), Some("gpt-5.4"));
-    assert_eq!(a_workers[0].task.as_deref(), Some("audit gateway projection"));
+    assert_eq!(
+        a_workers[0].task.as_deref(),
+        Some("audit gateway projection")
+    );
     assert_eq!(a_workers[0].started_at, 1_700_000_012_000);
     assert!(a_workers[0].live);
 

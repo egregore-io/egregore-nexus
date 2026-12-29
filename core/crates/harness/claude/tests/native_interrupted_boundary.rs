@@ -105,21 +105,27 @@ fn recorded_task_notification_user_row_parses_as_input_while_harness_row_stays_l
     let mut harness_user = task_notification_root.clone();
     harness_user["rowSource"] = json!("harness");
     assert_eq!(
-        parse_native_turn_record(&harness_user).expect("harness user parses").kind,
+        parse_native_turn_record(&harness_user)
+            .expect("harness user parses")
+            .kind,
         ClaudeNativeTurnRecordKind::Link
     );
 
     let mut forged_source = task_notification_root.clone();
     forged_source["rowSource"] = json!("user");
     assert_eq!(
-        parse_native_turn_record(&forged_source).expect("forged user parses").kind,
+        parse_native_turn_record(&forged_source)
+            .expect("forged user parses")
+            .kind,
         ClaudeNativeTurnRecordKind::Link
     );
 
     let mut meta_recorded = task_notification_root;
     meta_recorded["isMeta"] = json!(true);
     assert_eq!(
-        parse_native_turn_record(&meta_recorded).expect("meta recorded parses").kind,
+        parse_native_turn_record(&meta_recorded)
+            .expect("meta recorded parses")
+            .kind,
         ClaudeNativeTurnRecordKind::Link
     );
 }

@@ -168,9 +168,18 @@ struct ProbeAdapter {
 impl Adapter for ProbeAdapter {
     async fn open_session(&self) -> Result<(), NexusError> {
         let open_number = self.state.spawns.fetch_add(1, Ordering::SeqCst) + 1;
-        self.state.open_times.lock().unwrap().push(tokio::time::Instant::now());
+        self.state
+            .open_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
         let fail_from = self.state.fail_from_open.load(Ordering::SeqCst);
-        if self.state.fail_open_numbers.lock().unwrap().contains(&open_number)
+        if self
+            .state
+            .fail_open_numbers
+            .lock()
+            .unwrap()
+            .contains(&open_number)
             || (fail_from > 0 && open_number >= fail_from)
         {
             return Err(NexusError::Internal("scripted native open failure".into()));
@@ -200,7 +209,9 @@ impl Adapter for ProbeAdapter {
         // Real ACP session/new reuses the connected process. It cannot retry
         // native process creation after a failed open_session/resume connection.
         if !self.alive.load(Ordering::SeqCst) {
-            return Err(NexusError::Adapter("fixture ACP engine not connected".into()));
+            return Err(NexusError::Adapter(
+                "fixture ACP engine not connected".into(),
+            ));
         }
         Ok(())
     }
@@ -585,11 +596,7 @@ async fn silent_boot_completes_without_gateway_and_respects_operator_stop() {
     let held_probe = ProbeState::default();
     let mut cfg = fast_config(true);
     cfg.revive_crash_loop_window_ms = 2_000;
-    let st = AppState::wire_with_registry(
-        s.clone(),
-        &cfg,
-        registry_with_probe(held_probe.clone()),
-    );
+    let st = AppState::wire_with_registry(s.clone(), &cfg, registry_with_probe(held_probe.clone()));
     st.wait_for_runtime_identity_ready().await.unwrap();
 
     wait_for(Duration::from_secs(2), || async {
@@ -1105,11 +1112,8 @@ async fn operator_stop_wins_during_revive_and_boots_silently() {
     };
     let mut cfg = fast_config(true);
     cfg.revive_attempt_timeout_ms = 5_000;
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_probe(probe.clone()),
-    );
+    let state =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
     state.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(3), || async {
         probe.spawns.load(Ordering::SeqCst) >= 1
@@ -1269,11 +1273,8 @@ async fn shutdown_cancels_and_joins_in_flight_and_outer_cancelled_revive_tasks()
     };
     let mut cfg = fast_config(true);
     cfg.revive_attempt_timeout_ms = 5_000;
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_probe(probe.clone()),
-    );
+    let state =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
     state.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(3), || async {
         probe.spawns.load(Ordering::SeqCst) >= 1
@@ -1291,13 +1292,21 @@ async fn shutdown_cancels_and_joins_in_flight_and_outer_cancelled_revive_tasks()
     assert_eq!(state.retained_startup_revive_task_count_for_test(), 0);
     let refunded = capped_candidate(&store, "s_r6").await;
     assert_eq!(refunded.state, StartupReviveCandidateState::Pending);
-    assert_eq!(refunded.attempts, charged.attempts - 1,
-        "shutdown refunds this coordinator's interrupted native open exactly once");
-    assert_eq!(refunded.supervision.as_ref().unwrap().generation,
-        charged.supervision.as_ref().unwrap().generation);
+    assert_eq!(
+        refunded.attempts,
+        charged.attempts - 1,
+        "shutdown refunds this coordinator's interrupted native open exactly once"
+    );
+    assert_eq!(
+        refunded.supervision.as_ref().unwrap().generation,
+        charged.supervision.as_ref().unwrap().generation
+    );
     state.shutdown_startup_revive_coordinator().await;
-    assert_eq!(capped_candidate(&store, "s_r6").await, refunded,
-        "a repeated drain cannot refund the same reservation twice");
+    assert_eq!(
+        capped_candidate(&store, "s_r6").await,
+        refunded,
+        "a repeated drain cannot refund the same reservation twice"
+    );
     gate.notify_waiters();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let status = state.startup_revive_status().await.unwrap();
@@ -1323,11 +1332,8 @@ async fn shutdown_cancels_and_joins_in_flight_and_outer_cancelled_revive_tasks()
     };
     let mut cfg = fast_config(true);
     cfg.revive_attempt_timeout_ms = 5_000;
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &cfg,
-        registry_with_probe(probe.clone()),
-    );
+    let state =
+        AppState::wire_with_registry(store.clone(), &cfg, registry_with_probe(probe.clone()));
     state.wait_for_runtime_identity_ready().await.unwrap();
     wait_for(Duration::from_secs(3), || async {
         probe.spawns.load(Ordering::SeqCst) >= 1
@@ -1350,13 +1356,21 @@ async fn shutdown_cancels_and_joins_in_flight_and_outer_cancelled_revive_tasks()
     state.shutdown_startup_revive_coordinator().await;
     let refunded = capped_candidate(&store, "s_r6o").await;
     assert_eq!(refunded.state, StartupReviveCandidateState::Pending);
-    assert_eq!(refunded.attempts, charged.attempts - 1,
-        "outer cancellation must retain ownership for the next drain's refund");
-    assert_eq!(refunded.supervision.as_ref().unwrap().generation,
-        charged.supervision.as_ref().unwrap().generation);
+    assert_eq!(
+        refunded.attempts,
+        charged.attempts - 1,
+        "outer cancellation must retain ownership for the next drain's refund"
+    );
+    assert_eq!(
+        refunded.supervision.as_ref().unwrap().generation,
+        charged.supervision.as_ref().unwrap().generation
+    );
     state.shutdown_startup_revive_coordinator().await;
-    assert_eq!(capped_candidate(&store, "s_r6o").await, refunded,
-        "retained shutdown stamps cannot grant a second refund");
+    assert_eq!(
+        capped_candidate(&store, "s_r6o").await,
+        refunded,
+        "retained shutdown stamps cannot grant a second refund"
+    );
     gate.notify_waiters();
     let _ = state
         .remove_agent(&admin_caller("proj"), None, "r6o-agent", true)
@@ -1701,11 +1715,19 @@ async fn n1_outer_cancel_keeps_currently_awaited_task_wake_and_real_checkpoint_o
                 1,
                 "outer cancellation must retain currently awaited task handle"
             );
-            tokio::time::timeout(Duration::from_secs(2), state.shutdown_startup_revive_coordinator())
-                .await.expect("shutdown must settle while a registered task is held");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                state.shutdown_startup_revive_coordinator(),
+            )
+            .await
+            .expect("shutdown must settle while a registered task is held");
         } else {
-            tokio::time::timeout(Duration::from_secs(2), state.shutdown_startup_revive_coordinator())
-                .await.expect("shutdown must settle while a registered task is held");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                state.shutdown_startup_revive_coordinator(),
+            )
+            .await
+            .expect("shutdown must settle while a registered task is held");
         }
         tokio::task::yield_now().await;
         let still_running = !release_tx.is_closed();
@@ -1756,11 +1778,19 @@ async fn n1_outer_cancel_keeps_currently_awaited_task_wake_and_real_checkpoint_o
             })
             .await;
             drop(shutdown);
-            tokio::time::timeout(Duration::from_secs(2), state.shutdown_startup_revive_coordinator())
-                .await.expect("shutdown must settle while checkpoint writer is held");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                state.shutdown_startup_revive_coordinator(),
+            )
+            .await
+            .expect("shutdown must settle while checkpoint writer is held");
         } else {
-            tokio::time::timeout(Duration::from_secs(2), state.shutdown_startup_revive_coordinator())
-                .await.expect("shutdown must settle while checkpoint writer is held");
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                state.shutdown_startup_revive_coordinator(),
+            )
+            .await
+            .expect("shutdown must settle while checkpoint writer is held");
         }
         tx.commit().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2865,50 +2895,89 @@ async fn n5_fresh_initial_prompt_fenced_against_stop_check_to_entry_and_clear_fa
     }
 }
 
-
 #[tokio::test]
 async fn published_stability_watch_does_not_serialize_other_agents_launches() {
     let path = unique_split_path("t627-stability-concurrency");
     let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon.compatibility_store());
-    for (aid, name, sid) in [("a_t627_a", "first", "s_t627_a"), ("a_t627_b", "second", "s_t627_b")] {
+    for (aid, name, sid) in [
+        ("a_t627_a", "first", "s_t627_a"),
+        ("a_t627_b", "second", "s_t627_b"),
+    ] {
         seed_live_acp(&store, aid, name, sid).await;
     }
-    DaemonState::new(&store).set_boot_epoch("boot_t627", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t627", now())
+        .await
+        .unwrap();
     let gate = Arc::new(Notify::new());
-    let probe = ProbeState { open_gate: Some(gate.clone()), ..Default::default() };
+    let probe = ProbeState {
+        open_gate: Some(gate.clone()),
+        ..Default::default()
+    };
     let mut config = fast_config(true);
     config.revive_max_concurrency = 1;
     config.revive_attempt_timeout_ms = 10_000;
     config.revive_crash_loop_window_ms = 60_000;
-    let state = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+    let state =
+        AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
     state.wait_for_runtime_identity_ready().await.unwrap();
     // Always stop retained tasks, including when a regression assertion panics.
     let checks = async {
-        wait_for(Duration::from_secs(3), || async { probe.spawns.load(Ordering::SeqCst) == 1 }).await;
+        wait_for(Duration::from_secs(3), || async {
+            probe.spawns.load(Ordering::SeqCst) == 1
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(75)).await;
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 1, "unpublished launches still obey cap=1");
-        gate.notify_one();
-        wait_for(Duration::from_secs(3), || async { probe.spawns.load(Ordering::SeqCst) == 2 }).await;
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            1,
+            "unpublished launches still obey cap=1"
+        );
         gate.notify_one();
         wait_for(Duration::from_secs(3), || async {
-            ["s_t627_a", "s_t627_b"].iter().all(|sid| state.agent.is_harness_alive(&SessionId((*sid).into())) == Some(true))
-        }).await;
+            probe.spawns.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        gate.notify_one();
+        wait_for(Duration::from_secs(3), || async {
+            ["s_t627_a", "s_t627_b"]
+                .iter()
+                .all(|sid| state.agent.is_harness_alive(&SessionId((*sid).into())) == Some(true))
+        })
+        .await;
         let report = state.startup_revive_status().await.unwrap();
-        assert_eq!(report.in_progress, 2, "independent post-publication stability watches overlap");
-        assert!(report.candidates.iter().all(|candidate| candidate.attempts == 1));
+        assert_eq!(
+            report.in_progress, 2,
+            "independent post-publication stability watches overlap"
+        );
+        assert!(report
+            .candidates
+            .iter()
+            .all(|candidate| candidate.attempts == 1));
         assert!(probe.injected.lock().unwrap().is_empty());
         for sid in ["s_t627_a", "s_t627_b"] {
-            assert!(Inbox::new(&store).pending_for(&SessionId(sid.into()), "proj", 20).await.unwrap().is_empty());
+            assert!(Inbox::new(&store)
+                .pending_for(&SessionId(sid.into()), "proj", 20)
+                .await
+                .unwrap()
+                .is_empty());
         }
     };
     use futures::FutureExt;
     let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
     state.shutdown_startup_revive_coordinator().await;
     let report = state.startup_revive_status().await.unwrap();
-    assert_eq!(report.respawned, 0, "shutdown during stability cannot publish a late terminal success");
-    drop(state); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    assert_eq!(
+        report.respawned, 0,
+        "shutdown during stability cannot publish a late terminal success"
+    );
+    drop(state);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 fn config_case() -> Config {
@@ -2919,16 +2988,36 @@ fn config_case() -> Config {
     config
 }
 
-async fn recovery_request(state: &AppState, method: &str, params: serde_json::Value) -> nexus_contracts::Response {
+async fn recovery_request(
+    state: &AppState,
+    method: &str,
+    params: serde_json::Value,
+) -> nexus_contracts::Response {
     let mut caller = admin_caller("proj");
     caller.session = SessionId("local-operator".into());
-    nexus::daemon::routing::route_request(state, Some(caller), serde_json::from_value(
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap()).await
+    nexus::daemon::routing::route_request(
+        state,
+        Some(caller),
+        serde_json::from_value(
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+        .unwrap(),
+    )
+    .await
 }
 
 async fn snapshot_case(state: &AppState, sid: &str) -> serde_json::Value {
-    let response = recovery_request(state, "recoverySnapshot", serde_json::json!({"sessionId":sid})).await;
-    assert!(response.error.is_none(), "snapshot failed: {:?}", response.error);
+    let response = recovery_request(
+        state,
+        "recoverySnapshot",
+        serde_json::json!({"sessionId":sid}),
+    )
+    .await;
+    assert!(
+        response.error.is_none(),
+        "snapshot failed: {:?}",
+        response.error
+    );
     response.result.unwrap()
 }
 
@@ -2937,17 +3026,34 @@ async fn recover_once(state: &AppState, sid: &str) -> nexus_contracts::Response 
     assert_eq!(snapshot["desired"], "running");
     assert_eq!(snapshot["status"], "exited");
     assert_eq!(snapshot["resumable"], true);
-    recovery_request(state, "recover", serde_json::json!({
-        "sessionId":sid,"expectedRevision":snapshot["revision"]})).await
+    recovery_request(
+        state,
+        "recover",
+        serde_json::json!({
+        "sessionId":sid,"expectedRevision":snapshot["revision"]}),
+    )
+    .await
 }
 
 async fn assert_silent(store: &Store, state: &AppState, probe: &ProbeState, sid: &str) {
-    assert!(probe.injected.lock().unwrap().is_empty(), "supervision must inject no notices, prompts or turns");
-    assert!(Inbox::new(store).pending_for(&SessionId(sid.into()), "proj", 20).await.unwrap().is_empty(),
-        "empty-inbox recovery must not manufacture a delivery");
+    assert!(
+        probe.injected.lock().unwrap().is_empty(),
+        "supervision must inject no notices, prompts or turns"
+    );
+    assert!(
+        Inbox::new(store)
+            .pending_for(&SessionId(sid.into()), "proj", 20)
+            .await
+            .unwrap()
+            .is_empty(),
+        "empty-inbox recovery must not manufacture a delivery"
+    );
     let report = state.startup_revive_status().await.unwrap();
     assert_eq!(report.notice_pending, 0);
-    assert!(report.candidates.iter().all(|candidate| candidate.notice_status == "none"));
+    assert!(report
+        .candidates
+        .iter()
+        .all(|candidate| candidate.notice_status == "none"));
 }
 
 async fn wait_ready(state: &AppState, probe: &ProbeState, sid: &str, opens: usize) {
@@ -2955,10 +3061,18 @@ async fn wait_ready(state: &AppState, probe: &ProbeState, sid: &str, opens: usiz
         probe.spawns.load(Ordering::SeqCst) == opens
             && state.agent.is_harness_alive(&SessionId(sid.into())) == Some(true)
             && state.startup_revive_status().await.is_some_and(|report| {
-                report.candidates.iter().any(|candidate| candidate.runtime_id == sid && matches!(candidate.state.as_str(), "respawned" | "adopted"))
+                report.candidates.iter().any(|candidate| {
+                    candidate.runtime_id == sid
+                        && matches!(candidate.state.as_str(), "respawned" | "adopted")
+                })
             })
-    }).await;
-    let runtime = AgentRuntimes::new(&state.store).find_by_runtime_id(sid).await.unwrap().unwrap();
+    })
+    .await;
+    let runtime = AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(sid)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(runtime.active && runtime.stopped_at.is_none());
 }
 
@@ -2969,9 +3083,16 @@ async fn empty_inbox_exit_waits_for_opted_in_conditional_recovery_without_a_prom
     let store = Arc::new(daemon.compatibility_store());
     let sid = "s_t636_empty";
     seed_live_acp(&store, "a_t636_empty", "t636-empty", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_t636_empty", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t636_empty", now())
+        .await
+        .unwrap();
     let probe = ProbeState::default();
-    let state = AppState::wire_with_registry(store.clone(), &config_case(), registry_with_probe(probe.clone()));
+    let state = AppState::wire_with_registry(
+        store.clone(),
+        &config_case(),
+        registry_with_probe(probe.clone()),
+    );
     state.set_revive_readiness_timing_for_test(25);
     let checks = async {
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -2993,12 +3114,17 @@ async fn empty_inbox_exit_waits_for_opted_in_conditional_recovery_without_a_prom
         assert_silent(&store, &state, &probe, sid).await;
 
         // Only now supply an actual user prompt: the ready successor must accept it once.
-        state.agent.prompt(&SessionId(sid.into()), "the actual later message".into()).await.unwrap();
+        state
+            .agent
+            .prompt(&SessionId(sid.into()), "the actual later message".into())
+            .await
+            .unwrap();
         // AgentPort::prompt admits a fire-and-forget relay. Observe the adapter's
         // eventual write, not the return of admission, before checking exact content.
         wait_for(Duration::from_secs(2), || async {
             probe.injected.lock().unwrap().len() == 1
-        }).await;
+        })
+        .await;
         let delivered = probe.injected.lock().unwrap().clone();
         assert_eq!(delivered, vec!["the actual later message".to_string()]);
         assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
@@ -3006,8 +3132,13 @@ async fn empty_inbox_exit_waits_for_opted_in_conditional_recovery_without_a_prom
     let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
     state.shutdown_startup_revive_coordinator().await;
     state.teardown_owned_transports_for_shutdown().await;
-    drop(state); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    drop(state);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
@@ -3017,10 +3148,14 @@ async fn transient_recovery_failure_waits_for_external_retry_without_input() {
     let store = Arc::new(daemon.compatibility_store());
     let sid = "s_t636_retry";
     seed_live_acp(&store, "a_t636_retry", "t636-retry", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_t636_retry", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t636_retry", now())
+        .await
+        .unwrap();
     let probe = ProbeState::default();
     let config = config_case();
-    let state = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+    let state =
+        AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
     state.set_revive_readiness_timing_for_test(25);
     let checks = async {
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -3038,15 +3173,27 @@ async fn transient_recovery_failure_waits_for_external_retry_without_input() {
         wait_ready(&state, &probe, sid, 3).await;
         assert_silent(&store, &state, &probe, sid).await;
         let times = probe.open_times.lock().unwrap();
-        assert_eq!(times.len(), 3, "one initial open, one failed recovery, one successful retry");
-        assert!(times[2].duration_since(times[1]) >= Duration::from_millis(config.revive_base_backoff_ms),
-            "a transient native-open failure must not become a tight restart loop");
+        assert_eq!(
+            times.len(),
+            3,
+            "one initial open, one failed recovery, one successful retry"
+        );
+        assert!(
+            times[2].duration_since(times[1])
+                >= Duration::from_millis(config.revive_base_backoff_ms),
+            "a transient native-open failure must not become a tight restart loop"
+        );
     };
     let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
     state.shutdown_startup_revive_coordinator().await;
     state.teardown_owned_transports_for_shutdown().await;
-    drop(state); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    drop(state);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
@@ -3056,12 +3203,16 @@ async fn operator_stop_during_failed_recovery_backoff_prevents_any_successor() {
     let store = Arc::new(daemon.compatibility_store());
     let sid = "s_t636_stop";
     seed_live_acp(&store, "a_t636_stop", "t636-stop", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_t636_stop", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t636_stop", now())
+        .await
+        .unwrap();
     let probe = ProbeState::default();
     let mut config = config_case();
     config.revive_base_backoff_ms = 1_000;
     config.revive_max_backoff_ms = 1_000;
-    let state = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+    let state =
+        AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
     state.set_revive_readiness_timing_for_test(25);
     let checks = async {
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -3074,27 +3225,55 @@ async fn operator_stop_during_failed_recovery_backoff_prevents_any_successor() {
         assert!(failed.error.is_some());
         assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
         let retry = snapshot_case(&state, sid).await;
-        state.remove_agent(&admin_caller("proj"), None, "t636-stop", true).await.unwrap();
+        state
+            .remove_agent(&admin_caller("proj"), None, "t636-stop", true)
+            .await
+            .unwrap();
         // Verdict: Stop defeats an optional tool's previously read retry intent, as well as
         // an old timer. The conditional request must never clear the stop tombstone.
-        let stale = recovery_request(&state, "recover", serde_json::json!({
-            "sessionId":sid,"expectedRevision":retry["revision"]})).await;
+        let stale = recovery_request(
+            &state,
+            "recover",
+            serde_json::json!({
+            "sessionId":sid,"expectedRevision":retry["revision"]}),
+        )
+        .await;
         assert_eq!(stale.error.unwrap().code, nexus_contracts::codes::CONFLICT);
         tokio::time::sleep(Duration::from_millis(1_300)).await;
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2, "an operator stop must cancel the owed retry");
-        assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.unwrap().contains(sid, "a_t636_stop"));
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            2,
+            "an operator stop must cancel the owed retry"
+        );
+        assert!(DaemonState::new(&store)
+            .startup_revive_operator_stopped()
+            .await
+            .unwrap()
+            .contains(sid, "a_t636_stop"));
         let report = state.startup_revive_status().await.unwrap();
-        let candidate = report.candidates.iter().find(|candidate| candidate.runtime_id == sid).unwrap();
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.runtime_id == sid)
+            .unwrap();
         assert_eq!(candidate.state, "skipped");
         assert_eq!(candidate.reason_code.as_deref(), Some("operator_stopped"));
-        assert_ne!(state.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+        assert_ne!(
+            state.agent.is_harness_alive(&SessionId(sid.into())),
+            Some(true)
+        );
         assert_silent(&store, &state, &probe, sid).await;
     };
     let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
     state.shutdown_startup_revive_coordinator().await;
     state.teardown_owned_transports_for_shutdown().await;
-    drop(state); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    drop(state);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test]
@@ -3104,13 +3283,17 @@ async fn recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
     let store = Arc::new(daemon.compatibility_store());
     let sid = "s_t636_cap";
     seed_live_acp(&store, "a_t636_cap", "t636-cap", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_t636_cap_1", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_t636_cap_1", now())
+        .await
+        .unwrap();
     let probe = ProbeState::default();
     let config = config_case();
     // Verdict: bounded boot recovery and its durable cap stay in core; steady-state retry
     // policy does not. Exhaust boot attempts directly rather than inventing a new exit episode.
     probe.fail_from_open.store(1, Ordering::SeqCst);
-    let first = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+    let first =
+        AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
     first.set_revive_readiness_timing_for_test(25);
     let mut rebooted: Option<AppState> = None;
     let mut first_stopped = false;
@@ -3119,10 +3302,18 @@ async fn recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
         first.start_startup_revive_coordinator().await;
         assert_silent(&store, &first, &probe, sid).await;
         wait_for(Duration::from_secs(8), || async {
-            first.startup_revive_status().await.is_some_and(|report| report.failed == 1)
-        }).await;
+            first
+                .startup_revive_status()
+                .await
+                .is_some_and(|report| report.failed == 1)
+        })
+        .await;
         let capped = first.startup_revive_status().await.unwrap();
-        let candidate = capped.candidates.iter().find(|candidate| candidate.runtime_id == sid).unwrap();
+        let candidate = capped
+            .candidates
+            .iter()
+            .find(|candidate| candidate.runtime_id == sid)
+            .unwrap();
         assert_eq!(candidate.attempts, config.revive_max_attempts);
         let opens = probe.spawns.load(Ordering::SeqCst);
         assert!(opens > 1 && opens <= 1 + config.revive_max_attempts as usize);
@@ -3132,17 +3323,31 @@ async fn recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
         first_stopped = true;
 
         // A fresh AppState owns a new coordinator/token; restart is not a fourth retry grant.
-        DaemonState::new(&store).set_boot_epoch("boot_t636_cap_2", now()).await.unwrap();
-        let next = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t636_cap_2", now())
+            .await
+            .unwrap();
+        let next = AppState::wire_with_registry(
+            store.clone(),
+            &config,
+            registry_with_probe(probe.clone()),
+        );
         next.set_revive_readiness_timing_for_test(25);
         rebooted = Some(next);
         let next = rebooted.as_ref().unwrap();
         next.wait_for_runtime_identity_ready().await.unwrap();
         next.start_startup_revive_coordinator().await;
         tokio::time::sleep(Duration::from_millis(700)).await;
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), opens, "restart must not reset an exhausted budget");
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            opens,
+            "restart must not reset an exhausted budget"
+        );
         let report = next.startup_revive_status().await.unwrap();
-        let candidate = report.candidates.iter().find(|candidate| candidate.runtime_id == sid)
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.runtime_id == sid)
             .expect("capped runtime health must remain visible after boot");
         assert_eq!(candidate.state, "failed");
         assert_eq!(candidate.attempts, config.revive_max_attempts);
@@ -3158,8 +3363,14 @@ async fn recovery_cap_and_failed_health_survive_a_new_coordinator_boot() {
         first.shutdown_startup_revive_coordinator().await;
         first.teardown_owned_transports_for_shutdown().await;
     }
-    drop(rebooted); drop(first); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    drop(rebooted);
+    drop(first);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3176,11 +3387,21 @@ async fn explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_reset
         let store = Arc::new(daemon.compatibility_store());
         let (aid, sid, name) = ("a_t636_explicit", "s_t636_explicit", "t636-explicit");
         seed_live_acp(&store, aid, name, sid).await;
-        DaemonState::new(&store).set_boot_epoch("boot_t636_explicit", now()).await.unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t636_explicit", now())
+            .await
+            .unwrap();
         let gate = Arc::new(Notify::new());
-        let probe = ProbeState { open_gate: Some(gate.clone()), ..Default::default() };
+        let probe = ProbeState {
+            open_gate: Some(gate.clone()),
+            ..Default::default()
+        };
         let config = config_case();
-        let state = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+        let state = AppState::wire_with_registry(
+            store.clone(),
+            &config,
+            registry_with_probe(probe.clone()),
+        );
         let mut launch = None;
         let checks = async {
             // Reserve the boot coordinator before the first fixture yield, then
@@ -3189,44 +3410,97 @@ async fn explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_reset
             assert_eq!(probe.spawns.load(Ordering::SeqCst), 0);
             let prior_generation = DaemonState::new(&store)
                 .mutate_startup_revive_checked_tx("t636_explicit_cap_seed", now(), |plan, _| {
-                    let candidate = plan.as_mut().unwrap().candidates.iter_mut()
-                        .find(|candidate| candidate.runtime_id == sid).unwrap();
+                    let candidate = plan
+                        .as_mut()
+                        .unwrap()
+                        .candidates
+                        .iter_mut()
+                        .find(|candidate| candidate.runtime_id == sid)
+                        .unwrap();
                     candidate.state = StartupReviveCandidateState::Failed;
                     candidate.attempts = config.revive_max_attempts;
                     candidate.supervision_transition(
-                        Health::Capped, Some(Reason::RetryLimit), config.revive_max_attempts, now(), None,
+                        Health::Capped,
+                        Some(Reason::RetryLimit),
+                        config.revive_max_attempts,
+                        now(),
+                        None,
                     )?;
                     Ok(candidate.supervision.as_ref().unwrap().generation)
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             // Select the existing durable target through the public explicit-resume path.
             // No automatic coordinator worker is started by this fixture.
-            store.identity_conn().execute(
-                "UPDATE agent_runtimes SET active=1, stopped_at=NULL WHERE runtime_id=?1",
-                libsql::params![sid],
-            ).await.unwrap();
-            let selected = Sessions::new(&store).active_runtime_session_for_agent(aid)
-                .await.unwrap().expect("fixture selects the retained runtime for explicit resume");
+            store
+                .identity_conn()
+                .execute(
+                    "UPDATE agent_runtimes SET active=1, stopped_at=NULL WHERE runtime_id=?1",
+                    libsql::params![sid],
+                )
+                .await
+                .unwrap();
+            let selected = Sessions::new(&store)
+                .active_runtime_session_for_agent(aid)
+                .await
+                .unwrap()
+                .expect("fixture selects the retained runtime for explicit resume");
             assert_eq!(selected.session_id.0, sid);
             let copy = state.clone();
             launch = Some(tokio::spawn(async move {
-                copy.launch_agent(SpawnRequest {
-                    kind: HarnessId::new("other").unwrap(), name: Some(aid.into()), identity_policy: None,
-                    cwd: Some("/tmp".into()), project: Some("proj".into()), role: None,
-                    initial_prompt: None, resume: None, harness_args: Vec::new(), headless: true, backend: None,
-                    auto_reply: None,
-                    launch_config: None,
-                    model: None,
-                    effort: None,
-                }, "proj", Some(&admin_caller("proj"))).await
+                copy.launch_agent(
+                    SpawnRequest {
+                        kind: HarnessId::new("other").unwrap(),
+                        name: Some(aid.into()),
+                        identity_policy: None,
+                        cwd: Some("/tmp".into()),
+                        project: Some("proj".into()),
+                        role: None,
+                        initial_prompt: None,
+                        resume: None,
+                        harness_args: Vec::new(),
+                        headless: true,
+                        backend: None,
+                        auto_reply: None,
+                        launch_config: None,
+                        model: None,
+                        effort: None,
+                    },
+                    "proj",
+                    Some(&admin_caller("proj")),
+                )
+                .await
             }));
-            wait_for(Duration::from_secs(2), || async { probe.spawns.load(Ordering::SeqCst) == 1 }).await;
-            let staged = DaemonState::new(&store).startup_revive_state().await.unwrap().unwrap()
-                .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap();
+            wait_for(Duration::from_secs(2), || async {
+                probe.spawns.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            let staged = DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.runtime_id == sid)
+                .unwrap();
             assert_eq!(staged.state, StartupReviveCandidateState::Pending);
-            assert_eq!(staged.attempts, 0, "explicit retry owns one budget reset before native open");
-            assert_eq!(staged.supervision.as_ref().unwrap().generation, prior_generation + 1);
-            assert_eq!(staged.supervision.as_ref().unwrap().report.state, Health::Restarting);
-            assert_ne!(state.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+            assert_eq!(
+                staged.attempts, 0,
+                "explicit retry owns one budget reset before native open"
+            );
+            assert_eq!(
+                staged.supervision.as_ref().unwrap().generation,
+                prior_generation + 1
+            );
+            assert_eq!(
+                staged.supervision.as_ref().unwrap().report.state,
+                Health::Restarting
+            );
+            assert_ne!(
+                state.agent.is_harness_alive(&SessionId(sid.into())),
+                Some(true)
+            );
 
             if shutdown_during_open {
                 // The open future is still blocked. Shutdown must fence this ordinary
@@ -3235,37 +3509,83 @@ async fn explicit_retry_open_is_fenced_by_shutdown_without_a_second_budget_reset
             }
             gate.notify_waiters();
             let result = tokio::time::timeout(Duration::from_secs(2), launch.as_mut().unwrap())
-                .await.expect("explicit open must settle after release/cancellation").unwrap();
+                .await
+                .expect("explicit open must settle after release/cancellation")
+                .unwrap();
             launch.take();
-            let after = DaemonState::new(&store).startup_revive_state().await.unwrap().unwrap()
-                .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap();
-            assert_eq!(after.attempts, 0, "completion/shutdown must not spend another attempt");
-            assert_eq!(after.supervision.as_ref().unwrap().generation, prior_generation + 1,
-                "completion must not reset the explicit episode again");
+            let after = DaemonState::new(&store)
+                .startup_revive_state()
+                .await
+                .unwrap()
+                .unwrap()
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.runtime_id == sid)
+                .unwrap();
+            assert_eq!(
+                after.attempts, 0,
+                "completion/shutdown must not spend another attempt"
+            );
+            assert_eq!(
+                after.supervision.as_ref().unwrap().generation,
+                prior_generation + 1,
+                "completion must not reset the explicit episode again"
+            );
             if shutdown_during_open {
-                assert!(result.is_err(), "a late explicit open must not report successful publication: {result:?}");
-                assert_ne!(state.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
-                assert!(!AgentRuntimes::new(&store).find_by_runtime_id(sid).await.unwrap().unwrap().active,
-                    "an open released after teardown must not reactivate the durable runtime");
-                assert_ne!(after.supervision.as_ref().unwrap().report.state, Health::Watching,
-                    "shutdown must not publish a late Watching checkpoint");
+                assert!(
+                    result.is_err(),
+                    "a late explicit open must not report successful publication: {result:?}"
+                );
+                assert_ne!(
+                    state.agent.is_harness_alive(&SessionId(sid.into())),
+                    Some(true)
+                );
+                assert!(
+                    !AgentRuntimes::new(&store)
+                        .find_by_runtime_id(sid)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .active,
+                    "an open released after teardown must not reactivate the durable runtime"
+                );
+                assert_ne!(
+                    after.supervision.as_ref().unwrap().report.state,
+                    Health::Watching,
+                    "shutdown must not publish a late Watching checkpoint"
+                );
             } else {
-                assert!(result.is_ok(), "normal explicit-open mirror must publish: {result:?}");
-                assert_eq!(state.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+                assert!(
+                    result.is_ok(),
+                    "normal explicit-open mirror must publish: {result:?}"
+                );
+                assert_eq!(
+                    state.agent.is_harness_alive(&SessionId(sid.into())),
+                    Some(true)
+                );
                 assert_eq!(after.state, StartupReviveCandidateState::Adopted);
-                assert_eq!(after.supervision.as_ref().unwrap().report.state, Health::Watching);
+                assert_eq!(
+                    after.supervision.as_ref().unwrap().report.state,
+                    Health::Watching
+                );
             }
             assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
             assert_silent(&store, &state, &probe, sid).await;
         };
         let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
         if let Some(task) = launch {
-            task.abort(); let _ = task.await;
+            task.abort();
+            let _ = task.await;
         }
         state.shutdown_startup_revive_coordinator().await;
         state.teardown_owned_transports_for_shutdown().await;
-        drop(state); drop(store); drop(daemon); cleanup_db(&path);
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        drop(state);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -3281,12 +3601,17 @@ async fn boot_failed_checkpoint_keeps_exact_charge_until_storage_recovers() {
         let store = Arc::new(daemon.compatibility_store());
         let (aid, sid) = ("a_t636_checkpoint", "s_t636_checkpoint");
         seed_live_acp(&store, aid, "t636-checkpoint", sid).await;
-        DaemonState::new(&store).set_boot_epoch("boot_t636_checkpoint", now()).await.unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t636_checkpoint", now())
+            .await
+            .unwrap();
         let probe = ProbeState::default();
         probe.fail_open_numbers.lock().unwrap().push(1);
         // Install before the first boot recovery attempt; pending attempt zero is allowed.
-        store.identity_conn().execute_batch(
-            "CREATE TRIGGER t636_refuse_failed_attempt_checkpoint
+        store
+            .identity_conn()
+            .execute_batch(
+                "CREATE TRIGGER t636_refuse_failed_attempt_checkpoint
              BEFORE UPDATE OF value ON daemon_state
              WHEN NEW.key = 'startup_revive_state' AND EXISTS (
                SELECT 1 FROM json_each(NEW.value, '$.candidates') AS candidate
@@ -3294,48 +3619,98 @@ async fn boot_failed_checkpoint_keeps_exact_charge_until_storage_recovers() {
                  AND json_extract(candidate.value, '$.state') = 'pending'
                  AND CAST(json_extract(candidate.value, '$.attempts') AS INTEGER) > 0
              )
-             BEGIN SELECT RAISE(ABORT, 'injected failed-attempt checkpoint refusal'); END;"
-        ).await.unwrap();
-        let state = AppState::wire_with_registry(store.clone(), &config_case(), registry_with_probe(probe.clone()));
+             BEGIN SELECT RAISE(ABORT, 'injected failed-attempt checkpoint refusal'); END;",
+            )
+            .await
+            .unwrap();
+        let state = AppState::wire_with_registry(
+            store.clone(),
+            &config_case(),
+            registry_with_probe(probe.clone()),
+        );
         state.set_revive_readiness_timing_for_test(25);
         let checks = async {
             state.wait_for_runtime_identity_ready().await.unwrap();
             state.start_startup_revive_coordinator().await;
             wait_for(Duration::from_secs(8), || async {
                 probe.spawns.load(Ordering::SeqCst) == 1
-                    && capped_candidate(&store, sid).await.state == StartupReviveCandidateState::InProgress
-            }).await;
+                    && capped_candidate(&store, sid).await.state
+                        == StartupReviveCandidateState::InProgress
+            })
+            .await;
             let interrupted = capped_candidate(&store, sid).await;
             let generation = interrupted.supervision.as_ref().unwrap().generation;
             assert_eq!(interrupted.attempts, 1);
-            assert_eq!(interrupted.supervision.as_ref().unwrap().report.restart_attempts, 1);
-            assert_eq!(interrupted.supervision.as_ref().unwrap().report.state, Health::Restarting);
+            assert_eq!(
+                interrupted
+                    .supervision
+                    .as_ref()
+                    .unwrap()
+                    .report
+                    .restart_attempts,
+                1
+            );
+            assert_eq!(
+                interrupted.supervision.as_ref().unwrap().report.state,
+                Health::Restarting
+            );
             tokio::time::sleep(Duration::from_millis(1_200)).await;
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), 1,
-                "failed checkpoint persistence must hold native admission");
+            assert_eq!(
+                probe.spawns.load(Ordering::SeqCst),
+                1,
+                "failed checkpoint persistence must hold native admission"
+            );
             let retained = capped_candidate(&store, sid).await;
             assert_eq!(retained.state, StartupReviveCandidateState::InProgress);
-            assert_eq!(retained.attempts, 1, "storage retries cannot consume another native attempt");
-            assert_eq!(retained.supervision.as_ref().unwrap().generation, generation);
+            assert_eq!(
+                retained.attempts, 1,
+                "storage retries cannot consume another native attempt"
+            );
+            assert_eq!(
+                retained.supervision.as_ref().unwrap().generation,
+                generation
+            );
             assert_no_recovery_input(&store, &state, &probe, sid).await;
 
             if release_checkpoint {
-                store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint").await.unwrap();
+                store
+                    .identity_conn()
+                    .execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint")
+                    .await
+                    .unwrap();
                 // The retained boot worker reconciles its existing charge; no new message, turn,
                 // operator resume, controller restart or budget reset is supplied.
                 wait_ready(&state, &probe, sid, 2).await;
                 let recovered = capped_candidate(&store, sid).await;
                 assert_eq!(recovered.attempts, 2);
-                assert_eq!(recovered.supervision.as_ref().unwrap().generation, generation);
-                assert_eq!(recovered.supervision.as_ref().unwrap().report.restart_attempts, 2);
-                assert_eq!(recovered.supervision.as_ref().unwrap().report.state, Health::Watching);
+                assert_eq!(
+                    recovered.supervision.as_ref().unwrap().generation,
+                    generation
+                );
+                assert_eq!(
+                    recovered
+                        .supervision
+                        .as_ref()
+                        .unwrap()
+                        .report
+                        .restart_attempts,
+                    2
+                );
+                assert_eq!(
+                    recovered.supervision.as_ref().unwrap().report.state,
+                    Health::Watching
+                );
                 assert_eq!(probe.spawns.load(Ordering::SeqCst), 2);
             } else {
                 // A known failed native open stays charged through shutdown, even when SQL
                 // refuses its checkpoint. A second drain after storage recovers cannot refund it.
                 state.shutdown_startup_revive_coordinator().await;
                 assert_eq!(capped_candidate(&store, sid).await, retained);
-                store.identity_conn().execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint").await.unwrap();
+                store
+                    .identity_conn()
+                    .execute_batch("DROP TRIGGER t636_refuse_failed_attempt_checkpoint")
+                    .await
+                    .unwrap();
                 state.shutdown_startup_revive_coordinator().await;
                 assert_eq!(capped_candidate(&store, sid).await, retained);
                 assert_eq!(probe.spawns.load(Ordering::SeqCst), 1);
@@ -3343,52 +3718,99 @@ async fn boot_failed_checkpoint_keeps_exact_charge_until_storage_recovers() {
             assert_no_recovery_input(&store, &state, &probe, sid).await;
         };
         let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
-        let _ = store.identity_conn().execute_batch("DROP TRIGGER IF EXISTS t636_refuse_failed_attempt_checkpoint").await;
+        let _ = store
+            .identity_conn()
+            .execute_batch("DROP TRIGGER IF EXISTS t636_refuse_failed_attempt_checkpoint")
+            .await;
         state.shutdown_startup_revive_coordinator().await;
         state.teardown_owned_transports_for_shutdown().await;
-        drop(state); drop(store); drop(daemon); cleanup_db(&path);
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        drop(state);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
 async fn capped_candidate(store: &Store, sid: &str) -> StartupReviveCandidate {
-    DaemonState::new(store).startup_revive_state().await.unwrap().unwrap()
-        .candidates.into_iter().find(|candidate| candidate.runtime_id == sid).unwrap()
+    DaemonState::new(store)
+        .startup_revive_state()
+        .await
+        .unwrap()
+        .unwrap()
+        .candidates
+        .into_iter()
+        .find(|candidate| candidate.runtime_id == sid)
+        .unwrap()
 }
 
 async fn advance_capped_deadline(store: &Store, aid: &str, sid: &str) {
     use nexus_contracts::{RuntimeSupervisionReason as Reason, RuntimeSupervisionState as Health};
     let clock_now = now();
-    DaemonState::new(store).mutate_startup_revive_checked_tx(
-        "t636_advance_slow_deadline", clock_now, |plan, stopped| {
-            assert!(!stopped.contains(sid, aid), "clock action must never reopen an operator stop");
-            let c = plan.as_mut().unwrap().candidates.iter_mut()
-                .find(|candidate| candidate.runtime_id == sid && candidate.agent_id == aid).unwrap();
-            assert_eq!(c.state, StartupReviveCandidateState::Failed);
-            let limit = c.supervision.as_ref().unwrap().report.attempt_limit;
-            assert!(c.attempts >= limit);
-            let attempts = c.attempts;
-            let generation = c.supervision.as_ref().unwrap().generation;
-            c.supervision_transition(Health::Backoff, Some(Reason::RetryLimit), limit,
-                clock_now, Some(clock_now.saturating_sub(1)))?;
-            assert_eq!(c.attempts, attempts, "clock advancement does not refill the burst budget");
-            assert_eq!(c.supervision.as_ref().unwrap().generation, generation);
-            Ok(())
-        },
-    ).await.unwrap();
+    DaemonState::new(store)
+        .mutate_startup_revive_checked_tx(
+            "t636_advance_slow_deadline",
+            clock_now,
+            |plan, stopped| {
+                assert!(
+                    !stopped.contains(sid, aid),
+                    "clock action must never reopen an operator stop"
+                );
+                let c = plan
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .iter_mut()
+                    .find(|candidate| candidate.runtime_id == sid && candidate.agent_id == aid)
+                    .unwrap();
+                assert_eq!(c.state, StartupReviveCandidateState::Failed);
+                let limit = c.supervision.as_ref().unwrap().report.attempt_limit;
+                assert!(c.attempts >= limit);
+                let attempts = c.attempts;
+                let generation = c.supervision.as_ref().unwrap().generation;
+                c.supervision_transition(
+                    Health::Backoff,
+                    Some(Reason::RetryLimit),
+                    limit,
+                    clock_now,
+                    Some(clock_now.saturating_sub(1)),
+                )?;
+                assert_eq!(
+                    c.attempts, attempts,
+                    "clock advancement does not refill the burst budget"
+                );
+                assert_eq!(c.supervision.as_ref().unwrap().generation, generation);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
 }
 
 async fn assert_no_recovery_input(store: &Store, state: &AppState, probe: &ProbeState, sid: &str) {
     assert_silent(store, state, probe, sid).await;
-    assert!(!nexus_store::repos::CommandIntents::new(store)
-        .has_pending_harness_prompt_for_session(sid, now()).await.unwrap(),
-        "native recovery must not manufacture a prompt intent");
-    let mut rows = store.conn.query(
-        "SELECT COUNT(*) FROM in_flight WHERE recipient_session=?1",
-        libsql::params![sid],
-    ).await.unwrap();
-    assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0,
-        "recovery must create no pending, terminal or acknowledged synthetic deliveries");
+    assert!(
+        !nexus_store::repos::CommandIntents::new(store)
+            .has_pending_harness_prompt_for_session(sid, now())
+            .await
+            .unwrap(),
+        "native recovery must not manufacture a prompt intent"
+    );
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM in_flight WHERE recipient_session=?1",
+            libsql::params![sid],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0,
+        "recovery must create no pending, terminal or acknowledged synthetic deliveries"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3399,7 +3821,10 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
     for connected in [false, true] {
         let state = ProbeState::default();
         state.fail_from_open.store(1, Ordering::SeqCst);
-        let adapter = ProbeAdapter { state: state.clone(), alive: Arc::new(AtomicBool::new(connected)) };
+        let adapter = ProbeAdapter {
+            state: state.clone(),
+            alive: Arc::new(AtomicBool::new(connected)),
+        };
         assert!(adapter.resume("retained-native-root").await.is_err());
         assert_eq!(state.spawns.load(Ordering::SeqCst), 1);
         assert_eq!(adapter.new_session_only().await.is_ok(), connected);
@@ -3414,12 +3839,19 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
         let store = Arc::new(daemon.compatibility_store());
         let (aid, sid, name) = ("a_t636_slow", "s_t636_slow", "t636-slow");
         seed_live_acp(&store, aid, name, sid).await;
-        DaemonState::new(&store).set_boot_epoch("boot_t636_slow_1", now()).await.unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_t636_slow_1", now())
+            .await
+            .unwrap();
         let probe = ProbeState::default();
         probe.fail_from_open.store(1, Ordering::SeqCst);
         let mut config = config_case();
         config.revive_max_attempts = 2;
-        let first = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+        let first = AppState::wire_with_registry(
+            store.clone(),
+            &config,
+            registry_with_probe(probe.clone()),
+        );
         first.set_revive_readiness_timing_for_test(25);
         let mut next: Option<AppState> = None;
         let mut first_stopped = false;
@@ -3427,8 +3859,12 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             first.wait_for_runtime_identity_ready().await.unwrap();
             first.start_startup_revive_coordinator().await;
             wait_for(Duration::from_secs(8), || async {
-                first.startup_revive_status().await.is_some_and(|report| report.failed == 1)
-            }).await;
+                first
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|report| report.failed == 1)
+            })
+            .await;
             let cap = capped_candidate(&store, sid).await;
             assert_eq!(cap.attempts, config.revive_max_attempts);
             let due = cap.supervision.as_ref().unwrap().report.next_retry_at_ms;
@@ -3440,8 +3876,15 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             first.teardown_owned_transports_for_shutdown().await;
             first_stopped = true;
 
-            DaemonState::new(&store).set_boot_epoch("boot_t636_slow_2", now()).await.unwrap();
-            let reboot = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+            DaemonState::new(&store)
+                .set_boot_epoch("boot_t636_slow_2", now())
+                .await
+                .unwrap();
+            let reboot = AppState::wire_with_registry(
+                store.clone(),
+                &config,
+                registry_with_probe(probe.clone()),
+            );
             reboot.set_revive_readiness_timing_for_test(25);
             next = Some(reboot);
             let reboot = next.as_ref().unwrap();
@@ -3451,9 +3894,24 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             let retained = capped_candidate(&store, sid).await;
             assert_eq!(retained.state, StartupReviveCandidateState::Failed);
             assert_eq!(retained.attempts, cap.attempts);
-            assert_eq!(retained.supervision.as_ref().unwrap().generation, generation);
-            assert_eq!(retained.supervision.as_ref().unwrap().report.next_retry_at_ms, due);
-            assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens, "reboot cannot refill a cap");
+            assert_eq!(
+                retained.supervision.as_ref().unwrap().generation,
+                generation
+            );
+            assert_eq!(
+                retained
+                    .supervision
+                    .as_ref()
+                    .unwrap()
+                    .report
+                    .next_retry_at_ms,
+                due
+            );
+            assert_eq!(
+                probe.spawns.load(Ordering::SeqCst),
+                boot_opens,
+                "reboot cannot refill a cap"
+            );
 
             // Verdict: a retained legacy cooldown is evidence, never steady-state authority.
             // Advancing it does not start a hidden retry. Optional callers own their schedule.
@@ -3464,7 +3922,10 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             assert!(recover_once(reboot, sid).await.error.is_some());
             assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
             let failed = capped_candidate(&store, sid).await;
-            assert_eq!(failed.attempts, cap.attempts, "conditional recovery does not mutate a policy budget");
+            assert_eq!(
+                failed.attempts, cap.attempts,
+                "conditional recovery does not mutate a policy budget"
+            );
             assert_eq!(failed.supervision.as_ref().unwrap().generation, generation);
             assert_no_recovery_input(&store, reboot, &probe, sid).await;
 
@@ -3474,27 +3935,57 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             tokio::time::sleep(Duration::from_millis(250)).await;
             assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
             if operator_stopped {
-                reboot.remove_agent(&admin_caller("proj"), None, name, true).await.unwrap();
-                let stale = recovery_request(reboot, "recover", serde_json::json!({
-                    "sessionId":sid,"expectedRevision":retry["revision"]})).await;
+                reboot
+                    .remove_agent(&admin_caller("proj"), None, name, true)
+                    .await
+                    .unwrap();
+                let stale = recovery_request(
+                    reboot,
+                    "recover",
+                    serde_json::json!({
+                    "sessionId":sid,"expectedRevision":retry["revision"]}),
+                )
+                .await;
                 assert_eq!(stale.error.unwrap().code, nexus_contracts::codes::CONFLICT);
                 tokio::time::sleep(Duration::from_millis(750)).await;
                 assert_eq!(probe.spawns.load(Ordering::SeqCst), boot_opens + 1);
-                assert!(DaemonState::new(&store).startup_revive_operator_stopped().await.unwrap().contains(sid, aid));
-                assert_ne!(reboot.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
+                assert!(DaemonState::new(&store)
+                    .startup_revive_operator_stopped()
+                    .await
+                    .unwrap()
+                    .contains(sid, aid));
+                assert_ne!(
+                    reboot.agent.is_harness_alive(&SessionId(sid.into())),
+                    Some(true)
+                );
                 let stopped = capped_candidate(&store, sid).await;
                 assert_eq!(stopped.state, StartupReviveCandidateState::Skipped);
                 assert_eq!(stopped.reason_code.as_deref(), Some("operator_stopped"));
-                assert_eq!(stopped.supervision.as_ref().unwrap().report.state, Health::Disabled);
-                assert!(stopped.supervision.as_ref().unwrap().report.next_retry_at_ms.is_none());
+                assert_eq!(
+                    stopped.supervision.as_ref().unwrap().report.state,
+                    Health::Disabled
+                );
+                assert!(stopped
+                    .supervision
+                    .as_ref()
+                    .unwrap()
+                    .report
+                    .next_retry_at_ms
+                    .is_none());
                 assert_eq!(stopped.attempts, cap.attempts);
             } else {
                 assert!(recover_once(reboot, sid).await.error.is_none());
                 wait_ready(reboot, &probe, sid, boot_opens + 2).await;
                 let ready = capped_candidate(&store, sid).await;
-                assert_eq!(ready.attempts, cap.attempts, "native recovery cannot implicitly reset a budget");
+                assert_eq!(
+                    ready.attempts, cap.attempts,
+                    "native recovery cannot implicitly reset a budget"
+                );
                 assert_eq!(ready.supervision.as_ref().unwrap().generation, generation);
-                assert_eq!(ready.supervision.as_ref().unwrap().report.state, Health::Watching);
+                assert_eq!(
+                    ready.supervision.as_ref().unwrap().report.state,
+                    Health::Watching
+                );
             }
             assert_no_recovery_input(&store, reboot, &probe, sid).await;
         };
@@ -3507,8 +3998,14 @@ async fn boot_cap_is_not_a_policy_timer_and_conditional_recovery_preserves_its_b
             first.shutdown_startup_revive_coordinator().await;
             first.teardown_owned_transports_for_shutdown().await;
         }
-        drop(next); drop(first); drop(store); drop(daemon); cleanup_db(&path);
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        drop(next);
+        drop(first);
+        drop(store);
+        drop(daemon);
+        cleanup_db(&path);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -3554,9 +4051,16 @@ async fn confirmed_failed_open_cleanup_survives_reboot_without_automatic_boot_re
     let store = Arc::new(daemon.compatibility_store());
     let (aid, sid) = ("a_t636_cleanup", "s_t636_cleanup");
     seed_live_acp(&store, aid, "t636-cleanup", sid).await;
-    DaemonState::new(&store).set_boot_epoch("boot_cleanup_1", now()).await.unwrap();
+    DaemonState::new(&store)
+        .set_boot_epoch("boot_cleanup_1", now())
+        .await
+        .unwrap();
     let probe = ProbeState::default();
-    let first = AppState::wire_with_registry(store.clone(), &config_case(), registry_with_probe(probe.clone()));
+    let first = AppState::wire_with_registry(
+        store.clone(),
+        &config_case(),
+        registry_with_probe(probe.clone()),
+    );
     first.set_revive_readiness_timing_for_test(25);
     let mut rebooted: Option<AppState> = None;
     let mut first_stopped = false;
@@ -3576,27 +4080,56 @@ async fn confirmed_failed_open_cleanup_survives_reboot_without_automatic_boot_re
 
         // No bound adapter survives this AppState. Only the confirmed owned cleanup receipt
         // permits recovery; a generic empty registry is covered by the opposite IPC control.
-        DaemonState::new(&store).set_boot_epoch("boot_cleanup_2", now()).await.unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_cleanup_2", now())
+            .await
+            .unwrap();
         let mut config = config_case();
         config.revive_on_startup = false;
-        let next = AppState::wire_with_registry(store.clone(), &config, registry_with_probe(probe.clone()));
+        let next = AppState::wire_with_registry(
+            store.clone(),
+            &config,
+            registry_with_probe(probe.clone()),
+        );
         next.hold_automatic_supervision_for_test().await.unwrap();
         rebooted = Some(next);
         let next = rebooted.as_ref().unwrap();
         tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(probe.spawns.load(Ordering::SeqCst), 2, "boot-disabled core must not run optional policy");
+        assert_eq!(
+            probe.spawns.load(Ordering::SeqCst),
+            2,
+            "boot-disabled core must not run optional policy"
+        );
         let snapshot = snapshot_case(next, sid).await;
         assert_eq!(snapshot["status"], "exited");
         assert_eq!(snapshot["resumable"], true);
         assert!(recover_once(next, sid).await.error.is_none());
         assert_eq!(probe.spawns.load(Ordering::SeqCst), 3);
-        assert_eq!(next.agent.is_harness_alive(&SessionId(sid.into())), Some(true));
-        assert_eq!(capped_candidate(&store, sid).await.attempts, charged,
-            "conditional recovery cannot refill the retained boot budget");
+        assert_eq!(
+            next.agent.is_harness_alive(&SessionId(sid.into())),
+            Some(true)
+        );
+        assert_eq!(
+            capped_candidate(&store, sid).await.attempts,
+            charged,
+            "conditional recovery cannot refill the retained boot budget"
+        );
         assert_no_recovery_input(&store, next, &probe, sid).await;
-        next.agent.prompt(&SessionId(sid.into()), "the actual message after cleanup".into()).await.unwrap();
-        wait_for(Duration::from_secs(2), || async { probe.injected.lock().unwrap().len() == 1 }).await;
-        assert_eq!(*probe.injected.lock().unwrap(), vec!["the actual message after cleanup".to_string()]);
+        next.agent
+            .prompt(
+                &SessionId(sid.into()),
+                "the actual message after cleanup".into(),
+            )
+            .await
+            .unwrap();
+        wait_for(Duration::from_secs(2), || async {
+            probe.injected.lock().unwrap().len() == 1
+        })
+        .await;
+        assert_eq!(
+            *probe.injected.lock().unwrap(),
+            vec!["the actual message after cleanup".to_string()]
+        );
     };
     let result = std::panic::AssertUnwindSafe(checks).catch_unwind().await;
     if let Some(next) = &rebooted {
@@ -3607,6 +4140,12 @@ async fn confirmed_failed_open_cleanup_survives_reboot_without_automatic_boot_re
         first.shutdown_startup_revive_coordinator().await;
         first.teardown_owned_transports_for_shutdown().await;
     }
-    drop(rebooted); drop(first); drop(store); drop(daemon); cleanup_db(&path);
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    drop(rebooted);
+    drop(first);
+    drop(store);
+    drop(daemon);
+    cleanup_db(&path);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }

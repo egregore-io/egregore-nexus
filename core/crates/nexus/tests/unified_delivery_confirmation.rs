@@ -130,7 +130,10 @@ fn all_six_harnesses_follow_one_proxy_then_transcript_priority_chain() {
         };
         let proxy_decision = decide_delivery_confirmation(&proxy_input)
             .unwrap_or_else(|| panic!("{harness}: proxy_routed must confirm via proxy"));
-        assert_eq!(proxy_decision.confirmed_by, DeliveryConfirmationSource::Proxy);
+        assert_eq!(
+            proxy_decision.confirmed_by,
+            DeliveryConfirmationSource::Proxy
+        );
         let payload = build_delivery_status_payload(&proxy_input, &proxy_decision);
         assert_eq!(payload["confirmed"], json!(true));
         assert_eq!(payload["confirmedBy"], json!("proxy"));
@@ -152,8 +155,10 @@ fn all_six_harnesses_follow_one_proxy_then_transcript_priority_chain() {
             proxy_input_seen: None,
             ..proxy_input.clone()
         };
-        let headed_decision = decide_delivery_confirmation(&headed_transcript)
-            .unwrap_or_else(|| panic!("{harness}: headed session must confirm via transcript JSON"));
+        let headed_decision =
+            decide_delivery_confirmation(&headed_transcript).unwrap_or_else(|| {
+                panic!("{harness}: headed session must confirm via transcript JSON")
+            });
         assert_eq!(
             headed_decision.confirmed_by,
             DeliveryConfirmationSource::Transcript
@@ -216,7 +221,8 @@ async fn proxy_input_seen_and_direct_codex_rollout_emit_one_canonical_delivery_s
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
-    let state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), Arc::new(NoopExec));
+    let state =
+        AppState::wire_with_turn_exec(store.clone(), &Config::default(), Arc::new(NoopExec));
     tokio::time::sleep(Duration::from_millis(25)).await;
 
     // Seed two agents: (1) proxied headed Claude, (2) direct legacy Codex (Timber scenario).
@@ -360,7 +366,9 @@ async fn proxy_input_seen_and_direct_codex_rollout_emit_one_canonical_delivery_s
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_claude_proxy = false;
     let mut saw_codex_agent_transcript = false;
-    while tokio::time::Instant::now() < deadline && (!saw_claude_proxy || !saw_codex_agent_transcript) {
+    while tokio::time::Instant::now() < deadline
+        && (!saw_claude_proxy || !saw_codex_agent_transcript)
+    {
         if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await {
             if notif.method != "agent.update" {
                 continue;
@@ -453,8 +461,13 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
 
     // Unbaselined scan with min_ts_ms rejects timeless row & substring "ok" inside "booked".
     assert!(
-        find_user_message_in_transcript_json("codex", &rollout, "timeless prompt", Some(now_ms - 1000))
-            .is_none(),
+        find_user_message_in_transcript_json(
+            "codex",
+            &rollout,
+            "timeless prompt",
+            Some(now_ms - 1000)
+        )
+        .is_none(),
         "timeless historical row must not satisfy an unbaselined timestamp floor"
     );
     assert!(
@@ -466,7 +479,8 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
     // 2. Wire direct Codex session and test `route_steer` with pre-submit baseline!
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
-    let state = AppState::wire_with_turn_exec(store.clone(), &Config::default(), Arc::new(SteerExec));
+    let state =
+        AppState::wire_with_turn_exec(store.clone(), &Config::default(), Arc::new(SteerExec));
     tokio::time::sleep(Duration::from_millis(25)).await;
 
     Agents::new(&store)
@@ -556,17 +570,28 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
         .unwrap(),
     )
     .await;
-    assert!(steer_resp.error.is_none(), "steer failed: {:?}", steer_resp.error);
+    assert!(
+        steer_resp.error.is_none(),
+        "steer failed: {:?}",
+        steer_resp.error
+    );
 
     // Wait 250ms BEFORE appending the new `"ok"` row: must see ZERO premature confirmation!
     let premature_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
     while tokio::time::Instant::now() < premature_deadline {
         if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(30), ws_rx.recv()).await {
             if notif.method == "agent.update"
-                && notif.params.as_ref().and_then(|p| p.get("kind")).and_then(|v| v.as_str())
+                && notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|v| v.as_str())
                     == Some("delivery_status")
             {
-                let cid = notif.params.as_ref().and_then(|p| p["data"]["clientMessageId"].as_str());
+                let cid = notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p["data"]["clientMessageId"].as_str());
                 assert_ne!(
                     cid,
                     Some("cm_timber_steer_ok"),
@@ -578,7 +603,10 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
 
     // Now append the newly delivered `"ok"` row at ordinal 99 -> MUST confirm with index=99!
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&rollout)
+        .unwrap();
     writeln!(
         f,
         "{}",
@@ -597,7 +625,11 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
     while tokio::time::Instant::now() < confirm_deadline && !saw_steer_confirmed {
         if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(40), ws_rx.recv()).await {
             if notif.method == "agent.update"
-                && notif.params.as_ref().and_then(|p| p.get("kind")).and_then(|v| v.as_str())
+                && notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|v| v.as_str())
                     == Some("delivery_status")
             {
                 let data = &notif.params.as_ref().unwrap()["data"];
@@ -629,19 +661,21 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
     state
         .delivery_confirmation
         .set_session_transcript_path("s_claude_headless_proxied", proxied_transcript.clone());
-    state.delivery_confirmation.spawn_transcript_watch_if_needed(
-        state.ws.clone(),
-        String::new(),
-        "claude".into(),
-        "s_claude_headless_proxied".into(),
-        Some("a_claude_h".into()),
-        None,
-        false, // headless
-        true,  // supervisor_has_proxy_route = true (non-Codex attached proxy route!)
-        baseline,
-        Some("cm_claude_sup_proxied".into()),
-        "hello proxied".into(),
-    );
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            String::new(),
+            "claude".into(),
+            "s_claude_headless_proxied".into(),
+            Some("a_claude_h".into()),
+            None,
+            false, // headless
+            true,  // supervisor_has_proxy_route = true (non-Codex attached proxy route!)
+            baseline,
+            Some("cm_claude_sup_proxied".into()),
+            "hello proxied".into(),
+        );
     std::fs::write(
         &proxied_transcript,
         format!(
@@ -660,10 +694,17 @@ async fn baseline_prevents_false_positive_on_prior_or_short_substring_and_route_
     while tokio::time::Instant::now() < sup_deadline {
         if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(30), ws_rx.recv()).await {
             if notif.method == "agent.update"
-                && notif.params.as_ref().and_then(|p| p.get("kind")).and_then(|v| v.as_str())
+                && notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("kind"))
+                    .and_then(|v| v.as_str())
                     == Some("delivery_status")
             {
-                let cid = notif.params.as_ref().and_then(|p| p["data"]["clientMessageId"].as_str());
+                let cid = notif
+                    .params
+                    .as_ref()
+                    .and_then(|p| p["data"]["clientMessageId"].as_str());
                 assert_ne!(
                     cid,
                     Some("cm_claude_sup_proxied"),
@@ -684,10 +725,16 @@ fn harness_order_provider_hierarchy_and_compaction_safe_proxy_positions() {
     assert_eq!(harness_order_provider("claude").harness_name(), "claude");
     assert_eq!(harness_order_provider("codex").harness_name(), "codex");
     assert_eq!(harness_order_provider("agy").harness_name(), "antigravity");
-    assert_eq!(harness_order_provider("opencode").harness_name(), "opencode");
+    assert_eq!(
+        harness_order_provider("opencode").harness_name(),
+        "opencode"
+    );
     assert_eq!(harness_order_provider("hermes").harness_name(), "hermes");
     assert_eq!(harness_order_provider("pi").harness_name(), "pi");
-    assert_eq!(harness_order_provider("future_harness").harness_name(), "base");
+    assert_eq!(
+        harness_order_provider("future_harness").harness_name(),
+        "base"
+    );
 
     // 2. Compaction-safe proxy position assignment preserves earlier assigned positions and stays monotonic.
     let tracker = DeliveryConfirmationTracker::new();
@@ -824,10 +871,10 @@ fn harness_order_provider_hierarchy_and_compaction_safe_proxy_positions() {
 
 #[test]
 fn large_transcript_over_tail_budget_keeps_exact_monotonic_line_positions() {
-    use std::io::Write;
     use nexus::daemon::delivery_confirmation::{
         find_user_message_in_transcript_json_after, DeliveryConfirmationTracker,
     };
+    use std::io::Write;
 
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("claude_large.jsonl");
@@ -949,13 +996,9 @@ fn large_transcript_over_tail_budget_keeps_exact_monotonic_line_positions() {
     assert!(pos1.index < pos2.index && pos2.index < pos3.index);
 
     // Unbaselined tail scan on the >8.5 MiB file ALSO computes the exact 0-based line number.
-    let unbaselined = find_user_message_in_transcript_json(
-        "claude",
-        &transcript,
-        "mid-turn prompt three",
-        None,
-    )
-    .expect("unbaselined match on >8.5 MiB file");
+    let unbaselined =
+        find_user_message_in_transcript_json("claude", &transcript, "mid-turn prompt three", None)
+            .expect("unbaselined match on >8.5 MiB file");
     assert_eq!(unbaselined.index, Some(filler_lines + 4));
 
     // Truncation / file replacement invalidates the incremental cache and recomputes exact lines.
@@ -1010,19 +1053,21 @@ async fn headless_inferred_proxy_falls_back_to_transcript_and_deduplicates_with_
         "s_headless_fallback",
         None,
     );
-    state.delivery_confirmation.spawn_transcript_watch_if_needed(
-        state.ws.clone(),
-        String::new(),
-        "claude".into(),
-        "s_headless_fallback".into(),
-        Some("a_fallback".into()),
-        None,
-        false, // headless
-        true,  // inferred proxy route
-        fallback_baseline,
-        Some("cm_headless_fallback".into()),
-        "fallback delivery check".into(),
-    );
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            String::new(),
+            "claude".into(),
+            "s_headless_fallback".into(),
+            Some("a_fallback".into()),
+            None,
+            false, // headless
+            true,  // inferred proxy route
+            fallback_baseline,
+            Some("cm_headless_fallback".into()),
+            "fallback delivery check".into(),
+        );
     std::fs::write(
         &fallback_transcript,
         format!(
@@ -1051,19 +1096,21 @@ async fn headless_inferred_proxy_falls_back_to_transcript_and_deduplicates_with_
         "s_headless_proxy_wins",
         None,
     );
-    state.delivery_confirmation.spawn_transcript_watch_if_needed(
-        state.ws.clone(),
-        String::new(),
-        "claude".into(),
-        "s_headless_proxy_wins".into(),
-        Some("a_proxy_wins".into()),
-        None,
-        false, // headless
-        true,  // inferred proxy route
-        proxy_wins_baseline,
-        Some("cm_headless_proxy_wins".into()),
-        "proxy wins delivery check".into(),
-    );
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            String::new(),
+            "claude".into(),
+            "s_headless_proxy_wins".into(),
+            Some("a_proxy_wins".into()),
+            None,
+            false, // headless
+            true,  // inferred proxy route
+            proxy_wins_baseline,
+            Some("cm_headless_proxy_wins".into()),
+            "proxy wins delivery check".into(),
+        );
     std::fs::write(
         &proxy_wins_transcript,
         format!(
@@ -1182,10 +1229,9 @@ async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
         state
             .delivery_confirmation
             .set_session_transcript_path(sid, transcript.clone());
-        let baseline =
-            state
-                .delivery_confirmation
-                .capture_transcript_baseline("", "claude", sid, None);
+        let baseline = state
+            .delivery_confirmation
+            .capture_transcript_baseline("", "claude", sid, None);
         std::fs::write(
             &transcript,
             format!(
@@ -1205,19 +1251,21 @@ async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
 
     // Order A: transcript watcher starts before proxy input_seen arrives.
     let baseline_a = setup_session("s_unkeyed_transcript_first", "unkeyed transcript first");
-    state.delivery_confirmation.spawn_transcript_watch_if_needed(
-        state.ws.clone(),
-        String::new(),
-        "claude".into(),
-        "s_unkeyed_transcript_first".into(),
-        Some("a_unkeyed_a".into()),
-        None,
-        false,
-        true,
-        baseline_a,
-        None,
-        "unkeyed transcript first".into(),
-    );
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            String::new(),
+            "claude".into(),
+            "s_unkeyed_transcript_first".into(),
+            Some("a_unkeyed_a".into()),
+            None,
+            false,
+            true,
+            baseline_a,
+            None,
+            "unkeyed transcript first".into(),
+        );
     tokio::time::sleep(Duration::from_millis(400)).await;
     let proxy_a = DeliveryConfirmationInput {
         harness: "claude",
@@ -1260,19 +1308,21 @@ async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
         .confirm_and_emit(&state.ws, &proxy_b)
         .await
         .expect("proxy input_seen confirms unkeyed order B");
-    state.delivery_confirmation.spawn_transcript_watch_if_needed(
-        state.ws.clone(),
-        String::new(),
-        "claude".into(),
-        "s_unkeyed_proxy_first".into(),
-        Some("a_unkeyed_b".into()),
-        None,
-        false,
-        true,
-        baseline_b,
-        None,
-        "unkeyed proxy first".into(),
-    );
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            String::new(),
+            "claude".into(),
+            "s_unkeyed_proxy_first".into(),
+            Some("a_unkeyed_b".into()),
+            None,
+            false,
+            true,
+            baseline_b,
+            None,
+            "unkeyed proxy first".into(),
+        );
 
     let mut order_a_events = Vec::new();
     let mut order_b_events = Vec::new();
@@ -1296,8 +1346,16 @@ async fn headless_proxy_unkeyed_dispatch_stays_proxy_only_in_both_orders() {
         }
     }
 
-    assert_eq!(order_a_events.len(), 1, "unkeyed order A must emit once via proxy only");
+    assert_eq!(
+        order_a_events.len(),
+        1,
+        "unkeyed order A must emit once via proxy only"
+    );
     assert_eq!(order_a_events[0]["confirmedBy"], json!("proxy"));
-    assert_eq!(order_b_events.len(), 1, "unkeyed order B must emit once via proxy only");
+    assert_eq!(
+        order_b_events.len(),
+        1,
+        "unkeyed order B must emit once via proxy only"
+    );
     assert_eq!(order_b_events[0]["confirmedBy"], json!("proxy"));
 }

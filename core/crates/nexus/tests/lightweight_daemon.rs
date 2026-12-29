@@ -2663,7 +2663,10 @@ async fn daemon_ipc_thread_history_and_read_work_without_gateway() {
     )
     .await;
     assert_eq!(
-        departed.error.expect("departed member must be refused").code,
+        departed
+            .error
+            .expect("departed member must be refused")
+            .code,
         nexus_contracts::codes::UNAUTHORIZED
     );
 }

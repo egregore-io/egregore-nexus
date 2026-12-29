@@ -22,8 +22,18 @@ fn caller(tier: Tier) -> Caller {
 #[test]
 fn the_daemon_reads_the_shared_table() {
     let names: Vec<&str> = actions().map(|(name, _)| name).collect();
-    for expected in ["admin", "agent.admin", "source.manage", "thread.write", "message.reach", "message.send"] {
-        assert!(names.contains(&expected), "{expected} missing from {names:?}");
+    for expected in [
+        "admin",
+        "agent.admin",
+        "source.manage",
+        "thread.write",
+        "message.reach",
+        "message.send",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "{expected} missing from {names:?}"
+        );
     }
 }
 
@@ -38,7 +48,13 @@ fn admin_passes_every_action() {
 fn agent_passes_agent_tier_actions_only() {
     let agent = caller(Tier::Agent);
     assert!(authorize(&agent, "message.send").is_ok());
-    for name in ["admin", "agent.admin", "source.manage", "thread.write", "message.reach"] {
+    for name in [
+        "admin",
+        "agent.admin",
+        "source.manage",
+        "thread.write",
+        "message.reach",
+    ] {
         assert!(authorize(&agent, name).is_err(), "{name}");
     }
 }
@@ -49,7 +65,13 @@ fn system_has_the_users_reach_and_no_admin_action() {
     for name in ["message.send", "thread.write", "message.reach"] {
         assert!(authorize(&system, name).is_ok(), "{name}");
     }
-    for name in ["admin", "agent.admin", "source.manage", "agent.lifecycle", "agent.launch"] {
+    for name in [
+        "admin",
+        "agent.admin",
+        "source.manage",
+        "agent.lifecycle",
+        "agent.launch",
+    ] {
         assert!(authorize(&system, name).is_err(), "{name}");
     }
 }

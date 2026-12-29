@@ -120,13 +120,12 @@ impl AppState {
         } else {
             None
         };
-        let effective_transport =
-            crate::daemon::preferred_mode::resolve_effective_transport(
-                std::path::Path::new(&self.nexus_home),
-                row.agent_id.as_deref(),
-                row.transport.as_deref(),
-                row.agent.as_deref(),
-            );
+        let effective_transport = crate::daemon::preferred_mode::resolve_effective_transport(
+            std::path::Path::new(&self.nexus_home),
+            row.agent_id.as_deref(),
+            row.transport.as_deref(),
+            row.agent.as_deref(),
+        );
         let req = nexus_contracts::SwitchModeRequest {
             session_id: session.clone(),
             headless: effective_transport.as_deref() == Some("acp"),
@@ -675,9 +674,7 @@ impl AppState {
                 ));
             }
             match existing_runtime.as_ref() {
-                Some(rt)
-                    if rt.agent_id != initial_agent_id || rt.harness != harness.as_str() =>
-                {
+                Some(rt) if rt.agent_id != initial_agent_id || rt.harness != harness.as_str() => {
                     return Err(conflict(
                         "runtime durable identity changed before transport conversion could commit",
                     ));

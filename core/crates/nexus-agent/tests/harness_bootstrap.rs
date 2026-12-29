@@ -123,7 +123,10 @@ fn opencode_command_defaults_to_opencode_acp() {
         )
         .unwrap()
     );
-    assert_eq!(cmd.args, vec!["acp".to_string(), "--print-logs".to_string()]);
+    assert_eq!(
+        cmd.args,
+        vec!["acp".to_string(), "--print-logs".to_string()]
+    );
 }
 
 #[test]
@@ -194,10 +197,19 @@ fn opencode_install_writes_skill_and_script() {
 
     opencode_skill::install(dir.to_str().unwrap());
 
-    assert!(!dir.join(".nexus").exists(), "workspace .nexus must stay clean");
-    assert!(!dir.join(".opencode").exists(), "workspace .opencode must stay clean");
+    assert!(
+        !dir.join(".nexus").exists(),
+        "workspace .nexus must stay clean"
+    );
+    assert!(
+        !dir.join(".opencode").exists(),
+        "workspace .opencode must stay clean"
+    );
     let script = opencode_skill::shared_bootstrap_script_path();
-    assert!(script.exists(), "internal bootstrap script should be written");
+    assert!(
+        script.exists(),
+        "internal bootstrap script should be written"
+    );
     let script_body = std::fs::read_to_string(&script).unwrap();
     assert!(script_body.contains("nexus register"));
     assert!(script_body.contains("NEXUS_CLIENT_KEY"));

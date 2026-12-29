@@ -34,8 +34,8 @@ use nexus::daemon::operator_proof::{
 use nexus_common::config::Config;
 use nexus_common::now;
 use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, Locality,
-    SessionId, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind, Locality, SessionId,
+    Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::repos::sessions::NewSession;
 use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, Sessions};
@@ -708,7 +708,11 @@ async fn accounts_bridge_operator_only_lifecycle_and_signin() {
         json!({}),
     )
     .await;
-    assert!(no_provider.error.is_none(), "no_provider list failed: {:?}", no_provider.error);
+    assert!(
+        no_provider.error.is_none(),
+        "no_provider list failed: {:?}",
+        no_provider.error
+    );
     let no_prov_val = no_provider.result.unwrap();
     assert_eq!(no_prov_val["providerAvailable"], false);
     assert_eq!(no_prov_val["canRemove"], false);
@@ -796,8 +800,8 @@ sleep 30
             "accounts.login.status",
             "accounts.proxy.get",
         ] {
-            let resp = send_ipc_query(&sock, &token, denied_caller.clone(), q_method, json!({}))
-                .await;
+            let resp =
+                send_ipc_query(&sock, &token, denied_caller.clone(), q_method, json!({})).await;
             assert!(
                 resp.error.is_some(),
                 "{q_method} must reject non-operator caller {:?}",
@@ -828,7 +832,10 @@ sleep 30
         }),
     )
     .await;
-    assert!(unsigned_rename.error.is_some(), "unsigned command must fail");
+    assert!(
+        unsigned_rename.error.is_some(),
+        "unsigned command must fail"
+    );
 
     let agent_cmd = send_ipc_query(
         &sock,
@@ -860,7 +867,11 @@ sleep 30
         json!({}),
     )
     .await;
-    assert!(listed.error.is_none(), "accounts.list failed: {:?}", listed.error);
+    assert!(
+        listed.error.is_none(),
+        "accounts.list failed: {:?}",
+        listed.error
+    );
     let list_val = listed.result.unwrap();
     assert_no_secret_leaked("accounts.list", &list_val);
     assert_eq!(list_val["providerAvailable"], true);
@@ -891,7 +902,11 @@ sleep 30
         json!({ "id": "acc_primary" }),
     )
     .await;
-    assert!(refreshed.error.is_none(), "usage refresh failed: {:?}", refreshed.error);
+    assert!(
+        refreshed.error.is_none(),
+        "usage refresh failed: {:?}",
+        refreshed.error
+    );
     let refreshed_val = refreshed.result.unwrap();
     assert_no_secret_leaked("accounts.usage.refresh", &refreshed_val);
     assert_eq!(
@@ -913,7 +928,11 @@ sleep 30
         json!({ "id": "acc_primary", "label": "Work Claude" }),
     )
     .await;
-    assert!(renamed.error.is_none(), "rename failed: {:?}", renamed.error);
+    assert!(
+        renamed.error.is_none(),
+        "rename failed: {:?}",
+        renamed.error
+    );
     let renamed_val = renamed.result.clone().unwrap();
     assert_eq!(renamed_val["result"]["account"]["label"], "Work Claude");
 
@@ -959,7 +978,11 @@ sleep 30
         json!({ "id": "acc_primary" }),
     )
     .await;
-    assert!(alias_usage.error.is_none(), "refreshUsage alias failed: {:?}", alias_usage.error);
+    assert!(
+        alias_usage.error.is_none(),
+        "refreshUsage alias failed: {:?}",
+        alias_usage.error
+    );
 
     let paused = send_signed_live_command(
         &sock,
@@ -972,7 +995,10 @@ sleep 30
         json!({ "id": "acc_primary" }),
     )
     .await;
-    assert_eq!(paused.result.unwrap()["result"]["account"]["status"], "disabled");
+    assert_eq!(
+        paused.result.unwrap()["result"]["account"]["status"],
+        "disabled"
+    );
 
     let resumed = send_signed_live_command(
         &sock,
@@ -985,7 +1011,10 @@ sleep 30
         json!({ "id": "acc_primary" }),
     )
     .await;
-    assert_eq!(resumed.result.unwrap()["result"]["account"]["status"], "active");
+    assert_eq!(
+        resumed.result.unwrap()["result"]["account"]["status"],
+        "active"
+    );
 
     // Proxy URL with embedded credentials must be refused; clean proxy URL succeeds.
     let bad_proxy = send_signed_live_command(
@@ -1012,7 +1041,11 @@ sleep 30
         json!({ "id": "acc_primary", "proxyUrl": "socks5h://127.0.0.1:9050" }),
     )
     .await;
-    assert!(good_proxy.error.is_none(), "good proxy failed: {:?}", good_proxy.error);
+    assert!(
+        good_proxy.error.is_none(),
+        "good proxy failed: {:?}",
+        good_proxy.error
+    );
     assert_eq!(
         good_proxy.result.unwrap()["result"]["account"]["proxyUrl"],
         "socks5h://127.0.0.1:9050"
@@ -1030,7 +1063,11 @@ sleep 30
         json!({ "agentId": "a_target", "accountId": "acc_primary", "replace": true }),
     )
     .await;
-    assert!(attached.error.is_none(), "attach failed: {:?}", attached.error);
+    assert!(
+        attached.error.is_none(),
+        "attach failed: {:?}",
+        attached.error
+    );
     assert_eq!(
         attached.result.unwrap()["result"]["attachments"]["byHarness"]["claude"],
         "acc_primary"
@@ -1047,7 +1084,11 @@ sleep 30
         json!({ "agentId": "a_target", "own": true, "harness": "claude" }),
     )
     .await;
-    assert!(own_login.error.is_none(), "own login attach failed: {:?}", own_login.error);
+    assert!(
+        own_login.error.is_none(),
+        "own login attach failed: {:?}",
+        own_login.error
+    );
     let own_val = own_login.result.unwrap();
     assert_eq!(own_val["result"]["own"], true);
     assert_eq!(own_val["result"]["harness"], "claude");
@@ -1063,7 +1104,11 @@ sleep 30
         json!({ "agentId": "a_target", "harness": "claude-code" }),
     )
     .await;
-    assert!(detached.error.is_none(), "detach failed: {:?}", detached.error);
+    assert!(
+        detached.error.is_none(),
+        "detach failed: {:?}",
+        detached.error
+    );
 
     // --- 4. Removal plan enrichment, conflict enrichment, and clean removal ---
     let removal_plan = send_ipc_query(
@@ -1074,7 +1119,11 @@ sleep 30
         json!({ "id": "acc_primary" }),
     )
     .await;
-    assert!(removal_plan.error.is_none(), "removal plan failed: {:?}", removal_plan.error);
+    assert!(
+        removal_plan.error.is_none(),
+        "removal plan failed: {:?}",
+        removal_plan.error
+    );
     let plan_val = removal_plan.result.unwrap();
     assert_eq!(plan_val["agents"][0]["name"], "Running Worker");
     assert_eq!(plan_val["agents"][0]["running"], true);
@@ -1090,9 +1139,14 @@ sleep 30
         json!({ "id": "acc_primary", "revision": "rev-1" }),
     )
     .await;
-    let err = remove_conflict.error.expect("attached removal must conflict");
+    let err = remove_conflict
+        .error
+        .expect("attached removal must conflict");
     assert_eq!(err.data.as_ref().unwrap()["errorCode"], "agents_attached");
-    assert_eq!(err.data.as_ref().unwrap()["agents"][0]["name"], "Running Worker");
+    assert_eq!(
+        err.data.as_ref().unwrap()["agents"][0]["name"],
+        "Running Worker"
+    );
     assert_eq!(err.data.as_ref().unwrap()["agents"][0]["running"], true);
 
     let removed = send_signed_live_command(
@@ -1106,7 +1160,11 @@ sleep 30
         json!({ "id": "acc_removable", "revision": "rev-1" }),
     )
     .await;
-    assert!(removed.error.is_none(), "clean remove failed: {:?}", removed.error);
+    assert!(
+        removed.error.is_none(),
+        "clean remove failed: {:?}",
+        removed.error
+    );
     assert_eq!(removed.result.unwrap()["result"]["removed"], true);
 
     // --- 5. Vendor sign-in flows (browser capture + completion, device code + cancel, terminal) ---
@@ -1118,8 +1176,15 @@ sleep 30
         json!({}),
     )
     .await;
-    assert!(harnesses.error.is_none(), "harnesses failed: {:?}", harnesses.error);
-    let harness_list = harnesses.result.unwrap()["harnesses"].as_array().unwrap().clone();
+    assert!(
+        harnesses.error.is_none(),
+        "harnesses failed: {:?}",
+        harnesses.error
+    );
+    let harness_list = harnesses.result.unwrap()["harnesses"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(harness_list.iter().any(|h| h["harness"] == "claude"));
     assert!(harness_list.iter().any(|h| h["harness"] == "codex"));
     assert!(harness_list.iter().any(|h| h["harness"] == "hermes"));
@@ -1137,11 +1202,18 @@ sleep 30
         json!({ "harness": "claude", "label": "Fresh Claude" }),
     )
     .await;
-    assert!(login_start.error.is_none(), "claude login start failed: {:?}", login_start.error);
+    assert!(
+        login_start.error.is_none(),
+        "claude login start failed: {:?}",
+        login_start.error
+    );
     let start_val = login_start.result.unwrap();
     assert_no_secret_leaked("accounts.login.start", &start_val);
     let claude_login_id = start_val["result"]["loginId"].as_str().unwrap().to_string();
-    let claude_acc_id = start_val["result"]["accountId"].as_str().unwrap().to_string();
+    let claude_acc_id = start_val["result"]["accountId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(start_val["result"]["state"], "pending");
     assert_eq!(start_val["result"]["mode"], "browser");
     assert_eq!(
@@ -1192,7 +1264,10 @@ sleep 30
     }
     let succeeded = succeeded_snap.expect("claude login did not transition to succeeded");
     assert_eq!(succeeded["account"]["status"], "active");
-    assert_eq!(succeeded["account"]["expectedHandle"], "signedin@example.test");
+    assert_eq!(
+        succeeded["account"]["expectedHandle"],
+        "signedin@example.test"
+    );
 
     // 5b. Device-code sign-in (`codex`) + cancel -> aborts newly staged pending account.
     let codex_start = send_signed_live_command(
@@ -1206,13 +1281,23 @@ sleep 30
         json!({ "harness": "codex", "label": "Temp Codex", "preferDeviceCode": true }),
     )
     .await;
-    assert!(codex_start.error.is_none(), "codex login start failed: {:?}", codex_start.error);
+    assert!(
+        codex_start.error.is_none(),
+        "codex login start failed: {:?}",
+        codex_start.error
+    );
     let codex_val = codex_start.result.unwrap();
     assert_no_secret_leaked("codex login start", &codex_val);
     let codex_login_id = codex_val["result"]["loginId"].as_str().unwrap().to_string();
-    let codex_acc_id = codex_val["result"]["accountId"].as_str().unwrap().to_string();
+    let codex_acc_id = codex_val["result"]["accountId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(codex_val["result"]["mode"], "device_code");
-    assert_eq!(codex_val["result"]["url"], "https://auth.example.test/device");
+    assert_eq!(
+        codex_val["result"]["url"],
+        "https://auth.example.test/device"
+    );
     assert_eq!(codex_val["result"]["userCode"], "ABCD-EFGH");
 
     let codex_cancel = send_signed_live_command(
@@ -1226,7 +1311,11 @@ sleep 30
         json!({ "loginId": codex_login_id }),
     )
     .await;
-    assert!(codex_cancel.error.is_none(), "codex cancel failed: {:?}", codex_cancel.error);
+    assert!(
+        codex_cancel.error.is_none(),
+        "codex cancel failed: {:?}",
+        codex_cancel.error
+    );
     assert_eq!(codex_cancel.result.unwrap()["result"]["state"], "cancelled");
 
     // Second cancel on already-cancelled login is idempotent.
@@ -1242,10 +1331,12 @@ sleep 30
     )
     .await;
     assert!(codex_cancel_again.error.is_none());
-    assert_eq!(codex_cancel_again.result.unwrap()["result"]["state"], "cancelled");
+    assert_eq!(
+        codex_cancel_again.result.unwrap()["result"]["state"],
+        "cancelled"
+    );
 
-    let persisted: Value =
-        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    let persisted: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
     assert!(
         persisted["aborted"]
             .as_array()
@@ -1267,7 +1358,11 @@ sleep 30
         json!({ "harness": "hermes", "label": "Terminal Hermes" }),
     )
     .await;
-    assert!(hermes_start.error.is_none(), "hermes login start failed: {:?}", hermes_start.error);
+    assert!(
+        hermes_start.error.is_none(),
+        "hermes login start failed: {:?}",
+        hermes_start.error
+    );
     let hermes_val = hermes_start.result.unwrap();
     assert_eq!(hermes_val["result"]["mode"], "terminal");
     assert_eq!(
@@ -1285,7 +1380,10 @@ sleep 30
             saw_live_accounts = true;
         }
     }
-    assert!(saw_live_accounts, "expected at least one live.accounts event");
+    assert!(
+        saw_live_accounts,
+        "expected at least one live.accounts event"
+    );
 
     // --- 6. Plugin binary SHA-256 tamper must fail closed ---
     let mut tampered = fs::read_to_string(&accounts_bin).unwrap();
@@ -1465,8 +1563,9 @@ for line in sys.stdin:
     );
     state.plugin_manager.mark_boot_migrations_settled();
 
-    let ipc = daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-plugin-prov-test".into(), home.path())
-        .expect("spawn_daemon_ipc failed");
+    let ipc =
+        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-plugin-prov-test".into(), home.path())
+            .expect("spawn_daemon_ipc failed");
     let sock = ipc.endpoint().path.clone();
     let token = ipc.endpoint().token.clone();
 

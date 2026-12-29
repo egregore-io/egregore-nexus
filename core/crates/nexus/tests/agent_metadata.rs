@@ -808,20 +808,38 @@ async fn default_mode_is_operator_only_validated_and_audited() {
     // skip-all is an escalation: no agent may set its own approval mode, at any tier.
     for caller in [me.clone(), admin_agent, remote_admin_caller()] {
         assert_forbidden(
-            set_agent_metadata(&state, caller, &id, serde_json::json!({ "default_mode": "skip-all" }), false)
-                .await,
+            set_agent_metadata(
+                &state,
+                caller,
+                &id,
+                serde_json::json!({ "default_mode": "skip-all" }),
+                false,
+            )
+            .await,
         );
     }
     assert_eq!(agent_metadata_now(&state, &id).await.revision, 0);
 
     // Unknown modes are rejected even for the operator; aliases normalize to the canonical token.
-    let bad = set_agent_metadata(&state, admin_caller(), &id, serde_json::json!({ "default_mode": "yolo" }), false)
-        .await
-        .expect_err("unknown mode must be rejected");
+    let bad = set_agent_metadata(
+        &state,
+        admin_caller(),
+        &id,
+        serde_json::json!({ "default_mode": "yolo" }),
+        false,
+    )
+    .await
+    .expect_err("unknown mode must be rejected");
     assert_eq!(bad.code, codes::INVALID_PARAMS, "{bad:?}");
-    let set = set_agent_metadata(&state, admin_caller(), &id, serde_json::json!({ "defaultMode": "Accept_Edits" }), false)
-        .await
-        .unwrap();
+    let set = set_agent_metadata(
+        &state,
+        admin_caller(),
+        &id,
+        serde_json::json!({ "defaultMode": "Accept_Edits" }),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(set.metadata["default_mode"], "accept-edits");
     assert!(set.metadata.get("defaultMode").is_none());
     let last = &set.metadata["nexusAclAudit"]["last"];
@@ -832,7 +850,14 @@ async fn default_mode_is_operator_only_validated_and_audited() {
 
     // The agent cannot clear it either, but unrelated keys stay writable by the agent.
     assert_forbidden(
-        set_agent_metadata(&state, me.clone(), &id, serde_json::json!({ "default_mode": null }), false).await,
+        set_agent_metadata(
+            &state,
+            me.clone(),
+            &id,
+            serde_json::json!({ "default_mode": null }),
+            false,
+        )
+        .await,
     );
     let other = set_agent_metadata(&state, me, &id, serde_json::json!({ "custom": 1 }), false)
         .await

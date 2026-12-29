@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -40,7 +41,6 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify};
-use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use uuid::Uuid;
 
 /// Default bounded timeout for persisting one OpenCode plugin lifecycle hook record so a slow or
@@ -252,9 +252,7 @@ impl OpenCodePluginBridge {
 
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
     pub fn set_hook_record_timeout(&self, timeout: Duration) {
-        let ms = timeout
-            .as_millis()
-            .clamp(1, u64::MAX as u128) as u64;
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
         self.state
             .hook_record_timeout_ms
             .store(ms, Ordering::SeqCst);
@@ -488,7 +486,9 @@ impl OpenCodePluginBridge {
         {
             return None;
         }
-        let db = nexus_store::Store::open(&db_path.to_string_lossy()).await.ok()?;
+        let db = nexus_store::Store::open(&db_path.to_string_lossy())
+            .await
+            .ok()?;
         let mut rows = db
             .conn
             .query(
@@ -545,7 +545,9 @@ impl OpenCodePluginBridge {
             return Err("headed OpenCode plugin bridge is no longer alive".into());
         }
         if turns.teardown_held {
-            return Err("a mode switch teardown is already in progress for this OpenCode runtime".into());
+            return Err(
+                "a mode switch teardown is already in progress for this OpenCode runtime".into(),
+            );
         }
         if self.state.native_busy.load(Ordering::SeqCst)
             || !turns.queue.is_empty()
@@ -1853,7 +1855,10 @@ async fn plugin_permission(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Some(port) = state.decision_port.get().cloned() else {
-        return (StatusCode::OK, Json(json!({ "status": "deny", "reason": "no_decision_port" })))
+        return (
+            StatusCode::OK,
+            Json(json!({ "status": "deny", "reason": "no_decision_port" })),
+        )
             .into_response();
     };
     let req_id = body
@@ -1861,7 +1866,13 @@ async fn plugin_permission(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| format!("opencode:{}:{}", state.session_id.0, s))
-        .unwrap_or_else(|| format!("opencode:{}:{}", state.session_id.0, uuid::Uuid::new_v4().simple()));
+        .unwrap_or_else(|| {
+            format!(
+                "opencode:{}:{}",
+                state.session_id.0,
+                uuid::Uuid::new_v4().simple()
+            )
+        });
     let title = body
         .get("title")
         .and_then(Value::as_str)
@@ -1905,13 +1916,17 @@ async fn plugin_permission(
         Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. })
             if option_id == "allow_once" || option_id == "allow_always" =>
         {
-            (StatusCode::OK, Json(json!({ "status": "allow", "optionId": option_id })))
+            (
+                StatusCode::OK,
+                Json(json!({ "status": "allow", "optionId": option_id })),
+            )
                 .into_response()
         }
-        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. }) => {
-            (StatusCode::OK, Json(json!({ "status": "deny", "optionId": option_id })))
-                .into_response()
-        }
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. }) => (
+            StatusCode::OK,
+            Json(json!({ "status": "deny", "optionId": option_id })),
+        )
+            .into_response(),
         Ok(nexus_harness_core::PermissionDecisionOutcome::Cancelled { .. }) | Err(_) => {
             (StatusCode::OK, Json(json!({ "status": "deny" }))).into_response()
         }
@@ -2156,7 +2171,11 @@ fn build_bridge_hook_record(
     state: &BridgeState,
     event: &'static str,
     payload: Value,
-) -> Option<(Arc<dyn HookRecordPort>, nexus_harness_core::HarnessHookRecord, Duration)> {
+) -> Option<(
+    Arc<dyn HookRecordPort>,
+    nexus_harness_core::HarnessHookRecord,
+    Duration,
+)> {
     let port = state.hook_record_port.get()?.clone();
     let seq = state.hook_sequence.fetch_add(1, Ordering::Relaxed) + 1;
     let record = opencode_hooks::opencode_plugin_hook_record(
@@ -2168,12 +2187,7 @@ fn build_bridge_hook_record(
         now_ms(),
         payload,
     )?;
-    let timeout = Duration::from_millis(
-        state
-            .hook_record_timeout_ms
-            .load(Ordering::SeqCst)
-            .max(1),
-    );
+    let timeout = Duration::from_millis(state.hook_record_timeout_ms.load(Ordering::SeqCst).max(1));
     Some((port, record, timeout))
 }
 
@@ -2287,10 +2301,8 @@ pub(crate) fn classify_opencode_adopted_events(
                     match part.get("type").and_then(Value::as_str) {
                         Some("step-start") => busy = Some(true),
                         Some("step-finish") => {
-                            let reason = part
-                                .get("reason")
-                                .and_then(Value::as_str)
-                                .unwrap_or("stop");
+                            let reason =
+                                part.get("reason").and_then(Value::as_str).unwrap_or("stop");
                             if reason == "tool-calls" {
                                 busy = Some(true);
                             } else if matches!(

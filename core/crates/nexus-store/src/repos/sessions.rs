@@ -643,7 +643,8 @@ impl<'a> Sessions<'a> {
         } else {
             crate::client_key::hash(stored)
         };
-        self.query_one("WHERE client_key = ?1", params![stored]).await
+        self.query_one("WHERE client_key = ?1", params![stored])
+            .await
     }
 
     /// Find a session by its unique `name`, scoped to the project.
@@ -1660,7 +1661,8 @@ impl<'a> Sessions<'a> {
         &self,
         name: &str,
     ) -> Result<Option<SessionRow>, NexusError> {
-        self.find_unique_by_name_where("WHERE name = ?1", name).await
+        self.find_unique_by_name_where("WHERE name = ?1", name)
+            .await
     }
 
     /// Exact-first [`Self::find_unique_by_name_any_project`] with case-insensitive fallback,

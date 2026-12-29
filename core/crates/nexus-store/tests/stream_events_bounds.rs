@@ -32,12 +32,7 @@ async fn per_session_row_cap_retains_newest_and_leaves_other_sessions_untouched(
     let mut target_ids = Vec::new();
     for idx in 0..5 {
         let id = streams
-            .append_with_bounds(
-                &target,
-                "text",
-                &format!("{{\"idx\":{idx}}}"),
-                bounds,
-            )
+            .append_with_bounds(&target, "text", &format!("{{\"idx\":{idx}}}"), bounds)
             .await
             .unwrap();
         target_ids.push(id);
@@ -303,7 +298,10 @@ async fn concurrent_appends_return_distinct_monotonic_ids_within_bounds() {
     for handle in handles {
         let ids = handle.await.unwrap();
         for window in ids.windows(2) {
-            assert!(window[1] > window[0], "worker ids must increase monotonically");
+            assert!(
+                window[1] > window[0],
+                "worker ids must increase monotonically"
+            );
         }
         for id in ids {
             assert!(id > 0);
@@ -346,7 +344,10 @@ async fn explicit_eviction_and_prune_keep_tracker_consistent() {
             .unwrap();
     }
 
-    assert_eq!(streams.evict_session_through(&s1, s1_ids[1]).await.unwrap(), 2);
+    assert_eq!(
+        streams.evict_session_through(&s1, s1_ids[1]).await.unwrap(),
+        2
+    );
     assert_eq!(streams.evicted_through(&s1).await, Some(s1_ids[1]));
     assert_eq!(streams.count_session(&s1).await.unwrap(), 4);
     assert_eq!(streams.count_all().await.unwrap(), 6);

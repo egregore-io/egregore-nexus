@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nexus::cli::plugin_registry::{add_plugin, ExtensionPointKind, PLUGIN_MANIFEST_FILENAME};
-use nexus::daemon::account_launch::{resolve_launch_account_with_proxy_context, ProxyLaunchContext};
+use nexus::daemon::account_launch::{
+    resolve_launch_account_with_proxy_context, ProxyLaunchContext,
+};
 use nexus::daemon::auth_sign_in::{self, sign_in_dedupe_key};
 use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
 use nexus::daemon::proxy_control::events::{ingest_proxy_event, ProxyDeliveryEvent};
@@ -257,7 +259,9 @@ async fn a1_login_expires_mid_turn_refresh_or_needs_you_sign_in_card() {
             account_login_handle: Some("expired@example.com".into()),
             status: Some(401),
             error_kind: Some("auth".into()),
-            reason: Some("HTTP 401 Unauthorized: OAuth refresh token revoked (invalid_grant)".into()),
+            reason: Some(
+                "HTTP 401 Unauthorized: OAuth refresh token revoked (invalid_grant)".into(),
+            ),
             ..Default::default()
         },
     )
@@ -276,7 +280,11 @@ async fn a1_login_expires_mid_turn_refresh_or_needs_you_sign_in_card() {
         "unrefreshable 401 must flip presence to needs_setup (never stuck busy)"
     );
 
-    let dedupe = sign_in_dedupe_key("claude", Some("acc_claude_exp"), &SessionId("s_a1_expired".into()));
+    let dedupe = sign_in_dedupe_key(
+        "claude",
+        Some("acc_claude_exp"),
+        &SessionId("s_a1_expired".into()),
+    );
     wait_until_file_contains(&lens_cli_log, &dedupe, Duration::from_secs(5)).await;
 
     // Subsequent authenticated request resolves the Needs-you card and returns online.
@@ -512,15 +520,30 @@ async fn a2_quota_exhausted_provider_429_and_outage_clear_status_no_stuck_busy()
 
     // 3. Provider outage (HTTP 503 overload AND network connection-refused) -> NEVER stuck busy.
     for (tag, status, err_kind, reason) in [
-        ("503", Some(503), "overload", "upstream 503 Service Unavailable"),
+        (
+            "503",
+            Some(503),
+            "overload",
+            "upstream 503 Service Unavailable",
+        ),
         ("net", None, "network", "ECONNREFUSED upstream unreachable"),
     ] {
         let sid = SessionId(format!("s_a2_outage_{tag}"));
         let aid = format!("agt_a2_outage_{tag}");
-        seed_agent_session(&store, &aid, &sid.0, &format!("a2-{tag}"), "codex", "acp", "busy")
-            .await;
+        seed_agent_session(
+            &store,
+            &aid,
+            &sid.0,
+            &format!("a2-{tag}"),
+            "codex",
+            "acp",
+            "busy",
+        )
+        .await;
         // Start in-flight proxy request.
-        state.activity_liveness.record_proxy_request_seen(&sid.0, nexus_common::now());
+        state
+            .activity_liveness
+            .record_proxy_request_seen(&sid.0, nexus_common::now());
 
         let err_ack = ingest_proxy_event(
             &state,
@@ -696,7 +719,12 @@ async fn a3_two_accounts_on_one_machine_isolated_credentials_zero_bleed() {
     store.migrate().await.unwrap();
 
     for (agent_id, acc_id, home, handle) in [
-        ("agt_acct_a", "acc_personal_a", &home_a, "personal-a@example.com"),
+        (
+            "agt_acct_a",
+            "acc_personal_a",
+            &home_a,
+            "personal-a@example.com",
+        ),
         ("agt_acct_b", "acc_work_b", &home_b, "work-b@example.com"),
     ] {
         let env_json = json!({ "HOME": home.to_string_lossy() }).to_string();
@@ -716,9 +744,14 @@ async fn a3_two_accounts_on_one_machine_isolated_credentials_zero_bleed() {
             .unwrap();
     }
 
-    let state =
-        wire_state_with_multi_account_plugin(dir.path(), &nexus_home, store.clone(), &home_a, &home_b)
-            .await;
+    let state = wire_state_with_multi_account_plugin(
+        dir.path(),
+        &nexus_home,
+        store.clone(),
+        &home_a,
+        &home_b,
+    )
+    .await;
     assert!(state
         .plugin_runtime
         .has_enabled_point(ExtensionPointKind::SessionCredentials));
@@ -747,15 +780,17 @@ async fn a3_two_accounts_on_one_machine_isolated_credentials_zero_bleed() {
     .expect("resolve account B");
 
     assert_eq!(res_a.account_ref.as_deref(), Some("acc_personal_a"));
-    assert_eq!(res_a.expected_handle.as_deref(), Some("personal-a@example.com"));
+    assert_eq!(
+        res_a.expected_handle.as_deref(),
+        Some("personal-a@example.com")
+    );
     assert_eq!(res_b.account_ref.as_deref(), Some("acc_work_b"));
     assert_eq!(res_b.expected_handle.as_deref(), Some("work-b@example.com"));
 
     // Spawn real child shells with each resolved env and prove strictly disjoint credential reads.
     let read_marker = |overrides: &[(String, String)]| -> String {
         let mut cmd = Command::new("/bin/sh");
-        cmd.env_clear()
-            .args(["-c", "cat \"$HOME/account-marker\""]);
+        cmd.env_clear().args(["-c", "cat \"$HOME/account-marker\""]);
         for (k, v) in overrides {
             cmd.env(k, v);
         }
@@ -775,7 +810,8 @@ async fn a4_usage_attributed_to_account_actually_used_across_live_swap() {
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(64);
     let mut rx = publisher.subscribe();
-    let state = AppState::wire_pty_with_gateway_stream(store.clone(), &Config::default(), Some(publisher));
+    let state =
+        AppState::wire_pty_with_gateway_stream(store.clone(), &Config::default(), Some(publisher));
 
     seed_agent_session(
         &store,
@@ -885,8 +921,8 @@ async fn a4_usage_attributed_to_account_actually_used_across_live_swap() {
 }
 
 #[tokio::test]
-async fn a5_exhausted_provider_error_requeues_prompt_and_redelivers_on_provider_recovery_event_zero_timer()
-{
+async fn a5_exhausted_provider_error_requeues_prompt_and_redelivers_on_provider_recovery_event_zero_timer(
+) {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let cfg = Config {
@@ -993,8 +1029,15 @@ async fn a5_exhausted_provider_error_requeues_prompt_and_redelivers_on_provider_
     .unwrap();
     assert!(ack.accepted);
 
-    let requeued_row = commands.get(cmd_id).await.unwrap().expect("prompt row must exist");
-    assert_eq!(requeued_row.status, "pending", "exhausted provider error must return user prompt to pending");
+    let requeued_row = commands
+        .get(cmd_id)
+        .await
+        .unwrap()
+        .expect("prompt row must exist");
+    assert_eq!(
+        requeued_row.status, "pending",
+        "exhausted provider error must return user prompt to pending"
+    );
     assert_eq!(
         requeued_row.created_at, original_created_at,
         "original created_at must be preserved so the 1h DLQ TTL clock still governs"
@@ -1031,7 +1074,10 @@ async fn a5_exhausted_provider_error_requeues_prompt_and_redelivers_on_provider_
             }
         }
     }
-    assert!(saw_requeued_delivery_status, "expected DeliveryStatus with requeued=true and reason");
+    assert!(
+        saw_requeued_delivery_status,
+        "expected DeliveryStatus with requeued=true and reason"
+    );
 
     // 2. Sibling session completes a 200 OpenAI call (`usage_observed`) -> immediately releases
     //    Timber's hold and advances `command_intents_epoch()` so the queued prompt re-delivers!
@@ -1103,14 +1149,20 @@ async fn a5_exhausted_provider_error_requeues_prompt_and_redelivers_on_provider_
         if notif.method == "agent.update" {
             if let Some(params) = notif.params {
                 if params["kind"] == "delivery_status" && params["data"]["midStream"] == true {
-                    assert_eq!(params["data"]["reason"], "openai connection error (mid-stream)");
+                    assert_eq!(
+                        params["data"]["reason"],
+                        "openai connection error (mid-stream)"
+                    );
                     assert!(params["data"].get("requeued").is_none());
                     saw_midstream_err = true;
                 }
             }
         }
     }
-    assert!(saw_midstream_err, "mid-stream drop must emit DeliveryStatus with midStream=true");
+    assert!(
+        saw_midstream_err,
+        "mid-stream drop must emit DeliveryStatus with midStream=true"
+    );
 }
 
 #[tokio::test]
@@ -1129,8 +1181,14 @@ async fn a6_oauth_token_revoked_raises_sign_in_card_requeues_prompt_and_auto_red
 
     // 1. Detection covers Claude, Codex, and agy for OAuth token revoked, invalid_grant, and 401.
     for (harness, sample) in [
-        ("claude", "Error: OAuth token has been revoked. Please run /login"),
-        ("codex", "401 Unauthorized: invalid_grant (refresh token revoked)"),
+        (
+            "claude",
+            "Error: OAuth token has been revoked. Please run /login",
+        ),
+        (
+            "codex",
+            "401 Unauthorized: invalid_grant (refresh token revoked)",
+        ),
         ("agy", "authentication_error: oauth token revoked"),
     ] {
         let sid = SessionId(format!("s_detect_{harness}"));
@@ -1252,8 +1310,7 @@ async fn a6_oauth_token_revoked_raises_sign_in_card_requeues_prompt_and_auto_red
         .provider_recovery_hold_for_session(&sid_coordinator.0)
         .expect("auth failure must hold prompt until operator sign-in");
     assert_eq!(
-        hold.reason,
-        "operator@example.com (claude) needs sign-in",
+        hold.reason, "operator@example.com (claude) needs sign-in",
         "sign-in reason must name account label and harness without raw id: {}",
         hold.reason
     );
@@ -1261,13 +1318,17 @@ async fn a6_oauth_token_revoked_raises_sign_in_card_requeues_prompt_and_auto_red
     let pending = commands.get(cmd_id).await.unwrap().unwrap();
     assert_eq!(pending.status, "pending");
     assert_eq!(pending.created_at, created_at);
-    assert_eq!(pending.idempotency_key.as_deref(), Some("cmsg_triage_oauth_1"));
+    assert_eq!(
+        pending.idempotency_key.as_deref(),
+        Some("cmsg_triage_oauth_1")
+    );
 
     // Operator completes /login in Lens session terminal -> clear_sign_in_if_active clears
     // needs_setup, releases the hold, and rings command_intents for automatic re-delivery!
     let epoch_before = store.command_intents_epoch();
     let cleared =
-        auth_sign_in::clear_sign_in_if_active(&state, &sid_coordinator, "Sign-in screen cleared").await;
+        auth_sign_in::clear_sign_in_if_active(&state, &sid_coordinator, "Sign-in screen cleared")
+            .await;
     assert!(cleared);
     assert!(!state.is_prompt_retry_held(&sid_coordinator));
     assert!(store.command_intents_epoch() > epoch_before);
@@ -1428,7 +1489,10 @@ async fn a7_revoked_token_single_card_per_account_dedupes_multiple_agents_and_re
     .unwrap();
 
     // Both sessions marked needs_setup, both prompts requeued and held.
-    for (sid, cmd_id) in [(&sid_coordinator, "cmd_a7_triage"), (&sid_peer_agent, "cmd_a7_bravo")] {
+    for (sid, cmd_id) in [
+        (&sid_coordinator, "cmd_a7_triage"),
+        (&sid_peer_agent, "cmd_a7_bravo"),
+    ] {
         let row = Sessions::new(&store)
             .find_by_session_id(sid)
             .await
@@ -1475,8 +1539,12 @@ async fn a7_revoked_token_single_card_per_account_dedupes_multiple_agents_and_re
     // Clearing sign-in on one session clears needs_setup + releases holds for BOTH sessions!
     let epoch_before = store.command_intents_epoch();
     assert!(
-        auth_sign_in::clear_sign_in_if_active(&state, &sid_coordinator, "Account verified signed in")
-            .await
+        auth_sign_in::clear_sign_in_if_active(
+            &state,
+            &sid_coordinator,
+            "Account verified signed in"
+        )
+        .await
     );
     assert!(store.command_intents_epoch() > epoch_before);
     for sid in [&sid_coordinator, &sid_peer_agent] {
@@ -1796,7 +1864,12 @@ async fn provider_error_never_requeues_prompt_already_confirmed_in_context_or_pa
     .await
     .unwrap();
     assert_eq!(
-        commands.get("cmd_pact_recorded").await.unwrap().unwrap().status,
+        commands
+            .get("cmd_pact_recorded")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "done",
         "prompt with pact_recorded (in_context) must NEVER be requeued"
     );
@@ -1983,7 +2056,12 @@ async fn auth_sign_in_requeue_requires_positive_correlation_and_unconfirmed_prom
     .await
     .unwrap();
     assert_eq!(
-        commands.get("cmd_auth_delivered").await.unwrap().unwrap().status,
+        commands
+            .get("cmd_auth_delivered")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "done",
         "auth sign-in with empty client_message_id must NOT requeue delivered prompt"
     );
@@ -2010,7 +2088,12 @@ async fn auth_sign_in_requeue_requires_positive_correlation_and_unconfirmed_prom
     .await
     .unwrap();
     assert_eq!(
-        commands.get("cmd_auth_delivered").await.unwrap().unwrap().status,
+        commands
+            .get("cmd_auth_delivered")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "done",
         "auth sign-in must NOT requeue a prompt already marked delivered=true"
     );
@@ -2027,7 +2110,10 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
     cfg.db_path = db_path.to_string_lossy().into_owned();
     cfg.revive_on_startup = false;
     let state_before = AppState::wire_pty(store.clone(), &cfg);
-    state_before.wait_for_runtime_identity_ready().await.unwrap();
+    state_before
+        .wait_for_runtime_identity_ready()
+        .await
+        .unwrap();
 
     let now_ms = nexus_common::now();
 
@@ -2153,7 +2239,13 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
 
     // Simulate daemon shutdown + downtime during which sid_passed's reset time passes while
     // sid_future's reset time remains in the future.
-    for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy, &sid_offline] {
+    for sid in [
+        &sid_passed,
+        &sid_future,
+        &sid_untimed,
+        &sid_legacy,
+        &sid_offline,
+    ] {
         quota_exhausted::clear_tracked_only(sid);
     }
     drop(state_before);
@@ -2168,7 +2260,10 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
     for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy] {
         // Simulate surviving adopted runtimes registered before boot presume-dead runs.
         state_after.wake_session_loop_for_test(sid, "default").await;
-        Sessions::new(&store_after).touch_heartbeat(sid).await.unwrap();
+        Sessions::new(&store_after)
+            .touch_heartbeat(sid)
+            .await
+            .unwrap();
     }
     state_after.mark_proxy_boot_settled();
 
@@ -2276,7 +2371,13 @@ async fn quota_exhausted_persists_reset_across_restart_and_retries_unknown_on_ne
         "legacy older-version quota_exhausted session without persisted reset time must lift and try again on the next message"
     );
 
-    for sid in [&sid_passed, &sid_future, &sid_untimed, &sid_legacy, &sid_offline] {
+    for sid in [
+        &sid_passed,
+        &sid_future,
+        &sid_untimed,
+        &sid_legacy,
+        &sid_offline,
+    ] {
         quota_exhausted::clear_tracked_only(sid);
     }
 }

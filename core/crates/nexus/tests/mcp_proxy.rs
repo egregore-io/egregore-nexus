@@ -270,9 +270,9 @@ async fn handle_post(
                         let _ = tx.send(format!("data: {response_json}\n\n"));
                     });
                     let s = stream::unfold(rx, |mut rx| async move {
-                        rx.recv()
-                            .await
-                            .map(|chunk| (Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx))
+                        rx.recv().await.map(|chunk| {
+                            (Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx)
+                        })
                     });
                     return (
                         StatusCode::OK,
@@ -300,9 +300,9 @@ async fn handle_post(
                         shutdown.cancelled().await;
                     });
                     let s = stream::unfold(rx, |mut rx| async move {
-                        rx.recv()
-                            .await
-                            .map(|chunk| (Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx))
+                        rx.recv().await.map(|chunk| {
+                            (Ok::<_, std::convert::Infallible>(Bytes::from(chunk)), rx)
+                        })
                     });
                     return (
                         StatusCode::OK,
@@ -414,10 +414,7 @@ async fn handle_delete(State(state): State<MockHubState>, headers: HeaderMap) ->
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn spawn_hub_on(
-    listener: TcpListener,
-    state: MockHubState,
-) -> tokio::task::JoinHandle<()> {
+async fn spawn_hub_on(listener: TcpListener, state: MockHubState) -> tokio::task::JoinHandle<()> {
     let app = Router::new()
         .route(
             "/mcp",
@@ -919,10 +916,7 @@ async fn proxy_replays_initialize_when_active_session_returns_http_404() {
     .await;
     let call_resp = read_newline(&mut client_out).await;
     assert_eq!(call_resp["id"], json!(3));
-    assert_eq!(
-        call_resp["result"]["content"][0]["text"],
-        "called:dm:sid-2"
-    );
+    assert_eq!(call_resp["result"]["content"][0]["text"], "called:dm:sid-2");
 
     drop(client_in);
     let code = proxy_handle.await.unwrap();
@@ -1234,7 +1228,10 @@ async fn proxy_eof_with_held_post_cancels_inflight_and_sends_delete() {
 
     let mut trailing = String::new();
     let n = client_out.read_line(&mut trailing).await.unwrap();
-    assert_eq!(n, 0, "held tool must not complete or emit output: {trailing}");
+    assert_eq!(
+        n, 0,
+        "held tool must not complete or emit output: {trailing}"
+    );
 
     hub.sse_shutdown.cancel();
     let _ = hub_handle.await;
@@ -1513,10 +1510,11 @@ async fn proxy_full_capacity_32_held_calls_still_dispatches_responses_cancel_and
         .await;
     }
 
-    let _cancel_permit = tokio::time::timeout(Duration::from_secs(2), hub.cancel_received.acquire())
-        .await
-        .expect("notifications/cancelled must reach hub while 32 work slots are held")
-        .unwrap();
+    let _cancel_permit =
+        tokio::time::timeout(Duration::from_secs(2), hub.cancel_received.acquire())
+            .await
+            .expect("notifications/cancelled must reach hub while 32 work slots are held")
+            .unwrap();
     let _resp_permits = tokio::time::timeout(
         Duration::from_secs(2),
         hub.client_response_received
@@ -1727,7 +1725,9 @@ async fn proxy_does_not_replay_side_effecting_tools_call_after_applied_disconnec
                 let _ = sock.write_all(resp.as_bytes()).await;
             } else if method == "notifications/initialized" {
                 let _ = sock
-                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
             } else if method == "tools/call" {
                 // Side effect applied BEFORE abrupt TCP disconnect!

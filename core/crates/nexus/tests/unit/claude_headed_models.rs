@@ -49,7 +49,10 @@ fn seeded_claude_catalog() -> nexus_harness_claude::native::model_catalog::Model
     .unwrap()
 }
 
-fn seeded_completion(native_session: Option<String>, hook_log: Option<PathBuf>) -> Arc<ClaudeTurnCompletion> {
+fn seeded_completion(
+    native_session: Option<String>,
+    hook_log: Option<PathBuf>,
+) -> Arc<ClaudeTurnCompletion> {
     let completion = Arc::new(ClaudeTurnCompletion::new(native_session, hook_log));
     completion.seed_model_catalog(Some(seeded_claude_catalog()));
     completion
@@ -533,7 +536,10 @@ async fn claude_headed_model_switch_failed_input_cannot_wait_forever_for_its_sub
         )
         .await
         .unwrap();
-    assert_eq!(harness.send_turn("next").await.unwrap_err(), "input reached");
+    assert_eq!(
+        harness.send_turn("next").await.unwrap_err(),
+        "input reached"
+    );
     assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
     completion.invalidate();
 }
@@ -582,11 +588,17 @@ async fn claude_headed_model_interrupt_open_turn_before_queued_switch_is_staged(
     let mut stop = Box::pin(harness.interrupt_active_turn());
     let refused = match futures::poll!(stop.as_mut()) {
         std::task::Poll::Ready(Err(error)) => error,
-        other => panic!("Stop must refuse a pending model immediately without awaiting its lane: {other:?}"),
+        other => panic!(
+            "Stop must refuse a pending model immediately without awaiting its lane: {other:?}"
+        ),
     };
     drop(stop);
     assert!(nexus_pty::parse_headed_pre_entry_deferred(&refused).is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "refusal sends no extra interrupt");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "refusal sends no extra interrupt"
+    );
     assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
     completion.invalidate();
     drop(held);
@@ -610,7 +622,10 @@ async fn claude_headed_model_stop_retires_only_lane_owned_unwritten_proof_wait()
     // A lane-owned probe deterministically records missing native proof while allowing
     // mid-turn / queued delivery to proceed without holding the bus.
     let lane = completion.lock_input().await;
-    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
+    assert!(completion
+        .before_model_sensitive_input(terminal.as_ref())
+        .await
+        .is_ok());
     let state = harness.acp_state().await.unwrap();
     assert_eq!(state["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
     assert!(state["modelSwitch"]["sent"].is_null());
@@ -623,8 +638,14 @@ async fn claude_headed_model_stop_retires_only_lane_owned_unwritten_proof_wait()
     harness.interrupt_active_turn().await.unwrap();
     let after = harness.acp_state().await.unwrap();
     let not_sent = &after["modelSwitch"]["notSent"];
-    assert_eq!(not_sent["requestId"], ack["modelSwitch"]["requested"]["requestId"]);
-    assert_eq!(not_sent["bindingId"], ack["modelSwitch"]["requested"]["bindingId"]);
+    assert_eq!(
+        not_sent["requestId"],
+        ack["modelSwitch"]["requested"]["requestId"]
+    );
+    assert_eq!(
+        not_sent["bindingId"],
+        ack["modelSwitch"]["requested"]["bindingId"]
+    );
     assert_eq!(not_sent["disposition"], "canceled_for_explicit_stop");
     assert!(after["modelSwitch"]["sent"].is_null());
     assert!(after["modelSwitch"]["rejected"].is_null());
@@ -644,7 +665,11 @@ async fn claude_headed_model_stop_refuses_when_fresh_native_end_supersedes_held_
         completion: completion.clone(),
     };
     std::fs::write(&hook_path, [0, 0]).unwrap();
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "work", 1)], Some(2), false);
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "work", 1)],
+        Some(2),
+        false,
+    );
     let ack = harness
         .fixture_acp_call(
             "_nexus/session/queue_model_switch",
@@ -653,7 +678,10 @@ async fn claude_headed_model_stop_refuses_when_fresh_native_end_supersedes_held_
         .await
         .unwrap();
     let lane = completion.lock_input().await;
-    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
+    assert!(completion
+        .before_model_sensitive_input(terminal.as_ref())
+        .await
+        .is_ok());
     let waiting = harness.acp_state().await.unwrap();
     assert_eq!(waiting["modelSwitch"]["stageGuard"], "native_turn_unknown");
 
@@ -703,7 +731,12 @@ async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
     let permitted = Arc::new(AtomicBool::new(true));
     let check = {
         let permitted = permitted.clone();
-        Arc::new(move || permitted.load(Ordering::SeqCst).then_some(()).ok_or("authority_revoked"))
+        Arc::new(move || {
+            permitted
+                .load(Ordering::SeqCst)
+                .then_some(())
+                .ok_or("authority_revoked")
+        })
     };
     crate::daemon::services::acp_session::MODEL_SWITCH_CHECK
         .scope(
@@ -717,7 +750,10 @@ async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
         .unwrap();
     {
         let _lane = completion.lock_input().await;
-        assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
+        assert!(completion
+            .before_model_sensitive_input(terminal.as_ref())
+            .await
+            .is_ok());
     }
     let waiting = harness.acp_state().await.unwrap();
     assert_eq!(waiting["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
@@ -731,7 +767,10 @@ async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
     .await
     .unwrap();
     let after = harness.acp_state().await.unwrap();
-    assert_eq!(after["modelSwitch"]["rejected"]["reason"], "authority_revoked");
+    assert_eq!(
+        after["modelSwitch"]["rejected"]["reason"],
+        "authority_revoked"
+    );
     assert!(after["modelSwitch"]["sent"].is_null());
     assert!(terminal.writes.lock().unwrap().is_empty());
     assert!(completion.model_switch_quiet());
@@ -941,9 +980,15 @@ async fn claude_headed_statusline_reported_active_effort_and_effort_only_switch(
         }),
     }));
     let after = harness.acp_state().await.unwrap();
-    assert_eq!(after["modelSwitch"]["confirmed"]["modelId"], "claude-opus-4-6");
+    assert_eq!(
+        after["modelSwitch"]["confirmed"]["modelId"],
+        "claude-opus-4-6"
+    );
     assert_eq!(after["modelSwitch"]["confirmed"]["effort"], "xhigh");
-    assert_eq!(after["modelSwitch"]["confirmed"]["source"], "claude.statusline");
+    assert_eq!(
+        after["modelSwitch"]["confirmed"]["source"],
+        "claude.statusline"
+    );
     assert_eq!(after["reportedActive"]["effort"], "xhigh");
 
     // Switching to a model snapshot without effort clears reportedActive.effort (strict same-snapshot).
@@ -955,7 +1000,10 @@ async fn claude_headed_statusline_reported_active_effort_and_effort_only_switch(
         }),
     }));
     let haiku_state = harness.acp_state().await.unwrap();
-    assert_eq!(haiku_state["reportedActive"]["modelId"], "claude-haiku-4-5-20251001");
+    assert_eq!(
+        haiku_state["reportedActive"]["modelId"],
+        "claude-haiku-4-5-20251001"
+    );
     assert_eq!(haiku_state["reportedActive"]["choiceId"], "haiku");
     assert!(haiku_state["reportedActive"].get("effort").is_none());
 
@@ -1002,7 +1050,10 @@ async fn claude_headed_statusline_reported_active_effort_and_effort_only_switch(
         }),
     }));
     let final_state = harness.acp_state().await.unwrap();
-    assert_eq!(final_state["modelSwitch"]["confirmed"]["requestedModelId"], "sonnet");
+    assert_eq!(
+        final_state["modelSwitch"]["confirmed"]["requestedModelId"],
+        "sonnet"
+    );
     assert_eq!(final_state["modelSwitch"]["confirmed"]["effort"], "high");
     assert_eq!(final_state["reportedActive"]["choiceId"], "sonnet");
     assert_eq!(final_state["reportedActive"]["effort"], "high");
@@ -1064,10 +1115,8 @@ async fn claude_headed_model_catalog_retries_after_backoff_and_serializes_concur
             )],
         },
     );
-    completion.set_model_catalog_retry_backoff(
-        Duration::from_millis(120),
-        Duration::from_millis(480),
-    );
+    completion
+        .set_model_catalog_retry_backoff(Duration::from_millis(120), Duration::from_millis(480));
     let probe_count = || {
         std::fs::read_to_string(&count_path)
             .map(|s| s.lines().count())
@@ -1143,8 +1192,7 @@ async fn claude_headed_slash_confirmation_fences_external_mux_input_with_held_no
         "    2. No, go back\\r\\n\\r\\n",
         "  Enter to confirm · Esc to cancel\\r\\n",
     );
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, dir.path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, dir.path(), &sock, &token, "/bin/sh");
     cfg.args = vec![
         "-c".into(),
         format!(
@@ -1227,7 +1275,8 @@ async fn claude_headed_slash_confirmation_fences_external_mux_input_with_held_no
         .await
         .unwrap_err();
     assert!(
-        err.contains("human input interrupted") && err.contains("expected mux_viewer_seq=0, current=1"),
+        err.contains("human input interrupted")
+            && err.contains("expected mux_viewer_seq=0, current=1"),
         "expected strict mux_viewer_seq fence rejection, got: {err}"
     );
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1271,8 +1320,8 @@ async fn claude_headed_slash_confirmation_fences_external_mux_input_with_held_no
 }
 
 #[tokio::test(start_paused = true)]
-async fn claude_headed_queued_model_switch_during_open_turn_allows_mid_turn_delivery_and_runs_at_idle()
-{
+async fn claude_headed_queued_model_switch_during_open_turn_allows_mid_turn_delivery_and_runs_at_idle(
+) {
     let hook_dir = tempfile::tempdir().unwrap();
     let hook_path = hook_dir.path().join("hooks.jsonl");
     std::fs::write(&hook_path, [0]).unwrap();
@@ -1446,7 +1495,10 @@ async fn adopted_idle_claude_session_stages_and_confirms_model_switch_after_rest
 
     // Dispatch must stage immediately without stalling on `native_turn_unknown`.
     let keep_waiting = completion.dispatch_model(input.as_ref()).await;
-    assert!(!keep_waiting, "adopted idle session should stage immediately");
+    assert!(
+        !keep_waiting,
+        "adopted idle session should stage immediately"
+    );
     assert!(
         input
             .writes
@@ -1461,7 +1513,10 @@ async fn adopted_idle_claude_session_stages_and_confirms_model_switch_after_rest
     // Native PostModelSwitch confirms the switch cleanly.
     completion.observe_hooks(&[switch_hook("root", "opus", len + 1)], Some(len + 1), true);
     let state = harness.acp_state().await.unwrap();
-    assert_eq!(state["modelSwitch"]["confirmed"]["modelId"], "opaque-native-model");
+    assert_eq!(
+        state["modelSwitch"]["confirmed"]["modelId"],
+        "opaque-native-model"
+    );
     completion.invalidate();
 }
 
@@ -1551,14 +1606,21 @@ async fn adopted_claude_session_with_single_open_turn_holds_as_turn_open() {
     tokio::time::advance(Duration::from_secs(9)).await;
     assert!(completion.dispatch_model(input.as_ref()).await);
     let state = harness.acp_state().await.unwrap();
-    assert_eq!(state["modelSwitch"]["reason"].as_str(), Some("waiting_for_turn"));
-    assert_eq!(state["modelSwitch"]["stageGuard"].as_str(), Some("native_turn_open"));
+    assert_eq!(
+        state["modelSwitch"]["reason"].as_str(),
+        Some("waiting_for_turn")
+    );
+    assert_eq!(
+        state["modelSwitch"]["stageGuard"].as_str(),
+        Some("native_turn_open")
+    );
     assert!(state["modelSwitch"]["notSent"].is_null());
     completion.invalidate();
 }
 
 #[tokio::test(start_paused = true)]
-async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_only_if_still_running() {
+async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_only_if_still_running(
+) {
     struct CountingInterruptInput {
         interrupts: Arc<AtomicUsize>,
         on_interrupt: Arc<dyn Fn(usize) + Send + Sync>,
@@ -1590,7 +1652,11 @@ async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_on
     // 1. Already verified idle: returns AlreadyIdle with zero Escape presses.
     let interrupts = Arc::new(AtomicUsize::new(0));
     let completion = seeded_completion(Some("native".into()), None);
-    completion.observe_hooks(&[hook_with_id("UserPromptSubmit", "turn-a", 1)], Some(1), true);
+    completion.observe_hooks(
+        &[hook_with_id("UserPromptSubmit", "turn-a", 1)],
+        Some(1),
+        true,
+    );
     completion.observe_hooks(&[hook_with_id("Stop", "turn-a", 2)], Some(2), true);
     let harness = ClaudeNativeHarness {
         input: Arc::new(CountingInterruptInput {
@@ -1607,7 +1673,11 @@ async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_on
 
     // 2. Active turn settles on Claude's Stop hook after first Escape: Stopped with 1 Escape.
     let completion_hook = completion.clone();
-    completion.observe_hooks(&[hook_with_id("UserPromptSubmit", "turn-b", 3)], Some(3), true);
+    completion.observe_hooks(
+        &[hook_with_id("UserPromptSubmit", "turn-b", 3)],
+        Some(3),
+        true,
+    );
     let harness_settles_first = ClaudeNativeHarness {
         input: Arc::new(CountingInterruptInput {
             interrupts: interrupts.clone(),
@@ -1638,7 +1708,11 @@ async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_on
     //    adapter -> turn settles on 2nd Escape: Stopped(fallback-interrupt-key) with 2 Escapes.
     interrupts.store(0, Ordering::SeqCst);
     let completion_fallback = completion.clone();
-    completion.observe_hooks(&[hook_with_id("UserPromptSubmit", "turn-c", 5)], Some(5), true);
+    completion.observe_hooks(
+        &[hook_with_id("UserPromptSubmit", "turn-c", 5)],
+        Some(5),
+        true,
+    );
     let harness_fallback = ClaudeNativeHarness {
         input: Arc::new(CountingInterruptInput {
             interrupts: interrupts.clone(),
@@ -1667,7 +1741,11 @@ async fn claude_headed_stop_proves_native_idle_falls_back_to_escape_and_fails_on
 
     // 4. Active turn genuinely keeps running past both windows -> fails with stop_failed.
     interrupts.store(0, Ordering::SeqCst);
-    completion.observe_hooks(&[hook_with_id("UserPromptSubmit", "turn-d", 7)], Some(7), true);
+    completion.observe_hooks(
+        &[hook_with_id("UserPromptSubmit", "turn-d", 7)],
+        Some(7),
+        true,
+    );
     let harness_stuck = ClaudeNativeHarness {
         input: Arc::new(CountingInterruptInput {
             interrupts: interrupts.clone(),
@@ -1862,14 +1940,21 @@ async fn claude_headed_compact_with_note_proves_hook_refusal_or_unknown_without_
     // 3. When no Claude hook or refusal ever arrives, ends as "unknown, no sign from Claude",
     //    never hanging and never reporting failed.
     assert_eq!(
-        harness.compact_with_instructions(Some("focus")).await.unwrap(),
+        harness
+            .compact_with_instructions(Some("focus"))
+            .await
+            .unwrap(),
         nexus_pty::HeadedCompactOutcome::Unknown {
             reason: "unknown, no sign from Claude".into(),
         }
     );
     assert_eq!(
         *notes.lock().unwrap(),
-        vec![Some("preserve auth notes".into()), None, Some("focus".into())]
+        vec![
+            Some("preserve auth notes".into()),
+            None,
+            Some("focus".into())
+        ]
     );
     completion.invalidate();
 }
@@ -2009,9 +2094,9 @@ async fn claude_headed_acp_state_reports_checked_and_unchecked_harness_versions(
             .is_some_and(|w| w.contains("2.9.999") && w.contains("not been checked")),
         "expected unchecked version warning, got: {state2}"
     );
-    assert!(state2["methods"]
-        .as_array()
-        .is_some_and(|m| m.iter().any(|v| v.as_str() == Some("_nexus/session/queue_model_switch"))));
+    assert!(state2["methods"].as_array().is_some_and(|m| m
+        .iter()
+        .any(|v| v.as_str() == Some("_nexus/session/queue_model_switch"))));
     completion.invalidate();
     unchecked.invalidate();
 }
@@ -2179,9 +2264,9 @@ async fn claude_headed_unsubmitted_model_command_leaves_an_empty_composer() {
         .await
         .unwrap_err();
     assert!(
-        nexus_pty::parse_headed_not_sent(&failed)
-            .is_some_and(|reason| reason.contains("model switch to sonnet did not apply")
-                && reason.contains("the message was not sent")),
+        nexus_pty::parse_headed_not_sent(&failed).is_some_and(|reason| reason
+            .contains("model switch to sonnet did not apply")
+            && reason.contains("the message was not sent")),
         "{failed}"
     );
 
@@ -2224,7 +2309,11 @@ async fn claude_headed_model_command_is_taken_back_and_sent_again_when_a_turn_op
         }
     };
     written(&["/model opus"]).await;
-    completion.observe_hooks(&[native_hook("UserPromptSubmit", "woken", 2)], Some(2), true);
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "woken", 2)],
+        Some(2),
+        true,
+    );
     written(&["/model opus", "\x15"]).await;
     completion.observe_hooks(&[native_hook("Stop", "woken", 3)], Some(3), true);
     written(&["/model opus", "\x15", "/model opus", "\r"]).await;

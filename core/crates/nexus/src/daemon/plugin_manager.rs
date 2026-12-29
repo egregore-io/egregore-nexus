@@ -19,20 +19,20 @@ use nexus_store::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::daemon::plugin_calls::{Ended, PluginCall};
-use crate::daemon::plugin_runtime::PluginWorkerPool;
 use crate::cli::plugin_registry::{
     activate_declared_command_shims, atomic_copy_verified_file, atomic_write_0600,
-    check_enable_conflicts, ensure_dir_0700, load_registry, manifest_provides_memory_mcp_tools,
-    plugins_root,
-    read_regular_file_bounded, remove_declared_command_shims,
-    remove_stale_command_shims_after_upgrade, run_lifecycle_hook_with_env, save_registry,
-    sha256_file, unpack_local_source_to_staging, validate_manifest, validate_relative_path,
-    validate_state_dir_name, verify_gateway_permissions, ExtensionPointKind,
-    PluginExtensionPointBinding, PluginFailMode, PluginFailureRecord, PluginLifecycleStateSpec,
-    PluginManifest, PluginRecord, PluginState, PluginStorageAccess, PluginStorageObjectKind,
-    is_owned_file_permitted, PluginTableRetentionMode, ALLOWED_PLUGIN_OWNED_FILES, PLUGIN_MANIFEST_FILENAME,
+    check_enable_conflicts, ensure_dir_0700, is_owned_file_permitted, load_registry,
+    manifest_provides_memory_mcp_tools, plugins_root, read_regular_file_bounded,
+    remove_declared_command_shims, remove_stale_command_shims_after_upgrade,
+    run_lifecycle_hook_with_env, save_registry, sha256_file, unpack_local_source_to_staging,
+    validate_manifest, validate_relative_path, validate_state_dir_name, verify_gateway_permissions,
+    ExtensionPointKind, PluginExtensionPointBinding, PluginFailMode, PluginFailureRecord,
+    PluginLifecycleStateSpec, PluginManifest, PluginRecord, PluginState, PluginStorageAccess,
+    PluginStorageObjectKind, PluginTableRetentionMode, ALLOWED_PLUGIN_OWNED_FILES,
+    PLUGIN_MANIFEST_FILENAME,
 };
+use crate::daemon::plugin_calls::{Ended, PluginCall};
+use crate::daemon::plugin_runtime::PluginWorkerPool;
 
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 
@@ -363,21 +363,20 @@ impl PluginManager {
         }
         let effective_timeout = timeout.min(self.boot_migration_wait_timeout());
         let mut rx = self.boot_migrations_ready.subscribe();
-        let settled = match tokio::time::timeout(effective_timeout, rx.wait_for(|ready| *ready))
-            .await
-        {
-            Ok(Ok(_)) => true,
-            Ok(Err(_)) => true,
-            Err(_) => {
-                tracing::warn!(
-                    target: nexus_common::STRUCTURED_EVENT_TARGET,
-                    event = "plugin.lifecycle.boot_migration_wait_timeout",
-                    timeout_ms = effective_timeout.as_millis() as u64,
-                    "timed out waiting for post-IPC plugin storage migrations to settle"
-                );
-                false
-            }
-        };
+        let settled =
+            match tokio::time::timeout(effective_timeout, rx.wait_for(|ready| *ready)).await {
+                Ok(Ok(_)) => true,
+                Ok(Err(_)) => true,
+                Err(_) => {
+                    tracing::warn!(
+                        target: nexus_common::STRUCTURED_EVENT_TARGET,
+                        event = "plugin.lifecycle.boot_migration_wait_timeout",
+                        timeout_ms = effective_timeout.as_millis() as u64,
+                        "timed out waiting for post-IPC plugin storage migrations to settle"
+                    );
+                    false
+                }
+            };
         settled
     }
 
@@ -578,9 +577,7 @@ impl PluginManager {
 
     pub fn db_token_for(&self, plugin_id: &str) -> Option<String> {
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
-        snap.active
-            .get(plugin_id)
-            .and_then(|a| a.db_token.clone())
+        snap.active.get(plugin_id).and_then(|a| a.db_token.clone())
     }
 
     /// Return the live boot-scoped DB token of the active enabled plugin declaring `capability`,
@@ -608,7 +605,10 @@ impl PluginManager {
 
     /// Return `(plugin_id, db_token)` for the active enabled plugin declaring `capability`,
     /// deterministic by ascending plugin id.
-    pub fn active_plugin_for_capability(&self, capability: &str) -> Option<(String, Option<String>)> {
+    pub fn active_plugin_for_capability(
+        &self,
+        capability: &str,
+    ) -> Option<(String, Option<String>)> {
         let snap = self.snapshot.read().unwrap_or_else(|p| p.into_inner());
         snap.active
             .values()
@@ -826,8 +826,7 @@ impl PluginManager {
     pub async fn boot_reconcile_without_migrations(
         &self,
     ) -> Result<BootReconcileReport, ContractError> {
-        self.change(self.boot_reconcile_with_options(false))
-            .await
+        self.change(self.boot_reconcile_with_options(false)).await
     }
 
     async fn boot_reconcile_with_options(
@@ -1066,9 +1065,10 @@ impl PluginManager {
                     };
                     // Offline bundle upgrades replace the manifest before daemon startup.
                     // A prior version's marker cannot attest to the new schema.
-                    let upgrade = completed_marker.as_deref().is_some_and(|v|
-                        v != rec.manifest.version.as_str() && !rec.manifest.lifecycle.on_upgrade.is_empty()
-                    );
+                    let upgrade = completed_marker.as_deref().is_some_and(|v| {
+                        v != rec.manifest.version.as_str()
+                            && !rec.manifest.lifecycle.on_upgrade.is_empty()
+                    });
                     if completed_marker.is_none() || upgrade {
                         if !run_migrations {
                             engine.revoke_credential(&rec.id);
@@ -1101,8 +1101,8 @@ impl PluginManager {
                                 rec.manifest.lifecycle.on_enable.clone()
                             };
                             let home = self.nexus_home.clone();
-                            let nbin = std::env::current_exe()
-                                .unwrap_or_else(|_| PathBuf::from("nexus"));
+                            let nbin =
+                                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nexus"));
                             let pid_owned = rec.id.clone();
                             let prefix_owned = storage.prefix.clone();
                             let tok_owned = tok.clone();
@@ -1181,7 +1181,8 @@ impl PluginManager {
                                 }
                                 Err(join_err) => {
                                     engine.revoke_credential(&rec.id);
-                                    let msg = format!("boot migration hook task failed: {join_err}");
+                                    let msg =
+                                        format!("boot migration hook task failed: {join_err}");
                                     tracing::warn!(
                                         plugin_id = %rec.id,
                                         error = %msg,
@@ -1246,7 +1247,11 @@ impl PluginManager {
 
             register_retention_tables(&self.retention_registry, &rec.manifest);
             if run_migrations
-                && rec.manifest.capabilities.iter().any(|c| c == "proxy.routing")
+                && rec
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|c| c == "proxy.routing")
             {
                 if let Some(ref tok) = active_entry.db_token {
                     self.publish_early_proxy_routing_token(tok.clone());
@@ -1368,9 +1373,10 @@ impl PluginManager {
                         .plugin_migration_completed(plugin_id)
                         .await
                         .map_err(|e| err_internal(format!("check migration marker: {e}")))?;
-                    let upgrade = completed.as_deref().is_some_and(|v|
-                        v != record.manifest.version.as_str() && !record.manifest.lifecycle.on_upgrade.is_empty()
-                    );
+                    let upgrade = completed.as_deref().is_some_and(|v| {
+                        v != record.manifest.version.as_str()
+                            && !record.manifest.lifecycle.on_upgrade.is_empty()
+                    });
                     if completed.is_none() || upgrade {
                         if let Some(tok) = self.db_token_for(plugin_id) {
                             let hook_bin = resolve_verified_binary(&record)?;
@@ -1410,10 +1416,15 @@ impl PluginManager {
                             let _ = engine.set_migration_mode(plugin_id, false);
                             hook_res?;
                             engine
-                                .mark_plugin_migration_completed(plugin_id, &record.manifest.version)
+                                .mark_plugin_migration_completed(
+                                    plugin_id,
+                                    &record.manifest.version,
+                                )
                                 .await
                                 .map_err(|e| {
-                                    err_internal(format!("persist migration completion marker: {e}"))
+                                    err_internal(format!(
+                                        "persist migration completion marker: {e}"
+                                    ))
                                 })?;
                             if manifest_provides_memory_mcp_tools(&record.manifest) {
                                 self.retire_legacy_memory_service().await.map_err(|e| {
@@ -1539,7 +1550,11 @@ impl PluginManager {
                 .unwrap_or_default();
             let tok_owned = minted_token.clone().unwrap_or_default();
 
-            let hook_phase = if is_retry_of_enabled { "retry" } else { "enable" };
+            let hook_phase = if is_retry_of_enabled {
+                "retry"
+            } else {
+                "enable"
+            };
             let hook_res = tokio::task::spawn_blocking(move || {
                 let extra_args: Vec<&str> = if yes { vec!["--yes"] } else { Vec::new() };
                 let mut env_pairs: Vec<(&str, &str)> = vec![
@@ -1552,14 +1567,7 @@ impl PluginManager {
                 if !tok_owned.is_empty() {
                     env_pairs.push(("NEXUS_PLUGIN_DB_TOKEN", tok_owned.as_str()));
                 }
-                call_lifecycle_hook(
-                    &hook_bin,
-                    &hook_args,
-                    &home,
-                    &nbin,
-                    &extra_args,
-                    &env_pairs,
-                )
+                call_lifecycle_hook(&hook_bin, &hook_args, &home, &nbin, &extra_args, &env_pairs)
             })
             .await
             .map_err(|e| err_internal(format!("onEnable hook task failed: {e}")))?;
@@ -1577,7 +1585,12 @@ impl PluginManager {
                     .map(|p| p.to_string_lossy().into_owned());
                 remove_declared_command_shims(&self.nexus_home, &rollback_rec);
                 if is_retry_of_enabled {
-                    self.record_retry_failure(&mut registry, &record, "retry_migrate", &hook_err.message);
+                    self.record_retry_failure(
+                        &mut registry,
+                        &record,
+                        "retry_migrate",
+                        &hook_err.message,
+                    );
                 }
                 return Err(hook_err);
             }
@@ -1623,7 +1636,9 @@ impl PluginManager {
             .map(|p| p.to_string_lossy().into_owned());
         updated.last_failure = None;
         updated.updated_at = now();
-        registry.plugins.insert(plugin_id.to_string(), updated.clone());
+        registry
+            .plugins
+            .insert(plugin_id.to_string(), updated.clone());
         save_registry(&self.nexus_home, &registry)?;
 
         register_retention_tables(&self.retention_registry, &updated.manifest);
@@ -1647,13 +1662,7 @@ impl PluginManager {
         self.apply_derived_grants_to_engine(&next_active, &final_grants);
         let provides_memory = manifest_provides_memory_mcp_tools(&updated.manifest);
         if provides_memory {
-            self.publish_snapshot_inner(
-                next_active,
-                final_grants,
-                None,
-                Some(plugin_id),
-                false,
-            );
+            self.publish_snapshot_inner(next_active, final_grants, None, Some(plugin_id), false);
         } else {
             self.publish_snapshot_clearing_boot_failure(next_active, final_grants, plugin_id);
         }
@@ -1686,9 +1695,7 @@ impl PluginManager {
                         engine.revoke_credential(plugin_id);
                     }
                     remove_declared_command_shims(&self.nexus_home, &updated);
-                    registry
-                        .plugins
-                        .insert(plugin_id.to_string(), prev_record);
+                    registry.plugins.insert(plugin_id.to_string(), prev_record);
                     let _ = save_registry(&self.nexus_home, &registry);
                     self.apply_derived_grants_to_engine(&prev_active, &prev_grants);
                     self.publish_snapshot_inner(prev_active, prev_grants, None, None, false);
@@ -1791,7 +1798,9 @@ impl PluginManager {
                 .activated_binary
                 .as_deref()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(&record.install_dir).join(&record.manifest.binary));
+                .unwrap_or_else(|| {
+                    PathBuf::from(&record.install_dir).join(&record.manifest.binary)
+                });
             if bin_path.exists() {
                 let hook_args = record.manifest.lifecycle.on_disable.clone();
                 let home = self.nexus_home.clone();
@@ -1828,7 +1837,9 @@ impl PluginManager {
         record.activated_binary = None;
         record.last_failure = None;
         record.updated_at = now();
-        registry.plugins.insert(plugin_id.to_string(), record.clone());
+        registry
+            .plugins
+            .insert(plugin_id.to_string(), record.clone());
         save_registry(&self.nexus_home, &registry)?;
 
         tracing::info!(
@@ -1850,8 +1861,7 @@ impl PluginManager {
         yes: bool,
         nexus_bin: &Path,
     ) -> Result<PluginRecord, ContractError> {
-        let change =
-            self.upgrade_plugin_locked(plugin_id, source, expected_sha256, yes, nexus_bin);
+        let change = self.upgrade_plugin_locked(plugin_id, source, expected_sha256, yes, nexus_bin);
         self.switch_on(plugin_id, nexus_bin, change).await
     }
 
@@ -1873,8 +1883,10 @@ impl PluginManager {
 
         let staging =
             plugins_root(&self.nexus_home).join(format!(".upgrade-stage-{}", uuid::Uuid::new_v4()));
-        let temp_install = plugins_root(&self.nexus_home)
-            .join(format!(".upgrade-inst-{plugin_id}-{}", uuid::Uuid::new_v4()));
+        let temp_install = plugins_root(&self.nexus_home).join(format!(
+            ".upgrade-inst-{plugin_id}-{}",
+            uuid::Uuid::new_v4()
+        ));
 
         let res = async {
             let pkg_dir = unpack_local_source_to_staging(source, expected_sha256, &staging)?;
@@ -2595,11 +2607,11 @@ impl PluginManager {
                     .capabilities
                     .iter()
                     .any(|c| c == crate::cli::plugin_registry::IDENTITIES_CARRIER_CAPABILITY)
-                    || entry
-                        .manifest
-                        .storage
-                        .as_ref()
-                        .is_some_and(|s| s.exports.iter().any(|e| e.name == "identities_directory_v1"))
+                    || entry.manifest.storage.as_ref().is_some_and(|s| {
+                        s.exports
+                            .iter()
+                            .any(|e| e.name == "identities_directory_v1")
+                    })
             })
         };
 
@@ -2610,8 +2622,8 @@ impl PluginManager {
         let prev_identities_active = identities_active_in(&snap.active);
         let next_identities_active = identities_active_in(&active);
         let identities_presence_changed = prev_identities_active != next_identities_active;
-        let mut failed_boot_plugins = replace_failed_boot
-            .unwrap_or_else(|| snap.failed_boot_plugins.clone());
+        let mut failed_boot_plugins =
+            replace_failed_boot.unwrap_or_else(|| snap.failed_boot_plugins.clone());
         if let Some(cleared) = clear_failed_boot_id {
             failed_boot_plugins.remove(cleared);
         }
@@ -2933,7 +2945,14 @@ fn derive_storage_grants(
                     || con.access != PluginStorageAccess::Read
                 {
                     let reason = "unsupported core shared view or access mode".to_string();
-                    log_grant_denied(consumer_id, "core", &con.name, con.access, &reason, con.optional);
+                    log_grant_denied(
+                        consumer_id,
+                        "core",
+                        &con.name,
+                        con.access,
+                        &reason,
+                        con.optional,
+                    );
                     denials.push(DeniedStorageGrant {
                         consumer_plugin: consumer_id.clone(),
                         producer_plugin: "core".into(),
@@ -3021,8 +3040,8 @@ fn derive_storage_grants(
             };
 
             let producer_storage = producer.manifest.storage.as_ref();
-            let matching_export = producer_storage
-                .and_then(|s| s.exports.iter().find(|e| e.name == con.name));
+            let matching_export =
+                producer_storage.and_then(|s| s.exports.iter().find(|e| e.name == con.name));
             let Some(export) = matching_export else {
                 let reason = format!(
                     "producer '{}' does not export storage object '{}'",

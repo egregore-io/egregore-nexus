@@ -299,7 +299,8 @@ impl ActivityLivenessTracker {
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(session_id).is_some_and(|rec| rec.seen_proxy_traffic)
+        map.get(session_id)
+            .is_some_and(|rec| rec.seen_proxy_traffic)
     }
 
     /// Last observed actual progress timestamp (epoch ms) for wedge-check elapsed calculation.
@@ -369,8 +370,8 @@ impl ActivityLivenessTracker {
                 .is_some_and(|started| {
                     now_ms.saturating_sub(started) <= DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS
                 });
-        let tool_call_active = !acp_verified_idle
-            && rec.is_some_and(SessionActivityRecord::has_active_tool_calls);
+        let tool_call_active =
+            !acp_verified_idle && rec.is_some_and(SessionActivityRecord::has_active_tool_calls);
         let turn_in_progress = !acp_verified_idle
             && rec.is_some_and(|r| {
                 r.turn_in_progress
@@ -381,9 +382,7 @@ impl ActivityLivenessTracker {
         let direct_recent = !acp_verified_idle
             && rec
                 .and_then(|r| r.last_direct_activity_ms)
-                .is_some_and(|ts| {
-                    now_ms.saturating_sub(ts) <= DEFAULT_DIRECT_ACTIVITY_WINDOW_MS
-                });
+                .is_some_and(|ts| now_ms.saturating_sub(ts) <= DEFAULT_DIRECT_ACTIVITY_WINDOW_MS);
         let direct_transcript_or_hook_active = if is_direct_non_proxy {
             direct_recent || native_turn_open
         } else {
@@ -414,21 +413,33 @@ mod tests {
             live_background_tasks: 2,
             live_subagents: 1,
         };
-        assert_eq!(evaluate_activity_liveness(&s1), ActivityStatus::BusyModelOrTool);
-        assert_eq!(evaluate_activity_liveness(&s1).as_presence(), Presence::Busy);
+        assert_eq!(
+            evaluate_activity_liveness(&s1),
+            ActivityStatus::BusyModelOrTool
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&s1).as_presence(),
+            Presence::Busy
+        );
 
         let s2 = ActivitySnapshot {
             live_background_tasks: 1,
             live_subagents: 2,
             ..Default::default()
         };
-        assert_eq!(evaluate_activity_liveness(&s2), ActivityStatus::BusyBackgroundTask);
+        assert_eq!(
+            evaluate_activity_liveness(&s2),
+            ActivityStatus::BusyBackgroundTask
+        );
 
         let s3 = ActivitySnapshot {
             live_subagents: 1,
             ..Default::default()
         };
-        assert_eq!(evaluate_activity_liveness(&s3), ActivityStatus::BusySubagent);
+        assert_eq!(
+            evaluate_activity_liveness(&s3),
+            ActivityStatus::BusySubagent
+        );
 
         assert_eq!(
             evaluate_activity_liveness(&ActivitySnapshot::default()),
@@ -446,7 +457,10 @@ mod tests {
         // First tool completes while second is still running -> still BusyModelOrTool
         tracker.record_tool_call_finished("s_par", Some("tc_1"), now + 500);
         let mid = tracker.snapshot_for_session("s_par", now + 600, false, false, 0, 0);
-        assert_eq!(evaluate_activity_liveness(&mid), ActivityStatus::BusyModelOrTool);
+        assert_eq!(
+            evaluate_activity_liveness(&mid),
+            ActivityStatus::BusyModelOrTool
+        );
 
         // Second tool completes -> Idle
         tracker.record_tool_call_finished("s_par", Some("tc_2"), now + 900);
@@ -463,7 +477,10 @@ mod tests {
         // At 350s (> 300s wedge threshold, < 900s proxy max age): still busy, NOT progressing
         let t_350s = now + 350_000;
         let snap = tracker.snapshot_for_session("s_hung", t_350s, false, false, 0, 0);
-        assert_eq!(evaluate_activity_liveness(&snap), ActivityStatus::BusyModelOrTool);
+        assert_eq!(
+            evaluate_activity_liveness(&snap),
+            ActivityStatus::BusyModelOrTool
+        );
         assert!(!tracker.has_recent_progress("s_hung", t_350s));
     }
 
@@ -484,15 +501,24 @@ mod tests {
         // active_tool_calls empty, native_turn_open false): MUST STAY BUSY with fresh activity!
         let mid_snap = tracker.snapshot_for_session(sid, 34_000, false, false, 0, 0);
         assert!(mid_snap.turn_in_progress);
-        assert_eq!(evaluate_activity_liveness(&mid_snap), ActivityStatus::BusyModelOrTool);
-        assert_eq!(evaluate_activity_liveness(&mid_snap).as_presence(), Presence::Busy);
+        assert_eq!(
+            evaluate_activity_liveness(&mid_snap),
+            ActivityStatus::BusyModelOrTool
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&mid_snap).as_presence(),
+            Presence::Busy
+        );
         assert_eq!(tracker.last_activity_ms(sid), Some(4_000));
         assert!(tracker.has_recent_progress(sid, 34_000));
 
         // Thinking / streaming chunk refreshes last_activity_ms and keeps busy.
         tracker.record_acp_turn_activity(sid, 120_000);
         let stream_snap = tracker.snapshot_for_session(sid, 125_000, false, false, 0, 0);
-        assert_eq!(evaluate_activity_liveness(&stream_snap).as_presence(), Presence::Busy);
+        assert_eq!(
+            evaluate_activity_liveness(&stream_snap).as_presence(),
+            Presence::Busy
+        );
         assert_eq!(tracker.last_activity_ms(sid), Some(120_000));
 
         // Explicit TurnEnd returns cleanly to Idle (online).
@@ -500,7 +526,10 @@ mod tests {
         let end_snap = tracker.snapshot_for_session(sid, 127_000, false, false, 0, 0);
         assert!(!end_snap.turn_in_progress);
         assert_eq!(evaluate_activity_liveness(&end_snap), ActivityStatus::Idle);
-        assert_eq!(evaluate_activity_liveness(&end_snap).as_presence(), Presence::Online);
+        assert_eq!(
+            evaluate_activity_liveness(&end_snap).as_presence(),
+            Presence::Online
+        );
     }
 
     #[test]

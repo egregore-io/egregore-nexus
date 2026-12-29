@@ -255,7 +255,10 @@ mod compaction_summary_tests {
         assert_eq!(events[0].kind, "compaction");
         assert_eq!(events[0].data["phase"], "ended");
         assert_eq!(events[0].data["operationId"], "claude-transcript-b-1");
-        assert_eq!(events[0].data["summary"], "This session is being continued...");
+        assert_eq!(
+            events[0].data["summary"],
+            "This session is being continued..."
+        );
     }
 
     #[test]
@@ -265,7 +268,10 @@ mod compaction_summary_tests {
             r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta note"}}"#,
         ] {
             let events = parse_claude_line(line);
-            assert!(events.is_empty(), "unexpected events for {line}: {events:?}");
+            assert!(
+                events.is_empty(),
+                "unexpected events for {line}: {events:?}"
+            );
         }
     }
 }

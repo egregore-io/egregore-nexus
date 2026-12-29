@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus::cli::plugin_registry::{add_plugin, ExtensionPointKind, PLUGIN_MANIFEST_FILENAME};
-use nexus::daemon::account_launch::{ProxyLaunchContext, resolve_launch_account_with_proxy_context};
+use nexus::daemon::account_launch::{
+    resolve_launch_account_with_proxy_context, ProxyLaunchContext,
+};
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
 use nexus_common::Config;
@@ -169,9 +171,30 @@ async fn isolated_antigravity_codex_and_claude_preserve_profile_env_and_fail_clo
     store.migrate().await.expect("migrate store");
 
     for (agent_id, harness, acc_id, env_key, dir, handle) in [
-        ("agt_agy_work", "antigravity", "acc_agy_work", "HOME", &agy_home, Some("hello@egregorelabs.io")),
-        ("agt_codex_work", "codex", "acc_codex_work", "CODEX_HOME", &codex_home, None),
-        ("agt_claude_work", "claude", "acc_claude_work", "CLAUDE_CONFIG_DIR", &claude_home, Some("work-claude@example.com")),
+        (
+            "agt_agy_work",
+            "antigravity",
+            "acc_agy_work",
+            "HOME",
+            &agy_home,
+            Some("hello@egregorelabs.io"),
+        ),
+        (
+            "agt_codex_work",
+            "codex",
+            "acc_codex_work",
+            "CODEX_HOME",
+            &codex_home,
+            None,
+        ),
+        (
+            "agt_claude_work",
+            "claude",
+            "acc_claude_work",
+            "CLAUDE_CONFIG_DIR",
+            &claude_home,
+            Some("work-claude@example.com"),
+        ),
     ] {
         let env_json = json!({ env_key: dir.to_string_lossy() }).to_string();
         store
@@ -215,7 +238,9 @@ async fn isolated_antigravity_codex_and_claude_preserve_profile_env_and_fail_clo
         &agy_ok_resp.to_string(),
     )
     .await;
-    assert!(st_agy.plugin_runtime.has_enabled_point(ExtensionPointKind::SessionCredentials));
+    assert!(st_agy
+        .plugin_runtime
+        .has_enabled_point(ExtensionPointKind::SessionCredentials));
 
     let res_agy = resolve_launch_account_with_proxy_context(
         &store,
@@ -229,8 +254,14 @@ async fn isolated_antigravity_codex_and_claude_preserve_profile_env_and_fail_clo
     .await
     .expect("isolated agy launch with HOME must succeed");
     assert_eq!(res_agy.account_ref.as_deref(), Some("acc_agy_work"));
-    assert_eq!(res_agy.expected_handle.as_deref(), Some("hello@egregorelabs.io"));
-    assert!(res_agy.env_overrides.iter().any(|(k, v)| k == "HOME" && v == &agy_home.to_string_lossy()));
+    assert_eq!(
+        res_agy.expected_handle.as_deref(),
+        Some("hello@egregorelabs.io")
+    );
+    assert!(res_agy
+        .env_overrides
+        .iter()
+        .any(|(k, v)| k == "HOME" && v == &agy_home.to_string_lossy()));
 
     // Verify a child spawned with resolved env actually observes isolated HOME.
     let mut child_cmd = Command::new("/bin/sh");
@@ -239,12 +270,29 @@ async fn isolated_antigravity_codex_and_claude_preserve_profile_env_and_fail_clo
         child_cmd.env(k, v);
     }
     let child_out = child_cmd.output().expect("spawn child");
-    assert_eq!(String::from_utf8_lossy(&child_out.stdout), agy_home.to_string_lossy());
+    assert_eq!(
+        String::from_utf8_lossy(&child_out.stdout),
+        agy_home.to_string_lossy()
+    );
 
     // 2. Isolated Codex + Isolated Claude: preserve CODEX_HOME and CLAUDE_CONFIG_DIR.
     for (tag, agent_id, harness, acc_id, env_key, dir) in [
-        ("codex-ok", "agt_codex_work", "codex", "acc_codex_work", "CODEX_HOME", &codex_home),
-        ("claude-ok", "agt_claude_work", "claude", "acc_claude_work", "CLAUDE_CONFIG_DIR", &claude_home),
+        (
+            "codex-ok",
+            "agt_codex_work",
+            "codex",
+            "acc_codex_work",
+            "CODEX_HOME",
+            &codex_home,
+        ),
+        (
+            "claude-ok",
+            "agt_claude_work",
+            "claude",
+            "acc_claude_work",
+            "CLAUDE_CONFIG_DIR",
+            &claude_home,
+        ),
     ] {
         let nh = tmp.path().join(format!("nh-{tag}"));
         fs::create_dir_all(&nh).unwrap();
@@ -275,7 +323,9 @@ async fn isolated_antigravity_codex_and_claude_preserve_profile_env_and_fail_clo
         .await
         .expect("isolated launch must succeed");
         assert!(
-            res.env_overrides.iter().any(|(k, v)| k == env_key && v == &dir.to_string_lossy()),
+            res.env_overrides
+                .iter()
+                .any(|(k, v)| k == env_key && v == &dir.to_string_lossy()),
             "{harness} must preserve {env_key}: {:?}",
             res.env_overrides
         );
@@ -331,8 +381,11 @@ async fn observed_account_login_handle_persists_active_only_and_clears_on_stop()
     let fake_codex = tmp.path().join("fake-codex.sh");
     let fake_unsigned = tmp.path().join("fake-unsigned.sh");
 
-    fs::write(&fake_agy, "#!/bin/sh\necho 'Signed in as operator@example.com (Google OAuth).'\n")
-        .unwrap();
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\necho 'Signed in as operator@example.com (Google OAuth).'\n",
+    )
+    .unwrap();
     fs::write(
         &fake_claude,
         "#!/bin/sh\necho '{\"loggedIn\":true,\"email\":\"claude-user@example.com\"}'\n",
@@ -491,7 +544,10 @@ async fn upgrade_binding_parity_rebinds_once_and_audits() {
         let row = rows.next().await.unwrap().unwrap();
         assert_eq!(row.get::<String>(0).unwrap(), "acc_personal");
         assert_eq!(row.get::<String>(1).unwrap(), "host_default");
-        assert_eq!(row.get::<String>(2).unwrap(), "system: upgrade binding parity");
+        assert_eq!(
+            row.get::<String>(2).unwrap(),
+            "system: upgrade binding parity"
+        );
     }
     // Non-antigravity binding is untouched.
     let mut claude_rows = store
@@ -515,9 +571,16 @@ async fn upgrade_binding_parity_rebinds_once_and_audits() {
         )
         .await
         .unwrap();
-    let audit_json: serde_json::Value =
-        serde_json::from_str(&audit_rows.next().await.unwrap().unwrap().get::<String>(0).unwrap())
-            .unwrap();
+    let audit_json: serde_json::Value = serde_json::from_str(
+        &audit_rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(audit_json["actor"], "system: upgrade binding parity");
     assert_eq!(audit_json["changes"].as_array().unwrap().len(), 4);
 
@@ -593,26 +656,38 @@ async fn live_runtime_upserted_projects_observed_login_and_explicit_null_on_clea
         .expect("insert live session");
 
     // 1. Initial RuntimeUpserted before login observation emits explicit null.
-    ws.project_runtime_binding(&SessionId("rt_live_login".into()), &AgentId("agt_live_login".into()))
-        .await;
+    ws.project_runtime_binding(
+        &SessionId("rt_live_login".into()),
+        &AgentId("agt_live_login".into()),
+    )
+    .await;
     let mut saw_initial_null = false;
     while let Ok(frame) = rx.try_recv() {
         if let GatewayStreamFrame::Projection { event: ev } = frame {
             if ev.kind == GatewayProjectionKind::RuntimeUpserted {
-                assert_eq!(ev.payload.get("accountLoginHandle"), Some(&serde_json::Value::Null));
+                assert_eq!(
+                    ev.payload.get("accountLoginHandle"),
+                    Some(&serde_json::Value::Null)
+                );
                 saw_initial_null = true;
             }
         }
     }
-    assert!(saw_initial_null, "expected initial RuntimeUpserted with accountLoginHandle: null");
+    assert!(
+        saw_initial_null,
+        "expected initial RuntimeUpserted with accountLoginHandle: null"
+    );
 
     // 2. Setting observed login handle on already-registered active runtime + projecting emits handle.
     AgentRuntimes::new(&store)
         .set_account_login_handle("rt_live_login", Some("operator@example.com"))
         .await
         .expect("set observed handle");
-    ws.project_runtime_binding(&SessionId("rt_live_login".into()), &AgentId("agt_live_login".into()))
-        .await;
+    ws.project_runtime_binding(
+        &SessionId("rt_live_login".into()),
+        &AgentId("agt_live_login".into()),
+    )
+    .await;
     let mut saw_handle = false;
     while let Ok(frame) = rx.try_recv() {
         if let GatewayStreamFrame::Projection { event: ev } = frame {
@@ -625,23 +700,35 @@ async fn live_runtime_upserted_projects_observed_login_and_explicit_null_on_clea
             }
         }
     }
-    assert!(saw_handle, "expected live RuntimeUpserted with observed accountLoginHandle");
+    assert!(
+        saw_handle,
+        "expected live RuntimeUpserted with observed accountLoginHandle"
+    );
 
     // 3. Clearing observed login handle on active runtime emits explicit null so nowStore clears sticky state.
     AgentRuntimes::new(&store)
         .set_account_login_handle("rt_live_login", None)
         .await
         .expect("clear observed handle");
-    ws.project_runtime_binding(&SessionId("rt_live_login".into()), &AgentId("agt_live_login".into()))
-        .await;
+    ws.project_runtime_binding(
+        &SessionId("rt_live_login".into()),
+        &AgentId("agt_live_login".into()),
+    )
+    .await;
     let mut saw_cleared_null = false;
     while let Ok(frame) = rx.try_recv() {
         if let GatewayStreamFrame::Projection { event: ev } = frame {
             if ev.kind == GatewayProjectionKind::RuntimeUpserted {
-                assert_eq!(ev.payload.get("accountLoginHandle"), Some(&serde_json::Value::Null));
+                assert_eq!(
+                    ev.payload.get("accountLoginHandle"),
+                    Some(&serde_json::Value::Null)
+                );
                 saw_cleared_null = true;
             }
         }
     }
-    assert!(saw_cleared_null, "expected live RuntimeUpserted with explicit null on clear");
+    assert!(
+        saw_cleared_null,
+        "expected live RuntimeUpserted with explicit null on clear"
+    );
 }

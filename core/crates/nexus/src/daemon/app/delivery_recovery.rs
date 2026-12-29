@@ -218,9 +218,7 @@ impl AppState {
                 .unwrap_or_else(|| format!("{}:{}", ob.message_id, ob.recipient_agent_id));
             self.ws
                 .project(GatewayProjectionEffect {
-                    event_id: format!(
-                        "delivery:{in_flight_id}:{attempt}:error"
-                    ),
+                    event_id: format!("delivery:{in_flight_id}:{attempt}:error"),
                     occurred_at,
                     kind: GatewayProjectionKind::DeliverySettled,
                     payload: serde_json::json!({

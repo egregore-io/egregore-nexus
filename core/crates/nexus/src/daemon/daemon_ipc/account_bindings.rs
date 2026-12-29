@@ -487,15 +487,12 @@ pub(super) async fn handle_query(
                     }
                 }
             };
-            let bindings = match list_enriched_account_bindings(
-                &state.store,
-                req.account_id.as_deref(),
-            )
-            .await
-            {
-                Ok(bindings) => bindings,
-                Err(error) => return store_failure(request_id, error.to_contract_error()),
-            };
+            let bindings =
+                match list_enriched_account_bindings(&state.store, req.account_id.as_deref()).await
+                {
+                    Ok(bindings) => bindings,
+                    Err(error) => return store_failure(request_id, error.to_contract_error()),
+                };
             let active_runtimes = match list_active_runtimes(&state.store).await {
                 Ok(runtimes) => runtimes,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
@@ -638,7 +635,9 @@ async fn list_active_runtimes(
             (),
         )
         .await
-        .map_err(|error| nexus_common::NexusError::Store(format!("list active runtimes: {error}")))?;
+        .map_err(|error| {
+            nexus_common::NexusError::Store(format!("list active runtimes: {error}"))
+        })?;
     let agents_repo = Agents::new(store);
     let mut out = Vec::new();
     while let Some(row) = rows

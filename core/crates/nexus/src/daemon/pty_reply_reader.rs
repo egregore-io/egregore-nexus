@@ -78,9 +78,7 @@ async fn pty_reply_reader_loop(
                 let lines = screen.feed(&bytes);
                 for line in lines {
                     let item_id = current_item_id
-                        .get_or_insert_with(|| {
-                            format!("pty_msg_{}", uuid::Uuid::new_v4().simple())
-                        })
+                        .get_or_insert_with(|| format!("pty_msg_{}", uuid::Uuid::new_v4().simple()))
                         .clone();
                     events
                         .emit(WsEvent::AgentUpdate {

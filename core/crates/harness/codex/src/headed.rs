@@ -368,7 +368,10 @@ pub fn codex_proxy_config_overrides(base_url: &str) -> Result<Vec<String>, Strin
         || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
         || !trimmed.contains("/codex/v1")
     {
-        return Err("invalid Codex proxy base_url: expected loopback http://127.0.0.1:<port>/.../codex/v1".into());
+        return Err(
+            "invalid Codex proxy base_url: expected loopback http://127.0.0.1:<port>/.../codex/v1"
+                .into(),
+        );
     }
     let provider_table = format!(
         "model_providers.nexus_proxy={{ name = \"Nexus Proxy\", base_url = {}, wire_api = \"responses\", requires_openai_auth = true, supports_websockets = false }}",
@@ -407,6 +410,8 @@ mod proxy_launch_tests {
 
         assert!(codex_proxy_config_overrides("https://evil.example/codex/v1").is_err());
         assert!(codex_proxy_config_overrides("http://127.0.0.1:41234/other").is_err());
-        assert!(codex_proxy_config_overrides("http://127.0.0.1:41234/a/x/codex/v1\nfoo=1").is_err());
+        assert!(
+            codex_proxy_config_overrides("http://127.0.0.1:41234/a/x/codex/v1\nfoo=1").is_err()
+        );
     }
 }

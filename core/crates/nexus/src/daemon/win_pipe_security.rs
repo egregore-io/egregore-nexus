@@ -359,7 +359,8 @@ mod imp {
             ));
         };
         if !owner_sid_matches_token(&file_bytes, &user_bytes, &owner_bytes) {
-            let owner_label = sid_to_string(file_owner_sid).unwrap_or_else(|| "unknown".to_string());
+            let owner_label =
+                sid_to_string(file_owner_sid).unwrap_or_else(|| "unknown".to_string());
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!(
@@ -442,9 +443,9 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::ensure_private_dir_win32;
-#[cfg(windows)]
 pub(crate) use imp::create_owner_only_pipe;
+#[cfg(windows)]
+pub use imp::ensure_private_dir_win32;
 
 #[cfg(test)]
 mod tests {

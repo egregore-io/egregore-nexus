@@ -9,9 +9,7 @@ use std::sync::Arc;
 
 use nexus_contracts::acp::AcpMessage;
 use nexus_contracts::ids::{AgentId, SessionId};
-use nexus_contracts::ports::{
-    ContractError, EventSink, InjectError, InjectResult, PortResult,
-};
+use nexus_contracts::ports::{ContractError, EventSink, InjectError, InjectResult, PortResult};
 use nexus_contracts::{
     AcpAttachment, AcpPortError, AcpSessionPort, AcpSessionTarget, BusPromptAdmission, Caller,
     Locality, OperatorPromptAdmission, SteerDelivery, SteerResponse, Tier, WsEvent,
@@ -415,7 +413,11 @@ pub(crate) async fn queue_prompt_observed(
                                                 break Ok(());
                                             }
                                         }
-                                        Ok(None) => break Err("ACP attachment closed before native submit".into()),
+                                        Ok(None) => {
+                                            break Err(
+                                                "ACP attachment closed before native submit".into()
+                                            )
+                                        }
                                         Err(err) => break Err(err.to_string()),
                                     }
                                 };

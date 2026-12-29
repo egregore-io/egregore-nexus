@@ -492,9 +492,9 @@ fn copy_file_range_to_archive(
         })?;
         remaining -= want as u64;
     }
-    archive
-        .sync_data()
-        .map_err(|e| NexusError::Adapter(format!("sync archive {}: {e}", archive_path.display())))?;
+    archive.sync_data().map_err(|e| {
+        NexusError::Adapter(format!("sync archive {}: {e}", archive_path.display()))
+    })?;
     Ok(())
 }
 

@@ -771,10 +771,10 @@ fn verify_unix_peer_uid(stream: &UnixStream) -> Result<(), ControlClientError> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::hmac_signing::{
         control_signing_bytes, decode_control_header, parse_control_json,
     };
+    use super::*;
     use nexus_common::sha256_hex;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
@@ -800,11 +800,7 @@ mod tests {
                 let mut reader = BufReader::new(stream);
                 let mut req_line = String::new();
                 reader.read_line(&mut req_line).await.unwrap();
-                let path = req_line
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .to_string();
+                let path = req_line.split_whitespace().nth(1).unwrap().to_string();
                 let mut proof_hdr = String::new();
                 let mut content_len: usize = 0;
                 loop {

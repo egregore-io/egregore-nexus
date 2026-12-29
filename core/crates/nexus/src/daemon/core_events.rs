@@ -853,7 +853,11 @@ struct LiveSnapshotState {
 }
 
 impl LiveSnapshotState {
-    fn open_turn_for_lane(&self, session_id: &str, helper_id: Option<&str>) -> Option<&OpenTurnSnapshot> {
+    fn open_turn_for_lane(
+        &self,
+        session_id: &str,
+        helper_id: Option<&str>,
+    ) -> Option<&OpenTurnSnapshot> {
         let mut best_active: Option<&OpenTurnSnapshot> = None;
         let mut best_ended: Option<&OpenTurnSnapshot> = None;
         for ((sid, hid, _), turn) in &self.open_turns {
@@ -885,7 +889,12 @@ impl LiveSnapshotState {
             .map(|(k, _)| k.clone())
     }
 
-    fn snapshot_for(&self, boot_id: &str, filter_epoch: u64, filter: &CoreEventFilter) -> LiveSnapshot {
+    fn snapshot_for(
+        &self,
+        boot_id: &str,
+        filter_epoch: u64,
+        filter: &CoreEventFilter,
+    ) -> LiveSnapshot {
         let agents = self
             .agent_status
             .values()
@@ -988,10 +997,7 @@ impl SubscriberQueue {
         }
         if matches!(
             frame.event,
-            EVENT_LIVE_MESSAGE
-                | EVENT_LIVE_THREAD
-                | EVENT_LIVE_UNREAD
-                | EVENT_LIVE_ACCOUNTS
+            EVENT_LIVE_MESSAGE | EVENT_LIVE_THREAD | EVENT_LIVE_UNREAD | EVENT_LIVE_ACCOUNTS
         ) {
             return true;
         }
@@ -1439,12 +1445,9 @@ impl CoreEventHub {
                             }
                         });
                 if !completing_open_tool
-                    && state
-                        .finished_steps
-                        .get(&turn_key)
-                        .is_some_and(|finished| {
-                            finished.contains(step_num, normalized_turn_id.as_deref())
-                        })
+                    && state.finished_steps.get(&turn_key).is_some_and(|finished| {
+                        finished.contains(step_num, normalized_turn_id.as_deref())
+                    })
                     && kind != "turn_end"
                 {
                     return false;
@@ -1705,9 +1708,7 @@ impl CoreEventHub {
                 }
             }
         }
-        state
-            .dropped_turn_ids
-            .insert(turn_id, reason.to_string());
+        state.dropped_turn_ids.insert(turn_id, reason.to_string());
     }
 
     /// Signal a recorder receipt (`live.turn_recorded`) with explicit completeness evidence.
@@ -1771,11 +1772,8 @@ impl CoreEventHub {
             // && `!dropped` for an exact `turnId` (NEVER by step, slot, or incomplete receipt).
             if effective_complete && !effective_dropped {
                 if let Some(ref tid) = normalized_turn_id {
-                    let open_turn_key: OpenTurnKey = (
-                        session_id.clone(),
-                        helper_id.clone(),
-                        Some(tid.clone()),
-                    );
+                    let open_turn_key: OpenTurnKey =
+                        (session_id.clone(), helper_id.clone(), Some(tid.clone()));
                     state.open_turns.remove(&open_turn_key);
                     if state.completed_turn_ids.insert(tid.clone()) {
                         state.completed_turn_order.push_back(tid.clone());
@@ -1897,12 +1895,7 @@ impl CoreEventHub {
     /// ensuring any subsequent late live pieces for that `(session_id, helper_id)` step are dropped.
     /// Does NOT evict `open_turns` by step number — `open_turns` eviction is strictly by exact
     /// `turnId` + `complete == true` receipt.
-    pub fn mark_step_finished(
-        &self,
-        session_id: &str,
-        helper_id: Option<&str>,
-        step_number: u64,
-    ) {
+    pub fn mark_step_finished(&self, session_id: &str, helper_id: Option<&str>, step_number: u64) {
         let turn_key: TurnKey = (session_id.to_string(), helper_id.map(str::to_string));
         let mut state = lock(&self.live_state);
         if state.finished_steps.len() >= MAX_TRACKED_SESSIONS
@@ -2270,8 +2263,7 @@ impl CoreEventHub {
             let mut state = lock(&self.live_state);
             let seq = self.live_seq.fetch_add(1, Ordering::SeqCst) + 1;
             state.last_live_seq = state.last_live_seq.max(seq);
-            if state.queues.len() >= MAX_TRACKED_SESSIONS
-                && !state.queues.contains_key(session_id)
+            if state.queues.len() >= MAX_TRACKED_SESSIONS && !state.queues.contains_key(session_id)
             {
                 state.queues.clear();
             }
@@ -2439,7 +2431,9 @@ impl CoreEventHub {
             if !state.published_message_ids.insert(message_id.to_string()) {
                 return;
             }
-            state.published_message_order.push_back(message_id.to_string());
+            state
+                .published_message_order
+                .push_back(message_id.to_string());
             while state.published_message_order.len() > MAX_PUBLISHED_MESSAGE_IDS {
                 if let Some(evicted) = state.published_message_order.pop_front() {
                     state.published_message_ids.remove(&evicted);
@@ -3145,7 +3139,10 @@ mod tests {
                 &[
                     ("user_input", json!({ "id": "c1", "text": "hello" })),
                     ("thinking", json!({ "id": "c2", "text": "considering" })),
-                    ("tool_call", json!({ "id": "c3", "name": "Read", "status": "running" })),
+                    (
+                        "tool_call",
+                        json!({ "id": "c3", "name": "Read", "status": "running" }),
+                    ),
                     ("text", json!({ "id": "c4", "text": "done" })),
                     ("compaction", json!({ "id": "c5", "phase": "completed" })),
                     ("turn_end", json!({ "id": "c6" })),
@@ -3157,7 +3154,10 @@ mod tests {
                     ("user_input", json!({ "id": "g1", "text": "run" })),
                     ("thinking", json!({ "id": "g2", "text": "planning" })),
                     ("plan", json!({ "id": "g3", "steps": ["a", "b"] })),
-                    ("tool_call", json!({ "id": "g4", "name": "run_command", "status": "completed" })),
+                    (
+                        "tool_call",
+                        json!({ "id": "g4", "name": "run_command", "status": "completed" }),
+                    ),
                     ("text", json!({ "id": "g5", "text": "finished" })),
                     ("turn_end", json!({ "id": "g6" })),
                 ],
@@ -3166,8 +3166,14 @@ mod tests {
                 "codex",
                 &[
                     ("user_input", json!({ "id": "x1", "text": "patch" })),
-                    ("tool_call", json!({ "id": "x2", "name": "shell", "status": "completed" })),
-                    ("codex_patch_preview", json!({ "id": "x3", "files": ["a.rs"] })),
+                    (
+                        "tool_call",
+                        json!({ "id": "x2", "name": "shell", "status": "completed" }),
+                    ),
+                    (
+                        "codex_patch_preview",
+                        json!({ "id": "x3", "files": ["a.rs"] }),
+                    ),
                     ("text", json!({ "id": "x4", "text": "patched" })),
                     ("turn_end", json!({ "id": "x5" })),
                 ],
@@ -3176,7 +3182,10 @@ mod tests {
                 "opencode",
                 &[
                     ("user_input", json!({ "id": "o1", "text": "check" })),
-                    ("tool_call", json!({ "id": "o2", "name": "grep", "status": "completed" })),
+                    (
+                        "tool_call",
+                        json!({ "id": "o2", "name": "grep", "status": "completed" }),
+                    ),
                     ("text", json!({ "id": "o3", "text": "ok" })),
                     ("turn_end", json!({ "id": "o4" })),
                 ],
@@ -3185,7 +3194,10 @@ mod tests {
                 "hermes",
                 &[
                     ("user_input", json!({ "id": "h1", "text": "go" })),
-                    ("hermes_reasoning_summary", json!({ "id": "h2", "summary": "brief" })),
+                    (
+                        "hermes_reasoning_summary",
+                        json!({ "id": "h2", "summary": "brief" }),
+                    ),
                     ("text", json!({ "id": "h3", "text": "went" })),
                     ("turn_end", json!({ "id": "h4" })),
                 ],
@@ -3401,7 +3413,8 @@ mod tests {
         assert!(snap
             .open_turns
             .iter()
-            .any(|t| t.helper_id.as_deref() == Some("helper-sub-1") && t.text_so_far == "helper output"));
+            .any(|t| t.helper_id.as_deref() == Some("helper-sub-1")
+                && t.text_so_far == "helper output"));
     }
 
     #[tokio::test]
@@ -3660,7 +3673,12 @@ mod tests {
             hub_bg.publish_queue_state(Some("a1".into()), "s1", json!({ "depth": 1 }), 1_002);
             hub_bg.publish_thread_event(json!({ "action": "updated" }), 1_003);
             hub_bg.publish_accounts_changed(json!({ "count": 1 }), 1_004);
-            hub_bg.publish_unread_event("dm", "a1", json!({ "action": "message", "createdAt": 1_005 }), 1_005);
+            hub_bg.publish_unread_event(
+                "dm",
+                "a1",
+                json!({ "action": "message", "createdAt": 1_005 }),
+                1_005,
+            );
             hub_bg.publish_turn_recorded(
                 Some("a1".into()),
                 "s1",
@@ -3775,10 +3793,7 @@ mod tests {
         );
         let snap_after = sub.snapshot_after_gap();
         assert_eq!(snap_after.open_turns.len(), 1);
-        assert_eq!(
-            snap_after.open_turns[0].turn_id.as_deref(),
-            Some("turn_T2")
-        );
+        assert_eq!(snap_after.open_turns[0].turn_id.as_deref(), Some("turn_T2"));
     }
 
     #[tokio::test]

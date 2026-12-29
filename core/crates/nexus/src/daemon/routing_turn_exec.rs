@@ -112,11 +112,9 @@ impl RoutingTurnExec {
             .expect("valid daemon-internal codex ACP setting");
         let updates = gateway_stream.unwrap_or_else(|| GatewayStreamPublisher::new(256));
         let port = Arc::new(
-            RoutedAcpSessionPort::new(
-                self.pty.clone(),
-                headless,
-                move |session| priority.is_bound(session) || priority.is_app_server_live(session),
-            )
+            RoutedAcpSessionPort::new(self.pty.clone(), headless, move |session| {
+                priority.is_bound(session) || priority.is_app_server_live(session)
+            })
             .with_priority_port(codex_acp)
             .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
             .with_headed_requests_slot(headed_requests)
@@ -162,9 +160,7 @@ impl RoutingTurnExec {
         self.codex_setup_hook.clone()
     }
 
-    pub(crate) fn sign_in_hook_slot(
-        &self,
-    ) -> Arc<std::sync::OnceLock<Arc<dyn TurnSignInHook>>> {
+    pub(crate) fn sign_in_hook_slot(&self) -> Arc<std::sync::OnceLock<Arc<dyn TurnSignInHook>>> {
         self.sign_in_hook.clone()
     }
 
@@ -286,9 +282,7 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                     .get("lastTurnId")
                     .or_else(|| params.get("nativeTurnId"))
                     .and_then(serde_json::Value::as_str);
-                let forked_thread_id = backend
-                    .thread_fork(recipient, last_turn_id)
-                    .await?;
+                let forked_thread_id = backend.thread_fork(recipient, last_turn_id).await?;
                 return Ok(serde_json::json!({
                     "sessionId": forked_thread_id,
                     "threadId": forked_thread_id,
@@ -689,7 +683,8 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
     }
 
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
-        self.observation_backend(recipient).steer_capability(recipient)
+        self.observation_backend(recipient)
+            .steer_capability(recipient)
     }
 
     fn busy_input_behavior(&self, recipient: &SessionId) -> nexus_contracts::BusyInputBehavior {
@@ -1414,7 +1409,11 @@ mod tests {
         let unrelated = SessionId("s_headless_only".into());
         codex.mark_live(session.clone());
         let fake_acp = FakeAcp::default();
-        let router = RoutingTurnExec::new(codex.clone(), PtyTransport::default(), Arc::new(fake_acp.clone()));
+        let router = RoutingTurnExec::new(
+            codex.clone(),
+            PtyTransport::default(),
+            Arc::new(fake_acp.clone()),
+        );
 
         let observation = router.observe_turn(&session);
         assert_eq!(observation.state, nexus_contracts::TurnState::Unavailable);
@@ -1424,9 +1423,15 @@ mod tests {
         assert!(fake_acp.interrupt_sessions().is_empty());
 
         // Unknown on an unrelated or de-registered route keeps legacy behavior.
-        assert_eq!(router.observe_turn(&unrelated), fake_acp.observe_turn(&unrelated));
+        assert_eq!(
+            router.observe_turn(&unrelated),
+            fake_acp.observe_turn(&unrelated)
+        );
         codex.unmark_live(&session);
-        assert_eq!(router.observe_turn(&session), fake_acp.observe_turn(&session));
+        assert_eq!(
+            router.observe_turn(&session),
+            fake_acp.observe_turn(&session)
+        );
         router.interrupt_active_turn(&session).await.unwrap();
         assert_eq!(fake_acp.interrupt_sessions(), vec![session]);
     }
@@ -1693,13 +1698,12 @@ mod tests {
         let store = Arc::new(Store::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
         let events: Arc<dyn EventSink> = Arc::new(RecordingEvents::default());
-        let identity: Arc<dyn nexus_contracts::IdentityPort> = Arc::new(
-            nexus_identity::Identity::new(
+        let identity: Arc<dyn nexus_contracts::IdentityPort> =
+            Arc::new(nexus_identity::Identity::new(
                 store.clone(),
                 events.clone(),
                 &nexus_common::Config::default(),
-            ),
-        );
+            ));
         let mut registry = AdapterRegistry::new();
         registry.register(
             &HarnessId::new("claude").unwrap(),

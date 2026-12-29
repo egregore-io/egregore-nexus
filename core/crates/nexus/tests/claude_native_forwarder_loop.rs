@@ -3175,7 +3175,10 @@ async fn headed_acp_claude_real_forwarder_transcript_fallback_turn_end_follows_r
             f_done = true;
         }
     }
-    assert!(f_acc && f_done, "Prompt F fresh user row + Stop must accept and complete");
+    assert!(
+        f_acc && f_done,
+        "Prompt F fresh user row + Stop must accept and complete"
+    );
 
     // Variant 3 (sub-second missing-B-row trace): unread transcript contains A's `user("continue")`
     // at `T - 500 ms` and A's fallback `assistant` TurnEnd at `T - 100 ms` (A's Stop is missing),
@@ -3328,7 +3331,10 @@ async fn headed_acp_claude_real_forwarder_transcript_fallback_turn_end_follows_r
             g_done = true;
         }
     }
-    assert!(g_acc && g_done, "Prompt G fresh user row + Stop must accept and complete");
+    assert!(
+        g_acc && g_done,
+        "Prompt G fresh user row + Stop must accept and complete"
+    );
 
     // Variant 4 (genuine sub-second single-turn positive): Prompt H's user row is stamped 5ms
     // before its UserPromptSubmit hook, and Prompt H's own fallback assistant TurnEnd arrives
@@ -4823,7 +4829,11 @@ async fn mid_turn_prompts_reusing_prompt_id_emit_distinct_client_message_ids() {
             _ => None,
         })
         .collect();
-    assert_eq!(user_inputs.len(), 2, "expected both prompts: {user_inputs:?}");
+    assert_eq!(
+        user_inputs.len(),
+        2,
+        "expected both prompts: {user_inputs:?}"
+    );
     assert_eq!(user_inputs[0].1, "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9");
     assert_eq!(user_inputs[1].1, "ec9a48b9-1fce-4b77-902a-e1cf2fbd38a9");
     assert_ne!(

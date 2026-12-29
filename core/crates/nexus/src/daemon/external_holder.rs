@@ -374,7 +374,10 @@ fn paths_match_exact(candidate: &Path, expected: &Path) -> bool {
     if candidate == expected {
         return true;
     }
-    match (std::fs::canonicalize(candidate), std::fs::canonicalize(expected)) {
+    match (
+        std::fs::canonicalize(candidate),
+        std::fs::canonicalize(expected),
+    ) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -417,7 +420,10 @@ fn recorded_binding_matches_live(
     live_starttime_ticks: u64,
     live_cmdline_digest: &str,
 ) -> bool {
-    if binding.pid != pid || binding.starttime_ticks == 0 || binding.starttime_ticks != live_starttime_ticks {
+    if binding.pid != pid
+        || binding.starttime_ticks == 0
+        || binding.starttime_ticks != live_starttime_ticks
+    {
         return false;
     }
     if let Some(ref expected_digest) = binding.cmdline_digest {
@@ -558,9 +564,7 @@ fn prove_exact_direct_holder(
     match harness {
         SupportedTakeoverHarness::Claude => {
             // Shared daemon & background helpers are NEVER direct holders even if they inherit FDs.
-            if is_claude_daemon_run(argv)
-                || is_claude_bg_pty_host(argv)
-                || is_claude_bg_spare(argv)
+            if is_claude_daemon_run(argv) || is_claude_bg_pty_host(argv) || is_claude_bg_spare(argv)
             {
                 return DirectHolderProof::NotMatched;
             }
@@ -964,7 +968,8 @@ pub fn scan_external_holders_in_proc_checked(
                 if matched.contains_key(&child_pid) {
                     continue;
                 }
-                if excluded_pids.contains(&child_pid) || unreadable_child_pids.contains(&child_pid) {
+                if excluded_pids.contains(&child_pid) || unreadable_child_pids.contains(&child_pid)
+                {
                     safe_to_clean_daemon = false;
                     break;
                 }
@@ -1088,8 +1093,9 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
     match std::fs::read_to_string(stat_path) {
-        Ok(stat) => parse_proc_stat(&stat)
-            .is_some_and(|parsed| parsed.state != 'Z' && parsed.state != 'X'),
+        Ok(stat) => {
+            parse_proc_stat(&stat).is_some_and(|parsed| parsed.state != 'Z' && parsed.state != 'X')
+        }
         Err(_) => false,
     }
 }
@@ -1250,7 +1256,8 @@ fn reverify_claude_helper_exclusivity_in_proc(
 
     match holder.proof {
         HolderProofKind::ClaudeVerifiedBgPtyHost => {
-            if !is_claude_bg_pty_host(holder_argv) || !bg_pty_host_matches_target_sock(holder_argv) {
+            if !is_claude_bg_pty_host(holder_argv) || !bg_pty_host_matches_target_sock(holder_argv)
+            {
                 return Err(format!(
                     "Claude bg-pty-host pid {} no longer matches session {}",
                     holder.pid, holder.native_session_id
@@ -1300,10 +1307,8 @@ fn reverify_claude_helper_exclusivity_in_proc(
                         DirectHolderProof::NotMatched => {}
                     }
                     // 2. Pure idle `bg-spare` (with zero live grandchildren)?
-                    let grand_children = children_by_ppid
-                        .get(&cid)
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
+                    let grand_children =
+                        children_by_ppid.get(&cid).map(Vec::as_slice).unwrap_or(&[]);
                     if is_claude_bg_spare(&child.argv) {
                         if !grand_children.is_empty() {
                             return Err(format!(
@@ -1801,32 +1806,30 @@ fn read_claude_session_start_hook_binding(
         let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let event_name = val
-            .get("event")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                val.get("payload")
-                    .and_then(|p| p.get("hook_event_name"))
-                    .and_then(|v| v.as_str())
-            });
+        let event_name = val.get("event").and_then(|v| v.as_str()).or_else(|| {
+            val.get("payload")
+                .and_then(|p| p.get("hook_event_name"))
+                .and_then(|v| v.as_str())
+        });
         if event_name != Some("SessionStart") {
             continue;
         }
-        let sid = val
-            .get("session_id")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                val.get("payload")
-                    .and_then(|p| p.get("session_id"))
-                    .and_then(|v| v.as_str())
-            });
+        let sid = val.get("session_id").and_then(|v| v.as_str()).or_else(|| {
+            val.get("payload")
+                .and_then(|p| p.get("session_id"))
+                .and_then(|v| v.as_str())
+        });
         if sid != Some(native_session_id) {
             continue;
         }
         let pid = val
             .get("pid")
             .and_then(|v| v.as_u64())
-            .or_else(|| val.get("payload").and_then(|p| p.get("pid")).and_then(|v| v.as_u64()))
+            .or_else(|| {
+                val.get("payload")
+                    .and_then(|p| p.get("pid"))
+                    .and_then(|v| v.as_u64())
+            })
             .and_then(|p| u32::try_from(p).ok())
             .filter(|&p| p > 1);
         let starttime_ticks = val
@@ -2370,7 +2373,10 @@ mod tests {
         .unwrap();
         let by_pid: HashMap<u32, HolderProofKind> =
             matched.iter().map(|h| (h.pid, h.proof.clone())).collect();
-        assert_eq!(by_pid.get(&5020), Some(&HolderProofKind::ClaudeExactCliFlag));
+        assert_eq!(
+            by_pid.get(&5020),
+            Some(&HolderProofKind::ClaudeExactCliFlag)
+        );
         assert_eq!(
             by_pid.get(&5021),
             Some(&HolderProofKind::ClaudeExactTranscriptFd)
@@ -2530,7 +2536,10 @@ mod tests {
         .unwrap();
         let by_pid: HashMap<u32, HolderProofKind> =
             found.iter().map(|h| (h.pid, h.proof.clone())).collect();
-        assert_eq!(by_pid.get(&8002), Some(&HolderProofKind::CodexExactRolloutFd));
+        assert_eq!(
+            by_pid.get(&8002),
+            Some(&HolderProofKind::CodexExactRolloutFd)
+        );
         assert_eq!(
             by_pid.get(&8003),
             Some(&HolderProofKind::CodexAppServerRegistry)
@@ -2540,10 +2549,22 @@ mod tests {
 
     #[test]
     fn unsupported_harnesses_parse_none_and_never_match() {
-        assert_eq!(SupportedTakeoverHarness::parse("claude"), Some(SupportedTakeoverHarness::Claude));
-        assert_eq!(SupportedTakeoverHarness::parse("codex"), Some(SupportedTakeoverHarness::Codex));
-        assert_eq!(SupportedTakeoverHarness::parse("agy"), Some(SupportedTakeoverHarness::Agy));
-        assert_eq!(SupportedTakeoverHarness::parse("antigravity"), Some(SupportedTakeoverHarness::Agy));
+        assert_eq!(
+            SupportedTakeoverHarness::parse("claude"),
+            Some(SupportedTakeoverHarness::Claude)
+        );
+        assert_eq!(
+            SupportedTakeoverHarness::parse("codex"),
+            Some(SupportedTakeoverHarness::Codex)
+        );
+        assert_eq!(
+            SupportedTakeoverHarness::parse("agy"),
+            Some(SupportedTakeoverHarness::Agy)
+        );
+        assert_eq!(
+            SupportedTakeoverHarness::parse("antigravity"),
+            Some(SupportedTakeoverHarness::Agy)
+        );
         assert_eq!(SupportedTakeoverHarness::parse("opencode"), None);
         assert_eq!(SupportedTakeoverHarness::parse("hermes"), None);
         assert_eq!(SupportedTakeoverHarness::parse("custom"), None);
@@ -2995,8 +3016,12 @@ mod tests {
         //    reused BEFORE scan by a different Codex app-server (starttime 4000) -> MUST NOT match!
         let target_tid = "01a273a1-f10c-7be0-a26e-474f5f489454";
         let other_tid = "99999999-aaaa-bbbb-cccc-dddddddddddd";
-        let target_rollout = tmp.path().join(format!("rollout-2026-12-14-{target_tid}.jsonl"));
-        let other_rollout = tmp.path().join(format!("rollout-2026-12-14-{other_tid}.jsonl"));
+        let target_rollout = tmp
+            .path()
+            .join(format!("rollout-2026-12-14-{target_tid}.jsonl"));
+        let other_rollout = tmp
+            .path()
+            .join(format!("rollout-2026-12-14-{other_tid}.jsonl"));
         fs::write(&target_rollout, "{}\n").unwrap();
         fs::write(&other_rollout, "{}\n").unwrap();
 
@@ -3064,8 +3089,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let target_tid = "01a273a1-f10c-7be0-a26e-474f5f489454";
         let other_tid = "99999999-aaaa-bbbb-cccc-dddddddddddd";
-        let target_rollout = tmp.path().join(format!("rollout-2026-12-14-{target_tid}.jsonl"));
-        let other_rollout = tmp.path().join(format!("rollout-2026-12-14-{other_tid}.jsonl"));
+        let target_rollout = tmp
+            .path()
+            .join(format!("rollout-2026-12-14-{target_tid}.jsonl"));
+        let other_rollout = tmp
+            .path()
+            .join(format!("rollout-2026-12-14-{other_tid}.jsonl"));
         fs::write(&target_rollout, "{}\n").unwrap();
         fs::write(&other_rollout, "{}\n").unwrap();
 
@@ -3286,7 +3315,9 @@ mod tests {
         )
         .expect_err("inaccessible/missing fd dir for matched Claude --resume must fail closed");
         assert!(
-            err_missing_fd_dir.reason.contains("incomplete or unreadable"),
+            err_missing_fd_dir
+                .reason
+                .contains("incomplete or unreadable"),
             "unexpected reason: {}",
             err_missing_fd_dir.reason
         );
@@ -3613,7 +3644,9 @@ mod tests {
             },
         )
         .await
-        .expect_err("transient daemon that gained an unrelated child before SIGKILL must refuse escalation");
+        .expect_err(
+            "transient daemon that gained an unrelated child before SIGKILL must refuse escalation",
+        );
         assert_eq!(sigs_d, vec![libc::SIGTERM]);
         assert!(
             err_d.contains("refusing SIGKILL escalation"),
@@ -3633,11 +3666,7 @@ mod tests {
             FenceCheckStatus::Verified
         );
         assert_eq!(
-            verify_holder_fence_in_proc(
-                tmp.path(),
-                &daemon_holder,
-                &HolderProofContext::default()
-            ),
+            verify_holder_fence_in_proc(tmp.path(), &daemon_holder, &HolderProofContext::default()),
             FenceCheckStatus::Verified
         );
     }

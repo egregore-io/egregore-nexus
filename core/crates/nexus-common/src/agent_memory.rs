@@ -50,7 +50,11 @@ const RESERVED_ENV_EXACT: &[&str] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScopeMemoryLimits {
-    #[serde(default, alias = "memory_high", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "memory_high",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub memory_high: Option<String>,
     #[serde(default, alias = "memory_max", skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
@@ -93,7 +97,11 @@ impl AgentMemoryMode {
 pub struct MemoryProfileOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<AgentMemoryMode>,
-    #[serde(default, alias = "memory_high", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "memory_high",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub memory_high: Option<String>,
     #[serde(default, alias = "memory_max", skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
@@ -166,10 +174,7 @@ impl Default for GlobalMemorySettings {
 
 pub fn default_harness_memory_overrides() -> BTreeMap<String, MemoryProfileOverride> {
     let mut env = BTreeMap::new();
-    env.insert(
-        "GOMEMLIMIT".to_string(),
-        DEFAULT_AGY_GOMEMLIMIT.to_string(),
-    );
+    env.insert("GOMEMLIMIT".to_string(), DEFAULT_AGY_GOMEMLIMIT.to_string());
     env.insert("GOGC".to_string(), DEFAULT_AGY_GOGC.to_string());
 
     let mut harnesses = BTreeMap::new();
@@ -280,7 +285,11 @@ impl AgentMemorySettingsUpdate {
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveAgentMemoryLimits {
     pub mode: AgentMemoryMode,
-    #[serde(default, alias = "memory_high", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "memory_high",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub memory_high: Option<String>,
     #[serde(default, alias = "memory_max", skip_serializing_if = "Option::is_none")]
     pub memory_max: Option<String>,
@@ -445,18 +454,22 @@ impl AgentMemorySettings {
     ) -> Option<(String, String)> {
         let candidate = if let Some(val) = agent_ov.and_then(|a| a.agy_go_mem_limit.as_deref()) {
             Some(val)
-        } else if let Some(val) = agent_ov.and_then(|a| a.env.get("GOMEMLIMIT").map(String::as_str)) {
+        } else if let Some(val) = agent_ov.and_then(|a| a.env.get("GOMEMLIMIT").map(String::as_str))
+        {
             Some(val)
         } else if let Some(val) = agy_harness.and_then(|h| h.agy_go_mem_limit.as_deref()) {
             Some(val)
         } else {
-            let harness_env_limit = agy_harness
-                .and_then(|h| h.env.get("GOMEMLIMIT").map(String::as_str));
+            let harness_env_limit =
+                agy_harness.and_then(|h| h.env.get("GOMEMLIMIT").map(String::as_str));
             if let Some(val) = harness_env_limit {
                 if val != DEFAULT_AGY_GOMEMLIMIT || self.global.agy_go_mem_limit.is_none() {
                     Some(val)
                 } else {
-                    self.global.agy_go_mem_limit.as_deref().or(harness_env_limit)
+                    self.global
+                        .agy_go_mem_limit
+                        .as_deref()
+                        .or(harness_env_limit)
                 }
             } else {
                 self.global.agy_go_mem_limit.as_deref()
@@ -515,9 +528,7 @@ impl AgentMemorySettings {
                 .or_else(|| self.global.memory_high.clone()),
             memory_max.as_deref(),
         );
-        let tasks_max = agent_ov
-            .and_then(|a| a.tasks_max)
-            .or(self.global.tasks_max);
+        let tasks_max = agent_ov.and_then(|a| a.tasks_max).or(self.global.tasks_max);
         let agy_go_mem_limit = agent_ov
             .and_then(|a| a.agy_go_mem_limit.clone())
             .or_else(|| agent_ov.and_then(|a| a.env.get("GOMEMLIMIT").cloned()))
@@ -610,7 +621,8 @@ impl AgentMemorySettings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let global_high = validate_opt_limit(self.global.memory_high.as_deref(), "global.memoryHigh")?;
+        let global_high =
+            validate_opt_limit(self.global.memory_high.as_deref(), "global.memoryHigh")?;
         let global_max = validate_opt_limit(self.global.memory_max.as_deref(), "global.memoryMax")?;
         if let (Some(Some(high)), Some(Some(max))) = (global_high, global_max) {
             if high > max {
@@ -731,7 +743,9 @@ pub fn parse_systemd_memory_bytes(raw: &str) -> Result<Option<u64>, String> {
     };
 
     if num_str.is_empty() {
-        return Err(format!("invalid memory limit {raw:?}: missing numeric value"));
+        return Err(format!(
+            "invalid memory limit {raw:?}: missing numeric value"
+        ));
     }
 
     let (whole_str, frac_str) = match num_str.split_once('.') {
@@ -784,8 +798,8 @@ pub fn parse_systemd_memory_bytes(raw: &str) -> Result<Option<u64>, String> {
     if bytes_u128 == 0 {
         return Err(format!("memory limit {raw:?} must be greater than zero"));
     }
-    let bytes = u64::try_from(bytes_u128)
-        .map_err(|_| format!("memory limit {raw:?} exceeds u64::MAX"))?;
+    let bytes =
+        u64::try_from(bytes_u128).map_err(|_| format!("memory limit {raw:?} exceeds u64::MAX"))?;
     if bytes < MIN_FINITE_MEMORY_BYTES {
         return Err(format!(
             "memory limit {raw:?} ({bytes} bytes) is below minimum {MIN_FINITE_MEMORY_BYTES} bytes (16 MiB)"
@@ -862,9 +876,7 @@ pub fn parse_go_mem_limit_bytes(raw: &str) -> Result<i64, String> {
         )
     })?;
     if count == 0 {
-        return Err(format!(
-            "Go GOMEMLIMIT {raw:?} must be greater than zero"
-        ));
+        return Err(format!("Go GOMEMLIMIT {raw:?} must be greater than zero"));
     }
 
     count.checked_mul(multiplier).ok_or_else(|| {
@@ -970,9 +982,7 @@ pub fn validate_agent_id(agent_id: &str) -> Result<(), String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        return Err(format!(
-            "agent id {agent_id:?} must match ^[a-zA-Z0-9_-]+$"
-        ));
+        return Err(format!("agent id {agent_id:?} must match ^[a-zA-Z0-9_-]+$"));
     }
     Ok(())
 }
@@ -1020,8 +1030,7 @@ fn validate_profile_override(
         validate_tasks_max(tasks_max).map_err(|err| format!("{scope}.tasksMax: {err}"))?;
     }
     if let Some(limit) = ov.agy_go_mem_limit.as_deref() {
-        validate_agy_go_mem_limit(limit)
-            .map_err(|err| format!("{scope}.agyGoMemLimit: {err}"))?;
+        validate_agy_go_mem_limit(limit).map_err(|err| format!("{scope}.agyGoMemLimit: {err}"))?;
         if let Some(env_limit) = ov.env.get("GOMEMLIMIT").map(String::as_str) {
             if env_limit != limit {
                 return Err(format!(
@@ -1037,8 +1046,7 @@ fn validate_profile_override(
         ));
     }
     for (key, value) in &ov.env {
-        validate_launch_env_entry(key, value)
-            .map_err(|err| format!("{scope}.env: {err}"))?;
+        validate_launch_env_entry(key, value).map_err(|err| format!("{scope}.env: {err}"))?;
     }
     Ok(())
 }
@@ -1047,7 +1055,9 @@ pub fn agent_memory_settings_path(nexus_home: &Path) -> PathBuf {
     nexus_home.join(AGENT_MEMORY_SETTINGS_FILE)
 }
 
-pub fn read_agent_memory_settings(nexus_home: &Path) -> Result<Option<AgentMemorySettings>, String> {
+pub fn read_agent_memory_settings(
+    nexus_home: &Path,
+) -> Result<Option<AgentMemorySettings>, String> {
     let path = agent_memory_settings_path(nexus_home);
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(meta) => meta,
@@ -1060,8 +1070,8 @@ pub fn read_agent_memory_settings(nexus_home: &Path) -> Result<Option<AgentMemor
             path.display()
         ));
     }
-    let mut file = std::fs::File::open(&path)
-        .map_err(|error| format!("open {}: {error}", path.display()))?;
+    let mut file =
+        std::fs::File::open(&path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let opened_meta = file
         .metadata()
         .map_err(|error| format!("fstat {}: {error}", path.display()))?;
@@ -1074,8 +1084,8 @@ pub fn read_agent_memory_settings(nexus_home: &Path) -> Result<Option<AgentMemor
     let mut raw = String::new();
     file.read_to_string(&mut raw)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
-    let settings: AgentMemorySettings = serde_json::from_str(&raw)
-        .map_err(|error| format!("parse {}: {error}", path.display()))?;
+    let settings: AgentMemorySettings =
+        serde_json::from_str(&raw).map_err(|error| format!("parse {}: {error}", path.display()))?;
     settings
         .validate()
         .map_err(|error| format!("validate {}: {error}", path.display()))?;

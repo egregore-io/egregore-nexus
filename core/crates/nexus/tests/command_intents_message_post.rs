@@ -1242,7 +1242,10 @@ async fn thread_delete_command_worker_enforces_expected_thread_id_atomically() {
             .thread_id,
         replacement_id
     );
-    assert_eq!(threads.members(&replacement_id).await.unwrap(), vec!["Alpha"]);
+    assert_eq!(
+        threads.members(&replacement_id).await.unwrap(),
+        vec!["Alpha"]
+    );
 
     // 2) Matching expectedThreadId succeeds and deletes thread + members.
     CommandIntents::new(&state.store)

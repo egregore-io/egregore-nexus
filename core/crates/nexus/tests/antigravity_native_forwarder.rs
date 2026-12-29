@@ -937,27 +937,38 @@ async fn agy_stop_fully_idle_false_completes_parent_turn_as_verified_main_idle_w
         "matched Stop(fullyIdle=false) proves main-turn idle independently of background children"
     );
     assert_eq!(
-        registry.snapshot_for_runtime("rt-t937-main", &[]).iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(),
+        registry
+            .snapshot_for_runtime("rt-t937-main", &[])
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
         vec!["subagent-conv-child-t937"],
         "main-turn completion must not remove or stop the background child",
     );
 
     let missing_flag = AntigravityTurnCompletion::new(Some("conv-missing-flag".into()), None);
-    let start_missing = parse_hook_record(&json!({
-        "event": "PreInvocation", "payload": {
-            "hookEventName": "PreInvocation", "conversationId": "conv-missing-flag",
-            "invocationNum": 0, "lastUserInput": "missing flag turn"
-        }
-    }), 1);
-    let stop_missing = parse_hook_record(&json!({
-        "event": "Stop", "payload": {
-            "hookEventName": "Stop", "conversationId": "conv-missing-flag",
-            "lastUserInput": "missing flag turn"
-        }
-    }), 2);
+    let start_missing = parse_hook_record(
+        &json!({
+            "event": "PreInvocation", "payload": {
+                "hookEventName": "PreInvocation", "conversationId": "conv-missing-flag",
+                "invocationNum": 0, "lastUserInput": "missing flag turn"
+            }
+        }),
+        1,
+    );
+    let stop_missing = parse_hook_record(
+        &json!({
+            "event": "Stop", "payload": {
+                "hookEventName": "Stop", "conversationId": "conv-missing-flag",
+                "lastUserInput": "missing flag turn"
+            }
+        }),
+        2,
+    );
     missing_flag.observe_hooks(&[start_missing, stop_missing], Some(2), true);
     assert_eq!(
-        missing_flag.observe_turn().state, TurnState::Unknown,
+        missing_flag.observe_turn().state,
+        TurnState::Unknown,
         "a matched-looking Stop without its fullyIdle boolean remains unproven",
     );
 
@@ -1631,8 +1642,7 @@ async fn agy_transcript_rotation_rejects_copied_old_coarse_same_second_and_repla
 }
 
 #[tokio::test]
-async fn agy_exact_prompt_rejects_quoted_nexus_with_edited_body_and_preserves_whitespace()
-{
+async fn agy_exact_prompt_rejects_quoted_nexus_with_edited_body_and_preserves_whitespace() {
     let completion = Arc::new(AntigravityTurnCompletion::new(Some("conv-r2".into()), None));
 
     let f1 = Arc::new(AtomicBool::new(false));
@@ -1667,7 +1677,6 @@ async fn agy_exact_prompt_rejects_quoted_nexus_with_edited_body_and_preserves_wh
 
 #[tokio::test]
 async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
-    use std::io::Write as _;
     use nexus_contracts::ids::SessionId;
     use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
     use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
@@ -1675,6 +1684,7 @@ async fn agy_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append(
         AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
     };
     use nexus_store::Store;
+    use std::io::Write as _;
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -2617,7 +2627,10 @@ async fn umi_fu1_unindexed_agy_transcript_responses_carry_incarnation_scoped_mon
     assert_eq!(t_inc, m1_inc);
     assert_eq!(t_seq, m1_seq);
     assert_eq!(m1_inc, m2_inc);
-    assert!(m2_seq > m1_seq, "subsequent unindexed passes must advance seq");
+    assert!(
+        m2_seq > m1_seq,
+        "subsequent unindexed passes must advance seq"
+    );
     assert_eq!(text_ids[2], "agy_msg:bg:s9");
 }
 
@@ -2922,10 +2935,16 @@ async fn root_session_start_rotates_conversation_transcript_and_completion() {
 
     // Each file is read with a per-poll budget. A rotation must not turn the
     // old root backlog into one unbounded read/accumulate/emit pass.
-    let old_page_events = sink.0.lock().unwrap().iter().filter(|event| {
-        matches!(event, WsEvent::AgentUpdate { data, .. }
+    let old_page_events = sink
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(event, WsEvent::AgentUpdate { data, .. }
             if data["text"].as_str().is_some_and(|text| text.starts_with("previous-root chunk ")))
-    }).count();
+        })
+        .count();
     assert!(
         old_page_events <= limit,
         "rotation emitted {old_page_events} old-root records in one poll; budget is {limit}"
@@ -2936,7 +2955,10 @@ async fn root_session_start_rotates_conversation_transcript_and_completion() {
         .await
         .unwrap()
         .unwrap();
-    assert!(stored1.active_turn_id.is_some(), "fixture must start an old turn");
+    assert!(
+        stored1.active_turn_id.is_some(),
+        "fixture must start an old turn"
+    );
     assert_eq!(
         draining.active_turn_id, stored1.active_turn_id,
         "old Stop must not close the turn while its durable reply still has unread pages"
@@ -2977,16 +2999,32 @@ async fn root_session_start_rotates_conversation_transcript_and_completion() {
         "T-1269: assistant text from rotated root conversation's transcript must be forwarded"
     );
     let events = sink.0.lock().unwrap();
-    let saw_text = |text| events.iter().any(|event| {
+    let saw_text = |text| {
+        events.iter().any(|event| {
         matches!(event, WsEvent::AgentUpdate { data, .. } if data["text"].as_str() == Some(text))
-    });
-    assert!(saw_text("Hello from Kernel's new account"), "new root text must be emitted");
-    assert!(saw_text("previous-root chunk 1"), "the bounded drain forwarded its first page");
-    assert!(saw_text(old_tail), "rotation dropped the old tail after one bounded page");
-    let captured =
-        capture_response_source_in_brain_root(&paths.hook_log_path, 0, None, None, Some(&brain_root))
-            .unwrap()
-            .expect("model response source must resolve after root rotation");
+    })
+    };
+    assert!(
+        saw_text("Hello from Kernel's new account"),
+        "new root text must be emitted"
+    );
+    assert!(
+        saw_text("previous-root chunk 1"),
+        "the bounded drain forwarded its first page"
+    );
+    assert!(
+        saw_text(old_tail),
+        "rotation dropped the old tail after one bounded page"
+    );
+    let captured = capture_response_source_in_brain_root(
+        &paths.hook_log_path,
+        0,
+        None,
+        None,
+        Some(&brain_root),
+    )
+    .unwrap()
+    .expect("model response source must resolve after root rotation");
     assert_eq!(
         captured.root(),
         second_conv,
@@ -3165,7 +3203,9 @@ async fn verified_root_pre_invocation_rotates_past_missed_session_start_and_sett
     use nexus_contracts::SessionId;
     use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
     use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
-    use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
     use nexus_store::Store;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3262,10 +3302,8 @@ async fn verified_root_pre_invocation_rotates_past_missed_session_start_and_sett
 
     // Register a pending operator prompt receipt ("you there?") before the new root's PreInvocation.
     let accepted_flag = Arc::new(AtomicBool::new(false));
-    let receipt = completion.register_accepted_input(
-        "you there?",
-        Arc::new(FlagObserver(accepted_flag.clone())),
-    );
+    let receipt = completion
+        .register_accepted_input("you there?", Arc::new(FlagObserver(accepted_flag.clone())));
 
     // Now conv2 (whose SessionStart was already passed) emits verified root PreInvocation + Stop
     // and writes its reply to conv2's transcript.
@@ -3385,7 +3423,9 @@ async fn retired_root_late_stop_in_same_batch_and_next_poll_never_rotates_back()
     use nexus_contracts::SessionId;
     use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
     use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
-    use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
     use nexus_store::Store;
     use std::io::Write;
     use std::sync::Mutex;
@@ -3496,10 +3536,8 @@ async fn retired_root_late_stop_in_same_batch_and_next_poll_never_rotates_back()
 
     // Register a pending operator prompt receipt for root B.
     let accepted_b = Arc::new(AtomicBool::new(false));
-    let receipt_b = completion.register_accepted_input(
-        "hello on B",
-        Arc::new(FlagObserver(accepted_b.clone())),
-    );
+    let receipt_b = completion
+        .register_accepted_input("hello on B", Arc::new(FlagObserver(accepted_b.clone())));
     let ts_b = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
 
     // Poll 1 (same-batch late Stop from old root A AFTER new root B's recovery PreInvocation):

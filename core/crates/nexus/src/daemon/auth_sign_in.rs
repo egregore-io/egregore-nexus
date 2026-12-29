@@ -123,7 +123,11 @@ pub fn default_sign_in_command(harness: &str) -> &'static str {
 /// Build the stable dedupe key used by Lens Needs-you (`T-1638`, aligned with T-1736) so all
 /// sessions sharing `(harness, account_id)` map to a single account card
 /// `sign-in:<harness>:<account_id>` instead of spamming duplicates.
-pub fn sign_in_dedupe_key(harness: &str, account_ref: Option<&str>, session_id: &SessionId) -> String {
+pub fn sign_in_dedupe_key(
+    harness: &str,
+    account_ref: Option<&str>,
+    session_id: &SessionId,
+) -> String {
     let h = canonical_sign_in_harness(harness);
     let scope = account_ref
         .map(str::trim)
@@ -194,7 +198,8 @@ pub fn extract_device_code(text: &str) -> Option<String> {
         if let Some((left, right)) = cleaned.split_once('-') {
             let valid_part = |p: &str| {
                 (4..=5).contains(&p.len())
-                    && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                    && p.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
             };
             if valid_part(left) && valid_part(right) && !left.chars().all(|c| c.is_ascii_digit()) {
                 return Some(cleaned.to_string());
@@ -268,9 +273,7 @@ pub fn detect_blocking_pty_sign_in_screen(
         "log in to continue",
     ];
 
-    let has_menu_cue = INTERACTIVE_MENU_CUES
-        .iter()
-        .any(|cue| lower.contains(cue));
+    let has_menu_cue = INTERACTIVE_MENU_CUES.iter().any(|cue| lower.contains(cue));
     let has_dialog_cue = URL_OR_CODE_DIALOG_CUES
         .iter()
         .any(|cue| lower.contains(cue));
@@ -482,11 +485,12 @@ pub fn build_account_attention_request_args(
     let mut detail_parts = Vec::new();
     if affected_agents.len() > 1 {
         detail_parts.push(format!("Agents: {}", affected_agents.join(", ")));
-    } else if let Some(name) = affected_agents
-        .first()
-        .map(String::as_str)
-        .or_else(|| req.agent_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
-    {
+    } else if let Some(name) = affected_agents.first().map(String::as_str).or_else(|| {
+        req.agent_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
         detail_parts.push(format!("Agent: {name}"));
     }
     if let Some(label) = clean_label {
@@ -900,7 +904,12 @@ async fn report_sign_in_required_with_account_label(
                 .find_by_id(aid)
                 .await
             {
-                if let Some(name) = agent.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(name) = agent
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     req.agent_name = Some(name.to_string());
                 }
             }
@@ -920,7 +929,8 @@ async fn report_sign_in_required_with_account_label(
         ));
     }
     if nexus_agent::adapter::provider_limit::classify_clear_auth_reason(&req.reason).is_none() {
-        req.reason = format_sign_in_reason(req.agent_name.as_deref(), &req.harness, display_account);
+        req.reason =
+            format_sign_in_reason(req.agent_name.as_deref(), &req.harness, display_account);
     }
 
     // Always requeue the interrupted user prompt (even if sign-in card is already open for this
@@ -1031,7 +1041,11 @@ async fn report_sign_in_required_with_account_label(
 /// Clear an active sign-in requirement for `session_id` (for example after authenticated traffic
 /// resumes or the sign-in screen clears), transitioning `needs_setup -> online` and resolving the
 /// Needs-you item idempotently.
-pub async fn clear_sign_in_if_active(state: &AppState, session_id: &SessionId, resolution: &str) -> bool {
+pub async fn clear_sign_in_if_active(
+    state: &AppState,
+    session_id: &SessionId,
+    resolution: &str,
+) -> bool {
     // T-1915 v2 C4: When sign-in resolves for an account, clear ALL waiting sessions that share
     // the same account dedupe_key so every waiting agent resumes automatically.
     let cleared_entries: Vec<(SessionId, SignInRequirement)> = {
@@ -1098,7 +1112,7 @@ pub async fn clear_sign_in_if_active(state: &AppState, session_id: &SessionId, r
             "harness sign-in requirement resolved"
         );
 
-            let _ = state
+        let _ = state
             .ws
             .emit(WsEvent::AgentUpdate {
                 session_id: sid.clone(),
@@ -1380,7 +1394,8 @@ pub async fn report_sign_in_for_account(
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 });
-            if agent_has_waiting_work(&state.store, &binding.agent_id, agent_name.as_deref()).await {
+            if agent_has_waiting_work(&state.store, &binding.agent_id, agent_name.as_deref()).await
+            {
                 any_waiting = true;
                 if let Some(name) = agent_name {
                     blocked_agents.push(name);

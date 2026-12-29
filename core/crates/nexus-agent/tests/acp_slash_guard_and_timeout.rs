@@ -313,7 +313,10 @@ async fn acp_engine_guards_bare_and_unadvertised_slash_while_preserving_known_co
         let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
             panic!("expected Submitted for /unknownword, got {outcome:?}");
         };
-        assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+        assert_eq!(
+            receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        );
         let (terminal, echoed) = tokio::time::timeout(Duration::from_secs(5), done_rx)
             .await
             .expect("turn settled")
@@ -332,7 +335,10 @@ async fn acp_engine_guards_bare_and_unadvertised_slash_while_preserving_known_co
         let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
             panic!("expected Submitted for /compact, got {outcome:?}");
         };
-        assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+        assert_eq!(
+            receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        );
         let (terminal, echoed) = tokio::time::timeout(Duration::from_secs(5), done_rx)
             .await
             .expect("turn settled")
@@ -352,7 +358,10 @@ async fn acp_engine_guards_bare_and_unadvertised_slash_while_preserving_known_co
         let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
             panic!("expected Submitted for path text, got {outcome:?}");
         };
-        assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+        assert_eq!(
+            receipt.wait().await,
+            PromptTransportReceipt::AcceptedWritten
+        );
         let (terminal, echoed) = tokio::time::timeout(Duration::from_secs(5), done_rx)
             .await
             .expect("turn settled")
@@ -410,7 +419,10 @@ async fn wedged_acp_turn_with_non_model_updates_times_out_cancels_and_recovers_q
     let PromptAcceptanceOutcome::Submitted(receipt1) = outcome1 else {
         panic!("expected Turn 1 Submitted, got {outcome1:?}");
     };
-    assert_eq!(receipt1.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt1.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     // While Turn 1 is wedged, Turn 2 hits BusyDeferred (simulating queued follow-up).
     let (fence_busy, _) = TestFence::new();
@@ -472,7 +484,10 @@ async fn wedged_acp_turn_with_non_model_updates_times_out_cancels_and_recovers_q
     let PromptAcceptanceOutcome::Submitted(receipt2) = outcome2 else {
         panic!("expected Turn 2 Submitted after recovery, got {outcome2:?}");
     };
-    assert_eq!(receipt2.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt2.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
     let (terminal2, _) = tokio::time::timeout(Duration::from_secs(5), done2_rx)
         .await
         .expect("Turn 2 must complete after Turn 1 timeout recovery")
@@ -522,7 +537,10 @@ async fn steer_drain_timeout_after_primary_prompt_resolves_does_not_panic_in_sub
     let PromptAcceptanceOutcome::Submitted(receipt1) = outcome1 else {
         panic!("expected Turn 1 Submitted, got {outcome1:?}");
     };
-    assert_eq!(receipt1.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt1.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     // Wait until active_turn_steers is armed, then send a concurrent steer_via_prompt (prompt #2)
     // that never resolves.
@@ -602,7 +620,10 @@ async fn steer_drain_timeout_after_primary_prompt_resolves_does_not_panic_in_sub
     let PromptAcceptanceOutcome::Submitted(receipt2) = outcome2 else {
         panic!("expected Turn 2 Submitted, got {outcome2:?}");
     };
-    assert_eq!(receipt2.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt2.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
     let (terminal2, _) = tokio::time::timeout(Duration::from_secs(5), done2_rx)
         .await
         .expect("Turn 2 must complete after steer-drain timeout recovery")
@@ -680,7 +701,10 @@ async fn steer_drain_timeout_after_primary_prompt_resolves_does_not_panic_in_inj
         .expect("inject_turn must finish within timeout")
         .expect("inject_turn task must NOT panic with async fn resumed after completion");
     assert!(
-        matches!(inject_res, Err(AdapterInjectError::CompletionTimeout { .. })),
+        matches!(
+            inject_res,
+            Err(AdapterInjectError::CompletionTimeout { .. })
+        ),
         "expected CompletionTimeout after steer-drain timeout, got {inject_res:?}"
     );
     assert!(
@@ -745,15 +769,15 @@ async fn cancelling_pending_tool_turn_does_not_leak_into_subsequent_silent_non_r
         "turn with pending tool call must stay alive past inactivity timeout"
     );
 
-    engine
-        .cancel_active_turn()
-        .await
-        .expect("cancel turn A");
+    engine.cancel_active_turn().await.expect("cancel turn A");
     let res_a = tokio::time::timeout(Duration::from_secs(2), turn_a)
         .await
         .expect("turn A must settle on cancel")
         .expect("turn A task join");
-    assert!(res_a.is_ok(), "cancelled turn A should settle cleanly: {res_a:?}");
+    assert!(
+        res_a.is_ok(),
+        "cancelled turn A should settle cleanly: {res_a:?}"
+    );
 
     // Turn B is silent on the same connection while the fake subprocess emits repeated
     // ToolCallUpdate(InProgress) for Turn A's ID (`tc_fake_1`) every 50 ms for 1 s.
@@ -768,7 +792,10 @@ async fn cancelling_pending_tool_turn_does_not_leak_into_subsequent_silent_non_r
     let PromptAcceptanceOutcome::Submitted(receipt_b) = outcome_b else {
         panic!("expected Turn B Submitted, got {outcome_b:?}");
     };
-    assert_eq!(receipt_b.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt_b.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
     let (terminal_b, text_b) = tokio::time::timeout(Duration::from_secs(2), done_b_rx)
         .await
         .expect("silent turn B must time out despite repeated late ToolCallUpdates for A's ID")
@@ -809,7 +836,10 @@ async fn cancelling_pending_tool_turn_does_not_leak_into_subsequent_silent_non_r
     let PromptAcceptanceOutcome::Submitted(receipt_c) = outcome_c else {
         panic!("expected Turn C Submitted, got {outcome_c:?}");
     };
-    assert_eq!(receipt_c.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt_c.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
     let (terminal_c, text_c) = tokio::time::timeout(Duration::from_secs(3), done_c_rx)
         .await
         .expect("turn C with genuinely new tool must settle cleanly")
@@ -866,7 +896,10 @@ async fn observed_submission_tracks_immediate_pending_tool_past_timeout() {
     let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
         panic!("expected Submitted outcome, got {outcome:?}");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     let (terminal, text) = tokio::time::timeout(Duration::from_secs(3), done_rx)
         .await
@@ -944,7 +977,10 @@ async fn actual_child_exit_ends_pending_tool_turn_and_hermes_queue_ack_wait() {
     let PromptAcceptanceOutcome::Submitted(receipt) = outcome else {
         panic!("expected Submitted outcome for Hermes turn, got {outcome:?}");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     let (terminal, _) = tokio::time::timeout(Duration::from_secs(3), done_rx)
         .await

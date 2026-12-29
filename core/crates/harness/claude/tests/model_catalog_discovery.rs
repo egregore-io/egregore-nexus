@@ -1,5 +1,7 @@
 use nexus_contracts::headed_models::QueuedModelSwitchParams;
-use nexus_harness_claude::headed::{build_revive_tail, effort_flag_from_tail, model_flag_from_tail};
+use nexus_harness_claude::headed::{
+    build_revive_tail, effort_flag_from_tail, model_flag_from_tail,
+};
 use nexus_harness_claude::native::model_catalog::{
     command_surface, discover_with_timeout, ClaudeProbeContext, CommandSurface, EffortAvailability,
     ModelCatalog, SlashCommandStep, SOURCE,
@@ -110,12 +112,16 @@ fn parses_initialize_models_effort_availability_and_choice_id_tie_breaking() {
     // choiceId tie-breaking:
     // 1. Exact modelId match
     assert_eq!(
-        catalog.resolve_choice_id("claude-custom-v2", None).as_deref(),
+        catalog
+            .resolve_choice_id("claude-custom-v2", None)
+            .as_deref(),
         Some("claude-custom-v2")
     );
     // 2. Non-"default" resolvedModelId match preferred over "default"
     assert_eq!(
-        catalog.resolve_choice_id("claude-opus-4-6", None).as_deref(),
+        catalog
+            .resolve_choice_id("claude-opus-4-6", None)
+            .as_deref(),
         Some("opus")
     );
     // 3. Explicit confirmed choice preserved when still matching
@@ -169,7 +175,8 @@ fn parses_initialize_models_effort_availability_and_choice_id_tie_breaking() {
 }
 
 #[test]
-fn parse_initialize_stream_ignores_verbose_lines_and_marks_unavailable_effort_levels_at_catalog_level() {
+fn parse_initialize_stream_ignores_verbose_lines_and_marks_unavailable_effort_levels_at_catalog_level(
+) {
     // Leading/trailing verbose, system, non-JSON, and non-matching request_id lines must be ignored.
     let verbose_stream = format!(
         "verbose diagnostic preamble\n{}\n{}\n{}\n{}\n",
@@ -631,7 +638,10 @@ sleep 30
         ("NEXUS_AMBIENT_PROBE_TOKEN", "ambient-token-scrubbed"),
         ("CLAUDE_CODE_EFFORT_LEVEL", "ambient-effort-scrubbed"),
         ("CLAUDE_CODE_SESSION_ID", "ambient-claude-sid-scrubbed"),
-        ("CLAUDE_PROBE_AMBIENT_ACCOUNT_ENV", "ambient-account-preserved"),
+        (
+            "CLAUDE_PROBE_AMBIENT_ACCOUNT_ENV",
+            "ambient-account-preserved",
+        ),
     ]);
     let config_dir = dir.join("claude-config");
     let config_dir_str = config_dir.to_string_lossy().into_owned();
@@ -652,7 +662,10 @@ sleep 30
             ("NEXUS_CLIENT_KEY".into(), "ck_live_must_not_leak".into()),
             ("NEXUS_TOKEN".into(), "tok_live_must_not_leak".into()),
             ("nexus_lower_identity".into(), "lower_must_not_leak".into()),
-            ("CLAUDE_CODE_EFFORT_LEVEL".into(), "should_be_stripped".into()),
+            (
+                "CLAUDE_CODE_EFFORT_LEVEL".into(),
+                "should_be_stripped".into(),
+            ),
             ("CLAUDE_CODE_SESSION_ID".into(), "sid_must_not_leak".into()),
             ("CLAUDE_CONFIG_DIR".into(), config_dir_str.clone()),
             ("ANTHROPIC_API_KEY".into(), "sk-ant-probe-preserved".into()),
@@ -878,9 +891,10 @@ sleep 30
             fake_abort.to_string_lossy().into_owned(),
         )],
     };
-    let handle = tokio::spawn(async move {
-        discover_with_timeout(&abort_ctx, Duration::from_secs(10)).await
-    });
+    let handle =
+        tokio::spawn(
+            async move { discover_with_timeout(&abort_ctx, Duration::from_secs(10)).await },
+        );
     for _ in 0..40 {
         if abort_pid_file.exists() {
             break;

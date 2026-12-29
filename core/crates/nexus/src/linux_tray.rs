@@ -313,7 +313,9 @@ fn filter_menu_items(items: Vec<TrayMenuItem>, include_quit: bool) -> Vec<TrayMe
                     | TrayAction::RestartNexus,
                 ..
             } => continue,
-            TrayMenuItem::Label { ref label } if label.starts_with("Quitting when agents finish") => {
+            TrayMenuItem::Label { ref label }
+                if label.starts_with("Quitting when agents finish") =>
+            {
                 continue
             }
             TrayMenuItem::Submenu { label, items: sub } => {
@@ -481,10 +483,8 @@ fn build_dbus_menu(snapshot: &TraySnapshot, include_quit: bool) -> MenuTree {
                     } else {
                         label.as_str()
                     };
-                    let id = allocate_dynamic_menu_id(
-                        &format!("{parent_key}:{key_kind}"),
-                        used_ids,
-                    );
+                    let id =
+                        allocate_dynamic_menu_id(&format!("{parent_key}:{key_kind}"), used_ids);
                     sig_parts.push(format!("{id}:sub:{label}:["));
                     let children = convert_items(
                         sub,
@@ -610,9 +610,7 @@ impl SharedTrayState {
         let changed = self.active_daemon_identity != next_identity;
         if changed {
             if self.deferred_quit.is_some() || self.snapshot.quit_when_done {
-                eprintln!(
-                    "nexus-tray: clearing deferred quit because daemon identity changed"
-                );
+                eprintln!("nexus-tray: clearing deferred quit because daemon identity changed");
             }
             self.cancel_deferred_quit();
             self.active_daemon_identity = next_identity;
@@ -695,9 +693,7 @@ impl SharedTrayState {
         // cannot overwrite newer roster state. If another idle event arrived while this recheck
         // was held, coalesce a fresh recheck at the latest generation instead of leaving Quit stuck.
         if self.roster_generation != roster_generation {
-            if was_dirty
-                && self.snapshot.activity_known
-                && self.snapshot.working_agents.is_empty()
+            if was_dirty && self.snapshot.activity_known && self.snapshot.working_agents.is_empty()
             {
                 if let Some(ref req) = self.deferred_quit {
                     return DeferredRecheckOutcome::Retry(req.clone());
@@ -1277,10 +1273,8 @@ struct InstanceLock {
 }
 
 fn try_acquire_instance_lock(nexus_home: &Path) -> io::Result<Option<InstanceLock>> {
-    let lock_path = runtime_base_dir().join(format!(
-        "nexus-tray-{}.lock",
-        linux_home_hash(nexus_home)
-    ));
+    let lock_path =
+        runtime_base_dir().join(format!("nexus-tray-{}.lock", linux_home_hash(nexus_home)));
     let file = OpenOptions::new()
         .create(true)
         .read(true)
@@ -1511,7 +1505,10 @@ fn show_quit_dialog(dialog_bin: &Path, prompt: &QuitPrompt) -> QuitChoice {
             parse_quit_dialog_output(&stdout, prompt)
         }
         Err(err) => {
-            eprintln!("nexus-tray: quit dialog unavailable ({}): {err}", dialog_bin.display());
+            eprintln!(
+                "nexus-tray: quit dialog unavailable ({}): {err}",
+                dialog_bin.display()
+            );
             QuitChoice::KeepRunning
         }
     }
@@ -1556,7 +1553,10 @@ fn show_restart_dialog(dialog_bin: &Path, prompt: &QuitPrompt) -> RestartChoice 
             parse_restart_dialog_output(&stdout)
         }
         Err(err) => {
-            eprintln!("nexus-tray: restart dialog unavailable ({}): {err}", dialog_bin.display());
+            eprintln!(
+                "nexus-tray: restart dialog unavailable ({}): {err}",
+                dialog_bin.display()
+            );
             RestartChoice::KeepRunning
         }
     }
@@ -1749,7 +1749,10 @@ async fn request_daemon_shutdown(nexus_home: &Path) -> bool {
         Ok(resp) => {
             let ok = resp.error.is_none();
             if !ok {
-                eprintln!("nexus-tray: local.daemon.shutdown refused: {:?}", resp.error);
+                eprintln!(
+                    "nexus-tray: local.daemon.shutdown refused: {:?}",
+                    resp.error
+                );
             }
             ok
         }
@@ -2071,7 +2074,10 @@ async fn query_systemd_unit_path(conn: &Connection, unit: &str) -> Option<OwnedO
     msg.body().deserialize::<OwnedObjectPath>().ok()
 }
 
-async fn query_systemd_active_state(conn: &Connection, unit_path: &OwnedObjectPath) -> Option<String> {
+async fn query_systemd_active_state(
+    conn: &Connection,
+    unit_path: &OwnedObjectPath,
+) -> Option<String> {
     let msg = conn
         .call_method(
             Some(SYSTEMD_BUS_NAME),
@@ -2250,9 +2256,7 @@ async fn refresh_roster(
             }
         }
         guard.roster_generation = guard.roster_generation.wrapping_add(1);
-        if trigger_deferred
-            && should_trigger_deferred_quit(&guard.snapshot, proves_idle)
-        {
+        if trigger_deferred && should_trigger_deferred_quit(&guard.snapshot, proves_idle) {
             if let Some(ref req) = guard.deferred_quit {
                 if effective_identity.as_deref() == Some(req.daemon_identity.as_str()) {
                     deferred_event = Some(req.clone());
@@ -2265,10 +2269,7 @@ async fn refresh_roster(
         notify_dbus_changes(conn, icon_changed, menu_changed, rev).await;
     }
     if let Some(req) = deferred_event {
-        eprintln!(
-            "nexus-tray: queueing deferred quit check (req={})",
-            req.id
-        );
+        eprintln!("nexus-tray: queueing deferred quit check (req={})", req.id);
         let _ = events_tx.send(TrayEvent::ExecuteDeferredStop {
             request_id: req.id,
             daemon_identity: req.daemon_identity,
@@ -2392,7 +2393,11 @@ async fn run_live_subscriber(
             };
             let is_relevant = serde_json::from_slice::<Value>(&frame)
                 .ok()
-                .and_then(|v| v.get("event").and_then(Value::as_str).map(ToString::to_string))
+                .and_then(|v| {
+                    v.get("event")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
                 .is_some_and(|ev| {
                     matches!(
                         ev.as_str(),
@@ -2584,7 +2589,9 @@ async fn run_linux_tray_async(mut config: LinuxTrayConfig) -> ExitCode {
             }
             TrayEvent::RequestRestart => {
                 if restart_in_progress.load(Ordering::Acquire) {
-                    eprintln!("nexus-tray: restart already in progress; ignoring duplicate request");
+                    eprintln!(
+                        "nexus-tray: restart already in progress; ignoring duplicate request"
+                    );
                     continue;
                 }
                 if dialog_open
@@ -2642,7 +2649,9 @@ async fn run_linux_tray_async(mut config: LinuxTrayConfig) -> ExitCode {
                     }
                     let Some(lifecycle_guard) = LifecycleGuard::try_acquire(&restart_flag) else {
                         flag.store(false, Ordering::Release);
-                        eprintln!("nexus-tray: lifecycle operation already in progress; ignoring Restart");
+                        eprintln!(
+                            "nexus-tray: lifecycle operation already in progress; ignoring Restart"
+                        );
                         return;
                     };
                     // Cancel any armed deferred quit before restarting and hold lifecycle_guard
@@ -2772,7 +2781,9 @@ async fn run_linux_tray_async(mut config: LinuxTrayConfig) -> ExitCode {
                     };
                     flag.store(false, Ordering::Release);
                     if restart_flag.load(Ordering::Acquire) {
-                        eprintln!("nexus-tray: ignoring Quit choice because restart is in progress");
+                        eprintln!(
+                            "nexus-tray: ignoring Quit choice because restart is in progress"
+                        );
                         return;
                     }
                     match choice {
@@ -2820,7 +2831,9 @@ async fn run_linux_tray_async(mut config: LinuxTrayConfig) -> ExitCode {
             }
             TrayEvent::RequestQuitNow => {
                 if restart_in_progress.load(Ordering::Acquire) {
-                    eprintln!("nexus-tray: ignoring Quit now while restart recovery is in progress");
+                    eprintln!(
+                        "nexus-tray: ignoring Quit now while restart recovery is in progress"
+                    );
                     continue;
                 }
                 if dialog_open
@@ -3011,8 +3024,11 @@ async fn run_linux_tray_async(mut config: LinuxTrayConfig) -> ExitCode {
                 }
             }
             TrayEvent::ExecuteConfirmedStop => {
-                let Some(lifecycle_guard) = LifecycleGuard::try_acquire(&restart_in_progress) else {
-                    eprintln!("nexus-tray: ignoring confirmed stop while lifecycle op is in progress");
+                let Some(lifecycle_guard) = LifecycleGuard::try_acquire(&restart_in_progress)
+                else {
+                    eprintln!(
+                        "nexus-tray: ignoring confirmed stop while lifecycle op is in progress"
+                    );
                     continue;
                 };
                 let (icon_changed, menu_changed, rev) = {
@@ -3185,7 +3201,12 @@ mod tests {
         collect_labels(&tree.root, &mut labels);
         assert_eq!(
             labels,
-            vec!["Open Lens", "Nexus is not running", "Start Nexus", "Show the logs"]
+            vec![
+                "Open Lens",
+                "Nexus is not running",
+                "Start Nexus",
+                "Show the logs"
+            ]
         );
     }
 
@@ -3346,7 +3367,10 @@ mod tests {
         assert!(q_args.contains(&"--extra-button=Quit when they are done".to_string()));
         assert!(q_args.contains(&"--extra-button=Quit now".to_string()));
 
-        assert_eq!(parse_quit_dialog_output("Quit now\n", &prompt), QuitChoice::QuitNow);
+        assert_eq!(
+            parse_quit_dialog_output("Quit now\n", &prompt),
+            QuitChoice::QuitNow
+        );
         assert_eq!(
             parse_quit_dialog_output("Quit when they are done\n", &prompt),
             QuitChoice::QuitWhenDone
@@ -3355,7 +3379,10 @@ mod tests {
             parse_quit_dialog_output("Keep Nexus running\n", &prompt),
             QuitChoice::KeepRunning
         );
-        assert_eq!(parse_quit_dialog_output("", &prompt), QuitChoice::KeepRunning);
+        assert_eq!(
+            parse_quit_dialog_output("", &prompt),
+            QuitChoice::KeepRunning
+        );
         assert_eq!(
             parse_quit_dialog_output("unexpected output", &prompt),
             QuitChoice::KeepRunning
@@ -3366,7 +3393,10 @@ mod tests {
         assert!(r_args.contains(&"--info".to_string()));
         assert!(r_args.contains(&"--ok-label=Keep Nexus running".to_string()));
         assert!(r_args.contains(&"--extra-button=Restart now".to_string()));
-        assert_eq!(parse_restart_dialog_output("Restart now\n"), RestartChoice::RestartNow);
+        assert_eq!(
+            parse_restart_dialog_output("Restart now\n"),
+            RestartChoice::RestartNow
+        );
         assert_eq!(
             parse_restart_dialog_output("Keep Nexus running\n"),
             RestartChoice::KeepRunning
@@ -3483,7 +3513,10 @@ mod tests {
         let quit_args = build_quit_now_confirm_zenity_args(&idle_quit);
         assert!(quit_args.contains(&"--ok-label=Keep Nexus running".to_string()));
         assert!(quit_args.contains(&"--extra-button=Quit now".to_string()));
-        assert_eq!(parse_quit_dialog_output("", &idle_quit), QuitChoice::KeepRunning);
+        assert_eq!(
+            parse_quit_dialog_output("", &idle_quit),
+            QuitChoice::KeepRunning
+        );
         assert_eq!(
             parse_quit_dialog_output("Keep Nexus running\n", &idle_quit),
             QuitChoice::KeepRunning
@@ -3709,14 +3742,7 @@ mod tests {
 
         // Matching gen + identity + idle + no restart consumes and stops cleanly.
         assert_eq!(
-            st.apply_deferred_recheck(
-                req2.id,
-                "boot-1",
-                6,
-                Some(idle),
-                Some("boot-1"),
-                false
-            ),
+            st.apply_deferred_recheck(req2.id, "boot-1", 6, Some(idle), Some("boot-1"), false),
             DeferredRecheckOutcome::Stop
         );
         assert!(!st.snapshot.quit_when_done);

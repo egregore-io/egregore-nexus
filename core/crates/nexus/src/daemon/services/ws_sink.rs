@@ -241,9 +241,7 @@ impl TurnLaneRegistry {
         if cmsg_id.is_empty() || prod_tid.is_empty() {
             return None;
         }
-        let slot = self
-            .lanes
-            .get(&(session_id.to_string(), String::new()))?;
+        let slot = self.lanes.get(&(session_id.to_string(), String::new()))?;
         // Never cut active turn B if this clientMessageId belongs to an already-sealed turn A.
         if slot
             .sealed
@@ -258,7 +256,10 @@ impl TurnLaneRegistry {
         }
         // Only cut active turn A when cmsg_id was accepted while A was open AND the completion
         // owner minted a distinct producer_turn_id (proving a new turn, not a mid-turn steer).
-        if active.accepted_client_message_ids.iter().any(|c| c == cmsg_id)
+        if active
+            .accepted_client_message_ids
+            .iter()
+            .any(|c| c == cmsg_id)
             && active
                 .producer_turn_id
                 .as_deref()
@@ -441,20 +442,17 @@ impl TurnLaneRegistry {
         let lane_key = (session_id.to_string(), helper_key.to_string());
         let incoming_tid = first_non_empty_str(data, &["turnId", "turn_id"]);
         let incoming_cmsg_id = first_non_empty_str(data, &["clientMessageId", "client_message_id"]);
-        let incoming_prod_tid = first_non_empty_str(
-            data,
-            &["producerTurnId", "runId", "run_id"],
-        )
-        .or_else(|| {
-            if kind == AgentUpdateKind::UserInput && helper_key.is_empty() {
-                incoming_cmsg_id
-                    .as_deref()
-                    .and_then(|cid| self.take_pending_client_turn_key(session_id, cid))
-            } else {
-                None
-            }
-        })
-        .or_else(|| incoming_tid.clone());
+        let incoming_prod_tid = first_non_empty_str(data, &["producerTurnId", "runId", "run_id"])
+            .or_else(|| {
+                if kind == AgentUpdateKind::UserInput && helper_key.is_empty() {
+                    incoming_cmsg_id
+                        .as_deref()
+                        .and_then(|cid| self.take_pending_client_turn_key(session_id, cid))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| incoming_tid.clone());
         let incoming_incomplete = data
             .get("incompleteContinuation")
             .and_then(serde_json::Value::as_bool)
@@ -478,10 +476,7 @@ impl TurnLaneRegistry {
                     });
                     if is_sealed_owner {
                         if let Some(obj) = data.as_object_mut() {
-                            obj.insert(
-                                "turnId".to_string(),
-                                serde_json::Value::String(owner_tid),
-                            );
+                            obj.insert("turnId".to_string(), serde_json::Value::String(owner_tid));
                             obj.insert("lateAfterEnd".to_string(), serde_json::Value::Bool(true));
                             obj.remove("pieceSeq");
                             obj.remove("pieceCount");
@@ -1362,8 +1357,7 @@ impl WsSink {
             }
         }
         let has_bg = self.has_live_background_work(&session_id.0);
-        let effective_target =
-            crate::daemon::idle::effective_presence_for_activity(false, has_bg);
+        let effective_target = crate::daemon::idle::effective_presence_for_activity(false, has_bg);
         if effective_target == nexus_contracts::Presence::Online {
             if let Ok(mut cache) = self.turn_presence_cache.lock() {
                 cache.remove(&session_id.0);
@@ -1426,8 +1420,12 @@ impl WsSink {
                 data: error_data,
             })
             .await;
-            self.confirm_foreground_turn_idle_for_turn(session_id, target_turn_id, Some(end_status))
-                .await;
+            self.confirm_foreground_turn_idle_for_turn(
+                session_id,
+                target_turn_id,
+                Some(end_status),
+            )
+            .await;
         } else {
             // Native TurnEnd already sealed A (or B is now running): emit A-scoped notice without
             // minting/reopening a turn or sealing B.
@@ -1716,7 +1714,12 @@ impl WsSink {
                 let presence_allows_login = runtime
                     .presence
                     .as_deref()
-                    .map(|p| !matches!(p.to_ascii_lowercase().as_str(), "stopped" | "offline" | "stale"))
+                    .map(|p| {
+                        !matches!(
+                            p.to_ascii_lowercase().as_str(),
+                            "stopped" | "offline" | "stale"
+                        )
+                    })
                     .unwrap_or(true);
                 let observed_login =
                     if runtime.active && runtime.stopped_at.is_none() && presence_allows_login {
@@ -2053,8 +2056,8 @@ impl EventSink for WsSink {
         {
             let lane_lock = self.lane_mutex(&session_id.0, child.locator.as_str());
             let _lane_guard = lane_lock.lock().await;
-            let event_created_at = extract_agent_update_created_at_ms(data)
-                .unwrap_or_else(nexus_common::now);
+            let event_created_at =
+                extract_agent_update_created_at_ms(data).unwrap_or_else(nexus_common::now);
             let parent_turn = data
                 .get("parentTurnId")
                 .or_else(|| data.get("parent_turn_id"))
@@ -2222,7 +2225,11 @@ impl EventSink for WsSink {
         // STREAM → STORE: serialize admission, turn identity + `1..=n` piece numbering, recorder
         // observation, volatile stream append, and live fanout per `(sessionId, helperId)` lane
         // BEFORE presence effects. Helper updates never mutate foreground turn activity/presence.
-        let mut pending_presence_sync: Option<(nexus_contracts::SessionId, nexus_contracts::Presence, bool)> = None;
+        let mut pending_presence_sync: Option<(
+            nexus_contracts::SessionId,
+            nexus_contracts::Presence,
+            bool,
+        )> = None;
         if let (
             Some(store),
             WsEvent::AgentUpdate {
@@ -2256,9 +2263,9 @@ impl EventSink for WsSink {
                     let reg = self.turn_registry.lock().expect("turn registry poisoned");
                     let resolved_prod_tid = direct_prod_tid.or_else(|| {
                         if helper_key.is_empty() {
-                            incoming_cmsg_id
-                                .as_deref()
-                                .and_then(|cid| reg.peek_pending_client_turn_key(&session_id.0, cid))
+                            incoming_cmsg_id.as_deref().and_then(|cid| {
+                                reg.peek_pending_client_turn_key(&session_id.0, cid)
+                            })
                         } else {
                             None
                         }
@@ -2311,8 +2318,8 @@ impl EventSink for WsSink {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
             warn_if_missing_producer_id(session_id, *kind, data);
-            let event_created_at = extract_agent_update_created_at_ms(data)
-                .unwrap_or_else(nexus_common::now);
+            let event_created_at =
+                extract_agent_update_created_at_ms(data).unwrap_or_else(nexus_common::now);
             let mut stamped_data = data.clone();
             if matches!(
                 *kind,
@@ -2530,9 +2537,17 @@ impl EventSink for WsSink {
                                     Some("completed" | "failed" | "error" | "done")
                                 );
                                 if completed {
-                                    tracker.record_tool_call_finished(&session_id.0, tool_id, now_ms);
+                                    tracker.record_tool_call_finished(
+                                        &session_id.0,
+                                        tool_id,
+                                        now_ms,
+                                    );
                                 } else {
-                                    tracker.record_tool_call_started(&session_id.0, tool_id, now_ms);
+                                    tracker.record_tool_call_started(
+                                        &session_id.0,
+                                        tool_id,
+                                        now_ms,
+                                    );
                                 }
                                 tracker.record_acp_turn_activity(&session_id.0, now_ms);
                             }
@@ -2547,7 +2562,8 @@ impl EventSink for WsSink {
                             }
                             nexus_contracts::AgentUpdateKind::Compaction
                                 if !is_non_turn_compaction
-                                    && data.get("phase").and_then(|v| v.as_str()) == Some("started") =>
+                                    && data.get("phase").and_then(|v| v.as_str())
+                                        == Some("started") =>
                             {
                                 tracker.record_acp_turn_activity(&session_id.0, now_ms);
                             }
@@ -2560,16 +2576,15 @@ impl EventSink for WsSink {
                 }
                 if let Some(turn_target) = turn_presence_for_agent_update(*kind, data) {
                     let turn_active = matches!(turn_target, nexus_contracts::Presence::Busy);
-                    let prev_turn_active = if let Ok(mut active_map) =
-                        self.foreground_turn_active.lock()
-                    {
-                        if active_map.len() >= 1024 {
-                            active_map.clear();
-                        }
-                        active_map.insert(session_id.0.clone(), turn_active)
-                    } else {
-                        None
-                    };
+                    let prev_turn_active =
+                        if let Ok(mut active_map) = self.foreground_turn_active.lock() {
+                            if active_map.len() >= 1024 {
+                                active_map.clear();
+                            }
+                            active_map.insert(session_id.0.clone(), turn_active)
+                        } else {
+                            None
+                        };
                     let turn_active_changed = prev_turn_active != Some(turn_active);
                     let has_bg = self.has_live_background_work(&session_id.0);
                     let effective_target =
@@ -2619,8 +2634,9 @@ impl EventSink for WsSink {
                 && turn_active_changed
                 && effective_target == nexus_contracts::Presence::Busy
             {
-                if let Ok(Some(session)) =
-                    Sessions::new(store).find_by_session_id(&presence_session).await
+                if let Ok(Some(session)) = Sessions::new(store)
+                    .find_by_session_id(&presence_session)
+                    .await
                 {
                     if session.is_agent() && session.presence.as_deref() == Some("busy") {
                         derived_status_event = Some(WsEvent::AgentStatus {
@@ -2648,7 +2664,9 @@ impl EventSink for WsSink {
             },
         ) = (self.core_events_hub(), &event)
         {
-            let turn_active = self.is_foreground_turn_active(&session_id.0).unwrap_or(false);
+            let turn_active = self
+                .is_foreground_turn_active(&session_id.0)
+                .unwrap_or(false);
             let presence_str = serde_json::to_value(presence)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -2674,7 +2692,9 @@ impl EventSink for WsSink {
                 },
             ) = (self.core_events_hub(), &status_event)
             {
-                let turn_active = self.is_foreground_turn_active(&session_id.0).unwrap_or(false);
+                let turn_active = self
+                    .is_foreground_turn_active(&session_id.0)
+                    .unwrap_or(false);
                 let presence_str = serde_json::to_value(presence)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_string))
@@ -2698,10 +2718,7 @@ impl EventSink for WsSink {
     }
 }
 
-fn is_empty_text_alias(
-    kind: nexus_contracts::AgentUpdateKind,
-    data: &serde_json::Value,
-) -> bool {
+fn is_empty_text_alias(kind: nexus_contracts::AgentUpdateKind, data: &serde_json::Value) -> bool {
     kind == nexus_contracts::AgentUpdateKind::Text
         && data
             .get("text")
@@ -2882,8 +2899,8 @@ async fn stamp_agent_update_step(
             first_non_empty_str(data, &["operationId", "operation_id"]),
         ),
         AgentUpdateKind::DeliveryStatus => {
-            let is_error = data.get("kind").and_then(serde_json::Value::as_str)
-                == Some("turn_error");
+            let is_error =
+                data.get("kind").and_then(serde_json::Value::as_str) == Some("turn_error");
             if !is_error {
                 return;
             }
@@ -3114,10 +3131,16 @@ mod step_stamping_tests {
         assert_eq!(main_steps[0].1, Some(base));
         assert_eq!(main_steps[1].1, Some(base + 1));
         assert_eq!(main_steps[2].1, Some(base + 1));
-        assert_eq!(main_steps[1].2, main_steps[2].2, "streamed chunks share stepId");
+        assert_eq!(
+            main_steps[1].2, main_steps[2].2,
+            "streamed chunks share stepId"
+        );
         assert_eq!(main_steps[3].1, Some(base + 2));
         assert_eq!(main_steps[4].1, Some(base + 2));
-        assert_eq!(main_steps[3].2, main_steps[4].2, "tool start and result/approval share stepId");
+        assert_eq!(
+            main_steps[3].2, main_steps[4].2,
+            "tool start and result/approval share stepId"
+        );
 
         assert_eq!(child_steps.len(), 1);
         assert_eq!(child_steps[0].0, Some(base));
@@ -3183,13 +3206,17 @@ mod step_stamping_tests {
             }
         }
         assert_eq!(seen_numbers.len(), 50);
-        assert!(seen_numbers.iter().all(|n| *n == Some(nexus_store::repos::LIVE_STEP_NUMBER_BASE)));
+        assert!(seen_numbers
+            .iter()
+            .all(|n| *n == Some(nexus_store::repos::LIVE_STEP_NUMBER_BASE)));
         assert_eq!(seen_ids.len(), 1);
     }
 
     #[tokio::test]
-    async fn idless_messages_and_tool_calls_get_distinct_numbers_and_legacy_pact_sorts_strictly_before_live() {
-        let dir = std::env::temp_dir().join(format!("nexus-ws-legacy-base-{}", uuid::Uuid::new_v4()));
+    async fn idless_messages_and_tool_calls_get_distinct_numbers_and_legacy_pact_sorts_strictly_before_live(
+    ) {
+        let dir =
+            std::env::temp_dir().join(format!("nexus-ws-legacy-base-{}", uuid::Uuid::new_v4()));
         let sid_str = "s_legacy_real_path";
         // Real binary pactree recording on disk (never opened or read by nexus.db allocation).
         let rec_dir = dir.join("recordings").join("hooks").join(sid_str);
@@ -3260,8 +3287,15 @@ mod step_stamping_tests {
         assert_eq!(live_numbers, vec![base, base + 1, base + 2, base + 3]);
         combined.extend(live_numbers);
         let unique: std::collections::HashSet<u64> = combined.iter().copied().collect();
-        assert_eq!(unique.len(), combined.len(), "zero duplicate numbers across legacy + live");
-        assert!(combined.windows(2).all(|w| w[0] < w[1]), "every legacy step sorts strictly before every live step");
+        assert_eq!(
+            unique.len(),
+            combined.len(),
+            "zero duplicate numbers across legacy + live"
+        );
+        assert!(
+            combined.windows(2).all(|w| w[0] < w[1]),
+            "every legacy step sorts strictly before every live step"
+        );
     }
 
     #[tokio::test]

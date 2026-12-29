@@ -9,12 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexus::daemon::proxy_control::agy_route::{
-    prepare_agy_proxy_route, restore_agy_proxy_route,
-};
-use nexus::daemon::proxy_control::claude_route::{
-    prepare_claude_proxy_route, restore_proxy_route,
-};
+use nexus::daemon::proxy_control::agy_route::{prepare_agy_proxy_route, restore_agy_proxy_route};
+use nexus::daemon::proxy_control::claude_route::{prepare_claude_proxy_route, restore_proxy_route};
 use nexus::daemon::proxy_control::codex_route::{
     prepare_codex_proxy_route, restore_codex_proxy_route,
 };
@@ -195,7 +191,9 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
         .starts_with(&format!("http://127.0.0.1:{orig_model_port}/")));
 
     // 3. Shut down v1 supervisor and simulate a package upgrade (changed source_digest).
-    legacy_supervisor.shutdown_with_budget(Duration::from_secs(5)).await;
+    legacy_supervisor
+        .shutdown_with_budget(Duration::from_secs(5))
+        .await;
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let marker_file = pkg_copy.join("src").join("upgrade-marker-t1751.mjs");
@@ -214,18 +212,15 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
         .provisioned()
         .expect("current supervisor provisioned");
     assert_eq!(
-        current_prov.grant_id,
-        orig_grant,
+        current_prov.grant_id, orig_grant,
         "in-place upgrade must preserve grant_id"
     );
     assert_eq!(
-        current_prov.model_port,
-        orig_model_port,
+        current_prov.model_port, orig_model_port,
         "in-place upgrade must preserve model_port so live headed agents never hit a dead port"
     );
     assert_eq!(
-        current_prov.control_port,
-        orig_control_port,
+        current_prov.control_port, orig_control_port,
         "in-place upgrade must preserve control_port"
     );
     let (ready_port_v2, _) = wait_for_ready_proxy(&state).await;
@@ -278,7 +273,9 @@ async fn managed_proxy_in_place_upgrade_preserves_port_grant_and_live_routes() {
         "expected proxy_route_unknown on unknown token, got: {raw_resp}"
     );
 
-    current_supervisor.shutdown_with_budget(Duration::from_secs(5)).await;
+    current_supervisor
+        .shutdown_with_budget(Duration::from_secs(5))
+        .await;
     clear_proxy_env();
     match prev_nexus_home {
         Some(v) => std::env::set_var("NEXUS_HOME", v),

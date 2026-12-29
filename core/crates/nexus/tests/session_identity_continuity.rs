@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use nexus::daemon::app::AppState;
 use nexus::daemon::handle_binding::HandleBindingDenied;
 use nexus::daemon::process_identity::{ProcessIdentityAuditor, VerifiedSenderKind};
+use nexus::daemon::session_key_proof::sign_from_key_file;
 use nexus::daemon::session_mint::{
     decide_owner_storage_mode, verify_agent_chain, verify_caller_ticket,
     verify_caller_ticket_with_pending, verify_identity_key_attestation,
     verify_identity_key_handover, IdentityKeyHandover, MintTicketStatus, OwnerKeyState,
     OwnerStorageDecision, SessionMintService, SigningKeyStorage,
 };
-use nexus::daemon::session_key_proof::sign_from_key_file;
 use nexus::operator_provenance::{PeerCredentialsSummary, PeerProvenance};
 use nexus_common::secret_store::{KeyringLockState, SecretBackend, SecretStoreError};
 use nexus_common::Config;
@@ -80,10 +80,10 @@ impl SecretBackend for MockSecretBackend {
             MockMode::Unavailable => Err(SecretStoreError::Unavailable("no dbus".into())),
             MockMode::Locked => panic!("must never call set on a locked keyring"),
             MockMode::Normal | MockMode::CorruptReadBack => {
-                self.data
-                    .lock()
-                    .unwrap()
-                    .insert((service.to_string(), account.to_string()), secret.to_string());
+                self.data.lock().unwrap().insert(
+                    (service.to_string(), account.to_string()),
+                    secret.to_string(),
+                );
                 Ok(())
             }
         }
@@ -153,52 +153,94 @@ async fn launch_resume_ticket_rotation_and_takeover_chain() {
 
     // 1. Launch mints initial signed session with ck_launch.
     state
-        .ensure_signed_session_mint("s_one", "a_worker", "claude", "ck_launch", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_one",
+            "a_worker",
+            "claude",
+            "ck_launch",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     assert!(matches!(
-        verify_caller_ticket(&store, "s_one", "ck_launch").await.unwrap(),
+        verify_caller_ticket(&store, "s_one", "ck_launch")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
 
     // 2. Resume keeping the same session_id with a new client_key rotates the ticket and retires the old one.
     state
-        .ensure_signed_session_mint("s_one", "a_worker", "claude", "ck_resumed", Some(MintReason::Resume))
+        .ensure_signed_session_mint(
+            "s_one",
+            "a_worker",
+            "claude",
+            "ck_resumed",
+            Some(MintReason::Resume),
+        )
         .await
         .unwrap();
     assert!(matches!(
-        verify_caller_ticket(&store, "s_one", "ck_resumed").await.unwrap(),
+        verify_caller_ticket(&store, "s_one", "ck_resumed")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
     assert!(matches!(
-        verify_caller_ticket(&store, "s_one", "ck_launch").await.unwrap(),
+        verify_caller_ticket(&store, "s_one", "ck_launch")
+            .await
+            .unwrap(),
         MintTicketStatus::Retired { .. }
     ));
     assert!(matches!(
-        verify_caller_ticket(&store, "s_one", "ck_bogus").await.unwrap(),
+        verify_caller_ticket(&store, "s_one", "ck_bogus")
+            .await
+            .unwrap(),
         MintTicketStatus::TicketMismatch { .. }
     ));
 
     // 3. Re-calling with the active ticket is idempotent (no duplicate rotation).
     state
-        .ensure_signed_session_mint("s_one", "a_worker", "claude", "ck_resumed", Some(MintReason::Resume))
+        .ensure_signed_session_mint(
+            "s_one",
+            "a_worker",
+            "claude",
+            "ck_resumed",
+            Some(MintReason::Resume),
+        )
         .await
         .unwrap();
     assert_eq!(
-        SessionMints::new(&store).list_ticket_rotations("s_one").await.unwrap().len(),
+        SessionMints::new(&store)
+            .list_ticket_rotations("s_one")
+            .await
+            .unwrap()
+            .len(),
         1
     );
 
     // 4. Takeover on a new session_id advances head cleanly.
     state
-        .ensure_signed_session_mint("s_two", "a_worker", "claude", "ck_takeover", Some(MintReason::Takeover))
+        .ensure_signed_session_mint(
+            "s_two",
+            "a_worker",
+            "claude",
+            "ck_takeover",
+            Some(MintReason::Takeover),
+        )
         .await
         .unwrap();
     assert!(matches!(
-        verify_caller_ticket(&store, "s_two", "ck_takeover").await.unwrap(),
+        verify_caller_ticket(&store, "s_two", "ck_takeover")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
-    let head = SessionMints::new(&store).get_head("a_worker").await.unwrap().unwrap();
+    let head = SessionMints::new(&store)
+        .get_head("a_worker")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(head.head_session_id, "s_two");
 }
 
@@ -207,7 +249,10 @@ async fn sweep_preserves_living_session_key_file_after_restart() {
     let (dir, store, state) = fresh_state().await;
     seed_agent_and_session(&store, "a_live", "s_live", "live-agent").await;
     Sessions::new(&store)
-        .set_presence(&nexus_contracts::SessionId("s_live".into()), Presence::Online)
+        .set_presence(
+            &nexus_contracts::SessionId("s_live".into()),
+            Presence::Online,
+        )
         .await
         .unwrap();
 
@@ -226,8 +271,14 @@ async fn sweep_preserves_living_session_key_file_after_restart() {
     rebooted.session_key_proofs = Arc::new(fresh_registry);
     let removed = rebooted.sweep_stale_session_key_files().await;
     assert_eq!(removed, 1);
-    assert!(key_path.exists(), "living session key file must survive boot sweep");
-    assert!(!stale_path.exists(), "stale session key file should be removed");
+    assert!(
+        key_path.exists(),
+        "living session key file must survive boot sweep"
+    );
+    assert!(
+        !stale_path.exists(),
+        "stale session key file should be removed"
+    );
 }
 
 #[test]
@@ -271,7 +322,10 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         }),
     );
     let _ = bad_svc.ensure_identity_key(&store, "a_migrate").await;
-    assert!(key_file.exists(), "disk key must remain on read-back mismatch");
+    assert!(
+        key_file.exists(),
+        "disk key must remain on read-back mismatch"
+    );
 
     // 2. Unavailable keyring keeps the 0600 disk file and reports FileFallback.
     let headless_svc = SessionMintService::with_key_dir_and_backend(
@@ -282,8 +336,14 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
             data: Arc::new(Mutex::new(HashMap::new())),
         }),
     );
-    let k1 = headless_svc.ensure_identity_key(&store, "a_migrate").await.unwrap();
-    assert!(key_file.exists(), "headless fallback must preserve 0600 disk file");
+    let k1 = headless_svc
+        .ensure_identity_key(&store, "a_migrate")
+        .await
+        .unwrap();
+    assert!(
+        key_file.exists(),
+        "headless fallback must preserve 0600 disk file"
+    );
     assert!(matches!(
         headless_svc.signing_key_storage_status(),
         SigningKeyStorage::FileFallback { .. }
@@ -299,10 +359,22 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
             data: shared_store.clone(),
         }),
     );
-    let k2 = keyring_svc.ensure_identity_key(&store, "a_migrate").await.unwrap();
-    assert_eq!(k1.identity_pubkey, k2.identity_pubkey, "0.3.7 -> new preserves identity pubkey");
-    assert!(key_file.exists(), "disk seed file must stay for downgrade rollback until enforcement");
-    assert_eq!(keyring_svc.signing_key_storage_status(), SigningKeyStorage::OsKeyring);
+    let k2 = keyring_svc
+        .ensure_identity_key(&store, "a_migrate")
+        .await
+        .unwrap();
+    assert_eq!(
+        k1.identity_pubkey, k2.identity_pubkey,
+        "0.3.7 -> new preserves identity pubkey"
+    );
+    assert!(
+        key_file.exists(),
+        "disk seed file must stay for downgrade rollback until enforcement"
+    );
+    assert_eq!(
+        keyring_svc.signing_key_storage_status(),
+        SigningKeyStorage::OsKeyring
+    );
     assert_eq!(keyring_svc.retained_seed_file_count(), 1);
     assert_eq!(shared_store.lock().unwrap().len(), 1);
 
@@ -315,15 +387,23 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
             data: Arc::new(Mutex::new(HashMap::new())),
         }),
     );
-    let k3 = downgrade_svc.ensure_identity_key(&store, "a_migrate").await.unwrap();
-    assert_eq!(k1.identity_pubkey, k3.identity_pubkey, "new -> 0.3.7 preserves identity pubkey");
+    let k3 = downgrade_svc
+        .ensure_identity_key(&store, "a_migrate")
+        .await
+        .unwrap();
+    assert_eq!(
+        k1.identity_pubkey, k3.identity_pubkey,
+        "new -> 0.3.7 preserves identity pubkey"
+    );
 
     // 5. Storage decision matrix: desktop Linger=yes pre-login waits as Locked, never File.
     assert_eq!(
         decide_owner_storage_mode(
             Some("keyring"),
             None,
-            &KeyringLockState::Unavailable { reason: "boot".into() },
+            &KeyringLockState::Unavailable {
+                reason: "boot".into()
+            },
             false
         ),
         OwnerStorageDecision::WaitLocked
@@ -332,7 +412,9 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         decide_owner_storage_mode(
             None,
             None,
-            &KeyringLockState::Unavailable { reason: "boot".into() },
+            &KeyringLockState::Unavailable {
+                reason: "boot".into()
+            },
             true
         ),
         OwnerStorageDecision::WaitLocked
@@ -341,7 +423,9 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         decide_owner_storage_mode(
             None,
             None,
-            &KeyringLockState::Unavailable { reason: "no dbus".into() },
+            &KeyringLockState::Unavailable {
+                reason: "no dbus".into()
+            },
             false
         ),
         OwnerStorageDecision::File
@@ -357,7 +441,10 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
         }),
     );
     assert!(matches!(
-        locked_svc.refresh_owner_key_state(&store, true).await.unwrap(),
+        locked_svc
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Locked { .. }
     ));
 
@@ -378,10 +465,16 @@ async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states()
     // Wiped keyring must report Lost, never silently regenerate.
     owner_store.lock().unwrap().clear();
     assert!(matches!(
-        desktop_svc.refresh_owner_key_state(&store, true).await.unwrap(),
+        desktop_svc
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Lost { .. }
     ));
-    assert!(owner_store.lock().unwrap().is_empty(), "Lost owner key must never regenerate");
+    assert!(
+        owner_store.lock().unwrap().is_empty(),
+        "Lost owner key must never regenerate"
+    );
 }
 
 #[tokio::test]
@@ -391,10 +484,16 @@ async fn live_agent_without_mint_or_key_file_gets_signed_and_valid_proof_on_adop
 
     // Living agent has neither a signed mint nor a .key file on disk yet.
     assert!(matches!(
-        verify_caller_ticket(&store, "s_running", "ck_initial").await.unwrap(),
+        verify_caller_ticket(&store, "s_running", "ck_initial")
+            .await
+            .unwrap(),
         MintTicketStatus::Unminted
     ));
-    let expected_key_path = dir.path().join("run").join("session-keys").join("s_running.key");
+    let expected_key_path = dir
+        .path()
+        .join("run")
+        .join("session-keys")
+        .join("s_running.key");
     assert!(!expected_key_path.exists());
 
     // Record live root (this test process) and run the adoption credential steps.
@@ -408,7 +507,10 @@ async fn live_agent_without_mint_or_key_file_gets_signed_and_valid_proof_on_adop
         .session_key_proofs
         .mint_session_key(dir.path(), "s_running", "ck_initial")
         .unwrap();
-    assert_eq!(key_path, expected_key_path, "re-minted key must reuse exact same path");
+    assert_eq!(
+        key_path, expected_key_path,
+        "re-minted key must reuse exact same path"
+    );
     state
         .ensure_signed_session_mint(
             "s_running",
@@ -426,10 +528,19 @@ async fn live_agent_without_mint_or_key_file_gets_signed_and_valid_proof_on_adop
         .expect("running process signs from rewritten key file");
     assert!(state
         .session_key_proofs
-        .verify_proof("s_running", "ck_initial", "req-dm-1", "boot-1", Some(&proof), now_ms)
+        .verify_proof(
+            "s_running",
+            "ck_initial",
+            "req-dm-1",
+            "boot-1",
+            Some(&proof),
+            now_ms
+        )
         .is_ok());
     assert!(matches!(
-        verify_caller_ticket(&store, "s_running", "ck_initial").await.unwrap(),
+        verify_caller_ticket(&store, "s_running", "ck_initial")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
 }
@@ -481,7 +592,10 @@ fn identity_audit_tracks_per_reason_would_deny_and_mint_warnings() {
     );
     assert_eq!(snap.counts.mint_warnings, 1);
     assert_eq!(
-        snap.counts.mint_warning_reasons.get("mint_signing_failed").copied(),
+        snap.counts
+            .mint_warning_reasons
+            .get("mint_signing_failed")
+            .copied(),
         Some(1)
     );
 }
@@ -519,12 +633,21 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         }),
     ));
     assert!(matches!(
-        svc_unlocked.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_unlocked
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     state.session_mints = svc_unlocked.clone();
     state
-        .ensure_signed_session_mint("s_one", "a_linger", "claude", "ck_one", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_one",
+            "a_linger",
+            "claude",
+            "ck_one",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let s1_mint = SessionMints::new(&store)
@@ -543,7 +666,10 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         }),
     ));
     assert!(matches!(
-        svc_locked.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_locked
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Locked { .. }
     ));
     state.session_mints = svc_locked;
@@ -553,24 +679,28 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         .session_key_proofs
         .record_root_process("s_two", 4242, Some(777));
     state
-        .ensure_signed_session_mint("s_two", "a_linger", "claude", "ck_two", Some(MintReason::Resume))
+        .ensure_signed_session_mint(
+            "s_two",
+            "a_linger",
+            "claude",
+            "ck_two",
+            Some(MintReason::Resume),
+        )
         .await
         .unwrap();
     assert_eq!(
-        SessionMints::new(&store).count_pending_signatures().await.unwrap(),
+        SessionMints::new(&store)
+            .count_pending_signatures()
+            .await
+            .unwrap(),
         1
     );
 
     // Matching live root + locked keyring + matching client_key -> SignaturePending.
-    let ok_pending = verify_caller_ticket_with_pending(
-        &store,
-        "s_two",
-        "ck_two",
-        true,
-        Some((4242, Some(777))),
-    )
-    .await
-    .unwrap();
+    let ok_pending =
+        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", true, Some((4242, Some(777))))
+            .await
+            .unwrap();
     assert!(matches!(
         ok_pending,
         MintTicketStatus::SignaturePending { ref prior_mint_id, ref agent_id, root_pid: 4242, root_start_ticks: Some(777) }
@@ -579,19 +709,39 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
 
     // Wrong PID, wrong start ticks, wrong client key, or unlocked state MUST NOT get SignaturePending.
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", true, Some((9999, Some(777)))).await.unwrap(),
+        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", true, Some((9999, Some(777))))
+            .await
+            .unwrap(),
         MintTicketStatus::Unminted
     ));
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", true, Some((4242, Some(888)))).await.unwrap(),
+        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", true, Some((4242, Some(888))))
+            .await
+            .unwrap(),
         MintTicketStatus::Unminted
     ));
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_two", "ck_wrong", true, Some((4242, Some(777)))).await.unwrap(),
+        verify_caller_ticket_with_pending(
+            &store,
+            "s_two",
+            "ck_wrong",
+            true,
+            Some((4242, Some(777)))
+        )
+        .await
+        .unwrap(),
         MintTicketStatus::Unminted
     ));
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_two", "ck_two", false, Some((4242, Some(777)))).await.unwrap(),
+        verify_caller_ticket_with_pending(
+            &store,
+            "s_two",
+            "ck_two",
+            false,
+            Some((4242, Some(777)))
+        )
+        .await
+        .unwrap(),
         MintTicketStatus::Unminted
     ));
 
@@ -628,11 +778,19 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         .session_key_proofs
         .record_root_process("s_new", 5555, Some(111));
     state
-        .ensure_signed_session_mint("s_new", "a_new", "claude", "ck_new", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_new",
+            "a_new",
+            "claude",
+            "ck_new",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_new", "ck_new", true, Some((5555, Some(111)))).await.unwrap(),
+        verify_caller_ticket_with_pending(&store, "s_new", "ck_new", true, Some((5555, Some(111))))
+            .await
+            .unwrap(),
         MintTicketStatus::Unminted
     ));
 
@@ -646,7 +804,10 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         }),
     ));
     assert!(matches!(
-        svc_post_login.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_post_login
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     let flushed = svc_post_login
@@ -657,7 +818,10 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         .unwrap();
     assert_eq!(flushed, 1);
     assert_eq!(
-        SessionMints::new(&store).count_pending_signatures().await.unwrap(),
+        SessionMints::new(&store)
+            .count_pending_signatures()
+            .await
+            .unwrap(),
         0
     );
     let s2_mint = SessionMints::new(&store)
@@ -665,9 +829,14 @@ async fn locked_boot_queues_signature_pending_then_unlock_flushes_and_signs() {
         .await
         .unwrap()
         .expect("s_two minted on unlock flush");
-    assert_eq!(s2_mint.prev_mint_hash.as_deref(), Some(s1_mint.mint_hash.as_str()));
+    assert_eq!(
+        s2_mint.prev_mint_hash.as_deref(),
+        Some(s1_mint.mint_hash.as_str())
+    );
     assert!(matches!(
-        verify_caller_ticket(&store, "s_two", "ck_two").await.unwrap(),
+        verify_caller_ticket(&store, "s_two", "ck_two")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
 }
@@ -690,19 +859,28 @@ async fn legacy_per_boot_attested_key_handover_to_persistent_owner_key() {
             data: owner_store.clone(),
         }),
     );
-    let legacy_key = legacy_svc.ensure_identity_key(&store, "a_legacy").await.unwrap();
+    let legacy_key = legacy_svc
+        .ensure_identity_key(&store, "a_legacy")
+        .await
+        .unwrap();
     let legacy_op_pub = legacy_svc.operator_session_pubkey();
     assert_eq!(legacy_key.attested_by_pubkey, legacy_op_pub);
     assert!(legacy_key.operator_session_attestation_json.is_none());
 
     // Now unlock persistent owner key and perform handover.
     assert!(matches!(
-        legacy_svc.refresh_owner_key_state(&store, true).await.unwrap(),
+        legacy_svc
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     let persistent_pub = legacy_svc.persistent_owner_pubkey().unwrap();
     assert_ne!(persistent_pub, legacy_op_pub);
-    let moved = legacy_svc.handover_legacy_attested_keys(&store).await.unwrap();
+    let moved = legacy_svc
+        .handover_legacy_attested_keys(&store)
+        .await
+        .unwrap();
     assert_eq!(moved, 1);
 
     let updated = SessionMints::new(&store)
@@ -713,8 +891,13 @@ async fn legacy_per_boot_attested_key_handover_to_persistent_owner_key() {
     assert_eq!(updated.attested_by_pubkey, persistent_pub);
     assert!(verify_identity_key_attestation(&updated).is_ok());
     assert!(verify_identity_key_handover(&updated).is_ok());
-    let handover: IdentityKeyHandover =
-        serde_json::from_str(updated.operator_session_attestation_json.as_deref().unwrap()).unwrap();
+    let handover: IdentityKeyHandover = serde_json::from_str(
+        updated
+            .operator_session_attestation_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(handover.prev_attested_by_pubkey, legacy_op_pub);
     assert_eq!(handover.prev_attestation_sig, legacy_key.attestation_sig);
     assert_eq!(handover.new_owner_pubkey, persistent_pub);
@@ -724,7 +907,10 @@ async fn legacy_per_boot_attested_key_handover_to_persistent_owner_key() {
 
     // Second run is idempotent.
     assert_eq!(
-        legacy_svc.handover_legacy_attested_keys(&store).await.unwrap(),
+        legacy_svc
+            .handover_legacy_attested_keys(&store)
+            .await
+            .unwrap(),
         0
     );
 
@@ -754,7 +940,13 @@ async fn stale_pending_signature_dropped_on_unlock_without_minting() {
         OwnerKeyState::Unlocked { .. }
     ));
     state
-        .ensure_signed_session_mint("s_gone_prev", "a_gone", "claude", "ck_prev", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_gone_prev",
+            "a_gone",
+            "claude",
+            "ck_prev",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let prior = SessionMints::new(&store)
@@ -781,7 +973,10 @@ async fn stale_pending_signature_dropped_on_unlock_without_minting() {
         .unwrap();
     assert_eq!(flushed, 0);
     assert_eq!(
-        SessionMints::new(&store).count_pending_signatures().await.unwrap(),
+        SessionMints::new(&store)
+            .count_pending_signatures()
+            .await
+            .unwrap(),
         0
     );
     assert!(SessionMints::new(&store)
@@ -826,7 +1021,13 @@ async fn pending_requires_complete_evidence_respects_cas_head_and_preserves_conc
     ));
     state.session_mints = svc.clone();
     state
-        .ensure_signed_session_mint("s_cas_1", "a_cas", "claude", "ck_cas_1", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_cas_1",
+            "a_cas",
+            "claude",
+            "ck_cas_1",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let repo = SessionMints::new(&store);
@@ -840,12 +1041,18 @@ async fn pending_requires_complete_evidence_respects_cas_head_and_preserves_conc
         root_pid: 4100,
         root_start_ticks: None,
         prior_mint_id: m1.mint_id.clone(),
-        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256("ck_cas_2")),
+        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256(
+            "ck_cas_2",
+        )),
         queued_at_ms: 100,
     };
-    repo.upsert_pending_signature(&pending_no_ticks).await.unwrap();
+    repo.upsert_pending_signature(&pending_no_ticks)
+        .await
+        .unwrap();
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_cas_2", "ck_cas_2", true, Some((4100, None))).await.unwrap(),
+        verify_caller_ticket_with_pending(&store, "s_cas_2", "ck_cas_2", true, Some((4100, None)))
+            .await
+            .unwrap(),
         MintTicketStatus::Unminted
     ));
 
@@ -856,22 +1063,40 @@ async fn pending_requires_complete_evidence_respects_cas_head_and_preserves_conc
         queued_at_ms: 101,
         ..pending_no_ticks.clone()
     };
-    repo.upsert_pending_signature(&pending_no_digest).await.unwrap();
+    repo.upsert_pending_signature(&pending_no_digest)
+        .await
+        .unwrap();
     assert!(matches!(
-        verify_caller_ticket_with_pending(&store, "s_cas_2", "ck_cas_2", true, Some((4100, Some(700)))).await.unwrap(),
+        verify_caller_ticket_with_pending(
+            &store,
+            "s_cas_2",
+            "ck_cas_2",
+            true,
+            Some((4100, Some(700)))
+        )
+        .await
+        .unwrap(),
         MintTicketStatus::Unminted
     ));
 
     // Head advances to s_cas_3 before flush -> stale pending bound to m1 MUST NOT overwrite head.
     let stale_pending = nexus_store::repos::PendingSessionMintRow {
         root_start_ticks: Some(700),
-        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256("ck_cas_2")),
+        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256(
+            "ck_cas_2",
+        )),
         queued_at_ms: 102,
         ..pending_no_ticks.clone()
     };
     repo.upsert_pending_signature(&stale_pending).await.unwrap();
     state
-        .ensure_signed_session_mint("s_cas_3", "a_cas", "claude", "ck_cas_3", Some(MintReason::Takeover))
+        .ensure_signed_session_mint(
+            "s_cas_3",
+            "a_cas",
+            "claude",
+            "ck_cas_3",
+            Some(MintReason::Takeover),
+        )
         .await
         .unwrap();
     let flushed = svc
@@ -882,7 +1107,11 @@ async fn pending_requires_complete_evidence_respects_cas_head_and_preserves_conc
         .unwrap();
     assert_eq!(flushed, 0);
     assert_eq!(
-        repo.get_head("a_cas").await.unwrap().unwrap().head_session_id,
+        repo.get_head("a_cas")
+            .await
+            .unwrap()
+            .unwrap()
+            .head_session_id,
         "s_cas_3",
         "stale pending flush must not overwrite newer head"
     );
@@ -893,9 +1122,15 @@ async fn pending_requires_complete_evidence_respects_cas_head_and_preserves_conc
         ..stale_pending.clone()
     };
     repo.upsert_pending_signature(&replaced).await.unwrap();
-    assert!(!repo.remove_pending_signature_if_matches(&stale_pending).await.unwrap());
+    assert!(!repo
+        .remove_pending_signature_if_matches(&stale_pending)
+        .await
+        .unwrap());
     assert_eq!(repo.count_pending_signatures().await.unwrap(), 1);
-    assert!(repo.remove_pending_signature_if_matches(&replaced).await.unwrap());
+    assert!(repo
+        .remove_pending_signature_if_matches(&replaced)
+        .await
+        .unwrap());
     assert_eq!(repo.count_pending_signatures().await.unwrap(), 0);
 }
 
@@ -921,7 +1156,10 @@ async fn lost_owner_key_refuses_per_boot_fallback_and_existing_key_defers_withou
         svc1.refresh_owner_key_state(&store, true).await.unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
-    let original_key = svc1.ensure_identity_key(&store, "a_persisted").await.unwrap();
+    let original_key = svc1
+        .ensure_identity_key(&store, "a_persisted")
+        .await
+        .unwrap();
 
     // Wipe keyring and disk files -> owner key is Lost, and existing identity material is unavailable.
     owner_store.lock().unwrap().clear();
@@ -939,9 +1177,15 @@ async fn lost_owner_key_refuses_per_boot_fallback_and_existing_key_defers_withou
         OwnerKeyState::Lost { .. }
     ));
     // Must refuse brand-new identity attestation with per-boot fallback while Lost.
-    assert!(svc2.ensure_identity_key(&store, "a_brand_new").await.is_err());
+    assert!(svc2
+        .ensure_identity_key(&store, "a_brand_new")
+        .await
+        .is_err());
     // Must defer existing persisted identity without creating or caching a replacement seed.
-    assert!(svc2.ensure_identity_key(&store, "a_persisted").await.is_err());
+    assert!(svc2
+        .ensure_identity_key(&store, "a_persisted")
+        .await
+        .is_err());
     assert!(!key_dir.join("a_persisted.key").exists());
     assert_eq!(
         SessionMints::new(&store)
@@ -973,12 +1217,25 @@ async fn stored_sha256_handle_adoption_binds_real_client_key_and_rotation_cas_re
         .expect("sign with real plaintext key");
     assert!(state
         .session_key_proofs
-        .verify_proof("s_rot", plaintext, "req-rot-1", "boot-1", Some(&proof), now_ms)
+        .verify_proof(
+            "s_rot",
+            plaintext,
+            "req-rot-1",
+            "boot-1",
+            Some(&proof),
+            now_ms
+        )
         .is_ok());
 
     // Serialized ticket rotation CAS rejects a stale prev_ticket_sha256.
     state
-        .ensure_signed_session_mint("s_rot", "a_rot", "claude", plaintext, Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_rot",
+            "a_rot",
+            "claude",
+            plaintext,
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let repo = SessionMints::new(&store);
@@ -992,7 +1249,8 @@ async fn stored_sha256_handle_adoption_binds_real_client_key_and_rotation_cas_re
     stale_rot.rotation_id = "rot_stale_conflict".into();
     stale_rot.rotation_hash = "00".repeat(32);
     stale_rot.prev_ticket_sha256 = mint.ticket_sha256.clone();
-    stale_rot.new_ticket_sha256 = nexus::daemon::session_mint::derive_ticket_sha256("ck_rot_conflict");
+    stale_rot.new_ticket_sha256 =
+        nexus::daemon::session_mint::derive_ticket_sha256("ck_rot_conflict");
     assert!(matches!(
         repo.record_ticket_rotation(&stale_rot, "stale").await,
         Err(nexus_common::NexusError::Conflict(_))
@@ -1085,12 +1343,21 @@ async fn locked_stored_handle_adoption_queues_pending_with_prior_ticket_digest()
         }),
     ));
     assert!(matches!(
-        svc_open.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_open
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     state.session_mints = svc_open;
     state
-        .ensure_signed_session_mint("s_mux", "a_mux", "claude", plaintext, Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_mux",
+            "a_mux",
+            "claude",
+            plaintext,
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
 
@@ -1104,7 +1371,10 @@ async fn locked_stored_handle_adoption_queues_pending_with_prior_ticket_digest()
         }),
     ));
     assert!(matches!(
-        svc_locked.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_locked
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Locked { .. }
     ));
     state.session_mints = svc_locked;
@@ -1120,7 +1390,10 @@ async fn locked_stored_handle_adoption_queues_pending_with_prior_ticket_digest()
         .await
         .unwrap()
         .expect("stored-handle locked adoption must queue pending row");
-    assert_eq!(pending.client_key_sha256.as_deref(), Some(expected_digest.as_str()));
+    assert_eq!(
+        pending.client_key_sha256.as_deref(),
+        Some(expected_digest.as_str())
+    );
     assert_eq!(pending.root_pid, 7100);
     assert_eq!(pending.root_start_ticks, Some(999));
 }
@@ -1167,11 +1440,15 @@ async fn ticket_rotations_preserve_write_order_within_same_millisecond() {
         .into_iter()
         .map(|r| r.rotation_id)
         .collect();
-    assert_eq!(got_ids, expected_ids, "rotations must follow insertion rowid order");
+    assert_eq!(
+        got_ids, expected_ids,
+        "rotations must follow insertion rowid order"
+    );
 }
 
 #[tokio::test]
-async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_missing_rotation_read() {
+async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_missing_rotation_read(
+) {
     let (dir, store, mut state) = fresh_state().await;
     seed_agent_and_session(&store, "a_rchk", "s_rchk", "rchk-agent").await;
     let owner_store = Arc::new(Mutex::new(HashMap::new()));
@@ -1185,12 +1462,21 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
         }),
     ));
     assert!(matches!(
-        svc_open.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_open
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     state.session_mints = svc_open;
     state
-        .ensure_signed_session_mint("s_rchk", "a_rchk", "claude", "ck_old", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_rchk",
+            "a_rchk",
+            "claude",
+            "ck_old",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let repo = SessionMints::new(&store);
@@ -1227,7 +1513,10 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
         }),
     ));
     assert!(matches!(
-        svc_locked.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_locked
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Locked { .. }
     ));
     state.session_mints = svc_locked;
@@ -1239,7 +1528,10 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
         .await
         .unwrap();
     assert!(
-        repo.find_pending_signature("s_rchk").await.unwrap().is_none(),
+        repo.find_pending_signature("s_rchk")
+            .await
+            .unwrap()
+            .is_none(),
         "corrupt rotation history must defer without queuing obsolete ticket digest"
     );
 
@@ -1272,7 +1564,10 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
         }),
     ));
     assert!(matches!(
-        svc_unlock.refresh_owner_key_state(&store, true).await.unwrap(),
+        svc_unlock
+            .refresh_owner_key_state(&store, true)
+            .await
+            .unwrap(),
         OwnerKeyState::Unlocked { .. }
     ));
     let _ = svc_unlock
@@ -1282,15 +1577,18 @@ async fn locked_adoption_after_rotation_refuses_obsolete_ticket_on_corrupt_or_mi
         .await
         .unwrap();
     assert!(matches!(
-        verify_caller_ticket(&store, "s_rchk", "ck_current").await.unwrap(),
+        verify_caller_ticket(&store, "s_rchk", "ck_current")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
     assert!(matches!(
-        verify_caller_ticket(&store, "s_rchk", "ck_old").await.unwrap(),
+        verify_caller_ticket(&store, "s_rchk", "ck_old")
+            .await
+            .unwrap(),
         MintTicketStatus::Retired { .. }
     ));
 }
-
 
 #[tokio::test]
 async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_rows() {
@@ -1363,22 +1661,44 @@ async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_ro
     state.session_mints = svc.clone();
 
     state
-        .ensure_signed_session_mint("s_iso_bad", "a_iso1", "claude", "ck_bad_1", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_iso_bad",
+            "a_iso1",
+            "claude",
+            "ck_bad_1",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     state
-        .ensure_signed_session_mint("s_iso_ret", "a_iso2", "claude", "ck_ret_1", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_iso_ret",
+            "a_iso2",
+            "claude",
+            "ck_ret_1",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     state
-        .ensure_signed_session_mint("s_iso_prior", "a_iso3", "claude", "ck_good_1", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_iso_prior",
+            "a_iso3",
+            "claude",
+            "ck_good_1",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
 
     let repo = SessionMints::new(&store);
     let bad_mint = repo.find_by_session_id("s_iso_bad").await.unwrap().unwrap();
     let ret_mint = repo.find_by_session_id("s_iso_ret").await.unwrap().unwrap();
-    let good_prior = repo.find_by_session_id("s_iso_prior").await.unwrap().unwrap();
+    let good_prior = repo
+        .find_by_session_id("s_iso_prior")
+        .await
+        .unwrap()
+        .unwrap();
 
     let bad_rot = svc
         .rotate_session_ticket(&store, &bad_mint, "ck_bad_2", MintReason::Resume)
@@ -1413,7 +1733,9 @@ async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_ro
         root_pid: 9101,
         root_start_ticks: Some(401),
         prior_mint_id: bad_mint.mint_id.clone(),
-        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256("ck_bad_2")),
+        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256(
+            "ck_bad_2",
+        )),
         queued_at_ms: t0,
     })
     .await
@@ -1425,7 +1747,9 @@ async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_ro
         root_pid: 9102,
         root_start_ticks: Some(402),
         prior_mint_id: ret_mint.mint_id.clone(),
-        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256("ck_ret_2")),
+        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256(
+            "ck_ret_2",
+        )),
         queued_at_ms: t0 + 1,
     })
     .await
@@ -1437,7 +1761,9 @@ async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_ro
         root_pid: 9103,
         root_start_ticks: Some(403),
         prior_mint_id: good_prior.mint_id.clone(),
-        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256("ck_iso_good_new")),
+        client_key_sha256: Some(nexus::daemon::session_mint::derive_ticket_sha256(
+            "ck_iso_good_new",
+        )),
         queued_at_ms: t0 + 2,
     })
     .await
@@ -1445,19 +1771,39 @@ async fn flush_pending_isolates_corrupt_or_retired_rotation_and_flushes_later_ro
 
     let flushed = svc
         .flush_pending_signatures_with_policy_and_verifier(&store, false, |pid, ticks| {
-            matches!((pid, ticks), (9101, Some(401)) | (9102, Some(402)) | (9103, Some(403)))
+            matches!(
+                (pid, ticks),
+                (9101, Some(401)) | (9102, Some(402)) | (9103, Some(403))
+            )
         })
         .await
         .unwrap();
-    assert_eq!(flushed, 1, "valid later row must still flush when earlier rows fail verification");
-    assert!(repo.find_pending_signature("s_iso_good").await.unwrap().is_none());
+    assert_eq!(
+        flushed, 1,
+        "valid later row must still flush when earlier rows fail verification"
+    );
+    assert!(repo
+        .find_pending_signature("s_iso_good")
+        .await
+        .unwrap()
+        .is_none());
     assert!(matches!(
-        verify_caller_ticket(&store, "s_iso_good", "ck_iso_good_new").await.unwrap(),
+        verify_caller_ticket(&store, "s_iso_good", "ck_iso_good_new")
+            .await
+            .unwrap(),
         MintTicketStatus::Valid { .. }
     ));
     // Invalid rows stay isolated (not silently dropped or rotated).
-    assert!(repo.find_pending_signature("s_iso_bad").await.unwrap().is_some());
-    assert!(repo.find_pending_signature("s_iso_ret").await.unwrap().is_some());
+    assert!(repo
+        .find_pending_signature("s_iso_bad")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(repo
+        .find_pending_signature("s_iso_ret")
+        .await
+        .unwrap()
+        .is_some());
 }
 
 #[cfg(target_os = "linux")]
@@ -1498,10 +1844,10 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
             if !self.unlocked.load(Ordering::SeqCst) {
                 panic!("must never call set on a locked keyring");
             }
-            self.data
-                .lock()
-                .unwrap()
-                .insert((service.to_string(), account.to_string()), value.to_string());
+            self.data.lock().unwrap().insert(
+                (service.to_string(), account.to_string()),
+                value.to_string(),
+            );
             Ok(())
         }
 
@@ -1577,11 +1923,21 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
     ));
     state.session_mints = svc.clone();
     state
-        .ensure_signed_session_mint("s_del_prior", "a_del", "claude", "ck_del_prior", Some(MintReason::Launch))
+        .ensure_signed_session_mint(
+            "s_del_prior",
+            "a_del",
+            "claude",
+            "ck_del_prior",
+            Some(MintReason::Launch),
+        )
         .await
         .unwrap();
     let repo = SessionMints::new(&store);
-    let prior = repo.find_by_session_id("s_del_prior").await.unwrap().unwrap();
+    let prior = repo
+        .find_by_session_id("s_del_prior")
+        .await
+        .unwrap()
+        .unwrap();
 
     // Lock keyring and queue a resumed pending session bound to this live process.
     unlocked.store(false, Ordering::SeqCst);
@@ -1593,10 +1949,20 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         .session_key_proofs
         .record_root_process("s_del_next", self_pid, Some(self_ticks));
     state
-        .ensure_signed_session_mint("s_del_next", "a_del", "claude", "ck_del_next", Some(MintReason::Resume))
+        .ensure_signed_session_mint(
+            "s_del_next",
+            "a_del",
+            "claude",
+            "ck_del_next",
+            Some(MintReason::Resume),
+        )
         .await
         .unwrap();
-    assert!(repo.find_pending_signature("s_del_next").await.unwrap().is_some());
+    assert!(repo
+        .find_pending_signature("s_del_next")
+        .await
+        .unwrap()
+        .is_some());
 
     // First monitor invocation sleeps 750ms before acknowledging subscription, then exits after
     // 250ms to exercise reconnect; second invocation sleeps 750ms before ack and stays attached.
@@ -1633,15 +1999,26 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
     // Must still be pending before the monitor emits its subscription acknowledgement.
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert!(
-        repo.find_pending_signature("s_del_next").await.unwrap().is_some(),
+        repo.find_pending_signature("s_del_next")
+            .await
+            .unwrap()
+            .is_some(),
         "must not run blind post-spawn recheck before subscription ack"
     );
 
     // Once delayed initial attach acknowledges at ~750ms, post-attach recheck catches the unlock.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        if repo.find_by_session_id("s_del_next").await.unwrap().is_some()
-            && repo.find_pending_signature("s_del_next").await.unwrap().is_none()
+        if repo
+            .find_by_session_id("s_del_next")
+            .await
+            .unwrap()
+            .is_some()
+            && repo
+                .find_pending_signature("s_del_next")
+                .await
+                .unwrap()
+                .is_none()
         {
             break;
         }
@@ -1664,17 +2041,35 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         .session_key_proofs
         .record_root_process("s_del_reconn", self_pid, Some(self_ticks));
     state
-        .ensure_signed_session_mint("s_del_reconn", "a_del", "claude", "ck_del_reconn", Some(MintReason::Resume))
+        .ensure_signed_session_mint(
+            "s_del_reconn",
+            "a_del",
+            "claude",
+            "ck_del_reconn",
+            Some(MintReason::Resume),
+        )
         .await
         .unwrap();
-    assert!(repo.find_pending_signature("s_del_reconn").await.unwrap().is_some());
+    assert!(repo
+        .find_pending_signature("s_del_reconn")
+        .await
+        .unwrap()
+        .is_some());
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     unlocked.store(true, Ordering::SeqCst);
 
     let deadline2 = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if repo.find_by_session_id("s_del_reconn").await.unwrap().is_some()
-            && repo.find_pending_signature("s_del_reconn").await.unwrap().is_none()
+        if repo
+            .find_by_session_id("s_del_reconn")
+            .await
+            .unwrap()
+            .is_some()
+            && repo
+                .find_pending_signature("s_del_reconn")
+                .await
+                .unwrap()
+                .is_none()
         {
             break;
         }
@@ -1689,5 +2084,8 @@ async fn delayed_monitor_attach_waits_for_ack_and_rechecks_missed_unlock() {
         .trim()
         .parse()
         .unwrap();
-    assert!(count >= 2, "expected monitor to reconnect at least once, got {count}");
+    assert!(
+        count >= 2,
+        "expected monitor to reconnect at least once, got {count}"
+    );
 }

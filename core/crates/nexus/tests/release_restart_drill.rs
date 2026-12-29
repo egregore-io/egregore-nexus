@@ -14,7 +14,11 @@ fn release_restart_drill_passes_against_built_nexus_binary() {
         .and_then(|p| p.parent())
         .expect("repo root");
     let script = repo_root.join("scripts/nexus-release-restart-drill.mjs");
-    assert!(script.is_file(), "missing drill script: {}", script.display());
+    assert!(
+        script.is_file(),
+        "missing drill script: {}",
+        script.display()
+    );
 
     let nexus_bin = PathBuf::from(env!("CARGO_BIN_EXE_nexus"));
     assert!(
@@ -96,10 +100,8 @@ async fn codex_starts_under_1s_after_daemon_restart_with_large_sessions() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
 
-    let root = std::env::temp_dir().join(format!(
-        "nxdr-codex-1s-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let root =
+        std::env::temp_dir().join(format!("nxdr-codex-1s-{}", uuid::Uuid::new_v4().simple()));
     let nexus_home = root.join("nx");
     let host_home = root.join("host");
     let host_codex = host_home.join(".codex");
@@ -124,7 +126,10 @@ async fn codex_starts_under_1s_after_daemon_restart_with_large_sessions() {
     // Seed completed state_5.sqlite in host ~/.codex
     let host_state = host_codex.join("state_5.sqlite");
     {
-        let db = libsql::Builder::new_local(&host_state).build().await.unwrap();
+        let db = libsql::Builder::new_local(&host_state)
+            .build()
+            .await
+            .unwrap();
         let conn = db.connect().unwrap();
         let _ = conn.execute("PRAGMA journal_mode = WAL", ()).await;
         conn.execute(
@@ -290,9 +295,7 @@ rl.on("line", (line) => {{
 
 #[tokio::test]
 async fn authoritative_idle_read_answers_and_became_idle_event_fires_without_client_poll() {
-    use nexus::daemon::authoritative_idle::{
-        SESSION_IDLE_BUS_TOPIC, SESSION_IDLE_CHANGED_EVENT,
-    };
+    use nexus::daemon::authoritative_idle::{SESSION_IDLE_BUS_TOPIC, SESSION_IDLE_CHANGED_EVENT};
     use nexus::daemon::hook_decisions::HookDecisionBroker;
     use nexus::daemon::routing::route_request;
     use nexus::daemon::AppState;
@@ -447,7 +450,10 @@ async fn authoritative_idle_read_answers_and_became_idle_event_fires_without_cli
     assert_eq!(status_val["sessionId"], "s_drill_idle_live");
     assert_eq!(status_val["trulyIdle"], true);
     assert_eq!(status_val["verdict"], "truly_idle");
-    assert_eq!(status_val["inputs"]["rootTurn"]["turnStamp"], "drill-idle-owner:1");
+    assert_eq!(
+        status_val["inputs"]["rootTurn"]["turnStamp"],
+        "drill-idle-owner:1"
+    );
 
     // 2. Subscribe with settleMs=80 and verify became-idle fires automatically with ZERO second poll.
     let mut ws_rx = state.ws.subscribe();
@@ -473,8 +479,7 @@ async fn authoritative_idle_read_answers_and_became_idle_event_fires_without_cli
             match ws_rx.recv().await {
                 Ok(notif) if notif.method == SESSION_IDLE_CHANGED_EVENT => {
                     if let Some(params) = notif.params {
-                        if params["sessionId"] == "s_drill_idle_live"
-                            && params["trulyIdle"] == true
+                        if params["sessionId"] == "s_drill_idle_live" && params["trulyIdle"] == true
                         {
                             break params;
                         }
@@ -494,8 +499,7 @@ async fn authoritative_idle_read_answers_and_became_idle_event_fires_without_cli
     // 3. Verify sys.session.idle ephemeral bus also received the transition for service actors.
     let bus_delivery = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let service_who =
-                consumer_bus::Principal::consumer("nx_script_donecheck", "donecheck");
+            let service_who = consumer_bus::Principal::consumer("nx_script_donecheck", "donecheck");
             let received = consumer_bus::ConsumerBus::new(&store)
                 .request(
                     service_who,

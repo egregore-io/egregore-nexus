@@ -102,9 +102,7 @@ pub fn parse_peer_delivery_failure_request(
         .keys()
         .all(|k| matches!(k.as_str(), "target" | "source" | "idempotencyKey" | "body"))
         || idempotency_key != Some(expected_key.as_str())
-        || params_obj
-            .get("source")
-            .and_then(serde_json::Value::as_str)
+        || params_obj.get("source").and_then(serde_json::Value::as_str)
             != Some(PEER_DELIVERY_FAILURE_SOURCE)
         || params_obj
             .get("idempotencyKey")
@@ -117,7 +115,8 @@ pub fn parse_peer_delivery_failure_request(
         .get("body")
         .and_then(serde_json::Value::as_str)
         .filter(|s| s.len() <= 4096)?;
-    let serde_json::Value::Object(body) = serde_json::from_str::<serde_json::Value>(body_str).ok()?
+    let serde_json::Value::Object(body) =
+        serde_json::from_str::<serde_json::Value>(body_str).ok()?
     else {
         return None;
     };

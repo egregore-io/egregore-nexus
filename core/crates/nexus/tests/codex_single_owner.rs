@@ -333,7 +333,10 @@ fn spawn_child_case(test_name: &str, case: &str) {
     if std::env::var_os(ENV_ROOT).is_some() {
         return;
     }
-    let root = tempfile::Builder::new().prefix("nx-t657-").tempdir().unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("nx-t657-")
+        .tempdir()
+        .unwrap();
     let bin = root.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -487,7 +490,8 @@ fn codex_legacy_live_viewer_with_live_upstream_adopts_both_without_spawning_seco
 }
 
 #[test]
-fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready() {
+fn codex_legacy_live_viewer_with_missing_upstream_holds_explicit_and_startup_revive_without_fork_or_ready(
+) {
     const ENV_ROOT: &str = "NEXUS_T657_PART2_ROOT";
     const ENV_CASE: &str = "NEXUS_T657_PART2_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
@@ -793,7 +797,11 @@ fn codex_unverified_live_mux_owner_holds_explicit_and_startup_revive_and_preserv
                 cand.attempts, 0,
                 "mux_owner_unverified hold must occur BEFORE attempt accounting"
             );
-            let sup_report = &cand.supervision.as_ref().expect("supervision report").report;
+            let sup_report = &cand
+                .supervision
+                .as_ref()
+                .expect("supervision report")
+                .report;
             assert_eq!(sup_report.state, RuntimeSupervisionState::Capped);
             assert_eq!(sup_report.next_retry_at_ms, None);
 

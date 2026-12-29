@@ -86,8 +86,9 @@ fn read_process_home_only(_os_pid: u32) -> Option<String> {
 }
 
 fn cached_process_home_only(session_id: &str, os_pid: u32) -> Option<String> {
-    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(String, u32), Option<String>>>> =
-        std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<
+        Option<std::collections::HashMap<(String, u32), Option<String>>>,
+    > = std::sync::Mutex::new(None);
     let key = (session_id.to_string(), os_pid);
     if let Ok(guard) = CACHE.lock() {
         if let Some(map) = guard.as_ref() {
@@ -595,7 +596,11 @@ pub(super) async fn handle_query(
                 .active_plugin_for_capability(&req.capability)
             {
                 let completed_marker = match state.plugin_db.as_ref() {
-                    Some(db) => db.plugin_migration_completed(&plugin_id).await.ok().flatten(),
+                    Some(db) => db
+                        .plugin_migration_completed(&plugin_id)
+                        .await
+                        .ok()
+                        .flatten(),
                     None => None,
                 };
                 if completed_marker.is_none() {
@@ -733,9 +738,8 @@ pub(super) async fn handle_query(
                     "plugin.legacy.export_gateway_store requires local operator or active gateway.remote migration hook",
                 );
             }
-            let legacy_path = crate::cli::plugin_registry::legacy_gateway_store_path(
-                state.nexus_home_path(),
-            );
+            let legacy_path =
+                crate::cli::plugin_registry::legacy_gateway_store_path(state.nexus_home_path());
             if let Some(table) = req.table {
                 if req.mode.as_deref() == Some("stats") {
                     let columns = req.columns.unwrap_or_default();
@@ -768,9 +772,7 @@ pub(super) async fn handle_query(
                         Ok(Err(nexus_store::PluginDbError::Invalid(msg))) => {
                             failure(request_id, codes::INVALID_PARAMS, msg)
                         }
-                        Ok(Err(err)) => {
-                            failure(request_id, codes::INTERNAL_ERROR, err.to_string())
-                        }
+                        Ok(Err(err)) => failure(request_id, codes::INTERNAL_ERROR, err.to_string()),
                         Err(err) => failure(
                             request_id,
                             codes::INTERNAL_ERROR,
@@ -1010,7 +1012,8 @@ pub(super) async fn handle_query(
             // `proxy.routing` capability OR a strict local human operator (`is_strict_local_operator`).
             // Never allows `caller: None` or arbitrary local Admin/System callers (prevents
             // credential exfiltration by local agents reading `daemon-ipc-endpoint.json`).
-            let proxy_plugin_ok = is_authenticated_proxy_routing_plugin(state, &params, caller.as_ref());
+            let proxy_plugin_ok =
+                is_authenticated_proxy_routing_plugin(state, &params, caller.as_ref());
             let operator_ok = is_strict_local_operator(caller.as_ref());
             if !proxy_plugin_ok && !operator_ok {
                 tracing::warn!(
@@ -1078,7 +1081,11 @@ pub(super) async fn handle_query(
                     }
                 }
             }
-            match state.plugin_runtime.dispatch_proxy_request(eval_params).await {
+            match state
+                .plugin_runtime
+                .dispatch_proxy_request(eval_params)
+                .await
+            {
                 Ok(decision) => {
                     if let Some(ref sid) = eval_session_id {
                         if decision.login_handle.is_some() || decision.login_name.is_some() {
@@ -1588,9 +1595,7 @@ async fn export_legacy_accounts_rows(state: &AppState) -> Result<Value, String> 
             if agent_id.is_empty() || account_id.is_empty() {
                 continue;
             }
-            let profile_mode: String = row
-                .get(3)
-                .unwrap_or_else(|_| "host_default".to_string());
+            let profile_mode: String = row.get(3).unwrap_or_else(|_| "host_default".to_string());
             let status: String = row.get(4).unwrap_or_else(|_| "active".to_string());
             bindings.push(json!({
                 "agentId": agent_id,
@@ -1617,10 +1622,7 @@ async fn export_legacy_proxy_grants(state: &AppState) -> Result<Value, String> {
     // Real core `agent_proxy_overrides` -> `proxy_routes`
     if identity_table_exists(&conn, "agent_proxy_overrides").await? {
         let mut rows = conn
-            .query(
-                "SELECT agent_id, proxy_url FROM agent_proxy_overrides",
-                (),
-            )
+            .query("SELECT agent_id, proxy_url FROM agent_proxy_overrides", ())
             .await
             .map_err(|e| format!("query legacy agent_proxy_overrides: {e}"))?;
         while let Some(row) = rows
@@ -1857,7 +1859,12 @@ mod proxy_access_control_tests {
         );
         active.insert(
             "unrelated-plugin".to_string(),
-            active_plugin("unrelated-plugin", &["identities"], &[], Some(unrelated_tok.clone())),
+            active_plugin(
+                "unrelated-plugin",
+                &["identities"],
+                &[],
+                Some(unrelated_tok.clone()),
+            ),
         );
         state.plugin_manager.install_test_active_plugins(active);
         (dir, state, dep_tok, legacy_dep_tok, unrelated_tok)
@@ -1866,15 +1873,21 @@ mod proxy_access_control_tests {
     #[tokio::test]
     async fn plugin_depends_on_proxy_checks_enabled_dependencies_and_routing_capability() {
         let (_dir, state, _, _, _) = setup_state_with_plugins().await;
-        assert!(state.plugin_manager.plugin_depends_on_proxy("proxy-consumer"));
-        assert!(
-            state
-                .plugin_manager
-                .plugin_depends_on_proxy("egregore-proxy-consumer")
-        );
-        assert!(state.plugin_manager.plugin_depends_on_proxy("proxy-provider"));
-        assert!(!state.plugin_manager.plugin_depends_on_proxy("unrelated-plugin"));
-        assert!(!state.plugin_manager.plugin_depends_on_proxy("disabled-or-missing"));
+        assert!(state
+            .plugin_manager
+            .plugin_depends_on_proxy("proxy-consumer"));
+        assert!(state
+            .plugin_manager
+            .plugin_depends_on_proxy("egregore-proxy-consumer"));
+        assert!(state
+            .plugin_manager
+            .plugin_depends_on_proxy("proxy-provider"));
+        assert!(!state
+            .plugin_manager
+            .plugin_depends_on_proxy("unrelated-plugin"));
+        assert!(!state
+            .plugin_manager
+            .plugin_depends_on_proxy("disabled-or-missing"));
     }
 
     #[tokio::test]
@@ -1883,15 +1896,12 @@ mod proxy_access_control_tests {
         assert!(is_plugin_control_method("proxy.mode.get"));
 
         // Unrelated plugin and anonymous caller are forbidden.
-        let denied_anon = handle_query(
-            &state,
-            "req-anon".into(),
-            None,
-            "proxy.mode.get",
-            json!({}),
-        )
-        .await;
-        assert_eq!(denied_anon.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+        let denied_anon =
+            handle_query(&state, "req-anon".into(), None, "proxy.mode.get", json!({})).await;
+        assert_eq!(
+            denied_anon.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
 
         let denied_unrel = handle_query(
             &state,
@@ -1907,7 +1917,9 @@ mod proxy_access_control_tests {
         );
 
         // Initially not healthy & routing not ready -> proxyOn == false.
-        state.proxy_lifecycle.set_global_enabled(false, Some("stopped".into()));
+        state
+            .proxy_lifecycle
+            .set_global_enabled(false, Some("stopped".into()));
         state.plugin_runtime.set_proxy_routing_endpoint(None);
         let off_resp = handle_query(
             &state,
@@ -1991,7 +2003,10 @@ mod proxy_access_control_tests {
             json!({ "pluginToken": unrelated_tok, "after": 0 }),
         )
         .await;
-        assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+        assert_eq!(
+            denied.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
 
         let ok = handle_query(
             &state,
@@ -2023,7 +2038,10 @@ mod proxy_access_control_tests {
             }),
         )
         .await;
-        assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+        assert_eq!(
+            denied.error.as_ref().map(|e| e.code),
+            Some(codes::FORBIDDEN)
+        );
 
         let invalid = handle_query(
             &state,
@@ -2140,10 +2158,7 @@ mod proxy_access_control_tests {
             parse_home_only_from_proc_environ(b"ANTHROPIC_API_KEY=sk-ant-secret\0PATH=/usr/bin\0"),
             None
         );
-        assert_eq!(
-            parse_home_only_from_proc_environ(b"HOME=\0OTHER=1\0"),
-            None
-        );
+        assert_eq!(parse_home_only_from_proc_environ(b"HOME=\0OTHER=1\0"), None);
         assert_eq!(
             parse_home_only_from_proc_environ(b"HOME=/bad\nline\0"),
             None

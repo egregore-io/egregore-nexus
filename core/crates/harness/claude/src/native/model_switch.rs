@@ -319,15 +319,14 @@ impl SwitchControl {
                 .filter(|(id, _)| *id == root)
                 .map(|(_, model)| model.clone())
         });
-        let model_matches_active =
-            active_choice_id.is_some_and(|choice| choice == option.model_id)
-                || current_model.as_deref().is_some_and(|active| {
-                    active == option.model_id
-                        || option
-                            .resolved_model_id
-                            .as_deref()
-                            .is_some_and(|resolved| resolved == active)
-                });
+        let model_matches_active = active_choice_id.is_some_and(|choice| choice == option.model_id)
+            || current_model.as_deref().is_some_and(|active| {
+                active == option.model_id
+                    || option
+                        .resolved_model_id
+                        .as_deref()
+                        .is_some_and(|resolved| resolved == active)
+            });
         let effort_only = params.effort.is_some() && model_matches_active;
         let initial_step = if effort_only {
             ActiveStep::Effort
@@ -1093,7 +1092,9 @@ impl SwitchControl {
     }
 
     pub fn stage_write_unsettled(&self) -> bool {
-        self.request.as_ref().is_some_and(|r| r.stage_write_unsettled)
+        self.request
+            .as_ref()
+            .is_some_and(|r| r.stage_write_unsettled)
     }
 
     pub fn stage_write_rejected_before_bytes(&mut self) {
@@ -1105,7 +1106,9 @@ impl SwitchControl {
 
     /// Called only by explicit Stop with current native proof checked under the input lane.
     pub fn retire_unwritten_for_stop(&mut self, current_guard: ModelStageGuard) -> bool {
-        if !current_guard.is_unproved_native_boundary() || self.barrier.is_some() || self.check_composer
+        if !current_guard.is_unproved_native_boundary()
+            || self.barrier.is_some()
+            || self.check_composer
         {
             return false;
         }
@@ -1113,7 +1116,8 @@ impl SwitchControl {
             r.reason == Some(QUEUED)
                 && r.sent_at.is_none()
                 && !r.stage_write_unsettled
-                && r.stage_guard.is_some_and(ModelStageGuard::is_unproved_native_boundary)
+                && r.stage_guard
+                    .is_some_and(ModelStageGuard::is_unproved_native_boundary)
         }) else {
             return false;
         };
@@ -1140,7 +1144,10 @@ impl SwitchControl {
         let timed_out = if guard.waiting_for_composer() {
             r.unproved_wait_started_at = None;
             now.saturating_duration_since(*r.phase_started_at.get_or_insert(now)) >= STAGE_WAIT
-        } else if matches!(guard, ModelStageGuard::TurnOpen | ModelStageGuard::TurnJoined) {
+        } else if matches!(
+            guard,
+            ModelStageGuard::TurnOpen | ModelStageGuard::TurnJoined
+        ) {
             r.phase_started_at = None;
             r.unproved_wait_started_at = None;
             false
@@ -1245,7 +1252,8 @@ impl SwitchControl {
             r.evidence_after = nexus_common::now();
             r.transcript_floor = transcript_floor;
             if r.step == ActiveStep::Model {
-                if let Some((_, model)) = self.last_response.as_ref().filter(|(id, _)| id == &r.root)
+                if let Some((_, model)) =
+                    self.last_response.as_ref().filter(|(id, _)| id == &r.root)
                 {
                     if r.previous_model.is_none() {
                         r.previous_model = Some(model.clone());
@@ -1357,7 +1365,10 @@ impl Request {
     fn current_command(&self) -> Option<String> {
         match self.step {
             ActiveStep::Model => Some(format!("/model {}", self.model_id)),
-            ActiveStep::Effort => self.effort.as_ref().map(|effort| format!("/effort {effort}")),
+            ActiveStep::Effort => self
+                .effort
+                .as_ref()
+                .map(|effort| format!("/effort {effort}")),
         }
     }
 

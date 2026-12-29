@@ -134,7 +134,8 @@ impl AppState {
                                 let m_pid = manifest.pid;
                                 if m_pid > 0 && m_pid != pid {
                                     // Prefer the verified manifest host pid if os_pid drifted.
-                                    let mid = nexus_common::process_ids::process_identity_for_pid(m_pid)?;
+                                    let mid =
+                                        nexus_common::process_ids::process_identity_for_pid(m_pid)?;
                                     return Some((m_pid, mid.start_time_ticks));
                                 }
                             }
@@ -142,7 +143,8 @@ impl AppState {
                         })
                         .or_else(|| {
                             adopted_manifest.as_ref().and_then(|m| {
-                                let id = nexus_common::process_ids::process_identity_for_pid(m.pid)?;
+                                let id =
+                                    nexus_common::process_ids::process_identity_for_pid(m.pid)?;
                                 Some((m.pid, id.start_time_ticks))
                             })
                         });
@@ -161,9 +163,8 @@ impl AppState {
                             )
                             .is_some();
                         if !adopted_key {
-                            if let Err(error) = self
-                                .session_key_proofs
-                                .mint_session_key_from_stored_handle(
+                            if let Err(error) =
+                                self.session_key_proofs.mint_session_key_from_stored_handle(
                                     std::path::Path::new(&self.nexus_home),
                                     &session.0,
                                     stored_key,
@@ -177,10 +178,8 @@ impl AppState {
                                 );
                             }
                         }
-                        let adopted_agent_id = row
-                            .agent_id
-                            .as_deref()
-                            .unwrap_or(session.0.as_str());
+                        let adopted_agent_id =
+                            row.agent_id.as_deref().unwrap_or(session.0.as_str());
                         // Never hash a stored `sha256:<hex>` handle as if it were a plaintext client key.
                         let mint_client_key = if stored_key.starts_with("sha256:") {
                             ""
@@ -239,10 +238,7 @@ impl AppState {
                     supervisor.kill_and_wait(&session).await;
                     continue;
                 }
-                let adopted_agent_id = row
-                    .agent_id
-                    .as_deref()
-                    .unwrap_or(session.0.as_str());
+                let adopted_agent_id = row.agent_id.as_deref().unwrap_or(session.0.as_str());
                 if !self
                     .adopted_headed_proxy_route_is_live(
                         runtime.harness.as_str(),
@@ -352,8 +348,7 @@ impl AppState {
         match harness {
             "claude"
                 if crate::daemon::proxy_control::claude_route::has_persisted_claude_proxy_route(
-                    home,
-                    &session.0,
+                    home, &session.0,
                 ) =>
             {
                 match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
@@ -363,10 +358,7 @@ impl AppState {
                     agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::claude_route::restore_proxy_route(
-                            self,
-                            agent_id,
-                            &session.0,
-                            &session.0,
+                            self, agent_id, &session.0, &session.0,
                         )
                     },
                 )
@@ -391,8 +383,7 @@ impl AppState {
             }
             "agy"
                 if crate::daemon::proxy_control::agy_route::has_persisted_agy_proxy_route(
-                    home,
-                    &session.0,
+                    home, &session.0,
                 ) =>
             {
                 match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
@@ -402,10 +393,7 @@ impl AppState {
                     agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
-                            self,
-                            agent_id,
-                            &session.0,
-                            &session.0,
+                            self, agent_id, &session.0, &session.0,
                         )
                     },
                 )
@@ -430,8 +418,7 @@ impl AppState {
             }
             "codex"
                 if crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
-                    home,
-                    &session.0,
+                    home, &session.0,
                 ) =>
             {
                 match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
@@ -441,10 +428,7 @@ impl AppState {
                     agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
-                            self,
-                            agent_id,
-                            &session.0,
-                            &session.0,
+                            self, agent_id, &session.0, &session.0,
                         )
                     },
                 )
@@ -469,8 +453,7 @@ impl AppState {
             }
             "hermes"
                 if crate::daemon::proxy_control::hermes_route::has_persisted_hermes_proxy_route(
-                    home,
-                    &session.0,
+                    home, &session.0,
                 ) =>
             {
                 match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
@@ -480,10 +463,7 @@ impl AppState {
                     agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
-                            self,
-                            agent_id,
-                            &session.0,
-                            &session.0,
+                            self, agent_id, &session.0, &session.0,
                         )
                     },
                 )
@@ -506,11 +486,9 @@ impl AppState {
                     }
                 }
             }
-            "pi"
-                if crate::daemon::proxy_control::pi_route::has_persisted_pi_proxy_route(
-                    home,
-                    &session.0,
-                ) =>
+            "pi" if crate::daemon::proxy_control::pi_route::has_persisted_pi_proxy_route(
+                home, &session.0,
+            ) =>
             {
                 match crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
                     "pi",
@@ -519,10 +497,7 @@ impl AppState {
                     agent_proxy_enabled,
                     || {
                         crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
-                            self,
-                            agent_id,
-                            &session.0,
-                            &session.0,
+                            self, agent_id, &session.0, &session.0,
                         )
                     },
                 )
@@ -717,11 +692,11 @@ impl AppState {
             {
                 break;
             }
-            let aid = row
-                .agent_id
-                .as_deref()
-                .unwrap_or(runtime.agent_id.as_str());
-            if self.is_stopped_checked(&session.0, aid).await.unwrap_or(true)
+            let aid = row.agent_id.as_deref().unwrap_or(runtime.agent_id.as_str());
+            if self
+                .is_stopped_checked(&session.0, aid)
+                .await
+                .unwrap_or(true)
                 || self
                     .is_runtime_replaced(aid, &session.0)
                     .await
@@ -837,12 +812,7 @@ impl AppState {
             }
 
             let codex_proxy_attached = self
-                .restore_adopted_headed_proxy_route(
-                    &supervisor,
-                    "codex",
-                    meta.agent_id(),
-                    &session,
-                )
+                .restore_adopted_headed_proxy_route(&supervisor, "codex", meta.agent_id(), &session)
                 .await;
 
             let open_res = tokio::select! {

@@ -1736,9 +1736,7 @@ async fn settled_hook_reports_delivered_failed_refused_and_unknown_in_order() {
         )
         .await;
 
-    let m_failed = home
-        .send(&beta, SendTarget::dm_name("alpha"), "two")
-        .await;
+    let m_failed = home.send(&beta, SendTarget::dm_name("alpha"), "two").await;
     inbox
         .mark_delivery_error(
             &MessageId(m_failed.clone()),
@@ -1825,7 +1823,10 @@ async fn settled_hook_reports_delivered_failed_refused_and_unknown_in_order() {
     assert_eq!(heard[2]["code"], "recipient_purged");
 
     assert_eq!(heard[3]["outcome"], "unknown");
-    assert_eq!(heard[3]["reason"], "native response source readiness timed out");
+    assert_eq!(
+        heard[3]["reason"],
+        "native response source readiness timed out"
+    );
     assert_eq!(heard[3]["code"], "completion_timeout");
 }
 
@@ -1850,7 +1851,10 @@ async fn settled_hook_survives_restart_until_taken() {
         .await
         .unwrap();
     home.state
-        .project_delivery_settlement_for_message_for_test(&MessageId(msg_id.clone()), &alpha.session)
+        .project_delivery_settlement_for_message_for_test(
+            &MessageId(msg_id.clone()),
+            &alpha.session,
+        )
         .await;
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1964,7 +1968,10 @@ async fn settled_hook_hides_notifications_and_remote_messages() {
         .await
         .unwrap();
     home.state
-        .project_delivery_settlement_for_message_for_test(&MessageId(visible.clone()), &alpha.session)
+        .project_delivery_settlement_for_message_for_test(
+            &MessageId(visible.clone()),
+            &alpha.session,
+        )
         .await;
 
     let heard = home.heard_settled(1).await;
@@ -1980,7 +1987,11 @@ async fn settled_hook_fires_when_transport_message_row_is_absent_after_restart()
     let alpha = home.agent("alpha").await;
 
     let msg_id = home
-        .send(&person(), SendTarget::dm_name("alpha"), "in flight at crash")
+        .send(
+            &person(),
+            SendTarget::dm_name("alpha"),
+            "in flight at crash",
+        )
         .await;
     home.take_in(&msg_id).await;
     home.state
@@ -1999,7 +2010,10 @@ async fn settled_hook_fires_when_transport_message_row_is_absent_after_restart()
     home.state
         .store
         .conn
-        .execute("DELETE FROM messages WHERE message_id = ?1", [msg_id.as_str()])
+        .execute(
+            "DELETE FROM messages WHERE message_id = ?1",
+            [msg_id.as_str()],
+        )
         .await
         .unwrap();
     home.state

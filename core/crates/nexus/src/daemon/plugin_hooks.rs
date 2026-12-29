@@ -310,9 +310,7 @@ async fn tell_next_messages(
         ExtensionPointKind::MessageSettled => json!({ "settled": messages }),
         _ => json!({ "messages": messages }),
     };
-    runtime
-        .call_hook(binding, &payload, about, attempt)
-        .await?;
+    runtime.call_hook(binding, &payload, about, attempt).await?;
     notices
         .has_until(listener, last)
         .await
@@ -418,10 +416,7 @@ async fn message_visible_in_transport(
     )))
 }
 
-async fn message_visible_in_identity(
-    store: &Store,
-    message_id: &str,
-) -> Result<bool, NexusError> {
+async fn message_visible_in_identity(store: &Store, message_id: &str) -> Result<bool, NexusError> {
     let conn = store.identity_conn();
     for (table, col) in [
         ("delivery_obligations", "payload_json"),

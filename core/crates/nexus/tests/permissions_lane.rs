@@ -17,13 +17,14 @@ use nexus::daemon::hook_decisions::{
     DecisionReplyPayload, DecisionReplyResult, HeadedScreenSurface, HookDecisionBroker,
     ScreenApprovalTracker,
 };
-use nexus_harness_antigravity::native::approval::agy_screen_approval_detector;
 use nexus::daemon::opencode_plugin_bridge::{OpenCodePluginBridge, OpenCodePluginBridgeOptions};
 use nexus::harness_registry::pi_hook_capabilities;
+use nexus_agent::adapter::opencode::native::PLUGIN_SOURCE as OPENCODE_PLUGIN_SOURCE;
 use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::ApprovalMode;
+use nexus_harness_antigravity::native::approval::agy_screen_approval_detector;
 use nexus_harness_core::{
     CapabilitySupport, HarnessMode, PermissionDecisionOutcome, PermissionOptionKindSpec,
     PermissionOptionSpec, PermissionRequestRecord,
@@ -31,7 +32,6 @@ use nexus_harness_core::{
 use nexus_harness_hermes::gateway_profile::render_hermes_gateway_config_with_approval_mode;
 use nexus_harness_hermes::hooks::hermes_hook_capabilities;
 use nexus_harness_opencode::hooks::opencode_hook_capabilities;
-use nexus_agent::adapter::opencode::native::PLUGIN_SOURCE as OPENCODE_PLUGIN_SOURCE;
 use nexus_store::repos::consumer_bus::{ConsumerBus, Principal};
 use nexus_store::{DaemonStore, Store};
 use serde_json::{json, Value};
@@ -191,7 +191,10 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
         .await;
     assert!(matches!(reply, DecisionReplyResult::Settled(_)));
     let outcome = waiter.await.unwrap().unwrap();
-    assert!(matches!(outcome, PermissionDecisionOutcome::Selected { .. }));
+    assert!(matches!(
+        outcome,
+        PermissionDecisionOutcome::Selected { .. }
+    ));
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     let settled_events = read_sys_permissions(&store).await;
@@ -215,7 +218,9 @@ async fn broker_publishes_open_settled_and_expired_to_sys_permissions_channel() 
         Some(json!({ "command": "pwd" })),
         Some(40),
     );
-    let res2 = broker.request_permission_for_agent("a_triage", req2, None).await;
+    let res2 = broker
+        .request_permission_for_agent("a_triage", req2, None)
+        .await;
     assert!(res2.is_err());
     tokio::time::sleep(Duration::from_millis(120)).await;
     let expired_events = read_sys_permissions(&store).await;
@@ -410,10 +415,7 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         "metadata": { "command": "ls" }
     })
     .to_string();
-    let addr = bridge
-        .endpoint()
-        .base_url()
-        .trim_start_matches("http://");
+    let addr = bridge.endpoint().base_url().trim_start_matches("http://");
     let req_http = format!(
         "POST /permission HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         bridge.endpoint().token(),
@@ -424,8 +426,14 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
     stream.write_all(req_http.as_bytes()).await.unwrap();
     let mut resp = String::new();
     stream.read_to_string(&mut resp).await.unwrap();
-    assert!(resp.contains("200 OK"), "expected 200 OK from /permission: {resp}");
-    assert!(resp.contains("\"allow\""), "expected allow response: {resp}");
+    assert!(
+        resp.contains("200 OK"),
+        "expected 200 OK from /permission: {resp}"
+    );
+    assert!(
+        resp.contains("\"allow\""),
+        "expected allow response: {resp}"
+    );
 
     // 3. Headed hermes: gateway config respects operator ApprovalMode instead of hardcoding off
     let cfg_ask = render_hermes_gateway_config_with_approval_mode(
@@ -435,7 +443,10 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         Some(ApprovalMode::Ask),
     )
     .unwrap();
-    assert!(cfg_ask.contains("mode: manual"), "Ask must map to manual: {cfg_ask}");
+    assert!(
+        cfg_ask.contains("mode: manual"),
+        "Ask must map to manual: {cfg_ask}"
+    );
     let cfg_auto = render_hermes_gateway_config_with_approval_mode(
         "",
         serde_yaml::Mapping::new(),
@@ -443,7 +454,10 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         Some(ApprovalMode::Auto),
     )
     .unwrap();
-    assert!(cfg_auto.contains("mode: smart"), "Auto must map to smart: {cfg_auto}");
+    assert!(
+        cfg_auto.contains("mode: smart"),
+        "Auto must map to smart: {cfg_auto}"
+    );
     let cfg_skip = render_hermes_gateway_config_with_approval_mode(
         "",
         serde_yaml::Mapping::new(),
@@ -451,7 +465,10 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         Some(ApprovalMode::SkipAll),
     )
     .unwrap();
-    assert!(cfg_skip.contains("mode: off"), "SkipAll must map to off: {cfg_skip}");
+    assert!(
+        cfg_skip.contains("mode: off"),
+        "SkipAll must map to off: {cfg_skip}"
+    );
 
     // 4. Headed pi: honestly reports Impossible / "approval not observable"
     let pi_caps = pi_hook_capabilities(HarnessMode::Headed);
@@ -464,17 +481,18 @@ async fn headed_opencode_hermes_and_pi_approval_surfaces_and_acp_elicitation_cap
         CapabilitySupport::Impossible => {}
         CapabilitySupport::Unavailable { reason } => {
             assert!(
-                reason.to_ascii_lowercase().contains("approval not observable"),
+                reason
+                    .to_ascii_lowercase()
+                    .contains("approval not observable"),
                 "pi must surface 'approval not observable': {reason}"
             );
         }
         other => panic!("pi headed approval must not claim support: {other:?}"),
     }
     assert!(
-        pi_caps
-            .entries
-            .iter()
-            .any(|e| format!("{:?}", e.support).to_ascii_lowercase().contains("approval not observable")),
+        pi_caps.entries.iter().any(|e| format!("{:?}", e.support)
+            .to_ascii_lowercase()
+            .contains("approval not observable")),
         "pi headed capabilities must surface 'approval not observable': {pi_caps:?}"
     );
 }
@@ -520,7 +538,9 @@ async fn e2e_guard_all_harnesses_publish_globally_without_open_chat_and_settle_o
         let broker_wait = broker.clone();
         let aid = agent_id.clone();
         let waiter = tokio::spawn(async move {
-            broker_wait.request_permission_for_agent(&aid, req, None).await
+            broker_wait
+                .request_permission_for_agent(&aid, req, None)
+                .await
         });
 
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -704,7 +724,11 @@ async fn e2e_guard_headed_agy_screen_approval_respects_central_auto_approve_poli
         "headed agy with auto-approve OFF must NOT auto-write keystrokes"
     );
     let open = broker.open_pending_for_session("s_agy_headed_off");
-    assert_eq!(open.len(), 1, "headed agy with auto-approve OFF must open one pending card");
+    assert_eq!(
+        open.len(),
+        1,
+        "headed agy with auto-approve OFF must open one pending card"
+    );
     let req_id = open[0].request_id.clone();
 
     tokio::time::sleep(Duration::from_millis(80)).await;

@@ -621,7 +621,9 @@ mod tests {
     }
 
     async fn open_test_store(path: &std::path::Path) -> Store {
-        let store = Store::open(path.to_str().unwrap()).await.expect("open store");
+        let store = Store::open(path.to_str().unwrap())
+            .await
+            .expect("open store");
         ConversationSteps::new(&store)
             .ensure_schema()
             .await
@@ -688,7 +690,10 @@ mod tests {
         all.extend(w2.await.unwrap());
         all.sort_unstable();
         let expected: Vec<u64> = (LIVE_STEP_NUMBER_BASE..LIVE_STEP_NUMBER_BASE + 80).collect();
-        assert_eq!(all, expected, "80 concurrent writes produce exact LIVE_STEP_NUMBER_BASE..+80 with zero duplicates");
+        assert_eq!(
+            all, expected,
+            "80 concurrent writes produce exact LIVE_STEP_NUMBER_BASE..+80 with zero duplicates"
+        );
 
         // Simulate crash/restart by dropping and reopening the SQLite file.
         drop(store);
@@ -771,7 +776,10 @@ mod tests {
 
         let listed = repo.list_steps("sess_late", None, 0, 50).await.unwrap();
         assert_eq!(
-            listed.iter().map(|s| (s.step_number, s.occurred_at_ms)).collect::<Vec<_>>(),
+            listed
+                .iter()
+                .map(|s| (s.step_number, s.occurred_at_ms))
+                .collect::<Vec<_>>(),
             vec![
                 (LIVE_STEP_NUMBER_BASE, 2000),
                 (LIVE_STEP_NUMBER_BASE + 1, 3000),
@@ -947,13 +955,22 @@ mod tests {
 
         let first = number_legacy_records(&parse(&rec_path));
         let second = number_legacy_records(&parse(&rec_path));
-        assert_eq!(first, second, "deterministic numbering across repeated reads");
         assert_eq!(
-            first.iter().map(|v| v["stepNumber"].as_u64().unwrap()).collect::<Vec<_>>(),
+            first, second,
+            "deterministic numbering across repeated reads"
+        );
+        assert_eq!(
+            first
+                .iter()
+                .map(|v| v["stepNumber"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
         assert_eq!(std::fs::read_to_string(&rec_path).unwrap(), raw);
-        assert_eq!(std::fs::metadata(&rec_path).unwrap().modified().unwrap(), mtime_before);
+        assert_eq!(
+            std::fs::metadata(&rec_path).unwrap().modified().unwrap(),
+            mtime_before
+        );
     }
 
     #[tokio::test]
@@ -983,7 +1000,10 @@ mod tests {
                     })
                     .await
                     .unwrap();
-                assert_eq!(alloc.step.step_number, LIVE_STEP_NUMBER_BASE + (i - 1) as u64);
+                assert_eq!(
+                    alloc.step.step_number,
+                    LIVE_STEP_NUMBER_BASE + (i - 1) as u64
+                );
             }
         }
 

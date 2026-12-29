@@ -42,17 +42,28 @@ pub struct MuxInitialSnapshot {
 /// Live events streamed from `mux-host` after the initial snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuxStreamEvent {
-    Output { seq: u64, bytes: Vec<u8> },
-    Resize { cols: u16, rows: u16 },
+    Output {
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
     /// Fail-closed notification that a sequence gap was detected and the client must
     /// reconnect for a fresh atomic `Snapshot`.
-    Lagged { expected: u64, got: u64 },
+    Lagged {
+        expected: u64,
+        got: u64,
+    },
     ViewerInput {
         seq: u64,
         key_seq: u64,
         key_bearing: bool,
     },
-    Exit { exit_code: Option<i32> },
+    Exit {
+        exit_code: Option<i32>,
+    },
     Error(String),
 }
 
@@ -310,25 +321,24 @@ pub async fn probe_canonical_owner(
         };
     }
 
-    let stream = match tokio::time::timeout_at(deadline, MuxStream::connect(&manifest.socket_path))
-        .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(err)) => {
-            return MuxOwnerProbe::LiveUnverified {
-                socket_path: manifest.socket_path.clone(),
-                manifest: Some(manifest),
-                reason: format!("mux observer handshake failed: {}", MuxError::Io(err)),
-            };
-        }
-        Err(_) => {
-            return MuxOwnerProbe::LiveUnverified {
-                socket_path: manifest.socket_path.clone(),
-                manifest: Some(manifest),
-                reason: format!("mux owner probe timed out after {timeout:?}"),
-            };
-        }
-    };
+    let stream =
+        match tokio::time::timeout_at(deadline, MuxStream::connect(&manifest.socket_path)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: manifest.socket_path.clone(),
+                    manifest: Some(manifest),
+                    reason: format!("mux observer handshake failed: {}", MuxError::Io(err)),
+                };
+            }
+            Err(_) => {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: manifest.socket_path.clone(),
+                    manifest: Some(manifest),
+                    reason: format!("mux owner probe timed out after {timeout:?}"),
+                };
+            }
+        };
     let peer_pid = stream.peer_pid();
 
     match tokio::time::timeout_at(
@@ -429,7 +439,15 @@ impl MuxClient {
         socket_path: &str,
         token: &str,
         role: ClientRole,
-    ) -> Result<(Self, MuxHello, MuxInitialSnapshot, mpsc::Receiver<MuxStreamEvent>), MuxError> {
+    ) -> Result<
+        (
+            Self,
+            MuxHello,
+            MuxInitialSnapshot,
+            mpsc::Receiver<MuxStreamEvent>,
+        ),
+        MuxError,
+    > {
         let stream = MuxStream::connect(socket_path).await?;
         Self::connect_stream(stream, token, role).await
     }
@@ -438,7 +456,15 @@ impl MuxClient {
         stream: MuxStream,
         token: &str,
         role: ClientRole,
-    ) -> Result<(Self, MuxHello, MuxInitialSnapshot, mpsc::Receiver<MuxStreamEvent>), MuxError> {
+    ) -> Result<
+        (
+            Self,
+            MuxHello,
+            MuxInitialSnapshot,
+            mpsc::Receiver<MuxStreamEvent>,
+        ),
+        MuxError,
+    > {
         let (mut reader, mut writer) = tokio::io::split(stream);
 
         write_client_frame(
@@ -481,8 +507,7 @@ impl MuxClient {
         };
 
         let negotiated_version = hello.protocol_version;
-        if negotiated_version != PROTOCOL_VERSION && negotiated_version != LEGACY_PROTOCOL_VERSION
-        {
+        if negotiated_version != PROTOCOL_VERSION && negotiated_version != LEGACY_PROTOCOL_VERSION {
             return Err(MuxError::UnsupportedProtocolVersion {
                 expected: PROTOCOL_VERSION,
                 actual: negotiated_version,
@@ -576,12 +601,20 @@ impl MuxClient {
                             break;
                         }
                         last_seq = seq;
-                        if ev_tx.send(MuxStreamEvent::Output { seq, bytes }).await.is_err() {
+                        if ev_tx
+                            .send(MuxStreamEvent::Output { seq, bytes })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
                     Ok(HostFrame::Resize { cols, rows }) => {
-                        if ev_tx.send(MuxStreamEvent::Resize { cols, rows }).await.is_err() {
+                        if ev_tx
+                            .send(MuxStreamEvent::Resize { cols, rows })
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }

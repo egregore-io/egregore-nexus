@@ -333,7 +333,10 @@ fn details_repaint_with_footer_currently_missing_does_not_certify_main() {
     let pane = "main › Worker\nworked 3s · 1 steps · ID: child\n────────────────────\nTranscript example:\n────────────────────\n> \n────────────────────\n";
     let view = TuiSubmitStrategy::Antigravity.inspect_terminal_view(pane, pane);
     assert!(
-        matches!(view, TerminalViewState::SubagentTranscript { exit_key: None, .. }),
+        matches!(
+            view,
+            TerminalViewState::SubagentTranscript { exit_key: None, .. }
+        ),
         "observed {view:?}"
     );
 }
@@ -343,7 +346,10 @@ fn details_with_stop_hint_and_no_composer_must_not_authorize_escape() {
     let pane = "main › Worker\nworked 3s · 1 steps · ID: child\n────────────────────\nOutput\nesc to stop\n";
     let view = TuiSubmitStrategy::Antigravity.inspect_terminal_view(pane, pane);
     assert!(
-        matches!(view, TerminalViewState::SubagentTranscript { exit_key: None, .. }),
+        matches!(
+            view,
+            TerminalViewState::SubagentTranscript { exit_key: None, .. }
+        ),
         "observed {view:?}"
     );
 }

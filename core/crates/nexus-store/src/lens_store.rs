@@ -297,18 +297,28 @@ pub trait LensStoreBackend: Send + Sync {
     fn read(
         &self,
         req: LensReadRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensReadResult, LensStoreError>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensReadResult, LensStoreError>> + Send + '_>,
+    >;
 
     fn batch(
         &self,
         req: LensBatchRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensBatchResult, LensStoreError>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensBatchResult, LensStoreError>> + Send + '_>,
+    >;
 
     fn receipt(
         &self,
         caller_principal: String,
         mutation_id: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<LensMutationReceipt>, LensStoreError>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<LensMutationReceipt>, LensStoreError>>
+                + Send
+                + '_,
+        >,
+    >;
 
     fn changes(
         &self,
@@ -316,7 +326,9 @@ pub trait LensStoreBackend: Send + Sync {
         subject: Option<String>,
         after_seq: i64,
         limit: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensChangesPage, LensStoreError>> + Send + '_>>;
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensChangesPage, LensStoreError>> + Send + '_>,
+    >;
 
     fn subscribe_changes(&self) -> broadcast::Receiver<LensChangeSignal>;
 }
@@ -431,7 +443,13 @@ impl SqliteLensStore {
                         return;
                     }
                 };
-                run_writer_loop(raw, thread_queue, thread_change_tx, change_keep, receipt_keep);
+                run_writer_loop(
+                    raw,
+                    thread_queue,
+                    thread_change_tx,
+                    change_keep,
+                    receipt_keep,
+                );
                 unsafe {
                     ffi::sqlite3_close_v2(raw);
                 }
@@ -479,7 +497,9 @@ impl LensStoreBackend for SqliteLensStore {
     fn read(
         &self,
         req: LensReadRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensReadResult, LensStoreError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensReadResult, LensStoreError>> + Send + '_>,
+    > {
         Box::pin(async move {
             validate_read_request(&req)?;
             let _permit = tokio::time::timeout(
@@ -507,7 +527,9 @@ impl LensStoreBackend for SqliteLensStore {
     fn batch(
         &self,
         req: LensBatchRequest,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensBatchResult, LensStoreError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensBatchResult, LensStoreError>> + Send + '_>,
+    > {
         Box::pin(async move {
             validate_batch_request(&req)?;
             let (tx, rx) = oneshot::channel();
@@ -515,7 +537,9 @@ impl LensStoreBackend for SqliteLensStore {
                 let (lock, cv) = &*self.queue;
                 let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.shutdown {
-                    return Err(LensStoreError::Backend("lens store writer shut down".into()));
+                    return Err(LensStoreError::Backend(
+                        "lens store writer shut down".into(),
+                    ));
                 }
                 if guard.items.len() >= MAX_LENS_WRITER_QUEUE_DEPTH {
                     return Err(LensStoreError::ResourceExhausted(
@@ -538,7 +562,13 @@ impl LensStoreBackend for SqliteLensStore {
         &self,
         caller_principal: String,
         mutation_id: String,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<LensMutationReceipt>, LensStoreError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<LensMutationReceipt>, LensStoreError>>
+                + Send
+                + '_,
+        >,
+    > {
         Box::pin(async move {
             if mutation_id.is_empty() || mutation_id.len() > MAX_LENS_MUTATION_ID_BYTES {
                 return Err(LensStoreError::Invalid("invalid mutationId".into()));
@@ -571,7 +601,9 @@ impl LensStoreBackend for SqliteLensStore {
         subject: Option<String>,
         after_seq: i64,
         limit: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<LensChangesPage, LensStoreError>> + Send + '_>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<LensChangesPage, LensStoreError>> + Send + '_>,
+    > {
         Box::pin(async move {
             if let Some(ref s) = subject {
                 if s.len() > MAX_LENS_SUBJECT_BYTES {
@@ -692,13 +724,18 @@ fn validate_batch_request(req: &LensBatchRequest) -> Result<(), LensStoreError> 
                 )));
             }
         }
-        let count = op.rows.as_ref().map_or(usize::from(op.row.is_some()), Vec::len);
+        let count = op
+            .rows
+            .as_ref()
+            .map_or(usize::from(op.row.is_some()), Vec::len);
         remaining = remaining.checked_sub(count).ok_or_else(|| {
             LensStoreError::Invalid(format!("batch exceeds {MAX_LENS_BATCH_ROWS} rows"))
         })?;
         for row in op.row.iter().chain(op.rows.iter().flatten()) {
             if row.is_empty() {
-                return Err(LensStoreError::Invalid(format!("operation {idx} has an empty row")));
+                return Err(LensStoreError::Invalid(format!(
+                    "operation {idx} has an empty row"
+                )));
             }
             for k in row.keys() {
                 validate_lens_ident(k, "row column")?;
@@ -857,9 +894,8 @@ fn exec_sql_retry(raw: *mut ffi::sqlite3, sql: &str) -> Result<(), LensStoreErro
     let c_sql = CString::new(sql).map_err(|_| LensStoreError::Backend("NUL in SQL".into()))?;
     for attempt in 0..=BUSY_RETRY_ATTEMPTS {
         let mut errmsg: *mut c_char = ptr::null_mut();
-        let rc = unsafe {
-            ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg)
-        };
+        let rc =
+            unsafe { ffi::sqlite3_exec(raw, c_sql.as_ptr(), None, ptr::null_mut(), &mut errmsg) };
         if rc == ffi::SQLITE_OK {
             return Ok(());
         }
@@ -873,8 +909,7 @@ fn exec_sql_retry(raw: *mut ffi::sqlite3, sql: &str) -> Result<(), LensStoreErro
             last_err(raw)
         };
         let base = rc & 0xff;
-        if (base == ffi::SQLITE_BUSY || base == ffi::SQLITE_LOCKED)
-            && attempt < BUSY_RETRY_ATTEMPTS
+        if (base == ffi::SQLITE_BUSY || base == ffi::SQLITE_LOCKED) && attempt < BUSY_RETRY_ATTEMPTS
         {
             thread::sleep(Duration::from_millis((5u64 << attempt.min(3)).min(50)));
             continue;
@@ -887,7 +922,8 @@ fn exec_sql_retry(raw: *mut ffi::sqlite3, sql: &str) -> Result<(), LensStoreErro
 fn prepare_stmt(raw: *mut ffi::sqlite3, sql: &str) -> Result<StmtGuard, LensStoreError> {
     let c_sql = CString::new(sql).map_err(|_| LensStoreError::Backend("NUL in SQL".into()))?;
     let mut stmt: *mut ffi::sqlite3_stmt = ptr::null_mut();
-    let rc = unsafe { ffi::sqlite3_prepare_v2(raw, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
+    let rc =
+        unsafe { ffi::sqlite3_prepare_v2(raw, c_sql.as_ptr(), -1, &mut stmt, ptr::null_mut()) };
     if rc != ffi::SQLITE_OK || stmt.is_null() {
         if !stmt.is_null() {
             unsafe {
@@ -1180,8 +1216,8 @@ fn execute_read(
                             ffi::SQLITE_TEXT => Value::String(col_text(stmt.0, cidx)),
                             ffi::SQLITE_BLOB => {
                                 let p = unsafe { ffi::sqlite3_column_blob(stmt.0, cidx) };
-                                let len =
-                                    unsafe { ffi::sqlite3_column_bytes(stmt.0, cidx) }.max(0) as usize;
+                                let len = unsafe { ffi::sqlite3_column_bytes(stmt.0, cidx) }.max(0)
+                                    as usize;
                                 let bytes = if p.is_null() || len == 0 {
                                     &[][..]
                                 } else {
@@ -1345,7 +1381,10 @@ fn read_changes_page(
                 _ => return Err(LensStoreError::Backend(last_err(raw))),
             }
         }
-        let next_seq = events.last().map(|e| e.seq).unwrap_or(after_seq.max(latest_seq));
+        let next_seq = events
+            .last()
+            .map(|e| e.seq)
+            .unwrap_or(after_seq.max(latest_seq));
         Ok(LensChangesPage {
             gap: false,
             reason: None,
@@ -1449,8 +1488,11 @@ fn execute_one_write(
             sql.push(')');
             if op.op == LensWriteOpKind::Upsert {
                 if !op.conflict_columns.is_empty() {
-                    let conf: Vec<String> =
-                        op.conflict_columns.iter().map(|c| format!("\"{c}\"")).collect();
+                    let conf: Vec<String> = op
+                        .conflict_columns
+                        .iter()
+                        .map(|c| format!("\"{c}\""))
+                        .collect();
                     let updates: Vec<String> = sorted
                         .keys()
                         .filter(|k| !op.conflict_columns.iter().any(|c| c == **k))
@@ -1548,7 +1590,9 @@ fn execute_one_write(
 fn is_valid_file_identity_id(id: &str) -> bool {
     id.len() == 37
         && id.starts_with("file_")
-        && id[5..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && id[5..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_file_identity_location_collision(
@@ -1581,7 +1625,11 @@ fn is_file_identity_location_collision(
         if !is_valid_file_identity_id(file_id) {
             return Ok(false);
         }
-        let Some(path) = row.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(path) = row
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             return Ok(false);
         };
         let _ = path;
@@ -1631,34 +1679,43 @@ fn execute_batch(
     exec_sql_retry(raw, "BEGIN IMMEDIATE;")?;
 
     // 1. Check mutationId receipt inside write txn.
-    let existing = (|| -> Result<Option<(String, String, String, i64, i64, String, i64)>, LensStoreError> {
-        let stmt = prepare_stmt(
+    let existing =
+        (|| -> Result<Option<(String, String, String, i64, i64, String, i64)>, LensStoreError> {
+            let stmt = prepare_stmt(
             raw,
             "SELECT caller_principal, subject, intent_digest, committed_revision, seq, result_json, created_at_ms
              FROM _lens_mutation_receipts WHERE mutation_id = ?1",
         )?;
-        bind_vals(raw, stmt.0, &[SqlVal::Text(req.mutation_id.clone())])?;
-        match unsafe { ffi::sqlite3_step(stmt.0) } {
-            ffi::SQLITE_ROW => Ok(Some((
-                col_text(stmt.0, 0),
-                col_text(stmt.0, 1),
-                col_text(stmt.0, 2),
-                unsafe { ffi::sqlite3_column_int64(stmt.0, 3) },
-                unsafe { ffi::sqlite3_column_int64(stmt.0, 4) },
-                col_text(stmt.0, 5),
-                unsafe { ffi::sqlite3_column_int64(stmt.0, 6) },
-            ))),
-            ffi::SQLITE_DONE => Ok(None),
-            _ => Err(LensStoreError::Backend(last_err(raw))),
-        }
-    })();
+            bind_vals(raw, stmt.0, &[SqlVal::Text(req.mutation_id.clone())])?;
+            match unsafe { ffi::sqlite3_step(stmt.0) } {
+                ffi::SQLITE_ROW => Ok(Some((
+                    col_text(stmt.0, 0),
+                    col_text(stmt.0, 1),
+                    col_text(stmt.0, 2),
+                    unsafe { ffi::sqlite3_column_int64(stmt.0, 3) },
+                    unsafe { ffi::sqlite3_column_int64(stmt.0, 4) },
+                    col_text(stmt.0, 5),
+                    unsafe { ffi::sqlite3_column_int64(stmt.0, 6) },
+                ))),
+                ffi::SQLITE_DONE => Ok(None),
+                _ => Err(LensStoreError::Backend(last_err(raw))),
+            }
+        })();
 
     match existing {
         Err(err) => {
             let _ = exec_sql_retry(raw, "ROLLBACK;");
             return Err(err);
         }
-        Ok(Some((stored_caller, stored_subject, stored_digest, rev, seq, result_raw, created_ms))) => {
+        Ok(Some((
+            stored_caller,
+            stored_subject,
+            stored_digest,
+            rev,
+            seq,
+            result_raw,
+            created_ms,
+        ))) => {
             let _ = exec_sql_retry(raw, "ROLLBACK;");
             if stored_caller != req.caller_principal {
                 return Err(LensStoreError::Forbidden(

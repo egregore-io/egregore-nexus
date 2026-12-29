@@ -156,17 +156,40 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
 
-        save_identity_mode(home, "a_triage", PersistedRuntimeMode::Headed, Some("claude"), Some("pty")).unwrap();
-        save_identity_mode(home, "a_kernel", PersistedRuntimeMode::Headless, Some("agy"), Some("acp")).unwrap();
-        save_identity_mode(home, "a_rover", PersistedRuntimeMode::Headed, Some("codex"), Some("codex-appserver")).unwrap();
+        save_identity_mode(
+            home,
+            "a_triage",
+            PersistedRuntimeMode::Headed,
+            Some("claude"),
+            Some("pty"),
+        )
+        .unwrap();
+        save_identity_mode(
+            home,
+            "a_kernel",
+            PersistedRuntimeMode::Headless,
+            Some("agy"),
+            Some("acp"),
+        )
+        .unwrap();
+        save_identity_mode(
+            home,
+            "a_rover",
+            PersistedRuntimeMode::Headed,
+            Some("codex"),
+            Some("codex-appserver"),
+        )
+        .unwrap();
 
         // Explicit transport stays untouched (never auto-switched).
         assert_eq!(
-            resolve_effective_transport(home, Some("a_triage"), Some("pty"), Some("claude")).as_deref(),
+            resolve_effective_transport(home, Some("a_triage"), Some("pty"), Some("claude"))
+                .as_deref(),
             Some("pty")
         );
         assert_eq!(
-            resolve_effective_transport(home, Some("a_kernel"), Some("acp"), Some("agy")).as_deref(),
+            resolve_effective_transport(home, Some("a_kernel"), Some("acp"), Some("agy"))
+                .as_deref(),
             Some("acp")
         );
 
@@ -185,7 +208,14 @@ mod tests {
         );
 
         // Switching mode explicitly updates the persisted preference.
-        save_identity_mode(home, "a_kernel", PersistedRuntimeMode::Headed, Some("agy"), Some("pty")).unwrap();
+        save_identity_mode(
+            home,
+            "a_kernel",
+            PersistedRuntimeMode::Headed,
+            Some("agy"),
+            Some("pty"),
+        )
+        .unwrap();
         assert_eq!(
             load_identity_mode(home, "a_kernel").unwrap().mode,
             PersistedRuntimeMode::Headed

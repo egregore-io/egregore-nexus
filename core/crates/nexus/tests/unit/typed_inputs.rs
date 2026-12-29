@@ -24,8 +24,14 @@ fn the_same_words_sent_twice_stay_two_messages() {
     assert!(sight(&tracker, "go on", 9));
     assert_eq!(tracker.typed_seen(second), Some("proxy"));
 
-    assert_eq!(tracker.claim_native_row(S, "go on").as_deref(), Some("lens:1"));
-    assert_eq!(tracker.claim_native_row(S, "go on").as_deref(), Some("lens:2"));
+    assert_eq!(
+        tracker.claim_native_row(S, "go on").as_deref(),
+        Some("lens:1")
+    );
+    assert_eq!(
+        tracker.claim_native_row(S, "go on").as_deref(),
+        Some("lens:2")
+    );
     assert_eq!(tracker.claim_native_row(S, "go on"), None);
 }
 
@@ -57,9 +63,13 @@ fn every_sign_counts_for_the_message_it_names() {
 fn a_message_tried_again_remembers_that_the_proxy_saw_it() {
     let tracker = DeliveryConfirmationTracker::new();
     tracker.expect_typed(S, "coloring is off too right?", Some("lens:1"));
-    tracker.begin_typed(S, "coloring is off too right?").unwrap();
+    tracker
+        .begin_typed(S, "coloring is off too right?")
+        .unwrap();
     assert!(sight(&tracker, "coloring is off too right?", 3));
     tracker.expect_typed(S, "coloring is off too right?", Some("lens:1"));
-    let again = tracker.begin_typed(S, "coloring is off too right?").unwrap();
+    let again = tracker
+        .begin_typed(S, "coloring is off too right?")
+        .unwrap();
     assert_eq!(tracker.typed_seen(again), Some("proxy"));
 }

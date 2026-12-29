@@ -244,7 +244,10 @@ fn collect_merkle_proof_steps(
 
 /// Exact proof depth (number of sibling hashes) for `target_index` in an RFC 6962 tree of size
 /// `leaf_count`. Always `<= ceil(log2(leaf_count))`.
-pub fn expected_merkle_proof_steps(target_index: usize, leaf_count: usize) -> Option<Vec<MerkleProofSide>> {
+pub fn expected_merkle_proof_steps(
+    target_index: usize,
+    leaf_count: usize,
+) -> Option<Vec<MerkleProofSide>> {
     if leaf_count == 0 || target_index >= leaf_count {
         return None;
     }
@@ -312,7 +315,8 @@ pub fn verify_merkle_inclusion_proof(
             proof.leaf_count, expected_leaf_count
         ));
     }
-    let Some(expected_sides) = expected_merkle_proof_steps(proof.leaf_index, proof.leaf_count) else {
+    let Some(expected_sides) = expected_merkle_proof_steps(proof.leaf_index, proof.leaf_count)
+    else {
         return Err(format!(
             "merkle proof leaf_index {} out of range for leaf_count {}",
             proof.leaf_index, proof.leaf_count
@@ -335,11 +339,7 @@ pub fn verify_merkle_inclusion_proof(
     }
 
     let mut acc = expected_leaf;
-    for (idx, (step, expected_side)) in proof
-        .siblings
-        .iter()
-        .zip(expected_sides.iter())
-        .enumerate()
+    for (idx, (step, expected_side)) in proof.siblings.iter().zip(expected_sides.iter()).enumerate()
     {
         if step.position != *expected_side {
             return Err(format!(
@@ -357,7 +357,9 @@ pub fn verify_merkle_inclusion_proof(
 
     let computed_root = hex_lower(&acc);
     if !constant_time_eq(computed_root.as_bytes(), expected_root.as_bytes()) {
-        return Err("merkle proof recomputed root does not match checkpoint merkle_root".to_string());
+        return Err(
+            "merkle proof recomputed root does not match checkpoint merkle_root".to_string(),
+        );
     }
     Ok(())
 }
@@ -447,10 +449,7 @@ pub fn verify_checkpoint_chain(
             }
         }
         if let Err(err) = verify_checkpoint_record(cp) {
-            errors.push(format!(
-                "checkpoint[{idx}] ({}): {err}",
-                cp.checkpoint_id
-            ));
+            errors.push(format!("checkpoint[{idx}] ({}): {err}", cp.checkpoint_id));
         }
         if cp.prev_checkpoint_hash.as_deref() != prev_cp_hash {
             errors.push(format!(
@@ -498,14 +497,20 @@ pub async fn create_checkpoint(
     let mints_repo = SessionMints::new(store);
     let cp_repo = SessionMintCheckpoints::new(store);
 
-    let key_row = mints_repo.get_identity_key(agent_id).await?.ok_or_else(|| {
-        NexusError::NotFound(format!("no identity mint key found for agent '{agent_id}'"))
-    })?;
+    let key_row = mints_repo
+        .get_identity_key(agent_id)
+        .await?
+        .ok_or_else(|| {
+            NexusError::NotFound(format!("no identity mint key found for agent '{agent_id}'"))
+        })?;
     verify_identity_key_attestation(&key_row).map_err(NexusError::Invalid)?;
 
     let existing_checkpoints = cp_repo.list_checkpoints(agent_id).await?;
-    let cp_errors =
-        verify_checkpoint_chain(agent_id, Some(&key_row.identity_pubkey), &existing_checkpoints);
+    let cp_errors = verify_checkpoint_chain(
+        agent_id,
+        Some(&key_row.identity_pubkey),
+        &existing_checkpoints,
+    );
     if !cp_errors.is_empty() {
         return Err(NexusError::Invalid(format!(
             "refusing to checkpoint agent '{agent_id}' with corrupt existing checkpoint chain: {}",
@@ -623,8 +628,11 @@ pub async fn create_checkpoint(
         identity_sig: String::new(),
     };
     cp.checkpoint_hash = canonical_checkpoint_hash(&cp);
-    let (signed_pubkey, sig_b64) =
-        mint_service.sign_domain_payload(agent_id, CHECKPOINT_SIG_DOMAIN, cp.checkpoint_hash.as_bytes())?;
+    let (signed_pubkey, sig_b64) = mint_service.sign_domain_payload(
+        agent_id,
+        CHECKPOINT_SIG_DOMAIN,
+        cp.checkpoint_hash.as_bytes(),
+    )?;
     if signed_pubkey != key_row.identity_pubkey {
         return Err(NexusError::Invalid(format!(
             "identity mint key mismatch while signing checkpoint for '{agent_id}'"
@@ -701,9 +709,12 @@ pub async fn prove_ancestry(
     let mints_repo = SessionMints::new(store);
     let cp_repo = SessionMintCheckpoints::new(store);
 
-    let identity_key = mints_repo.get_identity_key(agent_id).await?.ok_or_else(|| {
-        NexusError::NotFound(format!("no identity mint key found for agent '{agent_id}'"))
-    })?;
+    let identity_key = mints_repo
+        .get_identity_key(agent_id)
+        .await?
+        .ok_or_else(|| {
+            NexusError::NotFound(format!("no identity mint key found for agent '{agent_id}'"))
+        })?;
     let checkpoints = cp_repo.list_checkpoints(agent_id).await?;
     let active_tail = cp_repo
         .list_hot_mints_for_agent(agent_id, MAX_ARCHIVE_BATCH)
@@ -838,7 +849,10 @@ pub fn verify_ancestry_offline(
     if let Err(err) = verify_identity_key_attestation(&bundle.identity_key) {
         errors.push(format!("identity key attestation invalid: {err}"));
     }
-    if let Some(expected_pk) = expected_identity_pubkey.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(expected_pk) = expected_identity_pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !constant_time_eq(
             bundle.identity_key.identity_pubkey.as_bytes(),
             expected_pk.as_bytes(),
@@ -846,7 +860,10 @@ pub fn verify_ancestry_offline(
             errors.push("identity_pubkey does not match expected trusted identity key".to_string());
         }
     }
-    if let Some(expected_op) = expected_operator_pubkey.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(expected_op) = expected_operator_pubkey
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !constant_time_eq(
             bundle.identity_key.attested_by_pubkey.as_bytes(),
             expected_op.as_bytes(),
@@ -945,7 +962,9 @@ pub fn verify_ancestry_offline(
                                 }
                             }
                             Err(_) => {
-                                errors.push("checkpoint mint_count exceeds platform usize".to_string());
+                                errors.push(
+                                    "checkpoint mint_count exceeds platform usize".to_string(),
+                                );
                             }
                         }
                     }
@@ -956,23 +975,17 @@ pub fn verify_ancestry_offline(
             if bundle.merkle_proof.is_some() {
                 errors.push("active ancestry proof must not include merkle_proof".to_string());
             }
-            if !bundle
-                .active_tail
-                .iter()
-                .any(|m| m.mint_id == bundle.target_mint.mint_id && m.mint_hash == bundle.target_mint.mint_hash)
-            {
-                errors.push(
-                    "active target_mint is not present in bundle active_tail".to_string(),
-                );
+            if !bundle.active_tail.iter().any(|m| {
+                m.mint_id == bundle.target_mint.mint_id
+                    && m.mint_hash == bundle.target_mint.mint_hash
+            }) {
+                errors.push("active target_mint is not present in bundle active_tail".to_string());
             }
         }
     }
 
     // 5. Verify hot active tail linked cleanly from the latest checkpoint (or genesis if none).
-    let mut prev_hash = bundle
-        .checkpoints
-        .last()
-        .map(|cp| cp.to_mint_hash.clone());
+    let mut prev_hash = bundle.checkpoints.last().map(|cp| cp.to_mint_hash.clone());
     for (idx, mint) in bundle.active_tail.iter().enumerate() {
         if mint.agent_id != bundle.agent_id {
             errors.push(format!(
@@ -987,10 +1000,7 @@ pub fn verify_ancestry_offline(
             ));
         }
         if let Err(err) = verify_mint_record(mint) {
-            errors.push(format!(
-                "active_tail[{idx}] ({}): {err}",
-                mint.mint_id
-            ));
+            errors.push(format!("active_tail[{idx}] ({}): {err}", mint.mint_id));
         }
         if mint.prev_mint_hash != prev_hash {
             errors.push(format!(
@@ -1025,14 +1035,19 @@ pub fn verify_ancestry_offline(
                 )),
             }
         } else {
-            match bundle.active_tail.iter().find(|m| m.mint_id == h.head_mint_id) {
+            match bundle
+                .active_tail
+                .iter()
+                .find(|m| m.mint_id == h.head_mint_id)
+            {
                 None => errors.push(format!(
                     "head points to mint '{}' not present in active_tail",
                     h.head_mint_id
                 )),
                 Some(m) => {
                     if m.mint_hash != h.head_mint_hash || m.session_id != h.head_session_id {
-                        errors.push("head hash/session disagrees with active_tail mint".to_string());
+                        errors
+                            .push("head hash/session disagrees with active_tail mint".to_string());
                     }
                     if m.retired_at_ms.is_some() {
                         errors.push("head points to a retired mint".to_string());

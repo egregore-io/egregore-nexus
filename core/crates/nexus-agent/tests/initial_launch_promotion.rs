@@ -928,7 +928,10 @@ async fn ready_session_can_respawn_after_external_process_death() {
     assert!(!agent.can_respawn(&session()));
     let attached = created(&agent).await;
     attached.promotion.promote(&Guard).await.unwrap();
-    assert_eq!(agent.session_phase(&session()), Some(InitialLaunchPhase::Ready));
+    assert_eq!(
+        agent.session_phase(&session()),
+        Some(InitialLaunchPhase::Ready)
+    );
     assert!(agent.is_live(&session()));
     // Once promoted to Ready, a dead adapter must never be blocked as "retained and not Ready".
     assert!(agent.can_respawn(&session()));
@@ -1001,10 +1004,7 @@ async fn initial_launch_loads_saved_launch_config_instructions_for_fresh_headles
             "default",
             prepared,
             Some(tmp_path.to_string_lossy().into_owned()),
-            vec![(
-                "NEXUS_HOME".into(),
-                tmp_path.to_string_lossy().into_owned(),
-            )],
+            vec![("NEXUS_HOME".into(), tmp_path.to_string_lossy().into_owned())],
             None,
             false,
             Arc::new(Lifecycle(life)),

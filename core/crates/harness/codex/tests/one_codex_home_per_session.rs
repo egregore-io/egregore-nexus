@@ -190,7 +190,10 @@ async fn hard_rule_never_writes_into_host_codex_home() {
             .join(sid)
             .join("codex-home");
         assert_eq!(resolved.codex_home, expected_home);
-        assert_eq!(resolved.state_source_home.as_deref(), Some(host_codex.as_path()));
+        assert_eq!(
+            resolved.state_source_home.as_deref(),
+            Some(host_codex.as_path())
+        );
         assert!(
             !nexus_home.join("runtime/codex-sessions").exists(),
             "must never create legacy runtime/codex-sessions second layer"
@@ -209,14 +212,23 @@ async fn hard_rule_never_writes_into_host_codex_home() {
         let (status, count) = read_backfill_status_and_thread_count(&dst_state).await;
         assert_eq!(status.as_deref(), Some("complete"));
         assert_eq!(count, 1);
-        assert!(resolved.codex_home.join("skills/user-skill/SKILL.md").exists());
+        assert!(resolved
+            .codex_home
+            .join("skills/user-skill/SKILL.md")
+            .exists());
     }
 
     // Verify host ~/.codex was NEVER mutated (no nexus-bus skill, no extra files, config intact).
     assert!(!host_codex.join("skills/nexus-bus").exists());
-    assert_eq!(sorted_dir_entries(&host_codex.join("skills")), host_skills_before);
+    assert_eq!(
+        sorted_dir_entries(&host_codex.join("skills")),
+        host_skills_before
+    );
     assert_eq!(sorted_dir_entries(&host_codex), host_entries_before);
-    assert_eq!(std::fs::read(host_codex.join("config.toml")).unwrap(), host_config_before);
+    assert_eq!(
+        std::fs::read(host_codex.join("config.toml")).unwrap(),
+        host_config_before
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -342,7 +354,10 @@ async fn all_four_launch_paths_resolve_one_codex_home_with_complete_state_under_
         cwd: Some(cwd.to_string_lossy().into_owned()),
         env: vec![
             ("NEXUS_SESSION_ID".into(), "s_acp_acct".into()),
-            ("CODEX_HOME".into(), acct_home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                acct_home.to_string_lossy().into_owned(),
+            ),
             (
                 "NEXUS_CODEX_ACP_CMD".into(),
                 wrapper.to_string_lossy().into_owned(),
@@ -366,7 +381,8 @@ async fn all_four_launch_paths_resolve_one_codex_home_with_complete_state_under_
         PathBuf::from(std::fs::read_to_string(&marker).unwrap()),
         acct_home
     );
-    let (st2a, cnt2a) = read_backfill_status_and_thread_count(&acct_home.join("state_5.sqlite")).await;
+    let (st2a, cnt2a) =
+        read_backfill_status_and_thread_count(&acct_home.join("state_5.sqlite")).await;
     assert_eq!(st2a.as_deref(), Some("complete"));
     assert_eq!(cnt2a, 1);
     adapter2a.kill().await;

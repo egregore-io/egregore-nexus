@@ -976,7 +976,10 @@ async fn seam4_headed_claude_live_revive_reattaches_revoked_model_observer() {
         )
         .await
         .unwrap();
-    let owner = Arc::new(ClaudeTurnCompletion::new(Some("beacon-native".into()), None));
+    let owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("beacon-native".into()),
+        None,
+    ));
     supervisor
         .claude_completions
         .lock()
@@ -1332,7 +1335,11 @@ while True:
 
     // Phase 3 (COLD REVIVE): Kill bridge + materialize offline, then revive cold and verify
     // observerActive, model, usage, and context all come back again.
-    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
+    state
+        .pty_supervisor()
+        .unwrap()
+        .kill_and_wait(&session)
+        .await;
     state.presence.materialize_offline(&session).await.unwrap();
     std::fs::write(dir.path().join("cold-phase"), b"").unwrap();
     state
@@ -1529,7 +1536,11 @@ while True:
     assert_eq!(payload["modelReport"]["observerActive"], true);
 
     // Negative control: a conflicting foreign backend must still fail closed.
-    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
+    state
+        .pty_supervisor()
+        .unwrap()
+        .kill_and_wait(&session)
+        .await;
     state.presence.materialize_offline(&session).await.unwrap();
     let foreign = nexus_contracts::RuntimeModelReport {
         backend: nexus_contracts::ModelReportBackend::new("claude.transcript").unwrap(),

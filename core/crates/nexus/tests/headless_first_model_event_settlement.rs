@@ -117,7 +117,10 @@ fn dm(id: &str, from: &str, body: &str) -> Message {
     }
 }
 
-async fn in_flight_state_and_error(store: &Store, message_id: &str) -> Option<(String, Option<String>)> {
+async fn in_flight_state_and_error(
+    store: &Store,
+    message_id: &str,
+) -> Option<(String, Option<String>)> {
     let mut rows = store
         .conn
         .query(
@@ -330,7 +333,11 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
     );
 
     // 3. Mid-turn DM arrives while Turn 1 is still active -> steered without cancel & delivered.
-    let mid = dm("m_t1183_steer", "triage", "Good RCA. Unblock: hand vector SHAs");
+    let mid = dm(
+        "m_t1183_steer",
+        "triage",
+        "Good RCA. Unblock: hand vector SHAs",
+    );
     Messages::new(&store).insert(&mid).await.unwrap();
     service.enqueue(&session, &mid.id).await.unwrap();
 
@@ -353,10 +360,13 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
 
     // Release both in-flight prompts and verify zero cancels + both prompts received.
     std::fs::write(&release_gate, "go").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), agent.wait_for_turn_completion(&session))
-        .await
-        .expect("Turn 1 + steered prompt must finish cleanly after release")
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        agent.wait_for_turn_completion(&session),
+    )
+    .await
+    .expect("Turn 1 + steered prompt must finish cleanly after release")
+    .unwrap();
 
     let logged: Vec<serde_json::Value> = std::fs::read_to_string(&events_log)
         .unwrap()
@@ -372,9 +382,19 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
         .filter(|e| e["kind"].as_str() == Some("cancel"))
         .count();
     assert_eq!(cancels, 0, "mid-turn steer must never send session/cancel");
-    assert_eq!(prompts.len(), 2, "both Turn 1 and mid-turn steer must reach agy");
-    assert!(prompts[0]["text"].as_str().unwrap().contains("live check failed"));
-    assert!(prompts[1]["text"].as_str().unwrap().contains("Unblock: hand vector"));
+    assert_eq!(
+        prompts.len(),
+        2,
+        "both Turn 1 and mid-turn steer must reach agy"
+    );
+    assert!(prompts[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("live check failed"));
+    assert!(prompts[1]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Unblock: hand vector"));
 
     adapter.kill().await;
 }
@@ -409,7 +429,13 @@ async fn real_agy_acp_silent_wedged_turn_still_fails_with_completion_timeout() {
     adapter.open_session().await.unwrap();
 
     let session = SessionId("s_settle_nimbus_silent".into());
-    agent.bind_session(session.clone(), "nimbus-silent", PROJECT, adapter.clone(), false);
+    agent.bind_session(
+        session.clone(),
+        "nimbus-silent",
+        PROJECT,
+        adapter.clone(),
+        false,
+    );
 
     let service = DispatchService::new(ServiceDeps {
         store: store.clone(),

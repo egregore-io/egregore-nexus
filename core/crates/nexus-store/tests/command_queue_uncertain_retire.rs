@@ -156,7 +156,11 @@ async fn retires_stale_uncertain_prompts_after_later_turn_or_age_but_keeps_exact
         )
         .await
         .unwrap();
-    let ids1: Vec<&str> = snap1.commands.iter().map(|c| c.command_id.as_str()).collect();
+    let ids1: Vec<&str> = snap1
+        .commands
+        .iter()
+        .map(|c| c.command_id.as_str())
+        .collect();
     assert!(
         ids1.contains(&"cmd_recent_uncertain"),
         "fresh DELIVERY_UNCERTAIN prompt with no later turn must stay visible: {ids1:?}"
@@ -189,7 +193,11 @@ async fn retires_stale_uncertain_prompts_after_later_turn_or_age_but_keeps_exact
         )
         .await
         .unwrap();
-    let ids2: Vec<&str> = snap2.commands.iter().map(|c| c.command_id.as_str()).collect();
+    let ids2: Vec<&str> = snap2
+        .commands
+        .iter()
+        .map(|c| c.command_id.as_str())
+        .collect();
     assert!(
         !ids2.contains(&"cmd_recent_uncertain"),
         "DELIVERY_UNCERTAIN prompt superseded by a later completed turn must be retired: {ids2:?}"
@@ -257,7 +265,11 @@ async fn retires_uncertain_prompt_when_later_agent_session_turn_exists() {
         )
         .await
         .unwrap();
-    let ids: Vec<&str> = snap.commands.iter().map(|c| c.command_id.as_str()).collect();
+    let ids: Vec<&str> = snap
+        .commands
+        .iter()
+        .map(|c| c.command_id.as_str())
+        .collect();
     assert!(
         !ids.contains(&"cmd_uncertain_before_turn"),
         "DELIVERY_UNCERTAIN prompt older than a later finalized agent_session_turns row must be retired: {ids:?}"
@@ -331,7 +343,11 @@ async fn streaming_aborted_or_preexisting_turns_never_hide_fresh_uncertain_promp
         )
         .await
         .unwrap();
-    let ids: Vec<&str> = snap.commands.iter().map(|c| c.command_id.as_str()).collect();
+    let ids: Vec<&str> = snap
+        .commands
+        .iter()
+        .map(|c| c.command_id.as_str())
+        .collect();
     assert!(
         ids.contains(&"cmd_fresh_uncertain"),
         "streaming, aborted, and pre-existing turns must never hide a fresh DELIVERY_UNCERTAIN prompt: {ids:?}"

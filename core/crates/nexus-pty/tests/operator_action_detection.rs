@@ -323,13 +323,16 @@ fn detects_agy_claude_and_codex_quota_screens_with_reset_time() {
         "You've hit your usage limit. Try again at 4:30 PM.\n",
         "Upgrade to Pro to continue.\n",
     );
-    let codex_hit = detect_codex_quota_screen(codex_quota)
-        .expect("must detect Codex usage-limit prompt");
+    let codex_hit =
+        detect_codex_quota_screen(codex_quota).expect("must detect Codex usage-limit prompt");
     assert_eq!(codex_hit.reason, "quota_exhausted");
     assert_eq!(codex_hit.reset_at.as_deref(), Some("at 4:30 PM"));
 
     // Reset hint sanitization ignores ordinary prose like "resets the cache".
-    assert_eq!(extract_quota_reset_hint("This command resets the cache."), None);
+    assert_eq!(
+        extract_quota_reset_hint("This command resets the cache."),
+        None
+    );
 }
 
 #[test]

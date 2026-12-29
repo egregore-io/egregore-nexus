@@ -52,7 +52,11 @@ async fn registering_a_session_never_stores_the_plaintext_key() {
     let stored = column_values(&store, "SELECT client_key FROM sessions").await;
     assert_eq!(stored.len(), 1);
     assert_ne!(stored[0], PLAIN, "plaintext handle reached the database");
-    assert!(stored[0].starts_with("sha256:"), "stored form: {}", stored[0]);
+    assert!(
+        stored[0].starts_with("sha256:"),
+        "stored form: {}",
+        stored[0]
+    );
 }
 
 fn unique_path(label: &str) -> std::path::PathBuf {
@@ -120,7 +124,10 @@ async fn identity_sessions_and_command_intents_store_only_the_hash() {
         .await
         .unwrap();
     let stored = identity_values(&store, "SELECT client_key FROM identity_sessions").await;
-    assert_ne!(stored[0], PLAIN, "plaintext handle reached identity_sessions");
+    assert_ne!(
+        stored[0], PLAIN,
+        "plaintext handle reached identity_sessions"
+    );
     assert!(stored[0].starts_with("sha256:"), "{}", stored[0]);
 
     CommandIntents::new(&store)

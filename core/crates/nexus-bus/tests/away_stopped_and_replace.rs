@@ -162,7 +162,10 @@ async fn away_summary_formats_and_controls_wake() {
     let (_dir, store) = temp_store().await;
     let ds = DaemonState::new(&store);
 
-    let empty = ds.take_away_summary("a_away", 1).await.expect("empty summary");
+    let empty = ds
+        .take_away_summary("a_away", 1)
+        .await
+        .expect("empty summary");
     assert!(empty.is_empty());
     assert!(empty.format_summary().is_none());
     assert!(!empty.should_wake_idle_turn());
@@ -187,7 +190,10 @@ async fn away_summary_formats_and_controls_wake() {
     ds.record_away_direct_item("a_away", "operator", "First line\nSecond line", None, 5)
         .await
         .expect("direct item");
-    let taken = ds.take_away_summary("a_away", 6).await.expect("take summary");
+    let taken = ds
+        .take_away_summary("a_away", 6)
+        .await
+        .expect("take summary");
     assert!(taken.should_wake_idle_turn());
     let text = taken.format_summary().expect("summary with direct");
     assert!(text.contains("1 message for you"));

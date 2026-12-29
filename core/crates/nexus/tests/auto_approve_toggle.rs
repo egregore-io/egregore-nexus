@@ -254,7 +254,10 @@ async fn metadata_toggle_roundtrip_drives_real_agy_pretool_prompt_to_lens() {
     assert!(initial_meta_resp.error.is_none());
     let initial_meta: MetadataResponse =
         serde_json::from_value(initial_meta_resp.result.unwrap()).unwrap();
-    assert!(initial_meta.metadata.get("autoApprovePermissions").is_none());
+    assert!(initial_meta
+        .metadata
+        .get("autoApprovePermissions")
+        .is_none());
 
     let out_default = {
         let script = paths.hook_script_path.clone();
@@ -396,8 +399,7 @@ async fn metadata_toggle_roundtrip_drives_real_agy_pretool_prompt_to_lens() {
         ),
     )
     .await;
-    let get_true: MetadataResponse =
-        serde_json::from_value(get_true_resp.result.unwrap()).unwrap();
+    let get_true: MetadataResponse = serde_json::from_value(get_true_resp.result.unwrap()).unwrap();
     assert_eq!(get_true.metadata["autoApprovePermissions"], json!(true));
     assert_eq!(get_true.metadata["customNote"], json!("preserve-me"));
     assert_eq!(get_true.metadata["lens"]["project"], json!("nexus"));

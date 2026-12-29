@@ -892,8 +892,8 @@ mod builder_tests {
         with_test_env_vars(
             &[("NEXUS_SESSION_ID", None), ("CLAUDE_CODE_SESSION_ID", None)],
             || {
-                let req =
-                    build_register_request(register_args("harbor"), Some("ck_harbor".into())).unwrap();
+                let req = build_register_request(register_args("harbor"), Some("ck_harbor".into()))
+                    .unwrap();
 
                 assert_eq!(req.client_key, "ck_harbor");
                 assert_eq!(req.harness_session_id, "ck_harbor");
@@ -970,10 +970,18 @@ pub fn build_spawn_request(
 pub(crate) fn read_launch_config_file(
     path: &std::path::Path,
 ) -> Result<nexus_contracts::LaunchConfig, String> {
-    let raw = std::fs::read_to_string(path)
-        .map_err(|err| format!("failed to read --launch-config-file {}: {err}", path.display()))?;
-    let cfg: nexus_contracts::LaunchConfig = serde_json::from_str(&raw)
-        .map_err(|err| format!("invalid JSON in --launch-config-file {}: {err}", path.display()))?;
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        format!(
+            "failed to read --launch-config-file {}: {err}",
+            path.display()
+        )
+    })?;
+    let cfg: nexus_contracts::LaunchConfig = serde_json::from_str(&raw).map_err(|err| {
+        format!(
+            "invalid JSON in --launch-config-file {}: {err}",
+            path.display()
+        )
+    })?;
     cfg.validate(&[])
         .map_err(|err| format!("invalid launchConfig in {}: {err}", path.display()))?;
     Ok(cfg)

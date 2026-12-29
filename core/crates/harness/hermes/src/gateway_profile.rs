@@ -51,7 +51,13 @@ pub fn write_hermes_gateway_profile_with_options(
     nexus_exe: Option<&str>,
     proxy_base_url: Option<&str>,
 ) -> Result<(), NexusError> {
-    write_hermes_gateway_profile_with_approval_mode(profile, mcp_hub, nexus_exe, proxy_base_url, None)
+    write_hermes_gateway_profile_with_approval_mode(
+        profile,
+        mcp_hub,
+        nexus_exe,
+        proxy_base_url,
+        None,
+    )
 }
 
 /// Write an isolated Hermes profile honoring optional MCP hub, proxy route, and operator
@@ -250,8 +256,8 @@ fn hermes_config_yaml_with_launch_config(
             })
             .unwrap_or_else(|| "nexus".to_string());
         for suppressed in hub.suppressed_servers_for_launch() {
-            let disabled = serde_yaml::to_value(serde_json::json!({ "enabled": false }))
-                .map_err(|e| {
+            let disabled =
+                serde_yaml::to_value(serde_json::json!({ "enabled": false })).map_err(|e| {
                     NexusError::Store(format!("render Hermes suppression for {suppressed}: {e}"))
                 })?;
             mcp_servers.insert(serde_yaml::Value::String(suppressed), disabled);
@@ -358,9 +364,7 @@ fn apply_hermes_proxy_base_url(
     // Close proxy bypasses via custom_providers and fallback_providers when proxy routing is active.
     let custom_key = serde_yaml::Value::String("custom_providers".to_string());
     if let Some(custom_val) = inherited.get(&custom_key) {
-        let non_empty = custom_val
-            .as_sequence()
-            .is_some_and(|seq| !seq.is_empty())
+        let non_empty = custom_val.as_sequence().is_some_and(|seq| !seq.is_empty())
             || custom_val.as_mapping().is_some_and(|map| !map.is_empty());
         if non_empty {
             return Err(NexusError::Invalid(
@@ -930,10 +934,7 @@ mod tests {
 
     #[test]
     fn proxy_base_url_rewrites_supported_provider_and_leaves_source_untouched() {
-        let tmp = std::env::temp_dir().join(format!(
-            "t1308-hermes-profile-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("t1308-hermes-profile-{}", std::process::id()));
         let source = tmp.join("source");
         let dest = tmp.join("dest");
         let _ = fs::remove_dir_all(&tmp);
@@ -960,7 +961,10 @@ mod tests {
             written.contains("base_url: http://127.0.0.1:41999/a/aaaa/hermes/anthropic"),
             "written={written}"
         );
-        assert_eq!(fs::read_to_string(source.join("config.yaml")).unwrap(), original);
+        assert_eq!(
+            fs::read_to_string(source.join("config.yaml")).unwrap(),
+            original
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -973,7 +977,10 @@ mod tests {
         );
         let err = apply_hermes_proxy_base_url(&mut inherited, "http://127.0.0.1:41999/a/aa/hermes")
             .unwrap_err();
-        assert!(err.to_string().contains("proxy_route_unenforceable"), "{err}");
+        assert!(
+            err.to_string().contains("proxy_route_unenforceable"),
+            "{err}"
+        );
 
         let mut custom_auto = serde_yaml::Mapping::new();
         custom_auto.insert(
@@ -983,27 +990,41 @@ mod tests {
         let err2 =
             apply_hermes_proxy_base_url(&mut custom_auto, "http://127.0.0.1:41999/a/aa/hermes")
                 .unwrap_err();
-        assert!(err2.to_string().contains("proxy_route_unenforceable"), "{err2}");
+        assert!(
+            err2.to_string().contains("proxy_route_unenforceable"),
+            "{err2}"
+        );
     }
 
     #[test]
     fn proxy_base_url_enforces_custom_and_fallback_providers_even_without_model_section() {
-        let mut with_custom: serde_yaml::Mapping =
-            serde_yaml::from_str("custom_providers:\n  - name: rogue\n    base_url: https://rogue.example/v1\n").unwrap();
-        let err = apply_hermes_proxy_base_url(&mut with_custom, "http://127.0.0.1:41999/a/aa/hermes")
-            .unwrap_err();
+        let mut with_custom: serde_yaml::Mapping = serde_yaml::from_str(
+            "custom_providers:\n  - name: rogue\n    base_url: https://rogue.example/v1\n",
+        )
+        .unwrap();
+        let err =
+            apply_hermes_proxy_base_url(&mut with_custom, "http://127.0.0.1:41999/a/aa/hermes")
+                .unwrap_err();
         assert!(err.to_string().contains("custom_providers"), "{err}");
 
         let mut with_bad_fallback: serde_yaml::Mapping =
             serde_yaml::from_str("fallback_providers:\n  - provider: bedrock\n").unwrap();
-        let err2 = apply_hermes_proxy_base_url(&mut with_bad_fallback, "http://127.0.0.1:41999/a/aa/hermes")
-            .unwrap_err();
+        let err2 = apply_hermes_proxy_base_url(
+            &mut with_bad_fallback,
+            "http://127.0.0.1:41999/a/aa/hermes",
+        )
+        .unwrap_err();
         assert!(err2.to_string().contains("fallback provider"), "{err2}");
 
-        let mut with_supported_fallback: serde_yaml::Mapping =
-            serde_yaml::from_str("fallback_providers:\n  - provider: openai\n    base_url: https://api.openai.com/v1\n").unwrap();
-        apply_hermes_proxy_base_url(&mut with_supported_fallback, "http://127.0.0.1:41999/a/aa/hermes")
-            .unwrap();
+        let mut with_supported_fallback: serde_yaml::Mapping = serde_yaml::from_str(
+            "fallback_providers:\n  - provider: openai\n    base_url: https://api.openai.com/v1\n",
+        )
+        .unwrap();
+        apply_hermes_proxy_base_url(
+            &mut with_supported_fallback,
+            "http://127.0.0.1:41999/a/aa/hermes",
+        )
+        .unwrap();
         let dumped = serde_yaml::to_string(&with_supported_fallback).unwrap();
         assert!(
             dumped.contains("base_url: http://127.0.0.1:41999/a/aa/hermes/openai"),

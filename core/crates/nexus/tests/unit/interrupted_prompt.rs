@@ -1011,8 +1011,7 @@ async fn interrupted_bus_channel_native_queued_releases_and_redelivers_a_then_b(
 }
 
 #[tokio::test]
-async fn interrupted_bus_collapsed_placeholder_clears_and_redelivers_or_fails_closed_on_key()
-{
+async fn interrupted_bus_collapsed_placeholder_clears_and_redelivers_or_fails_closed_on_key() {
     let rig = make_rig(Onenter::Accept, true).await;
     let msg_a =
         "<nexus from=\"triage\" id=\"m_ph_a\">big payload\nline2\nline3\nline4\nline5</nexus>";
@@ -1946,8 +1945,7 @@ async fn held_original_acceptance_callback_cannot_satisfy_retry() {
 }
 
 #[tokio::test]
-async fn trailing_whitespace_and_history_equivalent_human_edits_after_stop_preserve_draft()
-{
+async fn trailing_whitespace_and_history_equivalent_human_edits_after_stop_preserve_draft() {
     for (label, edited_composer) in [
         ("trailing_spaces", "hello world  "),
         ("trailing_newline", "hello world\n"),
@@ -3204,8 +3202,7 @@ fn prompt_intent(
 }
 
 #[tokio::test]
-async fn stop_settles_interrupted_operator_prompt_without_completed_flap_and_delivers_b_promptly(
-) {
+async fn stop_settles_interrupted_operator_prompt_without_completed_flap_and_delivers_b_promptly() {
     let rig = make_rig(Onenter::Accept, false).await;
     rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
 
@@ -3612,8 +3609,7 @@ async fn late_jsonl_within_grace_settles_submitted() {
 }
 
 #[tokio::test]
-async fn transient_empty_composer_preserves_late_paint_ownership_and_human_edit_preservation()
-{
+async fn transient_empty_composer_preserves_late_paint_ownership_and_human_edit_preservation() {
     let rig = make_rig(Onenter::Accept, false).await;
     rig.fake.hook_only_on_enter.store(true, Ordering::SeqCst);
 
@@ -4995,7 +4991,10 @@ async fn pre_assistant_stop_returns_prompt_to_composer_and_next_prompt_delivers(
         },
     )
     .await;
-    assert!(resp.error.is_none(), "harness.interrupt must succeed: {resp:?}");
+    assert!(
+        resp.error.is_none(),
+        "harness.interrupt must succeed: {resp:?}"
+    );
 
     // 3. Immediately enqueue Prompt 2 and verify it is NOT stuck queued.
     let prompt_2 = "reply with just OK";
@@ -5084,7 +5083,8 @@ async fn wrapped_draft_present_before_stop_is_not_a_return_witness() {
     let rig = make_rig(Onenter::Accept, true).await;
     let prompt = "cut here report back";
     rig.fake.emit_user_prompt_submit_hook(prompt);
-    rig.fake.show(|s| s.composer = "cut here\nreport back".into());
+    rig.fake
+        .show(|s| s.composer = "cut here\nreport back".into());
     let strategy = TuiSubmitStrategy::Claude;
     let ready = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
@@ -5095,20 +5095,28 @@ async fn wrapped_draft_present_before_stop_is_not_a_return_witness() {
             if nexus_harness_claude::native::input_recovery::matches_interrupted_composer_text(
                 prompt, &draft,
             ) {
-                assert!(!nexus_harness_claude::native::receipt::matches_submitted_prompt(
-                    prompt, &draft,
-                ));
+                assert!(
+                    !nexus_harness_claude::native::receipt::matches_submitted_prompt(
+                        prompt, &draft,
+                    )
+                );
                 break;
             }
         }
-        assert!(tokio::time::Instant::now() < ready, "wrapped draft never painted");
+        assert!(
+            tokio::time::Instant::now() < ready,
+            "wrapped draft never painted"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     assert!(rig.completion.has_open_turn());
     rig.harness.stop_active_turn().await.unwrap();
     assert_eq!(rig.fake.snapshot(|s| s.escapes), 1);
-    assert_eq!(rig.fake.snapshot(|s| s.composer.clone()), "cut here\nreport back");
+    assert_eq!(
+        rig.fake.snapshot(|s| s.composer.clone()),
+        "cut here\nreport back"
+    );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(
         rig.completion.has_open_turn(),
@@ -5132,11 +5140,11 @@ fn clipped_busy_hint_is_not_idle_evidence() {
 async fn other_queued_draft_in_composer_does_not_close_the_open_prompt() {
     let rig = make_rig(Onenter::Accept, true).await;
     let queued = "the separate native queued prompt";
-    rig.fake.emit_user_prompt_submit_hook("the active foreground prompt");
-    let reg = rig.completion.register_accepted_input(
-        queued,
-        Arc::new(RecordingAcceptance::default()),
-    );
+    rig.fake
+        .emit_user_prompt_submit_hook("the active foreground prompt");
+    let reg = rig
+        .completion
+        .register_accepted_input(queued, Arc::new(RecordingAcceptance::default()));
     reg.mark_delivered_to_tui(true);
     rig.fake.show(|s| {
         s.footer_busy = true;

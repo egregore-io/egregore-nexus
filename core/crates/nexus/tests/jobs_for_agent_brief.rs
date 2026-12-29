@@ -138,7 +138,11 @@ async fn brief_lists_jobs_survives_rename_and_enforces_operator_only_mute() {
     let updated = routing::route_request(
         &state,
         Some(operator_caller()),
-        rpc(2, "jobs.update", json!({ "id": job_id, "name": "Renamed review reminder" })),
+        rpc(
+            2,
+            "jobs.update",
+            json!({ "id": job_id, "name": "Renamed review reminder" }),
+        ),
     )
     .await;
     assert!(updated.error.is_none(), "{:?}", updated.error);
@@ -174,7 +178,10 @@ async fn brief_lists_jobs_survives_rename_and_enforces_operator_only_mute() {
     )
     .await;
     assert!(denied.error.is_some());
-    assert_eq!(denied.error.unwrap().code, nexus_contracts::codes::FORBIDDEN);
+    assert_eq!(
+        denied.error.unwrap().code,
+        nexus_contracts::codes::FORBIDDEN
+    );
 
     // Operator mutes the job for alpha only.
     let muted = routing::route_request(
@@ -251,7 +258,11 @@ async fn brief_lists_jobs_survives_rename_and_enforces_operator_only_mute() {
 #[tokio::test]
 async fn failures_reset_on_delivery_and_silent_sources_expire_preserving_mute() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     register_agent(&store, "a_one", "one").await;
     let state = AppState::wire(store.clone(), &Config::default());
@@ -310,7 +321,10 @@ async fn failures_reset_on_delivery_and_silent_sources_expire_preserving_mute() 
     assert_eq!(ci["provenSender"], false);
     assert_eq!(ci["failure"]["since"], base - 10_000);
     assert_eq!(ci["failure"]["consecutiveCount"], 2);
-    assert_eq!(ci["failure"]["lastReason"], "Could not reach agent: still stopped.");
+    assert_eq!(
+        ci["failure"]["lastReason"],
+        "Could not reach agent: still stopped."
+    );
     assert_eq!(ci["otherReceivers"]["total"], 22);
     assert_eq!(ci["otherReceivers"]["mutedCount"], 8);
     assert_eq!(ci["otherReceivers"]["agents"].as_array().unwrap().len(), 20);
@@ -353,7 +367,10 @@ async fn failures_reset_on_delivery_and_silent_sources_expire_preserving_mute() 
         ),
     )
     .await;
-    let msgs = recent.result.unwrap()["messages"].as_array().unwrap().clone();
+    let msgs = recent.result.unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(msgs.len(), 3);
     assert_eq!(msgs[0]["id"], "m_recovered");
     assert_eq!(msgs[0]["status"], "delivered");
@@ -402,7 +419,11 @@ async fn failures_reset_on_delivery_and_silent_sources_expire_preserving_mute() 
 #[tokio::test]
 async fn brief_enforces_caller_visibility_retarget_events_and_idempotent_create() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     register_agent(&store, "a_alpha", "alpha").await;
     register_agent(&store, "a_beta", "beta").await;
@@ -502,7 +523,10 @@ async fn brief_enforces_caller_visibility_retarget_events_and_idempotent_create(
     )
     .await;
     assert!(own_list.error.is_none(), "{:?}", own_list.error);
-    assert_eq!(own_list.result.unwrap()["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        own_list.result.unwrap()["items"].as_array().unwrap().len(),
+        1
+    );
     let own_msgs = routing::route_request(
         &state,
         Some(agent_caller("a_alpha", "alpha")),
@@ -562,7 +586,10 @@ async fn brief_enforces_caller_visibility_retarget_events_and_idempotent_create(
     )
     .await;
     assert!(alpha_after.error.is_none(), "{:?}", alpha_after.error);
-    let alpha_items = alpha_after.result.unwrap()["items"].as_array().unwrap().clone();
+    let alpha_items = alpha_after.result.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert_eq!(alpha_items.len(), 1);
     let alpha_item = &alpha_items[0];
     assert_eq!(alpha_item["title"], "Idempotent brief job");
@@ -575,7 +602,11 @@ async fn brief_enforces_caller_visibility_retarget_events_and_idempotent_create(
 #[tokio::test]
 async fn durable_agent_without_session_resolves_by_name_for_brief_and_events() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     // Create durable agent row with NO session row.
     Agents::new(&store)
@@ -647,7 +678,11 @@ async fn durable_agent_without_session_resolves_by_name_for_brief_and_events() {
 #[tokio::test]
 async fn muted_reminder_reports_muted_status_and_mute_read_error_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     register_agent(&store, "a_alpha", "alpha").await;
     let state = AppState::wire(store.clone(), &Config::default());
@@ -703,7 +738,11 @@ async fn muted_reminder_reports_muted_status_and_mute_read_error_fails_closed() 
 #[tokio::test]
 async fn silent_enabled_nexus_job_expires_from_brief_after_thirty_days() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     register_agent(&store, "a_alpha", "alpha").await;
     let state = AppState::wire(store.clone(), &Config::default());
@@ -756,7 +795,11 @@ async fn silent_enabled_nexus_job_expires_from_brief_after_thirty_days() {
 #[tokio::test]
 async fn durable_agent_targeted_case_insensitively_without_session_executes_and_mutes() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     register_agent(&store, "a_sentinel", "Sentinel").await;
     let state = AppState::wire(store.clone(), &Config::default());
@@ -849,7 +892,11 @@ fn notification_send_outcome_parses_muted_without_message_id() {
 #[tokio::test]
 async fn exact_name_wins_over_case_insensitive_and_ambiguous_casing_returns_none() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     // Durable agents Sam (proj-a) and sam (proj-b) with NO sessions.
     Agents::new(&store)
@@ -920,7 +967,11 @@ async fn notify_auto_prefers_thread_over_different_case_muted_agent_and_reports_
     use nexus_store::repos::{CommandIntents, NewCommandIntent, Threads};
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = AppState::wire(store.clone(), &Config::default());
     let sender = state
@@ -1055,7 +1106,10 @@ async fn notify_auto_prefers_thread_over_different_case_muted_agent_and_reports_
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row2.status, "failed", "expected ambiguity failure, got {row2:?}");
+    assert_eq!(
+        row2.status, "failed",
+        "expected ambiguity failure, got {row2:?}"
+    );
     let err2 = row2.error_json.unwrap_or_default().to_ascii_lowercase();
     assert!(
         err2.contains("ambiguous"),

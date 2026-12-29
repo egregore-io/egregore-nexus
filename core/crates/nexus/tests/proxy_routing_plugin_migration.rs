@@ -269,8 +269,8 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
 
     // Provide ephemeral sandbox vault key + host home + ensure Node 24 is first on PATH if present
     let sandbox_key = URL_SAFE_NO_PAD.encode([0x55u8; 32]);
-    let node24_bin = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".nvm/versions/node/v24.12.0/bin"));
+    let node24_bin =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".nvm/versions/node/v24.12.0/bin"));
     unsafe {
         std::env::set_var("NEXUS_ACCOUNTS_SANDBOX_KEY_B64", &sandbox_key);
         std::env::set_var("NEXUS_ACCOUNTS_HOST_HOME", &host_home);
@@ -284,7 +284,8 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
 
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
-    let state = AppState::wire_pty(store.clone(), &cfg).with_nexus_home(nexus_home.to_string_lossy());
+    let state =
+        AppState::wire_pty(store.clone(), &cfg).with_nexus_home(nexus_home.to_string_lossy());
     let _ipc_handle =
         daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-t1866-s7".into(), &nexus_home)
             .expect("spawn daemon IPC");
@@ -337,7 +338,11 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         ),
     )
     .await;
-    assert!(en_proxy.error.is_none(), "enable proxy failed: {:?}", en_proxy.error);
+    assert!(
+        en_proxy.error.is_none(),
+        "enable proxy failed: {:?}",
+        en_proxy.error
+    );
 
     // Verify Days14 retention on `proxy_permits` and `swapped_in_place` lifecycle state registered!
     {
@@ -372,7 +377,10 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         ),
     )
     .await;
-    assert_eq!(closed.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        closed.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     // Verify internal `daemon_state.proxy_grants_state` records are preserved intact in `nexus.db`
     // and ZERO `legacy_core` rows were exported into `proxy_grants` as outbound model policy!
@@ -649,9 +657,7 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v.clone())
     };
-    let assert_direct_real = |harness: &str,
-                              mode_label: &str,
-                              env: &[(String, String)]| {
+    let assert_direct_real = |harness: &str, mode_label: &str, env: &[(String, String)]| {
         assert!(
             !env.iter().any(|(_, v)| v.contains("nx_proxy_placeholder_")),
             "{mode_label} {harness} direct must never emit placeholder tokens: {env:?}"
@@ -682,10 +688,9 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
             "agy" => {
                 let xdg = env_val(env, "XDG_CONFIG_HOME")
                     .expect("agy direct must supply XDG_CONFIG_HOME shim");
-                let scope_bytes = fs::read_to_string(
-                    Path::new(&xdg).join("antigravity/credential-user-scope"),
-                )
-                .expect("agy direct shim must contain real credential-user-scope");
+                let scope_bytes =
+                    fs::read_to_string(Path::new(&xdg).join("antigravity/credential-user-scope"))
+                        .expect("agy direct shim must contain real credential-user-scope");
                 assert_eq!(scope_bytes, agy_secret);
                 assert!(
                     env_val(env, "CLOUD_CODE_URL").is_none(),
@@ -699,17 +704,17 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
             _ => unreachable!(),
         }
     };
-    let cleanup_ephemeral =
-        |resolved: &nexus::daemon::account_launch::ResolvedLaunchAccount| {
-            for p in &resolved.ephemeral_paths {
-                let _ = fs::remove_dir_all(p);
-            }
-        };
+    let cleanup_ephemeral = |resolved: &nexus::daemon::account_launch::ResolvedLaunchAccount| {
+        for p in &resolved.ephemeral_paths {
+            let _ = fs::remove_dir_all(p);
+        }
+    };
     let assert_proxied_exact_route =
         |harness: &str, mode_label: &str, expected_route_url: &str, env: &[(String, String)]| {
             assert!(
-                !env.iter()
-                    .any(|(_, v)| v.contains(claude_secret) || v.contains(codex_secret) || v.contains(agy_secret)),
+                !env.iter().any(|(_, v)| v.contains(claude_secret)
+                    || v.contains(codex_secret)
+                    || v.contains(agy_secret)),
                 "{mode_label} {harness} proxied must NEVER leak real secret: {env:?}"
             );
             assert!(
@@ -778,7 +783,9 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
             Some(&format!("s_late_before_{harness}")),
             harness,
             Some(&state.plugin_runtime),
-            nexus::daemon::account_launch::ProxyLaunchContext::Active { base_url: route_url },
+            nexus::daemon::account_launch::ProxyLaunchContext::Active {
+                base_url: route_url,
+            },
         )
         .await
         .unwrap();
@@ -815,7 +822,10 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         .unwrap();
         let pre_routed_env = match harness {
             "claude" => vec![("ANTHROPIC_BASE_URL".into(), exact_route.clone())],
-            "codex" => vec![("CODEX_CONFIG".into(), json!({"model_providers":{"nexus_proxy":{"base_url": exact_route}}}).to_string())],
+            "codex" => vec![(
+                "CODEX_CONFIG".into(),
+                json!({"model_providers":{"nexus_proxy":{"base_url": exact_route}}}).to_string(),
+            )],
             "agy" => vec![("CLOUD_CODE_URL".into(), exact_route.clone())],
             _ => Vec::new(),
         };
@@ -953,7 +963,9 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
 
-        let pty = state.pty_supervisor().expect("wire_pty must install PtySupervisor");
+        let pty = state
+            .pty_supervisor()
+            .expect("wire_pty must install PtySupervisor");
         let fake_codex = tmp.path().join("fake-codex-bin");
         fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -977,8 +989,11 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         state
             .plugin_runtime
             .set_proxy_routing_endpoint(Some("http://127.0.0.1:39442".into()));
-        for (phase, adopt_only) in [("launch", false), ("revive-cold", false), ("revive-adopt", true)]
-        {
+        for (phase, adopt_only) in [
+            ("launch", false),
+            ("revive-cold", false),
+            ("revive-adopt", true),
+        ] {
             let (opts, viewer_env, _viewer_unset, eff_proxy) = pty
                 .prepare_headed_codex_opts_for_integration_test(
                     &codex_sid,
@@ -1004,14 +1019,14 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
                 "headed Codex proxy-ON {phase} must preserve exact /a/<route>/codex/v1 URL"
             );
             assert!(
-                opts.session_dir.ends_with("codex-sessions/s_headed_codex_s7"),
+                opts.session_dir
+                    .ends_with("codex-sessions/s_headed_codex_s7"),
                 "headed Codex proxy-ON {phase} must use dedicated app-server dir, got {:?}",
                 opts.session_dir
             );
-            let isolated_home = opts
-                .codex_home
-                .as_ref()
-                .expect("headed Codex proxy-ON must set isolated CODEX_HOME (never machine .codex)");
+            let isolated_home = opts.codex_home.as_ref().expect(
+                "headed Codex proxy-ON must set isolated CODEX_HOME (never machine .codex)",
+            );
             assert!(
                 isolated_home.ends_with("codex-home-proxied"),
                 "expected codex-home-proxied, got {isolated_home:?}"
@@ -1246,7 +1261,11 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
 
         // 1. Initial spawn received `tok1`.
         let spawns1 = read_spawns();
-        assert_eq!(spawns1.len(), 1, "expected 1 initial spawn, got {spawns1:?}");
+        assert_eq!(
+            spawns1.len(),
+            1,
+            "expected 1 initial spawn, got {spawns1:?}"
+        );
         assert_eq!(
             spawns1[0].1, tok1,
             "initial managed proxy spawn must receive live NEXUS_PLUGIN_DB_TOKEN"
@@ -1329,7 +1348,9 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        sup_handle.shutdown_with_budget(Duration::from_secs(5)).await;
+        sup_handle
+            .shutdown_with_budget(Duration::from_secs(5))
+            .await;
         unsafe {
             std::env::remove_var("NEXUS_PROXY_PACKAGE_DIR");
             std::env::remove_var("NEXUS_PROXY_NODE_BIN");
@@ -1388,5 +1409,8 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
         }))
         .await
         .unwrap();
-    assert!(post_disable.allow, "after disabling proxy, proxy_grants no longer blocks");
+    assert!(
+        post_disable.allow,
+        "after disabling proxy, proxy_grants no longer blocks"
+    );
 }

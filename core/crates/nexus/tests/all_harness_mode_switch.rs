@@ -2,7 +2,6 @@
 //! preserving canonical identity, native conversation, history, settings, and queue without wake.
 
 #![recursion_limit = "256"]
-
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -78,7 +77,10 @@ impl EnvGuard {
         wait_ms: Option<&str>,
     ) -> Self {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-        let lock = LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await;
+        let lock = LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
         let mut previous = vec![
             ("NEXUS_HOME", std::env::var_os("NEXUS_HOME")),
             (bin_env, std::env::var_os(bin_env)),
@@ -166,7 +168,11 @@ impl Adapter for RecordingAcpAdapter {
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
-        self.log.lock().unwrap().resumes.push(resume_key.to_string());
+        self.log
+            .lock()
+            .unwrap()
+            .resumes
+            .push(resume_key.to_string());
         if self.fail_resume.load(Ordering::SeqCst) {
             return Err(NexusError::Adapter("simulated ACP resume failure".into()));
         }
@@ -286,10 +292,9 @@ async fn claude_mode_switch_headed_to_headless_and_back_preserves_identity_and_s
     let fake_claude = write_fake_claude_script(root.path(), &args_log);
     let _env = EnvGuard::set(&nexus_home, "NEXUS_CLAUDE_BIN", &fake_claude).await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -348,7 +353,10 @@ async fn claude_mode_switch_headed_to_headless_and_back_preserves_identity_and_s
     claude_repo
         .upsert_launch(ClaudeRuntimeLaunch {
             runtime_id: sid.clone(),
-            bridge_dir: nexus_home.join("claude-sessions").join(&sid.0).join("bridge"),
+            bridge_dir: nexus_home
+                .join("claude-sessions")
+                .join(&sid.0)
+                .join("bridge"),
             claude_session_id: Some(key.into()),
             launch_cwd: root.path().to_path_buf(),
             transcript_path: Some(transcript_path.clone()),
@@ -410,7 +418,8 @@ async fn claude_mode_switch_headed_to_headless_and_back_preserves_identity_and_s
         "Claude headless->headed switch must succeed: {:?}",
         to_headed.error
     );
-    let resp_headed: SwitchModeResponse = serde_json::from_value(to_headed.result.unwrap()).unwrap();
+    let resp_headed: SwitchModeResponse =
+        serde_json::from_value(to_headed.result.unwrap()).unwrap();
     assert!(resp_headed.switched);
     assert!(!resp_headed.headless);
     assert_eq!(resp_headed.transport, "pty");
@@ -437,10 +446,9 @@ async fn codex_mode_switch_headed_to_headless_preserves_thread_and_rolls_back_on
     let root = tempfile::tempdir().unwrap();
     let nexus_home = root.path().join("nexus-home");
     std::fs::create_dir_all(&nexus_home).unwrap();
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -564,10 +572,9 @@ async fn opencode_mode_switch_headed_to_headless_preserves_session_and_rolls_bac
     let root = tempfile::tempdir().unwrap();
     let nexus_home = root.path().join("nexus-home");
     std::fs::create_dir_all(&nexus_home).unwrap();
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -735,10 +742,9 @@ async fn adopted_claude_after_daemon_restarts_switches_to_headless() {
         EnvGuard::set_with_wait_ms(&nexus_home, "NEXUS_CLAUDE_BIN", &fake_claude, Some("400"))
             .await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -879,10 +885,9 @@ async fn adopted_claude_unknown_turn_waits_for_stop_and_fails_closed_when_stuck(
         EnvGuard::set_with_wait_ms(&nexus_home, "NEXUS_CLAUDE_BIN", &fake_claude, Some("300"))
             .await;
 
-    let daemon_store =
-        DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
-            .await
-            .unwrap();
+    let daemon_store = DaemonStore::open(root.path().join("identity.db").to_str().unwrap())
+        .await
+        .unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
 
     let log = Arc::new(Mutex::new(AcpSwitchLog::default()));
@@ -965,7 +970,9 @@ async fn adopted_claude_unknown_turn_waits_for_stop_and_fails_closed_when_stuck(
     let elapsed = started.elapsed();
     assert_eq!(stuck.code, codes::CONFLICT);
     assert!(
-        stuck.message.contains("native Claude turn state is unknown"),
+        stuck
+            .message
+            .contains("native Claude turn state is unknown"),
         "unexpected error: {}",
         stuck.message
     );

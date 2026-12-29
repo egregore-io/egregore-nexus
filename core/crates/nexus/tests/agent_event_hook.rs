@@ -606,8 +606,7 @@ async fn immediate_observation_burst(count: usize) {
             row.get::<String>(0).unwrap(),
             serde_json::to_value(kind).unwrap().as_str().unwrap()
         );
-        let mut stored: Value =
-            serde_json::from_str(&row.get::<String>(1).unwrap()).unwrap();
+        let mut stored: Value = serde_json::from_str(&row.get::<String>(1).unwrap()).unwrap();
         if matches!(
             *kind,
             AgentUpdateKind::Text

@@ -245,11 +245,17 @@ impl RawStreamRecord {
             } => {
                 128 + path.len()
                     + query.len()
-                    + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                    + headers
+                        .iter()
+                        .map(|(k, v)| k.len() + v.len())
+                        .sum::<usize>()
             }
             Self::RequestPiece { data, .. } | Self::ResponsePiece { data, .. } => 96 + data.len(),
             Self::ResponseHead { headers, .. } => {
-                128 + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                128 + headers
+                    .iter()
+                    .map(|(k, v)| k.len() + v.len())
+                    .sum::<usize>()
             }
             Self::End { reason, .. } => 96 + reason.as_deref().map_or(0, str::len),
             Self::Gap { .. } => 64,
@@ -471,8 +477,9 @@ impl RawStreamHub {
                 caller,
                 ..
             } => {
-                let (resolved_caller, session_id, agent_id, headed) =
-                    self.resolve_caller(state, binding_id, caller.as_ref()).await;
+                let (resolved_caller, session_id, agent_id, headed) = self
+                    .resolve_caller(state, binding_id, caller.as_ref())
+                    .await;
                 let stamped = if let Some(ref sid) = session_id {
                     let helper_id = resolved_caller.labels.get("helperId").cloned();
                     let parent_turn_id = resolved_caller.labels.get("parentTurnId").cloned();
@@ -566,8 +573,9 @@ impl RawStreamHub {
                     .get(exchange_id)
                     .cloned();
                 if existing.is_none() {
-                    let (resolved_caller, session_id, agent_id, headed) =
-                        self.resolve_caller(state, binding_id, caller.as_ref()).await;
+                    let (resolved_caller, session_id, agent_id, headed) = self
+                        .resolve_caller(state, binding_id, caller.as_ref())
+                        .await;
                     let created = ActiveExchange {
                         caller: resolved_caller,
                         session_id,
@@ -588,7 +596,8 @@ impl RawStreamHub {
                     let mut ex = self.exchanges.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = ex.get_mut(exchange_id) {
                         if !entry.matched_delivery && !decoded.is_empty() {
-                            let room = MAX_REQUEST_MATCH_BYTES.saturating_sub(entry.request_buf.len());
+                            let room =
+                                MAX_REQUEST_MATCH_BYTES.saturating_sub(entry.request_buf.len());
                             if room > 0 {
                                 entry
                                     .request_buf
@@ -680,7 +689,9 @@ impl RawStreamHub {
                 let (resolved_caller, resolved_step) = match cached {
                     Some((c, s)) => (c, s),
                     None => (
-                        self.resolve_caller(state, binding_id, caller.as_ref()).await.0,
+                        self.resolve_caller(state, binding_id, caller.as_ref())
+                            .await
+                            .0,
                         None,
                     ),
                 };
@@ -701,7 +712,9 @@ impl RawStreamHub {
                 let (resolved_caller, resolved_step) = match removed {
                     Some(e) => (e.caller, e.step),
                     None => (
-                        self.resolve_caller(state, binding_id, caller.as_ref()).await.0,
+                        self.resolve_caller(state, binding_id, caller.as_ref())
+                            .await
+                            .0,
                         None,
                     ),
                 };
@@ -753,10 +766,7 @@ impl RawStreamHub {
             .or_else(|| hint.and_then(|h| clean(Some(&h.program))));
         let mut model = hint.and_then(|h| clean(Some(&h.model)));
         let mut login = hint.and_then(|h| clean(Some(&h.login)));
-        let mut labels = meta
-            .as_ref()
-            .map(|m| m.labels.clone())
-            .unwrap_or_default();
+        let mut labels = meta.as_ref().map(|m| m.labels.clone()).unwrap_or_default();
         if let Some(h) = hint {
             for (k, v) in &h.labels {
                 labels.entry(k.clone()).or_insert_with(|| v.clone());
@@ -794,7 +804,8 @@ impl RawStreamHub {
                     login = clean(rt.account_login_handle.as_deref());
                 }
                 if model.is_none() {
-                    let slot = |slot: &nexus_contracts::model_report::ModelEvidenceSlot| match slot {
+                    let slot = |slot: &nexus_contracts::model_report::ModelEvidenceSlot| match slot
+                    {
                         nexus_contracts::model_report::ModelEvidenceSlot::Observed {
                             observation,
                             ..
@@ -812,12 +823,8 @@ impl RawStreamHub {
 
         if login.is_none() {
             if let (Some(aid), Some(prog)) = (agent_id.as_deref(), program.as_deref()) {
-                login = crate::daemon::account_launch::lookup_account_ref(
-                    &state.store,
-                    aid,
-                    prog,
-                )
-                .await;
+                login = crate::daemon::account_launch::lookup_account_ref(&state.store, aid, prog)
+                    .await;
             }
         }
 
@@ -868,9 +875,15 @@ pub async fn read_raw_stream_for_request(
     state: &AppState,
     req: RawStreamReadRequest,
 ) -> RawStreamReadResponse {
-    let limit = req.limit.unwrap_or(DEFAULT_READ_LIMIT).clamp(1, MAX_READ_LIMIT);
+    let limit = req
+        .limit
+        .unwrap_or(DEFAULT_READ_LIMIT)
+        .clamp(1, MAX_READ_LIMIT);
     let wait = Duration::from_millis(req.wait_ms.min(MAX_WAIT_MS));
-    let (records, last_number) = state.proxy_raw_stream.wait_after(req.after, wait, limit).await;
+    let (records, last_number) = state
+        .proxy_raw_stream
+        .wait_after(req.after, wait, limit)
+        .await;
     RawStreamReadResponse {
         records,
         last_number,
@@ -961,7 +974,11 @@ pub fn spawn_proxy_stream_consumer(
             let key_bytes = std::fs::read(&proxy_config_path)
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
-                .and_then(|cfg| cfg.get("controlKeyPath").and_then(|v| v.as_str()).map(PathBuf::from))
+                .and_then(|cfg| {
+                    cfg.get("controlKeyPath")
+                        .and_then(|v| v.as_str())
+                        .map(PathBuf::from)
+                })
                 .and_then(|path| std::fs::read(path).ok());
             let Some(key_bytes) = key_bytes else {
                 let wait = retry_delay;
@@ -972,7 +989,9 @@ pub fn spawn_proxy_stream_consumer(
                 }
             };
             let path_and_query = match last_run_id.as_deref() {
-                Some(run) if !run.is_empty() => format!("/nexus/v1/stream?after={cursor}&run={run}"),
+                Some(run) if !run.is_empty() => {
+                    format!("/nexus/v1/stream?after={cursor}&run={run}")
+                }
                 _ => format!("/nexus/v1/stream?after={cursor}"),
             };
             let proof = sign_stream_proof(&key_bytes, &path_and_query, nexus_common::now());
@@ -997,7 +1016,10 @@ pub fn spawn_proxy_stream_consumer(
             }
             let mut reader = BufReader::new(stream);
             let mut status_line = String::new();
-            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line)).await else {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut status_line))
+                    .await
+            else {
                 let wait = retry_delay;
                 retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                 tokio::select! {
@@ -1083,7 +1105,9 @@ pub fn spawn_proxy_stream_consumer(
                         break;
                     }
                     let size_hex = size_line.trim().split(';').next().unwrap_or("");
-                    let Ok(size) = usize::from_str_radix(size_hex, 16) else { break };
+                    let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+                        break;
+                    };
                     if size == 0 {
                         break;
                     }
@@ -1141,7 +1165,8 @@ pub fn spawn_proxy_stream_consumer(
 /// Compute the deterministic local Windows named-pipe address for a given Nexus
 /// runtime directory (`\\.\pipe\nexus-proxy-raw-stream-<16-hex-digest>`).
 pub fn raw_stream_pipe_name(runtime_dir: &std::path::Path) -> String {
-    let canonical = std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
+    let canonical =
+        std::fs::canonicalize(runtime_dir).unwrap_or_else(|_| runtime_dir.to_path_buf());
     let normalized = canonical
         .to_string_lossy()
         .replace('\\', "/")
@@ -1200,8 +1225,11 @@ fn is_authorized_raw_stream_caller(state: &AppState, handshake: &serde_json::Val
         .filter(|s| !s.is_empty())
     {
         if state.plugin_db.as_ref().is_some_and(|db| {
-            db.authenticate(plugin_token)
-                .is_ok_and(|principal| state.plugin_manager.plugin_depends_on_proxy(&principal.plugin_id))
+            db.authenticate(plugin_token).is_ok_and(|principal| {
+                state
+                    .plugin_manager
+                    .plugin_depends_on_proxy(&principal.plugin_id)
+            })
         }) {
             return true;
         }
@@ -1236,20 +1264,18 @@ async fn serve_raw_stream_connection<S>(
     let reader = BufReader::new(read_half);
     let mut limited_reader = reader.take(8 * 1024);
     let mut line = String::new();
-    let handshake = match tokio::time::timeout(
-        Duration::from_secs(2),
-        limited_reader.read_line(&mut line),
-    )
-    .await
-    {
-        Ok(Ok(bytes_read)) if bytes_read > 0 => {
-            serde_json::from_str::<serde_json::Value>(line.trim()).ok()
-        }
-        _ => None,
-    };
+    let handshake =
+        match tokio::time::timeout(Duration::from_secs(2), limited_reader.read_line(&mut line))
+            .await
+        {
+            Ok(Ok(bytes_read)) if bytes_read > 0 => {
+                serde_json::from_str::<serde_json::Value>(line.trim()).ok()
+            }
+            _ => None,
+        };
 
-    let Some(handshake_val) = handshake
-        .filter(|val| val.is_object() && is_authorized_raw_stream_caller(&state, val))
+    let Some(handshake_val) =
+        handshake.filter(|val| val.is_object() && is_authorized_raw_stream_caller(&state, val))
     else {
         let refusal = serde_json::json!({
             "kind": "error",
@@ -1257,7 +1283,9 @@ async fn serve_raw_stream_connection<S>(
             "message": "raw stream requires proxy-dependent pluginToken or local operatorToken",
         })
         .to_string();
-        let _ = write_half.write_all(format!("{refusal}\n").as_bytes()).await;
+        let _ = write_half
+            .write_all(format!("{refusal}\n").as_bytes())
+            .await;
         let _ = write_half.flush().await;
         return;
     };
@@ -1305,11 +1333,8 @@ pub fn spawn_raw_stream_socket(
     let _ = std::fs::remove_file(&socket_path);
     let listener = UnixListener::bind(&socket_path)?;
     std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-    let _ = write_raw_stream_endpoint_manifest(
-        &runtime_dir,
-        "unix",
-        &socket_path.to_string_lossy(),
-    );
+    let _ =
+        write_raw_stream_endpoint_manifest(&runtime_dir, "unix", &socket_path.to_string_lossy());
 
     Ok(tokio::spawn(async move {
         loop {
@@ -1346,8 +1371,8 @@ fn create_owner_only_raw_stream_pipe(
     use windows_sys::Win32::Security::{
         AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
         InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-        TOKEN_QUERY, TOKEN_USER, TokenUser,
+        TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -1496,7 +1521,11 @@ pub fn spawn_raw_stream_socket(
             };
             let conn_state = state.clone();
             let conn_shutdown = shutdown.clone();
-            tokio::spawn(serve_raw_stream_connection(stream, conn_state, conn_shutdown));
+            tokio::spawn(serve_raw_stream_connection(
+                stream,
+                conn_state,
+                conn_shutdown,
+            ));
             server = next;
         }
     }))
@@ -1506,13 +1535,18 @@ pub fn spawn_raw_stream_socket(
 mod tests {
     use super::*;
     use nexus_common::Config;
-    use nexus_store::repos::{Agents, CommandIntents, DaemonState, NewAgent, NewCommandIntent, NewSession};
+    use nexus_store::repos::{
+        Agents, CommandIntents, DaemonState, NewAgent, NewCommandIntent, NewSession,
+    };
     use nexus_store::Store;
 
     async fn test_state() -> AppState {
         let store = Arc::new(Store::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
-        ConversationSteps::new(&store).ensure_schema().await.unwrap();
+        ConversationSteps::new(&store)
+            .ensure_schema()
+            .await
+            .unwrap();
         AppState::wire(store, &Config::default())
     }
 
@@ -1655,7 +1689,9 @@ mod tests {
             })
             .await
             .unwrap();
-        state.delivery_confirmation.set_session_proxy_routed(session, true);
+        state
+            .delivery_confirmation
+            .set_session_proxy_routed(session, true);
         let fence = state.stop_fence().epoch(session);
         state
             .delivery_confirmation
@@ -1703,7 +1739,8 @@ mod tests {
             .await;
 
         // Split the JSON-escaped payload across two request pieces.
-        let payload = serde_json::json!({"payload": "prefix hello \"world\"\nline two suffix"}).to_string();
+        let payload =
+            serde_json::json!({"payload": "prefix hello \"world\"\nline two suffix"}).to_string();
         let mid = payload.len() / 2;
         let p1 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[..mid]);
         let p2 = base64::engine::general_purpose::STANDARD.encode(&payload.as_bytes()[mid..]);
@@ -1723,7 +1760,9 @@ mod tests {
                 },
             )
             .await;
-        assert!(!state.delivery_confirmation.was_confirmed(session, "cm_match_1"));
+        assert!(!state
+            .delivery_confirmation
+            .was_confirmed(session, "cm_match_1"));
 
         state
             .proxy_raw_stream
@@ -1740,7 +1779,9 @@ mod tests {
                 },
             )
             .await;
-        assert!(state.delivery_confirmation.was_confirmed(session, "cm_match_1"));
+        assert!(state
+            .delivery_confirmation
+            .was_confirmed(session, "cm_match_1"));
     }
 
     #[tokio::test]
@@ -1774,12 +1815,18 @@ mod tests {
                 requested_after: 1,
             }
         );
-        let nums: Vec<u64> = records[1..].iter().filter_map(RawStreamRecord::number).collect();
+        let nums: Vec<u64> = records[1..]
+            .iter()
+            .filter_map(RawStreamRecord::number)
+            .collect();
         assert_eq!(nums, vec![3, 4, 5]);
 
         // Reader at after=3 gets 4, 5 with no gap.
         let (records2, _) = hub.read_after(3, 10);
-        let nums2: Vec<u64> = records2.iter().filter_map(RawStreamRecord::number).collect();
+        let nums2: Vec<u64> = records2
+            .iter()
+            .filter_map(RawStreamRecord::number)
+            .collect();
         assert_eq!(nums2, vec![4, 5]);
     }
 
@@ -2033,7 +2080,10 @@ mod tests {
             let second_resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n{STREAM_INSTANCE_HEADER}: {run_b}\r\nConnection: close\r\n\r\n{second_body}"
             );
-            second_stream.write_all(second_resp.as_bytes()).await.unwrap();
+            second_stream
+                .write_all(second_resp.as_bytes())
+                .await
+                .unwrap();
         });
 
         let state = test_state().await;
@@ -2078,7 +2128,8 @@ mod tests {
 
     #[test]
     fn windows_named_pipe_address_is_deterministic_and_per_runtime_dir() {
-        let alpha_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\alice\.nexus\runtime"));
+        let alpha_win =
+            raw_stream_pipe_name(std::path::Path::new(r"C:\Users\alice\.nexus\runtime"));
         let alpha_posix =
             raw_stream_pipe_name(std::path::Path::new(r"c:/users/alice/.nexus/runtime"));
         let beta_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\bob\.nexus\runtime"));
@@ -2315,7 +2366,9 @@ mod tests {
             while let Ok((mut sock, _)) = listener.accept().await {
                 hits_srv.fetch_add(1, Ordering::SeqCst);
                 let _ = sock
-                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
                     .await;
             }
         });

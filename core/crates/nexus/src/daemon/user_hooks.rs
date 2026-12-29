@@ -132,9 +132,9 @@ fn valid_hook_id(id: &str) -> bool {
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return false;
     }
-    bytes.iter().all(|b| {
-        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-    })
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn valid_env_name(name: &str) -> bool {
@@ -154,9 +154,9 @@ fn valid_entrypoint(name: &str) -> bool {
         return false;
     }
     (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes.iter().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-')
-        })
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
 fn merge_json_object(target: &mut Map<String, Value>, patch: &Map<String, Value>) {
@@ -177,7 +177,10 @@ pub(crate) fn load_user_hook_manifest(path: &Path) -> Result<UserHookManifest, S
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("{}: cannot stat manifest: {e}", path.display()))?;
     if !meta.file_type().is_file() {
-        return Err(format!("{}: manifest must be a regular file", path.display()));
+        return Err(format!(
+            "{}: manifest must be a regular file",
+            path.display()
+        ));
     }
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("{}: cannot read manifest: {e}", path.display()))?;
@@ -376,7 +379,10 @@ pub(crate) fn hook_matches_message(manifest: &UserHookManifest, message: &HookMe
             .get("origin")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        filter.metadata_origin.iter().any(|allowed| allowed == origin)
+        filter
+            .metadata_origin
+            .iter()
+            .any(|allowed| allowed == origin)
     };
     let bool_matched = !filter.metadata_bool_true.is_empty()
         && filter
@@ -505,7 +511,10 @@ fn build_hook_env(
     env.insert("NEXUS_HOOK_ID".into(), manifest.id.clone());
     env.insert("NEXUS_HOOK_EVENT".into(), manifest.event.clone());
     env.insert("NEXUS_HOOK_INVOCATION_ID".into(), invocation_id.into());
-    env.insert("NEXUS_HOOK_ENTRYPOINT".into(), manifest.handler.entrypoint.clone());
+    env.insert(
+        "NEXUS_HOOK_ENTRYPOINT".into(),
+        manifest.handler.entrypoint.clone(),
+    );
     env.insert(
         "NEXUS_HOOK_MANIFEST".into(),
         manifest.manifest_path.to_string_lossy().into_owned(),
@@ -546,7 +555,12 @@ impl UserHookRunner {
 
         let mut cmd = Command::new(&resolved.program);
         cmd.args(&resolved.args)
-            .current_dir(manifest.manifest_path.parent().unwrap_or_else(|| Path::new(".")))
+            .current_dir(
+                manifest
+                    .manifest_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new(".")),
+            )
             .env_clear()
             .envs(build_hook_env(manifest, invocation_id, is_windows))
             .stdin(Stdio::piped())
@@ -633,7 +647,8 @@ impl UserHookRunner {
 
             let ((), stdout_res, stderr_res, status_res) =
                 tokio::join!(stdin_task, stdout_task, stderr_task, child.wait());
-            let status = status_res.map_err(|e| format!("hook {} wait failed: {e}", manifest.id))?;
+            let status =
+                status_res.map_err(|e| format!("hook {} wait failed: {e}", manifest.id))?;
             let stdout = stdout_res?;
             let stderr = stderr_res?;
             if !status.success() {
@@ -646,14 +661,12 @@ impl UserHookRunner {
                 ));
             }
             let parsed: Value = serde_json::from_slice(&stdout).map_err(|e| {
-                format!(
-                    "hook {} did not emit a valid JSON object: {e}",
-                    manifest.id
-                )
+                format!("hook {} did not emit a valid JSON object: {e}", manifest.id)
             })?;
-            parsed.as_object().cloned().ok_or_else(|| {
-                format!("hook {} output must be a JSON object", manifest.id)
-            })
+            parsed
+                .as_object()
+                .cloned()
+                .ok_or_else(|| format!("hook {} output must be a JSON object", manifest.id))
         };
 
         match tokio::time::timeout(timeout, run_future).await {
@@ -749,7 +762,10 @@ impl PreSendHookParticipant for UserHookPreSendParticipant {
             Some(other) => {
                 return Err(ContractError {
                     code: codes::INTERNAL_ERROR,
-                    message: format!("hook {} returned invalid action {other:?}", self.manifest.id),
+                    message: format!(
+                        "hook {} returned invalid action {other:?}",
+                        self.manifest.id
+                    ),
                 });
             }
         };
@@ -865,7 +881,11 @@ impl AutoReplyHookPort for UserAutoReplyHookPort {
                 "draftText": current_text,
                 "triggeringMessageIds": request.triggering_message_ids,
             });
-            match self.runner.execute(manifest, &invocation_id, &invocation).await {
+            match self
+                .runner
+                .execute(manifest, &invocation_id, &invocation)
+                .await
+            {
                 Ok(output) => {
                     let has_text = output.get("text").and_then(Value::as_str).is_some();
                     let action = match output.get("action") {
@@ -1004,7 +1024,11 @@ impl UserAfterReceiptRunner {
                 "message": request.message,
                 "receipt": request.receipt,
             });
-            match self.runner.execute(manifest, &invocation_id, &invocation).await {
+            match self
+                .runner
+                .execute(manifest, &invocation_id, &invocation)
+                .await
+            {
                 Ok(output) => {
                     let mut outcome = "continued";
                     if let Some(meta_patch) = output.get("metadata").and_then(Value::as_object) {
@@ -1047,7 +1071,10 @@ impl UserAfterReceiptRunner {
 /// `tool_calls`) is explicitly logged at startup and left to Gateway, never dropped in silence.
 pub(crate) fn load_core_user_hook_ports(
     hooks_dirs: &[PathBuf],
-) -> (Vec<Arc<dyn PreSendHookParticipant>>, Arc<dyn AutoReplyHookPort>) {
+) -> (
+    Vec<Arc<dyn PreSendHookParticipant>>,
+    Arc<dyn AutoReplyHookPort>,
+) {
     let (manifests, _errors) = load_user_hooks_dirs(hooks_dirs);
     for manifest in manifests
         .iter()
@@ -1064,7 +1091,10 @@ pub(crate) fn load_core_user_hook_ports(
         .iter()
         .filter(|m| m.enabled && m.event == "before_send")
         .cloned()
-        .map(|m| Arc::new(UserHookPreSendParticipant::new(m, runner.clone())) as Arc<dyn PreSendHookParticipant>)
+        .map(|m| {
+            Arc::new(UserHookPreSendParticipant::new(m, runner.clone()))
+                as Arc<dyn PreSendHookParticipant>
+        })
         .collect();
     let auto_reply: Arc<dyn AutoReplyHookPort> = Arc::new(UserAutoReplyHookPort::new(
         manifests
@@ -1080,7 +1110,9 @@ pub(crate) fn load_core_user_hook_ports(
 mod tests {
     use super::*;
     use crate::daemon::pre_send_hooks::CoreMessageHookPort;
-    use nexus_contracts::{EventSink, HookSender, MessageCheckStatus, MessageHookPort, SendTarget, WsEvent};
+    use nexus_contracts::{
+        EventSink, HookSender, MessageCheckStatus, MessageHookPort, SendTarget, WsEvent,
+    };
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -1096,7 +1128,10 @@ mod tests {
     #[test]
     fn windows_hook_command_resolution_handles_exe_cmd_and_rejects_control_chars() {
         let exe = resolve_hook_command(
-            &["C:\\Program Files\\nodejs\\node.exe".into(), "C:\\hooks\\run.js".into()],
+            &[
+                "C:\\Program Files\\nodejs\\node.exe".into(),
+                "C:\\hooks\\run.js".into(),
+            ],
             true,
             Some("C:\\Windows\\System32\\cmd.exe"),
         )
@@ -1106,7 +1141,10 @@ mod tests {
         assert!(exe.hide_window);
 
         let cmd = resolve_hook_command(
-            &["C:\\tools\\my hook.cmd".into(), "C:\\hooks dir\\run.js".into()],
+            &[
+                "C:\\tools\\my hook.cmd".into(),
+                "C:\\hooks dir\\run.js".into(),
+            ],
             true,
             Some("C:\\Windows\\System32\\cmd.exe"),
         )
@@ -1118,21 +1156,13 @@ mod tests {
         assert!(raw.contains("\"C:\\hooks dir\\run.js\""));
         assert!(cmd.hide_window);
 
-        assert!(resolve_hook_command(
-            &["hook.cmd".into(), "bad\narg".into()],
-            true,
-            None,
-        )
-        .is_err());
-        assert!(resolve_hook_command(
-            &["hook.cmd".into(), "%TEMP%".into()],
-            true,
-            None,
-        )
-        .is_err());
+        assert!(
+            resolve_hook_command(&["hook.cmd".into(), "bad\narg".into()], true, None,).is_err()
+        );
+        assert!(resolve_hook_command(&["hook.cmd".into(), "%TEMP%".into()], true, None,).is_err());
 
-        let unix = resolve_hook_command(&["python3".into(), "/tmp/hook.py".into()], false, None)
-            .unwrap();
+        let unix =
+            resolve_hook_command(&["python3".into(), "/tmp/hook.py".into()], false, None).unwrap();
         assert_eq!(unix.program, "python3");
         assert_eq!(unix.args, vec!["/tmp/hook.py"]);
         assert!(!unix.hide_window);
@@ -1218,7 +1248,10 @@ run = ["python3", "{entry}"]
         )));
 
         // 2. Explicit reject works with no Gateway running.
-        let rej = port.before_send(req("ev_2", "please BLOCK this")).await.unwrap();
+        let rej = port
+            .before_send(req("ev_2", "please BLOCK this"))
+            .await
+            .unwrap();
         assert_eq!(rej.action, HookAction::Reject);
 
         // 3. Slow/dead refusing hook (on_failure = "reject") refuses instead of passing through.
@@ -1291,8 +1324,14 @@ run = ["python3", "{entry}"]
         .unwrap();
         let manifest = load_user_hook_manifest(&legacy_path).unwrap();
         let mk = |meta: Map<String, Value>| HookMessage {
-            sender: HookSender { agent_id: None, name: "owner".into() },
-            target: SendTarget::Dm { name: Some("alpha".into()), agent_id: None },
+            sender: HookSender {
+                agent_id: None,
+                name: "owner".into(),
+            },
+            target: SendTarget::Dm {
+                name: Some("alpha".into()),
+                agent_id: None,
+            },
             body: "hi".into(),
             summary: None,
             mention: Vec::new(),
@@ -1354,25 +1393,35 @@ else:
                 thread_id: None,
             },
             scope: nexus_contracts::Scope::Dm,
-            target: SendTarget::Dm { name: Some("owner".into()), agent_id: None },
+            target: SendTarget::Dm {
+                name: Some("owner".into()),
+                agent_id: None,
+            },
             draft_text: draft.into(),
             triggering_message_ids: Vec::new(),
         };
 
-        let rw = auto_reply.before_auto_reply(mk_req("implicit")).await.unwrap();
+        let rw = auto_reply
+            .before_auto_reply(mk_req("implicit"))
+            .await
+            .unwrap();
         assert_eq!(rw.action, BeforeAutoReplyAction::Rewrite);
         assert_eq!(rw.text.as_deref(), Some("rewritten"));
 
         let blank = auto_reply.before_auto_reply(mk_req("blank")).await.unwrap();
         assert_eq!(blank.action, BeforeAutoReplyAction::Veto);
 
-        let err = auto_reply.before_auto_reply(mk_req("bad")).await.unwrap_err();
+        let err = auto_reply
+            .before_auto_reply(mk_req("bad"))
+            .await
+            .unwrap_err();
         assert_eq!(err.code, codes::HOOK_GATEWAY_UNAVAILABLE);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn examples_and_gateway_fixtures_parity_across_before_send_before_auto_reply_and_after_receipt() {
+    async fn examples_and_gateway_fixtures_parity_across_before_send_before_auto_reply_and_after_receipt(
+    ) {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -1389,8 +1438,14 @@ else:
         assert_eq!(voice_manifest.id, "voice-cleanup");
         assert_eq!(voice_manifest.event, "before_send");
         let plain_msg = HookMessage {
-            sender: HookSender { agent_id: None, name: "owner".into() },
-            target: SendTarget::Dm { name: Some("alpha".into()), agent_id: None },
+            sender: HookSender {
+                agent_id: None,
+                name: "owner".into(),
+            },
+            target: SendTarget::Dm {
+                name: Some("alpha".into()),
+                agent_id: None,
+            },
             body: "plain".into(),
             summary: None,
             mention: Vec::new(),
@@ -1403,7 +1458,8 @@ else:
         assert!(hook_matches_message(&voice_manifest, &voice_msg));
 
         let attr_manifest = load_user_hook_manifest(
-            &repo_root.join("examples/hooks/action-board-attribution/action-board-attribution.toml"),
+            &repo_root
+                .join("examples/hooks/action-board-attribution/action-board-attribution.toml"),
         )
         .expect("action-board-attribution after_receipt manifest must load cleanly in Core");
         assert_eq!(attr_manifest.id, "action-board-attribution");
@@ -1458,7 +1514,8 @@ print(json.dumps({"metadata": {"attributed": {"ticket": "T-1"}}}))
         )
         .unwrap();
         let ar_manifest = load_user_hook_manifest(&ar_manifest_path).unwrap();
-        let ar_runner = UserAfterReceiptRunner::new(vec![ar_manifest], Arc::new(UserHookRunner::default()));
+        let ar_runner =
+            UserAfterReceiptRunner::new(vec![ar_manifest], Arc::new(UserHookRunner::default()));
         let ar_res = ar_runner
             .run_after_receipt(&HookAfterReceiptRequest {
                 invocation_id: "inv_ar_1".into(),

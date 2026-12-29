@@ -107,7 +107,10 @@ pub fn fork_claude_session_jsonl_with_options(
     let original_path = find_claude_session_jsonl(claude_projects_dir, original_session_id)
         .ok_or_else(|| ClaudeForkError::NotFound(original_session_id.to_string()))?;
     let parent_dir = original_path.parent().ok_or_else(|| {
-        ClaudeForkError::Io(format!("no parent directory for {}", original_path.display()))
+        ClaudeForkError::Io(format!(
+            "no parent directory for {}",
+            original_path.display()
+        ))
     })?;
 
     let raw = fs::read_to_string(&original_path)

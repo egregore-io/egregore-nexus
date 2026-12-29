@@ -322,7 +322,10 @@ async fn mcp_idempotency_keys_are_scoped_to_the_registered_caller() {
     assert_eq!(count, 2);
     let first = wait_for_nth_command(&store, 1).await;
     let second = wait_for_nth_command(&store, 2).await;
-    assert_eq!(first.idempotency_key.as_deref(), Some("mcp:ck_alpha:post:7"));
+    assert_eq!(
+        first.idempotency_key.as_deref(),
+        Some("mcp:ck_alpha:post:7")
+    );
     assert_eq!(second.idempotency_key.as_deref(), Some("mcp:ck_ben:post:7"));
 }
 

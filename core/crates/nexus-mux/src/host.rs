@@ -10,14 +10,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use crate::manifest::{remove_manifest, write_manifest, MuxManifest};
-use crate::protocol::{
-    read_client_frame, write_host_frame, ClientFrame, ClientRole, HostFrame,
-};
+use crate::protocol::{read_client_frame, write_host_frame, ClientFrame, ClientRole, HostFrame};
 use crate::transport::{MuxListener, MuxStream};
 use crate::vt::{MuxScreen, ScreenCommit};
 use crate::{
-    detached_pty_size, MuxError, DEFAULT_SCROLLBACK_LINES, MIN_DRIVER_COLS, MIN_DRIVER_ROWS,
-    DEFAULT_SNAPSHOT_SCROLLBACK_LINES, PROTOCOL_VERSION,
+    detached_pty_size, MuxError, DEFAULT_SCROLLBACK_LINES, DEFAULT_SNAPSHOT_SCROLLBACK_LINES,
+    MIN_DRIVER_COLS, MIN_DRIVER_ROWS, PROTOCOL_VERSION,
 };
 
 const SUBSCRIBER_QUEUE_CAP: usize = 8192;
@@ -234,11 +232,7 @@ impl HostShared {
             guard.manifest.rows = rows;
             let _ = write_manifest(&self.config.nexus_home, &guard.manifest);
             let frame = HostFrame::Resize { cols, rows };
-            broadcast_locked(
-                &mut guard,
-                frame,
-                self.daemon_queue_full_notify.as_deref(),
-            );
+            broadcast_locked(&mut guard, frame, self.daemon_queue_full_notify.as_deref());
         }
         Ok(())
     }
@@ -486,7 +480,13 @@ where
     F: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<()>>,
     P: FnOnce(Option<u32>),
 {
-    run_mux_host_inner(config, spawn_reaper, on_child_pid, MuxHostTestHooks::default()).await
+    run_mux_host_inner(
+        config,
+        spawn_reaper,
+        on_child_pid,
+        MuxHostTestHooks::default(),
+    )
+    .await
 }
 
 #[doc(hidden)]
@@ -950,7 +950,9 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
     };
 
     if write_host_frame(&mut writer, &hello).await.is_err()
-        || write_host_frame(&mut writer, &snapshot_frame).await.is_err()
+        || write_host_frame(&mut writer, &snapshot_frame)
+            .await
+            .is_err()
     {
         unregister_client(&shared, client_id);
         return Ok(());
@@ -1015,9 +1017,10 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
                         .pty_write_lock
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if role == ClientRole::Driver || (role != ClientRole::Daemon && !bytes.is_empty()) {
-                        let mut guard =
-                            shared_in.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if role == ClientRole::Driver
+                        || (role != ClientRole::Daemon && !bytes.is_empty())
+                    {
+                        let mut guard = shared_in.inner.lock().unwrap_or_else(|e| e.into_inner());
                         if role == ClientRole::Driver {
                             guard.active_driver = Some(client_id);
                         }
@@ -1063,8 +1066,7 @@ async fn handle_client(shared: Arc<HostShared>, stream: MuxStream) -> Result<(),
                         }
                     }
                     let bytes_to_write = if role != ClientRole::Daemon && !bytes.is_empty() {
-                        let mut guard =
-                            shared_in.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut guard = shared_in.inner.lock().unwrap_or_else(|e| e.into_inner());
                         filter_viewer_ctrl_c(
                             shared_in.config.ctrl_c_rule,
                             shared_in.config.clear_input_bytes.as_deref(),

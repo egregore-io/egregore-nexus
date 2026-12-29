@@ -279,7 +279,10 @@ impl MuxListener {
                 if !meta.file_type().is_socket() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
-                        format!("refusing to overwrite non-socket path {}", socket_path.display()),
+                        format!(
+                            "refusing to overwrite non-socket path {}",
+                            socket_path.display()
+                        ),
                     ));
                 }
                 // Refuse to clobber a live or indeterminate listener; only clean up a stale dead socket file.

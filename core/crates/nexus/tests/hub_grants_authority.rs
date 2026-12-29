@@ -69,11 +69,15 @@ fn register_fake_mcp_hub_plugin(nexus_home: &Path, state_dir_name: &str) -> Path
         }
     });
     let reg_path = nexus_home.join("plugins").join("registry.json");
-    write_private_file_atomic(&reg_path, &serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+    write_private_file_atomic(&reg_path, &serde_json::to_string_pretty(&registry).unwrap())
+        .unwrap();
     state_dir
 }
 
-async fn spawn_fake_hub_ipc_socket<F>(socket_path: PathBuf, handler: F) -> tokio::task::JoinHandle<()>
+async fn spawn_fake_hub_ipc_socket<F>(
+    socket_path: PathBuf,
+    handler: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: Fn(&str, Value) -> Result<Value, (&'static str, String)> + Send + Sync + 'static,
 {
@@ -193,7 +197,10 @@ async fn retired_launch_config_sync_never_mutates_hub_and_daemon_global_and_migr
                 }],
                 "unexpectedDiffs": []
             })),
-            other => Err(("invalid_arguments", format!("unexpected hub method {other}"))),
+            other => Err((
+                "invalid_arguments",
+                format!("unexpected hub method {other}"),
+            )),
         }
     })
     .await;
@@ -342,9 +349,15 @@ async fn retired_launch_config_sync_never_mutates_hub_and_daemon_global_and_migr
     assert!(mig.parity_ok);
     assert_eq!(mig.imported_count, 2);
     assert_eq!(mig.overridden_denies.len(), 1);
-    assert_eq!(mig.overridden_denies[0].agent_name.as_deref(), Some("alice"));
+    assert_eq!(
+        mig.overridden_denies[0].agent_name.as_deref(),
+        Some("alice")
+    );
     assert_eq!(mig.non_hub_mcp_servers.len(), 1);
-    assert_eq!(mig.non_hub_mcp_servers[0].agent_id.as_deref(), Some("a_alice"));
+    assert_eq!(
+        mig.non_hub_mcp_servers[0].agent_id.as_deref(),
+        Some("a_alice")
+    );
     assert_eq!(mig.non_hub_mcp_servers[0].server_name, "legacy-custom-mcp");
 
     // Verify Hub received BOTH the persisted launchConfig grant (resolved s_alice -> a_alice)
@@ -358,7 +371,11 @@ async fn retired_launch_config_sync_never_mutates_hub_and_daemon_global_and_migr
         .1
         .clone();
     let ext = mig_call["externalGrants"].as_array().unwrap();
-    assert_eq!(ext.len(), 2, "expected launchConfig + role grant, got {ext:?}");
+    assert_eq!(
+        ext.len(),
+        2,
+        "expected launchConfig + role grant, got {ext:?}"
+    );
     assert!(ext.iter().all(|e| e["agentId"].as_str() == Some("a_alice")));
 
     srv.abort();

@@ -803,7 +803,8 @@ fn visibility_add_remove_parse_repeat_and_exclude_the_positional_form() {
     ] {
         assert!(Cli::try_parse_from(args).is_err());
     }
-    let error = visibility_body(None, &["alice; bravo".into()], &["carol bravo".into()]).unwrap_err();
+    let error =
+        visibility_body(None, &["alice; bravo".into()], &["carol bravo".into()]).unwrap_err();
     assert!(error
         .format_message()
         .contains("'bravo' is in both --add and --remove"));
@@ -850,8 +851,14 @@ fn invite_formatting_shows_human_expiry_relay_and_accept_command() {
         "relayUrl": "https://relay.example.test"
     }));
     assert!(out.contains("Expires:   in "), "out: {out}");
-    assert!(out.contains("Via:       relay (https://relay.example.test)"), "out: {out}");
-    assert!(out.contains("nexus link accept nxinvite_demo"), "out: {out}");
+    assert!(
+        out.contains("Via:       relay (https://relay.example.test)"),
+        "out: {out}"
+    );
+    assert!(
+        out.contains("nexus link accept nxinvite_demo"),
+        "out: {out}"
+    );
 }
 
 #[tokio::test]
@@ -871,7 +878,9 @@ async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token(
 
     // Parse CLI shapes for `nexus link relay`
     assert!(Cli::try_parse_from(["nexus", "link", "relay"]).is_ok());
-    assert!(Cli::try_parse_from(["nexus", "link", "relay", "https://selfhost.example.test"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["nexus", "link", "relay", "https://selfhost.example.test"]).is_ok()
+    );
     assert!(Cli::try_parse_from(["nexus", "link", "relay", "--off"]).is_ok());
     assert!(Cli::try_parse_from(["nexus", "link", "relay", "--reset"]).is_ok());
     assert!(Cli::try_parse_from(["nexus", "link", "relay", "--off", "--reset"]).is_err());
@@ -887,8 +896,14 @@ async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token(
     )
     .await
     .unwrap();
-    assert!(show_out.contains("Peer relay: https://relay.example.test"), "out: {show_out}");
-    assert!(show_out.contains("Auth:       node-identity"), "out: {show_out}");
+    assert!(
+        show_out.contains("Peer relay: https://relay.example.test"),
+        "out: {show_out}"
+    );
+    assert!(
+        show_out.contains("Auth:       node-identity"),
+        "out: {show_out}"
+    );
     assert!(show_out.contains("Source:     catalog"), "out: {show_out}");
 
     let (_, set_out) = run_with(
@@ -902,7 +917,10 @@ async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token(
     )
     .await
     .unwrap();
-    assert!(set_out.contains("Peer relay: https://selfhost.example.test"), "out: {set_out}");
+    assert!(
+        set_out.contains("Peer relay: https://selfhost.example.test"),
+        "out: {set_out}"
+    );
     assert!(set_out.contains("Source:     user"), "out: {set_out}");
 
     let (_, off_out) = run_with(
@@ -953,8 +971,14 @@ fn link_show_displays_peer_and_local_nexus_versions_and_queued_dms() {
             "queuedDmCount": 2
         }
     }));
-    assert!(with_versions.contains("Peer version: 0.2.4"), "out: {with_versions}");
-    assert!(with_versions.contains("Our version:  0.2.5"), "out: {with_versions}");
+    assert!(
+        with_versions.contains("Peer version: 0.2.4"),
+        "out: {with_versions}"
+    );
+    assert!(
+        with_versions.contains("Our version:  0.2.5"),
+        "out: {with_versions}"
+    );
     assert!(
         with_versions.contains("Queued DMs:   2 (waiting for peer)"),
         "out: {with_versions}"
@@ -969,7 +993,10 @@ fn link_show_displays_peer_and_local_nexus_versions_and_queued_dms() {
             "status": "connected"
         }
     }));
-    assert!(legacy_peer.contains("Peer version: unknown"), "out: {legacy_peer}");
+    assert!(
+        legacy_peer.contains("Peer version: unknown"),
+        "out: {legacy_peer}"
+    );
     assert!(
         legacy_peer.contains(&format!("Our version:  {}", env!("CARGO_PKG_VERSION"))),
         "out: {legacy_peer}"

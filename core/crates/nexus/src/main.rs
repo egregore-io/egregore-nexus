@@ -202,7 +202,8 @@ fn daemon_error_message(e: &(dyn std::error::Error + 'static)) -> String {
 
 /// Boot the daemon: config -> tracing -> store (open + migrate) -> `AppState` -> command worker.
 /// Gateway/CLI/MCP producers write command intents and read store projections.
-async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, Box<dyn std::error::Error>> {
+async fn run_daemon(
+) -> Result<nexus::daemon::process_guard::DaemonSingleton, Box<dyn std::error::Error>> {
     let config = Config::load();
     init_tracing();
 
@@ -214,7 +215,11 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     let boot_node_id = nexus_common::derive_node_id().unwrap_or_else(|_| "local".into());
     let _logs_db_writer =
         nexus_store::spawn_logs_db_writer(logs_dir.clone(), "daemon", boot_node_id.clone());
-    nexus_common::register_structured_log_sink("daemon", boot_node_id.clone(), _logs_db_writer.sink());
+    nexus_common::register_structured_log_sink(
+        "daemon",
+        boot_node_id.clone(),
+        _logs_db_writer.sink(),
+    );
     tracing::info!(
         target: nexus_common::STRUCTURED_EVENT_TARGET,
         event = "daemon.boot.start",
@@ -303,12 +308,12 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     nexus::daemon::home_isolation::enforce_daemon_home_isolation(&store, &lifecycle_paths.home)
         .await
         .map_err(std::io::Error::other)?;
-    let _retention_watch = nexus_store::delivery_retention::watch(
-        &store,
-        lifecycle_paths.home.join("retention.json"),
-    )
-    .await?;
-    nexus_store::repos::Topics::new(&store).restore_projection().await?;
+    let _retention_watch =
+        nexus_store::delivery_retention::watch(&store, lifecycle_paths.home.join("retention.json"))
+            .await?;
+    nexus_store::repos::Topics::new(&store)
+        .restore_projection()
+        .await?;
     let ledger_sweep = nexus::daemon::process_ledger::reap_runtime_process_ledger(&store).await?;
     if ledger_sweep.candidates > 0 || ledger_sweep.failures > 0 {
         tracing::warn!(
@@ -499,7 +504,11 @@ async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, B
     // Fast pre-migration reconcile (<5ms, zero `on-enable` hooks) so any newly bundled `proxy`
     // plugin and its `NEXUS_PLUGIN_DB_TOKEN` are active immediately and `nexus-proxy` can start
     // BEFORE slow plugin `on-enable` hooks (such as `gateway`).
-    if let Err(error) = state.plugin_manager.boot_reconcile_without_migrations().await {
+    if let Err(error) = state
+        .plugin_manager
+        .boot_reconcile_without_migrations()
+        .await
+    {
         tracing::warn!(
             error = %error.message,
             "pre-proxy plugin reconcile encountered an error"

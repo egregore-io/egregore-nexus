@@ -42,7 +42,13 @@ impl Drop for TempMuxDir {
     }
 }
 
-fn sample_manifest(tmp: &TempMuxDir, sid: &str, token: &str, pid: u32, child_pid: u32) -> MuxManifest {
+fn sample_manifest(
+    tmp: &TempMuxDir,
+    sid: &str,
+    token: &str,
+    pid: u32,
+    child_pid: u32,
+) -> MuxManifest {
     MuxManifest {
         session_id: sid.to_owned(),
         pid,
@@ -126,7 +132,9 @@ async fn retains_pre_attach_deltas_after_handshake_without_missing_or_duplicate_
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_millis(100), broadcast_rx.recv()).await {
+        if let Ok(Ok(chunk)) =
+            tokio::time::timeout(Duration::from_millis(100), broadcast_rx.recv()).await
+        {
             seen.extend_from_slice(&chunk);
             if String::from_utf8_lossy(&seen).contains("PRE_2") {
                 break;
@@ -148,7 +156,9 @@ async fn retains_pre_attach_deltas_after_handshake_without_missing_or_duplicate_
     let mut collected = String::new();
     let dl = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl && !collected.contains("POST_3") {
-        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), lossless_rx.recv()).await {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(100), lossless_rx.recv()).await
+        {
             collected.push_str(&String::from_utf8_lossy(&chunk));
         }
     }
@@ -174,8 +184,7 @@ async fn live_spawn_interleaved_output_between_handshake_and_mirror_registration
     let sock = mux_socket_path(&tmp.path, &sid);
     let token = "tok-r1-live".to_owned();
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.cols = 80;
     cfg.rows = 24;
     cfg.cwd = Some(tmp.path.clone());
@@ -205,7 +214,8 @@ async fn live_spawn_interleaved_output_between_handshake_and_mirror_registration
     let mut saw_pre = String::new();
     let dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < dl && !saw_pre.contains("M-08") {
-        if let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_millis(100), bcast.recv()).await {
+        if let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_millis(100), bcast.recv()).await
+        {
             saw_pre.push_str(&String::from_utf8_lossy(&chunk));
         }
     }
@@ -523,7 +533,8 @@ async fn sequence_discontinuity_fails_closed_and_resnapshots() {
     let mut after_gap = Vec::new();
     let dl = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl && !String::from_utf8_lossy(&after_gap).contains("_D11") {
-        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx2.recv()).await {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx2.recv()).await
+        {
             after_gap.extend_from_slice(&chunk);
         }
     }
@@ -628,7 +639,8 @@ async fn resubscription_after_deltas_triggers_fresh_snapshot_not_stale_seed() {
     let mut initial = Vec::new();
     let dl = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl && !String::from_utf8_lossy(&initial).contains("DELTA_2") {
-        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx1.recv()).await {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx1.recv()).await
+        {
             initial.extend_from_slice(&chunk);
         }
     }
@@ -640,7 +652,8 @@ async fn resubscription_after_deltas_triggers_fresh_snapshot_not_stale_seed() {
     let mut second = Vec::new();
     let dl2 = Instant::now() + Duration::from_secs(2);
     while Instant::now() < dl2 && !String::from_utf8_lossy(&second).contains("DELTA_3") {
-        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx2.recv()).await {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(100), rx2.recv()).await
+        {
             second.extend_from_slice(&chunk);
         }
     }
@@ -985,8 +998,7 @@ async fn live_kill_dispatches_and_observes_exit() {
     let sock = mux_socket_path(&tmp.path, &sid);
     let token = "tok-r5-live".to_owned();
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.args = vec!["-c".into(), "sleep 30".into()];
     cfg.cwd = Some(tmp.path.clone());
 
@@ -1220,7 +1232,11 @@ async fn held_screen_model_fails_closed_across_gap_resnapshot_until_applied_and_
     assert_keyboard_reads_fail_closed(&model_a, "hello draft");
     // Peer Consumer B remains coherent throughout.
     assert!(model_b.input_screen_available());
-    assert!(model_b.paste_view(TuiSubmitStrategy::Antigravity).output_coherent);
+    assert!(
+        model_b
+            .paste_view(TuiSubmitStrategy::Antigravity)
+            .output_coherent
+    );
 
     // Release Consumer A and verify it applies the matching-epoch Seed and shows ONLY the new screen.
     gate_a.resume();
@@ -1407,7 +1423,11 @@ async fn saturated_sink_invalidates_only_affected_consumer_immediately_and_recov
     // already fail closed on every keyboard-evidence read while Consumer B stays coherent.
     assert_keyboard_reads_fail_closed(&model_a, "hello draft");
     assert!(model_b.input_screen_available());
-    assert!(model_b.paste_view(TuiSubmitStrategy::Antigravity).output_coherent);
+    assert!(
+        model_b
+            .paste_view(TuiSubmitStrategy::Antigravity)
+            .output_coherent
+    );
     assert!(model_b
         .composer_panes_for_input(TuiSubmitStrategy::Antigravity)
         .is_some());
@@ -1426,9 +1446,17 @@ async fn saturated_sink_invalidates_only_affected_consumer_immediately_and_recov
         "Consumer A must recover via fresh Seed after saturation closure"
     );
     let text_a = model_a.contents_for_input().unwrap();
-    assert_eq!(text_a.matches("RECOVERED_LIVE").count(), 1, "text={text_a:?}");
+    assert_eq!(
+        text_a.matches("RECOVERED_LIVE").count(),
+        1,
+        "text={text_a:?}"
+    );
     assert_eq!(text_a.matches("_POST_RESUB").count(), 1, "text={text_a:?}");
-    assert_eq!(text_a.matches("live post-flood").count(), 1, "text={text_a:?}");
+    assert_eq!(
+        text_a.matches("live post-flood").count(),
+        1,
+        "text={text_a:?}"
+    );
     assert!(model_a
         .composer_panes_for_input(TuiSubmitStrategy::Antigravity)
         .is_some());
@@ -1570,7 +1598,8 @@ async fn initial_seed_incoherent_until_applied_and_resubscription_lossless() {
     let mut seen_pre = Vec::new();
     let dl = Instant::now() + Duration::from_secs(3);
     while Instant::now() < dl {
-        if let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_millis(100), bcast.recv()).await {
+        if let Ok(Ok(chunk)) = tokio::time::timeout(Duration::from_millis(100), bcast.recv()).await
+        {
             seen_pre.extend_from_slice(&chunk);
             if String::from_utf8_lossy(&seen_pre).contains("PRE_B") {
                 break;
@@ -1610,7 +1639,11 @@ async fn initial_seed_incoherent_until_applied_and_resubscription_lossless() {
     );
     assert!(harness.native_input_snapshot().is_ok());
     let text_a = model_a.contents_for_input().unwrap();
-    assert_eq!(text_a.matches("INIT_SEED_SCREEN").count(), 1, "text={text_a:?}");
+    assert_eq!(
+        text_a.matches("INIT_SEED_SCREEN").count(),
+        1,
+        "text={text_a:?}"
+    );
     assert_eq!(text_a.matches("PRE_A").count(), 1, "text={text_a:?}");
     assert_eq!(text_a.matches("PRE_B").count(), 1, "text={text_a:?}");
     assert_eq!(text_a.matches("POST_C").count(), 1, "text={text_a:?}");
@@ -1641,7 +1674,11 @@ async fn initial_seed_incoherent_until_applied_and_resubscription_lossless() {
     );
     let text_b = model_b.contents_for_input().unwrap();
     assert!(!text_b.contains("INIT_SEED_SCREEN"), "text={text_b:?}");
-    assert_eq!(text_b.matches("RESUB_SEED_SCREEN").count(), 1, "text={text_b:?}");
+    assert_eq!(
+        text_b.matches("RESUB_SEED_SCREEN").count(),
+        1,
+        "text={text_b:?}"
+    );
     assert_eq!(text_b.matches("POST_D").count(), 1, "text={text_b:?}");
 
     let _ = done_tx.send(());
@@ -1657,8 +1694,7 @@ async fn driver_input_updates_human_and_key_snapshots_while_daemon_write_does_no
     let sock = mux_socket_path(&tmp.path, &sid);
     let token = "tok-viewer-origin".to_owned();
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.cols = 80;
     cfg.rows = 24;
     cfg.cwd = Some(tmp.path.clone());
@@ -1749,8 +1785,7 @@ async fn saturated_daemon_subscriber_viewer_input_fails_closed_and_recovers_wate
     let token = "tok-r1-sat-viewer".to_owned();
     let marker = tmp.path.join("viewer_reached");
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.args = vec![
         "-c".into(),
         format!(
@@ -2163,7 +2198,9 @@ async fn r1a_reconnect_with_local_history_revokes_stale_witness_before_coherence
     assert_eq!(after.seq, 11);
     assert_eq!(after.mux_viewer_seq, 1);
     assert!(
-        model.with_input_generation(stale_witness.seq, || ()).is_none(),
+        model
+            .with_input_generation(stale_witness.seq, || ())
+            .is_none(),
         "stale witness at local seq=10 must be revoked before coherence is restored"
     );
 
@@ -2181,8 +2218,7 @@ async fn r1b_held_notice_non_saturated_fenced_write_rejects_stale_allows_positiv
     let token = "tok-r1b-nonsat".to_owned();
     let capture = tmp.path.join("pty_input_capture.txt");
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.args = vec![
         "-c".into(),
         format!("stty -echo; exec cat > '{}'", capture.display()),
@@ -2312,8 +2348,7 @@ async fn r1b_held_notice_saturated_fenced_write_rejects_stale_zero_bytes() {
     let token = "tok-r1b-sat".to_owned();
     let capture = tmp.path.join("pty_sat_capture.txt");
 
-    let mut cfg =
-        nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
+    let mut cfg = nexus_mux::MuxHostConfig::new(&sid, tmp.path.as_path(), &sock, &token, "/bin/sh");
     cfg.args = vec![
         "-c".into(),
         format!("stty -echo; exec cat > '{}'", capture.display()),
@@ -2483,8 +2518,7 @@ async fn current_client_against_legacy_mock_host_decodes_full_seed_and_fails_clo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declines_strict_fenced()
-{
+async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declines_strict_fenced() {
     let tmp = TempMuxDir::new("option-a-v1-host");
     let sid = "s_option_a_v1_host";
     let token = "tok-opt-a-v1";
@@ -2579,7 +2613,11 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
 
     // Direct human input works and advances local human_input_snapshot.
     let seq_before_human = model.human_input_snapshot().seq;
-    model.attach().writer.write_bytes(b"HUMAN_DIRECT_V1").unwrap();
+    model
+        .attach()
+        .writer
+        .write_bytes(b"HUMAN_DIRECT_V1")
+        .unwrap();
     model.record_human_input();
     assert_eq!(model.human_input_snapshot().seq, seq_before_human + 1);
     assert_eq!(
@@ -2682,7 +2720,8 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn current_host_rejects_fenced_delivery_without_legacy_fallback_and_new_host_uses_current_protocol() {
+async fn current_host_rejects_fenced_delivery_without_legacy_fallback_and_new_host_uses_current_protocol(
+) {
     let tmp = TempMuxDir::new("option-a-v2-host");
     let sid = "s_option_a_v2_host";
     let token = "tok-opt-a-v2";

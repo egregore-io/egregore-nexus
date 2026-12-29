@@ -127,9 +127,7 @@ fn digest_dir_no_symlink(
     Ok(())
 }
 
-fn digest_entry_no_symlink(
-    path: &Path,
-) -> Option<std::collections::BTreeMap<String, String>> {
+fn digest_entry_no_symlink(path: &Path) -> Option<std::collections::BTreeMap<String, String>> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         return None;
@@ -221,11 +219,7 @@ enum MergeMode {
     Link,
 }
 
-fn install_skill_entry(
-    src_path: &Path,
-    dst: &Path,
-    mode: MergeMode,
-) -> Option<ManagedSkillEntry> {
+fn install_skill_entry(src_path: &Path, dst: &Path, mode: MergeMode) -> Option<ManagedSkillEntry> {
     let meta = std::fs::symlink_metadata(src_path).ok()?;
     match mode {
         MergeMode::Copy => {
@@ -349,7 +343,12 @@ pub fn merge_codex_home_skills(
     let mode = MergeMode::Copy;
     #[cfg(unix)]
     let mode = MergeMode::Link;
-    merge_codex_home_skills_impl(synthetic_codex_home, real_codex_home, extra_skill_dirs, mode)
+    merge_codex_home_skills_impl(
+        synthetic_codex_home,
+        real_codex_home,
+        extra_skill_dirs,
+        mode,
+    )
 }
 
 /// Prepare an idempotent synthetic `CODEX_HOME` directory linking non-skill state (`sessions`,
@@ -365,10 +364,8 @@ pub fn prepare_synthetic_codex_home(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            session_codex_home,
-            std::fs::Permissions::from_mode(0o700),
-        );
+        let _ =
+            std::fs::set_permissions(session_codex_home, std::fs::Permissions::from_mode(0o700));
         if let Some(real_home) = real_codex_home {
             for shared in [
                 "sessions",
@@ -446,16 +443,14 @@ pub fn resolve_and_prepare_single_codex_home(
     extra_skill_dirs: &[&Path],
 ) -> std::io::Result<ResolvedCodexHome> {
     let redirected_candidate: Option<PathBuf> = match candidate_codex_home {
-        Some(cand) if is_legacy_synthetic_codex_home(cand, nexus_home) => {
-            session_id_segment
-                .map(|sid| {
-                    nexus_home
-                        .join("codex-sessions")
-                        .join(sid)
-                        .join("codex-home-proxied")
-                })
-                .filter(|p| p.is_dir())
-        }
+        Some(cand) if is_legacy_synthetic_codex_home(cand, nexus_home) => session_id_segment
+            .map(|sid| {
+                nexus_home
+                    .join("codex-sessions")
+                    .join(sid)
+                    .join("codex-home-proxied")
+            })
+            .filter(|p| p.is_dir()),
         Some(cand) if !cand.as_os_str().is_empty() => Some(cand.to_path_buf()),
         _ => None,
     };

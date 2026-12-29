@@ -431,7 +431,8 @@ async fn assert_resumed_current_turn_blocks_new_prompt(historical_turns: usize) 
         })
         .collect();
     if historical_turns > 0 {
-        turns.push(serde_json::json!({"id": "later-completed", "status": "completed", "items": []}));
+        turns
+            .push(serde_json::json!({"id": "later-completed", "status": "completed", "items": []}));
     }
     turns.push(
         serde_json::json!({"id": "turn-before-daemon-restart", "status": "inProgress", "items": []}),

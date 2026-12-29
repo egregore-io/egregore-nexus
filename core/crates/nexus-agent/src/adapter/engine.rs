@@ -71,9 +71,7 @@ use nexus_contracts::{HarnessId, TurnObservation, TurnObservationStamp, TurnStat
 use super::model_metadata::{
     MetadataConnectionGuard, ModelMetadataCollector, OpenRequest, PendingMetadataRequest,
 };
-use super::provider_limit::{
-    classify_acp_prompt_error_with_context, classify_clear_auth_reason,
-};
+use super::provider_limit::{classify_acp_prompt_error_with_context, classify_clear_auth_reason};
 use super::session_config::{NativeOpenKind, PendingNativeOpen};
 pub use super::session_protocol::AcpBridgeLimits;
 use super::{AdapterInjectError, AdapterOperatorAction};
@@ -598,10 +596,7 @@ fn is_interrupted_prompt_handoff(error: &agent_client_protocol::Error) -> bool {
 /// Resolve once the reply stream has **streamed content and then gone quiet** for `window`.
 ///
 /// Wait until the connection closes (`is_connection_disconnected` becomes true).
-async fn wait_for_connection_disconnect(
-    activity: &TurnActivity,
-    connection_owner: Option<&str>,
-) {
+async fn wait_for_connection_disconnect(activity: &TurnActivity, connection_owner: Option<&str>) {
     loop {
         let notified = activity.notify.notified();
         tokio::pin!(notified);
@@ -1177,7 +1172,8 @@ impl NativeAcpLaunch {
                 NexusError::Adapter("integrated ACP requires a harness identity".into())
             })?;
             let probe = engine.cli_probe(&self.command.program, &self.command);
-            if let Err(err) = nexus_common::acp_bundle::check_native(harness.as_str(), probe).await {
+            if let Err(err) = nexus_common::acp_bundle::check_native(harness.as_str(), probe).await
+            {
                 if harness.as_str() == "opencode"
                     && self.command.args.first().map(String::as_str) == Some("acp")
                     && probe_opencode_lacks_acp(engine, &self.command).await
@@ -1725,9 +1721,7 @@ impl TurnActivity {
     ) -> ToolCallObservation {
         let (raw_id, status) = match update {
             SessionUpdate::ToolCall(tc) => (tc.tool_call_id.0.as_ref(), Some(tc.status)),
-            SessionUpdate::ToolCallUpdate(tcu) => {
-                (tcu.tool_call_id.0.as_ref(), tcu.fields.status)
-            }
+            SessionUpdate::ToolCallUpdate(tcu) => (tcu.tool_call_id.0.as_ref(), tcu.fields.status),
             _ => return ToolCallObservation::Accepted,
         };
         let id = raw_id.trim();
@@ -2360,9 +2354,7 @@ impl PromptEvidence {
         }
         let (raw_id, status) = match update {
             SessionUpdate::ToolCall(tc) => (tc.tool_call_id.0.as_ref(), Some(tc.status)),
-            SessionUpdate::ToolCallUpdate(tcu) => {
-                (tcu.tool_call_id.0.as_ref(), tcu.fields.status)
-            }
+            SessionUpdate::ToolCallUpdate(tcu) => (tcu.tool_call_id.0.as_ref(), tcu.fields.status),
             _ => return,
         };
         let id = raw_id.trim();
@@ -4133,7 +4125,11 @@ impl AcpEngine {
     /// the task owning the Child positively reaps it and completes process-group cleanup.
     pub fn native_owner_alive(&self) -> Option<bool> {
         if self.spawned_pid().is_none()
-            || self.child_exit_confirmed.lock().unwrap().load(std::sync::atomic::Ordering::Acquire)
+            || self
+                .child_exit_confirmed
+                .lock()
+                .unwrap()
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             return Some(false);
         }
@@ -4193,7 +4189,10 @@ impl AcpEngine {
             let pgid = child.id();
             terminate_child_process_tree(&mut child, PROCESS_TREE_TERM_GRACE, "early kill").await;
             if owned_child_cleanup_confirmed(&mut child, pgid) {
-                self.child_exit_confirmed.lock().unwrap().store(true, std::sync::atomic::Ordering::Release);
+                self.child_exit_confirmed
+                    .lock()
+                    .unwrap()
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             info!(target: "nexus_agent::acp", "kill: terminated process group via Arc (early-kill path, before run_connection took ownership)");
             true
@@ -4305,8 +4304,7 @@ impl AcpEngine {
             .map(|(_, v)| v.as_str())
             .filter(|v| !v.is_empty())
             .unwrap_or(harness_label);
-        let spawn_spec =
-            resolve_acp_spawn_command(scope_label, cmd, &self.memory_limits).await?;
+        let spawn_spec = resolve_acp_spawn_command(scope_label, cmd, &self.memory_limits).await?;
 
         let preview = cmd.preview();
         let mut command = self.child_command_from_spec(&spawn_spec, cmd);
@@ -4335,7 +4333,8 @@ impl AcpEngine {
 
         // Record the PID immediately so kill() diagnostics and tests can verify process liveness.
         if let Some(pid) = child.id() {
-            *self.child_exit_confirmed.lock().unwrap() = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *self.child_exit_confirmed.lock().unwrap() =
+                Arc::new(std::sync::atomic::AtomicBool::new(false));
             *self.child_identity.lock().unwrap() = match probe_process_identity(pid) {
                 ProcessIdentityProbe::Found(identity) => Some(identity),
                 _ => None,
@@ -5156,14 +5155,14 @@ impl AcpEngine {
         let adapted: Option<
             Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
         > = owned_live_relay.map(|cb| {
-            Box::new(move |rx: Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>| {
-                if let Some(rx) = rx {
-                    cb(rx);
-                }
-            })
-                as Box<
-                    dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
-                >
+            Box::new(
+                move |rx: Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>| {
+                    if let Some(rx) = rx {
+                        cb(rx);
+                    }
+                },
+            )
+                as Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>
         });
         self.inject_turn("/compact".to_string(), None, false, adapted, true)
             .await
@@ -5272,9 +5271,8 @@ impl AcpEngine {
             if evidence.native_stop.is_some() {
                 if !strict {
                     Err(AdapterInjectError::Deferred {
-                        reason:
-                            "ACP native Stop settlement is pending; prompt was not submitted"
-                                .into(),
+                        reason: "ACP native Stop settlement is pending; prompt was not submitted"
+                            .into(),
                         retry_after_ms: Some(1_000),
                     })
                 } else {
@@ -5311,7 +5309,8 @@ impl AcpEngine {
                         if evidence.owner == owner && evidence.state != TurnState::Unavailable {
                             evidence.submitted(sent.id());
                         }
-                        let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
+                        let id =
+                            serde_json::to_value(sent.id()).expect("SDK request id serializes");
                         metadata.register_prompt(&model_owner, id.clone(), &acp_session);
                         let pending = PendingMetadataRequest::new(
                             self.model_metadata.clone(),
@@ -5362,7 +5361,9 @@ impl AcpEngine {
             let prompt_outcome = async {
                 if strict {
                     TurnEnd::Response((&mut prompt_response).await)
-                } else if require_terminal_response && is_queue_backed_harness(self.harness.as_ref()) {
+                } else if require_terminal_response
+                    && is_queue_backed_harness(self.harness.as_ref())
+                {
                     tokio::select! {
                         // Canonical Hermes completion remains preferred when available.
                         response = &mut prompt_response => {
@@ -5474,10 +5475,8 @@ impl AcpEngine {
                         {
                             TurnEnd::InterruptedPromptHandoff
                         } else {
-                            TurnEnd::Response(Err(
-                                agent_client_protocol::Error::internal_error()
-                                    .data("ACP connection closed during prompt handoff"),
-                            ))
+                            TurnEnd::Response(Err(agent_client_protocol::Error::internal_error()
+                                .data("ACP connection closed during prompt handoff")))
                         }
                     } else {
                         TurnEnd::Response(response)
@@ -6778,8 +6777,7 @@ fn permission_now_ms() -> u64 {
 
 /// Callback invoked for each non-empty stderr line emitted by a headless ACP harness process:
 /// `(harness, agent_id, session_id, line)`.
-pub type HarnessStderrObserver =
-    Arc<dyn Fn(&str, Option<&str>, Option<&str>, &str) + Send + Sync>;
+pub type HarnessStderrObserver = Arc<dyn Fn(&str, Option<&str>, Option<&str>, &str) + Send + Sync>;
 
 static HARNESS_STDERR_OBSERVER: std::sync::RwLock<Option<HarnessStderrObserver>> =
     std::sync::RwLock::new(None);
@@ -6825,8 +6823,10 @@ impl StartupStderrCapture {
         if current_bytes.saturating_add(line.len()) > Self::MAX_BYTES {
             return;
         }
-        self.bytes
-            .store(current_bytes + line.len(), std::sync::atomic::Ordering::Relaxed);
+        self.bytes.store(
+            current_bytes + line.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         lines.push(line.to_string());
     }
 
@@ -6966,32 +6966,11 @@ pub fn scrub_harness_stderr_line(line: &str) -> String {
         "password",
     ];
     const REDACTED_ID_PREFIXES: &[&str] = &[
-        "cred_",
-        "wrk_",
-        "org_",
-        "acct_",
-        "acc_",
-        "usr_",
-        "user_",
-        "key_",
-        "tok_",
-        "ses_",
-        "evt_",
-        "prj_",
-        "proj_",
+        "cred_", "wrk_", "org_", "acct_", "acc_", "usr_", "user_", "key_", "tok_", "ses_", "evt_",
+        "prj_", "proj_",
     ];
     const REDACTED_KEY_PREFIXES: &[&str] = &[
-        "sk-",
-        "AIza",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
+        "sk-", "AIza", "ghp_", "gho_", "ghu_", "ghs_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-",
     ];
 
     let bytes = line.as_bytes();
@@ -7030,16 +7009,12 @@ pub fn scrub_harness_stderr_line(line: &str) -> String {
                 if starts_with_ignore_ascii_case(rest, key) {
                     let after_key = i + key.len();
                     let mut j = after_key;
-                    while j < bytes.len()
-                        && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\')
-                    {
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\') {
                         j += 1;
                     }
                     if j < bytes.len() && matches!(bytes[j], b'=' | b':') {
                         j += 1;
-                        while j < bytes.len()
-                            && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\')
-                        {
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'"' | b'\'' | b'\\') {
                             j += 1;
                         }
                         let val_start = j;
@@ -7198,7 +7173,12 @@ async fn drain_stderr(
                 .ok()
                 .and_then(|slot| slot.clone());
             if let Some(cb) = observer {
-                cb(&harness, agent_id.as_deref(), session_id.as_deref(), &scrubbed);
+                cb(
+                    &harness,
+                    agent_id.as_deref(),
+                    session_id.as_deref(),
+                    &scrubbed,
+                );
             }
         }
     }
@@ -8511,7 +8491,10 @@ async fn run_connection(
         }
     }
 
-    if child.as_mut().is_some_and(|child| owned_child_cleanup_confirmed(child, child_pgid)) {
+    if child
+        .as_mut()
+        .is_some_and(|child| owned_child_cleanup_confirmed(child, child_pgid))
+    {
         child_exit_confirmed.store(true, std::sync::atomic::Ordering::Release);
     }
 

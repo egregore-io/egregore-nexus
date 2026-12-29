@@ -50,9 +50,7 @@ pub fn read_body_from_reader(
 
 /// Validate an optional CLI `--idempotency-key`, rejecting empty or whitespace-only values
 /// while preserving non-empty keys verbatim.
-pub fn normalize_idempotency_key(
-    raw: Option<String>,
-) -> Result<Option<String>, ContractError> {
+pub fn normalize_idempotency_key(raw: Option<String>) -> Result<Option<String>, ContractError> {
     match raw {
         None => Ok(None),
         Some(value) => {
@@ -388,7 +386,13 @@ pub async fn send_to(client: &StoreClient, a: SendToArgs, json: bool) -> ExitCod
         let idempotency_key = normalize_idempotency_key(a.idempotency_key.clone())?;
         let body = read_body_from_reader(None, true, std::io::stdin())?;
         client
-            .send_to_id(a.kind.into(), &id, a.node.as_deref(), &body, idempotency_key)
+            .send_to_id(
+                a.kind.into(),
+                &id,
+                a.node.as_deref(),
+                &body,
+                idempotency_key,
+            )
             .await
     }
     .await;
@@ -436,7 +440,8 @@ mod tests {
             other => panic!("unexpected command: {other:?}"),
         }
 
-        let cli_omitted = Cli::try_parse_from(["nexus", "dm", "owner@desk", "-m", "hello"]).unwrap();
+        let cli_omitted =
+            Cli::try_parse_from(["nexus", "dm", "owner@desk", "-m", "hello"]).unwrap();
         match cli_omitted.command {
             Command::Dm(args) => assert_eq!(args.idempotency_key, None),
             other => panic!("unexpected command: {other:?}"),

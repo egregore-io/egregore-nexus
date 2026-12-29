@@ -585,8 +585,8 @@ impl Store {
                 .column_exists("command_intents", "caller_device_authority_json")
                 .await?;
         let has_account_bindings = self.object_exists("table", "account_bindings").await?;
-        let needs_account_binding_proxy_col = has_account_bindings
-            && !self.column_exists("account_bindings", "proxy_url").await?;
+        let needs_account_binding_proxy_col =
+            has_account_bindings && !self.column_exists("account_bindings", "proxy_url").await?;
         let has_session_mints = self.object_exists("table", "session_mints").await?;
         let needs_mint_override_pubkey = has_session_mints
             && !self
@@ -1386,7 +1386,11 @@ impl Store {
         self.validate_caller_validation_schema().await
     }
 
-    pub(crate) async fn column_exists(&self, object: &str, column: &str) -> Result<bool, NexusError> {
+    pub(crate) async fn column_exists(
+        &self,
+        object: &str,
+        column: &str,
+    ) -> Result<bool, NexusError> {
         let escaped = object.replace('"', "\"\"");
         let mut rows = self
             .conn

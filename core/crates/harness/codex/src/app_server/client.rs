@@ -17,9 +17,8 @@ use super::policy::CodexPolicy;
 use super::protocol::{
     initialize_params, method, thread_archive_params, thread_compact_params, thread_fork_params,
     thread_loaded_list_params, thread_read_metadata_params, thread_read_saved_params,
-    thread_resume_params_with_config,
-    thread_start_params_with_config, thread_unarchive_params, turn_interrupt_params,
-    turn_start_params, turn_steer_params, ThreadLaunchConfig,
+    thread_resume_params_with_config, thread_start_params_with_config, thread_unarchive_params,
+    turn_interrupt_params, turn_start_params, turn_steer_params, ThreadLaunchConfig,
 };
 use super::turn_completion::CodexTurnTracker;
 

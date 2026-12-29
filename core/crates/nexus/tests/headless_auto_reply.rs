@@ -1691,7 +1691,8 @@ async fn acp_cancellation_suppresses_partial_prose_auto_reply() {
     // 1) Clean positive on real AcpEngine (end_turn + settles_early=true).
     {
         let py_dir = tempfile::tempdir().unwrap();
-        let cmd = fake_acp_cancel_command(py_dir.path(), "end_turn", "real engine clean answer", None);
+        let cmd =
+            fake_acp_cancel_command(py_dir.path(), "end_turn", "real engine clean answer", None);
         let adapter = RealEngineAcpAdapter::new(cmd, true);
         let mut registry = AdapterRegistry::new();
         let adapter_dyn: Arc<dyn Adapter> = adapter.clone();
@@ -2500,12 +2501,9 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
         let db_path = dir.path().join("dup_err.db");
         let daemon = Arc::new(DaemonStore::open(db_path.to_str().unwrap()).await.unwrap());
         let store = Arc::new(daemon.compatibility_store());
-        let state = AppState::wire_with_registry(
-            store.clone(),
-            &Config::default(),
-            mock_codex_registry(),
-        )
-        .with_nexus_home(dir.path().to_string_lossy().as_ref());
+        let state =
+            AppState::wire_with_registry(store.clone(), &Config::default(), mock_codex_registry())
+                .with_nexus_home(dir.path().to_string_lossy().as_ref());
         state.wait_for_runtime_identity_ready().await.unwrap();
         let _operator = register_human(&state, "owner").await;
         let (sid, _aid) = launch_headless(&state, "r3-core-db-err", None).await;
@@ -3255,7 +3253,9 @@ fn real_peer_human_ingress_worker_to_bus_to_drain() {
             wait_for_turn_end(&mut rx, &sid_humans).await;
             tokio::time::sleep(Duration::from_millis(80)).await;
             assert_eq!(captured_gw_posts.lock().unwrap().len(), 2);
-            assert!(query_outbound_messages(&store, "r4-humans").await.is_empty());
+            assert!(query_outbound_messages(&store, "r4-humans")
+                .await
+                .is_empty());
 
             // 4) Under `all` mode, peer agent triggers auto-reply, EXCEPT when marked
             //    `auto_reply: true`.
@@ -3287,7 +3287,10 @@ fn real_peer_human_ingress_worker_to_bus_to_drain() {
             })
             .await
             .expect("peer agent DM under all mode should trigger Gateway auto-reply");
-            assert_eq!(captured_gw_posts.lock().unwrap()[2]["to"]["name"], "bot@desk");
+            assert_eq!(
+                captured_gw_posts.lock().unwrap()[2]["to"]["name"],
+                "bot@desk"
+            );
             assert_eq!(
                 captured_gw_posts.lock().unwrap()[2]["body"],
                 "reply under all mode"

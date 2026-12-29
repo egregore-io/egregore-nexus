@@ -604,7 +604,9 @@ fn dispatch_server_request(
                     };
                     audit.retire_before_write(reason, answered_by).await;
                 }
-                Err(_) if !write_attempted && (audit.is_resolved() || turn_tracker.is_revoked()) => {
+                Err(_)
+                    if !write_attempted && (audit.is_resolved() || turn_tracker.is_revoked()) =>
+                {
                     let (reason, answered_by) = if audit.is_resolved() {
                         (DecisionCancelReason::Dismissed, "native:tui")
                     } else {
@@ -697,8 +699,8 @@ async fn forward_foreign(
     *seq += 1;
     let (child, source_ref) = match route {
         NotificationRoute::Child(thread) => {
-            let child = resolved_child
-                .unwrap_or_else(|| lineage.identity(scope, &thread, generation));
+            let child =
+                resolved_child.unwrap_or_else(|| lineage.identity(scope, &thread, generation));
             let source_ref = format!("codex:{thread}@{generation}#{seq}");
             (child, source_ref)
         }
@@ -1366,8 +1368,9 @@ fn extract_child_who(primary: &Value, fallback: &Value) -> Option<String> {
         (Some(n), Some(r)) if n != r => Some(format!("{n} ({r})")),
         (Some(n), _) => Some(n),
         (None, Some(r)) => Some(r),
-        (None, None) => non_empty_str(primary.get("name"))
-            .or_else(|| non_empty_str(fallback.get("name"))),
+        (None, None) => {
+            non_empty_str(primary.get("name")).or_else(|| non_empty_str(fallback.get("name")))
+        }
     }
 }
 
@@ -1507,7 +1510,11 @@ fn record_started_or_completed_command_title(
     let Some(item) = params.get("item") else {
         return;
     };
-    let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+    let Some(id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
         return;
     };
     if method == method::ITEM_STARTED {
@@ -1621,7 +1628,10 @@ fn observe_main_background_item(
     };
     let end_items = |items: Vec<String>| {
         for id in items {
-            observer.observe_child(session, CodexChildEvent::BackgroundTaskEnded { item_id: id });
+            observer.observe_child(
+                session,
+                CodexChildEvent::BackgroundTaskEnded { item_id: id },
+            );
         }
     };
     match method_name {

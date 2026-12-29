@@ -132,7 +132,8 @@ async fn retention_defaults_enforce_1h_prompt_steer_and_24h_bus_dlq_windows() {
 }
 
 #[tokio::test]
-async fn dead_runtime_orphan_never_blocks_live_runtime_steer_and_active_initial_prompt_still_blocks() {
+async fn dead_runtime_orphan_never_blocks_live_runtime_steer_and_active_initial_prompt_still_blocks(
+) {
     let (_dir, state) = test_state().await;
     let ts = now();
     let agent_id = "a_runner";
@@ -243,14 +244,23 @@ async fn dead_runtime_orphan_never_blocks_live_runtime_steer_and_active_initial_
 }
 
 #[tokio::test]
-async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retry_dismiss_and_doctor_parity() {
+async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retry_dismiss_and_doctor_parity(
+) {
     let (_dir, state) = test_state().await;
     let ts = now();
     let agent_id = "a_runner_dlq";
     let dead_sid = "s_runner_dlq_dead";
     let live_sid = "s_runner_dlq_live";
 
-    seed_runtime_and_session(&state, agent_id, dead_sid, "runner-dlq-old", false, "offline").await;
+    seed_runtime_and_session(
+        &state,
+        agent_id,
+        dead_sid,
+        "runner-dlq-old",
+        false,
+        "offline",
+    )
+    .await;
     seed_runtime_and_session(&state, agent_id, live_sid, "runner-dlq", true, "online").await;
 
     // 1. Seed orphaned dead-runtime initial prompt + 2 stale (>1h) steers + 1 prompt targeting
@@ -324,15 +334,28 @@ async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retr
     assert_eq!(entry.pending_deliveries, 4);
     assert_eq!(entry.orphaned_initial_prompts, 1);
     assert!(entry.oldest_queued_command_age_ms.unwrap_or(0) >= 98 * 3_600_000);
-    assert!(entry.discrepancies.iter().any(|d| d == "orphaned_initial_prompts:1"));
-    assert!(entry.discrepancies.iter().any(|d| d == "stale_queued_commands:4"));
+    assert!(entry
+        .discrepancies
+        .iter()
+        .any(|d| d == "orphaned_initial_prompts:1"));
+    assert!(entry
+        .discrepancies
+        .iter()
+        .any(|d| d == "stale_queued_commands:4"));
 
     // 2. Reconcile into existing DLQ: stale (>1h) + dead-target intents first, then dead orphans.
     let moved = CommandIntents::new(&state.store)
-        .dead_letter_undeliverable_prompt_steers(ts, CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS)
+        .dead_letter_undeliverable_prompt_steers(
+            ts,
+            CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+        )
         .await
         .expect("dead-letter undeliverable prompt/steers");
-    assert_eq!(moved.len(), 3, "2 stale (>1h) + 1 dead-target (5s) must move to DLQ");
+    assert_eq!(
+        moved.len(),
+        3,
+        "2 stale (>1h) + 1 dead-target (5s) must move to DLQ"
+    );
     for row in &moved {
         assert_eq!(row.status, "error");
         let err: serde_json::Value =
@@ -361,7 +384,11 @@ async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retr
         })
         .await
         .expect("list dlq");
-    assert_eq!(dlq.len(), 4, "all 4 undeliverable items must live in the existing DLQ");
+    assert_eq!(
+        dlq.len(),
+        4,
+        "all 4 undeliverable items must live in the existing DLQ"
+    );
 
     // 4. Synthetic DLQ message rows must use `kind = 'notification'` and valid JSON Provenance
     //    (never leaking into DM queries or breaking Provenance decoding).
@@ -466,7 +493,8 @@ async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retr
         !after_entry
             .discrepancies
             .iter()
-            .any(|d| d.starts_with("orphaned_initial_prompts:") || d.starts_with("stale_queued_commands:")),
+            .any(|d| d.starts_with("orphaned_initial_prompts:")
+                || d.starts_with("stale_queued_commands:")),
         "discrepancies should clear after DLQ reconciliation: {:?}",
         after_entry.discrepancies
     );

@@ -134,12 +134,7 @@ pub fn is_strict_proxy_route_for_agent(harness: &str, agent_proxy_enabled: bool)
 }
 
 /// Log a structured warning when auto mode falls back to direct upstream launch.
-pub fn emit_fallback_direct_warning(
-    harness: &str,
-    agent_id: &str,
-    session_id: &str,
-    reason: &str,
-) {
+pub fn emit_fallback_direct_warning(harness: &str, agent_id: &str, session_id: &str, reason: &str) {
     tracing::warn!(
         target: "nexus::proxy",
         event = "proxy.route.fallback_direct",

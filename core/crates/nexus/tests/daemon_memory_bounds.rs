@@ -4,7 +4,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nexus::daemon::gateway_projection_backlog::{AppendProjection, GatewayProjectionBacklog};
 use nexus::daemon::gateway_stream_socket::GatewayStreamPublisher;
-use nexus::daemon::pty_supervisor::PtyBackend;
 use nexus::daemon::memory::{
     collect_daemon_memory_report, format_memory_bytes, format_memory_report_lines,
     memory_trim_interval_ms_from_env, parse_proc_status_memory, read_process_memory,
@@ -14,6 +13,7 @@ use nexus::daemon::memory::{
     DEFAULT_DAEMON_MAX_BLOCKING_THREADS, DEFAULT_DAEMON_MAX_WORKERS, DEFAULT_DAEMON_MIN_WORKERS,
     DEFAULT_MALLOC_ARENA_MAX, DEFAULT_MEMORY_TRIM_INTERVAL_MS,
 };
+use nexus::daemon::pty_supervisor::PtyBackend;
 use nexus::daemon::services::tool_call_events::{
     ToolCallEventService, DEFAULT_MAX_TOOL_CALL_SESSIONS,
 };
@@ -58,7 +58,10 @@ fn runtime_sizing_bounds_daemon_and_aux_thread_pools() {
 #[test]
 fn allocator_and_trim_env_parsers_bound_values() {
     assert_eq!(resolve_malloc_arena_max(None), DEFAULT_MALLOC_ARENA_MAX);
-    assert_eq!(resolve_malloc_arena_max(Some("0")), DEFAULT_MALLOC_ARENA_MAX);
+    assert_eq!(
+        resolve_malloc_arena_max(Some("0")),
+        DEFAULT_MALLOC_ARENA_MAX
+    );
     assert_eq!(
         resolve_malloc_arena_max(Some("-2")),
         DEFAULT_MALLOC_ARENA_MAX
@@ -277,7 +280,8 @@ async fn daemon_store_status_ipc_includes_live_memory_self_report() {
         config.gateway_projection,
         "epoch-mem-test",
     );
-    let state = AppState::wire_pty_with_gateway_stream(store.clone(), &config, Some(publisher.clone()));
+    let state =
+        AppState::wire_pty_with_gateway_stream(store.clone(), &config, Some(publisher.clone()));
     state
         .wait_for_runtime_identity_ready()
         .await

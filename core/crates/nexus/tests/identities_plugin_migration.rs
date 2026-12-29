@@ -173,8 +173,7 @@ fn package_identities_plugin(root: &Path, bin_src: &Path, template_src: &Path) -
     }
     let bin_bytes = fs::read(&bin_dst).unwrap();
     let digest = hex::encode(Sha256::digest(&bin_bytes));
-    let mut manifest: Value =
-        serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
+    let mut manifest: Value = serde_json::from_slice(&fs::read(template_src).unwrap()).unwrap();
     manifest["files"]["bin/nexus-identities"] = json!(digest);
     fs::write(
         pkg.join(PLUGIN_MANIFEST_FILENAME),
@@ -642,9 +641,16 @@ async fn real_identities_plugin_migration_inbox_and_mcp_matrix() {
         ),
     )
     .await;
-    assert!(view_read.error.is_none(), "view read failed: {:?}", view_read.error);
+    assert!(
+        view_read.error.is_none(),
+        "view read failed: {:?}",
+        view_read.error
+    );
     let rows = view_read.result.unwrap()["rows"].as_array().unwrap().len();
-    assert!(rows >= 3, "expected >=3 imported identities in view, got {rows}");
+    assert!(
+        rows >= 3,
+        "expected >=3 imported identities in view, got {rows}"
+    );
 
     // Consumer CANNOT directly read private `identities_grants` table!
     let private_read = daemon_ipc::handle_request(
@@ -896,14 +902,43 @@ async fn real_identities_plugin_migration_inbox_and_mcp_matrix() {
     assert_eq!(drained[1]["messageId"], json!("m_2"));
 
     // An enqueue, unrelated recipient or missing proof cannot retire either DM.
-    assert_eq!(state.plugin_runtime.apply_inbox_receipts(&state.store).await.unwrap(), 0);
-    state.store.identity_conn().execute("INSERT INTO core_delivery_receipts
+    assert_eq!(
+        state
+            .plugin_runtime
+            .apply_inbox_receipts(&state.store)
+            .await
+            .unwrap(),
+        0
+    );
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "INSERT INTO core_delivery_receipts
         (message_id,recipient_agent_id,stage,delivered_at,settled_at) VALUES
         ('m_1','agt_alpha','delivered',2000000,2000000),
         ('m_2','other','delivered',2000000,2000000),
-        ('m_2','agt_alpha','failed',NULL,2000001)", ()).await.unwrap();
-    assert_eq!(state.plugin_runtime.apply_inbox_receipts(&state.store).await.unwrap(), 2);
-    assert_eq!(state.plugin_runtime.apply_inbox_receipts(&state.store).await.unwrap(), 0);
+        ('m_2','agt_alpha','failed',NULL,2000001)",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .plugin_runtime
+            .apply_inbox_receipts(&state.store)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        state
+            .plugin_runtime
+            .apply_inbox_receipts(&state.store)
+            .await
+            .unwrap(),
+        0
+    );
 
     let after_prune = state
         .plugin_runtime
@@ -942,7 +977,11 @@ async fn real_identities_plugin_migration_inbox_and_mcp_matrix() {
         ),
     )
     .await;
-    assert!(disable_consumer.error.is_none(), "{:?}", disable_consumer.error);
+    assert!(
+        disable_consumer.error.is_none(),
+        "{:?}",
+        disable_consumer.error
+    );
 
     let disable_resp = daemon_ipc::handle_request(
         &state,

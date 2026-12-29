@@ -48,10 +48,8 @@ async fn spawn_in_process_sleep_mux(
 async fn warm_adopts_existing_mux_runtime_without_respawn() {
     let nexus_home = temp_dir("nexus-adopt");
     let nexus_home_str = nexus_home.to_string_lossy().to_string();
-    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
-        "NEXUS_HOME",
-        Some(nexus_home_str.as_str()),
-    )]);
+    let _env =
+        nexus::cli::ambient::TestEnvGuard::new(&[("NEXUS_HOME", Some(nexus_home_str.as_str()))]);
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -88,10 +86,8 @@ async fn warm_adopts_existing_mux_runtime_without_respawn() {
 async fn warm_adoption_restamps_runtime_active_before_stable_recipient_drain() {
     let nexus_home = temp_dir("nexus-stable");
     let nexus_home_str = nexus_home.to_string_lossy().to_string();
-    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
-        "NEXUS_HOME",
-        Some(nexus_home_str.as_str()),
-    )]);
+    let _env =
+        nexus::cli::ambient::TestEnvGuard::new(&[("NEXUS_HOME", Some(nexus_home_str.as_str()))]);
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -146,10 +142,8 @@ async fn warm_adoption_restamps_runtime_active_before_stable_recipient_drain() {
 async fn warm_codex_does_not_adopt_surviving_mux_as_plain_pty() {
     let nexus_home = temp_dir("nexus-codex");
     let nexus_home_str = nexus_home.to_string_lossy().to_string();
-    let _env = nexus::cli::ambient::TestEnvGuard::new(&[(
-        "NEXUS_HOME",
-        Some(nexus_home_str.as_str()),
-    )]);
+    let _env =
+        nexus::cli::ambient::TestEnvGuard::new(&[("NEXUS_HOME", Some(nexus_home_str.as_str()))]);
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();

@@ -146,7 +146,15 @@ fn spawn_child_case(test_name: &str, case: &str, scoped: bool) {
     let codex_home = home.join(".codex");
     let nexus_home = root.path().join("nh");
     let fake_cgroup = root.path().join("fake-cgroup");
-    for d in [&bin, &tmp, &work, &home, &codex_home, &nexus_home, &fake_cgroup] {
+    for d in [
+        &bin,
+        &tmp,
+        &work,
+        &home,
+        &codex_home,
+        &nexus_home,
+        &fake_cgroup,
+    ] {
         std::fs::create_dir_all(d).unwrap();
     }
     install_fake_systemctl(&bin);
@@ -359,9 +367,9 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
         let app_server_pid = pid_json["pid"].as_u64().unwrap() as u32;
         if scoped {
             assert!(
-                pid_json["scope_unit"]
-                    .as_str()
-                    .is_some_and(|u| u.starts_with(nexus_harness_codex::SHARED_APP_SERVER_SCOPE_PREFIX)),
+                pid_json["scope_unit"].as_str().is_some_and(
+                    |u| u.starts_with(nexus_harness_codex::SHARED_APP_SERVER_SCOPE_PREFIX)
+                ),
                 "scoped shared launch must persist nexus-codex-app-server-* scope_unit: {pid_json}"
             );
         } else {
@@ -384,9 +392,11 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
         drop(state1);
 
         if !scoped {
-            wait_for(Duration::from_secs(3), "non-scoped app-server & viewer exit", || async {
-                !pid_is_alive(app_server_pid) && !pid_is_alive(mux_host_pid)
-            })
+            wait_for(
+                Duration::from_secs(3),
+                "non-scoped app-server & viewer exit",
+                || async { !pid_is_alive(app_server_pid) && !pid_is_alive(mux_host_pid) },
+            )
             .await;
             assert!(!codex_sock.exists());
             assert!(!pid_path.exists());
@@ -415,22 +425,22 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
         let state2 = AppState::wire_pty(store.clone(), &fast_config(true));
         state2.wait_for_runtime_identity_ready().await.unwrap();
 
-        wait_for(Duration::from_secs(5), "dual adoption settles as Adopted", || async {
-            state2
-                .startup_revive_status()
-                .await
-                .is_some_and(|s| s.adopted == 1 && s.respawned == 0 && s.failed == 0)
-        })
+        wait_for(
+            Duration::from_secs(5),
+            "dual adoption settles as Adopted",
+            || async {
+                state2
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|s| s.adopted == 1 && s.respawned == 0 && s.failed == 0)
+            },
+        )
         .await;
 
         let sup2 = state2.pty_supervisor().unwrap();
         assert!(sup2.codex_transport().is_bound(&sid));
         assert_eq!(sup2.codex_transport().owned_process_alive(&sid), Some(true));
-        assert_eq!(
-            sup2.codex_transport()
-                .is_harness_alive(&sid),
-            Some(true)
-        );
+        assert_eq!(sup2.codex_transport().is_harness_alive(&sid), Some(true));
         let manifest2 = read_manifest(&nexus_home, &sid.0)
             .unwrap()
             .expect("mux manifest must persist across adoption");
@@ -442,7 +452,11 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
             .await
             .unwrap()
             .unwrap();
-        let cand = plan.candidates.iter().find(|c| c.runtime_id == sid.0).unwrap();
+        let cand = plan
+            .candidates
+            .iter()
+            .find(|c| c.runtime_id == sid.0)
+            .unwrap();
         assert_eq!(cand.state, StartupReviveCandidateState::Adopted);
         assert_eq!(cand.attempts, 0);
         assert_eq!(
@@ -454,18 +468,22 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
         // daemon-managed shared codex app-server; kill_all cleans up the shared server at test end.
         state2.shutdown_startup_revive_coordinator().await;
         assert!(sup2.kill_and_wait(&sid).await);
-        wait_for(Duration::from_secs(3), "per-agent kill_and_wait stops viewer while sparing shared app-server", || async {
-            !pid_is_alive(mux_host_pid)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "per-agent kill_and_wait stops viewer while sparing shared app-server",
+            || async { !pid_is_alive(mux_host_pid) },
+        )
         .await;
         assert!(
             pid_is_alive(app_server_pid),
             "per-agent kill_and_wait must NOT kill the shared codex app-server"
         );
         sup2.kill_all();
-        wait_for(Duration::from_secs(3), "shared app-server exits after kill_all", || async {
-            !pid_is_alive(app_server_pid)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "shared app-server exits after kill_all",
+            || async { !pid_is_alive(app_server_pid) },
+        )
         .await;
         state2.teardown_owned_transports_for_shutdown().await;
     });
@@ -546,12 +564,16 @@ fn adopted_codex_appserver_crash_is_detected_and_autorecovered_by_supervision() 
         let state2 = AppState::wire_pty(store.clone(), &fast_config(true));
         state2.wait_for_runtime_identity_ready().await.unwrap();
 
-        wait_for(Duration::from_secs(5), "daemon #2 adopts scoped codex", || async {
-            state2
-                .startup_revive_status()
-                .await
-                .is_some_and(|s| s.adopted == 1 && s.respawned == 0)
-        })
+        wait_for(
+            Duration::from_secs(5),
+            "daemon #2 adopts scoped codex",
+            || async {
+                state2
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|s| s.adopted == 1 && s.respawned == 0)
+            },
+        )
         .await;
 
         let sup2 = state2.pty_supervisor().unwrap();
@@ -561,25 +583,29 @@ fn adopted_codex_appserver_crash_is_detected_and_autorecovered_by_supervision() 
         kill_pid_best_effort(old_pid);
 
         // Supervision must detect the dead adopted owner and auto-recover a new app-server.
-        wait_for(Duration::from_secs(8), "supervision respawns crashed adopted codex", || async {
-            if !sup2.codex_transport().is_bound(&sid) {
-                return false;
-            }
-            let Ok(raw) = std::fs::read_to_string(&pid_path) else {
-                return false;
-            };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
-                return false;
-            };
-            let new_pid = v["pid"].as_u64().unwrap_or(0) as u32;
-            new_pid != 0
-                && new_pid != old_pid
-                && pid_is_alive(new_pid)
-                && state2
-                    .startup_revive_status()
-                    .await
-                    .is_some_and(|s| s.respawned == 1 && s.failed == 0)
-        })
+        wait_for(
+            Duration::from_secs(8),
+            "supervision respawns crashed adopted codex",
+            || async {
+                if !sup2.codex_transport().is_bound(&sid) {
+                    return false;
+                }
+                let Ok(raw) = std::fs::read_to_string(&pid_path) else {
+                    return false;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim()) else {
+                    return false;
+                };
+                let new_pid = v["pid"].as_u64().unwrap_or(0) as u32;
+                new_pid != 0
+                    && new_pid != old_pid
+                    && pid_is_alive(new_pid)
+                    && state2
+                        .startup_revive_status()
+                        .await
+                        .is_some_and(|s| s.respawned == 1 && s.failed == 0)
+            },
+        )
         .await;
 
         state2.shutdown_startup_revive_coordinator().await;
@@ -590,7 +616,8 @@ fn adopted_codex_appserver_crash_is_detected_and_autorecovered_by_supervision() 
 }
 
 #[test]
-fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_holds_fail_closed() {
+fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_holds_fail_closed()
+{
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_CODEX_SCOPE_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
@@ -625,7 +652,9 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
         let mut req = SpawnMuxRequest::new(NEXUS_BIN, &sid.0, &nexus_home, "sleep");
         req.args = vec!["60".to_string()];
         req.cwd = Some(work.clone());
-        let mux = MuxHarness::spawn(req).await.expect("spawn real v2 mux-host");
+        let mux = MuxHarness::spawn(req)
+            .await
+            .expect("spawn real v2 mux-host");
         let old_viewer_pid = mux.host_pid();
         assert_ne!(old_viewer_pid, std::process::id());
         mux.detach();
@@ -664,8 +693,7 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
                 .spawn()
                 .unwrap();
             let dead_pid = dead_proc.id().unwrap();
-            let dead_ident =
-                nexus_common::process_ids::process_identity_for_pid(dead_pid).unwrap();
+            let dead_ident = nexus_common::process_ids::process_identity_for_pid(dead_pid).unwrap();
             let _ = dead_proc.kill().await;
             let _ = dead_proc.wait().await;
             std::fs::write(
@@ -698,12 +726,16 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
         state.wait_for_runtime_identity_ready().await.unwrap();
 
         if live_recorded_pid {
-            wait_for(Duration::from_secs(5), "live recorded PID holds fail-closed", || async {
-                state
-                    .startup_revive_status()
-                    .await
-                    .is_some_and(|s| s.failed == 1)
-            })
+            wait_for(
+                Duration::from_secs(5),
+                "live recorded PID holds fail-closed",
+                || async {
+                    state
+                        .startup_revive_status()
+                        .await
+                        .is_some_and(|s| s.failed == 1)
+                },
+            )
             .await;
 
             let plan = DaemonState::new(&store)
@@ -711,7 +743,11 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
                 .await
                 .unwrap()
                 .unwrap();
-            let cand = plan.candidates.iter().find(|c| c.runtime_id == sid.0).unwrap();
+            let cand = plan
+                .candidates
+                .iter()
+                .find(|c| c.runtime_id == sid.0)
+                .unwrap();
             assert_eq!(
                 cand.reason_code.as_deref(),
                 Some("mux_owner_missing_upstream")
@@ -737,17 +773,23 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
         }
 
         // Dead upstream + verified v2 viewer: supervision recycles stale v2 viewer and revives!
-        wait_for(Duration::from_secs(8), "stale v2 viewer recycled and codex revived", || async {
-            state
-                .startup_revive_status()
-                .await
-                .is_some_and(|s| s.respawned == 1 && s.failed == 0)
-        })
+        wait_for(
+            Duration::from_secs(8),
+            "stale v2 viewer recycled and codex revived",
+            || async {
+                state
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|s| s.respawned == 1 && s.failed == 0)
+            },
+        )
         .await;
 
-        wait_for(Duration::from_secs(3), "old stale v2 viewer exited", || async {
-            !pid_is_alive(old_viewer_pid)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "old stale v2 viewer exited",
+            || async { !pid_is_alive(old_viewer_pid) },
+        )
         .await;
 
         let sup = state.pty_supervisor().unwrap();
@@ -761,20 +803,28 @@ fn stale_current_mux_viewer_with_dead_upstream_recovers_while_live_recorded_pid_
 
         state.shutdown_startup_revive_coordinator().await;
         assert!(sup.kill_and_wait(&sid).await);
-        wait_for(Duration::from_secs(3), "cleanup reaps replacement viewer", || async {
-            !pid_is_alive(new_manifest.pid)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "cleanup reaps replacement viewer",
+            || async { !pid_is_alive(new_manifest.pid) },
+        )
         .await;
         state.teardown_owned_transports_for_shutdown().await;
     });
 }
 
 #[test]
-fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_and_stalled_upstream() {
+fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_and_stalled_upstream()
+{
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_CODEX_SCOPE_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
-        for case in ["missing_pid", "malformed_pid", "unreadable_pid", "stalled_probe"] {
+        for case in [
+            "missing_pid",
+            "malformed_pid",
+            "unreadable_pid",
+            "stalled_probe",
+        ] {
             spawn_child_case(
                 "stale_v2_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_and_stalled_upstream",
                 case,
@@ -814,7 +864,8 @@ fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_an
             }
             "unreadable_pid" => {
                 std::fs::write(&pid_path, "{\"pid\":1,\"pgid\":1}\n").unwrap();
-                std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+                std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o000))
+                    .unwrap();
             }
             "stalled_probe" => {
                 let mut dead_proc = tokio::process::Command::new("true").spawn().unwrap();
@@ -868,7 +919,11 @@ fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_an
             .await
             .unwrap()
             .unwrap();
-        let cand = plan.candidates.iter().find(|c| c.runtime_id == sid.0).unwrap();
+        let cand = plan
+            .candidates
+            .iter()
+            .find(|c| c.runtime_id == sid.0)
+            .unwrap();
         assert_eq!(
             cand.reason_code.as_deref(),
             Some("mux_owner_missing_upstream")
@@ -896,8 +951,8 @@ fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_an
 }
 
 #[test]
-fn stop_verified_stale_current_mux_owner_aborts_fail_closed_when_upstream_recovers_between_plan_and_kill()
-{
+fn stop_verified_stale_current_mux_owner_aborts_fail_closed_when_upstream_recovers_between_plan_and_kill(
+) {
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
@@ -1039,8 +1094,8 @@ fn stop_verified_stale_current_mux_owner_aborts_fail_closed_when_upstream_recove
 }
 
 #[test]
-fn stop_verified_stale_current_mux_owner_bounds_stalled_viewer_handshake_and_keeps_executor_progressing()
-{
+fn stop_verified_stale_current_mux_owner_bounds_stalled_viewer_handshake_and_keeps_executor_progressing(
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
@@ -1284,7 +1339,8 @@ fn run_mock_mux_viewer_from_env() {
     let sid = std::env::var("NEXUS_MOCK_VIEWER_SID").unwrap();
     let token = std::env::var("NEXUS_MOCK_VIEWER_TOKEN").unwrap();
     let mode = std::env::var("NEXUS_MOCK_VIEWER_MODE").unwrap();
-    let daemon_connected = PathBuf::from(std::env::var("NEXUS_MOCK_VIEWER_DAEMON_CONNECTED").unwrap());
+    let daemon_connected =
+        PathBuf::from(std::env::var("NEXUS_MOCK_VIEWER_DAEMON_CONNECTED").unwrap());
     let release_handshake =
         PathBuf::from(std::env::var("NEXUS_MOCK_VIEWER_RELEASE_HANDSHAKE").unwrap());
     let kill_log = PathBuf::from(std::env::var("NEXUS_MOCK_VIEWER_KILL_LOG").unwrap());
@@ -1391,8 +1447,8 @@ fn run_mock_mux_viewer_from_env() {
 }
 
 #[test]
-fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_during_handshake_or_fallback()
-{
+fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_during_handshake_or_fallback(
+) {
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
     const ENV_CASE: &str = "NEXUS_CODEX_SCOPE_TEST_CASE";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
@@ -1908,19 +1964,29 @@ fn shared_codex_appserver_serves_two_agents_survives_restart_and_spares_sibling_
         let state2 = AppState::wire_pty(store.clone(), &fast_config(true));
         state2.wait_for_runtime_identity_ready().await.unwrap();
 
-        wait_for(Duration::from_secs(6), "daemon #2 adopts both shared codex agents", || async {
-            state2
-                .startup_revive_status()
-                .await
-                .is_some_and(|s| s.adopted == 2 && s.respawned == 0 && s.failed == 0)
-        })
+        wait_for(
+            Duration::from_secs(6),
+            "daemon #2 adopts both shared codex agents",
+            || async {
+                state2
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|s| s.adopted == 2 && s.respawned == 0 && s.failed == 0)
+            },
+        )
         .await;
 
         let sup2 = state2.pty_supervisor().unwrap();
         assert!(sup2.codex_transport().is_bound(&sid_a));
         assert!(sup2.codex_transport().is_bound(&sid_b));
-        assert_eq!(read_manifest(&nexus_home, &sid_a.0).unwrap().unwrap().pid, viewer_a_pid);
-        assert_eq!(read_manifest(&nexus_home, &sid_b.0).unwrap().unwrap().pid, viewer_b_pid);
+        assert_eq!(
+            read_manifest(&nexus_home, &sid_a.0).unwrap().unwrap().pid,
+            viewer_a_pid
+        );
+        assert_eq!(
+            read_manifest(&nexus_home, &sid_b.0).unwrap().unwrap().pid,
+            viewer_b_pid
+        );
         assert!(pid_is_alive(shared_pid));
 
         // Killing ONLY alpha stops alpha's viewer while leaving shared server + beta untouched!
@@ -1929,22 +1995,34 @@ fn shared_codex_appserver_serves_two_agents_survives_restart_and_spares_sibling_
             !pid_is_alive(viewer_a_pid)
         })
         .await;
-        assert!(pid_is_alive(shared_pid), "shared server must survive killing alpha");
-        assert!(pid_is_alive(viewer_b_pid), "beta viewer must survive killing alpha");
-        assert_eq!(sup2.codex_transport().owned_process_alive(&sid_b), Some(true));
+        assert!(
+            pid_is_alive(shared_pid),
+            "shared server must survive killing alpha"
+        );
+        assert!(
+            pid_is_alive(viewer_b_pid),
+            "beta viewer must survive killing alpha"
+        );
+        assert_eq!(
+            sup2.codex_transport().owned_process_alive(&sid_b),
+            Some(true)
+        );
 
         state2.shutdown_startup_revive_coordinator().await;
         sup2.kill_all();
-        wait_for(Duration::from_secs(3), "shared server and beta viewer exit", || async {
-            !pid_is_alive(shared_pid) && !pid_is_alive(viewer_b_pid)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "shared server and beta viewer exit",
+            || async { !pid_is_alive(shared_pid) && !pid_is_alive(viewer_b_pid) },
+        )
         .await;
         state2.teardown_owned_transports_for_shutdown().await;
     });
 }
 
 #[test]
-fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_one_replacement_server() {
+fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_one_replacement_server(
+) {
     const ENV_ROOT: &str = "NEXUS_CODEX_SCOPE_TEST_ROOT";
     let Some(root) = std::env::var_os(ENV_ROOT).map(PathBuf::from) else {
         spawn_child_case(
@@ -1980,7 +2058,9 @@ fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_on
         let mut req_a = SpawnMuxRequest::new(NEXUS_BIN, &sid_a.0, &nexus_home, "sleep");
         req_a.args = vec!["60".into()];
         req_a.cwd = Some(work_a.clone());
-        let mux_a = MuxHarness::spawn(req_a).await.expect("spawn stale v2 mux a");
+        let mux_a = MuxHarness::spawn(req_a)
+            .await
+            .expect("spawn stale v2 mux a");
         let old_viewer_a = mux_a.host_pid();
         mux_a.detach();
         drop(mux_a);
@@ -1988,7 +2068,9 @@ fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_on
         let mut req_b = SpawnMuxRequest::new(NEXUS_BIN, &sid_b.0, &nexus_home, "sleep");
         req_b.args = vec!["60".into()];
         req_b.cwd = Some(work_b.clone());
-        let mux_b = MuxHarness::spawn(req_b).await.expect("spawn stale v2 mux b");
+        let mux_b = MuxHarness::spawn(req_b)
+            .await
+            .expect("spawn stale v2 mux b");
         let old_viewer_b = mux_b.host_pid();
         mux_b.detach();
         drop(mux_b);
@@ -2040,12 +2122,16 @@ fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_on
         state.wait_for_runtime_identity_ready().await.unwrap();
 
         // Both agents must auto-recover with zero operator steps onto ONE new shared server!
-        wait_for(Duration::from_secs(10), "both stale v2 codex agents recover", || async {
-            state
-                .startup_revive_status()
-                .await
-                .is_some_and(|s| s.respawned == 2 && s.failed == 0 && s.pending == 0)
-        })
+        wait_for(
+            Duration::from_secs(10),
+            "both stale v2 codex agents recover",
+            || async {
+                state
+                    .startup_revive_status()
+                    .await
+                    .is_some_and(|s| s.respawned == 2 && s.failed == 0 && s.pending == 0)
+            },
+        )
         .await;
 
         let sup = state.pty_supervisor().unwrap();
@@ -2053,9 +2139,11 @@ fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_on
         assert!(sup.codex_transport().is_bound(&sid_b));
 
         // Both old stale viewers MUST be gone, replaced by fresh viewers!
-        wait_for(Duration::from_secs(3), "old stale viewers exited", || async {
-            !pid_is_alive(old_viewer_a) && !pid_is_alive(old_viewer_b)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "old stale viewers exited",
+            || async { !pid_is_alive(old_viewer_a) && !pid_is_alive(old_viewer_b) },
+        )
         .await;
         let new_viewer_a = read_manifest(&nexus_home, &sid_a.0).unwrap().unwrap().pid;
         let new_viewer_b = read_manifest(&nexus_home, &sid_b.0).unwrap().unwrap().pid;
@@ -2077,9 +2165,15 @@ fn shared_codex_dead_server_with_two_stale_current_viewers_recovers_both_onto_on
 
         state.shutdown_startup_revive_coordinator().await;
         sup.kill_all();
-        wait_for(Duration::from_secs(3), "cleanup replacement server and viewers", || async {
-            !pid_is_alive(new_shared_pid) && !pid_is_alive(new_viewer_a) && !pid_is_alive(new_viewer_b)
-        })
+        wait_for(
+            Duration::from_secs(3),
+            "cleanup replacement server and viewers",
+            || async {
+                !pid_is_alive(new_shared_pid)
+                    && !pid_is_alive(new_viewer_a)
+                    && !pid_is_alive(new_viewer_b)
+            },
+        )
         .await;
         state.teardown_owned_transports_for_shutdown().await;
     });

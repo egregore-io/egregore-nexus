@@ -31,9 +31,8 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_harness_program,
-    native_npm_runner, resolve_acp_cmd_override,
-    NativeProcessPlatform,
+    first_non_empty_env_in_context, native_harness_program, native_npm_runner,
+    resolve_acp_cmd_override, NativeProcessPlatform,
 };
 
 use super::skill;
@@ -587,11 +586,7 @@ fn resolve_codex_home_for_launch_env(env: &[(String, String)]) -> Option<std::pa
     if let Some(value) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
         return Some(std::path::PathBuf::from(value));
     }
-    if let Some((_, home)) = env
-        .iter()
-        .rev()
-        .find(|(k, v)| k == "HOME" && !v.is_empty())
-    {
+    if let Some((_, home)) = env.iter().rev().find(|(k, v)| k == "HOME" && !v.is_empty()) {
         return Some(std::path::PathBuf::from(home).join(".codex"));
     }
     std::env::var_os("HOME")
@@ -717,9 +712,10 @@ fn add_mcp_hub_codex_config(
     command
         .env
         .retain(|(key, _)| key != nexus_common::NEXUS_MCP_TOKEN_ENV);
-    command
-        .env
-        .push((nexus_common::NEXUS_MCP_TOKEN_ENV.to_string(), hub.token.clone()));
+    command.env.push((
+        nexus_common::NEXUS_MCP_TOKEN_ENV.to_string(),
+        hub.token.clone(),
+    ));
     Ok(())
 }
 
@@ -1056,7 +1052,8 @@ impl Adapter for CodexAdapter {
 
     fn install_unsolicited_relay(
         &self,
-    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>> {
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<nexus_agent::adapter::UnsolicitedRelayItem>>
+    {
         Some(self.engine.install_unsolicited_relay())
     }
 

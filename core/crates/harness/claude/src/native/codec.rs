@@ -46,7 +46,8 @@ impl ClaudeNativeEvent {
 
     pub fn with_created_at(mut self, created_at_ms: Option<u64>) -> Self {
         if let (Some(ms), Value::Object(obj)) = (created_at_ms.filter(|&v| v > 0), &mut self.data) {
-            obj.entry("createdAt".to_string()).or_insert_with(|| json!(ms));
+            obj.entry("createdAt".to_string())
+                .or_insert_with(|| json!(ms));
         }
         self
     }
@@ -165,7 +166,10 @@ pub fn text_event(text: impl Into<String>) -> ClaudeNativeEvent {
 
 /// A text update from streamed deltas or final transcript rows, carrying an optional
 /// non-empty `itemId` so downstream renderers can coalesce chunks of one message.
-pub fn text_event_with_item_id(text: impl Into<String>, item_id: Option<&str>) -> ClaudeNativeEvent {
+pub fn text_event_with_item_id(
+    text: impl Into<String>,
+    item_id: Option<&str>,
+) -> ClaudeNativeEvent {
     let data = match item_id.map(str::trim).filter(|id| !id.is_empty()) {
         Some(id) => json!({ "text": text.into(), "itemId": id }),
         None => json!({ "text": text.into() }),

@@ -202,10 +202,7 @@ async fn refuses_pre_address_comment_entries_schema_without_converting_it() {
             .contains("incompatible pre-address Lens threads schema"),
         "{err}"
     );
-    assert!(conn
-        .query("SELECT * FROM review_files", ())
-        .await
-        .is_err());
+    assert!(conn.query("SELECT * FROM review_files", ()).await.is_err());
 }
 
 #[tokio::test]
@@ -341,7 +338,9 @@ async fn stale_location_and_location_collisions_return_file_identity_conflict() 
             assert_eq!(data["table"], "file_identities");
             assert_eq!(data["operationIndex"], 0);
         }
-        other => panic!("expected file_identity_conflict(location_conflict) on scoped insert, got {other:?}"),
+        other => panic!(
+            "expected file_identity_conflict(location_conflict) on scoped insert, got {other:?}"
+        ),
     }
 
     // 3. Concurrent unscoped insert colliding with an existing scoped file returns file_identity_conflict.
@@ -354,7 +353,9 @@ async fn stale_location_and_location_collisions_return_file_identity_conflict() 
             assert_eq!(data["cause"], "location_conflict");
             assert_eq!(data["operationIndex"], 0);
         }
-        other => panic!("expected file_identity_conflict(location_conflict) on unscoped insert, got {other:?}"),
+        other => panic!(
+            "expected file_identity_conflict(location_conflict) on unscoped insert, got {other:?}"
+        ),
     }
 
     // 4. Insert a second file at another location, then move it onto FIRST's location ->
@@ -410,7 +411,9 @@ async fn stale_location_and_location_collisions_return_file_identity_conflict() 
             assert_eq!(data["cause"], "location_conflict");
             assert_eq!(data["operationIndex"], 0);
         }
-        other => panic!("expected file_identity_conflict(location_conflict) on unscoped move, got {other:?}"),
+        other => panic!(
+            "expected file_identity_conflict(location_conflict) on unscoped move, got {other:?}"
+        ),
     }
 
     // 5. Invalid mutations (bad revision, bad file_id, duplicate file_id upsert, immutable project change)
@@ -442,14 +445,26 @@ async fn stale_location_and_location_collisions_return_file_identity_conflict() 
             kind: "constraint_violation",
             ..
         }) => {}
-        other => panic!("expected constraint_violation for duplicate file_id upsert, got {other:?}"),
+        other => {
+            panic!("expected constraint_violation for duplicate file_id upsert, got {other:?}")
+        }
     }
 
-    match batch(&db, json!([change(json!({"project_id": "proj_other", "revision": 2}), 1)])).await {
+    match batch(
+        &db,
+        json!([change(
+            json!({"project_id": "proj_other", "revision": 2}),
+            1
+        )]),
+    )
+    .await
+    {
         Err(LensStoreError::Conflict {
             kind: "constraint_violation",
             ..
         }) => {}
-        other => panic!("expected constraint_violation for immutable project change, got {other:?}"),
+        other => {
+            panic!("expected constraint_violation for immutable project change, got {other:?}")
+        }
     }
 }

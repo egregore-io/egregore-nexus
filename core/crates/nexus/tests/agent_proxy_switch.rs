@@ -331,21 +331,16 @@ async fn proxy_policy_per_agent_disable_overrides_strict_and_skips_prepare() {
         assert!(!is_strict_proxy_route_for_agent(harness, false));
 
         let calls = AtomicUsize::new(0);
-        let prepared: Option<()> = try_prepare_route_for_agent(
-            harness,
-            "a_direct",
-            "s_direct",
-            false,
-            || async {
+        let prepared: Option<()> =
+            try_prepare_route_for_agent(harness, "a_direct", "s_direct", false, || async {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Err(nexus_contracts::ContractError {
                     code: -32004,
                     message: "should never be invoked when agent proxy is off".into(),
                 })
-            },
-        )
-        .await
-        .expect("disabled per-agent route must return Ok(None)");
+            })
+            .await
+            .expect("disabled per-agent route must return Ok(None)");
         assert!(prepared.is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -488,11 +483,14 @@ async fn attached_account_isolation_guards_both_write_time_and_launch_time() {
         "",
     )
     .await;
-    let missing_err = validate_agent_proxy_disable_allowed(&store, &missing_dir_agent, Some("claude"))
-        .await
-        .expect_err("missing isolated dir must refuse proxy off");
+    let missing_err =
+        validate_agent_proxy_disable_allowed(&store, &missing_dir_agent, Some("claude"))
+            .await
+            .expect_err("missing isolated dir must refuse proxy off");
     assert!(
-        missing_err.to_string().contains("sign-in folder does not exist"),
+        missing_err
+            .to_string()
+            .contains("sign-in folder does not exist"),
         "unexpected error: {missing_err}"
     );
 
@@ -641,9 +639,8 @@ fn cli_agents_update_accepts_proxy_flag_standalone() {
         other => panic!("unexpected parsed command: {other:?}"),
     }
 
-    let parsed_on =
-        Cli::try_parse_from(["nexus", "agents", "update", "worker-1", "--proxy", "on"])
-            .expect("agents update --proxy on must parse");
+    let parsed_on = Cli::try_parse_from(["nexus", "agents", "update", "worker-1", "--proxy", "on"])
+        .expect("agents update --proxy on must parse");
     match parsed_on.command {
         Command::Agents(nexus::cli::commands::agents::AgentsCmd::Update { proxy, .. }) => {
             assert_eq!(proxy, Some(true));
@@ -652,7 +649,6 @@ fn cli_agents_update_accepts_proxy_flag_standalone() {
     }
 
     assert!(
-        Cli::try_parse_from(["nexus", "agents", "update", "worker-1", "--proxy", "maybe"])
-            .is_err()
+        Cli::try_parse_from(["nexus", "agents", "update", "worker-1", "--proxy", "maybe"]).is_err()
     );
 }

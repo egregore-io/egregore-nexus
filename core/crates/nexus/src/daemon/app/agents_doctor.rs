@@ -284,14 +284,10 @@ impl AppState {
                                 .claude_footer_shows_interrupt_hint(&contents);
                         }
                         live_quota_hit = match harness.as_str() {
-                            "agy" | "antigravity" => {
-                                nexus_pty::TuiSubmitStrategy::Antigravity
-                                    .detect_quota_exhausted(&contents)
-                            }
-                            "claude" => {
-                                nexus_pty::TuiSubmitStrategy::Claude
-                                    .detect_quota_exhausted(&contents)
-                            }
+                            "agy" | "antigravity" => nexus_pty::TuiSubmitStrategy::Antigravity
+                                .detect_quota_exhausted(&contents),
+                            "claude" => nexus_pty::TuiSubmitStrategy::Claude
+                                .detect_quota_exhausted(&contents),
                             "codex" => nexus_pty::detect_codex_quota_screen(&contents),
                             "opencode" => nexus_pty::detect_opencode_quota_screen(&contents),
                             _ => None,
@@ -318,7 +314,9 @@ impl AppState {
             let tracked_quota = crate::daemon::quota_exhausted::active_for_session(sid);
             let readiness_quota_reset = match &readiness {
                 PromptReadiness::NotReady(reason) if reason.starts_with("quota_exhausted") => {
-                    reason.strip_prefix("quota_exhausted:resets=").map(str::to_string)
+                    reason
+                        .strip_prefix("quota_exhausted:resets=")
+                        .map(str::to_string)
                 }
                 _ => None,
             };
@@ -331,9 +329,7 @@ impl AppState {
                 .and_then(|h| h.reset_at.clone())
                 .or_else(|| tracked_quota.as_ref().and_then(|q| q.reset_at.clone()))
                 .or(readiness_quota_reset);
-            let quota_account_ref = tracked_quota
-                .as_ref()
-                .and_then(|q| q.account_ref.clone());
+            let quota_account_ref = tracked_quota.as_ref().and_then(|q| q.account_ref.clone());
             let quota_model = tracked_quota.as_ref().and_then(|q| q.model.clone());
             let (prompt_readiness, prompt_ready) = if claude_busy_no_prompt_anchor {
                 ("busy_active_turn".into(), false)
@@ -347,20 +343,21 @@ impl AppState {
 
             let (in_flight_pending, injecting_deliveries, in_flight_oldest_age_ms) =
                 self.doctor_pending_deliveries(sid, &agent_id, now_ms).await;
-            let (queued_commands, oldest_queued_command_age_ms) = self
-                .doctor_queued_commands(sid, &agent_id, now_ms)
-                .await;
-            let orphaned_initial_prompts = nexus_store::repos::InitialPromptDeliveries::new(&self.store)
-                .orphaned_pending_count_for_agent(&agent_id)
-                .await
-                .unwrap_or(0);
+            let (queued_commands, oldest_queued_command_age_ms) =
+                self.doctor_queued_commands(sid, &agent_id, now_ms).await;
+            let orphaned_initial_prompts =
+                nexus_store::repos::InitialPromptDeliveries::new(&self.store)
+                    .orphaned_pending_count_for_agent(&agent_id)
+                    .await
+                    .unwrap_or(0);
             let pending_deliveries = in_flight_pending.saturating_add(queued_commands);
-            let oldest_pending_age_ms = match (in_flight_oldest_age_ms, oldest_queued_command_age_ms) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let oldest_pending_age_ms =
+                match (in_flight_oldest_age_ms, oldest_queued_command_age_ms) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
             let delivery_stalled = self
                 .doctor_has_recent_stalled_delivery(sid, &agent_id, now_ms)
                 .await;
@@ -387,14 +384,17 @@ impl AppState {
                 }
                 if quota_exhausted {
                     match &quota_reset_at {
-                        Some(reset) => discrepancies.push(format!("quota_exhausted:resets={reset}")),
+                        Some(reset) => {
+                            discrepancies.push(format!("quota_exhausted:resets={reset}"))
+                        }
                         None => discrepancies.push("quota_exhausted".into()),
                     }
                 }
                 if !claude_busy_no_prompt_anchor {
                     match &readiness {
                         PromptReadiness::Ready => {}
-                        PromptReadiness::NotReady(reason) if reason.starts_with("quota_exhausted") => {}
+                        PromptReadiness::NotReady(reason)
+                            if reason.starts_with("quota_exhausted") => {}
                         PromptReadiness::NotReady(reason) => {
                             discrepancies.push(format!("prompt_not_ready:{reason}"));
                         }
@@ -415,15 +415,16 @@ impl AppState {
                     && injecting_deliveries == 0
                     && !self.agent.bus_delivery_held(sid)
                 {
-                    let activity_snap = self.activity_liveness.snapshot_for_session_with_turn_state(
-                        &sid.0,
-                        now_ms,
-                        true,
-                        native_turn_open,
-                        false,
-                        0,
-                        0,
-                    );
+                    let activity_snap =
+                        self.activity_liveness.snapshot_for_session_with_turn_state(
+                            &sid.0,
+                            now_ms,
+                            true,
+                            native_turn_open,
+                            false,
+                            0,
+                            0,
+                        );
                     let recent_activity = self
                         .activity_liveness
                         .last_activity_ms(&sid.0)
@@ -440,12 +441,15 @@ impl AppState {
                                     || (claude_footer_busy != Some(false)
                                         && turn_obs.state
                                             != nexus_contracts::TurnState::VerifiedIdle)))
-                            || (activity_snap.direct_transcript_or_hook_active
-                                && recent_activity));
+                            || (activity_snap.direct_transcript_or_hook_active && recent_activity));
                     let subagents = registry_os_pid
-                        .map(|pid| self.subagents.snapshot_for_runtime(&sid.0, &[(sid.0.clone(), pid)]))
+                        .map(|pid| {
+                            self.subagents
+                                .snapshot_for_runtime(&sid.0, &[(sid.0.clone(), pid)])
+                        })
                         .unwrap_or_default();
-                    let (live_sub, live_bg) = crate::daemon::idle::split_live_background_work(&subagents);
+                    let (live_sub, live_bg) =
+                        crate::daemon::idle::split_live_background_work(&subagents);
                     if !claude_live_activity && live_sub == 0 && live_bg == 0 {
                         discrepancies.push("busy_without_active_turn".into());
                     }
@@ -462,8 +466,9 @@ impl AppState {
                     ));
                 }
                 if queued_commands > 0
-                    && oldest_queued_command_age_ms
-                        .is_some_and(|age| age >= nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS)
+                    && oldest_queued_command_age_ms.is_some_and(|age| {
+                        age >= nexus_store::repos::CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS
+                    })
                 {
                     discrepancies.push(format!("stale_queued_commands:{queued_commands}"));
                 }
@@ -471,8 +476,8 @@ impl AppState {
                 discrepancies.push("stopped_but_live_mux_owner_exists".into());
             }
 
-            let external_holder = crate::daemon::external_holder::active_for_session(sid)
-                .map(|rec| rec.holder);
+            let external_holder =
+                crate::daemon::external_holder::active_for_session(sid).map(|rec| rec.holder);
             if let Some(ref holder) = external_holder {
                 discrepancies.push(format!("conversation_held_by_pid_{}", holder.pid));
             }
@@ -649,8 +654,7 @@ impl AppState {
                 // queued at or before the stall event remains undelivered.
                 _ => {
                     latest_unattributed_stall_at = Some(
-                        latest_unattributed_stall_at
-                            .map_or(created_at, |cur| cur.max(created_at)),
+                        latest_unattributed_stall_at.map_or(created_at, |cur| cur.max(created_at)),
                     );
                 }
             }
@@ -728,7 +732,10 @@ impl AppState {
             active_sessions.insert(sid.clone());
             if let Ok(mut payload) = serde_json::to_value(&entry) {
                 if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("checkedAtMs".to_string(), serde_json::json!(resp.checked_at_ms));
+                    obj.insert(
+                        "checkedAtMs".to_string(),
+                        serde_json::json!(resp.checked_at_ms),
+                    );
                 }
                 self.core_events
                     .publish_agent_health(aid, &sid, resp.checked_at_ms, payload);

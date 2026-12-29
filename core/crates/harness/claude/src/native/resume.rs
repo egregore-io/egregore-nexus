@@ -65,7 +65,8 @@ impl HookHarvestAccumulator {
             if self.latest_transcript_by_session.contains_key(&session_id)
                 || self.latest_transcript_by_session.len() < MAX_TRACKED_RESUME_SESSIONS
             {
-                self.latest_transcript_by_session.insert(session_id.clone(), path);
+                self.latest_transcript_by_session
+                    .insert(session_id.clone(), path);
             } else if is_latest_start {
                 if let Some(evict_key) = self
                     .latest_transcript_by_session
@@ -74,7 +75,8 @@ impl HookHarvestAccumulator {
                     .cloned()
                 {
                     self.latest_transcript_by_session.remove(&evict_key);
-                    self.latest_transcript_by_session.insert(session_id.clone(), path);
+                    self.latest_transcript_by_session
+                        .insert(session_id.clone(), path);
                 }
             }
         }
@@ -138,8 +140,9 @@ fn stream_hook_harvest(path: &Path) -> Result<HookHarvestAccumulator, HarvestErr
                         if let Some(nl) = pending[consumed..].iter().position(|&b| b == b'\n') {
                             consumed += nl + 1;
                             subslice_base = consumed;
-                            stream = serde_json::Deserializer::from_slice(&pending[subslice_base..])
-                                .into_iter::<Value>();
+                            stream =
+                                serde_json::Deserializer::from_slice(&pending[subslice_base..])
+                                    .into_iter::<Value>();
                             continue;
                         }
                     }

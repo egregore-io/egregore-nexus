@@ -281,8 +281,8 @@ pub(super) async fn route(
         };
         Ok(json!({"message":message,"deliveryTiming":timing,"busEnvelope":envelope}))
     };
-    let is_pact_tool_send = op == "send"
-        && p.get("channel").and_then(Value::as_str) == Some(PACT_TOOL_EVENTS_CHANNEL);
+    let is_pact_tool_send =
+        op == "send" && p.get("channel").and_then(Value::as_str) == Some(PACT_TOOL_EVENTS_CHANNEL);
     who.adapter = Some(&adapt);
     let mut reply = ConsumerBus::new(&state.store)
         .request(who, op, p, at)
@@ -364,7 +364,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pact_tool_events_channel_restricts_unauthorized_principals_and_supports_operator_e2e() {
+    async fn pact_tool_events_channel_restricts_unauthorized_principals_and_supports_operator_e2e()
+    {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("nexus.db");
         let db = nexus_store::daemon_store::DaemonStore::open(db_path.to_str().unwrap())
@@ -383,13 +384,31 @@ mod tests {
         // Unauthorized principals cannot create, register, subscribe, send, receive, ack, or nack.
         for caller in [&agent, &peer, &gw] {
             for (method, params) in [
-                ("create", json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "channelType": "normal"})),
+                (
+                    "create",
+                    json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "channelType": "normal"}),
+                ),
                 ("register", json!({"name": BOARD_TOOL_BUS_CONSUMER})),
-                ("subscribe", json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "name": BOARD_TOOL_BUS_CONSUMER})),
-                ("send", json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "payload": "e30=", "ttlMs": 60000})),
-                ("receive", json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "name": BOARD_TOOL_BUS_CONSUMER})),
-                ("ack", json!({"ids": ["d1"], "name": BOARD_TOOL_BUS_CONSUMER})),
-                ("nack", json!({"ids": ["d1"], "name": BOARD_TOOL_BUS_CONSUMER})),
+                (
+                    "subscribe",
+                    json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "name": BOARD_TOOL_BUS_CONSUMER}),
+                ),
+                (
+                    "send",
+                    json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "payload": "e30=", "ttlMs": 60000}),
+                ),
+                (
+                    "receive",
+                    json!({"channel": PACT_TOOL_EVENTS_CHANNEL, "name": BOARD_TOOL_BUS_CONSUMER}),
+                ),
+                (
+                    "ack",
+                    json!({"ids": ["d1"], "name": BOARD_TOOL_BUS_CONSUMER}),
+                ),
+                (
+                    "nack",
+                    json!({"ids": ["d1"], "name": BOARD_TOOL_BUS_CONSUMER}),
+                ),
             ] {
                 let err = route(&state, caller, method, params, None)
                     .await

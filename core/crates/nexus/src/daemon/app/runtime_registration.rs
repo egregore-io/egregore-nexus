@@ -331,9 +331,7 @@ impl AppState {
             // While the login keyring is locked, never grant new rights and never block a
             // previously-signed resumed session bound to its Nexus-started root process.
             let prior_mint = match &existing_mint {
-                Some(m)
-                    if crate::daemon::session_mint::verify_mint_record(m).is_ok() =>
-                {
+                Some(m) if crate::daemon::session_mint::verify_mint_record(m).is_ok() => {
                     Some(m.clone())
                 }
                 None => match repo.get_head(agent_id).await {
@@ -347,10 +345,9 @@ impl AppState {
                 },
                 _ => None,
             };
-            if let (Some(prior), Some((root_pid, Some(root_start_ticks)))) = (
-                prior_mint,
-                self.session_key_proofs.root_process(session_id),
-            ) {
+            if let (Some(prior), Some((root_pid, Some(root_start_ticks)))) =
+                (prior_mint, self.session_key_proofs.root_process(session_id))
+            {
                 let effective_ticket_digest = if !client_key.is_empty() {
                     Ok(Some(crate::daemon::session_mint::derive_ticket_sha256(
                         client_key,
@@ -359,11 +356,8 @@ impl AppState {
                     // During adoption of a stored `sha256:<hex>` row while locked, require a
                     // verified rotation history read; never treat a read failure as empty history
                     // or fall back to an obsolete original ticket digest.
-                    crate::daemon::session_mint::current_verified_ticket_digest(
-                        &self.store,
-                        &prior,
-                    )
-                    .await
+                    crate::daemon::session_mint::current_verified_ticket_digest(&self.store, &prior)
+                        .await
                 };
                 match effective_ticket_digest {
                     Err(err) => {
@@ -446,7 +440,8 @@ impl AppState {
                                 continuity_kind: nexus_store::repos::MintContinuityKind::None,
                                 continuity_point: None,
                                 expected_prev_mint_id: None,
-                                client_key: (!client_key.is_empty()).then(|| client_key.to_string()),
+                                client_key: (!client_key.is_empty())
+                                    .then(|| client_key.to_string()),
                                 minted_at_ms: None,
                             },
                             policy.enforce_session_succession,
@@ -463,7 +458,9 @@ impl AppState {
                     .await
                     {
                         Ok(crate::daemon::session_mint::MintTicketStatus::Valid { .. }) => Ok(()),
-                        Ok(crate::daemon::session_mint::MintTicketStatus::TicketMismatch { .. })
+                        Ok(crate::daemon::session_mint::MintTicketStatus::TicketMismatch {
+                            ..
+                        })
                         | Ok(crate::daemon::session_mint::MintTicketStatus::Retired { .. }) => {
                             let reason =
                                 explicit_reason.unwrap_or(nexus_store::repos::MintReason::Resume);
@@ -479,7 +476,9 @@ impl AppState {
                         Ok(crate::daemon::session_mint::MintTicketStatus::InvalidMint {
                             reason,
                             ..
-                        }) => Err(NexusError::Invalid(format!("existing mint invalid: {reason}"))),
+                        }) => Err(NexusError::Invalid(format!(
+                            "existing mint invalid: {reason}"
+                        ))),
                         Err(err) => Err(err),
                     }
                 }
@@ -493,7 +492,8 @@ impl AppState {
                 NexusError::Invalid(_) => "mint_invalid",
                 _ => "mint_signing_failed",
             };
-            self.process_identity_auditor.record_mint_warning(reason_key);
+            self.process_identity_auditor
+                .record_mint_warning(reason_key);
             tracing::warn!(
                 target: "nexus::auth",
                 agent_id,
@@ -595,12 +595,19 @@ impl AppState {
                     // Enqueuing is not a delivery ACK. A delayed plugin cleanup
                     // must never re-inject messages that core has already settled.
                     if nexus_store::repos::thread_history::inbox_has_receipt(
-                        &self.store, mid, &registered.agent_id,
-                    ).await? {
+                        &self.store,
+                        mid,
+                        &registered.agent_id,
+                    )
+                    .await?
+                    {
                         continue;
                     }
                     if let Err(error) = Inbox::new(&self.store)
-                        .enqueue(&nexus_contracts::MessageId(mid.to_string()), &registered.session)
+                        .enqueue(
+                            &nexus_contracts::MessageId(mid.to_string()),
+                            &registered.session,
+                        )
                         .await
                     {
                         tracing::warn!(target: "nexus::delivery", event="delivery.inbox.enqueue_failed", %error);
@@ -891,10 +898,13 @@ impl AppState {
             .await
             .ok()
             .flatten();
-        let mode = row
-            .as_ref()
-            .and_then(|r| r.transport.as_deref())
-            .map(|t| if t == "pty" { "headed" } else { "headless" });
+        let mode = row.as_ref().and_then(|r| r.transport.as_deref()).map(|t| {
+            if t == "pty" {
+                "headed"
+            } else {
+                "headless"
+            }
+        });
         let data = serde_json::json!({
             "agentId": row.as_ref().and_then(|r| r.agent_id.as_deref()),
             "sessionId": session.0,

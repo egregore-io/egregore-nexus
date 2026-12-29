@@ -158,8 +158,7 @@ async fn test_state() -> (tempfile::TempDir, AppState) {
     store.migrate().await.expect("migrate");
     let mut cfg = Config::default();
     cfg.db_path = db_path.to_string_lossy().into_owned();
-    let state = AppState::wire(Arc::new(store), &cfg)
-        .with_nexus_home(dir.path().to_string_lossy());
+    let state = AppState::wire(Arc::new(store), &cfg).with_nexus_home(dir.path().to_string_lossy());
     (dir, state)
 }
 
@@ -299,14 +298,22 @@ async fn log_only_inventory_parity_gate() {
     let status_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("op-status", local_operator_caller(), "local.mint.status", json!({})),
+        query_req(
+            "op-status",
+            local_operator_caller(),
+            "local.mint.status",
+            json!({}),
+        ),
         &op_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(status_resp.error.is_none(), "status failed: {status_resp:?}");
+    assert!(
+        status_resp.error.is_none(),
+        "status failed: {status_resp:?}"
+    );
     let status = status_resp.result.expect("status payload");
     assert_eq!(status["enforceSessionMint"], json!(false));
     assert_eq!(status["enforceSessionSuccession"], json!(false));
@@ -382,10 +389,38 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
     // 2. Atomic CAS succession across all 4 succession reasons: Restart -> Resume -> Takeover -> Switch.
     let mut prev_mint_id = m1.mint_id.clone();
     for (idx, (sid, ck, harness, reason, ckind, cpoint)) in [
-        ("s_root_2", "ck_root_2", "codex", MintReason::Restart, MintContinuityKind::NativeThread, "thread-1"),
-        ("s_root_3", "ck_root_3", "codex", MintReason::Resume, MintContinuityKind::NativeThread, "thread-1"),
-        ("s_root_4", "ck_root_4", "codex", MintReason::Takeover, MintContinuityKind::NativeThread, "thread-1"),
-        ("s_root_5", "ck_root_5", "claude", MintReason::Switch, MintContinuityKind::PactRevision, "pact-rev-42"),
+        (
+            "s_root_2",
+            "ck_root_2",
+            "codex",
+            MintReason::Restart,
+            MintContinuityKind::NativeThread,
+            "thread-1",
+        ),
+        (
+            "s_root_3",
+            "ck_root_3",
+            "codex",
+            MintReason::Resume,
+            MintContinuityKind::NativeThread,
+            "thread-1",
+        ),
+        (
+            "s_root_4",
+            "ck_root_4",
+            "codex",
+            MintReason::Takeover,
+            MintContinuityKind::NativeThread,
+            "thread-1",
+        ),
+        (
+            "s_root_5",
+            "ck_root_5",
+            "claude",
+            MintReason::Switch,
+            MintContinuityKind::PactRevision,
+            "pact-rev-42",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -416,13 +451,24 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
     }
 
     // 3. Enforce session mint: retired s_root_1 fails closed, active head s_root_5 passes.
-    state.process_identity_policy.write().unwrap().enforce_session_mint = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_session_mint = true;
     let retired_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
         query_req(
             "chk-retired",
-            agent_caller("root", "a_root", "s_root_1", "ck_root_1", Kind::Agent, Tier::Admin),
+            agent_caller(
+                "root",
+                "a_root",
+                "s_root_1",
+                "ck_root_1",
+                Kind::Agent,
+                Tier::Admin,
+            ),
             "whoami",
             json!({}),
         ),
@@ -443,7 +489,14 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         TEST_IPC_TOKEN,
         query_req(
             "chk-head",
-            agent_caller("root", "a_root", "s_root_5", "ck_root_5", Kind::Agent, Tier::Admin),
+            agent_caller(
+                "root",
+                "a_root",
+                "s_root_5",
+                "ck_root_5",
+                Kind::Agent,
+                Tier::Admin,
+            ),
             "whoami",
             json!({}),
         ),
@@ -453,7 +506,10 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         None,
     )
     .await;
-    assert!(head_resp.error.is_none(), "active head must pass: {head_resp:?}");
+    assert!(
+        head_resp.error.is_none(),
+        "active head must pass: {head_resp:?}"
+    );
 
     // 4. Lens-only operator force_head onto s_root_6; non-Lens agent rejected.
     seed_agent_session(
@@ -471,7 +527,14 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         TEST_IPC_TOKEN,
         query_req(
             "agent-force",
-            agent_caller("root", "a_root", "s_root_5", "ck_root_5", Kind::Agent, Tier::Admin),
+            agent_caller(
+                "root",
+                "a_root",
+                "s_root_5",
+                "ck_root_5",
+                Kind::Agent,
+                Tier::Admin,
+            ),
             "local.mint.force_head",
             json!({
                 "agentId": "a_root",
@@ -487,7 +550,10 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         None,
     )
     .await;
-    assert_eq!(bad_force.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        bad_force.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 
     let good_force = daemon_ipc::handle_request_with_key_proof(
         &state,
@@ -511,7 +577,10 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         None,
     )
     .await;
-    assert!(good_force.error.is_none(), "Lens click force_head must succeed: {good_force:?}");
+    assert!(
+        good_force.error.is_none(),
+        "Lens click force_head must succeed: {good_force:?}"
+    );
 
     // 5. Two-hop fork lineage (root -> fork1 -> fork2) inheriting Privileged tier & scopes.
     let fork1 = state
@@ -613,7 +682,10 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
         None,
     )
     .await;
-    assert!(lineage_resp.error.is_none(), "lineage failed: {lineage_resp:?}");
+    assert!(
+        lineage_resp.error.is_none(),
+        "lineage failed: {lineage_resp:?}"
+    );
     let lineage = lineage_resp.result.expect("lineage payload");
     assert_eq!(lineage["allChainsValid"], json!(true));
     assert_eq!(lineage["cycleDetected"], json!(false));
@@ -630,7 +702,12 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
     let status_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("op-status-after", local_operator_caller(), "local.mint.status", json!({})),
+        query_req(
+            "op-status-after",
+            local_operator_caller(),
+            "local.mint.status",
+            json!({}),
+        ),
         &op_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
@@ -675,14 +752,21 @@ async fn full_lifecycle_succession_force_fork_lineage_and_unminted() {
     .result
     .expect("tampered lineage result");
     assert_eq!(tampered_lineage["allChainsValid"], json!(false));
-    assert_eq!(tampered_lineage["nodes"][2]["verification"]["valid"], json!(false));
+    assert_eq!(
+        tampered_lineage["nodes"][2]["verification"]["valid"],
+        json!(false)
+    );
 }
 
 #[tokio::test]
 async fn readonly_admin_mint_cli_and_ipc_auth_gate() {
     // 1. CLI parses all 5 read-only subcommands and maps them to exact `local.mint.*` IPC methods.
     for (argv, expected_method, expected_params) in [
-        (vec!["nexus", "admin", "mint", "status"], "local.mint.status", json!(null)),
+        (
+            vec!["nexus", "admin", "mint", "status"],
+            "local.mint.status",
+            json!(null),
+        ),
         (
             vec!["nexus", "admin", "mint", "show", "s_abc"],
             "local.mint.show",
@@ -694,7 +778,9 @@ async fn readonly_admin_mint_cli_and_ipc_auth_gate() {
             json!({ "mintId": "mint_123" }),
         ),
         (
-            vec!["nexus", "admin", "mint", "chain", "a_vector", "--limit", "50"],
+            vec![
+                "nexus", "admin", "mint", "chain", "a_vector", "--limit", "50",
+            ],
             "local.mint.chain",
             json!({ "agentId": "a_vector", "limit": 50 }),
         ),
@@ -768,14 +854,25 @@ async fn readonly_admin_mint_cli_and_ipc_auth_gate() {
     };
     for (req_id, method, params) in [
         ("deny-status", "local.mint.status", json!({})),
-        ("deny-lineage", "local.mint.lineage", json!({ "agentId": "a_agent" })),
+        (
+            "deny-lineage",
+            "local.mint.lineage",
+            json!({ "agentId": "a_agent" }),
+        ),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
             TEST_IPC_TOKEN,
             query_req(
                 req_id,
-                agent_caller("agent", "a_agent", "s_agent", "ck_agent", Kind::Agent, Tier::Admin),
+                agent_caller(
+                    "agent",
+                    "a_agent",
+                    "s_agent",
+                    "ck_agent",
+                    Kind::Agent,
+                    Tier::Admin,
+                ),
                 method,
                 params,
             ),
@@ -1115,7 +1212,10 @@ async fn combined_merkle_checkpoint_archive_deletion_and_lineage_gate() {
         assert_eq!(ver["targetSessionId"], expected_sid);
         assert_eq!(ver["checkpointCount"], 1);
         let steps = ver["proofSteps"].as_u64().unwrap();
-        assert!((1..=3).contains(&steps), "expected 1..=3 Merkle proof steps for 5 leaves, got {steps}");
+        assert!(
+            (1..=3).contains(&steps),
+            "expected 1..=3 Merkle proof steps for 5 leaves, got {steps}"
+        );
         assert!(ver["errors"].as_array().unwrap().is_empty());
     }
 

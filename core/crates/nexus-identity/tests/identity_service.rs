@@ -8,7 +8,9 @@ use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId, ThreadId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort};
 use nexus_contracts::register::{RegisterRequest, RenameRequest, StatusRequest, StatusState};
-use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, HarnessId, MemberListRequest};
+use nexus_contracts::{
+    GatewayProjectionEffect, GatewayProjectionKind, HarnessId, MemberListRequest,
+};
 use nexus_identity::{tier_guard, Identity};
 use nexus_store::repos::{
     AgentCredentials, AgentGroups, AgentRuntimes, Agents, DeveloperEvents, NewAgent,
@@ -2746,7 +2748,11 @@ async fn setup_stopped_agent_consumer(
     let store = Arc::new(store);
     create_agent(&store, agent_id, name).await;
     let sink = Arc::new(ProjectionConsumerSink::default());
-    let identity = Arc::new(Identity::new(store.clone(), sink.clone(), &Config::default()));
+    let identity = Arc::new(Identity::new(
+        store.clone(),
+        sink.clone(),
+        &Config::default(),
+    ));
     (identity, store, sink)
 }
 
@@ -2838,7 +2844,10 @@ async fn admin_rename_stopped_before_reload_barrier_keeps_newer_name() {
         .filter(|e| e.kind == GatewayProjectionKind::IdentityUpserted)
         .map(|e| e.payload["name"].as_str().map(str::to_string))
         .collect();
-    assert_eq!(emitted_names.last().cloned().flatten().as_deref(), Some("C"));
+    assert_eq!(
+        emitted_names.last().cloned().flatten().as_deref(),
+        Some("C")
+    );
     assert!(
         sink.events.lock().unwrap().is_empty(),
         "stopped rename must not emit session-scoped AgentSpawned"

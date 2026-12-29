@@ -24,9 +24,7 @@ use nexus::daemon::AppState;
 use nexus_agent::adapter::{HarnessCommand, HermesAdapter, OpenCodeAdapter};
 use nexus_agent::{Adapter, AdapterRegistry, LaunchCtx};
 use nexus_common::Config;
-use nexus_contracts::{
-    BatchCounts, BatchMessage, HarnessId, Kind, MessageId, NexusBatch, Scope,
-};
+use nexus_contracts::{BatchCounts, BatchMessage, HarnessId, Kind, MessageId, NexusBatch, Scope};
 use nexus_harness_core::{
     AcpMapping, HarnessHookRecord, HarnessMode, HookKind, HOOK_CONTRACT_SCHEMA_VERSION,
 };
@@ -153,7 +151,11 @@ where
     })
 }
 
-fn assert_body_free_acp_listener_records(records: &[HarnessHookRecord], runtime_id: &str, harness: &str) {
+fn assert_body_free_acp_listener_records(
+    records: &[HarnessHookRecord],
+    runtime_id: &str,
+    harness: &str,
+) {
     let mut occurrence_ids = HashSet::new();
     for rec in records {
         assert_eq!(rec.schema_version, HOOK_CONTRACT_SCHEMA_VERSION);

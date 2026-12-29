@@ -92,7 +92,9 @@ fn detached_command_args_omit_unset_memory_properties_and_work_without_scope() {
 
 #[test]
 fn detached_command_args_reject_malformed_memory_property_values() {
-    for bad in ["", " 2G", "2G\n", "2G=3G", "2G,3G", "2G/3G", "15M", "2GB", "0G"] {
+    for bad in [
+        "", " 2G", "2G\n", "2G=3G", "2G,3G", "2G/3G", "15M", "2GB", "0G",
+    ] {
         assert!(
             build_detached_command_args(
                 Path::new("/usr/bin/nexus"),
@@ -160,9 +162,15 @@ fn detached_command_args_with_limits_propagates_tasks_max_and_rejects_zero() {
     )
     .expect("mode=none mux scope");
     assert!(args_none.contains(&"--property=Before=nexus-daemon.service".to_string()));
-    assert!(!args_none.iter().any(|a| a.starts_with("--property=MemoryHigh=")));
-    assert!(!args_none.iter().any(|a| a.starts_with("--property=MemoryMax=")));
-    assert!(!args_none.iter().any(|a| a.starts_with("--property=TasksMax=")));
+    assert!(!args_none
+        .iter()
+        .any(|a| a.starts_with("--property=MemoryHigh=")));
+    assert!(!args_none
+        .iter()
+        .any(|a| a.starts_with("--property=MemoryMax=")));
+    assert!(!args_none
+        .iter()
+        .any(|a| a.starts_with("--property=TasksMax=")));
 
     // Invalid tasks_max=0 fails closed both with and without scope.
     let bad_tasks = ScopeMemoryLimits {

@@ -147,7 +147,10 @@ impl ProcessIdentityPolicy {
         std::fs::create_dir_all(nexus_home)?;
         let target = nexus_home.join(POLICY_FILENAME);
         let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let tmp = nexus_home.join(format!("{POLICY_FILENAME}.tmp.{}.{suffix}", std::process::id()));
+        let tmp = nexus_home.join(format!(
+            "{POLICY_FILENAME}.tmp.{}.{suffix}",
+            std::process::id()
+        ));
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         let mut opts = std::fs::OpenOptions::new();
@@ -410,7 +413,10 @@ pub fn classify_verified_sender_kind(
             if creds.parent_is_interactive_shell == Some(false) {
                 (VerifiedSenderKind::System, "non_interactive_shell_parent")
             } else {
-                (VerifiedSenderKind::HumanOperator, "interactive_foreground_shell")
+                (
+                    VerifiedSenderKind::HumanOperator,
+                    "interactive_foreground_shell",
+                )
             }
         }
         (Some(false), _) => (VerifiedSenderKind::System, "non_tty_local_process"),
@@ -419,7 +425,10 @@ pub fn classify_verified_sender_kind(
             if creds.parent_is_interactive_shell == Some(false) {
                 (VerifiedSenderKind::System, "non_interactive_shell_parent")
             } else {
-                (VerifiedSenderKind::HumanOperator, "local_uid_tty_unavailable")
+                (
+                    VerifiedSenderKind::HumanOperator,
+                    "local_uid_tty_unavailable",
+                )
             }
         }
     }
@@ -1510,7 +1519,10 @@ mod tests {
             classify_verified_sender_kind(&script, VerifiedClassificationInputs::default()),
             (VerifiedSenderKind::System, "non_tty_local_process")
         );
-        assert_eq!(check_operator_tty_reason(&script), Some("no_controlling_tty"));
+        assert_eq!(
+            check_operator_tty_reason(&script),
+            Some("no_controlling_tty")
+        );
 
         // Script run INSIDE the operator's foreground terminal (12-20 notify-install.sh incident!) -> System!
         let fg_script = PeerCredentialsSummary {
@@ -1562,7 +1574,10 @@ mod tests {
         };
         assert_eq!(
             classify_verified_sender_kind(&operator_peer, VerifiedClassificationInputs::default()),
-            (VerifiedSenderKind::HumanOperator, "interactive_foreground_shell")
+            (
+                VerifiedSenderKind::HumanOperator,
+                "interactive_foreground_shell"
+            )
         );
         assert_eq!(check_operator_tty_reason(&operator_peer), None);
     }
@@ -1710,7 +1725,11 @@ mod tests {
         });
 
         let events = captured.lock().unwrap().clone();
-        assert_eq!(events.len(), 2, "expected 1 shadow summary + 1 enforced denial, got {events:?}");
+        assert_eq!(
+            events.len(),
+            2,
+            "expected 1 shadow summary + 1 enforced denial, got {events:?}"
+        );
         assert_eq!(events[0].0, "auth.shadow.summary");
         assert_eq!(
             events[0].1,
@@ -1774,7 +1793,8 @@ mod tests {
             gaps: "process_ancestry,session_key_proof".into(),
         };
         assert_eq!(
-            auditor.should_emit_shadow_summary(other_key, start + std::time::Duration::from_secs(1)),
+            auditor
+                .should_emit_shadow_summary(other_key, start + std::time::Duration::from_secs(1)),
             Some((0, 0))
         );
     }

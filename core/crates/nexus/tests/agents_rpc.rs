@@ -2972,7 +2972,10 @@ async fn agent_admin_cannot_remove_agents_and_human_operator_still_can() {
     )
     .await;
     assert_eq!(refused.code, codes::UNAUTHORIZED);
-    assert!(refused.message.contains("reserved to the human operator"), "{refused:?}");
+    assert!(
+        refused.message.contains("reserved to the human operator"),
+        "{refused:?}"
+    );
     let refused_delete = call_err(
         &state,
         ember_admin.clone(),

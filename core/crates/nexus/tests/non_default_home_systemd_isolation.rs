@@ -40,8 +40,8 @@ impl IsolatedStack {
     fn new() -> Self {
         // Prefer /dev/shm (real tmpfs, short path well under SUN_LEN, and never overlayfs where
         // /proc/locks dev IDs can diverge from stat()); fall back to system temp dir otherwise.
-        let root = tempfile::tempdir_in("/dev/shm")
-            .unwrap_or_else(|_| tempfile::tempdir().unwrap());
+        let root =
+            tempfile::tempdir_in("/dev/shm").unwrap_or_else(|_| tempfile::tempdir().unwrap());
         let home = root.path().join("home");
         let default_nexus_home = home.join(".nexus");
         let isolated_nexus_home = root.path().join("soak-nexus-home");
@@ -166,7 +166,11 @@ exit 0
 
     fn stop_isolated_daemon_if_running(&self) {
         let _ = self
-            .base_cmd(&["daemon", "stop", "--force"], &self.isolated_nexus_home, false)
+            .base_cmd(
+                &["daemon", "stop", "--force"],
+                &self.isolated_nexus_home,
+                false,
+            )
             .output();
     }
 }
@@ -196,12 +200,14 @@ fn non_default_nexus_home_npm_command_never_rewrites_or_restarts_default_systemd
     let calls = stack.systemctl_calls();
 
     assert_eq!(
-        daemon_before, daemon_after,
+        daemon_before,
+        daemon_after,
         "non-default NEXUS_HOME rewrote default nexus-daemon.service!\ncontent:\n{}",
         fs::read_to_string(&stack.daemon_unit).unwrap()
     );
     assert_eq!(
-        gateway_before, gateway_after,
+        gateway_before,
+        gateway_after,
         "non-default NEXUS_HOME rewrote default nexus-gateway.service!\ncontent:\n{}",
         fs::read_to_string(&stack.gateway_unit).unwrap()
     );
@@ -340,7 +346,9 @@ fn non_default_nexus_home_refuses_service_install_and_uninstall_for_default_unit
 #[test]
 fn default_nexus_home_helper_normalizes_default_variants_and_rejects_isolated_homes() {
     let default_home = nexus::daemon::lifecycle::default_nexus_home();
-    assert!(nexus::daemon::lifecycle::is_default_nexus_home(&default_home));
+    assert!(nexus::daemon::lifecycle::is_default_nexus_home(
+        &default_home
+    ));
     assert!(nexus::daemon::lifecycle::is_default_nexus_home(
         &default_home.join(".")
     ));

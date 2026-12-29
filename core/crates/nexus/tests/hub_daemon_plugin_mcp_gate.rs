@@ -495,7 +495,10 @@ async fn real_hub_to_daemon_plugin_mcp_list_and_call_gate() {
     )
     .await;
     assert_eq!(st, 200, "tools/call HTTP failed: {call_resp}");
-    assert!(call_resp["error"].is_null(), "tools/call RPC error: {call_resp}");
+    assert!(
+        call_resp["error"].is_null(),
+        "tools/call RPC error: {call_resp}"
+    );
     assert_ne!(
         call_resp["result"]["isError"],
         json!(true),

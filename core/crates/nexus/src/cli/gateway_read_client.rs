@@ -103,8 +103,7 @@ pub(crate) struct GatewayHttpError {
 
 impl GatewayHttpError {
     pub(crate) fn is_connection_error(&self) -> bool {
-        self.status.is_none()
-            && self.code.as_deref() != Some("local_operator_token_timeout")
+        self.status.is_none() && self.code.as_deref() != Some("local_operator_token_timeout")
     }
 
     pub(crate) fn into_contract_error(self) -> ContractError {
@@ -217,7 +216,14 @@ impl GatewayReadClient {
     ) -> Result<SearchResponse, ContractError> {
         let headers = self.local_auth_headers(auth).await?;
         let hits: Vec<GatewaySearchHit> = self
-            .request_json_with_headers(Method::GET, "/api/v1/search", &search_query(request), None, &headers, true)
+            .request_json_with_headers(
+                Method::GET,
+                "/api/v1/search",
+                &search_query(request),
+                None,
+                &headers,
+                true,
+            )
             .await?;
         Ok(search_response(hits))
     }
@@ -241,7 +247,14 @@ impl GatewayReadClient {
     ) -> Result<HistoryResponse, ContractError> {
         let headers = self.local_auth_headers(auth).await?;
         let entries: Vec<GatewayHistoryEntry> = self
-            .request_json_with_headers(Method::GET, "/api/v1/history", &history_query(request), None, &headers, true)
+            .request_json_with_headers(
+                Method::GET,
+                "/api/v1/history",
+                &history_query(request),
+                None,
+                &headers,
+                true,
+            )
             .await?;
         Ok(history_response(entries))
     }
@@ -281,7 +294,11 @@ impl GatewayReadClient {
     }
 
     /// One message as the authenticated caller (see [`Self::search_as`]).
-    pub(crate) async fn message_as(&self, auth: &GatewayLocalAuth, id: &str) -> Result<Message, ContractError> {
+    pub(crate) async fn message_as(
+        &self,
+        auth: &GatewayLocalAuth,
+        id: &str,
+    ) -> Result<Message, ContractError> {
         let headers = self.local_auth_headers(auth).await?;
         self.request_json_with_headers(
             Method::GET,
@@ -394,7 +411,8 @@ impl GatewayReadClient {
                 if headers.is_empty() {
                     return Err(ContractError {
                         code: codes::UNAUTHORIZED,
-                        message: "bus requires a verified local operator or registered agent".into(),
+                        message: "bus requires a verified local operator or registered agent"
+                            .into(),
                     });
                 }
                 headers
@@ -428,7 +446,11 @@ impl GatewayReadClient {
         };
         let suppress_bearer = !headers.is_empty();
         let mut query = vec![("name", name.to_string())];
-        push_opt(&mut query, "kind", kind.map(|kind| kind.token().to_string()));
+        push_opt(
+            &mut query,
+            "kind",
+            kind.map(|kind| kind.token().to_string()),
+        );
         self.request_json_with_headers(
             Method::GET,
             "/api/v1/identities/resolve",
@@ -663,7 +685,10 @@ impl GatewayReadClient {
             if err.code == codes::UNAUTHORIZED || err.code == codes::FORBIDDEN {
                 return Ok(None);
             }
-            return Err(format!("daemon refused local operator token lookup: {}", err.message));
+            return Err(format!(
+                "daemon refused local operator token lookup: {}",
+                err.message
+            ));
         }
         Ok(response
             .result
@@ -713,10 +738,13 @@ impl GatewayReadClient {
     }
 
     fn require_local_bus_token(&self) -> Result<&str, ContractError> {
-        self.local_bus_token.as_deref().ok_or_else(|| ContractError {
-            code: codes::UNAUTHORIZED,
-            message: "Gateway discovery is missing localBusToken; refusing local IPC auth".into(),
-        })
+        self.local_bus_token
+            .as_deref()
+            .ok_or_else(|| ContractError {
+                code: codes::UNAUTHORIZED,
+                message: "Gateway discovery is missing localBusToken; refusing local IPC auth"
+                    .into(),
+            })
     }
 
     async fn local_auth_headers(
@@ -956,10 +984,18 @@ fn search_query(request: SearchRequest) -> Vec<(&'static str, String)> {
             .to_string(),
         ),
     ];
-    push_opt(&mut query, "limit", request.limit.map(|value| value.to_string()));
+    push_opt(
+        &mut query,
+        "limit",
+        request.limit.map(|value| value.to_string()),
+    );
     push_opt(&mut query, "thread", request.thread);
     push_opt(&mut query, "with", request.with);
-    push_opt(&mut query, "since", request.since.map(|value| value.to_string()));
+    push_opt(
+        &mut query,
+        "since",
+        request.since.map(|value| value.to_string()),
+    );
     query
 }
 
@@ -983,8 +1019,16 @@ fn history_query(request: HistoryRequest) -> Vec<(&'static str, String)> {
     push_opt(&mut query, "thread", request.thread);
     push_opt(&mut query, "with", request.with);
     push_opt(&mut query, "topic", request.topic);
-    push_opt(&mut query, "limit", request.limit.map(|value| value.to_string()));
-    push_opt(&mut query, "before", request.before.map(|value| value.to_string()));
+    push_opt(
+        &mut query,
+        "limit",
+        request.limit.map(|value| value.to_string()),
+    );
+    push_opt(
+        &mut query,
+        "before",
+        request.before.map(|value| value.to_string()),
+    );
     query
 }
 
@@ -1089,9 +1133,7 @@ mod tests {
         state.wait_for_runtime_identity_ready().await.unwrap();
 
         let home = tempfile::tempdir().unwrap();
-        let probe = Arc::new(CleanTerminalProbe {
-            uid: test_euid(),
-        });
+        let probe = Arc::new(CleanTerminalProbe { uid: test_euid() });
         let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
             state,
             "boot-gw-client-unit".into(),
@@ -1128,9 +1170,7 @@ mod tests {
 
         let home_path = home.path().to_path_buf();
         let probe_for_client: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
-            Arc::new(CleanTerminalProbe {
-                uid: test_euid(),
-            });
+            Arc::new(CleanTerminalProbe { uid: test_euid() });
         let resolved_token = tokio::task::spawn_blocking(move || {
             with_test_env_vars(
                 &[
@@ -1169,7 +1209,10 @@ mod tests {
                             .await
                             .unwrap();
                         let _ = client.delete_link_json("/api/v1/links").await.unwrap();
-                        let _ = client.get_local_admin_json("/api/v1/devices").await.unwrap();
+                        let _ = client
+                            .get_local_admin_json("/api/v1/devices")
+                            .await
+                            .unwrap();
                         let _ = client
                             .post_local_admin_json("/api/v1/devices", &json!({}))
                             .await
@@ -1233,9 +1276,7 @@ mod tests {
         state.wait_for_runtime_identity_ready().await.unwrap();
 
         let home = tempfile::tempdir().unwrap();
-        let probe = Arc::new(CleanTerminalProbe {
-            uid: test_euid(),
-        });
+        let probe = Arc::new(CleanTerminalProbe { uid: test_euid() });
         let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
             state,
             "boot-gw-post-unit".into(),
@@ -1300,9 +1341,7 @@ mod tests {
         let home_for_op = home.path().to_path_buf();
         let req_for_op = req.clone();
         let probe_for_op: Arc<dyn crate::operator_provenance::ProcessProvenanceProbe> =
-            Arc::new(CleanTerminalProbe {
-                uid: test_euid(),
-            });
+            Arc::new(CleanTerminalProbe { uid: test_euid() });
         let op_tok = tokio::task::spawn_blocking(move || {
             with_test_env_vars(
                 &[
@@ -1370,7 +1409,10 @@ mod tests {
         let entries = recorded.entries.lock().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].1.as_deref(), Some(op_tok.as_str()));
-        assert!(entries[0].2.is_none(), "must not send local-ipc with operator token");
+        assert!(
+            entries[0].2.is_none(),
+            "must not send local-ipc with operator token"
+        );
         assert!(entries[1].1.is_none());
         assert_eq!(entries[1].2.as_deref(), Some("bus-tok-unit"));
 

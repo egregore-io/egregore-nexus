@@ -10,7 +10,10 @@ fn dim_cells_separated_from_full_text_without_dual_parser() {
     let non_dim = screen.non_dim_text();
 
     assert!(full.contains("────────────────────"), "full={full:?}");
-    assert!(non_dim.contains("────────────────────"), "dimmed horizontal rule must remain in non_dim: {non_dim:?}");
+    assert!(
+        non_dim.contains("────────────────────"),
+        "dimmed horizontal rule must remain in non_dim: {non_dim:?}"
+    );
     assert!(full.contains("> Type a message..."), "full={full:?}");
     assert!(full.contains("normal line"), "full={full:?}");
     assert!(

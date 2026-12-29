@@ -353,9 +353,8 @@ impl Config {
         {
             cfg.gateway_projection.delivery_mode = mode;
         }
-        if let Some(settings) =
-            crate::agent_memory::read_agent_memory_settings(&nexus_home)
-                .map_err(figment::Error::from)?
+        if let Some(settings) = crate::agent_memory::read_agent_memory_settings(&nexus_home)
+            .map_err(figment::Error::from)?
         {
             cfg.agent_memory = settings;
         }
@@ -529,7 +528,10 @@ mod user_home_tests {
     #[test]
     fn resolves_home_first_then_userprofile_and_skips_empty() {
         assert_eq!(
-            resolve_user_home_from_values(Some(OsStr::new("/home/alice")), Some(OsStr::new(r"C:\Users\alice"))),
+            resolve_user_home_from_values(
+                Some(OsStr::new("/home/alice")),
+                Some(OsStr::new(r"C:\Users\alice"))
+            ),
             Some(PathBuf::from("/home/alice"))
         );
         assert_eq!(
@@ -537,7 +539,10 @@ mod user_home_tests {
             Some(PathBuf::from(r"C:\Users\alice"))
         );
         assert_eq!(
-            resolve_user_home_from_values(Some(OsStr::new("")), Some(OsStr::new(r"C:\Users\alice"))),
+            resolve_user_home_from_values(
+                Some(OsStr::new("")),
+                Some(OsStr::new(r"C:\Users\alice"))
+            ),
             Some(PathBuf::from(r"C:\Users\alice"))
         );
         assert_eq!(resolve_user_home_from_values(None, None), None);

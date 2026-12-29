@@ -178,15 +178,17 @@ pub(crate) async fn run_with(
 fn validate_relay_url(raw: &str) -> Result<(String, String), LocalAdminCliError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(LocalAdminCliError::Usage("relay URL cannot be empty".into()));
+        return Err(LocalAdminCliError::Usage(
+            "relay URL cannot be empty".into(),
+        ));
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err(LocalAdminCliError::Usage(
             "relay URL must not contain whitespace or control characters".into(),
         ));
     }
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| LocalAdminCliError::Usage("invalid relay URL".into()))?;
+    let parsed =
+        Url::parse(trimmed).map_err(|_| LocalAdminCliError::Usage("invalid relay URL".into()))?;
     match parsed.scheme() {
         "http" | "https" | "ws" | "wss" => {}
         _ => {
@@ -222,10 +224,7 @@ fn relay_traffic_notice(display_host: &str) -> String {
 }
 
 fn format_remote_access_state(res: &Value, banner: Option<&str>) -> String {
-    let enabled = res
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let enabled = res.get("enabled").and_then(Value::as_bool).unwrap_or(false);
     let carrier = str_or(Some(res), "carrierMode", "none");
     let public_url = res
         .get("publicUrl")
@@ -250,7 +249,10 @@ fn format_remote_access_state(res: &Value, banner: Option<&str>) -> String {
         lines.push(msg.to_string());
     }
     lines.extend([
-        format!("Remote access:     {}", if enabled { "enabled" } else { "disabled" }),
+        format!(
+            "Remote access:     {}",
+            if enabled { "enabled" } else { "disabled" }
+        ),
         format!("Carrier mode:      {carrier}"),
         format!("Public URL:        {public_url}"),
         format!("Relay URL:         {relay_url}"),
@@ -301,83 +303,88 @@ mod tests {
             ..Default::default()
         }));
 
-        let app = Router::new()
-            .route(
-                "/api/v1/admin/settings/remote-access",
-                get(
-                    |State(st): State<Arc<Mutex<MockRemoteAccessState>>>, headers: HeaderMap| async move {
-                        let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
-                        let mut guard = st.lock().unwrap();
-                        guard.requests.push((
-                            "GET".into(),
-                            "/api/v1/admin/settings/remote-access".into(),
-                            None,
-                            has_ipc,
-                        ));
-                        Json(json!({
-                            "enabled": guard.enabled,
-                            "carrierMode": guard.carrier_mode,
-                            "publicUrl": guard.public_url,
-                            "relayUrl": guard.relay_url,
-                            "defaultRelayUrl": guard.default_relay_url,
-                            "policyRevision": guard.policy_revision,
-                            "updatedAt": 1765110511000i64,
-                            "nodeId": "node_aaaaaaaa",
-                            "keyEpoch": 1,
-                            "signingFingerprint": "abcdef01"
-                        }))
-                    },
-                )
-                .put(
-                    |State(st): State<Arc<Mutex<MockRemoteAccessState>>>,
-                     headers: HeaderMap,
-                     Json(body): Json<Value>| async move {
-                        let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
-                        let mut guard = st.lock().unwrap();
-                        guard.requests.push((
-                            "PUT".into(),
-                            "/api/v1/admin/settings/remote-access".into(),
-                            Some(body.clone()),
-                            has_ipc,
-                        ));
-                        if let Some((status, code, msg)) = guard.next_error.take() {
-                            return (
-                                status,
-                                Json(json!({ "error": { "code": code, "message": msg } })),
-                            );
-                        }
-                        let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-                        if !enabled {
-                            guard.policy_revision += 1;
-                        }
-                        guard.enabled = enabled;
-                        if let Some(m) = body.get("carrierMode").and_then(Value::as_str) {
-                            guard.carrier_mode = m.to_string();
-                        }
-                        if let Some(u) = body.get("publicUrl").and_then(Value::as_str) {
-                            guard.public_url = Some(u.to_string());
-                        }
-                        if let Some(u) = body.get("relayUrl").and_then(Value::as_str) {
-                            guard.relay_url = Some(u.to_string());
-                        }
-                        (
-                            StatusCode::OK,
+        let app =
+            Router::new()
+                .route(
+                    "/api/v1/admin/settings/remote-access",
+                    get(
+                        |State(st): State<Arc<Mutex<MockRemoteAccessState>>>,
+                         headers: HeaderMap| async move {
+                            let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
+                            let mut guard = st.lock().unwrap();
+                            guard.requests.push((
+                                "GET".into(),
+                                "/api/v1/admin/settings/remote-access".into(),
+                                None,
+                                has_ipc,
+                            ));
                             Json(json!({
                                 "enabled": guard.enabled,
                                 "carrierMode": guard.carrier_mode,
                                 "publicUrl": guard.public_url,
                                 "relayUrl": guard.relay_url,
+                                "defaultRelayUrl": guard.default_relay_url,
                                 "policyRevision": guard.policy_revision,
-                                "updatedAt": 1765110600000i64,
+                                "updatedAt": 1765110511000i64,
                                 "nodeId": "node_aaaaaaaa",
                                 "keyEpoch": 1,
                                 "signingFingerprint": "abcdef01"
-                            })),
-                        )
-                    },
-                ),
-            )
-            .with_state(state.clone());
+                            }))
+                        },
+                    )
+                    .put(
+                        |State(st): State<Arc<Mutex<MockRemoteAccessState>>>,
+                         headers: HeaderMap,
+                         Json(body): Json<Value>| async move {
+                            let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
+                            let mut guard = st.lock().unwrap();
+                            guard.requests.push((
+                                "PUT".into(),
+                                "/api/v1/admin/settings/remote-access".into(),
+                                Some(body.clone()),
+                                has_ipc,
+                            ));
+                            if let Some((status, code, msg)) = guard.next_error.take() {
+                                return (
+                                    status,
+                                    Json(json!({ "error": { "code": code, "message": msg } })),
+                                );
+                            }
+                            let enabled = body
+                                .get("enabled")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if !enabled {
+                                guard.policy_revision += 1;
+                            }
+                            guard.enabled = enabled;
+                            if let Some(m) = body.get("carrierMode").and_then(Value::as_str) {
+                                guard.carrier_mode = m.to_string();
+                            }
+                            if let Some(u) = body.get("publicUrl").and_then(Value::as_str) {
+                                guard.public_url = Some(u.to_string());
+                            }
+                            if let Some(u) = body.get("relayUrl").and_then(Value::as_str) {
+                                guard.relay_url = Some(u.to_string());
+                            }
+                            (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "enabled": guard.enabled,
+                                    "carrierMode": guard.carrier_mode,
+                                    "publicUrl": guard.public_url,
+                                    "relayUrl": guard.relay_url,
+                                    "policyRevision": guard.policy_revision,
+                                    "updatedAt": 1765110600000i64,
+                                    "nodeId": "node_aaaaaaaa",
+                                    "keyEpoch": 1,
+                                    "signingFingerprint": "abcdef01"
+                                })),
+                            )
+                        },
+                    ),
+                )
+                .with_state(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -459,7 +466,9 @@ mod tests {
         assert!(enable_human.contains("enabled"));
         assert!(enable_human.contains("proxy"));
 
-        let (_, disable_human) = run_with(dir.path(), RemoteAccessCmd::Disable).await.unwrap();
+        let (_, disable_human) = run_with(dir.path(), RemoteAccessCmd::Disable)
+            .await
+            .unwrap();
         assert!(disable_human.contains("node-to-node peer links stay up"));
         assert!(disable_human.contains("Policy revision:   2"));
 
@@ -469,7 +478,9 @@ mod tests {
             "forbidden",
             "remote access settings require a local human admin or local operator",
         ));
-        let err = run_with(dir.path(), RemoteAccessCmd::Disable).await.unwrap_err();
+        let err = run_with(dir.path(), RemoteAccessCmd::Disable)
+            .await
+            .unwrap_err();
         assert!(err.format_message().contains("403"));
         assert!(err.format_message().contains("local human admin"));
 
@@ -501,7 +512,9 @@ mod tests {
             "relay.example.test:443"
         );
         assert_eq!(
-            validate_relay_url("https://relay.example.test:443").unwrap().1,
+            validate_relay_url("https://relay.example.test:443")
+                .unwrap()
+                .1,
             "relay.example.test:443"
         );
         assert_eq!(

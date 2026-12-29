@@ -267,7 +267,10 @@ async fn antigravity_split_identity_capsule_migrates_and_manual_reverse_restores
         .await,
         // The reopen also hashes the legacy plaintext client key in place (T-1234); every other
         // column keeps its value.
-        format!(r#"["native-antigravity","{}",85]"#, nexus_store::client_key::hash("fixture-key"))
+        format!(
+            r#"["native-antigravity","{}",85]"#,
+            nexus_store::client_key::hash("fixture-key")
+        )
     );
     assert_eq!(agy_non_token_witness(store).await, witness);
     // Exact manual reverse statements documented for an operator's split identity file.
@@ -537,7 +540,11 @@ async fn initial_baseline_upgrades_to_message_hook_schema_without_losing_rows() 
         )
         .await
         .unwrap();
-    store.conn.execute_batch(INITIAL_PUBLIC_SCHEMA).await.unwrap();
+    store
+        .conn
+        .execute_batch(INITIAL_PUBLIC_SCHEMA)
+        .await
+        .unwrap();
     store
         .conn
         .execute_batch(
@@ -736,7 +743,14 @@ async fn command_intents_queue_indexes_apply_idempotently_to_existing_stores() {
     let daemon = nexus_store::DaemonStore::open(id_path.to_str().unwrap())
         .await
         .unwrap();
-    assert!(object_exists(daemon.identity(), "index", "idx_command_intents_kind_created").await);
+    assert!(
+        object_exists(
+            daemon.identity(),
+            "index",
+            "idx_command_intents_kind_created"
+        )
+        .await
+    );
     assert!(
         object_exists(
             daemon.identity(),
@@ -760,7 +774,14 @@ async fn command_intents_queue_indexes_apply_idempotently_to_existing_stores() {
     let reopened = nexus_store::DaemonStore::open(id_path.to_str().unwrap())
         .await
         .unwrap();
-    assert!(object_exists(reopened.identity(), "index", "idx_command_intents_kind_created").await);
+    assert!(
+        object_exists(
+            reopened.identity(),
+            "index",
+            "idx_command_intents_kind_created"
+        )
+        .await
+    );
     assert!(
         object_exists(
             reopened.identity(),

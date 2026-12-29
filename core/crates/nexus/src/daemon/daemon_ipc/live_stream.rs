@@ -125,14 +125,14 @@ where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let subscriber = plugin.as_deref().unwrap_or("person").to_string();
-    let (requested_events, filter) = match allowed(state, caller.as_ref(), plugin.as_deref(), params)
-    {
-        Ok(ok) => ok,
-        Err((code, reason)) => {
-            log(&subscriber, "refused", "");
-            return write_json_frame(&mut stream, &failure(request_id, code, reason)).await;
-        }
-    };
+    let (requested_events, filter) =
+        match allowed(state, caller.as_ref(), plugin.as_deref(), params) {
+            Ok(ok) => ok,
+            Err((code, reason)) => {
+                log(&subscriber, "refused", "");
+                return write_json_frame(&mut stream, &failure(request_id, code, reason)).await;
+            }
+        };
 
     if requested_events
         .iter()

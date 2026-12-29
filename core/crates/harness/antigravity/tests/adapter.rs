@@ -761,7 +761,10 @@ async fn real_agy_acp_mid_session_model_switch_updates_acp_state_and_configured_
         .instantiate_observed(ctx, sink.clone())
         .expect("observed instantiation");
 
-    adapter.open_session().await.expect("open real agy acp session");
+    adapter
+        .open_session()
+        .await
+        .expect("open real agy acp session");
     let session_id = adapter
         .acp_session_id()
         .await
@@ -1187,8 +1190,7 @@ for raw in sys.stdin:
         initial_session_mode: Some("plan".into()),
         ..Default::default()
     };
-    let adapter_plan =
-        AntigravityAdapter::with_command_and_context(mk_cmd(&log_plan), ctx_plan);
+    let adapter_plan = AntigravityAdapter::with_command_and_context(mk_cmd(&log_plan), ctx_plan);
     adapter_plan.resume(AGY_1_5_14_SESSION_ID).await.unwrap();
     let plan_frames: Vec<Value> = std::fs::read_to_string(&log_plan)
         .unwrap_or_default()
@@ -1213,7 +1215,12 @@ fn text_chunks(events: Vec<nexus_agent::StreamEvent>) -> Vec<String> {
     events
         .into_iter()
         .filter(|e| e.kind == AgentUpdateKind::Text)
-        .filter_map(|e| e.data.get("text").and_then(|v| v.as_str()).map(str::to_owned))
+        .filter_map(|e| {
+            e.data
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -1240,7 +1247,10 @@ async fn agy_compact_fails_closed_when_the_session_does_not_advertise_compact() 
     let adapter = AntigravityAdapter::with_command(fake_command(vec![]));
     adapter.open_session().await.expect("open_session");
 
-    assert!(adapter.compact().await.is_err(), "unadvertised compact must fail closed");
+    assert!(
+        adapter.compact().await.is_err(),
+        "unadvertised compact must fail closed"
+    );
 
     let chunks = text_chunks(adapter.stream_updates().await.expect("stream_updates"));
     assert!(chunks.iter().all(|c| !c.contains("/compact")), "{chunks:?}");

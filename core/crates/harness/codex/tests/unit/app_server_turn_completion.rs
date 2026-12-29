@@ -812,9 +812,12 @@ async fn take_rollout_user_message_row_enforces_ids_and_duplicate_turn_safety() 
         "payload": {"type": "user_message", "message": "same-prompt"}
     })
     .to_string();
-    let idle_row =
-        rollout_user_message_row(idle_line.as_bytes(), before_offset + 64, Some(file_id.clone()))
-            .unwrap();
+    let idle_row = rollout_user_message_row(
+        idle_line.as_bytes(),
+        before_offset + 64,
+        Some(file_id.clone()),
+    )
+    .unwrap();
     assert_eq!(
         tracker.take_rollout_user_message_row(thread_id, &idle_row),
         vec![(
@@ -1033,7 +1036,13 @@ async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitt
         text_neg.clone(),
         kind_neg.clone(),
     );
-    let wrong_turn_row = make_item_row("t-other", "um-neg-wrong", &text_neg, before_offset + 64, 50_000);
+    let wrong_turn_row = make_item_row(
+        "t-other",
+        "um-neg-wrong",
+        &text_neg,
+        before_offset + 64,
+        50_000,
+    );
     assert!(
         tracker
             .take_rollout_user_message_row(thread_id, &wrong_turn_row)
@@ -1064,7 +1073,8 @@ async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitt
     );
 
     // Real `t1` row arrives after binding -> confirms `t1` and still emits queued `accepted_event`.
-    let right_turn_row = make_item_row("t1", "um-neg-right", &text_neg, before_offset + 128, 60_000);
+    let right_turn_row =
+        make_item_row("t1", "um-neg-right", &text_neg, before_offset + 128, 60_000);
     assert_eq!(
         tracker.take_rollout_user_message_row(thread_id, &right_turn_row),
         vec![(Some("t1".into()), kind_neg.clone(), text_neg.clone())]
@@ -1104,10 +1114,20 @@ async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitt
         text_pos.clone(),
         kind_pos.clone(),
     );
-    let pre_wrong = make_item_row("t-stale", "um-pos-stale", &text_pos, before_offset + 192, 70_000);
+    let pre_wrong = make_item_row(
+        "t-stale",
+        "um-pos-stale",
+        &text_pos,
+        before_offset + 192,
+        70_000,
+    );
     let pre_match = make_item_row("t2", "um-pos-match", &text_pos, before_offset + 256, 80_000);
-    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_wrong).is_empty());
-    assert!(tracker.take_rollout_user_message_row(thread_id, &pre_match).is_empty());
+    assert!(tracker
+        .take_rollout_user_message_row(thread_id, &pre_wrong)
+        .is_empty());
+    assert!(tracker
+        .take_rollout_user_message_row(thread_id, &pre_match)
+        .is_empty());
     assert!(sink_pos.0.lock().await.is_empty());
     assert!(
         tracker
@@ -1136,11 +1156,27 @@ async fn pre_response_explicit_turn_rollout_reconciles_before_crediting_or_emitt
     tracker_dup.set_rollout_source(thread_id, None, Some(rollout_path.clone()));
     let d1 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
     let d2 = tracker_dup.queue_accepted_user_input_echo(thread_id, dup_text.clone());
-    let d_row = make_item_row("t-dup", "um-dup-row", &dup_text, before_offset + 384, 95_000);
-    assert!(tracker_dup.take_rollout_user_message_row(thread_id, &d_row).is_empty());
-    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d1, "t-dup").await);
+    let d_row = make_item_row(
+        "t-dup",
+        "um-dup-row",
+        &dup_text,
+        before_offset + 384,
+        95_000,
+    );
+    assert!(tracker_dup
+        .take_rollout_user_message_row(thread_id, &d_row)
+        .is_empty());
+    assert!(
+        tracker_dup
+            .bind_accepted_user_input_echo_for_queued(&d1, "t-dup")
+            .await
+    );
     // After d1 binds and fences `um-dup-row`, d2 bound to `t-dup` stays unconfirmed (`has_pending_rollout_receipt` remains true).
-    assert!(tracker_dup.bind_accepted_user_input_echo_for_queued(&d2, "t-dup").await);
+    assert!(
+        tracker_dup
+            .bind_accepted_user_input_echo_for_queued(&d2, "t-dup")
+            .await
+    );
     assert!(
         tracker_dup.has_pending_rollout_receipt(thread_id),
         "second unbound prompt must not reuse a row already fenced by the first reconciled prompt"
@@ -1222,7 +1258,10 @@ fn error_turn_status_change_and_cold_reload_notifications_clear_active_turn_id()
     let owner = CodexTurnTracker::default().new_owner(Some("thread".into()));
     assert!(owner.publish_owner("thread"));
     owner.ingest_native(&note("thread", "turn-cyber", "turn/started"));
-    assert_eq!(owner.active_turn_id("thread").as_deref(), Some("turn-cyber"));
+    assert_eq!(
+        owner.active_turn_id("thread").as_deref(),
+        Some("turn-cyber")
+    );
     owner.ingest_native(&Notification {
         id: None,
         method: "thread/status/changed".into(),
@@ -1283,7 +1322,10 @@ fn error_turn_status_change_and_cold_reload_notifications_clear_active_turn_id()
     {
         let turn_id = format!("turn-reload-{idx}");
         owner.ingest_native(&note("thread", &turn_id, "turn/started"));
-        assert_eq!(owner.active_turn_id("thread").as_deref(), Some(turn_id.as_str()));
+        assert_eq!(
+            owner.active_turn_id("thread").as_deref(),
+            Some(turn_id.as_str())
+        );
         owner.ingest_native(&notif);
         assert_eq!(
             owner.active_turn_id("thread"),

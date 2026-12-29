@@ -43,8 +43,8 @@ use nexus_contracts::{
     NotifyTarget, PushRequest, ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse,
     RenameThreadRequest, Request, Response, RouteForwardRequest, RpcError, SearchRequest,
     SendRequest, SlashCommandActionRequest, SourceRef, SourceRegisterRequest, SpawnRequest,
-    StatusRequest, SteerRequest, SubscribeRequest, ThreadMembersRequest, Tier,
-    UnsubscribeRequest, WsEvent,
+    StatusRequest, SteerRequest, SubscribeRequest, ThreadMembersRequest, Tier, UnsubscribeRequest,
+    WsEvent,
 };
 use nexus_store::repos::{
     caller_subscription_id, subscription_now, Agents, DeadLetterFilter, DeadLetterMutation,
@@ -98,9 +98,7 @@ struct OwnerProfileUpdateParams {
     share_email_with_peers: Option<bool>,
 }
 
-async fn read_shared_owner_email(
-    store: &nexus_store::Store,
-) -> Result<Option<String>, NexusError> {
+async fn read_shared_owner_email(store: &nexus_store::Store) -> Result<Option<String>, NexusError> {
     let Some(owner) = Agents::new(store).find_human_owner().await? else {
         return Ok(None);
     };
@@ -139,9 +137,11 @@ where
         Some(None) => None,
         Some(Some(raw)) => nexus_store::repos::normalize_owner_email(Some(&raw))?,
     };
-    let next_share = req
-        .share_email_with_peers
-        .unwrap_or_else(|| existing.as_ref().is_some_and(|row| row.share_email_with_peers));
+    let next_share = req.share_email_with_peers.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .is_some_and(|row| row.share_email_with_peers)
+    });
     let mut active_name = owner.name.clone().unwrap_or_default();
     let mut renamed = false;
     if let Some(target_name) = next_name {
@@ -214,7 +214,10 @@ fn outcome_status_for_error(code: i32) -> ActionOutcomeStatus {
 
 fn attach_action_outcome(mut value: Value, outcome: ActionOutcome) -> Value {
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("actionId".to_string(), Value::String(outcome.action_id.clone()));
+        obj.insert(
+            "actionId".to_string(),
+            Value::String(outcome.action_id.clone()),
+        );
         obj.insert(
             "actionOutcome".to_string(),
             serde_json::to_value(outcome).unwrap_or(Value::Null),
@@ -1085,8 +1088,7 @@ pub(crate) async fn route_send_request(
         }
         _ => None,
     };
-    let need_dm_inbox_handoff =
-        dm_target.is_some() && state.plugin_runtime.has_identities_inbox();
+    let need_dm_inbox_handoff = dm_target.is_some() && state.plugin_runtime.has_identities_inbox();
     let is_quiet_delivery = r
         .metadata
         .as_ref()
@@ -1142,7 +1144,12 @@ pub(crate) async fn route_send_request(
                     Some(aid.0.clone())
                 } else if let Some(ref target_name) = name {
                     let sessions = Sessions::new(&state.store);
-                    match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                    match sessions
+                        .find_by_name(&c.project, target_name)
+                        .await
+                        .ok()
+                        .flatten()
+                    {
                         Some(row) => row.agent_id,
                         None => sessions
                             .find_by_name_any_project(target_name)
@@ -1189,7 +1196,12 @@ pub(crate) async fn route_send_request(
                     .flatten()
             } else if let Some(ref target_name) = name {
                 let sessions = Sessions::new(&state.store);
-                match sessions.find_by_name(&c.project, target_name).await.ok().flatten() {
+                match sessions
+                    .find_by_name(&c.project, target_name)
+                    .await
+                    .ok()
+                    .flatten()
+                {
                     Some(row) => Some(row),
                     None => sessions
                         .find_by_name_any_project(target_name)
@@ -1740,8 +1752,8 @@ async fn route_stop(
             }))
             .await;
     }
-    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
-        .with_session(request.session_id);
+    let outcome =
+        ActionOutcome::done(action_id, NonMessageActionCode::Stop).with_session(request.session_id);
     Ok(attach_action_outcome(
         serde_json::to_value(response).unwrap(),
         outcome,
@@ -2715,8 +2727,8 @@ async fn route_interrupt(
     }
     diagnostic.record("stop.adapter_acknowledged");
     observation_watch.retain();
-    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Stop)
-        .with_session(session.clone());
+    let outcome =
+        ActionOutcome::done(action_id, NonMessageActionCode::Stop).with_session(session.clone());
     Ok(attach_action_outcome(
         serde_json::to_value(InterruptResponse {
             interrupted: true,
@@ -2902,9 +2914,9 @@ async fn route_request_inner(
         }
         "owner.profile.sharedEmail" => {
             let c = require(caller)?;
-            let is_gateway_service_caller =
-                c.session.0 == crate::daemon::daemon_ipc::GATEWAY_SERVICE_SESSION_ID
-                    && c.access.as_deref() == Some("gateway");
+            let is_gateway_service_caller = c.session.0
+                == crate::daemon::daemon_ipc::GATEWAY_SERVICE_SESSION_ID
+                && c.access.as_deref() == Some("gateway");
             if !is_gateway_service_caller
                 && !state
                     .identity_admin
@@ -3040,7 +3052,9 @@ async fn route_request_inner(
             if is_thread_meta {
                 let selector = match meta_id_kind.as_deref() {
                     Some("id") => nexus_store::repos::metadata::ThreadSelector::Id(&meta_target),
-                    Some("name") => nexus_store::repos::metadata::ThreadSelector::Name(&meta_target),
+                    Some("name") => {
+                        nexus_store::repos::metadata::ThreadSelector::Name(&meta_target)
+                    }
                     _ => nexus_store::repos::metadata::ThreadSelector::IdOrName(&meta_target),
                 };
                 let resolved_tid = Metadata::new(&state.store)
@@ -3281,21 +3295,27 @@ async fn route_request_inner(
                 })?,
                 _ => Default::default(),
             };
-            if r.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
-                && r.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+            if r.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                && r.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
             {
                 return Err(invalid_params(
                     "session.idle.subscribe requires sessionId or name",
                 ));
             }
             let status = state
-                .session_idle_status(
-                    super::authoritative_idle::SessionIdleStatusRequest {
-                        session_id: r.session_id.clone(),
-                        name: r.name.clone(),
-                        settle_ms: r.settle_ms,
-                    },
-                )
+                .session_idle_status(super::authoritative_idle::SessionIdleStatusRequest {
+                    session_id: r.session_id.clone(),
+                    name: r.name.clone(),
+                    settle_ms: r.settle_ms,
+                })
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             state
@@ -3546,8 +3566,8 @@ async fn route_request_inner(
                     );
                     rpc_error_with_action_outcome(error, outcome)
                 })?;
-            let outcome = ActionOutcome::done(action_id, NonMessageActionCode::Model)
-                .with_session(session);
+            let outcome =
+                ActionOutcome::done(action_id, NonMessageActionCode::Model).with_session(session);
             Ok(attach_action_outcome(result, outcome))
         }
         "clear" => {
@@ -3678,9 +3698,10 @@ async fn route_request_inner(
                             );
                             rpc_error_with_action_outcome(rpc, outcome)
                         })?;
-                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
-                        .with_command_name(command_name)
-                        .with_session(session.clone());
+                    let outcome =
+                        ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                            .with_command_name(command_name)
+                            .with_session(session.clone());
                     Ok(attach_action_outcome(
                         json!({ "executed": true, "sessionId": session.0 }),
                         outcome,
@@ -3727,26 +3748,32 @@ async fn route_request_inner(
                             );
                             rpc_error_with_action_outcome(error, outcome)
                         })?;
-                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
-                        .with_command_name(command_name)
-                        .with_session(session);
+                    let outcome =
+                        ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                            .with_command_name(command_name)
+                            .with_session(session);
                     Ok(attach_action_outcome(result, outcome))
                 }
                 Ok(Some(PromptSlashAction::PromptVerbatim)) => {
-                    state.agent.prompt(&session, rendered).await.map_err(|error| {
-                        let rpc = contract_to_rpc(&error);
-                        let outcome = action_outcome_for_error(
-                            action_id.clone(),
-                            NonMessageActionCode::SlashCommand,
-                            Some(&command_name),
-                            Some(session.clone()),
-                            &rpc,
-                        );
-                        rpc_error_with_action_outcome(rpc, outcome)
-                    })?;
-                    let outcome = ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
-                        .with_command_name(command_name)
-                        .with_session(session.clone());
+                    state
+                        .agent
+                        .prompt(&session, rendered)
+                        .await
+                        .map_err(|error| {
+                            let rpc = contract_to_rpc(&error);
+                            let outcome = action_outcome_for_error(
+                                action_id.clone(),
+                                NonMessageActionCode::SlashCommand,
+                                Some(&command_name),
+                                Some(session.clone()),
+                                &rpc,
+                            );
+                            rpc_error_with_action_outcome(rpc, outcome)
+                        })?;
+                    let outcome =
+                        ActionOutcome::done(action_id, NonMessageActionCode::SlashCommand)
+                            .with_command_name(command_name)
+                            .with_session(session.clone());
                     Ok(attach_action_outcome(
                         json!({ "executed": true, "sessionId": session.0 }),
                         outcome,
@@ -3980,14 +4007,16 @@ async fn route_request_inner(
                 .delete_thread(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
-            Box::pin(super::messaging_views::publish_thread_lifecycle_event_with_id(
-                state,
-                "deleted",
-                &thread_name,
-                deleted_thread_id,
-                None,
-                None,
-            ))
+            Box::pin(
+                super::messaging_views::publish_thread_lifecycle_event_with_id(
+                    state,
+                    "deleted",
+                    &thread_name,
+                    deleted_thread_id,
+                    None,
+                    None,
+                ),
+            )
             .await;
             Ok(Value::Null)
         }
@@ -4216,8 +4245,7 @@ async fn route_request_inner(
             // over the caller's persistent inbox (merging any persisted inbox hits not already in
             // core search results). Zero overhead when `identities` is disabled.
             if !has_thread_filter && state.plugin_runtime.has_identities_inbox() {
-                let is_operator =
-                    c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                let is_operator = c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
                 let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
                 if let Ok(Some(rows)) = state
                     .plugin_runtime
@@ -4232,11 +4260,8 @@ async fn route_request_inner(
                     )
                     .await
                 {
-                    let mut seen: std::collections::HashSet<String> = out
-                        .hits
-                        .iter()
-                        .map(|h| h.message_id.0.clone())
-                        .collect();
+                    let mut seen: std::collections::HashSet<String> =
+                        out.hits.iter().map(|h| h.message_id.0.clone()).collect();
                     for row in rows {
                         let mid = row
                             .get("messageId")
@@ -4256,10 +4281,7 @@ async fn route_request_inner(
                                 continue;
                             }
                         }
-                        let when = row
-                            .get("createdAtMs")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
+                        let when = row.get("createdAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                         let body = row
                             .get("body")
                             .and_then(|v| v.as_str())
@@ -4320,8 +4342,7 @@ async fn route_request_inner(
                         })
                         .collect();
                     return Ok(
-                        serde_json::to_value(nexus_contracts::HistoryResponse { entries })
-                            .unwrap(),
+                        serde_json::to_value(nexus_contracts::HistoryResponse { entries }).unwrap(),
                     );
                 }
                 require_gateway_read(state, "history")?;
@@ -4339,8 +4360,7 @@ async fn route_request_inner(
             // over the caller's persistent inbox (merging persistent inbox messages so history
             // survives daemon restarts even after transport.db is pruned).
             if !has_thread_or_topic && state.plugin_runtime.has_identities_inbox() {
-                let is_operator =
-                    c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                let is_operator = c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
                 let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
                 if let Ok(Some(rows)) = state
                     .plugin_runtime
@@ -4371,10 +4391,7 @@ async fn route_request_inner(
                                 continue;
                             }
                         }
-                        let when = row
-                            .get("createdAtMs")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0);
+                        let when = row.get("createdAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
                         if let Some(before) = before_filter {
                             if when >= before {
                                 continue;
@@ -4422,17 +4439,16 @@ async fn route_request_inner(
                 .await
                 {
                     Ok(Some(m)) => {
-                        let provenance = serde_json::from_str::<nexus_contracts::Provenance>(
-                            &m.provenance_json,
-                        )
-                        .map_err(|_| {
-                            contract_to_rpc(
-                                &NexusError::Store(
-                                    "unrepresentable core thread message provenance".into(),
-                                )
-                                .to_contract_error(),
-                            )
-                        })?;
+                        let provenance =
+                            serde_json::from_str::<nexus_contracts::Provenance>(&m.provenance_json)
+                                .map_err(|_| {
+                                    contract_to_rpc(
+                                        &NexusError::Store(
+                                            "unrepresentable core thread message provenance".into(),
+                                        )
+                                        .to_contract_error(),
+                                    )
+                                })?;
                         if provenance.from.trim().is_empty() {
                             return Err(contract_to_rpc(
                                 &NexusError::Store(
@@ -4662,9 +4678,8 @@ async fn route_request_inner(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let target_account = account.unwrap_or(
-                nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY,
-            );
+            let target_account =
+                account.unwrap_or(nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY);
             let nexus_home = std::path::Path::new(state.nexus_home());
             let ctx = crate::daemon::account_launch::resolve_claude_catalog_probe_context(
                 &state.store,
@@ -4719,9 +4734,10 @@ async fn route_request_inner(
         "proxy.raw_stream.ingest" => {
             let caller = require(caller)?;
             let record: super::proxy_control::raw_stream::RawStreamRecord = parse(p)?;
-            let published = super::proxy_control::raw_stream::handle_ingest_rpc(state, caller, record)
-                .await
-                .map_err(|error| contract_to_rpc(&error))?;
+            let published =
+                super::proxy_control::raw_stream::handle_ingest_rpc(state, caller, record)
+                    .await
+                    .map_err(|error| contract_to_rpc(&error))?;
             Ok(serde_json::to_value(published).unwrap())
         }
         "proxy.raw_stream.read" => {
@@ -4792,9 +4808,10 @@ async fn route_request_inner(
         "proxy.exchange.stop" => {
             let caller = require(caller)?;
             let req: super::proxy_control::lifecycle::ProxyExchangeStopRequest = parse(p)?;
-            let resp = super::proxy_control::lifecycle::handle_exchange_stop_rpc(state, caller, req)
-                .await
-                .map_err(|error| contract_to_rpc(&error))?;
+            let resp =
+                super::proxy_control::lifecycle::handle_exchange_stop_rpc(state, caller, req)
+                    .await
+                    .map_err(|error| contract_to_rpc(&error))?;
             Ok(resp)
         }
         "mcp_hub.grant" => {
@@ -5367,7 +5384,10 @@ mod pre_write_settlement_tests {
         ws.attach_core_events(hub.clone());
         let mut ws_rx = ws.subscribe();
         let (live_sub, _) = hub.subscribe(CoreEventFilter {
-            events: ["live.piece"].into_iter().map(str::to_string).collect::<HashSet<_>>(),
+            events: ["live.piece"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<HashSet<_>>(),
             sessions: None,
             agents: None,
         });
@@ -5518,7 +5538,10 @@ mod pre_write_settlement_tests {
         }
         assert_eq!(settled_ends.len(), 1);
         assert_eq!(settled_ends[0]["clientMessageId"], "cm_pre_write_queued");
-        assert_ne!(settled_ends[0]["turnId"].as_str(), Some(active_turn_id.as_str()));
+        assert_ne!(
+            settled_ends[0]["turnId"].as_str(),
+            Some(active_turn_id.as_str())
+        );
 
         // Active foreground turn still completes cleanly afterward.
         ws.emit(WsEvent::AgentUpdate {
@@ -5545,9 +5568,10 @@ mod pre_write_settlement_tests {
             .await
             .unwrap();
 
-        let set_params: OwnerProfileUpdateParams =
-            serde_json::from_value(json!({ "email": "op@example.com", "shareEmailWithPeers": true }))
-                .unwrap();
+        let set_params: OwnerProfileUpdateParams = serde_json::from_value(
+            json!({ "email": "op@example.com", "shareEmailWithPeers": true }),
+        )
+        .unwrap();
         let after_set = apply_owner_profile_update(&store, set_params, 100, |n| Ok(n.to_string()))
             .await
             .unwrap();

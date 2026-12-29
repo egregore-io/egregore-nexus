@@ -32,10 +32,7 @@ pub(crate) fn validate_launch_model_and_effort(
     let model = match raw_model {
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > 256
-                || trimmed.chars().any(char::is_control)
-            {
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
                 return Err(model_refused_error(
                     "model must be a non-empty identifier without control characters",
                 ));
@@ -49,9 +46,7 @@ pub(crate) fn validate_launch_model_and_effort(
             let trimmed = raw.trim().to_ascii_lowercase();
             if trimmed.is_empty()
                 || trimmed.len() > 64
-                || trimmed
-                    .chars()
-                    .any(|c| c.is_control() || c.is_whitespace())
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 return Err(effort_unsupported_error(
                     "effort must be a non-empty identifier without whitespace or control characters",
@@ -229,9 +224,7 @@ pub(crate) fn resolve_agy_advertised_model_value(
         let matching_efforts: Vec<String> = advertised
             .iter()
             .filter_map(|v| {
-                if v.len() > prefix.len()
-                    && v[..prefix.len()].eq_ignore_ascii_case(&prefix)
-                {
+                if v.len() > prefix.len() && v[..prefix.len()].eq_ignore_ascii_case(&prefix) {
                     Some(v[prefix.len()..].to_string())
                 } else {
                     None
@@ -260,10 +253,7 @@ impl AppState {
         let Some(cfg) = launch_config else {
             return Ok(None);
         };
-        let agent_id = row
-            .agent_id
-            .as_deref()
-            .unwrap_or(row.session_id.0.as_str());
+        let agent_id = row.agent_id.as_deref().unwrap_or(row.session_id.0.as_str());
         let guard = crate::daemon::launch_config::apply_launch_config_before_spawn(
             std::path::Path::new(&self.nexus_home),
             &row.session_id,
@@ -579,18 +569,19 @@ impl AppState {
         };
         match kind.as_str() {
             "agy" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
-                    "agy",
-                    agent_id,
-                    &session.0,
-                    agent_proxy_enabled,
-                    || {
-                        crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
-                            self, agent_id, &session.0, &session.0,
-                        )
-                    },
-                )
-                .await?
+                let Some(route) =
+                    crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
+                        "agy",
+                        agent_id,
+                        &session.0,
+                        agent_proxy_enabled,
+                        || {
+                            crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                                self, agent_id, &session.0, &session.0,
+                            )
+                        },
+                    )
+                    .await?
                 else {
                     return Ok(false);
                 };
@@ -601,18 +592,19 @@ impl AppState {
                 Ok(true)
             }
             "claude" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
-                    "claude",
-                    agent_id,
-                    &session.0,
-                    agent_proxy_enabled,
-                    || {
-                        crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
-                            self, agent_id, &session.0, &session.0,
-                        )
-                    },
-                )
-                .await?
+                let Some(route) =
+                    crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
+                        "claude",
+                        agent_id,
+                        &session.0,
+                        agent_proxy_enabled,
+                        || {
+                            crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                                self, agent_id, &session.0, &session.0,
+                            )
+                        },
+                    )
+                    .await?
                 else {
                     return Ok(false);
                 };
@@ -623,18 +615,19 @@ impl AppState {
                 Ok(true)
             }
             "codex" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
-                    "codex",
-                    agent_id,
-                    &session.0,
-                    agent_proxy_enabled,
-                    || {
-                        crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
-                            self, agent_id, &session.0, &session.0,
-                        )
-                    },
-                )
-                .await?
+                let Some(route) =
+                    crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
+                        "codex",
+                        agent_id,
+                        &session.0,
+                        agent_proxy_enabled,
+                        || {
+                            crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                                self, agent_id, &session.0, &session.0,
+                            )
+                        },
+                    )
+                    .await?
                 else {
                     return Ok(false);
                 };
@@ -819,18 +812,19 @@ impl AppState {
                 Ok(true)
             }
             "hermes" => {
-                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
-                    "hermes",
-                    agent_id,
-                    &session.0,
-                    agent_proxy_enabled,
-                    || {
-                        crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
-                            self, agent_id, &session.0, &session.0,
-                        )
-                    },
-                )
-                .await?
+                let Some(route) =
+                    crate::daemon::proxy_control::policy::try_prepare_route_for_agent(
+                        "hermes",
+                        agent_id,
+                        &session.0,
+                        agent_proxy_enabled,
+                        || {
+                            crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                                self, agent_id, &session.0, &session.0,
+                            )
+                        },
+                    )
+                    .await?
                 else {
                     return Ok(false);
                 };
@@ -1078,10 +1072,9 @@ impl AppState {
                     let mut launch_cfg_guard = self
                         .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
                         .await?;
-                    let session = Box::pin(
-                        self.explicit_resume_row(row, effective_requested_key.as_deref()),
-                    )
-                    .await?;
+                    let session =
+                        Box::pin(self.explicit_resume_row(row, effective_requested_key.as_deref()))
+                            .await?;
                     if let Some(ref mut guard) = launch_cfg_guard {
                         guard.commit();
                     }
@@ -1098,10 +1091,8 @@ impl AppState {
             let mut launch_cfg_guard = self
                 .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
                 .await?;
-            let session = Box::pin(
-                self.explicit_resume_row(row, effective_requested_key.as_deref()),
-            )
-            .await?;
+            let session =
+                Box::pin(self.explicit_resume_row(row, effective_requested_key.as_deref())).await?;
             if let Some(ref mut guard) = launch_cfg_guard {
                 guard.commit();
             }
@@ -1397,7 +1388,8 @@ impl AppState {
             }
             Err(error) => {
                 if headless_proxy_attached {
-                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                    self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                        .await;
                 }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
@@ -1428,7 +1420,8 @@ impl AppState {
             // binding under presence before accepting native observations or delivering a prompt.
             if let Err(error) = observation.activate(self, agent).await {
                 if headless_proxy_attached {
-                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                    self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                        .await;
                 }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
@@ -1463,7 +1456,8 @@ impl AppState {
                         .await;
                 }
                 self.fail_initial_prompt_runtime(&registered).await;
-                self.purge_failed_fresh_launch_reservation(&registered).await;
+                self.purge_failed_fresh_launch_reservation(&registered)
+                    .await;
                 return Err(error);
             }
             model_started.elapsed().as_millis() as u64
@@ -1766,7 +1760,8 @@ impl AppState {
                         effective_harness_args.push("-c".into());
                         effective_harness_args.push(format!(
                             "model_reasoning_effort={}",
-                            serde_json::to_string(effort).unwrap_or_else(|_| format!("\"{effort}\""))
+                            serde_json::to_string(effort)
+                                .unwrap_or_else(|_| format!("\"{effort}\""))
                         ));
                     }
                 }

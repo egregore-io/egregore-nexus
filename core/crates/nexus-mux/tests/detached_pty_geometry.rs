@@ -38,7 +38,10 @@ async fn viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200x50() 
     let sock_path = std::path::PathBuf::from(&sock);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !sock_path.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "mux socket timed out");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "mux socket timed out"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -60,10 +63,9 @@ async fn viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200x50() 
     );
 
     // 2. Driver sending phone-sized 61x25 must be clamped to at least (MIN_DRIVER_COLS, MIN_DRIVER_ROWS).
-    let (driver, _, _, _drv_rx) =
-        MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Driver)
-            .await
-            .unwrap();
+    let (driver, _, _, _drv_rx) = MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Driver)
+        .await
+        .unwrap();
     driver.resize(61, 25).await.unwrap();
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
@@ -99,10 +101,9 @@ async fn viewers_never_shrink_pty_below_safe_floor_and_detach_restores_200x50() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let (daemon, _, _, _) =
-        MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Daemon)
-            .await
-            .unwrap();
+    let (daemon, _, _, _) = MuxClient::connect(&sock, "tok-t1298-geom", ClientRole::Daemon)
+        .await
+        .unwrap();
     let _ = daemon.kill().await;
     let _ = tokio::time::timeout(Duration::from_secs(3), host_handle).await;
 }

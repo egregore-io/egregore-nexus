@@ -283,9 +283,7 @@ fn verify_candidate_binary(
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(ExternalSubcommandError::UnsafePath {
                 path: candidate.to_path_buf(),
-                reason: format!(
-                    "SHA-256 digest mismatch (expected {expected}, got {actual})"
-                ),
+                reason: format!("SHA-256 digest mismatch (expected {expected}, got {actual})"),
             });
         }
     }
@@ -343,25 +341,23 @@ fn resolve_verified_binary_for_record(
     let install_dir = PathBuf::from(&rec.install_dir);
     let staged = install_dir.join(&bin_rel);
     let plugins_root = plugin_registry::plugins_root(nexus_home);
-    let canon_root = fs::canonicalize(&plugins_root).map_err(|err| {
-        ExternalSubcommandError::UnsafePath {
+    let canon_root =
+        fs::canonicalize(&plugins_root).map_err(|err| ExternalSubcommandError::UnsafePath {
             path: staged.clone(),
             reason: format!(
                 "cannot canonicalize plugins root '{}': {err}",
                 plugins_root.display()
             ),
-        }
-    })?;
-    let canon_install = fs::canonicalize(&install_dir).map_err(|err| {
-        ExternalSubcommandError::UnsafePath {
+        })?;
+    let canon_install =
+        fs::canonicalize(&install_dir).map_err(|err| ExternalSubcommandError::UnsafePath {
             path: staged.clone(),
             reason: format!(
                 "cannot canonicalize plugin '{}' installDir '{}': {err}",
                 rec.id,
                 install_dir.display()
             ),
-        }
-    })?;
+        })?;
     if !canon_install.starts_with(&canon_root) {
         return Err(ExternalSubcommandError::UnsafePath {
             path: staged,
@@ -382,12 +378,11 @@ fn resolve_verified_binary_for_record(
     match fs::symlink_metadata(&staged) {
         Ok(_) => {
             verify_candidate_binary(&staged, staged_parent, expected_digest)?;
-            let canon_staged = fs::canonicalize(&staged).map_err(|err| {
-                ExternalSubcommandError::UnsafePath {
+            let canon_staged =
+                fs::canonicalize(&staged).map_err(|err| ExternalSubcommandError::UnsafePath {
                     path: staged.clone(),
                     reason: format!("cannot canonicalize staged plugin binary: {err}"),
-                }
-            })?;
+                })?;
             if !canon_staged.starts_with(&canon_install) {
                 return Err(ExternalSubcommandError::UnsafePath {
                     path: staged,
@@ -594,8 +589,8 @@ pub fn authorize_plugin_command(
     let requires_strict_operator = required_tier == PluginCommandTier::Operator
         || required_perm.is_some_and(|p| p.starts_with("operator:"));
     let requires_admin_perm = required_perm.is_some_and(|p| p.starts_with("admin:"));
-    let requires_custom_perm = required_perm
-        .is_some_and(|p| !p.starts_with("operator:") && !p.starts_with("admin:"));
+    let requires_custom_perm =
+        required_perm.is_some_and(|p| !p.starts_with("operator:") && !p.starts_with("admin:"));
 
     let deny = |reason: String| ExternalSubcommandError::PermissionDenied {
         plugin_id: plugin_id.to_string(),
@@ -847,19 +842,19 @@ pub fn exec_resolved_plugin_command(
 ) -> Result<ExitCode, ExternalSubcommandError> {
     let trace_id = resolve_or_mint_trace_id();
     let started = Instant::now();
-    let mut cmd = if crate::gateway_lifecycle::is_js_script_path(&resolved.binary) {
-        let node = crate::gateway_lifecycle::resolve_node_for_launcher(&resolved.binary).map_err(
-            |e| ExternalSubcommandError::SpawnFailed {
-                path: resolved.binary.clone(),
-                reason: format!("resolve node for plugin command: {e}"),
-            },
-        )?;
-        let mut c = Command::new(node);
-        c.arg(&resolved.binary);
-        c
-    } else {
-        Command::new(&resolved.binary)
-    };
+    let mut cmd =
+        if crate::gateway_lifecycle::is_js_script_path(&resolved.binary) {
+            let node = crate::gateway_lifecycle::resolve_node_for_launcher(&resolved.binary)
+                .map_err(|e| ExternalSubcommandError::SpawnFailed {
+                    path: resolved.binary.clone(),
+                    reason: format!("resolve node for plugin command: {e}"),
+                })?;
+            let mut c = Command::new(node);
+            c.arg(&resolved.binary);
+            c
+        } else {
+            Command::new(&resolved.binary)
+        };
     cmd.args(trailing_args)
         .env("NEXUS_HOME", nexus_home)
         .env("NEXUS_BIN", nexus_bin)
@@ -1076,12 +1071,8 @@ mod tests {
             fs::create_dir_all(&home_bin).unwrap();
             fs::set_permissions(&home_bin, fs::Permissions::from_mode(0o700)).unwrap();
             for c in &commands {
-                let shim = write_exec_script(
-                    &home_bin,
-                    &format!("nexus-{}", c.name),
-                    script,
-                    0o700,
-                );
+                let shim =
+                    write_exec_script(&home_bin, &format!("nexus-{}", c.name), script, 0o700);
                 if activated_binary.is_none() {
                     activated_binary = Some(shim.to_string_lossy().into_owned());
                 }
@@ -1197,7 +1188,10 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
             true,
         );
-        assert_eq!(resolve_manifest_plugin_command(&home, "demo").unwrap(), None);
+        assert_eq!(
+            resolve_manifest_plugin_command(&home, "demo").unwrap(),
+            None
+        );
         assert_eq!(
             plugin_registry::disabled_plugin_for_subcommand(&home, "demo").as_deref(),
             Some("demo")
@@ -1362,7 +1356,10 @@ mod tests {
                 Ok(Some(&normal_agent)),
                 Some(Tier::Agent),
             ),
-            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Admin, .. })
+            Err(ExternalSubcommandError::PermissionDenied {
+                required_tier: PluginCommandTier::Admin,
+                ..
+            })
         ));
         assert!(matches!(
             authorize_plugin_command(
@@ -1382,7 +1379,10 @@ mod tests {
                 Ok(Some(&normal_agent)),
                 Some(Tier::Agent),
             ),
-            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Operator, .. })
+            Err(ExternalSubcommandError::PermissionDenied {
+                required_tier: PluginCommandTier::Operator,
+                ..
+            })
         ));
 
         // Finding #1 regression: leading flags (--json, -v, --foo bar, --) MUST NOT bypass subcommand gate!
@@ -1416,7 +1416,10 @@ mod tests {
                 Ok(Some(&spoofed_admin_env)),
                 None,
             ),
-            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Admin, .. })
+            Err(ExternalSubcommandError::PermissionDenied {
+                required_tier: PluginCommandTier::Admin,
+                ..
+            })
         ));
         assert!(matches!(
             authorize_plugin_command(
@@ -1426,7 +1429,10 @@ mod tests {
                 Ok(Some(&spoofed_admin_env)),
                 Some(Tier::Agent),
             ),
-            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Admin, .. })
+            Err(ExternalSubcommandError::PermissionDenied {
+                required_tier: PluginCommandTier::Admin,
+                ..
+            })
         ));
 
         // Finding #4 regression: custom permission ("accounts:write") fails closed for agent_shell AND admin agents!
@@ -1464,7 +1470,10 @@ mod tests {
                 Ok(Some(&spoofed_admin_env)),
                 Some(Tier::Admin),
             ),
-            Err(ExternalSubcommandError::PermissionDenied { required_tier: PluginCommandTier::Operator, .. })
+            Err(ExternalSubcommandError::PermissionDenied {
+                required_tier: PluginCommandTier::Operator,
+                ..
+            })
         ));
 
         // Verified local human operator: allowed on all four.
@@ -1539,7 +1548,11 @@ mod tests {
                 manifest,
                 state: PluginState::Enabled,
                 install_dir: install_dir.to_string_lossy().into_owned(),
-                state_dir: home.join("plugins").join("esc").to_string_lossy().into_owned(),
+                state_dir: home
+                    .join("plugins")
+                    .join("esc")
+                    .to_string_lossy()
+                    .into_owned(),
                 activated_binary: None,
                 installed_at: 1,
                 updated_at: 1,
@@ -1631,7 +1644,10 @@ mod tests {
             let p = entry.unwrap().path();
             if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                 let body = fs::read_to_string(&p).unwrap();
-                assert!(!body.contains("super-secret-arg-999"), "raw CLI args must never enter logs");
+                assert!(
+                    !body.contains("super-secret-arg-999"),
+                    "raw CLI args must never enter logs"
+                );
                 if body.contains("\"plugin.cli.routed\"")
                     && body.contains("\"plugin_id\":\"audit\"")
                     && body.contains(parts[2])
@@ -1696,6 +1712,9 @@ mod tests {
         assert!(help.contains("[plugin: accounts]"));
         assert!(help.contains("add"));
         assert!(help.contains("[operator]"));
-        assert!(!help.contains("offcmd"), "disabled plugin commands must not appear in --help");
+        assert!(
+            !help.contains("offcmd"),
+            "disabled plugin commands must not appear in --help"
+        );
     }
 }

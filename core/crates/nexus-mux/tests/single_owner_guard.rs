@@ -114,7 +114,12 @@ mod unix_single_owner_guard_tests {
         let canonical_sock = mux_socket_path(tmp.path(), &sid);
         let listener = MuxListener::bind(&canonical_sock).expect("bind live listener");
 
-        let existing = sample_manifest(&sid, &canonical_sock, "tok-existing-owner", PROTOCOL_VERSION);
+        let existing = sample_manifest(
+            &sid,
+            &canonical_sock,
+            "tok-existing-owner",
+            PROTOCOL_VERSION,
+        );
         let mpath = write_manifest(tmp.path(), &existing).unwrap();
         let before_bytes = std::fs::read(&mpath).unwrap();
 
@@ -168,7 +173,8 @@ mod unix_single_owner_guard_tests {
     }
 
     #[tokio::test]
-    async fn probe_canonical_owner_distinguishes_no_owner_live_verified_legacy_and_live_unverified() {
+    async fn probe_canonical_owner_distinguishes_no_owner_live_verified_legacy_and_live_unverified()
+    {
         let tmp = TempDir::new().unwrap();
         let sid = format!("s_probe_owner_{}", std::process::id());
         let canonical_sock = mux_socket_path(tmp.path(), &sid);
@@ -226,12 +232,8 @@ mod unix_single_owner_guard_tests {
         }
 
         // 4. LiveUnverified on auth token mismatch while preserving manifest on disk.
-        let bad_tok_manifest = sample_manifest(
-            &sid,
-            &canonical_sock,
-            "tok-wrong",
-            LEGACY_PROTOCOL_VERSION,
-        );
+        let bad_tok_manifest =
+            sample_manifest(&sid, &canonical_sock, "tok-wrong", LEGACY_PROTOCOL_VERSION);
         write_manifest(tmp.path(), &bad_tok_manifest).unwrap();
         let bad_tok_probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_secs(2)).await;
         assert!(
@@ -336,7 +338,11 @@ mod unix_single_owner_guard_tests {
             "child_alive=false must report LiveUnverified, got {probe:?}"
         );
         assert!(
-            manifest_path(tmp.path(), &format!("s_probe_dead_child_{}", std::process::id())).exists(),
+            manifest_path(
+                tmp.path(),
+                &format!("s_probe_dead_child_{}", std::process::id())
+            )
+            .exists(),
             "manifest must be preserved on LiveUnverified"
         );
         let _ = server.await;
@@ -486,8 +492,7 @@ mod unix_single_owner_guard_tests {
         );
 
         let t1 = Instant::now();
-        let owner_probe =
-            probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(250)).await;
+        let owner_probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(250)).await;
         assert!(
             t1.elapsed() < Duration::from_millis(500),
             "probe_canonical_owner blocked for {:?}",

@@ -14,8 +14,7 @@ use nexus_harness_core::{
 use nexus_harness_core::{
     resolve_executable_in_context, resolve_harness_executable_in_context,
     resolve_harness_executable_in_context_with_roots, resolve_opencode_executable_in_context,
-    HostUserRoots, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS,
-    CODEX_BIN_ENV_VARS,
+    HostUserRoots, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS, CODEX_BIN_ENV_VARS,
 };
 
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -237,8 +236,7 @@ fn shared_resolver_enforces_override_precedence_rejects_relative_and_uses_launch
     // 7. Generic resolve_executable_in_context works for ACP adapter binaries too.
     let adapter_bin = first_dir.join("claude-agent-acp");
     write_executable(&adapter_bin, "#!/bin/sh\nexit 0\n");
-    let adapter_canon =
-        std::fs::canonicalize(&adapter_bin).unwrap_or_else(|_| adapter_bin.clone());
+    let adapter_canon = std::fs::canonicalize(&adapter_bin).unwrap_or_else(|_| adapter_bin.clone());
     let env_adapter = vec![("PATH".into(), first_dir.display().to_string())];
     assert_eq!(
         resolve_executable_in_context(
@@ -324,7 +322,10 @@ fn acp_cmd_override_ignores_empty_and_whitespace_values() {
             "NEXUS_TEST_ACP_CMD",
             "NEXUS_TEST_ACP_ARGS",
             &["acp", "--accept-hooks"],
-            &[("NEXUS_TEST_ACP_CMD".into(), "  /usr/local/bin/custom  ".into())],
+            &[(
+                "NEXUS_TEST_ACP_CMD".into(),
+                "  /usr/local/bin/custom  ".into()
+            )],
         ),
         Some((
             "/usr/local/bin/custom".to_string(),

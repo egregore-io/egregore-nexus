@@ -952,8 +952,7 @@ impl<'a> Metadata<'a> {
                             .unwrap_or_else(|| serde_json::json!({}));
                         drop(rows);
                         merge_hook_value(&mut durable_meta, &metadata, &mut Vec::new());
-                        let merged_raw =
-                            serde_json::to_string(&durable_meta).map_err(store_msg)?;
+                        let merged_raw = serde_json::to_string(&durable_meta).map_err(store_msg)?;
                         let update_sql =
                             format!("UPDATE {table} SET metadata_json = ?2 WHERE message_id = ?1");
                         id_txn
@@ -1296,13 +1295,13 @@ fn normalize_and_validate_agent_proxy_choice(
         |key: &str, val: Option<serde_json::Value>| -> Result<Option<&'static str>, NexusError> {
             match val {
                 None | Some(serde_json::Value::Null) => Ok(None),
-                Some(serde_json::Value::String(raw)) => normalize_proxy_choice_token(&raw)
-                    .map(Some)
-                    .ok_or_else(|| {
+                Some(serde_json::Value::String(raw)) => {
+                    normalize_proxy_choice_token(&raw).map(Some).ok_or_else(|| {
                         NexusError::Invalid(format!(
                             "invalid `{key}` value {raw:?} (expected legacy|generic)"
                         ))
-                    }),
+                    })
+                }
                 Some(_) => Err(NexusError::Invalid(format!(
                     "agent metadata `{key}` must be 'legacy' or 'generic'"
                 ))),
@@ -1334,9 +1333,7 @@ fn image_magic_matches_mime(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
-fn normalize_and_validate_agent_avatar(
-    metadata: &mut serde_json::Value,
-) -> Result<(), NexusError> {
+fn normalize_and_validate_agent_avatar(metadata: &mut serde_json::Value) -> Result<(), NexusError> {
     let Some(map) = metadata.as_object_mut() else {
         return Ok(());
     };
@@ -1400,18 +1397,15 @@ fn normalize_and_validate_agent_avatar(
                     let palette = palette_raw.trim().to_ascii_lowercase();
                     if palette.is_empty()
                         || palette.len() > 32
-                        || !palette
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                        || !palette.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                        })
                     {
                         return Err(NexusError::Invalid(format!(
                             "`{AGENT_AVATAR_METADATA_KEY}.palette` must match [a-z0-9_-]{{1,32}}"
                         )));
                     }
-                    clean.insert(
-                        "palette".to_string(),
-                        serde_json::Value::String(palette),
-                    );
+                    clean.insert("palette".to_string(), serde_json::Value::String(palette));
                 }
             }
             serde_json::Value::Object(clean)

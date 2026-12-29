@@ -189,16 +189,21 @@ impl OperatorProofError {
             Self::WrongBoot => {
                 "wrong_boot: operator proof was issued for a different Nexus boot".into()
             }
-            Self::ProofExpired => "proof_expired: operator proof timestamp is outside allowed window".into(),
+            Self::ProofExpired => {
+                "proof_expired: operator proof timestamp is outside allowed window".into()
+            }
             Self::ProofReplayed => "proof_replayed: operator proof nonce was already used".into(),
             Self::UntrustedAttestation => {
-                "untrusted_attestation: operator key attestation was not signed by this daemon".into()
+                "untrusted_attestation: operator key attestation was not signed by this daemon"
+                    .into()
             }
             Self::TargetDigestMismatch => {
                 "target_digest_mismatch: signed target digest does not match command payload".into()
             }
             Self::ActionMismatch => "action_mismatch: signed action does not match request".into(),
-            Self::InvalidSignature => "invalid_signature: Ed25519 signature verification failed".into(),
+            Self::InvalidSignature => {
+                "invalid_signature: Ed25519 signature verification failed".into()
+            }
         }
     }
 }
@@ -528,7 +533,10 @@ mod tests {
         let proof = sign_call(&client_key, &att, "live.command", "c1", &cmd, now);
 
         // First call succeeds.
-        assert_eq!(svc.verify_proof(&proof, "live.command", &digest, now), Ok(()));
+        assert_eq!(
+            svc.verify_proof(&proof, "live.command", &digest, now),
+            Ok(())
+        );
 
         // Same command twice -> explicit ProofReplayed.
         assert_eq!(
@@ -537,7 +545,8 @@ mod tests {
         );
 
         // Changed text in transit -> TargetDigestMismatch.
-        let tampered = json!({ "callId": "c2", "method": "chat.send", "params": { "text": "rm -rf" } });
+        let tampered =
+            json!({ "callId": "c2", "method": "chat.send", "params": { "text": "rm -rf" } });
         let proof2 = sign_call(&client_key, &att, "live.command", "c2", &cmd, now);
         assert_eq!(
             svc.verify_proof(

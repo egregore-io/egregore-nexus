@@ -548,12 +548,19 @@ pub async fn build_mode_response_for(
         .map(str::to_owned);
     let (agent_proxy_enabled, agent_proxy_choice) = match clean_agent_id.as_deref() {
         Some(aid) => (
-            Some(crate::daemon::account_launch::agent_proxy_enabled_in_store(&state.store, aid).await),
-            Some(crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, aid).await),
+            Some(
+                crate::daemon::account_launch::agent_proxy_enabled_in_store(&state.store, aid)
+                    .await,
+            ),
+            Some(
+                crate::daemon::account_launch::agent_proxy_choice_in_store(&state.store, aid).await,
+            ),
         ),
         None => (None, None),
     };
-    let effective_slot = explicit_slot.or(agent_proxy_choice).unwrap_or(ProxySlot::Legacy);
+    let effective_slot = explicit_slot
+        .or(agent_proxy_choice)
+        .unwrap_or(ProxySlot::Legacy);
     let lc = state.proxy_lifecycle_for(effective_slot);
     ProxyModeResponse {
         mode: lc.mode(),
@@ -577,7 +584,12 @@ pub async fn handle_mode_get_rpc(
     req: ProxyModeGetRequest,
 ) -> Result<ProxyModeResponse, ContractError> {
     crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
-    let explicit_slot = match req.proxy_choice.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let explicit_slot = match req
+        .proxy_choice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(ProxySlot::parse(raw).ok_or_else(|| ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
             message: format!("invalid proxyChoice {raw:?} (expected 'legacy' or 'generic')"),
@@ -724,7 +736,8 @@ pub async fn stop_proxy_exchange(
             });
         }
     }
-    let target_slot = if let Some(raw_choice) = proxy_choice.map(str::trim).filter(|s| !s.is_empty())
+    let target_slot = if let Some(raw_choice) =
+        proxy_choice.map(str::trim).filter(|s| !s.is_empty())
     {
         ProxySlot::parse(raw_choice).ok_or_else(|| ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
@@ -817,7 +830,10 @@ mod tests {
         );
         assert_eq!(lc.mode(), ProxyMode::Degraded);
         assert!(lc.is_global_enabled());
-        assert_eq!(lc.last_reason().as_deref(), Some("recovery_backoff_degraded"));
+        assert_eq!(
+            lc.last_reason().as_deref(),
+            Some("recovery_backoff_degraded")
+        );
 
         // When the proxy comes back healthy, mode flips back to On and backoff resets.
         lc.mark_healthy();
@@ -1079,13 +1095,20 @@ mod tests {
         .unwrap();
 
         // Mark only generic healthy & ready; legacy stays not-ready.
-        state.proxy_lifecycle_for(ProxySlot::Legacy).set_global_enabled(true, None);
-        state.plugin_runtime.set_proxy_routing_endpoint_for(ProxySlot::Legacy, None);
-        state.proxy_lifecycle_for(ProxySlot::Generic).set_global_enabled(true, None);
-        state.proxy_lifecycle_for(ProxySlot::Generic).mark_healthy();
+        state
+            .proxy_lifecycle_for(ProxySlot::Legacy)
+            .set_global_enabled(true, None);
         state
             .plugin_runtime
-            .set_proxy_routing_endpoint_for(ProxySlot::Generic, Some("http://127.0.0.1:4201".into()));
+            .set_proxy_routing_endpoint_for(ProxySlot::Legacy, None);
+        state
+            .proxy_lifecycle_for(ProxySlot::Generic)
+            .set_global_enabled(true, None);
+        state.proxy_lifecycle_for(ProxySlot::Generic).mark_healthy();
+        state.plugin_runtime.set_proxy_routing_endpoint_for(
+            ProxySlot::Generic,
+            Some("http://127.0.0.1:4201".into()),
+        );
 
         let leg = handle_mode_get_rpc(
             &state,
@@ -1124,7 +1147,9 @@ mod tests {
         assert!(!state.proxy_lifecycle.is_supervised());
 
         let started = std::time::Instant::now();
-        let (slot, _mode) = state.wait_for_agent_proxy_settled("agent_unsupervised").await;
+        let (slot, _mode) = state
+            .wait_for_agent_proxy_settled("agent_unsupervised")
+            .await;
         assert_eq!(slot, ProxySlot::Legacy);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -1137,11 +1162,15 @@ mod tests {
         assert_eq!(state.proxy_lifecycle.mode(), ProxyMode::Recovering);
 
         let st = state.clone();
-        let waiter = tokio::spawn(async move {
-            st.wait_for_agent_proxy_settled("agent_unsupervised").await
-        });
+        let waiter =
+            tokio::spawn(
+                async move { st.wait_for_agent_proxy_settled("agent_unsupervised").await },
+            );
         tokio::time::sleep(Duration::from_millis(25)).await;
-        assert!(!waiter.is_finished(), "supervised recovering proxy must park launches");
+        assert!(
+            !waiter.is_finished(),
+            "supervised recovering proxy must park launches"
+        );
         state.proxy_lifecycle.mark_healthy();
         let (settled_slot, settled_mode) = waiter.await.unwrap();
         assert_eq!(settled_slot, ProxySlot::Legacy);

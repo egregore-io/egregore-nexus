@@ -682,7 +682,9 @@ mod gap_recovery_review {
     }
 
     async fn bounded_frame(reader: &mut (impl AsyncRead + Unpin)) -> GatewayStreamFrame {
-        timeout(Duration::from_secs(2), next_frame(reader)).await.unwrap()
+        timeout(Duration::from_secs(2), next_frame(reader))
+            .await
+            .unwrap()
     }
 
     async fn hello(writer: &mut (impl AsyncWrite + Unpin)) {
@@ -703,7 +705,10 @@ mod gap_recovery_review {
         write_gateway_client_frame(
             writer,
             &GatewayStreamClientFrame::ProjectionAck {
-                ack: GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq },
+                ack: GatewayProjectionAck {
+                    daemon_epoch: EPOCH.into(),
+                    through_seq,
+                },
             },
         )
         .await
@@ -714,7 +719,9 @@ mod gap_recovery_review {
         for i in 0..count {
             let id = format!("message:review-filler-{i}");
             publisher.publish_projection(
-                &id, GatewayProjectionKind::MessageAccepted, 1,
+                &id,
+                GatewayProjectionKind::MessageAccepted,
+                1,
                 serde_json::json!({"messageId": id}),
             );
         }
@@ -726,13 +733,16 @@ mod gap_recovery_review {
         store.migrate().await.unwrap();
         seed_agent(&store, "a_resume", Some("resume"), "s_resumed").await;
         let publisher = publisher(8);
-        let events = Arc::new(WsSink::new(32, Some(store.clone())).with_gateway_stream(publisher.clone()));
+        let events =
+            Arc::new(WsSink::new(32, Some(store.clone())).with_gateway_stream(publisher.clone()));
         let mut original = publisher.subscribe();
-        events.emit(WsEvent::AgentSpawned {
-            session_id: SessionId("s_resumed".into()),
-            name: Some("resume".into()),
-            agent_id: Some("a_resume".into()),
-        }).await;
+        events
+            .emit(WsEvent::AgentSpawned {
+                session_id: SessionId("s_resumed".into()),
+                name: Some("resume".into()),
+                agent_id: Some("a_resume".into()),
+            })
+            .await;
         let mut original_runtime_seq = None;
         while let Ok(frame) = original.try_recv() {
             if let GatewayStreamFrame::Projection { event } = frame {
@@ -743,17 +753,26 @@ mod gap_recovery_review {
                 }
             }
         }
-        let original_runtime_seq = original_runtime_seq.expect("fixture emits a runtime descriptor");
+        let original_runtime_seq =
+            original_runtime_seq.expect("fixture emits a runtime descriptor");
         fill(&publisher, 8);
 
-        let worker = spawn_projection_state_resync(store.clone(), events, publisher.state_resync_notifier());
+        let worker =
+            spawn_projection_state_resync(store.clone(), events, publisher.state_resync_notifier());
         let (client, server) = duplex(32_768);
         let (mut read, mut write) = tokio::io::split(client);
         let _server_task = tokio::spawn(serve_gateway_stream_connection(
-            server, store, publisher, "test-token".into(), EPOCH.into(),
+            server,
+            store,
+            publisher,
+            "test-token".into(),
+            EPOCH.into(),
         ));
         hello(&mut write).await;
-        assert!(matches!(bounded_frame(&mut read).await, GatewayStreamFrame::Ready { .. }));
+        assert!(matches!(
+            bounded_frame(&mut read).await,
+            GatewayStreamFrame::Ready { .. }
+        ));
         let GatewayStreamFrame::ProjectionGap { gap } = bounded_frame(&mut read).await else {
             panic!("expected the overflow boundary before replay");
         };
@@ -782,10 +801,17 @@ mod gap_recovery_review {
                         && event.payload["runtimeId"] == "s_resumed";
                 }
             }
-        }).await;
+        })
+        .await;
         worker.abort();
-        assert!(identity, "control: accepting the loss must wake the republisher");
-        assert!(runtime, "the live session stays missing when its runtime.upserted was evicted");
+        assert!(
+            identity,
+            "control: accepting the loss must wake the republisher"
+        );
+        assert!(
+            runtime,
+            "the live session stays missing when its runtime.upserted was evicted"
+        );
     }
 
     #[tokio::test]
@@ -794,16 +820,25 @@ mod gap_recovery_review {
         store.migrate().await.unwrap();
         let publisher = publisher(2);
         publisher.publish_projection(
-            "message:in-flight", GatewayProjectionKind::MessageAccepted, 1,
+            "message:in-flight",
+            GatewayProjectionKind::MessageAccepted,
+            1,
             serde_json::json!({"messageId": "in-flight"}),
         );
         let (client, server) = duplex(8192);
         let (mut read, mut write) = tokio::io::split(client);
         let _server_task = tokio::spawn(serve_gateway_stream_connection(
-            server, store, publisher.clone(), "test-token".into(), EPOCH.into(),
+            server,
+            store,
+            publisher.clone(),
+            "test-token".into(),
+            EPOCH.into(),
         ));
         hello(&mut write).await;
-        assert!(matches!(bounded_frame(&mut read).await, GatewayStreamFrame::Ready { .. }));
+        assert!(matches!(
+            bounded_frame(&mut read).await,
+            GatewayStreamFrame::Ready { .. }
+        ));
         let GatewayStreamFrame::Projection { event } = bounded_frame(&mut read).await else {
             panic!("expected the first event before overflowing");
         };
@@ -813,8 +848,13 @@ mod gap_recovery_review {
         assert_eq!(publisher.projection_stats().gaps, 1);
         ack(&mut write, event.seq).await;
         let next = bounded_frame(&mut read).await;
-        assert!(matches!(next, GatewayStreamFrame::ProjectionGap { .. } | GatewayStreamFrame::Projection { .. }),
-            "the ACK for delivered seq 1 must advance recovery on this connection; got {next:?}");
+        assert!(
+            matches!(
+                next,
+                GatewayStreamFrame::ProjectionGap { .. } | GatewayStreamFrame::Projection { .. }
+            ),
+            "the ACK for delivered seq 1 must advance recovery on this connection; got {next:?}"
+        );
     }
 
     struct BufferedSink(GatewayProjectionBacklog);
@@ -824,7 +864,12 @@ mod gap_recovery_review {
         async fn emit(&self, _event: WsEvent) {}
 
         async fn project(&self, effect: GatewayProjectionEffect) {
-            self.0.append(&effect.event_id, effect.kind, effect.occurred_at, effect.payload);
+            self.0.append(
+                &effect.event_id,
+                effect.kind,
+                effect.occurred_at,
+                effect.payload,
+            );
         }
     }
 
@@ -846,13 +891,22 @@ mod gap_recovery_review {
         let backlog = &sink.0;
         for i in 1..=5 {
             let id = format!("message:{i}");
-            backlog.append(&id, GatewayProjectionKind::MessageAccepted, 1,
-                serde_json::json!({"messageId": id}));
+            backlog.append(
+                &id,
+                GatewayProjectionKind::MessageAccepted,
+                1,
+                serde_json::json!({"messageId": id}),
+            );
         }
         let replay = backlog.replay_batch();
         assert_eq!(replay.gap.unwrap().through_seq, 1);
         assert_eq!(replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [2]);
-        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 1 }).unwrap();
+        backlog
+            .ack(&GatewayProjectionAck {
+                daemon_epoch: EPOCH.into(),
+                through_seq: 1,
+            })
+            .unwrap();
         assert!(backlog.take_resync_required());
 
         // The Gateway has not seen seq 3, and no new traffic arrives except the resync itself.
@@ -861,7 +915,8 @@ mod gap_recovery_review {
         let next = backlog.replay_batch();
         assert!(
             next.gap.as_ref().is_none_or(|gap| gap.through_seq < 3),
-            "resync alone evicted a committed message that was never sent: {:?}", next.gap,
+            "resync alone evicted a committed message that was never sent: {:?}",
+            next.gap,
         );
     }
 
@@ -880,18 +935,31 @@ mod gap_recovery_review {
         let empty = BufferedSink(GatewayProjectionBacklog::with_epoch(config.clone(), EPOCH));
         republish_projection_state(&store, &empty).await;
         assert_eq!(empty.0.stats().events, 2, "both snapshot rows fit");
-        assert_eq!(empty.0.stats().deferred, 0, "fixture is not an oversized snapshot");
+        assert_eq!(
+            empty.0.stats().deferred,
+            0,
+            "fixture is not an oversized snapshot"
+        );
 
         let sink = BufferedSink(GatewayProjectionBacklog::with_epoch(config, EPOCH));
         let backlog = &sink.0;
         for i in 1..=5 {
             let id = format!("message:{i}");
-            backlog.append(&id, GatewayProjectionKind::MessageAccepted, 1,
-                serde_json::json!({"messageId": id}));
+            backlog.append(
+                &id,
+                GatewayProjectionKind::MessageAccepted,
+                1,
+                serde_json::json!({"messageId": id}),
+            );
         }
         let gap = backlog.replay_batch().gap.unwrap();
         assert_eq!(gap.through_seq, 1);
-        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 1 }).unwrap();
+        backlog
+            .ack(&GatewayProjectionAck {
+                daemon_epoch: EPOCH.into(),
+                through_seq: 1,
+            })
+            .unwrap();
         assert!(backlog.take_resync_required());
         republish_projection_state(&store, &sink).await;
 
@@ -902,19 +970,27 @@ mod gap_recovery_review {
         for _ in 0..20 {
             let replay = backlog.replay_batch();
             assert!(replay.gap.is_none(), "resync must not introduce more loss");
-            let Some(event) = replay.events.first() else { break };
+            let Some(event) = replay.events.first() else {
+                break;
+            };
             event_seqs.push(event.seq);
             if event.kind == GatewayProjectionKind::IdentityUpserted {
                 identities.push(event.payload["agentId"].as_str().unwrap().to_owned());
             }
-            backlog.ack(&GatewayProjectionAck {
-                daemon_epoch: EPOCH.into(), through_seq: event.seq,
-            }).unwrap();
+            backlog
+                .ack(&GatewayProjectionAck {
+                    daemon_epoch: EPOCH.into(),
+                    through_seq: event.seq,
+                })
+                .unwrap();
             if backlog.take_resync_required() {
                 republish_projection_state(&store, &sink).await;
             }
         }
-        assert!(event_seqs.starts_with(&[2, 3, 4, 5]), "all retained messages drain");
+        assert!(
+            event_seqs.starts_with(&[2, 3, 4, 5]),
+            "all retained messages drain"
+        );
         assert!(
             identities.iter().any(|id| id == "a_one") && identities.iter().any(|id| id == "a_two"),
             "ordinary advancing ACKs must deliver both rows; got {identities:?}, seqs {event_seqs:?}",
@@ -934,20 +1010,39 @@ mod gap_recovery_review {
         );
         let append = |i| {
             let id = format!("message:{i}");
-            backlog.append(&id, GatewayProjectionKind::MessageAccepted, 1,
-                serde_json::json!({"messageId": id}));
+            backlog.append(
+                &id,
+                GatewayProjectionKind::MessageAccepted,
+                1,
+                serde_json::json!({"messageId": id}),
+            );
         };
-        for i in 1..=3 { append(i); }
+        for i in 1..=3 {
+            append(i);
+        }
         let replay = backlog.replay_batch();
         assert_eq!(replay.gap.unwrap().through_seq, 1);
-        assert_eq!(replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(
+            replay.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [2, 3]
+        );
 
         // Seq 1 was delivered only as a loss boundary. Seq 2 was delivered as a fact, but is
         // evicted before the ordered ACKs for that boundary and fact are processed.
         append(4);
-        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 1 }).unwrap();
+        backlog
+            .ack(&GatewayProjectionAck {
+                daemon_epoch: EPOCH.into(),
+                through_seq: 1,
+            })
+            .unwrap();
         let wake_for_gap = backlog.take_resync_required();
-        backlog.ack(&GatewayProjectionAck { daemon_epoch: EPOCH.into(), through_seq: 2 }).unwrap();
+        backlog
+            .ack(&GatewayProjectionAck {
+                daemon_epoch: EPOCH.into(),
+                through_seq: 2,
+            })
+            .unwrap();
         let wake_after_delivered_fact = backlog.take_resync_required();
         assert!(
             wake_for_gap || wake_after_delivered_fact,

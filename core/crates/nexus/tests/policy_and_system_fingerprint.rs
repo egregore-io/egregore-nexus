@@ -196,7 +196,9 @@ async fn system_identity_os_fingerprint_verifies_matching_script_and_blocks_spoo
             legit_script.to_string_lossy().into_owned(),
         ],
         Some(PathBuf::from("/usr/bin/python3")),
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/build-queue.service".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/build-queue.service".into(),
+        ),
         Some(ProcessTtyInfo {
             tty_nr: 0,
             pgrp: 4001,
@@ -370,7 +372,10 @@ async fn policy_set_requires_lens_gateway_to_enable_allows_emergency_off_and_per
         "node",
         vec!["node".into(), "gateway.mjs".into()],
         Some(PathBuf::from("/usr/bin/node")),
-        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service".into()),
+        Some(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service"
+                .into(),
+        ),
         Some(ProcessTtyInfo {
             tty_nr: 0,
             pgrp: 5002,
@@ -550,7 +555,8 @@ fn real_nexus_binary_cli_identity_audit_and_policy_lens_gate() {
             Ok(())
         });
     }
-    env.daemons.push(cmd.spawn().expect("spawn real nexus daemon"));
+    env.daemons
+        .push(cmd.spawn().expect("spawn real nexus daemon"));
     let deadline = Instant::now() + Duration::from_secs(45);
     while Instant::now() < deadline {
         let out = env.cli(&["daemon", "status"]);

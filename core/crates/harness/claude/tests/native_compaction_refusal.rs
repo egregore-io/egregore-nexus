@@ -17,6 +17,10 @@ fn a_refused_compact_record_is_a_compaction_signal_with_claudes_words() {
         "sessionId": "claude-native-1"
     });
     let marker = parse_transcript_value(&refusal).and_then(|record| record.compaction);
-    let marker = marker.expect("the refusal must be a compaction signal, or the episode never closes");
-    assert_eq!(marker.summary.as_deref(), Some("Not enough messages to compact."));
+    let marker =
+        marker.expect("the refusal must be a compaction signal, or the episode never closes");
+    assert_eq!(
+        marker.summary.as_deref(),
+        Some("Not enough messages to compact.")
+    );
 }

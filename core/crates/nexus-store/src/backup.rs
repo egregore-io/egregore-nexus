@@ -213,7 +213,9 @@ fn prune_old_backups(backups_root: &Path, keep: usize) {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with("pre-migration-") && !name.contains(".staging-") && e.path().is_dir()
+            if name.starts_with("pre-migration-")
+                && !name.contains(".staging-")
+                && e.path().is_dir()
             {
                 Some((name, e.path()))
             } else {
@@ -233,10 +235,8 @@ mod tests {
 
     #[test]
     fn skips_backup_when_disk_space_is_below_threshold() {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-backup-low-space-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("nexus-backup-low-space-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("nexus.db");
         fs::write(&db, vec![0x55u8; 4096]).unwrap();
@@ -257,10 +257,7 @@ mod tests {
 
     #[test]
     fn copies_db_and_wal_when_space_is_sufficient() {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-backup-ok-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("nexus-backup-ok-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("nexus.db");
         let wal = dir.join("nexus.db-wal");
@@ -276,9 +273,18 @@ mod tests {
                 copied_bytes,
                 ..
             } => {
-                assert_eq!(copied_bytes, (b"sqlite-main-bytes".len() + b"sqlite-wal-bytes".len()) as u64);
-                assert_eq!(fs::read(backup_dir.join("nexus.db")).unwrap(), b"sqlite-main-bytes");
-                assert_eq!(fs::read(backup_dir.join("nexus.db-wal")).unwrap(), b"sqlite-wal-bytes");
+                assert_eq!(
+                    copied_bytes,
+                    (b"sqlite-main-bytes".len() + b"sqlite-wal-bytes".len()) as u64
+                );
+                assert_eq!(
+                    fs::read(backup_dir.join("nexus.db")).unwrap(),
+                    b"sqlite-main-bytes"
+                );
+                assert_eq!(
+                    fs::read(backup_dir.join("nexus.db-wal")).unwrap(),
+                    b"sqlite-wal-bytes"
+                );
             }
             other => panic!("expected Created, got {other:?}"),
         }

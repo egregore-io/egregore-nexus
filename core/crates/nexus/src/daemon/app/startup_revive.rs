@@ -524,13 +524,8 @@ impl AppState {
         for id in ids {
             eligible.insert(id.clone(), self.is_agent_revive_eligible(&id).await?);
         }
-        let upgraded_boot = is_boot
-            && self
-                .ds()
-                .upgrade_boot_epoch()
-                .await?
-                .as_deref()
-                == Some(epoch.as_str());
+        let upgraded_boot =
+            is_boot && self.ds().upgrade_boot_epoch().await?.as_deref() == Some(epoch.as_str());
         let frozen = self
             .ds()
             .mutate_startup_revive_checked_tx(label, now(), |plan, stopped| {
@@ -4754,8 +4749,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online(
-    ) {
+    async fn deferred_claude_cold_revive_attaches_model_observer_and_accepts_prompt_on_online() {
         let (dir, state, store, mut row, _alive, health) =
             setup_headed_pty_state("s_t1130_claude_cold", 80, 2_000).await;
         let sid = row.session_id.clone();
@@ -5897,7 +5891,8 @@ mod supervision_backoff_tests {
             "clearing operator_stop must preserve prior attempt count"
         );
 
-        let old_report = cleared_old.expect("expected cleared sibling supervision projection frame");
+        let old_report =
+            cleared_old.expect("expected cleared sibling supervision projection frame");
         assert_eq!(old_report.revision, 12);
         assert_eq!(old_report.state, Health::Disabled);
         assert_eq!(old_report.reason, Some(Reason::Replaced));
@@ -5922,9 +5917,14 @@ mod supervision_backoff_tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let db = DaemonStore::open(dir.path().join("dm_wake_failed_backoff.db").to_str().unwrap())
-            .await
-            .unwrap();
+        let db = DaemonStore::open(
+            dir.path()
+                .join("dm_wake_failed_backoff.db")
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
         let store = Arc::new(db.compatibility_store());
         let cfg = Config {
             revive_on_startup: false,
@@ -6103,7 +6103,9 @@ mod supervision_backoff_tests {
             "Failed candidate must be eligible for DM wake"
         );
         assert!(
-            state.is_startup_revive_failed_or_backoff(&backoff_row).await,
+            state
+                .is_startup_revive_failed_or_backoff(&backoff_row)
+                .await,
             "Backoff candidate must be eligible for DM wake"
         );
         assert!(
@@ -6111,7 +6113,9 @@ mod supervision_backoff_tests {
             "Capped candidate must be eligible for DM wake"
         );
         assert!(
-            !state.is_startup_revive_failed_or_backoff(&stalled_row).await,
+            !state
+                .is_startup_revive_failed_or_backoff(&stalled_row)
+                .await,
             "live-stalled Watching candidate must stay held by supervision"
         );
         assert!(

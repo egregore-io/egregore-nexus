@@ -498,7 +498,11 @@ async fn doctor(
                 for a in &report.agents {
                     let reg = format!(
                         "{}/{} pid={}",
-                        if a.registry_active { "active" } else { "stopped" },
+                        if a.registry_active {
+                            "active"
+                        } else {
+                            "stopped"
+                        },
                         a.registry_presence,
                         a.registry_os_pid
                             .map(|p| p.to_string())
@@ -555,7 +559,11 @@ async fn doctor(
                         "{:<12} {:<8} {:<6} {:<21} {:<26} {:<18} {:<8} {}",
                         a.name,
                         a.harness,
-                        if a.transport == "acp" { "acp" } else { "headed" },
+                        if a.transport == "acp" {
+                            "acp"
+                        } else {
+                            "headed"
+                        },
                         reg,
                         obs,
                         a.prompt_readiness,
@@ -570,17 +578,12 @@ async fn doctor(
                 ExitCode::FAILURE
             }
         }
-        Err(err) => {
-            finish_with::<serde_json::Value>(Err(err), json, |_| String::new())
-        }
+        Err(err) => finish_with::<serde_json::Value>(Err(err), json, |_| String::new()),
     }
 }
 
 fn format_agent_summary(agent: &nexus_contracts::AgentSummary) -> String {
-    let auto_reply = agent
-        .auto_reply
-        .map(AutoReplyMode::as_str)
-        .unwrap_or("-");
+    let auto_reply = agent.auto_reply.map(AutoReplyMode::as_str).unwrap_or("-");
     format!(
         "{} {} {} auto_reply={}",
         agent.agent_id.0,

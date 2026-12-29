@@ -430,7 +430,10 @@ async fn before_send_hook_redaction_controls_thread_mention_and_never_persists_o
     .await;
     let _ = hook_task.await;
     assert!(resp.error.is_none(), "send failed: {:?}", resp.error);
-    let mid = resp.result.unwrap()["messageId"].as_str().unwrap().to_string();
+    let mid = resp.result.unwrap()["messageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let mut rows = store
         .conn
@@ -463,5 +466,8 @@ async fn before_send_hook_redaction_controls_thread_mention_and_never_persists_o
         .await
         .unwrap();
     let pending = inf.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
-    assert_eq!(pending, 0, "stripped @mention must not enqueue in_flight for away peer");
+    assert_eq!(
+        pending, 0,
+        "stripped @mention must not enqueue in_flight for away peer"
+    );
 }

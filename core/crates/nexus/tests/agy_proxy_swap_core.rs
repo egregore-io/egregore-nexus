@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus::cli::plugin_registry::{add_plugin, PLUGIN_MANIFEST_FILENAME};
-use nexus::daemon::account_launch::{ProxyLaunchContext, resolve_launch_account_with_proxy_context};
+use nexus::daemon::account_launch::{
+    resolve_launch_account_with_proxy_context, ProxyLaunchContext,
+};
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
 use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
@@ -266,7 +268,10 @@ async fn proxy_events_update_runtime_account_login_handle_live_without_restart()
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.account_login_handle.as_deref(), Some("hello@egregorelabs.io"));
+    assert_eq!(
+        row.account_login_handle.as_deref(),
+        Some("hello@egregorelabs.io")
+    );
     assert_eq!(
         drain_runtime_upserted_handles(&mut rx),
         vec![Some("hello@egregorelabs.io".to_string())]
@@ -457,7 +462,10 @@ async fn account_login_name_propagates_separately_and_rejects_raw_ids_and_displa
     while let Ok(frame) = rx.try_recv() {
         if let GatewayStreamFrame::Projection { event: ev } = frame {
             if ev.kind == GatewayProjectionKind::RuntimeUpserted {
-                assert_eq!(ev.payload.get("accountLoginHandle"), Some(&serde_json::Value::Null));
+                assert_eq!(
+                    ev.payload.get("accountLoginHandle"),
+                    Some(&serde_json::Value::Null)
+                );
                 assert_eq!(
                     ev.payload.get("accountLoginName"),
                     Some(&json!("This computer's login"))
@@ -466,7 +474,10 @@ async fn account_login_name_propagates_separately_and_rejects_raw_ids_and_displa
             }
         }
     }
-    assert!(saw_host_own_broadcast, "expected RuntimeUpserted with accountLoginName");
+    assert!(
+        saw_host_own_broadcast,
+        "expected RuntimeUpserted with accountLoginName"
+    );
 
     // Raw IDs and unknown-login must be ignored without clobbering proven state.
     ingest_proxy_event(

@@ -22,12 +22,9 @@ async fn daemon_acp_host_capture_serializes_behind_split_identity_writer_fence()
         "DaemonStore::compatibility_store must exercise split identity authority"
     );
     let broker = HookDecisionBroker::open(dir.path()).unwrap();
-    let state = AppState::wire_with_registry(
-        store.clone(),
-        &Config::default(),
-        AdapterRegistry::new(),
-    )
-    .with_hook_decisions(broker);
+    let state =
+        AppState::wire_with_registry(store.clone(), &Config::default(), AdapterRegistry::new())
+            .with_hook_decisions(broker);
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let registered = state

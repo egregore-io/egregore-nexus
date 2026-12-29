@@ -75,7 +75,10 @@ async fn turn_activity_transitions_presence_online_to_busy_and_back_to_online() 
     .await;
     let n3 = rx.try_recv().expect("second agent.update");
     assert_eq!(n3.method, "agent.update");
-    assert!(rx.try_recv().is_err(), "must not emit duplicate busy status");
+    assert!(
+        rx.try_recv().is_err(),
+        "must not emit duplicate busy status"
+    );
 
     // 3) TurnEnd transitions Busy -> Online and emits AgentStatus(Online).
     sink.emit(WsEvent::AgentUpdate {

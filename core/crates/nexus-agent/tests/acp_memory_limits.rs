@@ -53,8 +53,7 @@ fn acp_spawn_command_normalizes_iec_decimal_and_infinity_and_fails_closed() {
         memory_max: None,
         tasks_max: Some(256),
     };
-    let (tasks_prog, tasks_args) =
-        build_acp_spawn_command("agy", &cmd, &tasks_only, true).unwrap();
+    let (tasks_prog, tasks_args) = build_acp_spawn_command("agy", &cmd, &tasks_only, true).unwrap();
     assert_eq!(tasks_prog, "systemd-run");
     assert!(tasks_args.contains(&"--property=TasksMax=256".to_string()));
 

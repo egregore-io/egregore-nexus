@@ -52,8 +52,8 @@ async fn text_preview_forwards_only_for_headed_claude_without_persisting_or_adva
     let s_headless_claude = SessionId("s_headless_claude_prev".into());
     let s_headed_codex = SessionId("s_headed_codex_prev".into());
 
-    let register = |sid: &SessionId, name: &str, harness: &str, transport: &str, ck: &str| {
-        NewSession {
+    let register =
+        |sid: &SessionId, name: &str, harness: &str, transport: &str, ck: &str| NewSession {
             session_id: sid.clone(),
             name: Some(name.into()),
             agent: Some(harness.into()),
@@ -65,8 +65,7 @@ async fn text_preview_forwards_only_for_headed_claude_without_persisting_or_adva
             cwd: None,
             project: "default".into(),
             transport: Some(transport.into()),
-        }
-    };
+        };
     sessions
         .create(register(
             &s_headed_claude,

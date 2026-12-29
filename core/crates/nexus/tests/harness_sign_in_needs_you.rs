@@ -82,10 +82,8 @@ fn detects_sign_in_across_all_five_harnesses_and_extracts_safe_url_and_device_co
         )
         .unwrap_or_else(|| panic!("expected sign-in detection for {harness}"));
         assert_eq!(req.harness, harness);
-        let fallback_url = nexus::daemon::auth_sign_in::lens_account_sign_in_url(
-            harness,
-            Some(SAMPLE_ACCOUNT_ID),
-        );
+        let fallback_url =
+            nexus::daemon::auth_sign_in::lens_account_sign_in_url(harness, Some(SAMPLE_ACCOUNT_ID));
         let expected_effective_url = expected_url.unwrap_or(fallback_url.as_str());
         assert_eq!(req.sign_in_url.as_deref(), Some(expected_effective_url));
         assert_eq!(req.device_code.as_deref(), expected_code);
@@ -105,7 +103,9 @@ fn detects_sign_in_across_all_five_harnesses_and_extracts_safe_url_and_device_co
         assert!(!req_args.contains(&"--command".to_string()));
         assert!(req_args.contains(&"--sign-in-url".to_string()));
         assert!(req_args.contains(&expected_effective_url.to_string()));
-        assert!(req_args.windows(2).any(|w| w[0] == "--who" && w[1] == "nexus"));
+        assert!(req_args
+            .windows(2)
+            .any(|w| w[0] == "--who" && w[1] == "nexus"));
         let meta_raw = req_args
             .windows(2)
             .find(|w| w[0] == "--metadata")
@@ -289,7 +289,10 @@ async fn proxy_401_marks_needs_setup_forwards_needs_you_and_input_seen_auto_clea
         logged.contains("--sign-in-url https://accounts.google.com/device"),
         "missing sign-in url: {logged}"
     );
-    assert!(logged.contains("QWER-1234"), "missing device code: {logged}");
+    assert!(
+        logged.contains("QWER-1234"),
+        "missing device code: {logged}"
+    );
     assert!(
         logged.contains("attention resolve"),
         "missing resolve call: {logged}"

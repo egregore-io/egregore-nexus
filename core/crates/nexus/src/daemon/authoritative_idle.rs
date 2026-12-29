@@ -220,7 +220,10 @@ pub fn evaluate_session_idle_status(
             ));
         }
         if delivery_queue.queued_commands > 0 {
-            reasons.push(format!("queued_commands:{}", delivery_queue.queued_commands));
+            reasons.push(format!(
+                "queued_commands:{}",
+                delivery_queue.queued_commands
+            ));
         }
     }
 
@@ -506,11 +509,7 @@ impl SessionIdleTracker {
 
 fn is_build_queue_entry(entry: &nexus_contracts::RuntimeSubagentSummary) -> bool {
     let id_lower = entry.id.to_ascii_lowercase();
-    let task_lower = entry
-        .task
-        .as_deref()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let task_lower = entry.task.as_deref().unwrap_or("").to_ascii_lowercase();
     id_lower.contains("bq")
         || id_lower.contains("buildbox")
         || task_lower.starts_with("bq ")
@@ -535,11 +534,7 @@ impl AppState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let target_name = req
-            .name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let target_name = req.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
         if target_sid.is_none() && target_name.is_none() {
             return Err(ContractError {
@@ -568,10 +563,7 @@ impl AppState {
             })?;
 
         let sid = &row.session_id;
-        let agent_id = row
-            .agent_id
-            .clone()
-            .unwrap_or_else(|| sid.0.clone());
+        let agent_id = row.agent_id.clone().unwrap_or_else(|| sid.0.clone());
         let name = row.display_name().to_owned();
 
         let runtime = AgentRuntimes::new(&self.store)
@@ -680,8 +672,7 @@ impl AppState {
         if self.delivery_stuck_active.lock().unwrap().contains(sid) {
             pending_attention += 1;
         }
-        let approvals_clear =
-            pending_permissions == Some(0) && pending_attention == 0;
+        let approvals_clear = pending_permissions == Some(0) && pending_attention == 0;
         let pending_approvals = PendingApprovalsInput {
             clear: approvals_clear,
             pending_permissions,
@@ -805,7 +796,9 @@ impl AppState {
 mod tests {
     use super::*;
 
-    fn clear_inputs(ts: i64) -> (
+    fn clear_inputs(
+        ts: i64,
+    ) -> (
         RootTurnInput,
         BackgroundWorkInput,
         DeliveryQueueInput,
@@ -941,7 +934,9 @@ mod tests {
         assert!(s.unknown_inputs.contains(&"root_turn".to_owned()));
         assert!(s.unknown_inputs.contains(&"pending_permissions".to_owned()));
         assert!(s.reasons.contains(&"root_turn_unknown".to_owned()));
-        assert!(s.reasons.contains(&"pending_permissions_unknown".to_owned()));
+        assert!(s
+            .reasons
+            .contains(&"pending_permissions_unknown".to_owned()));
     }
 
     #[test]
@@ -1030,10 +1025,8 @@ mod tests {
         let db = nexus_store::DaemonStore::open(":memory:").await.unwrap();
         let store = db.compatibility_store();
         let bus = nexus_store::repos::consumer_bus::ConsumerBus::new(&store);
-        let mut sys_who = nexus_store::repos::consumer_bus::Principal::consumer(
-            "local-operator",
-            "nexus",
-        );
+        let mut sys_who =
+            nexus_store::repos::consumer_bus::Principal::consumer("local-operator", "nexus");
         sys_who.operator = true;
         sys_who.system = true;
         let service_who = nexus_store::repos::consumer_bus::Principal::consumer(

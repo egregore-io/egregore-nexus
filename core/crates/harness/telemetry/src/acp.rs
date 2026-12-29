@@ -32,10 +32,9 @@ impl AcpContextUsageBasis {
                 "claude.acp.0.58.1:assistant-token-proxy-or-compaction-fallback",
                 true,
             ),
-            Self::OpenCodeAssistantInput => (
-                "opencode.acp:last-assistant-input-and-cache-read",
-                false,
-            ),
+            Self::OpenCodeAssistantInput => {
+                ("opencode.acp:last-assistant-input-and-cache-read", false)
+            }
             Self::HermesRequestEstimate => (
                 "hermes.acp.0.17.0:rough-request-or-last-prompt-fallback",
                 false,

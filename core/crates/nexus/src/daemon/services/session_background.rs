@@ -148,7 +148,11 @@ pub async fn execute_background_call(
             }
             state
                 .agent
-                .acp_call(session_id, NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND, params)
+                .acp_call(
+                    session_id,
+                    NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND,
+                    params,
+                )
                 .await
         }
         NEXUS_SESSION_BACKGROUND_TASKS_STOP => {

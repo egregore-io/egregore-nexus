@@ -385,7 +385,8 @@ fn scoped_command_args_and_recorded_process_liveness_checks() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn scoped_detach_survives_drop_while_adopted_shutdown_is_nondestructive_and_terminate_owner_kills() {
+fn scoped_detach_survives_drop_while_adopted_shutdown_is_nondestructive_and_terminate_owner_kills()
+{
     use std::os::unix::fs::PermissionsExt as _;
 
     const CHILD_ENV: &str = "NEXUS_SUPERVISOR_SCOPED_DETACH_CHILD";
@@ -499,7 +500,10 @@ fn scoped_detach_survives_drop_while_adopted_shutdown_is_nondestructive_and_term
         drop(srv);
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         assert!(sock.exists(), "detach drop must preserve codex.sock");
-        assert!(pid_path.exists(), "detach drop must preserve app-server.pid");
+        assert!(
+            pid_path.exists(),
+            "detach drop must preserve app-server.pid"
+        );
         assert!(CodexAppServer::is_recorded_process_alive(&sock));
 
         // Adopt existing: shutdown() must remain non-destructive.
@@ -535,7 +539,10 @@ fn scoped_detach_survives_drop_while_adopted_shutdown_is_nondestructive_and_term
             "terminate_owner() must terminate the adopted sole-owner process"
         );
         assert!(!sock.exists(), "terminate_owner() must unlink codex.sock");
-        assert!(!pid_path.exists(), "terminate_owner() must unlink app-server.pid");
+        assert!(
+            !pid_path.exists(),
+            "terminate_owner() must unlink app-server.pid"
+        );
     });
 }
 
@@ -707,18 +714,29 @@ async fn probe_socket_state_treats_stalled_listener_as_uncertain() {
 fn parse_linux_scope_unit_from_cgroup_validates_prefix_and_rejects_foreign_segments() {
     use nexus_harness_codex::app_server::supervisor::parse_linux_scope_unit_from_cgroup;
 
-    let valid = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-codex-s_1-123-1.scope\n";
+    let valid =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-codex-s_1-123-1.scope\n";
     assert_eq!(
         parse_linux_scope_unit_from_cgroup(valid, "nexus-codex-").as_deref(),
         Some("nexus-codex-s_1-123-1.scope")
     );
-    assert_eq!(parse_linux_scope_unit_from_cgroup(valid, "nexus-mux-"), None);
+    assert_eq!(
+        parse_linux_scope_unit_from_cgroup(valid, "nexus-mux-"),
+        None
+    );
 
-    let foreign = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-daemon.service\n";
-    assert_eq!(parse_linux_scope_unit_from_cgroup(foreign, "nexus-codex-"), None);
+    let foreign =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-daemon.service\n";
+    assert_eq!(
+        parse_linux_scope_unit_from_cgroup(foreign, "nexus-codex-"),
+        None
+    );
 
     let traversal = "0::/user.slice/nexus-codex-..evil.scope\n";
-    assert_eq!(parse_linux_scope_unit_from_cgroup(traversal, "nexus-codex-"), None);
+    assert_eq!(
+        parse_linux_scope_unit_from_cgroup(traversal, "nexus-codex-"),
+        None
+    );
 }
 
 #[cfg(unix)]
@@ -767,7 +785,10 @@ async fn adopted_handle_retirement_never_removes_replacement_server_endpoints() 
     // Retiring the stale adopted handle for A must leave B, its socket, and its PID file intact!
     adopted_a.terminate_owner().await;
 
-    assert!(server_b.socket().exists(), "replacement codex.sock must survive");
+    assert!(
+        server_b.socket().exists(),
+        "replacement codex.sock must survive"
+    );
     assert!(
         dir.join("app-server.pid").exists(),
         "replacement app-server.pid must survive"
@@ -802,7 +823,10 @@ fn adopted_handle_ignores_unattested_scope_unit_and_never_invokes_systemctl() {
         let systemctl = bin_dir.join("systemctl");
         std::fs::write(
             &systemctl,
-            format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", systemctl_log.display()),
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n",
+                systemctl_log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -902,7 +926,10 @@ fn hanging_systemd_run_probe_times_out_nonblocking_and_reaps_child() {
         let systemd_run = bin_dir.join("systemd-run");
         std::fs::write(
             &systemd_run,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", hang_pid.display()),
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                hang_pid.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&systemd_run, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -968,7 +995,11 @@ fn hanging_systemd_run_probe_times_out_nonblocking_and_reaps_child() {
             ticks.load(Ordering::Relaxed) >= 3,
             "sibling Tokio task must make progress while probe runs"
         );
-        let pid: u32 = std::fs::read_to_string(&hang_pid).unwrap().trim().parse().unwrap();
+        let pid: u32 = std::fs::read_to_string(&hang_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert!(
             nexus_common::process_ids::process_identity_for_pid(pid).is_none(),
             "timed-out systemd-run PID {pid} must be killed and reaped"
@@ -1007,7 +1038,10 @@ fn hanging_systemctl_stop_and_drop_are_bounded_and_reap_children() {
         let systemctl = bin_dir.join("systemctl");
         std::fs::write(
             &systemctl,
-            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", hang_pid.display()),
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                hang_pid.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1069,16 +1103,19 @@ fn hanging_systemctl_stop_and_drop_are_bounded_and_reap_children() {
         });
 
         let started = std::time::Instant::now();
-        let stopped =
-            nexus_harness_codex::app_server::supervisor::stop_scope_unit_bounded_async(
-                "nexus-codex-hang.scope",
-                std::time::Duration::from_millis(250),
-            )
-            .await;
+        let stopped = nexus_harness_codex::app_server::supervisor::stop_scope_unit_bounded_async(
+            "nexus-codex-hang.scope",
+            std::time::Duration::from_millis(250),
+        )
+        .await;
         assert!(!stopped);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         assert!(ticks.load(Ordering::Relaxed) >= 3);
-        let pid: u32 = std::fs::read_to_string(&hang_pid).unwrap().trim().parse().unwrap();
+        let pid: u32 = std::fs::read_to_string(&hang_pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         assert!(
             nexus_common::process_ids::process_identity_for_pid(pid).is_none(),
             "timed-out systemctl stop PID {pid} must be killed and reaped"
@@ -1198,8 +1235,8 @@ async fn supervision_liveness_reports_zombie_adopted_handle_as_dead() {
 }
 
 #[test]
-fn classify_recorded_process_status_fails_closed_on_probe_uncertainty_and_same_generation_pgid_change()
-{
+fn classify_recorded_process_status_fails_closed_on_probe_uncertainty_and_same_generation_pgid_change(
+) {
     use nexus_common::process_ids::{ProcessIdentity, ProcessIdentityProbe, RuntimeProcessIds};
     use nexus_harness_codex::app_server::supervisor::classify_recorded_process_status;
     use nexus_harness_codex::AppServerPidFile;
@@ -1262,7 +1299,12 @@ fn classify_recorded_process_status_fails_closed_on_probe_uncertainty_and_same_g
         is_live: false,
     };
     assert!(matches!(
-        classify_recorded_process_status(&record, 11, 22, ProcessIdentityProbe::Found(same_gen_zombie)),
+        classify_recorded_process_status(
+            &record,
+            11,
+            22,
+            ProcessIdentityProbe::Found(same_gen_zombie)
+        ),
         RecordedProcessStatus::Unknown(_)
     ));
 
@@ -1276,7 +1318,12 @@ fn classify_recorded_process_status_fails_closed_on_probe_uncertainty_and_same_g
         is_live: true,
     };
     assert_eq!(
-        classify_recorded_process_status(&record, 11, 22, ProcessIdentityProbe::Found(same_gen_live)),
+        classify_recorded_process_status(
+            &record,
+            11,
+            22,
+            ProcessIdentityProbe::Found(same_gen_live)
+        ),
         RecordedProcessStatus::Alive(RuntimeProcessIds {
             os_pid: 1234,
             os_pgid: 4321,
@@ -1588,26 +1635,46 @@ fn production_bounded_runner_cancellation_before_budget_kills_group_and_reaps() 
 async fn owned_child_reaping_preserves_live_owner_and_reaps_exact_exit() {
     let dir = tempdir("t636-owned-reap");
     let mut server = CodexAppServer::start(SupervisorOpts {
-        codex_exe: FAKE_BIN.to_string(), session_dir: dir.clone(),
-        codex_home: Some(dir.join("private-home")), model: None, bus_mcp: None,
-        mcp_hub: None, cwd: None,
+        codex_exe: FAKE_BIN.to_string(),
+        session_dir: dir.clone(),
+        codex_home: Some(dir.join("private-home")),
+        model: None,
+        bus_mcp: None,
+        mcp_hub: None,
+        cwd: None,
         env: vec![("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into())],
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let pid = server.process_ledger().unwrap().os_pid;
     for _ in 0..3 {
-        assert!(!server.reap_exited_owned_child(), "a live native owner must never be killed");
+        assert!(
+            !server.reap_exited_owned_child(),
+            "a live native owner must never be killed"
+        );
         assert!(server.try_is_alive());
     }
     // Only the test-created owned root is signalled; the production reaper receives no PID input.
-    unsafe { assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0); }
+    unsafe {
+        assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while server.try_is_alive() && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    assert!(!server.try_is_alive(), "the exact root must have exited before reaping");
+    assert!(
+        !server.try_is_alive(),
+        "the exact root must have exited before reaping"
+    );
     assert!(server.reap_exited_owned_child());
-    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "owned child must be reaped without another launch");
-    assert!(!server.reap_exited_owned_child(), "the same exit cannot be reaped twice");
+    assert!(
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "owned child must be reaped without another launch"
+    );
+    assert!(
+        !server.reap_exited_owned_child(),
+        "the same exit cannot be reaped twice"
+    );
     drop(server);
     cleanup(&dir);
 }

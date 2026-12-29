@@ -466,10 +466,10 @@ async fn hydrate_if_needed(
     tracker.global_bytes = 0;
     while let Some(row) = rows.next().await.map_err(store_err)? {
         let sid: String = row.get(0).map_err(store_err)?;
-        let count = usize::try_from(row.get::<i64>(1).map_err(store_err)?.max(0))
-            .unwrap_or(usize::MAX);
-        let bytes = usize::try_from(row.get::<i64>(2).map_err(store_err)?.max(0))
-            .unwrap_or(usize::MAX);
+        let count =
+            usize::try_from(row.get::<i64>(1).map_err(store_err)?.max(0)).unwrap_or(usize::MAX);
+        let bytes =
+            usize::try_from(row.get::<i64>(2).map_err(store_err)?.max(0)).unwrap_or(usize::MAX);
         if count > 0 {
             tracker.per_session.insert(sid, (count, bytes));
             tracker.global_rows = tracker.global_rows.saturating_add(count);
@@ -500,14 +500,8 @@ async fn prune_per_session(
                 .min(ROW_EVICTION_BATCH)
         } else {
             let excess_bytes = sess_bytes - bounds.max_bytes_per_session;
-            select_byte_eviction_count(
-                conn,
-                Some(session_id),
-                new_id,
-                excess_bytes,
-                sess_rows - 1,
-            )
-            .await?
+            select_byte_eviction_count(conn, Some(session_id), new_id, excess_bytes, sess_rows - 1)
+                .await?
         };
         if batch_limit == 0 {
             break;
@@ -550,14 +544,8 @@ async fn prune_global(
                 .min(ROW_EVICTION_BATCH)
         } else {
             let excess_bytes = tracker.global_bytes - bounds.max_global_bytes;
-            select_byte_eviction_count(
-                conn,
-                None,
-                new_id,
-                excess_bytes,
-                tracker.global_rows - 1,
-            )
-            .await?
+            select_byte_eviction_count(conn, None, new_id, excess_bytes, tracker.global_rows - 1)
+                .await?
         };
         if batch_limit == 0 {
             break;
@@ -594,30 +582,28 @@ async fn select_byte_eviction_count(
         return Ok(0);
     }
     let mut rows = match session_id {
-        Some(sid) => {
-            conn.query(
+        Some(sid) => conn
+            .query(
                 "SELECT length(CAST(data AS BLOB)) FROM mem.stream_events \
                  WHERE session_id = ?1 AND id < ?2 ORDER BY id ASC LIMIT ?3",
                 params![sid.to_string(), new_id, inspect_limit],
             )
             .await
-            .map_err(store_err)?
-        }
-        None => {
-            conn.query(
+            .map_err(store_err)?,
+        None => conn
+            .query(
                 "SELECT length(CAST(data AS BLOB)) FROM mem.stream_events \
                  WHERE id < ?1 ORDER BY id ASC LIMIT ?2",
                 params![new_id, inspect_limit],
             )
             .await
-            .map_err(store_err)?
-        }
+            .map_err(store_err)?,
     };
     let mut freed = 0usize;
     let mut count = 0usize;
     while let Some(row) = rows.next().await.map_err(store_err)? {
-        let row_bytes = usize::try_from(row.get::<i64>(0).map_err(store_err)?.max(0))
-            .unwrap_or(usize::MAX);
+        let row_bytes =
+            usize::try_from(row.get::<i64>(0).map_err(store_err)?.max(0)).unwrap_or(usize::MAX);
         count += 1;
         freed = freed.saturating_add(row_bytes);
         if freed >= excess_bytes {

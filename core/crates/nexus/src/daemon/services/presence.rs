@@ -668,7 +668,9 @@ impl PresenceWriter {
                     .as_ref()
                     .is_some_and(|h| h.fail_runtime_write);
                 fail.then(|| {
-                    NexusError::Store("injected runtime activation failure after Online write".into())
+                    NexusError::Store(
+                        "injected runtime activation failure after Online write".into(),
+                    )
                 })
             };
             #[cfg(not(test))]
@@ -941,7 +943,10 @@ impl PresenceWriter {
     /// Transition a live session and its runtime to `quota_exhausted` (never `busy`) with a fresh
     /// heartbeat and emit `WsEvent::AgentStatus` when the presence actually changes. Never
     /// clobbers `offline` or `needs_setup`. Returns `true` when the transition took effect.
-    pub(crate) async fn set_quota_exhausted(&self, session: &SessionId) -> Result<bool, NexusError> {
+    pub(crate) async fn set_quota_exhausted(
+        &self,
+        session: &SessionId,
+    ) -> Result<bool, NexusError> {
         let _transition = self.store.lock_presence_transition().await;
         if self.is_background_offline_fenced() {
             return Ok(false);

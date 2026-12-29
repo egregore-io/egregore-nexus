@@ -1112,8 +1112,7 @@ pub(super) async fn ensure_main_conversation_view(
                     != ComposerDraftState::Empty
             {
                 ctx.terminal.set_waiting_delivery_notice(Some(
-                    "bus message waiting: subagent view has an active draft; not switching"
-                        .into(),
+                    "bus message waiting: subagent view has an active draft; not switching".into(),
                 ));
                 return Err(headed_pre_entry_deferred_error(format!(
                     "{} is showing a subagent transcript view ({indicator}) with an active draft; \
@@ -1277,48 +1276,49 @@ async fn writable_composer(
     let mut attempted_quota_dismiss = false;
     let trace = crate::daemon::delivery_timeline::current_delivery_trace();
     let mut last_gate: Option<(String, Option<String>)> = None;
-    let mut note_gate = |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
-        if let Some(ref tr) = trace {
-            let key = (reason.to_string(), matched.map(str::to_string));
-            if last_gate.as_ref() != Some(&key) {
-                crate::daemon::delivery_timeline::log_gate_decision(
-                    &tr.session_id,
-                    target.label,
-                    &tr.message_ids,
-                    decision,
-                    reason,
-                    matched,
-                );
-                last_gate = Some(key);
-            }
-            let now = Instant::now();
-            if crate::daemon::delivery_timeline::is_snapshot_due(
-                &tr.session_id,
-                &tr.message_ids,
-                now,
-                crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
-            ) {
-                let owned_screen;
-                let screen = match pane {
-                    Some(s) => s,
-                    None => {
-                        owned_screen = target.terminal.contents();
-                        &owned_screen
-                    }
-                };
-                crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+    let mut note_gate =
+        |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
+            if let Some(ref tr) = trace {
+                let key = (reason.to_string(), matched.map(str::to_string));
+                if last_gate.as_ref() != Some(&key) {
+                    crate::daemon::delivery_timeline::log_gate_decision(
+                        &tr.session_id,
+                        target.label,
+                        &tr.message_ids,
+                        decision,
+                        reason,
+                        matched,
+                    );
+                    last_gate = Some(key);
+                }
+                let now = Instant::now();
+                if crate::daemon::delivery_timeline::is_snapshot_due(
                     &tr.session_id,
                     &tr.message_ids,
-                    reason,
-                    matched,
-                    screen,
-                    target.strategy,
                     now,
                     crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
-                );
+                ) {
+                    let owned_screen;
+                    let screen = match pane {
+                        Some(s) => s,
+                        None => {
+                            owned_screen = target.terminal.contents();
+                            &owned_screen
+                        }
+                    };
+                    crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                        &tr.session_id,
+                        &tr.message_ids,
+                        reason,
+                        matched,
+                        screen,
+                        target.strategy,
+                        now,
+                        crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                    );
+                }
             }
-        }
-    };
+        };
     let mut waiting: String;
     loop {
         if !target.owner.is_current() {
@@ -1413,7 +1413,9 @@ async fn writable_composer(
                         quota_hit.reset_at.as_deref(),
                         Some(&full),
                     );
-                    target.terminal.set_waiting_delivery_notice(Some(notice.clone()));
+                    target
+                        .terminal
+                        .set_waiting_delivery_notice(Some(notice.clone()));
                     let has_timer = trace.as_ref().is_some_and(|tr| {
                         crate::daemon::quota_exhausted::has_reset_timer(
                             &nexus_contracts::SessionId(tr.session_id.clone()),
@@ -1746,10 +1748,7 @@ impl UnreadableHoldState {
             self.notice_shown = false;
             target.terminal.set_waiting_delivery_notice(None);
             if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
-                crate::daemon::delivery_timeline::clear_held(
-                    &trace.session_id,
-                    &trace.message_ids,
-                );
+                crate::daemon::delivery_timeline::clear_held(&trace.session_id, &trace.message_ids);
             }
         }
         if self.stuck_reported {
@@ -1965,7 +1964,8 @@ async fn submit_paste(
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
                     }
-                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
                         crate::daemon::delivery_timeline::log_receipt(
                             &trace.session_id,
                             &trace.message_ids,
@@ -1987,13 +1987,18 @@ async fn submit_paste(
                 if hold {
                     // Never press Enter into a question, and never take our paste back under
                     // one: hold it with no deadline and press Enter once it settles.
-                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
                         if let Some(ref screen) = full_pane {
                             let matched = target.strategy.blocking_dialog(screen);
                             crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
                                 &trace.session_id,
                                 &trace.message_ids,
-                                if matched.is_some() { "dialog_detected" } else { "question_open" },
+                                if matched.is_some() {
+                                    "dialog_detected"
+                                } else {
+                                    "question_open"
+                                },
                                 matched,
                                 screen,
                                 target.strategy,
@@ -2041,9 +2046,8 @@ async fn submit_paste(
                             )
                             .await
                                 && !(evidence.accepted)()
-                                && !typed.is_some_and(|serial| {
-                                    target.owner.typed_seen(serial).is_some()
-                                })
+                                && !typed
+                                    .is_some_and(|serial| target.owner.typed_seen(serial).is_some())
                             {
                                 headed_pre_entry_deferred_error(format!(
                                     "{} composer kept the paste through {enters} Enter \
@@ -2350,11 +2354,9 @@ async fn submit_paste(
                                 )
                                 .await;
                                 if ok && composer_state(target) == ComposerDraftState::Empty {
-                                    target
-                                        .owner
-                                        .retire_unsubmitted_paste_if_painted(
-                                            target.terminal.key_seq(),
-                                        );
+                                    target.owner.retire_unsubmitted_paste_if_painted(
+                                        target.terminal.key_seq(),
+                                    );
                                     true
                                 } else {
                                     false
@@ -3316,7 +3318,9 @@ pub(super) async fn clear_interrupted_operator_if_visible(
     }
     let (matched, lines) = match composer_state(target) {
         ComposerDraftState::Readable(draft) => (
-            target.owner.match_interrupted_readable(&draft, key_seq, None),
+            target
+                .owner
+                .match_interrupted_readable(&draft, key_seq, None),
             draft.lines().count().max(1),
         ),
         ComposerDraftState::Uncertain(_)

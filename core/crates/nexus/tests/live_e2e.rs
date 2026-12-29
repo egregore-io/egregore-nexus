@@ -245,7 +245,9 @@ async fn live_claude_fork_truncates_and_resumes_with_truncated_history() {
         ),
     )
     .await;
-    let fork_res = fork.result.expect("Nexus session/fork on real Claude JSONL ok");
+    let fork_res = fork
+        .result
+        .expect("Nexus session/fork on real Claude JSONL ok");
     let forked_native = fork_res["nativeSessionId"]
         .as_str()
         .expect("forked nativeSessionId")
@@ -454,7 +456,11 @@ async fn live_codex_app_server_fork_truncates_and_resumes_with_truncated_history
     );
     let orig_saved = client.thread_read_saved(&orig_thread_id).await.unwrap();
     let orig_turns = orig_saved["thread"]["turns"].as_array().unwrap();
-    assert_eq!(orig_turns.len(), 2, "original codex thread must remain untouched");
+    assert_eq!(
+        orig_turns.len(),
+        2,
+        "original codex thread must remain untouched"
+    );
 
     // Resume / run a real turn on the forked thread proving truncated recall (ALPHA, not BETA).
     let turn3_id = client

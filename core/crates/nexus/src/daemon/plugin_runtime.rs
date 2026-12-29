@@ -21,9 +21,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::cli::plugin_registry::{
-    ExtensionPointKind, PluginFailMode, PluginTransportMode,
-};
+use crate::cli::plugin_registry::{ExtensionPointKind, PluginFailMode, PluginTransportMode};
 use crate::daemon::plugin_calls::{self, CallFailure, Ended, PluginCall};
 use crate::daemon::plugin_manager::{PluginManager, ResolvedExtensionBinding};
 use crate::daemon::plugin_output::PluginOutput;
@@ -205,9 +203,13 @@ fn apply_plugin_subprocess_env(
 
 fn build_plugin_command(binary_path: &Path) -> Result<Command, String> {
     if crate::gateway_lifecycle::is_js_script_path(binary_path) {
-        let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary_path).map_err(
-            |e| format!("resolve node for plugin script {}: {e}", binary_path.display()),
-        )?;
+        let node =
+            crate::gateway_lifecycle::resolve_node_for_launcher(binary_path).map_err(|e| {
+                format!(
+                    "resolve node for plugin script {}: {e}",
+                    binary_path.display()
+                )
+            })?;
         let mut cmd = Command::new(node);
         cmd.arg(binary_path);
         Ok(cmd)
@@ -538,10 +540,13 @@ impl PluginWorkerPool {
         // Generation fence: if plugin was disabled/upgraded while waiting in queue, abort cleanly!
         if slot.generation.load(std::sync::atomic::Ordering::SeqCst) != gen_before {
             timing.total_ms = total_start.elapsed().as_millis() as u64;
-            return Err(CallFailure::failed("stale_generation", format!(
-                "plugin '{}' was disabled or upgraded while request was queued",
-                binding.plugin_id
-            )));
+            return Err(CallFailure::failed(
+                "stale_generation",
+                format!(
+                    "plugin '{}' was disabled or upgraded while request was queued",
+                    binding.plugin_id
+                ),
+            ));
         }
 
         // Take ownership of the worker OUT of `*guard` during the async RPC call!
@@ -760,10 +765,13 @@ impl PluginWorkerPool {
             }
         }
         timing.total_ms = total_start.elapsed().as_millis() as u64;
-        Err(CallFailure::failed("error", format!(
-            "plugin '{}' worker failed on '{}'",
-            binding.plugin_id, binding.binding.rpc
-        )))
+        Err(CallFailure::failed(
+            "error",
+            format!(
+                "plugin '{}' worker failed on '{}'",
+                binding.plugin_id, binding.binding.rpc
+            ),
+        ))
     }
 }
 
@@ -786,12 +794,13 @@ async fn invoke_oneshot(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| {
-            let program = binding.binary_path.display();
-            CallFailure::failed("spawn_error", format!("spawn plugin oneshot {program}: {e}"))
-        })?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let program = binding.binary_path.display();
+        CallFailure::failed(
+            "spawn_error",
+            format!("spawn plugin oneshot {program}: {e}"),
+        )
+    })?;
     let _running = RunningProgram::new(programs, &child, &binding.plugin_id);
     let output = child
         .stderr
@@ -1189,7 +1198,9 @@ fn validate_proxy_upstream_override(raw: &str) -> Result<(String, String), Strin
         let after_slash = clean_path.strip_prefix('/').unwrap_or(clean_path);
         for seg in after_slash.split('/') {
             if seg.is_empty() || seg == "." || seg == ".." {
-                return Err("upstream override path contains empty or dot traversal segment".into());
+                return Err(
+                    "upstream override path contains empty or dot traversal segment".into(),
+                );
             }
             let lower = seg.to_ascii_lowercase();
             if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
@@ -1333,10 +1344,8 @@ fn apply_header_mutations_to_params(
                 );
             }
         }
-        let merged = merge_comma_header_tokens(
-            (!combined.is_empty()).then_some(combined.as_str()),
-            extra,
-        );
+        let merged =
+            merge_comma_header_tokens((!combined.is_empty()).then_some(combined.as_str()), extra);
         pairs.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
         if !merged.is_empty() {
             pairs.push((name.clone(), merged));
@@ -1413,10 +1422,7 @@ pub struct PluginRuntime {
 }
 
 impl PluginRuntime {
-    pub fn new(
-        manager: Arc<PluginManager>,
-        workers: Arc<PluginWorkerPool>,
-    ) -> Arc<Self> {
+    pub fn new(manager: Arc<PluginManager>, workers: Arc<PluginWorkerPool>) -> Arc<Self> {
         Arc::new(Self {
             manager,
             workers,
@@ -1672,16 +1678,25 @@ impl PluginRuntime {
 
     /// 1. `session.resolve`: returns first non-null resolution in ascending `(order, plugin_id)` order.
     /// Zero-plugin fast path returns `Ok(None)` immediately.
-    pub async fn dispatch_session_resolve(&self, params: Value) -> Result<Option<Value>, ContractError> {
+    pub async fn dispatch_session_resolve(
+        &self,
+        params: Value,
+    ) -> Result<Option<Value>, ContractError> {
         self.wait_and_check_point_ready(
             ExtensionPointKind::SessionResolve,
             std::time::Duration::from_secs(30),
         )
         .await?;
-        if !self.manager.has_bindings_for(ExtensionPointKind::SessionResolve) {
+        if !self
+            .manager
+            .has_bindings_for(ExtensionPointKind::SessionResolve)
+        {
             return Ok(None);
         }
-        for binding in self.manager.bindings_for(ExtensionPointKind::SessionResolve) {
+        for binding in self
+            .manager
+            .bindings_for(ExtensionPointKind::SessionResolve)
+        {
             match self.invoke_binding(&binding, &params).await {
                 Ok(val) if !val.is_null() => return Ok(Some(val)),
                 Ok(_) => continue,
@@ -1702,7 +1717,10 @@ impl PluginRuntime {
             std::time::Duration::from_secs(30),
         )
         .await?;
-        if !self.manager.has_bindings_for(ExtensionPointKind::AuthClaims) {
+        if !self
+            .manager
+            .has_bindings_for(ExtensionPointKind::AuthClaims)
+        {
             return Ok(BTreeMap::new());
         }
         let mut merged = BTreeMap::new();
@@ -2366,34 +2384,38 @@ impl PluginRuntime {
             std::time::Duration::from_secs(30),
         )
         .await?;
-        if !self.manager.has_bindings_for(ExtensionPointKind::SessionContext) {
+        if !self
+            .manager
+            .has_bindings_for(ExtensionPointKind::SessionContext)
+        {
             return Ok(SessionContextResult::default());
         }
         let mut out = SessionContextResult::default();
-        for binding in self.manager.bindings_for(ExtensionPointKind::SessionContext) {
+        for binding in self
+            .manager
+            .bindings_for(ExtensionPointKind::SessionContext)
+        {
             let step_params = json!({
                 "input": params,
                 "current": out,
             });
             match self.invoke_binding(&binding, &step_params).await {
                 Ok(Value::Null) => continue,
-                Ok(val) => {
-                    match serde_json::from_value::<SessionContextResult>(val) {
-                        Ok(part) => {
-                            if part.start_pointer_line.is_some() {
-                                out.start_pointer_line = part.start_pointer_line;
-                            }
-                            out.extra_lines.extend(part.extra_lines);
-                            out.metadata.extend(part.metadata);
+                Ok(val) => match serde_json::from_value::<SessionContextResult>(val) {
+                    Ok(part) => {
+                        if part.start_pointer_line.is_some() {
+                            out.start_pointer_line = part.start_pointer_line;
                         }
-                        Err(e) => {
-                            Self::handle_dispatch_error(
-                                &binding,
-                                format!("invalid session.context payload: {e}"),
-                            )?;
-                        }
+                        out.extra_lines.extend(part.extra_lines);
+                        out.metadata.extend(part.metadata);
                     }
-                }
+                    Err(e) => {
+                        Self::handle_dispatch_error(
+                            &binding,
+                            format!("invalid session.context payload: {e}"),
+                        )?;
+                    }
+                },
                 Err(err) => Self::handle_dispatch_error(&binding, err)?,
             }
         }
@@ -2402,7 +2424,10 @@ impl PluginRuntime {
 
     /// 6. `lifecycle.transition`: broadcasts session lifecycle transition observations in order.
     /// Zero-plugin fast path returns `0` immediately.
-    pub async fn dispatch_lifecycle_transition(&self, params: Value) -> Result<usize, ContractError> {
+    pub async fn dispatch_lifecycle_transition(
+        &self,
+        params: Value,
+    ) -> Result<usize, ContractError> {
         self.wait_and_check_point_ready(
             ExtensionPointKind::LifecycleTransition,
             std::time::Duration::from_secs(30),
@@ -2626,7 +2651,10 @@ impl PluginRuntime {
             .await
             .map_err(|err| ContractError {
                 code: codes::INTERNAL_ERROR,
-                message: format!("plugin '{}' MCP tool '{tool_name}' failed: {err}", binding.plugin_id),
+                message: format!(
+                    "plugin '{}' MCP tool '{tool_name}' failed: {err}",
+                    binding.plugin_id
+                ),
             })
     }
 
@@ -2666,7 +2694,9 @@ impl PluginRuntime {
         point: ExtensionPointKind,
         timeout: std::time::Duration,
     ) -> Result<(), ContractError> {
-        self.manager.wait_and_check_point_ready(point, timeout).await
+        self.manager
+            .wait_and_check_point_ready(point, timeout)
+            .await
     }
 
     /// True once daemon post-IPC plugin storage migrations have settled.
@@ -2731,7 +2761,9 @@ impl PluginRuntime {
                 message: format!("identities inbox handoff failed: {err}"),
             })?;
         Ok(Some(
-            val.get("inserted").and_then(|v| v.as_bool()).unwrap_or(false),
+            val.get("inserted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         ))
     }
 
@@ -2775,17 +2807,29 @@ impl PluginRuntime {
         &self,
         store: &nexus_store::Store,
     ) -> Result<usize, nexus_common::NexusError> {
-        use nexus_store::repos::thread_history;
         use nexus_common::NexusError;
-        let Some(binding) = self.identities_inbox_binding() else { return Ok(0); };
-        if !store.has_split_authority() { return Ok(0); }
+        use nexus_store::repos::thread_history;
+        let Some(binding) = self.identities_inbox_binding() else {
+            return Ok(0);
+        };
+        if !store.has_split_authority() {
+            return Ok(0);
+        }
         let keys = thread_history::inbox_pending(store).await?;
-        if keys.is_empty() {return Ok(0);}
+        if keys.is_empty() {
+            return Ok(0);
+        }
         let cleanup = store.delivery_retention().dm_cleanup_on_delivery;
-        let response = self.invoke_binding(&binding, &json!({
-            "action":"call", "tool":"inbox__apply_receipts", "isOperator":true,
-            "arguments":{"keys":keys, "cleanup":cleanup}
-        })).await.map_err(|_| NexusError::Store("inbox receipt worker unavailable".into()))?;
+        let response = self
+            .invoke_binding(
+                &binding,
+                &json!({
+                    "action":"call", "tool":"inbox__apply_receipts", "isOperator":true,
+                    "arguments":{"keys":keys, "cleanup":cleanup}
+                }),
+            )
+            .await
+            .map_err(|_| NexusError::Store("inbox receipt worker unavailable".into()))?;
         if response.get("verified").and_then(Value::as_u64) != Some(keys.len() as u64) {
             return Err(NexusError::Store("incomplete inbox acknowledgement".into()));
         }
@@ -3052,7 +3096,14 @@ mod worker_restart_tests {
         ) -> Result<(Value, WorkerRpcTiming), String> {
             let mut timing = WorkerRpcTiming::default();
             self.call_worker(
-                binding, nexus_home, db_token, request_id, trace_id, request_line, timeout, &mut timing,
+                binding,
+                nexus_home,
+                db_token,
+                request_id,
+                trace_id,
+                request_line,
+                timeout,
+                &mut timing,
             )
             .await
             .map(|value| (value, timing))
@@ -3076,8 +3127,7 @@ mod worker_restart_tests {
             ),
         )
         .expect("write script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let binding = ResolvedExtensionBinding {
             plugin_id: "test-flaky".into(),
@@ -3128,7 +3178,10 @@ mod worker_restart_tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let ceiling = ExtensionPointKind::ProxyRequest.default_timeout_ceiling_ms();
-        assert!(ceiling >= 15_000, "ProxyRequest ceiling must cover bounded OAuth refresh");
+        assert!(
+            ceiling >= 15_000,
+            "ProxyRequest ceiling must cover bounded OAuth refresh"
+        );
         let binding = ResolvedExtensionBinding {
             plugin_id: "test-slow-refresh".into(),
             plugin_display_name: None,
@@ -3145,7 +3198,8 @@ mod worker_restart_tests {
             effective_timeout_ms: ceiling,
         };
         let pool = PluginWorkerPool::new();
-        let req_line = r#"{"jsonrpc":"2.0","id":"req-slow","method":"test.proxy_request","params":{}}"#;
+        let req_line =
+            r#"{"jsonrpc":"2.0","id":"req-slow","method":"test.proxy_request","params":{}}"#;
         let result = pool
             .invoke_worker(
                 &binding,
@@ -3227,14 +3281,20 @@ mod worker_restart_tests {
         assert_eq!(res1["allow"], json!(true));
         assert_eq!(res2["allow"], json!(true));
         assert!(timing1.spawned, "first request must record cold spawn");
-        assert!(timing1.rpc_ms >= 100, "first request must measure rpc_ms ({timing1:?})");
+        assert!(
+            timing1.rpc_ms >= 100,
+            "first request must measure rpc_ms ({timing1:?})"
+        );
         assert!(!timing2.spawned, "second request must reuse warm worker");
         assert_eq!(timing2.spawn_ms, 0);
         assert!(
             timing2.queue_wait_ms >= 50,
             "second request must measure queue_wait_ms while waiting for first ({timing2:?})"
         );
-        assert!(timing2.rpc_ms >= 100, "second request must measure rpc_ms ({timing2:?})");
+        assert!(
+            timing2.rpc_ms >= 100,
+            "second request must measure rpc_ms ({timing2:?})"
+        );
 
         // Timeout error must include structured phase breakdown + trace_id.
         let timeout_err = pool
@@ -3252,7 +3312,10 @@ mod worker_restart_tests {
         assert!(timeout_err.contains("queue_wait_ms="), "err={timeout_err}");
         assert!(timeout_err.contains("spawn_ms="), "err={timeout_err}");
         assert!(timeout_err.contains("rpc_ms="), "err={timeout_err}");
-        assert!(timeout_err.contains("trace_id=tr_worker_timeout"), "err={timeout_err}");
+        assert!(
+            timeout_err.contains("trace_id=tr_worker_timeout"),
+            "err={timeout_err}"
+        );
 
         pool.stop_worker("proxy").await;
     }
@@ -3266,11 +3329,26 @@ mod worker_restart_tests {
             ("SystemRoot".to_string(), r"C:\Windows".to_string()),
             ("windir".to_string(), r"C:\Windows".to_string()),
             ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
-            ("APPDATA".to_string(), r"C:\Users\alice\AppData\Roaming".to_string()),
-            ("LOCALAPPDATA".to_string(), r"C:\Users\alice\AppData\Local".to_string()),
-            ("TEMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
-            ("TMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
-            ("ComSpec".to_string(), r"C:\Windows\System32\cmd.exe".to_string()),
+            (
+                "APPDATA".to_string(),
+                r"C:\Users\alice\AppData\Roaming".to_string(),
+            ),
+            (
+                "LOCALAPPDATA".to_string(),
+                r"C:\Users\alice\AppData\Local".to_string(),
+            ),
+            (
+                "TEMP".to_string(),
+                r"C:\Users\alice\AppData\Local\Temp".to_string(),
+            ),
+            (
+                "TMP".to_string(),
+                r"C:\Users\alice\AppData\Local\Temp".to_string(),
+            ),
+            (
+                "ComSpec".to_string(),
+                r"C:\Windows\System32\cmd.exe".to_string(),
+            ),
             ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
             ("ANTHROPIC_API_KEY".to_string(), "sk-secret".to_string()),
             ("NEXUS_CLIENT_KEY".to_string(), "nxk-secret".to_string()),
@@ -3283,9 +3361,18 @@ mod worker_restart_tests {
                 .into_iter()
                 .collect();
         assert_eq!(unix_env.get("PATH").map(String::as_str), Some("/usr/bin"));
-        assert_eq!(unix_env.get("HOME").map(String::as_str), Some("/home/alice"));
-        assert_eq!(unix_env.get("NEXUS_PLUGIN_ID").map(String::as_str), Some("mcp-hub"));
-        assert_eq!(unix_env.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str), Some("tok-1"));
+        assert_eq!(
+            unix_env.get("HOME").map(String::as_str),
+            Some("/home/alice")
+        );
+        assert_eq!(
+            unix_env.get("NEXUS_PLUGIN_ID").map(String::as_str),
+            Some("mcp-hub")
+        );
+        assert_eq!(
+            unix_env.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str),
+            Some("tok-1")
+        );
         assert!(!unix_env.contains_key("SystemRoot"));
         assert!(!unix_env.contains_key("USERPROFILE"));
         assert!(!unix_env.contains_key("ANTHROPIC_API_KEY"));
@@ -3296,13 +3383,34 @@ mod worker_restart_tests {
             plugin_subprocess_env_entries(&source, true, home, "identities", None)
                 .into_iter()
                 .collect();
-        assert_eq!(win_env.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
-        assert_eq!(win_env.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
-        assert_eq!(win_env.get("USERPROFILE").map(String::as_str), Some(r"C:\Users\alice"));
-        assert_eq!(win_env.get("COMSPEC").map(String::as_str), Some(r"C:\Windows\System32\cmd.exe"));
-        assert_eq!(win_env.get("PATHEXT").map(String::as_str), Some(".COM;.EXE;.BAT;.CMD"));
-        assert_eq!(win_env.get("TEMP").map(String::as_str), Some(r"C:\Users\alice\AppData\Local\Temp"));
-        assert_eq!(win_env.get("NEXUS_PLUGIN_ID").map(String::as_str), Some("identities"));
+        assert_eq!(
+            win_env.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            win_env.get("WINDIR").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            win_env.get("USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\alice")
+        );
+        assert_eq!(
+            win_env.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            win_env.get("PATHEXT").map(String::as_str),
+            Some(".COM;.EXE;.BAT;.CMD")
+        );
+        assert_eq!(
+            win_env.get("TEMP").map(String::as_str),
+            Some(r"C:\Users\alice\AppData\Local\Temp")
+        );
+        assert_eq!(
+            win_env.get("NEXUS_PLUGIN_ID").map(String::as_str),
+            Some("identities")
+        );
         assert!(!win_env.contains_key("NEXUS_PLUGIN_DB_TOKEN"));
         assert!(!win_env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!win_env.contains_key("NEXUS_CLIENT_KEY"));
@@ -3457,7 +3565,10 @@ mod proxy_request_chain_tests {
         };
         ActivePluginRuntime {
             id: id.to_string(),
-            install_dir: binary.parent().unwrap_or_else(|| Path::new("/tmp")).to_path_buf(),
+            install_dir: binary
+                .parent()
+                .unwrap_or_else(|| Path::new("/tmp"))
+                .to_path_buf(),
             binary_path: binary,
             activated_binary: None,
             state_dir: id.to_string(),
@@ -3466,22 +3577,13 @@ mod proxy_request_chain_tests {
         }
     }
 
-    fn make_runtime(
-        nexus_home: &Path,
-        plugins: Vec<ActivePluginRuntime>,
-    ) -> Arc<PluginRuntime> {
+    fn make_runtime(nexus_home: &Path, plugins: Vec<ActivePluginRuntime>) -> Arc<PluginRuntime> {
         let retention = Arc::new(RwLock::new(RetentionRegistry::default()));
         let workers = PluginWorkerPool::new();
-        let manager = PluginManager::new_with_worker_pool(
-            nexus_home,
-            None,
-            retention,
-            Arc::clone(&workers),
-        );
-        let active: BTreeMap<String, ActivePluginRuntime> = plugins
-            .into_iter()
-            .map(|p| (p.id.clone(), p))
-            .collect();
+        let manager =
+            PluginManager::new_with_worker_pool(nexus_home, None, retention, Arc::clone(&workers));
+        let active: BTreeMap<String, ActivePluginRuntime> =
+            plugins.into_iter().map(|p| (p.id.clone(), p)).collect();
         manager.install_test_active_plugins(active);
         PluginRuntime::new(manager, workers)
     }
@@ -3549,8 +3651,20 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersAppend":{{"x
         let runtime = make_runtime(
             &nexus_home,
             vec![
-                make_active_plugin("first-mod", first_script, 100, 3_000, PluginFailMode::Closed),
-                make_active_plugin("second-mod", second_script, 200, 3_000, PluginFailMode::Closed),
+                make_active_plugin(
+                    "first-mod",
+                    first_script,
+                    100,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
+                make_active_plugin(
+                    "second-mod",
+                    second_script,
+                    200,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
             ],
         );
 
@@ -3584,7 +3698,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersAppend":{{"x
             Some("from-first")
         );
         assert_eq!(
-            decision.headers_append.get("x-features").map(String::as_str),
+            decision
+                .headers_append
+                .get("x-features")
+                .map(String::as_str),
             Some("feat-a,feat-b")
         );
         assert_eq!(
@@ -3629,11 +3746,7 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersAppend":{{"x
         let nexus_home = dir.path().join("nexus");
         std::fs::create_dir_all(&nexus_home).expect("mkdir");
 
-        let slow_open = write_script(
-            dir.path(),
-            "slow-open.sh",
-            "#!/bin/sh\nsleep 2\n",
-        );
+        let slow_open = write_script(dir.path(), "slow-open.sh", "#!/bin/sh\nsleep 2\n");
         let ok_next = write_script(
             dir.path(),
             "ok-next.sh",
@@ -3664,7 +3777,10 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"allow":true,"headersSet":{"x-after
         assert!(decision.modified);
         assert_eq!(decision.actor.as_deref(), Some("ok-next"));
         assert_eq!(
-            decision.headers_set.get("x-after-timeout").map(String::as_str),
+            decision
+                .headers_set
+                .get("x-after-timeout")
+                .map(String::as_str),
             Some("ok")
         );
     }
@@ -3675,11 +3791,7 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"allow":true,"headersSet":{"x-after
         let nexus_home = dir.path().join("nexus");
         std::fs::create_dir_all(&nexus_home).expect("mkdir");
 
-        let slow_closed = write_script(
-            dir.path(),
-            "slow-closed.sh",
-            "#!/bin/sh\nsleep 2\n",
-        );
+        let slow_closed = write_script(dir.path(), "slow-closed.sh", "#!/bin/sh\nsleep 2\n");
 
         let runtime = make_runtime(
             &nexus_home,
@@ -3982,7 +4094,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersSet":{{"Auth
             3_000,
             PluginFailMode::Closed,
         );
-        accounts.manifest.capabilities.push("accounts.provider".to_string());
+        accounts
+            .manifest
+            .capabilities
+            .push("accounts.provider".to_string());
 
         let rt = make_runtime(&nexus_home, vec![high_order, accounts]);
         let decision = rt
@@ -3995,7 +4110,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersSet":{{"Auth
 
         // Execution order MUST be regular plugin first, accounts strictly last.
         let trace = std::fs::read_to_string(&trace_file).expect("read trace");
-        assert_eq!(trace.lines().collect::<Vec<_>>(), vec!["high-order", "accounts"]);
+        assert_eq!(
+            trace.lines().collect::<Vec<_>>(),
+            vec!["high-order", "accounts"]
+        );
 
         // High-order plugin MUST NOT have seen the login injected by accounts.
         let seen_raw = std::fs::read_to_string(&observer_seen).expect("read seen");
@@ -4004,7 +4122,10 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"allow":true,"headersSet":{{"Auth
 
         // Decision carries aggregated redact lists and failMode flags.
         assert!(decision.request_fail_closed);
-        assert!(decision.redact_headers.iter().any(|h| h == "x-goog-api-key"));
+        assert!(decision
+            .redact_headers
+            .iter()
+            .any(|h| h == "x-goog-api-key"));
         assert!(decision.redact_headers.iter().any(|h| h == "authorization"));
         assert!(decision.redact_query_params.iter().any(|p| p == "key"));
         assert!(decision.redact_query_params.iter().any(|p| p == "api_key"));
@@ -4087,18 +4208,11 @@ mod proxy_response_chain_tests {
         }
     }
 
-    fn make_runtime(
-        nexus_home: &Path,
-        plugins: Vec<ActivePluginRuntime>,
-    ) -> Arc<PluginRuntime> {
+    fn make_runtime(nexus_home: &Path, plugins: Vec<ActivePluginRuntime>) -> Arc<PluginRuntime> {
         let retention = Arc::new(RwLock::new(RetentionRegistry::default()));
         let workers = PluginWorkerPool::new();
-        let manager = PluginManager::new_with_worker_pool(
-            nexus_home,
-            None,
-            retention,
-            Arc::clone(&workers),
-        );
+        let manager =
+            PluginManager::new_with_worker_pool(nexus_home, None, retention, Arc::clone(&workers));
         let active: BTreeMap<String, ActivePluginRuntime> =
             plugins.into_iter().map(|p| (p.id.clone(), p)).collect();
         manager.install_test_active_plugins(active);
@@ -4192,8 +4306,20 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"action":"replace","data":"{}"}}}
         let runtime = make_runtime(
             &nexus_home,
             vec![
-                make_response_plugin("first-replacer", first_script, 100, 3_000, PluginFailMode::Closed),
-                make_response_plugin("second-replacer", second_script, 200, 3_000, PluginFailMode::Closed),
+                make_response_plugin(
+                    "first-replacer",
+                    first_script,
+                    100,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
+                make_response_plugin(
+                    "second-replacer",
+                    second_script,
+                    200,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
             ],
         );
 
@@ -4253,8 +4379,20 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"action":"pass","headersSet":{{"x
         let runtime = make_runtime(
             &nexus_home,
             vec![
-                make_response_plugin("head-first", first_script, 100, 3_000, PluginFailMode::Closed),
-                make_response_plugin("head-second", second_script, 200, 3_000, PluginFailMode::Closed),
+                make_response_plugin(
+                    "head-first",
+                    first_script,
+                    100,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
+                make_response_plugin(
+                    "head-second",
+                    second_script,
+                    200,
+                    3_000,
+                    PluginFailMode::Closed,
+                ),
             ],
         );
 
@@ -4282,7 +4420,9 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"action":"pass","headersSet":{{"x
 
         let seen_raw = std::fs::read_to_string(&seen_file).expect("read seen");
         let seen_doc: Value = serde_json::from_str(seen_raw.trim()).expect("parse seen");
-        let headers = seen_doc["params"]["headers"].as_array().expect("headers array");
+        let headers = seen_doc["params"]["headers"]
+            .as_array()
+            .expect("headers array");
         assert!(!headers.iter().any(|h| h[0] == json!("x-drop")));
         assert!(headers
             .iter()
@@ -4369,12 +4509,12 @@ printf '{{"jsonrpc":"2.0","id":"%s","result":{{"action":"pass"}}}}\n' "$req_id"
         assert_eq!(stop_decision.actor.as_deref(), Some("stopper"));
         assert_eq!(stop_decision.status, Some(422));
         assert_eq!(stop_decision.reason.as_deref(), Some("content_policy"));
-        assert_eq!(stop_decision.data.as_deref(), Some(error_frame_b64.as_str()));
-        assert_eq!(stop_decision.body, Some(json!({ "error": "stopped" })));
-        assert!(
-            !marker.exists(),
-            "later plugin must NOT execute after stop"
+        assert_eq!(
+            stop_decision.data.as_deref(),
+            Some(error_frame_b64.as_str())
         );
+        assert_eq!(stop_decision.body, Some(json!({ "error": "stopped" })));
+        assert!(!marker.exists(), "later plugin must NOT execute after stop");
     }
 
     #[tokio::test]
@@ -4407,7 +4547,13 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"action":"stop","data":"!!!not-base
         let open_rt = make_runtime(
             &nexus_home,
             vec![
-                make_response_plugin("slow-open", slow_script.clone(), 100, 80, PluginFailMode::Open),
+                make_response_plugin(
+                    "slow-open",
+                    slow_script.clone(),
+                    100,
+                    80,
+                    PluginFailMode::Open,
+                ),
                 make_response_plugin(
                     "bad-replace-open",
                     bad_b64_replace.clone(),
@@ -4503,7 +4649,10 @@ printf '{"jsonrpc":"2.0","id":"%s","result":{"action":"stop","data":"!!!not-base
         );
         assert_eq!(
             validate_proxy_upstream_override("https://api.example.com/v1").unwrap(),
-            ("https://api.example.com/v1".into(), "api.example.com".into())
+            (
+                "https://api.example.com/v1".into(),
+                "api.example.com".into()
+            )
         );
         assert!(validate_proxy_upstream_override("http://api.example.com/v1").is_err());
         assert!(validate_proxy_upstream_override("http://10.0.0.5:11434").is_err());

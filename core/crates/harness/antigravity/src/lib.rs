@@ -177,7 +177,11 @@ impl Harness for AntigravityHarness {
         requested_cwd: Option<String>,
         _is_resume: bool,
     ) -> HarnessLaunchSpec {
-        let cwd = match requested_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let cwd = match requested_cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(target) => target.to_string(),
             None => neutral_non_nexus_fallback_cwd(),
         };

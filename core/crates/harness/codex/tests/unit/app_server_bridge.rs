@@ -53,7 +53,12 @@ fn newest_rollout_walks_recursively_and_ignores_non_rollouts() {
 #[test]
 fn adaptive_resume_timeout_keeps_base_for_missing_and_small_rollouts() {
     let base = Duration::from_secs(30);
-    for bytes in [None, Some(0), Some(10 * 1024 * 1024), Some(64 * 1024 * 1024)] {
+    for bytes in [
+        None,
+        Some(0),
+        Some(10 * 1024 * 1024),
+        Some(64 * 1024 * 1024),
+    ] {
         assert_eq!(
             adaptive_resume_timeout_for_rollout_bytes(base, bytes),
             base,
@@ -185,7 +190,10 @@ fn recommended_revive_timeout_scales_from_rollout_file_size_without_migrating() 
         "1.4 GiB rollout must scale cleanly within cap, got {large_budget:?}"
     );
     assert!(
-        !canonical.join("sessions").join("rollout-large.jsonl").exists(),
+        !canonical
+            .join("sessions")
+            .join("rollout-large.jsonl")
+            .exists(),
         "read-only timeout recommendation must never migrate rollouts"
     );
 

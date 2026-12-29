@@ -89,7 +89,10 @@ fn codex_acp_manual_compaction_lifecycle_links_started_and_ended_or_clears_fail_
     assert_eq!(drained[1].kind, AgentUpdateKind::Compaction);
     assert_eq!(drained[1].data["phase"], "ended");
     assert_eq!(drained[1].data["trigger"], "manual");
-    assert_eq!(drained[0].data["operationId"], drained[1].data["operationId"]);
+    assert_eq!(
+        drained[0].data["operationId"],
+        drained[1].data["operationId"]
+    );
 
     // Failure/no-sentinel path emits fail-closed cleared with refusal detail.
     let activity_fail = codex_activity();
@@ -122,7 +125,9 @@ fn non_codex_harnesses_and_meta_tagged_model_chunks_never_convert_to_compaction(
 
     let codex = codex_activity();
     codex.ingest(&chunk_with_meta(SENTINEL));
-    codex.ingest(&chunk("The log printed *Context compacted to fit the model's context window.*"));
+    codex.ingest(&chunk(
+        "The log printed *Context compacted to fit the model's context window.*",
+    ));
     let codex_events = codex.take();
     assert_eq!(codex_events.len(), 2);
     assert!(codex_events

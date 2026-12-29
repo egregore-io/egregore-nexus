@@ -55,20 +55,8 @@ pub fn is_owned_file_permitted(plugin_id: &str, tier: PluginTier, file: &str) ->
 
 /// Core session lifecycle states that plugins may never shadow or redefine.
 pub const RESERVED_CORE_LIFECYCLE_STATES: &[&str] = &[
-    "created",
-    "starting",
-    "running",
-    "idle",
-    "busy",
-    "stopping",
-    "stopped",
-    "crashed",
-    "paused",
-    "archived",
-    "dead",
-    "active",
-    "online",
-    "offline",
+    "created", "starting", "running", "idle", "busy", "stopping", "stopped", "crashed", "paused",
+    "archived", "dead", "active", "online", "offline",
 ];
 
 const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
@@ -634,17 +622,17 @@ pub fn load_registry(nexus_home: &Path) -> Result<PluginRegistryFile, ContractEr
             }
             let bytes = read_regular_file_bounded(&path, 4 * 1024 * 1024)?;
             let parsed: PluginRegistryFile = serde_json::from_slice(&bytes).map_err(|e| {
-                err_internal(format!(
-                    "corrupt plugin registry {}: {e}",
-                    path.display()
-                ))
+                err_internal(format!("corrupt plugin registry {}: {e}", path.display()))
             })?;
             Ok(parsed)
         }
     }
 }
 
-pub(crate) fn save_registry(nexus_home: &Path, registry: &PluginRegistryFile) -> Result<(), ContractError> {
+pub(crate) fn save_registry(
+    nexus_home: &Path,
+    registry: &PluginRegistryFile,
+) -> Result<(), ContractError> {
     let dir = plugins_root(nexus_home);
     ensure_dir_0700(&dir)?;
     let path = registry_path(nexus_home);
@@ -662,16 +650,14 @@ pub fn has_enabled_accounts_provider(nexus_home: &Path) -> bool {
 /// Return the currently enabled `"accounts.provider"` plugin record, if any.
 pub fn enabled_accounts_provider(nexus_home: &Path) -> Option<PluginRecord> {
     let reg = load_registry(nexus_home).ok()?;
-    reg.plugins
-        .into_values()
-        .find(|rec| {
-            rec.state == PluginState::Enabled
-                && rec
-                    .manifest
-                    .capabilities
-                    .iter()
-                    .any(|c| c == ACCOUNTS_PROVIDER_CAPABILITY)
-        })
+    reg.plugins.into_values().find(|rec| {
+        rec.state == PluginState::Enabled
+            && rec
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c == ACCOUNTS_PROVIDER_CAPABILITY)
+    })
 }
 
 /// Return the plugin id if `subcommand` belongs to a disabled (or installed-but-not-enabled)
@@ -1131,9 +1117,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), ContractError>
                 )));
             }
             if !nexus_store::retention::is_safe_sql_ident(tp) {
-                return Err(err_invalid(format!(
-                    "invalid mcp.tools toolPrefix '{tp}'"
-                )));
+                return Err(err_invalid(format!("invalid mcp.tools toolPrefix '{tp}'")));
             }
         }
     }
@@ -1220,11 +1204,14 @@ fn check_min_nexus_version(min_raw: &str) -> Result<(), ContractError> {
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, ContractError> {
     let mut file = open_regular_nofollow(path)?;
-    let meta = file.metadata().map_err(|e| {
-        err_internal(format!("stat {} failed: {e}", path.display()))
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| err_internal(format!("stat {} failed: {e}", path.display())))?;
     if !meta.file_type().is_file() {
-        return Err(err_invalid(format!("{} is not a regular file", path.display())));
+        return Err(err_invalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
     }
     if meta.len() > MAX_PLUGIN_FILE_BYTES {
         return Err(err_invalid(format!(
@@ -1247,9 +1234,8 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, ContractError> {
 }
 
 fn open_regular_nofollow(path: &Path) -> Result<File, ContractError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        err_invalid(format!("cannot inspect {}: {e}", path.display()))
-    })?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| err_invalid(format!("cannot inspect {}: {e}", path.display())))?;
     if meta.file_type().is_symlink() {
         return Err(err_invalid(format!(
             "refusing symlink in plugin package: {}",
@@ -1273,7 +1259,10 @@ fn open_regular_nofollow(path: &Path) -> Result<File, ContractError> {
         .map_err(|e| err_invalid(format!("cannot open {}: {e}", path.display())))
 }
 
-pub(crate) fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, ContractError> {
+pub(crate) fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ContractError> {
     let file = open_regular_nofollow(path)?;
     let meta = file
         .metadata()
@@ -1316,9 +1305,7 @@ fn atomic_write_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), Contract
     ensure_dir_0700(parent)?;
     let tmp = parent.join(format!(
         ".{}.tmp-{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         uuid::Uuid::new_v4()
     ));
     let mut opts = OpenOptions::new();
@@ -1331,12 +1318,10 @@ fn atomic_write_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), Contract
     let mut f = opts
         .open(&tmp)
         .map_err(|e| err_internal(format!("create temp {}: {e}", tmp.display())))?;
-    f.write_all(data)
-        .and_then(|()| f.sync_all())
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            err_internal(format!("write temp {}: {e}", tmp.display()))
-        })?;
+    f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        err_internal(format!("write temp {}: {e}", tmp.display()))
+    })?;
     drop(f);
     #[cfg(unix)]
     {
@@ -1354,7 +1339,12 @@ pub(crate) fn atomic_write_0600(path: &Path, data: &[u8]) -> Result<(), Contract
     atomic_write_mode(path, data, 0o600)
 }
 
-pub(crate) fn atomic_copy_verified_file(src: &Path, dst: &Path, expected_sha256: &str, executable: bool) -> Result<(), ContractError> {
+pub(crate) fn atomic_copy_verified_file(
+    src: &Path,
+    dst: &Path,
+    expected_sha256: &str,
+    executable: bool,
+) -> Result<(), ContractError> {
     let bytes = read_regular_file_bounded(src, MAX_PLUGIN_FILE_BYTES)?;
     let actual = hex::encode(Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(expected_sha256) {
@@ -1412,9 +1402,9 @@ pub fn find_enabled_plugin_binary_by_capability(
     }
     let rel_bin = validate_relative_path(&record.manifest.binary).ok()?;
     let candidate = canon_install.join(&rel_bin);
-    if fs::symlink_metadata(&candidate)
-        .map_or(true, |m| m.file_type().is_symlink() || !m.file_type().is_file())
-    {
+    if fs::symlink_metadata(&candidate).map_or(true, |m| {
+        m.file_type().is_symlink() || !m.file_type().is_file()
+    }) {
         return None;
     }
     let canon_candidate = fs::canonicalize(&candidate).ok()?;
@@ -1507,7 +1497,10 @@ pub fn find_enabled_mcp_hub_plugin(nexus_home: &Path) -> Option<McpHubPluginInfo
 /// names plus the registered `"mcp.hub"` capability plugin's `id` and `cliSubcommand`.
 pub fn is_hub_reserved_server_name(nexus_home: Option<&Path>, name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    if matches!(lower.as_str(), "nexus-bus" | "nexus_bus" | "nexus-hub" | "nexus_hub") {
+    if matches!(
+        lower.as_str(),
+        "nexus-bus" | "nexus_bus" | "nexus-hub" | "nexus_hub"
+    ) {
         return true;
     }
     let mut dynamic_ids: Vec<String> = Vec::new();
@@ -1927,9 +1920,8 @@ pub(crate) fn unpack_local_source_to_staging(
         ));
     }
     let src_path = PathBuf::from(source);
-    let meta = fs::symlink_metadata(&src_path).map_err(|e| {
-        err_invalid(format!("cannot access plugin source '{}': {e}", source))
-    })?;
+    let meta = fs::symlink_metadata(&src_path)
+        .map_err(|e| err_invalid(format!("cannot access plugin source '{}': {e}", source)))?;
     if meta.file_type().is_symlink() {
         return Err(err_invalid(format!(
             "refusing symlink plugin source '{}'",
@@ -2009,8 +2001,8 @@ pub(crate) fn unpack_local_source_to_staging(
         return Ok(staging_root.to_path_buf());
     }
     let mut dirs = Vec::new();
-    for entry in fs::read_dir(staging_root)
-        .map_err(|e| err_internal(format!("read staging dir: {e}")))?
+    for entry in
+        fs::read_dir(staging_root).map_err(|e| err_internal(format!("read staging dir: {e}")))?
     {
         let entry = entry.map_err(|e| err_internal(format!("read staging entry: {e}")))?;
         let m = entry
@@ -2324,8 +2316,12 @@ pub(crate) fn run_lifecycle_hook_with_env(
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mjs" | "cjs" | "js"))
         || crate::gateway_lifecycle::is_node_launcher(binary);
     let mut cmd = if is_js_script {
-        let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary)
-            .map_err(|e| err_internal(format!("resolve node for lifecycle hook {}: {e}", binary.display())))?;
+        let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary).map_err(|e| {
+            err_internal(format!(
+                "resolve node for lifecycle hook {}: {e}",
+                binary.display()
+            ))
+        })?;
         let mut c = Command::new(node);
         c.arg(binary);
         c
@@ -2372,7 +2368,10 @@ pub(crate) fn run_lifecycle_hook_with_env(
             "plugin lifecycle hook exited non-zero"
         );
         let msg = if detail.is_empty() {
-            format!("plugin lifecycle hook {:?} exited with status {}", hook_args, code)
+            format!(
+                "plugin lifecycle hook {:?} exited with status {}",
+                hook_args, code
+            )
         } else {
             format!(
                 "plugin lifecycle hook {:?} exited with status {}: {}",
@@ -2578,12 +2577,18 @@ pub async fn add_plugin(
         }
 
         let install_dir = plugins_root(nexus_home).join(&manifest.id);
-        let temp_install =
-            plugins_root(nexus_home).join(format!(".install-{}-{}", manifest.id, uuid::Uuid::new_v4()));
+        let temp_install = plugins_root(nexus_home).join(format!(
+            ".install-{}-{}",
+            manifest.id,
+            uuid::Uuid::new_v4()
+        ));
         ensure_dir_0700(&temp_install)?;
 
         let copy_res = (|| -> Result<(), ContractError> {
-            atomic_write_0600(&temp_install.join(PLUGIN_MANIFEST_FILENAME), &manifest_bytes)?;
+            atomic_write_0600(
+                &temp_install.join(PLUGIN_MANIFEST_FILENAME),
+                &manifest_bytes,
+            )?;
             let bin_rel = validate_relative_path(&manifest.binary)?;
             for (rel_str, expected_digest) in &manifest.files {
                 let rel = validate_relative_path(rel_str)?;
@@ -2708,7 +2713,9 @@ pub async fn enable_plugin(
         .map(|p| p.to_string_lossy().into_owned());
     updated.last_failure = None;
     updated.updated_at = now();
-    registry.plugins.insert(plugin_id.to_string(), updated.clone());
+    registry
+        .plugins
+        .insert(plugin_id.to_string(), updated.clone());
     save_registry(nexus_home, &registry)?;
 
     if !updated.manifest.lifecycle.on_enable.is_empty() {
@@ -2782,7 +2789,9 @@ pub async fn disable_plugin(
     record.activated_binary = None;
     record.last_failure = None;
     record.updated_at = now();
-    registry.plugins.insert(plugin_id.to_string(), record.clone());
+    registry
+        .plugins
+        .insert(plugin_id.to_string(), record.clone());
     save_registry(nexus_home, &registry)?;
 
     if record
@@ -2892,7 +2901,10 @@ pub fn list_plugins(nexus_home: &Path) -> Result<Vec<PluginRecord>, ContractErro
     Ok(reg.plugins.into_values().collect())
 }
 
-pub fn get_plugin(nexus_home: &Path, plugin_id: &str) -> Result<Option<PluginRecord>, ContractError> {
+pub fn get_plugin(
+    nexus_home: &Path,
+    plugin_id: &str,
+) -> Result<Option<PluginRecord>, ContractError> {
     let reg = load_registry(nexus_home)?;
     Ok(reg.plugins.get(plugin_id).cloned())
 }
@@ -2915,7 +2927,9 @@ fn resolve_bundled_plugins_root(explicit: Option<&Path>) -> Option<PathBuf> {
     Some(runtime_root.join("plugins"))
 }
 
-fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<PluginManifest>, ContractError> {
+fn load_or_synthesize_bundled_manifest(
+    entry_dir: &Path,
+) -> Result<Option<PluginManifest>, ContractError> {
     let manifest_path = entry_dir.join(PLUGIN_MANIFEST_FILENAME);
     if let Ok(meta) = fs::symlink_metadata(&manifest_path) {
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -2926,10 +2940,7 @@ fn load_or_synthesize_bundled_manifest(entry_dir: &Path) -> Result<Option<Plugin
         }
         let bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
         let manifest: PluginManifest = serde_json::from_slice(&bytes).map_err(|e| {
-            err_invalid(format!(
-                "invalid bundled {}: {e}",
-                manifest_path.display()
-            ))
+            err_invalid(format!("invalid bundled {}: {e}", manifest_path.display()))
         })?;
         validate_manifest(&manifest)?;
         return Ok(Some(manifest));
@@ -3119,8 +3130,9 @@ pub fn ensure_bundled_plugins_registered(
                 if manifest_value_without_files(disk_val)
                     != manifest_value_without_files(&new_raw_manifest)
                 {
-                    let reason = "delivered manifest changed outside file hashes; needs a real upgrade"
-                        .to_string();
+                    let reason =
+                        "delivered manifest changed outside file hashes; needs a real upgrade"
+                            .to_string();
                     tracing::warn!(
                         target: "nexus::plugins",
                         plugin = %manifest.id,
@@ -3209,7 +3221,10 @@ pub fn ensure_bundled_plugins_registered(
         let bin_rel = validate_relative_path(&manifest.binary)?;
 
         let copy_res = (|| -> Result<(), ContractError> {
-            atomic_write_0600(&temp_install.join(PLUGIN_MANIFEST_FILENAME), &manifest_bytes)?;
+            atomic_write_0600(
+                &temp_install.join(PLUGIN_MANIFEST_FILENAME),
+                &manifest_bytes,
+            )?;
             for (rel_str, expected_digest) in &manifest.files {
                 let rel = validate_relative_path(rel_str)?;
                 let src_file = entry_dir.join(&rel);
@@ -3547,7 +3562,8 @@ fn installed_dir_matches_manifest_strict(existing: &PluginRecord) -> bool {
     if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
         return false;
     }
-    let Ok(manifest_bytes) = read_regular_file_bounded(&manifest_disk_path, MAX_MANIFEST_BYTES) else {
+    let Ok(manifest_bytes) = read_regular_file_bounded(&manifest_disk_path, MAX_MANIFEST_BYTES)
+    else {
         return false;
     };
     let Ok(disk_manifest) = serde_json::from_slice::<PluginManifest>(&manifest_bytes) else {
@@ -3670,9 +3686,8 @@ fn snapshot_shim(path: &Path) -> Result<Option<(Vec<u8>, u32)>, ContractError> {
                     path.display()
                 )));
             }
-            let bytes = fs::read(path).map_err(|e| {
-                err_internal(format!("read existing shim {}: {e}", path.display()))
-            })?;
+            let bytes = fs::read(path)
+                .map_err(|e| err_internal(format!("read existing shim {}: {e}", path.display())))?;
             #[cfg(unix)]
             let mode = {
                 use std::os::unix::fs::PermissionsExt;
@@ -3784,7 +3799,10 @@ fn refresh_existing_bundled_plugin_inner(
     let bin_rel = validate_relative_path(&manifest.binary)?;
 
     let copy_res = (|| -> Result<(), ContractError> {
-        atomic_write_0600(&temp_install.join(PLUGIN_MANIFEST_FILENAME), &manifest_bytes)?;
+        atomic_write_0600(
+            &temp_install.join(PLUGIN_MANIFEST_FILENAME),
+            &manifest_bytes,
+        )?;
         for (rel_str, expected_digest) in &manifest.files {
             let rel = validate_relative_path(rel_str)?;
             let src_file = entry_dir.join(&rel);
@@ -3883,11 +3901,8 @@ fn refresh_existing_bundled_plugin_inner(
         let expected_digest = match manifest
             .files
             .get(&bin_rel.to_string_lossy().replace('\\', "/"))
-            .or_else(|| {
-                manifest
-                    .files
-                    .get(&bin_rel.to_string_lossy().into_owned())
-            }) {
+            .or_else(|| manifest.files.get(&bin_rel.to_string_lossy().into_owned()))
+        {
             Some(d) => d,
             None => {
                 rollback(had_existing, &shim_snapshots);
@@ -4142,8 +4157,7 @@ pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
 }
 
 fn strip_windows_verbatim_prefix(raw: &str) -> &str {
-    raw.strip_prefix(r"\\?\")
-        .unwrap_or(raw)
+    raw.strip_prefix(r"\\?\").unwrap_or(raw)
 }
 
 fn normalized_slash_parts_raw(path: &Path) -> Option<Vec<String>> {
@@ -4573,9 +4587,16 @@ mod tests {
             serde_json::json!({ "url": bad_gw }).to_string(),
         )
         .unwrap();
-        let err = add_plugin(&nexus_home, pkg.to_str().unwrap(), None, false, true, &nexus_bin)
-            .await
-            .unwrap_err();
+        let err = add_plugin(
+            &nexus_home,
+            pkg.to_str().unwrap(),
+            None,
+            false,
+            true,
+            &nexus_bin,
+        )
+        .await
+        .unwrap_err();
         assert!(err.message.contains("permissions module"), "{err:?}");
         assert!(!nexus_home.join("plugins").join("mock-provider").exists());
         bad_handle.abort();
@@ -4600,9 +4621,16 @@ mod tests {
             serde_json::json!({ "url": ok_gw }).to_string(),
         )
         .unwrap();
-        let rec = add_plugin(&nexus_home, pkg.to_str().unwrap(), None, false, true, &nexus_bin)
-            .await
-            .unwrap();
+        let rec = add_plugin(
+            &nexus_home,
+            pkg.to_str().unwrap(),
+            None,
+            false,
+            true,
+            &nexus_bin,
+        )
+        .await
+        .unwrap();
         assert_eq!(rec.state, PluginState::Enabled);
         assert!(has_enabled_accounts_provider(&nexus_home));
         assert!(nexus_home.join("bin").join("nexus-mock-provider").exists());
@@ -4616,9 +4644,16 @@ mod tests {
             "#!/bin/sh\nexit 0\n",
             &[],
         );
-        let conflict = add_plugin(&nexus_home, pkg2.to_str().unwrap(), None, false, true, &nexus_bin)
-            .await
-            .unwrap_err();
+        let conflict = add_plugin(
+            &nexus_home,
+            pkg2.to_str().unwrap(),
+            None,
+            false,
+            true,
+            &nexus_bin,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(conflict.code, codes::CONFLICT);
 
         // 5) Disable removes activated binary and marks disabled for Seam 1 message.
@@ -4652,18 +4687,16 @@ mod tests {
             "#!/bin/sh\nexit 3\n",
             &["onboard"],
         );
-        assert!(
-            add_plugin(
-                &nexus_home,
-                failing_pkg.to_str().unwrap(),
-                None,
-                false,
-                true,
-                &nexus_bin
-            )
-            .await
-            .is_err()
-        );
+        assert!(add_plugin(
+            &nexus_home,
+            failing_pkg.to_str().unwrap(),
+            None,
+            false,
+            true,
+            &nexus_bin
+        )
+        .await
+        .is_err());
         assert!(!nexus_home.join("bin").join("nexus-broken").exists());
         let broken_rec = get_plugin(&nexus_home, "broken").unwrap().unwrap();
         assert_eq!(broken_rec.state, PluginState::Installed);
@@ -4675,7 +4708,13 @@ mod tests {
     fn capability_binary_id_and_operator_key_dir_resolve_via_registry_and_fail_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let nexus_home = tmp.path().join("home");
-        fs::create_dir_all(nexus_home.join("plugins").join("custom-carrier").join("bin")).unwrap();
+        fs::create_dir_all(
+            nexus_home
+                .join("plugins")
+                .join("custom-carrier")
+                .join("bin"),
+        )
+        .unwrap();
         let bin_path = nexus_home
             .join("plugins")
             .join("custom-carrier")
@@ -4762,7 +4801,10 @@ mod tests {
             fs::create_dir_all(&outside_dir).unwrap();
             let outside_bin = outside_dir.join("carrier");
             fs::write(&outside_bin, "#!/bin/sh\necho ok\n").unwrap();
-            let bin_dir = nexus_home.join("plugins").join("custom-carrier").join("bin");
+            let bin_dir = nexus_home
+                .join("plugins")
+                .join("custom-carrier")
+                .join("bin");
             fs::remove_dir_all(&bin_dir).unwrap();
             std::os::unix::fs::symlink(&outside_dir, &bin_dir).unwrap();
             assert_eq!(
@@ -4777,12 +4819,15 @@ mod tests {
 
     #[test]
     fn mcp_hub_ipc_endpoint_path_matches_platform_contract() {
-        let unix = mcp_hub_ipc_endpoint_path_for_platform(Path::new("/tmp/nexus-home/mcp-hub"), false);
+        let unix =
+            mcp_hub_ipc_endpoint_path_for_platform(Path::new("/tmp/nexus-home/mcp-hub"), false);
         assert_eq!(unix, PathBuf::from("/tmp/nexus-home/mcp-hub/hub.sock"));
 
         let expected_win = PathBuf::from(r"\\.\pipe\nexus-mcp-hub-ipc-2eb437dbe168c9be");
-        let win_a = mcp_hub_ipc_endpoint_path_for_platform(Path::new(r"C:\Users\Dev\.nexus\mcp-hub"), true);
-        let win_b = mcp_hub_ipc_endpoint_path_for_platform(Path::new("c:/users/dev/.nexus/mcp-hub/"), true);
+        let win_a =
+            mcp_hub_ipc_endpoint_path_for_platform(Path::new(r"C:\Users\Dev\.nexus\mcp-hub"), true);
+        let win_b =
+            mcp_hub_ipc_endpoint_path_for_platform(Path::new("c:/users/dev/.nexus/mcp-hub/"), true);
         assert_eq!(win_a, expected_win);
         assert_eq!(win_b, expected_win);
     }
@@ -4791,7 +4836,11 @@ mod tests {
         fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
         fs::create_dir_all(pkg_dir.join("dist-gateway")).unwrap();
         fs::write(pkg_dir.join("scripts").join("nexus-gateway.mjs"), "// gw\n").unwrap();
-        fs::write(pkg_dir.join("dist-gateway").join("headless.mjs"), "// headless\n").unwrap();
+        fs::write(
+            pkg_dir.join("dist-gateway").join("headless.mjs"),
+            "// headless\n",
+        )
+        .unwrap();
         fs::write(pkg_dir.join("nexus-plugin.json.template"), "{}\n").unwrap();
     }
 
@@ -4872,11 +4921,26 @@ mod tests {
             ("SYSTEMROOT".to_string(), r"C:\Windows".to_string()),
             ("windir".to_string(), r"C:\Windows".to_string()),
             ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
-            ("APPDATA".to_string(), r"C:\Users\alice\AppData\Roaming".to_string()),
-            ("LOCALAPPDATA".to_string(), r"C:\Users\alice\AppData\Local".to_string()),
-            ("TEMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
-            ("TMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
-            ("COMSPEC".to_string(), r"C:\Windows\System32\cmd.exe".to_string()),
+            (
+                "APPDATA".to_string(),
+                r"C:\Users\alice\AppData\Roaming".to_string(),
+            ),
+            (
+                "LOCALAPPDATA".to_string(),
+                r"C:\Users\alice\AppData\Local".to_string(),
+            ),
+            (
+                "TEMP".to_string(),
+                r"C:\Users\alice\AppData\Local\Temp".to_string(),
+            ),
+            (
+                "TMP".to_string(),
+                r"C:\Users\alice\AppData\Local\Temp".to_string(),
+            ),
+            (
+                "COMSPEC".to_string(),
+                r"C:\Windows\System32\cmd.exe".to_string(),
+            ),
             ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
             ("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string()),
         ];
@@ -4889,15 +4953,42 @@ mod tests {
             &[("NEXUS_PLUGIN_DB_TOKEN", "tok_123")],
         );
         let win_map: std::collections::HashMap<_, _> = win.into_iter().collect();
-        assert_eq!(win_map.get("PATH").map(String::as_str), Some(r"C:\Program Files\nodejs"));
-        assert_eq!(win_map.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
-        assert_eq!(win_map.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
-        assert_eq!(win_map.get("USERPROFILE").map(String::as_str), Some(r"C:\Users\alice"));
-        assert_eq!(win_map.get("TEMP").map(String::as_str), Some(r"C:\Users\alice\AppData\Local\Temp"));
-        assert_eq!(win_map.get("COMSPEC").map(String::as_str), Some(r"C:\Windows\System32\cmd.exe"));
-        assert_eq!(win_map.get("NEXUS_HOME").map(String::as_str), Some(r"C:\Users\alice\.nexus"));
-        assert_eq!(win_map.get("NEXUS_BIN").map(String::as_str), Some(r"C:\bin\nexus.exe"));
-        assert_eq!(win_map.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str), Some("tok_123"));
+        assert_eq!(
+            win_map.get("PATH").map(String::as_str),
+            Some(r"C:\Program Files\nodejs")
+        );
+        assert_eq!(
+            win_map.get("SystemRoot").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            win_map.get("WINDIR").map(String::as_str),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            win_map.get("USERPROFILE").map(String::as_str),
+            Some(r"C:\Users\alice")
+        );
+        assert_eq!(
+            win_map.get("TEMP").map(String::as_str),
+            Some(r"C:\Users\alice\AppData\Local\Temp")
+        );
+        assert_eq!(
+            win_map.get("COMSPEC").map(String::as_str),
+            Some(r"C:\Windows\System32\cmd.exe")
+        );
+        assert_eq!(
+            win_map.get("NEXUS_HOME").map(String::as_str),
+            Some(r"C:\Users\alice\.nexus")
+        );
+        assert_eq!(
+            win_map.get("NEXUS_BIN").map(String::as_str),
+            Some(r"C:\bin\nexus.exe")
+        );
+        assert_eq!(
+            win_map.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str),
+            Some("tok_123")
+        );
         assert!(!win_map.contains_key("OPENAI_API_KEY"));
         assert!(!win_map.contains_key("ANTHROPIC_API_KEY"));
 
@@ -4957,7 +5048,8 @@ mod tests {
 
         let initial_bundle = tmp.path().join("initial");
         let _m_old = write_entry(&initial_bundle, "pair", b"#!/bin/sh\necho pair-old\n");
-        let installed = ensure_bundled_plugins_registered(&nexus_home, Some(&initial_bundle)).unwrap();
+        let installed =
+            ensure_bundled_plugins_registered(&nexus_home, Some(&initial_bundle)).unwrap();
         assert_eq!(installed, vec!["pair".to_string()]);
 
         let next_bundle = tmp.path().join("next");
@@ -4982,7 +5074,9 @@ mod tests {
             Some(0), // fail immediately after writing shim 0 (pair-first)
         )
         .expect_err("simulated post-first-shim failure must return error");
-        assert!(err.message.contains("simulated failure after updating shim"));
+        assert!(err
+            .message
+            .contains("simulated failure after updating shim"));
 
         // Both shims, installed binary, and registry must be restored to exact initial state.
         assert_eq!(

@@ -105,12 +105,8 @@ impl HistoryCapabilities {
             _ => Self {
                 can_fork: false,
                 can_rewind: false,
-                fork_reason: Some(
-                    "This harness doesn't support history actions yet".to_string(),
-                ),
-                rewind_reason: Some(
-                    "This harness doesn't support history actions yet".to_string(),
-                ),
+                fork_reason: Some("This harness doesn't support history actions yet".to_string()),
+                rewind_reason: Some("This harness doesn't support history actions yet".to_string()),
                 restores_files: false,
                 granularity: HistoryGranularity::Turn,
                 rewind_in_place: false,

@@ -222,9 +222,7 @@ async fn stop_emits_turn_end_and_flips_busy_to_online_without_harness_stop_hook(
     let mut saw_turn_end = false;
     let mut saw_online = false;
     while tokio::time::Instant::now() < deadline && (!saw_turn_end || !saw_online) {
-        if let Ok(Ok(notif)) =
-            tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await
-        {
+        if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(50), ws_rx.recv()).await {
             if notif.method == "agent.update"
                 && notif
                     .params
@@ -751,7 +749,9 @@ async fn cancel_error_followed_by_turn_end_settles_stopped_across_harnesses() {
         .unwrap(),
     )
     .await;
-    let err = resp.error.expect("stuck turn must surface real adapter error");
+    let err = resp
+        .error
+        .expect("stuck turn must surface real adapter error");
     assert!(
         err.message.contains("still running"),
         "expected raw adapter error, got {:?}",

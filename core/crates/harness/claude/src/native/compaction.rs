@@ -416,9 +416,17 @@ impl LastEnded {
                 .get("trigger")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            started_at: ev.data.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
+            started_at: ev
+                .data
+                .get("startedAt")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             ended_at: ev.data.get("endedAt").and_then(Value::as_u64).unwrap_or(0),
-            duration_ms: ev.data.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+            duration_ms: ev
+                .data
+                .get("durationMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
             pre_tokens: ev.data.get("preTokens").and_then(Value::as_u64),
             post_tokens: ev.data.get("postTokens").and_then(Value::as_u64),
         })
@@ -816,7 +824,10 @@ impl TranscriptPlacement {
     /// Return a gap in `first_gap..=last_gap` when every open gap in that range belongs to one
     /// unique episode identity (so `CompactCompleted` / deferred `Clear` annotations on the same
     /// episode never introduce false ambiguity).
-    fn unique_episode_gap(&self, mut episode_key: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
+    fn unique_episode_gap(
+        &self,
+        mut episode_key: impl FnMut(usize) -> Option<usize>,
+    ) -> Option<usize> {
         if self.tied {
             return None;
         }
@@ -916,8 +927,8 @@ impl HookTrail {
         }
         let applied = self.hooks.len();
         let tail_initial = self.episode_with_key_at(applied).map(|(key, _)| key);
-        let tail_confirmed = active.is_some_and(|a| a.compact_confirmed_at.is_some())
-            && self.matches_open(active);
+        let tail_confirmed =
+            active.is_some_and(|a| a.compact_confirmed_at.is_some()) && self.matches_open(active);
         let remaining_keys =
             remaining_episode_keys(remaining_hooks, tail_initial, tail_confirmed, applied);
         let target = placement.unique_episode_gap(|gap| {

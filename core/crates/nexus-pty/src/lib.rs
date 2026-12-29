@@ -1203,9 +1203,7 @@ impl HarnessInput for PtySession {
 
     fn check_prompt_readiness(&self) -> PromptReadiness {
         match PtySession::check_input_health(self) {
-            InputHealth::Healthy => {
-                PromptReadiness::Unknown("generic_pty_no_prompt_parser".into())
-            }
+            InputHealth::Healthy => PromptReadiness::Unknown("generic_pty_no_prompt_parser".into()),
             InputHealth::Dead => PromptReadiness::NotReady("backend_dead".into()),
             InputHealth::Unresponsive(reason) => {
                 PromptReadiness::NotReady(format!("unresponsive:{reason}"))

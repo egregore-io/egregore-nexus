@@ -1,5 +1,7 @@
 use agent_client_protocol::Error;
-use nexus_agent::adapter::engine::{scrub_harness_stderr_line, AcpEngine, HarnessCommand, LaunchCtx};
+use nexus_agent::adapter::engine::{
+    scrub_harness_stderr_line, AcpEngine, HarnessCommand, LaunchCtx,
+};
 use nexus_agent::adapter::provider_limit::{
     classify_acp_prompt_error_with_context, classify_clear_auth_reason, ClearAuthReason,
 };
@@ -60,8 +62,11 @@ fn classify_acp_prompt_error_extracts_clear_auth_reasons_without_leaking_traces(
     let opencode = HarnessId::new("opencode").unwrap();
 
     // 1. Generic OpenCode -32000 with empty data + scrubbed stderr explaining expired key.
-    let err = Error::new(-32000, "Authentication required: provider authentication required")
-        .data(json!({}));
+    let err = Error::new(
+        -32000,
+        "Authentication required: provider authentication required",
+    )
+    .data(json!({}));
     let stderr = r#"level=ERROR message="Failed to drain Session" cause="AI.Error.Authentication: This API key has expired. Manage your API keys at https://opencode.ai/console/wrk_<redacted>/keys.""#;
     let classified = classify_acp_prompt_error_with_context(
         opencode.clone(),
@@ -116,9 +121,11 @@ fn classify_acp_prompt_error_extracts_clear_auth_reasons_without_leaking_traces(
     }
 
     // 4. Ambiguous generic -32000 with no clear reason keeps legacy fallback.
-    let err_generic =
-        Error::new(-32000, "Authentication required: provider authentication required")
-            .data(json!({}));
+    let err_generic = Error::new(
+        -32000,
+        "Authentication required: provider authentication required",
+    )
+    .data(json!({}));
     match classify_acp_prompt_error_with_context(
         opencode,
         &err_generic,
@@ -126,7 +133,10 @@ fn classify_acp_prompt_error_extracts_clear_auth_reasons_without_leaking_traces(
         None,
     ) {
         Some(AdapterInjectError::OperatorAction(action)) => {
-            assert_eq!(action.reason, "acp error code -32000 requires operator action");
+            assert_eq!(
+                action.reason,
+                "acp error code -32000 requires operator action"
+            );
         }
         other => panic!("expected generic OperatorAction, got {other:?}"),
     }

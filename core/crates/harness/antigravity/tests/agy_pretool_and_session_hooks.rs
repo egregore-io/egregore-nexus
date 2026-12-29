@@ -133,7 +133,10 @@ fn generic_needs_you_card_fires_only_when_no_specific_prompt_or_ask_question_mat
         acp_params["toolCall"]["title"],
         json!("Agent needs you — open its terminal")
     );
-    assert_eq!(acp_params["toolCall"]["rawInput"]["openTerminalRequired"], json!(true));
+    assert_eq!(
+        acp_params["toolCall"]["rawInput"]["openTerminalRequired"],
+        json!(true)
+    );
     assert_eq!(perm_rec.options.len(), 1);
     assert_eq!(perm_rec.options[0].option_id, "acknowledge");
     assert_eq!(perm_rec.options[0].kind, PermissionOptionKindSpec::Other);
@@ -232,7 +235,10 @@ fn agy_synchronous_pretool_translator_translates_formats_and_bypasses_safely() {
     };
     assert_eq!(hook_record.event, "PreToolUse");
     assert!(
-        !hook_record.payload.to_string().contains("TOP_SECRET_BODY_42"),
+        !hook_record
+            .payload
+            .to_string()
+            .contains("TOP_SECRET_BODY_42"),
         "HarnessHookRecord must remain strictly body-free"
     );
     assert_eq!(
@@ -347,9 +353,18 @@ fn hooks_json_sets_long_timeout_on_pretooluse_only() {
 #[test]
 fn version_gate_rejects_agy_newer_than_verified_versions() {
     assert_eq!(AGY_PINNED_VENDOR_VERSION, "1.6.1");
-    assert_eq!(verify_agy_screen_detector_version("1.5.18").unwrap(), (1, 5, 18));
-    assert_eq!(verify_agy_screen_detector_version("1.5.20").unwrap(), (1, 5, 20));
-    assert_eq!(verify_agy_screen_detector_version("agy 1.6.1").unwrap(), (1, 6, 1));
+    assert_eq!(
+        verify_agy_screen_detector_version("1.5.18").unwrap(),
+        (1, 5, 18)
+    );
+    assert_eq!(
+        verify_agy_screen_detector_version("1.5.20").unwrap(),
+        (1, 5, 20)
+    );
+    assert_eq!(
+        verify_agy_screen_detector_version("agy 1.6.1").unwrap(),
+        (1, 6, 1)
+    );
 
     assert!(verify_agy_screen_detector_version("1.6.2").is_err());
     assert!(verify_agy_screen_detector_version("1.7.0").is_err());

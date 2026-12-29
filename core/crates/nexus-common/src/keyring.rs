@@ -139,8 +139,8 @@ fn publish_by_desc_with_ttl_raw(
 ) -> Result<Option<i32>, String> {
     validate_publish_inputs(desc, secret, ttl_secs)?;
     let key_type = std::ffi::CString::new("user").expect("static key type");
-    let desc_c = std::ffi::CString::new(desc)
-        .map_err(|e| format!("invalid keyring description: {e}"))?;
+    let desc_c =
+        std::ffi::CString::new(desc).map_err(|e| format!("invalid keyring description: {e}"))?;
     // SAFETY: `SYS_add_key` reads the NUL-terminated `key_type` and `desc_c` strings and
     // `secret.len()` bytes from `secret.as_ptr()` into `KEY_SPEC_SESSION_KEYRING` (`-3`).
     // If a key with the same type and description already exists in `@s`, Linux updates its
@@ -264,8 +264,8 @@ pub fn remove_session_operator_secret_by_desc(desc: &str) -> Result<bool, String
         return Ok(false);
     }
     let key_type = std::ffi::CString::new("user").expect("static key type");
-    let desc_c = std::ffi::CString::new(desc)
-        .map_err(|e| format!("invalid keyring description: {e}"))?;
+    let desc_c =
+        std::ffi::CString::new(desc).map_err(|e| format!("invalid keyring description: {e}"))?;
     // SAFETY: `KEYCTL_SEARCH` searches only `KEY_SPEC_SESSION_KEYRING` (`-3`) without upcall.
     let key_id = unsafe {
         libc::syscall(
@@ -403,9 +403,7 @@ pub fn join_anonymous_session_keyring() -> std::io::Result<i32> {
 pub fn isolate_child_session_keyring_for_pre_exec() -> std::io::Result<()> {
     match join_anonymous_session_keyring() {
         Ok(_) => Ok(()),
-        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) => {
-            Ok(())
-        }
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) => Ok(()),
         Err(err) => Err(err),
     }
 }
@@ -424,8 +422,10 @@ mod tests {
 
     impl TestTempDir {
         fn new() -> Self {
-            let path = std::env::temp_dir()
-                .join(format!("nexus-keyring-test-{}", uuid::Uuid::new_v4().simple()));
+            let path = std::env::temp_dir().join(format!(
+                "nexus-keyring-test-{}",
+                uuid::Uuid::new_v4().simple()
+            ));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -557,12 +557,9 @@ mod tests {
         let desc = operator_secret_key_desc(home.path());
         let _guard = KeyCleanupGuard(desc.clone());
 
-        let published = publish_session_operator_secret_by_desc_with_ttl(
-            &desc,
-            "nx_op_short_ttl_secret",
-            1,
-        )
-        .expect("publish must not error");
+        let published =
+            publish_session_operator_secret_by_desc_with_ttl(&desc, "nx_op_short_ttl_secret", 1)
+                .expect("publish must not error");
         if !published {
             return;
         }

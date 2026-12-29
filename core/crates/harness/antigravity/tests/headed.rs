@@ -6493,7 +6493,10 @@ fn legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
         );
         assert_eq!(
             unrelated_composed["permissions"]["ask"],
-            json!([format!("mcp({other_legacy_server}/post)"), "mcp(slack/send)"]),
+            json!([
+                format!("mcp({other_legacy_server}/post)"),
+                "mcp(slack/send)"
+            ]),
             "unrelated ask rules must not add any rule for this session ({label})"
         );
         for tool in NEXUS_BUS_ALLOWED_TOOLS {
@@ -6505,13 +6508,8 @@ fn legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
         }
 
         // 6. Ordinary no-rule positive control: no deny/ask emitted, all bus tools allowed.
-        let clean_composed = session_settings_with_mcp_hub_permissions(
-            "/work/repo",
-            &[],
-            None,
-            Some(sid),
-            hub_opt,
-        );
+        let clean_composed =
+            session_settings_with_mcp_hub_permissions("/work/repo", &[], None, Some(sid), hub_opt);
         assert!(clean_composed["permissions"].get("deny").is_none());
         assert!(clean_composed["permissions"].get("ask").is_none());
         for tool in NEXUS_BUS_ALLOWED_TOOLS {

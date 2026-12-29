@@ -254,8 +254,10 @@ impl Visit for JsonFieldVisitor {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(&rendered);
-        self.fields
-            .insert(field.name().to_string(), Value::String(unquoted.to_string()));
+        self.fields.insert(
+            field.name().to_string(),
+            Value::String(unquoted.to_string()),
+        );
     }
 }
 

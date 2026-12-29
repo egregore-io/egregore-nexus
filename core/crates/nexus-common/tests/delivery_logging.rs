@@ -53,4 +53,3 @@ fn non_blocking_writer_never_blocks_or_fails_on_broken_slow_sink() {
         "non-blocking writer must not block on slow/broken sink; took {elapsed:?}"
     );
 }
-

@@ -3012,7 +3012,11 @@ async fn provider_error_is_terminal_with_structured_explicit_retry_evidence() {
 
     insert(
         &store,
-        &dm("m_server_error", "alpha", "survive transient provider error"),
+        &dm(
+            "m_server_error",
+            "alpha",
+            "survive transient provider error",
+        ),
     )
     .await;
     service
@@ -3764,11 +3768,20 @@ async fn assert_dead_runtime_failure(remote_sender: bool) {
         assert_eq!(effect.payload["errorCode"], "contract_error");
         let mut notices = store
             .conn
-            .query("SELECT COUNT(*) FROM messages WHERE kind = 'notification'", ())
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE kind = 'notification'",
+                (),
+            )
             .await
             .unwrap();
         assert_eq!(
-            notices.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            notices
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<i64>(0)
+                .unwrap(),
             0,
             "a remote sender has no local inbox; its failure must return through the peer outbox"
         );
@@ -3839,8 +3852,8 @@ fn atomic_registry_transitions_preserve_paused_and_offline() {
 }
 
 #[tokio::test]
-async fn late_operator_action_hold_preserves_paused_and_offline_across_start_turn_and_native_queue(
-) {
+async fn late_operator_action_hold_preserves_paused_and_offline_across_start_turn_and_native_queue()
+{
     struct GatedOperatorHoldExec {
         session: SessionId,
         calls: AtomicUsize,
@@ -4328,8 +4341,8 @@ async fn restore_write_failure_retains_supervised_ownership_until_storage_recove
 }
 
 #[tokio::test]
-async fn partial_multi_message_restore_failure_blocks_out_of_order_delivery_and_recovers_in_order(
-) {
+async fn partial_multi_message_restore_failure_blocks_out_of_order_delivery_and_recovers_in_order()
+{
     struct PartialBatchExec {
         calls: AtomicUsize,
         entered: Notify,
@@ -5366,7 +5379,13 @@ async fn natively_queued_bus_inputs_settle_on_their_records_beyond_the_completio
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !exec.queued.lock().unwrap().iter().any(|text| text.contains(body)) {
+            while !exec
+                .queued
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|text| text.contains(body))
+            {
                 exec.written.notified().await;
             }
         })
@@ -5382,7 +5401,10 @@ async fn natively_queued_bus_inputs_settle_on_their_records_beyond_the_completio
             .await
             .unwrap();
         let state: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
-        assert_eq!(state, "injecting", "{id} stays pending until its submit record");
+        assert_eq!(
+            state, "injecting",
+            "{id} stays pending until its submit record"
+        );
     }
     let mut settle = std::mem::take(&mut *exec.settle.lock().unwrap()).into_iter();
     settle.next().unwrap().send(Ok(())).unwrap();
@@ -5544,7 +5566,10 @@ async fn idle_receipt_settled_bus_input_is_never_dead_lettered_by_the_completion
     tokio::time::sleep(completion_timeout * 4).await;
     let mut rows = store
         .conn
-        .query("SELECT state FROM in_flight WHERE message_id = 'm_idle'", ())
+        .query(
+            "SELECT state FROM in_flight WHERE message_id = 'm_idle'",
+            (),
+        )
         .await
         .unwrap();
     let state: String = rows.next().await.unwrap().unwrap().get(0).unwrap();
@@ -5560,7 +5585,11 @@ async fn idle_receipt_settled_bus_input_is_never_dead_lettered_by_the_completion
         ))
         .unwrap();
     wait_for_delivery_state(&store, "m_idle", "delivered").await;
-    assert_eq!(exec.written.lock().unwrap().len(), 2, "retried once after the restore");
+    assert_eq!(
+        exec.written.lock().unwrap().len(),
+        2,
+        "retried once after the restore"
+    );
     task.abort();
 }
 
@@ -6128,7 +6157,11 @@ async fn runtime_unavailable_holds_and_redelivers_on_revival() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let session = SessionId("s_t1864_unavail".into());
-    insert(&store, &dm("m_t1864_unavail", "owner", "hold until revived")).await;
+    insert(
+        &store,
+        &dm("m_t1864_unavail", "owner", "hold until revived"),
+    )
+    .await;
     Inbox::new(&store)
         .enqueue(&MessageId("m_t1864_unavail".into()), &session)
         .await
@@ -6175,7 +6208,11 @@ async fn delivery_uncertain_never_replays_as_held() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let session = SessionId("s_t1864_uncertain".into());
-    insert(&store, &dm("m_t1864_uncertain", "owner", "never double-paste")).await;
+    insert(
+        &store,
+        &dm("m_t1864_uncertain", "owner", "never double-paste"),
+    )
+    .await;
     Inbox::new(&store)
         .enqueue(&MessageId("m_t1864_uncertain".into()), &session)
         .await

@@ -273,7 +273,9 @@ fn launchd_plist_pins_and_xml_escapes_the_service_path() {
 #[test]
 fn windows_task_xml_escapes_special_characters_and_omits_shell_wrappers() {
     let xml = windows_task_xml(
-        Path::new(r"C:\Users\operator\A&B\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe"),
+        Path::new(
+            r"C:\Users\operator\A&B\AppData\Local\Egregore\nexus\runtime\versions\0.3.8\bin\nexus-tray.exe",
+        ),
         Path::new(r"C:\Users\operator\A&B\.nexus"),
         Some(r"DOM\A&B"),
     );
@@ -681,7 +683,8 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
 
     let findings = doctor_findings(&unhealthy);
     assert!(findings.iter().any(|f| {
-        f.contains("auto_vacuum is 'none'") && f.contains("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+        f.contains("auto_vacuum is 'none'")
+            && f.contains("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
     }));
     assert!(findings.iter().any(|f| f.contains("freelist is")));
     assert!(findings
@@ -701,7 +704,11 @@ fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
         gateway_file: PathBuf::from("/home/test/.nexus/gateway.json"),
         shutdown_attribution_file: PathBuf::from("/home/test/.nexus/shutdown.json"),
     };
-    let unit = systemd_unit_with_path(Path::new("/usr/local/bin/nexus"), &paths, "/usr/local/bin:/usr/bin");
+    let unit = systemd_unit_with_path(
+        Path::new("/usr/local/bin/nexus"),
+        &paths,
+        "/usr/local/bin:/usr/bin",
+    );
     assert!(
         unit.contains(&format!(
             "Environment=\"RUST_LOG={}\"",

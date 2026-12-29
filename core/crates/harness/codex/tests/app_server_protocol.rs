@@ -303,7 +303,8 @@ fn thread_launch_config_digest_is_deterministic_and_sensitive_to_pid_and_config(
         }
     };
 
-    let d1 = thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
+    let d1 =
+        thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
     let d1_repeat =
         thread_launch_config_digest(1001, "tid-1", CodexPolicy::Autonomous, &make_launch("ck_a"));
     let d_other_pid =
@@ -315,5 +316,8 @@ fn thread_launch_config_digest_is_deterministic_and_sensitive_to_pid_and_config(
     assert_eq!(d1.len(), 64, "expected sha256 hex digest");
     assert!(!d1.contains("ck_a"), "digest must never leak raw key");
     assert_ne!(d1, d_other_pid, "digest must bind to app-server pid");
-    assert_ne!(d1, d_other_key, "digest must change when launch config rotates");
+    assert_ne!(
+        d1, d_other_key,
+        "digest must change when launch config rotates"
+    );
 }

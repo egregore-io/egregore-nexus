@@ -272,7 +272,8 @@ impl SourceService {
         caller: &Caller,
         req: nexus_contracts::SourceRegisterRequest,
     ) -> Result<nexus_contracts::SourceRegisterResponse, ContractError> {
-        nexus_identity::permissions::authorize(caller, "source.manage").map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "source.manage")
+            .map_err(|e| e.to_contract_error())?;
         let token = new_source_token();
         let topic = req.topic.clone().unwrap_or_else(|| req.name.clone());
         let created_at = now();
@@ -351,7 +352,8 @@ impl SourceService {
         caller: &Caller,
         name: &str,
     ) -> Result<nexus_contracts::SourceTokenResponse, ContractError> {
-        nexus_identity::permissions::authorize(caller, "source.manage").map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "source.manage")
+            .map_err(|e| e.to_contract_error())?;
         let sources = Sources::new(&self.store);
         // Verify it exists before rotating.
         sources
@@ -393,7 +395,8 @@ impl SourceService {
         caller: &Caller,
         name: &str,
     ) -> Result<nexus_contracts::SourceTokenResponse, ContractError> {
-        nexus_identity::permissions::authorize(caller, "source.manage").map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "source.manage")
+            .map_err(|e| e.to_contract_error())?;
         let row = Sources::new(&self.store)
             .find(name)
             .await

@@ -815,11 +815,20 @@ async fn privileged_writer_sets_role_but_not_default_mode() {
         at: 3_000,
     };
     let set = repo
-        .write_agent_metadata_as("a_1", &serde_json::json!({ "role": "lead" }), Some(0), false, &privileged)
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "role": "lead" }),
+            Some(0),
+            false,
+            &privileged,
+        )
         .await
         .unwrap();
     assert_eq!(set.metadata["role"], "lead");
-    assert_eq!(set.metadata["nexusAclAudit"]["last"]["actorId"], "agent:a_triage");
+    assert_eq!(
+        set.metadata["nexusAclAudit"]["last"]["actorId"],
+        "agent:a_triage"
+    );
     let refused = repo
         .write_agent_metadata_as(
             "a_1",

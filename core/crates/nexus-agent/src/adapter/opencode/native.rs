@@ -452,10 +452,7 @@ fn translate_part(part: Option<&Value>, state: &mut OpenCodeForwardState) -> Vec
                 .get("messageID")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let reason = part
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("stop");
+            let reason = part.get("reason").and_then(Value::as_str).unwrap_or("stop");
             if matches!(
                 state.message_roles.get(message_id),
                 Some(MessageRole::CompactionSummary)
@@ -537,7 +534,10 @@ fn translate_text_part(
             data: json!({ "text": delta, "itemId": part_id }),
         }],
         Some(MessageRole::CompactionSummary) => {
-            if part_type != "text" || message_id.is_empty() || state.compaction_ended.contains(message_id) {
+            if part_type != "text"
+                || message_id.is_empty()
+                || state.compaction_ended.contains(message_id)
+            {
                 return Vec::new();
             }
             let entry = state

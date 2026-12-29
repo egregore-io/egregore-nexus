@@ -98,9 +98,7 @@ fn save_route_record(path: &Path, record: &PersistedAgyProxyRoute) -> Result<(),
     })?;
     let tmp = parent.join(format!(
         ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("route"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("route"),
         new_proxy_opaque_id()
     ));
     #[cfg(unix)]
@@ -365,14 +363,18 @@ fn spawn_route_background_task(
                                 "firstRequestWitnessId": record.first_request_witness_id,
                                 "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                             });
-                            match target_client.rebind(&target_instance_id, &rebind_payload).await {
+                            match target_client
+                                .rebind(&target_instance_id, &rebind_payload)
+                                .await
+                            {
                                 Ok(_) => {
                                     consecutive_renew_failures = 0;
                                     bg_client = target_client;
                                     record.instance_id = target_instance_id;
                                     record.core_epoch = bg_client.core_epoch();
                                     record.ownership_revision = next_revision;
-                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                    if let Err(save_err) = save_route_record(&record_path, &record)
+                                    {
                                         tracing::warn!(
                                             target: "nexus::proxy",
                                             event = "proxy.route.persist_failed",
@@ -539,7 +541,10 @@ pub async fn prepare_agy_proxy_route(
         base_url: base_url.clone(),
     };
     save_route_record(&record_path, &record)?;
-    state.record_session_proxy_slot(&nexus_contracts::SessionId(session_id.to_owned()), proxy_slot);
+    state.record_session_proxy_slot(
+        &nexus_contracts::SessionId(session_id.to_owned()),
+        proxy_slot,
+    );
 
     let bg_task = spawn_route_background_task(
         state.clone(),
@@ -681,10 +686,7 @@ async fn rebind_agy_route_inner(
     record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
-    if let Some(witness_id) = reply
-        .get("firstRequestWitnessId")
-        .and_then(|v| v.as_str())
-    {
+    if let Some(witness_id) = reply.get("firstRequestWitnessId").and_then(|v| v.as_str()) {
         record.first_request_witness_id = Some(witness_id.to_owned());
     }
     save_route_record(&record_path, &record)?;

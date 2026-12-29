@@ -177,7 +177,10 @@ fn serve_refuses_newer_major_opencode_before_spawning() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(!marker.exists(), "opencode binary must never be executed on v2");
+    assert!(
+        !marker.exists(),
+        "opencode binary must never be executed on v2"
+    );
     assert_eq!(
         String::from_utf8_lossy(&output.stderr).trim(),
         nexus_harness_opencode::OPENCODE_HEADED_UNSUPPORTED_MESSAGE
@@ -206,8 +209,13 @@ fn detect_opencode_major_version_reads_package_json_without_spawning() {
     )
     .unwrap();
     let start = std::time::Instant::now();
-    assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&bin_newer), Some(2));
-    assert!(nexus_harness_opencode::opencode_requires_headless_mode(&bin_newer));
+    assert_eq!(
+        nexus_harness_opencode::detect_opencode_major_version(&bin_newer),
+        Some(2)
+    );
+    assert!(nexus_harness_opencode::opencode_requires_headless_mode(
+        &bin_newer
+    ));
     assert!(start.elapsed() < std::time::Duration::from_secs(1));
 
     // 2. Windows/npm shim layout: <prefix>/opencode.cmd + <prefix>/node_modules/@opencode/cli/package.json (major 1).
@@ -220,30 +228,54 @@ fn detect_opencode_major_version_reads_package_json_without_spawning() {
         r#"{"name":"@opencode/cli","version":"1.4.2"}"#,
     )
     .unwrap();
-    assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&shim_legacy), Some(1));
-    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(&shim_legacy));
+    assert_eq!(
+        nexus_harness_opencode::detect_opencode_major_version(&shim_legacy),
+        Some(1)
+    );
+    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(
+        &shim_legacy
+    ));
 
     // 3. Unrelated package.json name is ignored -> None (unknown, starts as before).
     let other = root.join("other");
     std::fs::create_dir_all(other.join("bin")).unwrap();
     let bin_other = other.join("bin/opencode");
     std::fs::write(&bin_other, "").unwrap();
-    std::fs::write(other.join("package.json"), r#"{"name":"unrelated-tool","version":"9.0.0"}"#).unwrap();
-    assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&bin_other), None);
-    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(&bin_other));
+    std::fs::write(
+        other.join("package.json"),
+        r#"{"name":"unrelated-tool","version":"9.0.0"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        nexus_harness_opencode::detect_opencode_major_version(&bin_other),
+        None
+    );
+    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(
+        &bin_other
+    ));
 
     // 4. Standalone binary with no package.json or marker returns None (unknown, never spawns).
     let standalone = root.join("standalone");
     std::fs::create_dir_all(&standalone).unwrap();
     let bin_standalone = standalone.join("opencode");
     std::fs::write(&bin_standalone, "").unwrap();
-    assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&bin_standalone), None);
-    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(&bin_standalone));
+    assert_eq!(
+        nexus_harness_opencode::detect_opencode_major_version(&bin_standalone),
+        None
+    );
+    assert!(!nexus_harness_opencode::opencode_requires_headless_mode(
+        &bin_standalone
+    ));
 
     // 4b. Standalone binary with adjacent opencode.version marker (as written by Lens installer).
     std::fs::write(standalone.join("opencode.version"), "2.4.0\n").unwrap();
-    assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&bin_standalone), Some(2));
-    assert!(nexus_harness_opencode::opencode_requires_headless_mode(&bin_standalone));
+    assert_eq!(
+        nexus_harness_opencode::detect_opencode_major_version(&bin_standalone),
+        Some(2)
+    );
+    assert!(nexus_harness_opencode::opencode_requires_headless_mode(
+        &bin_standalone
+    ));
 
     // 5. Symlinked package.json is ignored.
     #[cfg(unix)]
@@ -252,8 +284,12 @@ fn detect_opencode_major_version_reads_package_json_without_spawning() {
         std::fs::create_dir_all(&sym_dir).unwrap();
         let sym_bin = sym_dir.join("opencode");
         std::fs::write(&sym_bin, "").unwrap();
-        std::os::unix::fs::symlink(pkg_newer.join("package.json"), sym_dir.join("package.json")).unwrap();
-        assert_eq!(nexus_harness_opencode::detect_opencode_major_version(&sym_bin), None);
+        std::os::unix::fs::symlink(pkg_newer.join("package.json"), sym_dir.join("package.json"))
+            .unwrap();
+        assert_eq!(
+            nexus_harness_opencode::detect_opencode_major_version(&sym_bin),
+            None
+        );
     }
 
     // 6. Resolved symlink target metadata always beats lexical wrapper metadata (both directions).

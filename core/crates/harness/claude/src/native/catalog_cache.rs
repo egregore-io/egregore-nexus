@@ -300,9 +300,9 @@ pub async fn detect_claude_version(ctx: &ClaudeProbeContext) -> Option<String> {
 pub fn parse_claude_version_output(stdout: &str) -> Option<String> {
     for line in stdout.lines() {
         for token in line.split_whitespace() {
-            let trimmed = token.trim_start_matches('v').trim_matches(|c: char| {
-                !c.is_ascii_alphanumeric() && c != '.' && c != '-'
-            });
+            let trimmed = token
+                .trim_start_matches('v')
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
             let mut parts = trimmed.split('.');
             let major = parts.next()?;
             let minor = parts.next();

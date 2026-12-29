@@ -15,13 +15,13 @@ use nexus_agent::adapter::engine::{
     build_load_session_request_for_capabilities, build_new_session_request_for_capabilities,
     build_resume_session_request_for_capabilities, bus_mcp_servers_for_capabilities, LaunchCtx,
 };
-use nexus_agent::Adapter as _;
 use nexus_agent::adapter::hermes::skill::{
     link_source_hermes_state_and_auth, write_isolated_hermes_acp_config,
 };
 use nexus_agent::adapter::hermes::HermesAdapter;
 use nexus_agent::adapter::opencode::OpenCodeAdapter;
 use nexus_agent::write_opencode_mcp_config;
+use nexus_agent::Adapter as _;
 use nexus_common::{
     McpHubLaunchConfig, NexusError, ScopeMemoryLimits, MCP_HUB_ENTRY_NAME,
     NEXUS_MCP_SUPPRESSED_SERVERS_ENV, NEXUS_MCP_TOKEN_ENV, NEXUS_MCP_URL_ENV,
@@ -44,8 +44,7 @@ use nexus_harness_claude::native::bridge::{
 use nexus_harness_claude::ClaudeAdapter;
 use nexus_harness_codex::app_server::supervisor::{
     build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths,
-    nexus_hub_tools_approval_json, nexus_hub_tools_approval_toml, BusMcp,
-    SupervisorOpts,
+    nexus_hub_tools_approval_json, nexus_hub_tools_approval_toml, BusMcp, SupervisorOpts,
 };
 use nexus_harness_codex::headed::{
     headed_cli_args_with_mcp_hub as codex_cli_args_with_mcp_hub,
@@ -143,7 +142,8 @@ fn claude_headed_uses_private_mcp_config_and_suppresses_without_strict_flag() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|v| v.is_object() && v.get("serverName").and_then(|s| s.as_str()) != Some("nexus-bus")),
+            .all(|v| v.is_object()
+                && v.get("serverName").and_then(|s| s.as_str()) != Some("nexus-bus")),
         "deniedMcpServers entries must be objects and never deny nexus-bus"
     );
     assert_eq!(
@@ -163,7 +163,10 @@ fn claude_headed_uses_private_mcp_config_and_suppresses_without_strict_flag() {
     let disk_settings: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&paths.settings_path).unwrap()).unwrap();
     assert!(disk_settings.get("mcpServers").is_none());
-    assert_eq!(disk_settings["deniedMcpServers"], settings["deniedMcpServers"]);
+    assert_eq!(
+        disk_settings["deniedMcpServers"],
+        settings["deniedMcpServers"]
+    );
     assert_eq!(
         disk_settings["disabledMcpjsonServers"],
         settings["disabledMcpjsonServers"]
@@ -389,7 +392,9 @@ fn codex_hub_overrides_skip_occupied_or_suppressed_fallback_names_without_stdio_
         ]
     );
     assert!(
-        !overrides.iter().any(|o| o.contains("mcp_servers.nexus-hub=")),
+        !overrides
+            .iter()
+            .any(|o| o.contains("mcp_servers.nexus-hub=")),
         "occupied stdio nexus-hub must never receive url deep-merge: {overrides:?}"
     );
     assert!(
@@ -699,10 +704,7 @@ fn opencode_acp_and_headed_env_wire_single_nexus_and_suppress_duplicates() {
         .map(|(_, v)| v.as_str())
         .unwrap();
     let skip_env_json: serde_json::Value = serde_json::from_str(skip_env_cfg).unwrap();
-    assert_eq!(
-        skip_env_json["mcp"][MCP_HUB_ENTRY_NAME]["type"],
-        "remote"
-    );
+    assert_eq!(skip_env_json["mcp"][MCP_HUB_ENTRY_NAME]["type"], "remote");
     assert_eq!(skip_env_json["mcp"]["playwright"], disabled_entry);
 
     // Headed plugin env helper
@@ -742,10 +744,9 @@ fn opencode_serve_mjs_configures_nexus_bus_remote_even_when_skip_flags_set() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("serve.mjs");
     std::fs::write(&source, nexus_harness_opencode::SERVE_SOURCE).unwrap();
-    for (label, skip_bootstrap, skip_hook, expect_agent) in [
-        ("normal", "0", "0", true),
-        ("skip-both", "1", "1", false),
-    ] {
+    for (label, skip_bootstrap, skip_hook, expect_agent) in
+        [("normal", "0", "0", true), ("skip-both", "1", "1", false)]
+    {
         let driver = format!(
             r#"
 import assert from 'node:assert/strict';
@@ -861,8 +862,7 @@ mcp_servers:
     assert_eq!(gw_yaml["model"]["default"], "claude-sonnet-4-5");
     let gw_mcp = gw_yaml["mcp_servers"].as_mapping().unwrap();
     assert_eq!(
-        gw_mcp["user-custom"]["command"],
-        "/usr/local/bin/user-mcp",
+        gw_mcp["user-custom"]["command"], "/usr/local/bin/user-mcp",
         "user non-hub mcp_servers must be preserved in Hermes headed profile"
     );
     assert_eq!(gw_mcp["user-custom"]["enabled"], true);
@@ -903,7 +903,10 @@ mcp_servers:
         bus_project: Some("proj".into()),
         mcp_hub: Some(hub.clone()),
         env: vec![
-            ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+            (
+                "NEXUS_HOME".into(),
+                nexus_home.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SESSION_ID".into(), sid.0.clone()),
             (
                 "HERMES_HOME".into(),
@@ -959,10 +962,7 @@ mcp_servers:
     );
 
     // Source ~/.hermes/config.yaml must be byte-for-byte untouched!
-    assert_eq!(
-        std::fs::read_to_string(&source_cfg).unwrap(),
-        source_before
-    );
+    assert_eq!(std::fs::read_to_string(&source_cfg).unwrap(), source_before);
 }
 
 #[test]
@@ -1002,7 +1002,8 @@ fn legacy_fallback_preserved_when_mcp_hub_is_none() {
         None,
     );
     assert!(claude_settings["mcpServers"]["nexus-bus"].is_object());
-    let claude_args = headed_pty_args_with_identity("alpha", "proj", "/usr/bin/nexus", "ck_1", "claude");
+    let claude_args =
+        headed_pty_args_with_identity("alpha", "proj", "/usr/bin/nexus", "ck_1", "claude");
     assert!(!claude_args.iter().any(|a| a == "--strict-mcp-config"));
 
     // Codex fallback
@@ -1317,9 +1318,15 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
                 fake_bin.to_string_lossy().into_owned(),
             ),
             ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
-            ("CODEX_HOME".into(), dir.path().to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                dir.path().to_string_lossy().into_owned(),
+            ),
             ("CODEX_CONFIG".into(), initial_codex_config),
-            (NEXUS_MCP_TOKEN_ENV.into(), "stale_token_must_replace".into()),
+            (
+                NEXUS_MCP_TOKEN_ENV.into(),
+                "stale_token_must_replace".into(),
+            ),
         ],
         ..Default::default()
     });
@@ -1393,7 +1400,8 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
 }
 
 #[test]
-fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoids_fallback_collision() {
+fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoids_fallback_collision(
+) {
     let dir = tempfile::tempdir().unwrap();
     let empty_codex_home = dir.path().join("empty-codex-home");
     let cwd = dir.path().join("cwd");
@@ -1422,9 +1430,15 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         bus_project: Some("proj".into()),
         mcp_hub: Some(hub.clone()),
         env: vec![
-            ("NEXUS_CODEX_ACP_CMD".into(), fake_bin.to_string_lossy().into_owned()),
+            (
+                "NEXUS_CODEX_ACP_CMD".into(),
+                fake_bin.to_string_lossy().into_owned(),
+            ),
             ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
-            ("CODEX_HOME".into(), empty_codex_home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                empty_codex_home.to_string_lossy().into_owned(),
+            ),
             ("CODEX_CONFIG".into(), incoming_json),
         ],
         ..Default::default()
@@ -1482,9 +1496,15 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         bus_project: Some("proj".into()),
         mcp_hub: Some(hub.clone()),
         env: vec![
-            ("NEXUS_CODEX_ACP_CMD".into(), fake_bin.to_string_lossy().into_owned()),
+            (
+                "NEXUS_CODEX_ACP_CMD".into(),
+                fake_bin.to_string_lossy().into_owned(),
+            ),
             ("CODEX_PATH".into(), fake_bin.to_string_lossy().into_owned()),
-            ("CODEX_HOME".into(), occupied_home.to_string_lossy().into_owned()),
+            (
+                "CODEX_HOME".into(),
+                occupied_home.to_string_lossy().into_owned(),
+            ),
             (
                 "CODEX_CONFIG".into(),
                 serde_json::json!({
@@ -1550,7 +1570,10 @@ fn antigravity_acp_constructor_validates_hub_and_never_passes_unsupported_settin
                 fake_bin.to_string_lossy().into_owned(),
             ),
             ("NEXUS_ANTIGRAVITY_ACP_ARGS".into(), "acp".into()),
-            ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+            (
+                "NEXUS_HOME".into(),
+                nexus_home.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SESSION_ID".into(), "s_agy_acp_1".into()),
             (
                 "NEXUS_ANTIGRAVITY_USER_SETTINGS_PATH".into(),
@@ -1680,7 +1703,10 @@ mcp_servers:
                 fake_bin.to_string_lossy().into_owned(),
             ),
             ("NEXUS_HERMES_ACP_ARGS".into(), "acp --accept-hooks".into()),
-            ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+            (
+                "NEXUS_HOME".into(),
+                nexus_home.to_string_lossy().into_owned(),
+            ),
             ("NEXUS_SESSION_ID".into(), "s_hermes_resume".into()),
             (
                 "HERMES_HOME".into(),
@@ -1697,9 +1723,17 @@ mcp_servers:
 
     // Simulate initial start followed by stop + explicit resume of the same session.
     let first = HermesAdapter::new(make_ctx());
-    assert!(first.preparation_error().is_none(), "{:?}", first.preparation_error());
+    assert!(
+        first.preparation_error().is_none(),
+        "{:?}",
+        first.preparation_error()
+    );
     let second = HermesAdapter::new(make_ctx());
-    assert!(second.preparation_error().is_none(), "{:?}", second.preparation_error());
+    assert!(
+        second.preparation_error().is_none(),
+        "{:?}",
+        second.preparation_error()
+    );
     assert_no_token_in_args(&second.command().args, &hub.token);
 
     // 1. HERMES_HOME is NOT moved: .env, auth.json, auth.lock, and state.db keep 100% native
@@ -1900,10 +1934,8 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
         let resolved_custom = resolved_custom.expect("custom settings path extracted");
         assert_eq!(resolved_custom, custom_settings_path);
 
-        let paths = AntigravityNativeBridgePaths::new(
-            &state_root,
-            &SessionId(format!("{}_{idx}", sid.0)),
-        );
+        let paths =
+            AntigravityNativeBridgePaths::new(&state_root, &SessionId(format!("{}_{idx}", sid.0)));
         let session_for_idx = SessionId(format!("{}_{idx}", sid.0));
         let expected_server = mcp_hub_server_name_for_session(&session_for_idx.0);
         let composed = write_launch_bridge_with_custom_settings_and_mcp_hub(
@@ -2071,10 +2103,7 @@ fn antigravity_headed_auto_trusts_agent_folders_and_preserves_user_trusted_works
     std::fs::create_dir_all(&outside_target).unwrap();
 
     // Parent-traversal attempt originating inside owned_agents_root escaping to outside_target.
-    let traversal_escape = format!(
-        "{}/../../../outside-secret",
-        peer_agent_dir.display()
-    );
+    let traversal_escape = format!("{}/../../../outside-secret", peer_agent_dir.display());
     // Symlink placed inside owned_agents_root pointing outside the owned root.
     let symlink_escape = owned_agents_root.join("a_escape");
     #[cfg(unix)]

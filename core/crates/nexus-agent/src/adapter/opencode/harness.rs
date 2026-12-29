@@ -154,9 +154,10 @@ impl OpenCodeAdapter {
                             .join("skills")
                     })
                     .unwrap_or_else(super::skill::shared_skills_dir);
-                let err = nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
-                    .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
-                    .err();
+                let err =
+                    nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                        .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
+                        .err();
                 (err, Some(skills_root))
             }
         } else {
@@ -335,12 +336,7 @@ fn add_launch_config(
                 .iter()
                 .rev()
                 .find(|(k, _)| k == "NEXUS_HOME")
-                .zip(
-                    ctx.env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_SESSION_ID"),
-                )
+                .zip(ctx.env.iter().rev().find(|(k, _)| k == "NEXUS_SESSION_ID"))
                 .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
                 .map(|((_, home), (_, sid))| {
                     Path::new(home)
@@ -1075,7 +1071,11 @@ mod tests {
         });
 
         assert!(
-            !adapter.command().env.iter().any(|(k, _)| k == "OPENCODE_DB"),
+            !adapter
+                .command()
+                .env
+                .iter()
+                .any(|(k, _)| k == "OPENCODE_DB"),
             "isolated account launches must strip OPENCODE_DB from child env"
         );
         assert!(

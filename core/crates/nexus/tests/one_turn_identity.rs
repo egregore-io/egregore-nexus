@@ -94,15 +94,10 @@ async fn setup_session(store: &Store, agent_id: &str, session_id: &SessionId) {
         .unwrap();
 }
 
-async fn drain_live_frames(
-    sub: &nexus::daemon::core_events::CoreEventSubscription,
-) -> Vec<Value> {
+async fn drain_live_frames(sub: &nexus::daemon::core_events::CoreEventSubscription) -> Vec<Value> {
     let mut out = Vec::new();
-    while let Ok(delivery) = tokio::time::timeout(
-        std::time::Duration::from_millis(30),
-        sub.next(),
-    )
-    .await
+    while let Ok(delivery) =
+        tokio::time::timeout(std::time::Duration::from_millis(30), sub.next()).await
     {
         if let SubscriberDelivery::Frame { frame, .. } = delivery {
             out.push(frame.to_wire_json(1));
@@ -166,7 +161,10 @@ async fn core_mints_unique_turn_id_numbers_1_to_n_and_isolates_stop_a_from_b() {
         data: json!({ "helperId": "helper-1", "status": "completed" }),
     })
     .await;
-    assert_eq!(ws.active_foreground_turn_id(&session).as_deref(), Some(turn_a.as_str()));
+    assert_eq!(
+        ws.active_foreground_turn_id(&session).as_deref(),
+        Some(turn_a.as_str())
+    );
     assert_eq!(ws.is_foreground_turn_active(&session.0), Some(true));
 
     // Stop A synthetically (capturing turn_a).
@@ -208,7 +206,10 @@ async fn core_mints_unique_turn_id_numbers_1_to_n_and_isolates_stop_a_from_b() {
     .await;
 
     // Turn B MUST still be active and uncontaminated!
-    assert_eq!(ws.active_foreground_turn_id(&session).as_deref(), Some(turn_b.as_str()));
+    assert_eq!(
+        ws.active_foreground_turn_id(&session).as_deref(),
+        Some(turn_b.as_str())
+    );
     assert_eq!(ws.is_foreground_turn_active(&session.0), Some(true));
 
     // Turn B streams its reply and finishes normally.
@@ -235,7 +236,11 @@ async fn core_mints_unique_turn_id_numbers_1_to_n_and_isolates_stop_a_from_b() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(a_pieces.len(), 3, "Turn A must have exact 1..=3 numbered pieces: {a_pieces:?}");
+    assert_eq!(
+        a_pieces.len(),
+        3,
+        "Turn A must have exact 1..=3 numbered pieces: {a_pieces:?}"
+    );
     assert_eq!(a_pieces[0]["data"]["pieceSeq"], 1);
     assert_eq!(a_pieces[1]["data"]["pieceSeq"], 2);
     assert_eq!(a_pieces[2]["data"]["pieceKind"], "turn_end");
@@ -265,7 +270,11 @@ async fn core_mints_unique_turn_id_numbers_1_to_n_and_isolates_stop_a_from_b() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 3, "Turn B must have exact 1..=3 numbered pieces: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        3,
+        "Turn B must have exact 1..=3 numbered pieces: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[0]["data"]["pieceSeq"], 1);
     assert_eq!(b_pieces[1]["data"]["pieceSeq"], 2);
     assert_eq!(b_pieces[2]["data"]["pieceKind"], "turn_end");
@@ -319,7 +328,10 @@ async fn proxy_turn_stop_notice_scopes_to_target_turn_in_both_orders_and_across_
         "interrupted",
     )
     .await;
-    assert_eq!(ws.active_foreground_turn_id(&session).as_deref(), Some(turn_b.as_str()));
+    assert_eq!(
+        ws.active_foreground_turn_id(&session).as_deref(),
+        Some(turn_b.as_str())
+    );
 
     // Order 2: No native end arrived for B -> proxy notice adds numbered piece to B and synthesizes ONE TurnEnd for B.
     ws.mark_foreground_stop_requested(&session, Some(&turn_b));
@@ -392,7 +404,9 @@ async fn child_agent_update_mints_turn_id_and_numbers_pieces_without_touching_fo
         .filter(|f| f["helperId"] == "child-loc-1")
         .collect();
     assert_eq!(child_frames.len(), 2);
-    let tid = child_frames[0]["data"]["turnId"].as_str().expect("child turnId");
+    let tid = child_frames[0]["data"]["turnId"]
+        .as_str()
+        .expect("child turnId");
     assert!(tid.starts_with("turn_"));
     assert_eq!(child_frames[0]["data"]["pieceSeq"], 1);
     assert_eq!(child_frames[1]["data"]["turnId"], tid);
@@ -478,7 +492,11 @@ async fn core_events_evicts_only_on_complete_exact_turn_id_and_blocks_dropped_tu
         occurred_at: 1003,
     });
     let snap2 = hub.subscribe(all_live_filter()).1;
-    assert_eq!(snap2.open_turns.len(), 1, "dropped turn must never be evicted as complete");
+    assert_eq!(
+        snap2.open_turns.len(),
+        1,
+        "dropped turn must never be evicted as complete"
+    );
     assert!(snap2.recorded_turns.is_empty());
 
     // Early complete receipt for `turn_early` BEFORE its live frame arrives prevents reopening open_turns!
@@ -547,7 +565,9 @@ async fn late_untagged_interrupted_end_of_a_never_closes_b_even_when_b_has_stop_
         data: json!({ "text": "turn A output" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -566,7 +586,9 @@ async fn late_untagged_interrupted_end_of_a_never_closes_b_even_when_b_has_stop_
         data: json!({ "text": "turn B output 1" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
     ws.mark_foreground_stop_requested(&session, Some(&turn_b));
 
@@ -606,7 +628,11 @@ async fn late_untagged_interrupted_end_of_a_never_closes_b_even_when_b_has_stop_
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[3]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[3]["data"]["pieceSeq"], 4);
@@ -636,7 +662,9 @@ async fn late_tagged_plain_end_of_a_never_closes_b() {
         data: json!({ "text": "turn A" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -648,7 +676,9 @@ async fn late_tagged_plain_end_of_a_never_closes_b() {
         data: json!({ "text": "prompt B", "clientMessageId": "cmsg_b", "producerTurnId": "prod_b" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     // Late tagged plain TurnEnd for A (by clientMessageId or producerTurnId) before and after B
@@ -712,7 +742,11 @@ async fn late_tagged_plain_end_of_a_never_closes_b() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[3]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[3]["data"]["pieceSeq"], 4);
@@ -731,7 +765,9 @@ async fn absent_native_end_of_stopped_a_never_drops_b_normal_stop_or_merges_c() 
         data: json!({ "text": "turn A text" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -750,7 +786,9 @@ async fn absent_native_end_of_stopped_a_never_drops_b_normal_stop_or_merges_c() 
         data: json!({ "text": "answer B" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     ws.emit(WsEvent::AgentUpdate {
@@ -778,7 +816,9 @@ async fn absent_native_end_of_stopped_a_never_drops_b_normal_stop_or_merges_c() 
         data: json!({ "text": "answer C" }),
     })
     .await;
-    let turn_c = ws.active_foreground_turn_id(&session).expect("Turn C active");
+    let turn_c = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn C active");
     assert_ne!(turn_c, turn_b, "Turn C must never reuse Turn B's turnId");
     assert_ne!(turn_c, turn_a);
 
@@ -807,11 +847,19 @@ async fn absent_native_end_of_stopped_a_never_drops_b_normal_stop_or_merges_c() 
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 3, "B must have exact pieces 1..=3: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        3,
+        "B must have exact pieces 1..=3: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[2]["data"]["pieceCount"], 3);
-    assert_eq!(c_pieces.len(), 3, "C must have exact pieces 1..=3: {c_pieces:?}");
+    assert_eq!(
+        c_pieces.len(),
+        3,
+        "C must have exact pieces 1..=3: {c_pieces:?}"
+    );
     assert_eq!(c_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(c_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(c_pieces[2]["data"]["pieceCount"], 3);
@@ -839,7 +887,9 @@ async fn stop_before_first_output_never_contaminates_or_seals_newly_started_b() 
         data: json!({ "text": "answer B part 1" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
 
     // Delayed proxy error + stop confirmation for A (captured with None) must NOT attach
     // A's error to B and must NOT seal B.
@@ -856,8 +906,12 @@ async fn stop_before_first_output_never_contaminates_or_seals_newly_started_b() 
         "interrupted",
     )
     .await;
-    ws.confirm_foreground_turn_idle_for_turn(&session, target_turn_id.as_deref(), Some("interrupted"))
-        .await;
+    ws.confirm_foreground_turn_idle_for_turn(
+        &session,
+        target_turn_id.as_deref(),
+        Some("interrupted"),
+    )
+    .await;
 
     assert_eq!(
         ws.active_foreground_turn_id(&session).as_deref(),
@@ -889,7 +943,11 @@ async fn stop_before_first_output_never_contaminates_or_seals_newly_started_b() 
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4 without A's error: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4 without A's error: {b_pieces:?}"
+    );
     assert!(
         !b_pieces
             .iter()
@@ -914,7 +972,9 @@ async fn idle_untagged_plain_end_consumes_pending_stop_so_b_ends_cleanly() {
         data: json!({ "text": "turn A" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -942,7 +1002,9 @@ async fn idle_untagged_plain_end_consumes_pending_stop_so_b_ends_cleanly() {
         data: json!({ "text": "answer B" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     ws.emit(WsEvent::AgentUpdate {
@@ -967,7 +1029,11 @@ async fn idle_untagged_plain_end_consumes_pending_stop_so_b_ends_cleanly() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 3, "B must have exact pieces 1..=3: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        3,
+        "B must have exact pieces 1..=3: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[2]["data"]["pieceCount"], 3);
@@ -990,7 +1056,9 @@ async fn mid_turn_ordinary_prompt_and_same_producer_turn_id_stay_in_same_turn() 
         data: json!({ "text": "part 1" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
 
     // 1. Ordinary harness.prompt accepted_event (NO source, NO producerTurnId) arrives while the
     //    agent is still answering: MUST stay in the same running turn.
@@ -1042,7 +1110,11 @@ async fn mid_turn_ordinary_prompt_and_same_producer_turn_id_stay_in_same_turn() 
         .iter()
         .filter(|f| f["event"] == "live.piece" && f["data"]["pieceSeq"].is_u64())
         .collect();
-    assert_eq!(pieces.len(), 6, "turn must stay one complete 1..=6 turn: {pieces:?}");
+    assert_eq!(
+        pieces.len(),
+        6,
+        "turn must stay one complete 1..=6 turn: {pieces:?}"
+    );
     for (idx, p) in pieces.iter().enumerate() {
         assert_eq!(p["data"]["turnId"].as_str(), Some(turn_a.as_str()));
         assert_eq!(p["data"]["pieceSeq"].as_u64(), Some((idx + 1) as u64));
@@ -1074,7 +1146,9 @@ async fn lost_end_on_b_emits_numbered_incomplete_turn_end_on_proven_new_producer
         data: json!({ "text": "answer B" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
 
     // Program-native prompt C arrives with a DIFFERENT opaque producerTurnId "turn-key-c" ->
     // proves B's end was lost and emits a numbered incomplete turn_end for B first.
@@ -1084,7 +1158,9 @@ async fn lost_end_on_b_emits_numbered_incomplete_turn_end_on_proven_new_producer
         data: json!({ "text": "prompt C", "producerTurnId": "turn-key-c" }),
     })
     .await;
-    let turn_c = ws.active_foreground_turn_id(&session).expect("Turn C active");
+    let turn_c = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn C active");
     assert_ne!(turn_c, turn_b, "new prompt C must get its own turnId");
     assert!(ws.is_foreground_turn_sealed(&session, &turn_b));
 
@@ -1120,14 +1196,25 @@ async fn lost_end_on_b_emits_numbered_incomplete_turn_end_on_proven_new_producer
         .collect();
 
     // B must have received its own numbered incomplete turn_end (1..=3).
-    assert_eq!(b_pieces.len(), 3, "B must have exact pieces 1..=3 with numbered end: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        3,
+        "B must have exact pieces 1..=3 with numbered end: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[2]["data"]["pieceCount"], 3);
-    assert_eq!(b_pieces[2]["data"]["payload"]["incompleteContinuation"], true);
+    assert_eq!(
+        b_pieces[2]["data"]["payload"]["incompleteContinuation"],
+        true
+    );
 
     // C must have its own exact 1..=3 with its own turn_end.
-    assert_eq!(c_pieces.len(), 3, "C must have exact pieces 1..=3: {c_pieces:?}");
+    assert_eq!(
+        c_pieces.len(),
+        3,
+        "C must have exact pieces 1..=3: {c_pieces:?}"
+    );
     assert_eq!(c_pieces[0]["data"]["pieceSeq"], 1);
     assert_eq!(c_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(c_pieces[2]["data"]["pieceSeq"], 3);
@@ -1166,7 +1253,9 @@ async fn duplicate_tagged_end_of_x_never_spends_a_pending_stop_marker() {
         data: json!({ "text": "turn A" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -1184,7 +1273,9 @@ async fn duplicate_tagged_end_of_x_never_spends_a_pending_stop_marker() {
         data: json!({ "text": "answer B part 1" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
 
     // Duplicate tagged end of X arrives (by producerTurnId and by clientMessageId): must NOT spend
     // A's pending stop marker!
@@ -1238,7 +1329,11 @@ async fn duplicate_tagged_end_of_x_never_spends_a_pending_stop_marker() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[3]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[3]["data"]["pieceSeq"], 4);
@@ -1266,7 +1361,9 @@ async fn delayed_claude_stop_hook_carrying_opaque_turn_key_a_after_b1_never_cuts
         data: json!({ "text": "turn A text" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -1284,7 +1381,9 @@ async fn delayed_claude_stop_hook_carrying_opaque_turn_key_a_after_b1_never_cuts
         data: json!({ "text": "B1" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     // Delayed raw Claude Stop hook attributed to A's opaque turn key arrives AFTER B1, converted
@@ -1350,7 +1449,11 @@ async fn delayed_claude_stop_hook_carrying_opaque_turn_key_a_after_b1_never_cuts
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[3]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[3]["data"]["pieceSeq"], 4);
@@ -1372,7 +1475,9 @@ async fn absent_a_end_then_b_stop_failure_before_output_then_distinct_c() {
         data: json!({ "text": "turn A text" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -1385,7 +1490,9 @@ async fn absent_a_end_then_b_stop_failure_before_output_then_distinct_c() {
         data: json!({ "text": "prompt B", "producerTurnId": "turn-key-b" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     let mut raw_fail_b = parse_transcript_line(
@@ -1398,7 +1505,8 @@ async fn absent_a_end_then_b_stop_failure_before_output_then_distinct_c() {
     {
         *producer_turn_id = Some("turn-key-b".to_string());
     }
-    let fail_b_ev = turn_boundary_event(raw_fail_b.boundary.as_ref().expect("StopFailure boundary"));
+    let fail_b_ev =
+        turn_boundary_event(raw_fail_b.boundary.as_ref().expect("StopFailure boundary"));
     ws.emit(WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: fail_b_ev.kind,
@@ -1425,8 +1533,13 @@ async fn absent_a_end_then_b_stop_failure_before_output_then_distinct_c() {
         data: json!({ "text": "answer C" }),
     })
     .await;
-    let turn_c = ws.active_foreground_turn_id(&session).expect("Turn C active");
-    assert_ne!(turn_c, turn_b, "C must have a distinct turnId from failed B");
+    let turn_c = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn C active");
+    assert_ne!(
+        turn_c, turn_b,
+        "C must have a distinct turnId from failed B"
+    );
     ws.emit(WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::TurnEnd,
@@ -1451,12 +1564,20 @@ async fn absent_a_end_then_b_stop_failure_before_output_then_distinct_c() {
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 2, "failed B must deliver UserInput + StopFailure once (1..=2): {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        2,
+        "failed B must deliver UserInput + StopFailure once (1..=2): {b_pieces:?}"
+    );
     assert_eq!(b_pieces[1]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[1]["data"]["payload"]["status"], "failed");
     assert_eq!(b_pieces[1]["data"]["pieceSeq"], 2);
     assert_eq!(b_pieces[1]["data"]["pieceCount"], 2);
-    assert_eq!(c_pieces.len(), 3, "C must have exact pieces 1..=3: {c_pieces:?}");
+    assert_eq!(
+        c_pieces.len(),
+        3,
+        "C must have exact pieces 1..=3: {c_pieces:?}"
+    );
     assert_eq!(c_pieces[2]["data"]["pieceKind"], "turn_end");
     assert_eq!(c_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(c_pieces[2]["data"]["pieceCount"], 3);
@@ -1489,7 +1610,9 @@ async fn client_message_binding_works_in_both_orders_and_never_overwrites_other_
         data: json!({ "text": "A1" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
     ws.mark_foreground_stop_requested(&session, Some(&turn_a));
     ws.confirm_foreground_turn_idle_for_turn(&session, Some(&turn_a), Some("interrupted"))
         .await;
@@ -1514,7 +1637,9 @@ async fn client_message_binding_works_in_both_orders_and_never_overwrites_other_
         data: json!({ "text": "B1" }),
     })
     .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b);
 
     // Delayed binding for A arrives AFTER B is already open: must bind sealed A and NEVER
@@ -1566,7 +1691,11 @@ async fn client_message_binding_works_in_both_orders_and_never_overwrites_other_
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 4, "B must have exact pieces 1..=4: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        4,
+        "B must have exact pieces 1..=4: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[2]["data"]["pieceSeq"], 3);
     assert_eq!(b_pieces[3]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[3]["data"]["pieceSeq"], 4);
@@ -1595,7 +1724,9 @@ async fn lens_accepted_b_after_absent_stop_a_closes_a_and_binds_b_without_wedge(
         data: json!({ "text": "A1" }),
     })
     .await;
-    let turn_a = ws.active_foreground_turn_id(&session).expect("Turn A active");
+    let turn_a = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn A active");
 
     // Operator sends B from Lens: accepted UserInput(cmsg_b) arrives BEFORE hook poll.
     ws.emit(WsEvent::AgentUpdate {
@@ -1615,7 +1746,9 @@ async fn lens_accepted_b_after_absent_stop_a_closes_a_and_binds_b_without_wedge(
     // bound to turn-key-b so TurnEnd(turn-key-b) seals B cleanly.
     ws.bind_producer_turn_id_for_client_message(&session, "cmsg_b", "turn-key-b")
         .await;
-    let turn_b = ws.active_foreground_turn_id(&session).expect("Turn B active");
+    let turn_b = ws
+        .active_foreground_turn_id(&session)
+        .expect("Turn B active");
     assert_ne!(turn_a, turn_b, "Turn B must not remain wedged on Turn A");
     assert!(ws.is_foreground_turn_sealed(&session, &turn_a));
 
@@ -1654,7 +1787,11 @@ async fn lens_accepted_b_after_absent_stop_a_closes_a_and_binds_b_without_wedge(
                 && f["data"]["pieceSeq"].is_u64()
         })
         .collect();
-    assert_eq!(b_pieces.len(), 2, "B must have exact pieces 1..=2: {b_pieces:?}");
+    assert_eq!(
+        b_pieces.len(),
+        2,
+        "B must have exact pieces 1..=2: {b_pieces:?}"
+    );
     assert_eq!(b_pieces[1]["data"]["pieceKind"], "turn_end");
     assert_eq!(b_pieces[1]["data"]["pieceSeq"], 2);
     assert_eq!(b_pieces[1]["data"]["pieceCount"], 2);
@@ -1785,7 +1922,10 @@ async fn empty_text_alias_after_turn_end_never_opens_next_turn_or_steals_piece_o
             ));
         }
     }
-    assert!(alias_seen, "empty text alias must still reach WS/Gateway stream");
+    assert!(
+        alias_seen,
+        "empty text alias must still reach WS/Gateway stream"
+    );
     assert_eq!(
         turn_b_ws_seqs,
         vec![
@@ -1931,9 +2071,7 @@ async fn proxy_error_delivery_status_never_consumes_piece_seq_or_opens_turn() {
         data: json!({ "clientMessageId": "cm_pe", "text": "run command" }),
     })
     .await;
-    let turn_id = ws
-        .active_foreground_turn_id(&session)
-        .expect("turn active");
+    let turn_id = ws.active_foreground_turn_id(&session).expect("turn active");
     ws.emit(WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::ToolCall,
@@ -1984,10 +2122,17 @@ async fn proxy_error_delivery_status_never_consumes_piece_seq_or_opens_turn() {
             );
         }
         if let Some(seq) = params["data"].get("pieceSeq").and_then(Value::as_u64) {
-            ws_numbered.push((kind.to_string(), seq, params["data"].get("pieceCount").and_then(Value::as_u64)));
+            ws_numbered.push((
+                kind.to_string(),
+                seq,
+                params["data"].get("pieceCount").and_then(Value::as_u64),
+            ));
         }
     }
-    assert!(saw_ws_proxy_error, "proxy_error must still be forwarded to WS subscribers");
+    assert!(
+        saw_ws_proxy_error,
+        "proxy_error must still be forwarded to WS subscribers"
+    );
     assert_eq!(
         ws_numbered,
         vec![

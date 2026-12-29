@@ -135,10 +135,7 @@ fn opencode_hermes_and_pi_setup_screens_detect_and_clear_cleanly() {
         (false, true)
     );
     assert_eq!(
-        inspect_headed_setup_screen_text(
-            SetupScreenKind::Pi,
-            "Fixed login required test case\n> "
-        ),
+        inspect_headed_setup_screen_text(SetupScreenKind::Pi, "Fixed login required test case\n> "),
         (false, true)
     );
 }
@@ -153,7 +150,8 @@ fn tui_menu_cursors_and_exit_footers_do_not_mask_setup_screens() {
         (true, false)
     );
 
-    let hermes_picker = "Hermes Setup\nSelect a provider\n> Anthropic\n  OpenAI\nPress Ctrl+C to exit";
+    let hermes_picker =
+        "Hermes Setup\nSelect a provider\n> Anthropic\n  OpenAI\nPress Ctrl+C to exit";
     assert_eq!(
         inspect_headed_setup_screen_text(SetupScreenKind::Hermes, hermes_picker),
         (true, false)

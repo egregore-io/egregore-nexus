@@ -116,10 +116,7 @@ for await (const line of createInterface({input:process.stdin})) {
         let expected_cmd = nexus_harness_claude::skill::posix_single_quote(
             &nexus_harness_claude::skill::shared_bootstrap_script_path().to_string_lossy(),
         );
-        assert_eq!(
-            hooks.last().unwrap()["hooks"][0]["command"],
-            expected_cmd
-        );
+        assert_eq!(hooks.last().unwrap()["hooks"][0]["command"], expected_cmd);
         let add_dirs = options["additionalDirectories"]
             .as_array()
             .expect("headless Claude options must include additionalDirectories");
@@ -127,7 +124,9 @@ for await (const line of createInterface({input:process.stdin})) {
             .to_string_lossy()
             .into_owned();
         assert!(
-            add_dirs.iter().any(|v| v.as_str() == Some(expected_shared.as_str())),
+            add_dirs
+                .iter()
+                .any(|v| v.as_str() == Some(expected_shared.as_str())),
             "additionalDirectories must include shared claude-bus dir: {add_dirs:?}"
         );
         assert!(options.get("settingSources").is_none());

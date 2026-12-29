@@ -1420,7 +1420,13 @@ for raw in sys.stdin:
         Arc::new(sink.clone()),
     );
     let session = SessionId("s_unsolicited_self_started".into());
-    agent.bind_session(session.clone(), "self-agent", "demo", adapter.clone(), false);
+    agent.bind_session(
+        session.clone(),
+        "self-agent",
+        "demo",
+        adapter.clone(),
+        false,
+    );
 
     agent
         .inject_turn(
@@ -1629,7 +1635,13 @@ for raw in sys.stdin:
         Arc::new(sink.clone()),
     );
     let session = SessionId("s_unsolicited_usage_end".into());
-    agent.bind_session(session.clone(), "usage-agent", "demo", adapter.clone(), false);
+    agent.bind_session(
+        session.clone(),
+        "usage-agent",
+        "demo",
+        adapter.clone(),
+        false,
+    );
 
     agent
         .inject_turn(
@@ -1683,7 +1695,10 @@ for raw in sys.stdin:
             _ => None,
         })
         .collect();
-    assert_eq!(observed, vec!["[USAGE:P01]", "[USAGE:P02]", "[USAGE:P03]", "[USAGE:P04]"]);
+    assert_eq!(
+        observed,
+        vec!["[USAGE:P01]", "[USAGE:P02]", "[USAGE:P03]", "[USAGE:P04]"]
+    );
     let _ = adapter.kill().await;
 }
 
@@ -1752,7 +1767,13 @@ for raw in sys.stdin:
         Arc::new(sink.clone()),
     );
     let session = SessionId("s_post_cancel_late".into());
-    agent.bind_session(session.clone(), "cancel-agent", "demo", adapter.clone(), false);
+    agent.bind_session(
+        session.clone(),
+        "cancel-agent",
+        "demo",
+        adapter.clone(),
+        false,
+    );
 
     let prompt_task = tokio::spawn({
         let agent = agent.clone();
@@ -1782,12 +1803,18 @@ for raw in sys.stdin:
         }) {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for before-cancel");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for before-cancel"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
     adapter.stop_active_turn().await.expect("stop active turn");
-    prompt_task.await.unwrap().expect("cancelled prompt settles");
+    prompt_task
+        .await
+        .unwrap()
+        .expect("cancelled prompt settles");
     agent
         .wait_for_turn_completion(&session)
         .await
@@ -1808,7 +1835,10 @@ for raw in sys.stdin:
         }) {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for late trailing chunk");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for late trailing chunk"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
 
@@ -1828,8 +1858,14 @@ for raw in sys.stdin:
             _ => None,
         })
         .expect("late trailing chunk present");
-    assert_eq!(late_ev.get("lateAfterEnd").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(late_ev.get("scopedAfterEnd").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(
+        late_ev.get("lateAfterEnd").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        late_ev.get("scopedAfterEnd").and_then(|v| v.as_bool()),
+        Some(true)
+    );
 
     // Only the cancelled prompt's single TurnEnd should exist (no new self-started turn opened).
     let turn_ends: Vec<_> = events
@@ -1960,14 +1996,20 @@ for raw in sys.stdin:
         if count >= 2 {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for mid-stream self-started chunk");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for mid-stream self-started chunk"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
     agent
         .inject_turn(
             &session,
-            &batch(vec![dm("operator", Kind::Human, "interrupting-prompt")], vec![]),
+            &batch(
+                vec![dm("operator", Kind::Human, "interrupting-prompt")],
+                vec![],
+            ),
         )
         .await
         .expect("mid-stream prompt succeeds");

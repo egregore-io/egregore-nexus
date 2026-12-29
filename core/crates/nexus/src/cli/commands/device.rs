@@ -188,7 +188,8 @@ pub(crate) async fn run_with(
             enrollment_id,
             code,
         } => {
-            let enrollment_id = require_non_empty(&enrollment_id, "approve requires <ENROLLMENT_ID>")?;
+            let enrollment_id =
+                require_non_empty(&enrollment_id, "approve requires <ENROLLMENT_ID>")?;
             let code = require_non_empty(&code, "approve requires --code <CONFIRMATION_CODE>")?;
             let client = discover_local_admin_gateway(home)?;
             let path = format!(
@@ -206,7 +207,8 @@ pub(crate) async fn run_with(
             enrollment_id,
             reason,
         } => {
-            let enrollment_id = require_non_empty(&enrollment_id, "refuse requires <ENROLLMENT_ID>")?;
+            let enrollment_id =
+                require_non_empty(&enrollment_id, "refuse requires <ENROLLMENT_ID>")?;
             let body = optional_reason_body(reason.as_deref())?;
             let client = discover_local_admin_gateway(home)?;
             let path = format!(
@@ -219,7 +221,10 @@ pub(crate) async fn run_with(
                 .map_err(LocalAdminCliError::Http)?;
             let status = str_or(Some(&data), "status", "refused");
             let id = str_or(Some(&data), "enrollmentId", &enrollment_id);
-            Ok((data, format!("Refused device enrollment {id} (status: {status}).")))
+            Ok((
+                data,
+                format!("Refused device enrollment {id} (status: {status})."),
+            ))
         }
         DeviceCmd::Grants {
             device_id,
@@ -244,10 +249,7 @@ pub(crate) async fn run_with(
                 resources.insert("threadIds".into(), json!(parse_csv_ids(raw, "--threads")?));
             }
             if let Some(raw) = operate_actions.as_deref() {
-                resources.insert(
-                    "operateActions".into(),
-                    json!(parse_operate_actions(raw)?),
-                );
+                resources.insert("operateActions".into(), json!(parse_operate_actions(raw)?));
             }
             if let Some(raw) = deny_agents.as_deref() {
                 resources.insert(
@@ -354,7 +356,11 @@ fn format_pair_output(
         .unwrap_or_else(|| "unknown".into());
 
     let qr_payload = res.get("qrPayload");
-    let node_id = str_or(qr_payload, "nodeId", str_or(Some(res), "nodeId", "-").as_str());
+    let node_id = str_or(
+        qr_payload,
+        "nodeId",
+        str_or(Some(res), "nodeId", "-").as_str(),
+    );
     let fingerprint = str_or(
         qr_payload,
         "signingFingerprint",
@@ -369,8 +375,11 @@ fn format_pair_output(
     if !no_qr {
         let qr_content = match qr_payload {
             Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
-            Some(payload) if !payload.is_null() => serde_json::to_string(payload)
-                .map_err(|err| LocalAdminCliError::Render(format!("cannot encode QR payload: {err}")))?,
+            Some(payload) if !payload.is_null() => {
+                serde_json::to_string(payload).map_err(|err| {
+                    LocalAdminCliError::Render(format!("cannot encode QR payload: {err}"))
+                })?
+            }
             _ => pairing_code.clone(),
         };
         let qr = QrCode::encode_bytes(qr_content.as_bytes())
@@ -466,7 +475,15 @@ fn format_devices_list(res: &Value) -> String {
             })
             .collect();
         sections.push(format_table(
-            &["DEVICE ID", "LABEL", "KIND", "AUTH", "STATUS", "SCOPES", "LAST SEEN"],
+            &[
+                "DEVICE ID",
+                "LABEL",
+                "KIND",
+                "AUTH",
+                "STATUS",
+                "SCOPES",
+                "LAST SEEN",
+            ],
             &rows,
         ));
     }
@@ -497,7 +514,13 @@ fn format_devices_list(res: &Value) -> String {
             })
             .collect();
         sections.push(format_table(
-            &["ENROLLMENT ID", "LABEL", "CONFIRM CODE", "STATUS", "EXPIRES AT"],
+            &[
+                "ENROLLMENT ID",
+                "LABEL",
+                "CONFIRM CODE",
+                "STATUS",
+                "EXPIRES AT",
+            ],
             &rows,
         ));
     }
@@ -1059,7 +1082,9 @@ mod tests {
         assert!(pair_human.contains('█') && pair_human.contains('▀') && pair_human.contains('▄'));
         assert!(pair_human.contains("nx_pair_testtoken123456"));
         assert!(pair_human.contains("482-915"));
-        assert!(pair_human.contains("nexus device approve denr_11111111-1111-4111-8111-111111111111 --code 482-915"));
+        assert!(pair_human.contains(
+            "nexus device approve denr_11111111-1111-4111-8111-111111111111 --code 482-915"
+        ));
         assert!(!pair_human.contains("nx_dev_"));
 
         // 2. Pair with --no-qr and --json suppress terminal QR output
@@ -1259,9 +1284,21 @@ mod tests {
         write_gateway_discovery(&dir, &url);
 
         for (status, code, msg) in [
-            (StatusCode::FORBIDDEN, "confirmation_code_mismatch", "confirmation code does not match"),
-            (StatusCode::NOT_FOUND, "enrollment_not_found", "enrollment not found"),
-            (StatusCode::CONFLICT, "enrollment_not_claimed", "enrollment cannot be approved in status issued"),
+            (
+                StatusCode::FORBIDDEN,
+                "confirmation_code_mismatch",
+                "confirmation code does not match",
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "enrollment_not_found",
+                "enrollment not found",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "enrollment_not_claimed",
+                "enrollment cannot be approved in status issued",
+            ),
         ] {
             state.lock().unwrap().next_error = Some((status, code, msg));
             let err = run_with(
@@ -1275,7 +1312,10 @@ mod tests {
             .await
             .unwrap_err();
             let formatted = err.format_message();
-            assert!(formatted.contains(&status.as_u16().to_string()), "{formatted}");
+            assert!(
+                formatted.contains(&status.as_u16().to_string()),
+                "{formatted}"
+            );
             assert!(formatted.contains(code), "{formatted}");
             assert!(formatted.contains(msg), "{formatted}");
             assert_ne!(err.exit_code(), ExitCode::SUCCESS);

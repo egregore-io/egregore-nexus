@@ -66,7 +66,9 @@ while true; do sleep 0.2; done
     cfg.db_path = home.join("nexus.db").to_string_lossy().into_owned();
     let state = AppState::wire_pty(store.clone(), &cfg);
     state.wait_for_runtime_identity_ready().await.unwrap();
-    let pty = state.pty_supervisor().expect("wire_pty installs pty supervisor");
+    let pty = state
+        .pty_supervisor()
+        .expect("wire_pty installs pty supervisor");
 
     let agent_id = "a_headed_acp_state_nonblocking";
     let session = SessionId("s_headed_acp_state_nonblocking".into());
@@ -167,7 +169,11 @@ while true; do sleep 0.2; done
     .expect("agent.acp.state must not stall behind a 10s CLI catalog probe");
     let elapsed = started.elapsed();
 
-    assert!(resp.error.is_none(), "agent.acp.state failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "agent.acp.state failed: {:?}",
+        resp.error
+    );
     let body = resp.result.expect("agent.acp.state result");
     assert_eq!(body["backend"], "headed");
     assert!(
@@ -205,7 +211,10 @@ while true; do sleep 0.2; done
             },
         )
         .await;
-        if next.result.as_ref().and_then(|v| v["modelCatalog"]["source"].as_str())
+        if next
+            .result
+            .as_ref()
+            .and_then(|v| v["modelCatalog"]["source"].as_str())
             == Some("claude.cli.initialize")
         {
             saw_catalog = true;

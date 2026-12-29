@@ -68,7 +68,10 @@ pub(crate) async fn resolve_harness_and_mode(
         .and_then(|r| r.transport.as_deref())
         .or_else(|| session_row.as_ref().and_then(|s| s.transport.as_deref()));
 
-    let headed = match acp_state.and_then(|v| v.get("backend")).and_then(Value::as_str) {
+    let headed = match acp_state
+        .and_then(|v| v.get("backend"))
+        .and_then(Value::as_str)
+    {
         Some("headed") => true,
         Some("acp") => false,
         _ => matches!(transport, Some("pty") | Some("codex-appserver")),
@@ -116,9 +119,7 @@ pub async fn enrich_acp_state(
 
     if caps.can_fork {
         if let Some(init) = payload.get_mut("initialize").and_then(Value::as_object_mut) {
-            let agent_caps = init
-                .entry("agentCapabilities")
-                .or_insert_with(|| json!({}));
+            let agent_caps = init.entry("agentCapabilities").or_insert_with(|| json!({}));
             if let Some(ac_obj) = agent_caps.as_object_mut() {
                 let sess = ac_obj.entry("session").or_insert_with(|| json!({}));
                 if let Some(sess_obj) = sess.as_object_mut() {
@@ -324,8 +325,10 @@ pub async fn execute_history_call(
 
     let (cwd_override, message_id, message_ordinal, native_message_id, native_turn_id, label, mode) =
         if is_rewind {
-            let parsed: SessionRewindParams = serde_json::from_value(params.clone())
-                .map_err(|e| rpc_err(codes::INVALID_PARAMS, format!("invalid rewind params: {e}")))?;
+            let parsed: SessionRewindParams =
+                serde_json::from_value(params.clone()).map_err(|e| {
+                    rpc_err(codes::INVALID_PARAMS, format!("invalid rewind params: {e}"))
+                })?;
             (
                 None,
                 parsed.message_id,

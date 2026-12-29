@@ -135,7 +135,10 @@ fn build_register_params(
 fn build_refresh_params(args: &ScriptRefreshArgs) -> Result<Value, ContractError> {
     let canonical = std::fs::canonicalize(&args.path).map_err(|error| ContractError {
         code: codes::INVALID_PARAMS,
-        message: format!("cannot resolve script path {}: {error}", args.path.display()),
+        message: format!(
+            "cannot resolve script path {}: {error}",
+            args.path.display()
+        ),
     })?;
     let mut params = json!({ "name": args.name });
     if let Some(pending_sha) = args
@@ -152,15 +155,16 @@ fn build_refresh_params(args: &ScriptRefreshArgs) -> Result<Value, ContractError
             params["ttlMs"] = json!(ttl_ms);
         }
     } else {
-        let sha256 = crate::operator_provenance::compute_file_sha256(&canonical).ok_or_else(|| {
-            ContractError {
-                code: codes::INVALID_PARAMS,
-                message: format!(
-                    "script path {} is not a readable regular file (max 16 MiB)",
-                    canonical.display()
-                ),
-            }
-        })?;
+        let sha256 =
+            crate::operator_provenance::compute_file_sha256(&canonical).ok_or_else(|| {
+                ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: format!(
+                        "script path {} is not a readable regular file (max 16 MiB)",
+                        canonical.display()
+                    ),
+                }
+            })?;
         params["fingerprint"] = json!({
             "path": canonical.to_string_lossy(),
             "sha256": sha256,
@@ -325,7 +329,10 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
                 .max()
                 .unwrap_or(4)
                 .max(4);
-            let mut out = format!("{:<width$}  {:<8}  {:<24}  SCRIPT", "NAME", "STATE", "LAST SEEN");
+            let mut out = format!(
+                "{:<width$}  {:<8}  {:<24}  SCRIPT",
+                "NAME", "STATE", "LAST SEEN"
+            );
             for row in &rows {
                 let script = row
                     .get("fingerprint")
@@ -371,7 +378,11 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
             if !activity.is_empty() {
                 out.push_str("\nactivity:");
                 for entry in &activity {
-                    out.push_str(&format!("\n  {}  {}", when(entry, "at"), text(entry, "event")));
+                    out.push_str(&format!(
+                        "\n  {}  {}",
+                        when(entry, "at"),
+                        text(entry, "event")
+                    ));
                 }
             }
             out
@@ -397,7 +408,10 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
         }
         ScriptsCmd::Refresh(_) => {
             let fp = value.get("fingerprint").cloned().unwrap_or(Value::Null);
-            let pending = value.get("pendingFingerprint").cloned().unwrap_or(Value::Null);
+            let pending = value
+                .get("pendingFingerprint")
+                .cloned()
+                .unwrap_or(Value::Null);
             if pending.is_object() {
                 format!(
                     "staged pending hash for {} ({} sha256={})",
@@ -426,11 +440,9 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
                 count
             )
         }
-        ScriptsCmd::Restore(_) => format!(
-            "{} is now {}",
-            text(value, "name"),
-            text(value, "state")
-        ),
+        ScriptsCmd::Restore(_) => {
+            format!("{} is now {}", text(value, "name"), text(value, "state"))
+        }
     }
 }
 
@@ -476,11 +488,7 @@ pub async fn run_identity_audit(limit: usize, json: bool) -> ExitCode {
     render::finish_with(result, json, render_identity_audit)
 }
 
-pub async fn run_catalog_refresh(
-    harness: String,
-    account: Option<String>,
-    json: bool,
-) -> ExitCode {
+pub async fn run_catalog_refresh(harness: String, account: Option<String>, json: bool) -> ExitCode {
     let home = crate::daemon::lifecycle::nexus_home();
     let result = execute_catalog_refresh(&home, &harness, account.as_deref()).await;
     render::finish_with(result, json, |value| {
@@ -644,9 +652,7 @@ fn render_identity_audit(value: &Value) -> String {
                 } else {
                     "unminted"
                 };
-                out.push_str(&format!(
-                    "\n  - {name} ({unit}, {mode}, {minted}){changed}"
-                ));
+                out.push_str(&format!("\n  - {name} ({unit}, {mode}, {minted}){changed}"));
             }
         }
     }

@@ -281,7 +281,12 @@ pub fn format_standing_instructions_block(
     instr: &nexus_contracts::LaunchStandingInstructions,
 ) -> String {
     let mut attrs = Vec::new();
-    if let Some(role) = instr.role_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(role) = instr
+        .role_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         attrs.push(format!("role={role}"));
     }
     if let Some(project) = instr
@@ -300,7 +305,12 @@ pub fn format_standing_instructions_block(
     {
         attrs.push(format!("version={ver}"));
     }
-    if let Some(sha) = instr.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sha) = instr
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let short = &sha[..sha.len().min(12)];
         attrs.push(format!("sha256={short}"));
     }
@@ -375,7 +385,10 @@ pub fn materialize_standing_instructions_file(
         match std::fs::symlink_metadata(&target) {
             Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("refusing symlink standing instructions file {}", target.display()),
+                format!(
+                    "refusing symlink standing instructions file {}",
+                    target.display()
+                ),
             )),
             Ok(meta) if meta.file_type().is_file() => {
                 std::fs::remove_file(&target)?;

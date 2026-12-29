@@ -26,8 +26,8 @@ use nexus_harness_codex::{
 use nexus_pty::{HarnessInput, TerminalAttachment, TerminalBackend, TerminalWriter};
 use nexus_store::command_kinds;
 use nexus_store::repos::{
-    AgentRuntimes, Agents, CommandIntents, NewAgent, NewAgentRuntime, NewCommandIntent,
-    NewSession, Sessions,
+    AgentRuntimes, Agents, CommandIntents, NewAgent, NewAgentRuntime, NewCommandIntent, NewSession,
+    Sessions,
 };
 use nexus_store::Store;
 use serde_json::{json, Value};
@@ -205,13 +205,15 @@ impl TerminalWriter for FakeClaudeWriter {
         if bytes == b"\r" || bytes == b"\n" {
             let submitted = std::mem::take(&mut *self.0.composer.lock().unwrap());
             if !submitted.is_empty() {
-                self.0.submitted_order.lock().unwrap().push(submitted.clone());
+                self.0
+                    .submitted_order
+                    .lock()
+                    .unwrap()
+                    .push(submitted.clone());
                 self.0.paint_composer("");
                 if let Some(completion) = self.0.completion.lock().unwrap().clone() {
-                    let submit_offset =
-                        self.0.hook_offset.fetch_add(100, Ordering::SeqCst) + 100;
-                    let stop_offset =
-                        self.0.hook_offset.fetch_add(100, Ordering::SeqCst) + 100;
+                    let submit_offset = self.0.hook_offset.fetch_add(100, Ordering::SeqCst) + 100;
+                    let stop_offset = self.0.hook_offset.fetch_add(100, Ordering::SeqCst) + 100;
                     let submit_record = ClaudeHookRecord {
                         end_offset: submit_offset,
                         hook_at_ms: None,
@@ -528,7 +530,9 @@ async fn proactive_setup_monitor_sets_needs_setup_resists_blank_flicker_and_clea
         Some("online")
     );
     assert_eq!(screen.waiting_delivery_notice(), None);
-    state.freeze_background_presence_writers_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
 }
 
 #[tokio::test]
@@ -668,13 +672,7 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
                 )
                 .await
                 .unwrap();
-            let notice_count: i64 = notice_rows
-                .next()
-                .await
-                .unwrap()
-                .unwrap()
-                .get(0)
-                .unwrap();
+            let notice_count: i64 = notice_rows.next().await.unwrap().unwrap().get(0).unwrap();
             let sender_notified = notice_count > 0;
             if cmd.attempts >= 1 && sender_notified {
                 break;
@@ -696,7 +694,10 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
         .await
         .unwrap();
     let dlq_count: i64 = err_rows.next().await.unwrap().unwrap().get(0).unwrap();
-    assert_eq!(dlq_count, 0, "ZERO dead-letter rows allowed during setup hold");
+    assert_eq!(
+        dlq_count, 0,
+        "ZERO dead-letter rows allowed during setup hold"
+    );
 
     // Verify exponential backoff prevents 4Hz spin on the held Lens prompt.
     let attempts_before = CommandIntents::new(&store)
@@ -770,7 +771,9 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
     );
 
     worker.abort();
-    state.freeze_background_presence_writers_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
 }
 
 /// Real `nexus launch claude` calls `attach_claude_model_reporting()`, leaving
@@ -789,7 +792,13 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
 
     let recipient = SessionId("s_claude_pending_src".into());
     let sender = SessionId("s_peer_pending_src".into());
-    seed_agent(&store, "a_claude_pending_src", &recipient.0, "vector-pending").await;
+    seed_agent(
+        &store,
+        "a_claude_pending_src",
+        &recipient.0,
+        "vector-pending",
+    )
+    .await;
     seed_agent(&store, "a_peer_pending_src", &sender.0, "kane-pending").await;
 
     let terminal = FakeClaudeTerminal::new();
@@ -910,13 +919,7 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
                 )
                 .await
                 .unwrap();
-            let notice_count: i64 = notice_rows
-                .next()
-                .await
-                .unwrap()
-                .unwrap()
-                .get(0)
-                .unwrap();
+            let notice_count: i64 = notice_rows.next().await.unwrap().unwrap().get(0).unwrap();
             if cmd.attempts >= 1 && cmd.status == "pending" && notice_count > 0 {
                 break;
             }
@@ -982,7 +985,9 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
         }
     })
     .await
-    .expect("both held Lens prompt and held bus DM must deliver once SessionStart + composer ready");
+    .expect(
+        "both held Lens prompt and held bus DM must deliver once SessionStart + composer ready",
+    );
 
     let submitted = terminal.submitted_order.lock().unwrap().clone();
     assert!(
@@ -1013,7 +1018,9 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
     );
 
     worker.abort();
-    state.freeze_background_presence_writers_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
 }
 
 const CODEX_SIGNIN_SCREEN: &str = "\x1b[2J\x1b[H\
@@ -1712,7 +1719,9 @@ async fn codex_account_updated_does_not_clear_setup_hold_until_genuine_readiness
 
     worker.abort();
     forwarder.abort();
-    state.freeze_background_presence_writers_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
 }
 
 /// R1 / P2 paired control: keep accepted-turn evidence distinct from a generic `account/updated`
@@ -1780,7 +1789,12 @@ async fn codex_accepted_turn_clears_needs_setup_only_for_same_current_binding_di
     };
     let err = state
         .agent
-        .inject_turn_observed(&recipient, &batch, Arc::new(state.ws.clone()), accepted_event)
+        .inject_turn_observed(
+            &recipient,
+            &batch,
+            Arc::new(state.ws.clone()),
+            accepted_event,
+        )
         .await
         .expect_err("unauthorized Codex RPC must return OperatorAction");
     assert!(
@@ -1900,7 +1914,9 @@ async fn codex_accepted_turn_clears_needs_setup_only_for_same_current_binding_di
     );
     assert!(!state.is_setup_screen_tracked(&recipient));
 
-    state.freeze_background_presence_writers_for_shutdown().await;
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
 }
 
 #[tokio::test]

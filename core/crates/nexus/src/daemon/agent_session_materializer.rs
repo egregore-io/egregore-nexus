@@ -557,7 +557,8 @@ fn replay_stream_event(
     }
     let data: Value = serde_json::from_str(&row.data)
         .map_err(|e| NexusError::Store(format!("invalid stream event data: {e}")))?;
-    let event_created_at = extract_created_at_ms(&data).or_else(|| (row.created_at > 0).then_some(row.created_at));
+    let event_created_at =
+        extract_created_at_ms(&data).or_else(|| (row.created_at > 0).then_some(row.created_at));
 
     if kind == AgentUpdateKind::UserInput {
         let text = text_field(&data);

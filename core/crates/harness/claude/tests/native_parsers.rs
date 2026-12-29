@@ -664,7 +664,10 @@ fn titled_composer_top_border_masks_reply_dialog_markers_and_preserves_native_qu
         None,
         "reply prose above a live titled Claude composer must not trigger blocking_dialog"
     );
-    assert_eq!(command_surface(idle_titled_screen), CommandSurface::EmptyComposer);
+    assert_eq!(
+        command_surface(idle_titled_screen),
+        CommandSurface::EmptyComposer
+    );
 
     // Real dialog chrome BELOW the titled composer must still block.
     let real_dialog_below = format!("{idle_titled_screen}\nEnter to select");
@@ -859,7 +862,10 @@ fn unwrap_pasted_content_and_transcript_queue_state() {
     assert!(state.apply_operation(&enq2));
     assert_eq!(
         state.entries(),
-        Some(vec!["after notif".to_string(), "before rotation".to_string()])
+        Some(vec![
+            "after notif".to_string(),
+            "before rotation".to_string()
+        ])
     );
 
     let path2 = tmp_dir.join("transcript-rotated.jsonl");

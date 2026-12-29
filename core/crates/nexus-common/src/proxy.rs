@@ -454,10 +454,10 @@ mod win32_acl {
         ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        EqualSid, GetAce, GetAclInformation, GetTokenInformation, IsValidAcl, IsValidSid,
-        AclSizeInformation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-        TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER, TokenOwner, TokenUser,
+        AclSizeInformation, EqualSid, GetAce, GetAclInformation, GetTokenInformation, IsValidAcl,
+        IsValidSid, TokenOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -472,7 +472,8 @@ mod win32_acl {
         WIN32_ACCESS_ALLOWED_CALLBACK_ACE_TYPE, WIN32_INHERIT_ONLY_ACE_FLAG,
     };
 
-    const TRUSTED_INSTALLER_SID: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+    const TRUSTED_INSTALLER_SID: &str =
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
     struct OwnedHandle(HANDLE);
 
@@ -686,8 +687,8 @@ mod win32_acl {
                 // SAFETY: `AceSize` covers `Mask` and the minimum 8-byte SID header.
                 let mask = unsafe { ace_ptr.cast::<ACCESS_ALLOWED_ACE>().read_unaligned().Mask };
                 let sid = unsafe { ace_ptr.cast::<u8>().add(sid_offset).cast::<c_void>() };
-                let sid_ok = unsafe { IsValidSid(sid) } != FALSE
-                    && sid_trusted_for_ace(sid, &user, private);
+                let sid_ok =
+                    unsafe { IsValidSid(sid) } != FALSE && sid_trusted_for_ace(sid, &user, private);
                 if win32_should_refuse_ace(
                     header.AceType,
                     header.AceFlags,

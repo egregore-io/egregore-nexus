@@ -20,9 +20,7 @@ use nexus_contracts::{
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon::gateway_hook_bridge::GatewayHookBridge;
-use crate::daemon::services::loop_wiring::{
-    GatewayMessageHookPort, DEFAULT_REQUIRED_HOOK_TIMEOUT,
-};
+use crate::daemon::services::loop_wiring::{GatewayMessageHookPort, DEFAULT_REQUIRED_HOOK_TIMEOUT};
 
 /// One participant in the Core-owned pre-send hook chain.
 #[async_trait]
@@ -38,10 +36,8 @@ pub(crate) trait PreSendHookParticipant: Send + Sync {
         false
     }
 
-    async fn before_send(
-        &self,
-        request: HookBeforeSendRequest,
-    ) -> PortResult<HookBeforeSendResult>;
+    async fn before_send(&self, request: HookBeforeSendRequest)
+        -> PortResult<HookBeforeSendResult>;
 }
 
 /// Wraps the existing Gateway hook bridge as a participant in the Core-owned chain.
@@ -229,7 +225,10 @@ impl CoreMessageHookPort {
         let mut count = 0;
         for entry in checks.values() {
             if entry.conversation == needle
-                || entry.agent_tokens.iter().any(|candidate| candidate == &needle)
+                || entry
+                    .agent_tokens
+                    .iter()
+                    .any(|candidate| candidate == &needle)
             {
                 entry.cancel.cancel();
                 count += 1;
@@ -378,7 +377,10 @@ fn changed_by_ids(executed_by: &[HookExecutedBy], changed: bool) -> Vec<String> 
         .map(|entry| entry.hook_id.clone())
         .collect();
     if ids.is_empty() {
-        ids = executed_by.iter().map(|entry| entry.hook_id.clone()).collect();
+        ids = executed_by
+            .iter()
+            .map(|entry| entry.hook_id.clone())
+            .collect();
     }
     ids
 }
@@ -778,7 +780,12 @@ mod tests {
         ) -> PortResult<HookBeforeSendResult> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let matches_slow = match (&self.slow_target, &request.message.target) {
-                (Some(want), SendTarget::Dm { name: Some(got), .. }) => want == got,
+                (
+                    Some(want),
+                    SendTarget::Dm {
+                        name: Some(got), ..
+                    },
+                ) => want == got,
                 (None, _) => true,
                 _ => false,
             };
@@ -864,7 +871,10 @@ mod tests {
         .expect("other conversation must not wait on slow hook in alpha")
         .expect("beta send should succeed");
         assert_eq!(b1.message.body, "fast in beta");
-        assert!(!a2.is_finished(), "second message in alpha must still wait behind a1");
+        assert!(
+            !a2.is_finished(),
+            "second message in alpha must still wait behind a1"
+        );
 
         release.notify_waiters();
         // Release a2 once it enters too.
@@ -876,7 +886,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn whole_chain_timeout_refuses_when_refusing_hook_is_unanswered_and_continues_otherwise() {
+    async fn whole_chain_timeout_refuses_when_refusing_hook_is_unanswered_and_continues_otherwise()
+    {
         // Case 1: first hook eats the whole-chain budget, second hook is refusing -> REFUSE.
         let events_refuse = Arc::new(RecordingEvents::default());
         let p1: Arc<dyn PreSendHookParticipant> = Arc::new(DelayedParticipant {
@@ -1043,7 +1054,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optional_mode_gateway_fail_closed_hook_refuses_on_timeout_and_propagates_remote_error() {
+    async fn optional_mode_gateway_fail_closed_hook_refuses_on_timeout_and_propagates_remote_error()
+    {
         let bridge = GatewayHookBridge::new(4);
         let (_provider, mut rx) = bridge.connect(nexus_contracts::GatewayHookCapabilities {
             protocol_version: 1,
@@ -1051,7 +1063,10 @@ mod tests {
             events: vec!["before_send".into()],
             active_events: Some(vec!["before_send".into()]),
             fail_closed_events: Some(vec!["before_send".into()]),
-            event_timeouts_ms: Some(std::collections::BTreeMap::from([("before_send".into(), 60)])),
+            event_timeouts_ms: Some(std::collections::BTreeMap::from([(
+                "before_send".into(),
+                60,
+            )])),
         });
         let events = Arc::new(RecordingEvents::default());
         let port = CoreMessageHookPort::with_gateway(
@@ -1128,12 +1143,19 @@ mod tests {
         let port_send = port.clone();
         let send = tokio::spawn(async move {
             port_send
-                .before_send(sample_request("eval_sender_stop", "alpha", "cancel by sender"))
+                .before_send(sample_request(
+                    "eval_sender_stop",
+                    "alpha",
+                    "cancel by sender",
+                ))
                 .await
         });
         entered.notified().await;
         assert_eq!(port.cancel_for_target("owner"), 1);
-        let err = send.await.unwrap().expect_err("Stop on sender must cancel check");
+        let err = send
+            .await
+            .unwrap()
+            .expect_err("Stop on sender must cancel check");
         assert_eq!(err.code, codes::HOOK_REJECTED);
     }
 
@@ -1146,7 +1168,10 @@ mod tests {
             events: vec!["before_send".into()],
             active_events: Some(vec!["before_send".into()]),
             fail_closed_events: Some(Vec::new()),
-            event_timeouts_ms: Some(std::collections::BTreeMap::from([("before_send".into(), 600)])),
+            event_timeouts_ms: Some(std::collections::BTreeMap::from([(
+                "before_send".into(),
+                600,
+            )])),
         });
         let events = Arc::new(RecordingEvents::default());
         // Simulate optional_timeout = 80ms while Gateway advertises 600ms (like 2s vs 6-8s in prod).

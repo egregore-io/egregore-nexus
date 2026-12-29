@@ -68,7 +68,8 @@ impl HeadedScreenSurface for StaticScreen {
 #[test]
 fn claude_stop_background_tasks_reconciles_unstopped_subagents_and_excludes_shell_tasks() {
     let registry = Arc::new(RuntimeSubagentRegistry::new());
-    let completion = ClaudeTurnCompletion::new(Some("3b99bca3-0b32-455e-800c-7b51500b695e".into()), None);
+    let completion =
+        ClaudeTurnCompletion::new(Some("3b99bca3-0b32-455e-800c-7b51500b695e".into()), None);
     completion.attach_subagent_registry("rt-orbit", Some("a_orbit".into()), registry.clone());
 
     // 1. Subagent starts, then parent Stop reports background_tasks: [] (subagent ended/aborted
@@ -199,7 +200,10 @@ fn claude_stop_background_tasks_reconciles_unstopped_subagents_and_excludes_shel
     assert_eq!(bg_tasks[0].id, "claude-bg-b3iqwa5bu");
     assert_eq!(subagents[0].id, "claude-subagent-a38653dbff8fa1369");
     assert_eq!(subagents[0].started_at, 1_796_785_073_355);
-    assert_eq!(subagents[0].task.as_deref(), Some("Windowing system deep read"));
+    assert_eq!(
+        subagents[0].task.as_deref(),
+        Some("Windowing system deep read")
+    );
 
     // 3. The 3 old subagents are killed/replaced without SubagentStop, and 2 new ones start.
     // Stop lists only the 2 new ones -> count MUST drop to 2 (not 5!).
@@ -485,7 +489,8 @@ async fn screen_polling_never_parses_or_mutates_subagents() {
 /// lifecycle events (active updates -> upsert, `TurnEnd` -> remove, `shutdown()` -> clear),
 /// ignoring unresolved child events.
 #[tokio::test]
-async fn opencode_plugin_bridge_tracks_lineage_verified_children_and_clears_on_turn_end_and_shutdown() {
+async fn opencode_plugin_bridge_tracks_lineage_verified_children_and_clears_on_turn_end_and_shutdown(
+) {
     let registry = Arc::new(RuntimeSubagentRegistry::new());
     let bridge = OpenCodePluginBridge::start(
         SessionId("s_t666_opencode".into()),
@@ -521,7 +526,9 @@ async fn opencode_plugin_bridge_tracks_lineage_verified_children_and_clears_on_t
     )
     .await;
     assert_eq!(status, 204);
-    assert!(registry.snapshot_for_runtime("s_t666_opencode", &[]).is_empty());
+    assert!(registry
+        .snapshot_for_runtime("s_t666_opencode", &[])
+        .is_empty());
 
     // 2. Lineage-verified child active event registers a live OpenCodeSubagent.
     let status = post_json(
@@ -573,7 +580,9 @@ async fn opencode_plugin_bridge_tracks_lineage_verified_children_and_clears_on_t
     )
     .await;
     assert_eq!(status, 204);
-    assert!(registry.snapshot_for_runtime("s_t666_opencode", &[]).is_empty());
+    assert!(registry
+        .snapshot_for_runtime("s_t666_opencode", &[])
+        .is_empty());
 
     // 4. Bridge shutdown clears any still-live OpenCode children.
     let status = post_json(
@@ -597,9 +606,14 @@ async fn opencode_plugin_bridge_tracks_lineage_verified_children_and_clears_on_t
     )
     .await;
     assert_eq!(status, 204);
-    assert_eq!(registry.snapshot_for_runtime("s_t666_opencode", &[]).len(), 1);
+    assert_eq!(
+        registry.snapshot_for_runtime("s_t666_opencode", &[]).len(),
+        1
+    );
     bridge.shutdown();
-    assert!(registry.snapshot_for_runtime("s_t666_opencode", &[]).is_empty());
+    assert!(registry
+        .snapshot_for_runtime("s_t666_opencode", &[])
+        .is_empty());
 }
 
 /// All 4 harness sinks behind `SubagentSourceSink` maintain isolated per-harness namespaces.
@@ -620,10 +634,30 @@ fn per_harness_sinks_isolate_claude_agy_codex_and_opencode_accounting() {
         model: None,
         live: true,
     };
-    claude.upsert_live("rt-shared", Some("a_1"), mk("c1", "Explore", RuntimeSubagentKind::ClaudeSubagent));
-    agy.upsert_live("rt-shared", Some("a_1"), mk("g1", "self: Builder", RuntimeSubagentKind::AgySubagent));
-    codex.upsert_live("rt-shared", Some("a_1"), mk("x1", "codex thread", RuntimeSubagentKind::CodexThread));
-    opencode.upsert_live("rt-shared", Some("a_1"), mk("o1", "opencode subagent", RuntimeSubagentKind::OpenCodeSubagent));
+    claude.upsert_live(
+        "rt-shared",
+        Some("a_1"),
+        mk("c1", "Explore", RuntimeSubagentKind::ClaudeSubagent),
+    );
+    agy.upsert_live(
+        "rt-shared",
+        Some("a_1"),
+        mk("g1", "self: Builder", RuntimeSubagentKind::AgySubagent),
+    );
+    codex.upsert_live(
+        "rt-shared",
+        Some("a_1"),
+        mk("x1", "codex thread", RuntimeSubagentKind::CodexThread),
+    );
+    opencode.upsert_live(
+        "rt-shared",
+        Some("a_1"),
+        mk(
+            "o1",
+            "opencode subagent",
+            RuntimeSubagentKind::OpenCodeSubagent,
+        ),
+    );
 
     assert_eq!(registry.snapshot_for_runtime("rt-shared", &[]).len(), 4);
 

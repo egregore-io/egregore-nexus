@@ -363,7 +363,10 @@ impl MuxScreen {
 
     pub fn cursor_position(&self) -> (u16, u16) {
         let point = self.term.grid().cursor.point;
-        let row = point.line.0.clamp(0, i32::from(self.rows.saturating_sub(1))) as u16;
+        let row = point
+            .line
+            .0
+            .clamp(0, i32::from(self.rows.saturating_sub(1))) as u16;
         let col = point.column.0.min(usize::from(self.cols.saturating_sub(1))) as u16;
         (row, col)
     }
@@ -402,7 +405,12 @@ impl MuxScreen {
             return String::new();
         }
         let grid = self.term.grid();
-        render_row_plain(&grid[Line(i32::from(row))], usize::from(self.cols), false, true)
+        render_row_plain(
+            &grid[Line(i32::from(row))],
+            usize::from(self.cols),
+            false,
+            true,
+        )
     }
 
     /// Character stored in visible cell `(row, col)` (0-indexed).
@@ -534,8 +542,7 @@ impl MuxScreen {
                 for offset in (1..=history).rev() {
                     let line = Line(-(offset as i32));
                     let row = &grid[line];
-                    let wrapped =
-                        cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+                    let wrapped = cols > 0 && row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
                     let row_has_content = row_visible_end(row, cols, wrapped) > 0;
                     if emitted_any_row && (!prev_wrapped || !row_has_content) {
                         out.push_str("\r\n");
@@ -608,12 +615,15 @@ impl MuxScreen {
             && usize::from(ccol) == cols - 1;
         if needs_wrap {
             let row = &grid[Line(i32::from(crow))];
-            let start_col =
-                if cols >= 2 && row[Column(cols - 1)].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    cols - 2
-                } else {
-                    cols - 1
-                };
+            let start_col = if cols >= 2
+                && row[Column(cols - 1)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER)
+            {
+                cols - 2
+            } else {
+                cols - 1
+            };
             let cell = &row[Column(start_col)];
             let _ = write!(out, "\x1b[{};{}H", restored_row + 1, start_col + 1);
             let cell_style = CellStyle::from_cell(cell);
@@ -778,11 +788,7 @@ impl CellStyle {
     }
 }
 
-fn row_visible_end(
-    row: &alacritty_terminal::grid::Row<Cell>,
-    cols: usize,
-    wrapped: bool,
-) -> usize {
+fn row_visible_end(row: &alacritty_terminal::grid::Row<Cell>, cols: usize, wrapped: bool) -> usize {
     if wrapped {
         return cols;
     }

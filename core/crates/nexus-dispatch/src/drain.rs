@@ -629,8 +629,7 @@ mod tests {
         let mut second = InboxDrainer::drain_once(&inbox, &session, "p_demo", 10, 800)
             .await
             .unwrap();
-        let attached_again =
-            InboxDrainer::attach_away_summary(&store, &session, &mut second).await;
+        let attached_again = InboxDrainer::attach_away_summary(&store, &session, &mut second).await;
         assert!(!attached_again);
         assert_eq!(second.dms.len(), 1);
     }

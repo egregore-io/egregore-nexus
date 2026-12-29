@@ -40,14 +40,13 @@ mod model_observer_revive;
 #[path = "native_model_choice.rs"]
 mod native_model_choice_tests;
 
-#[path = "terminal_socket_pre_enter.rs"]
-mod terminal_socket;
 #[cfg(unix)]
 #[path = "headed_hermes_acp.rs"]
 mod headed_hermes_acp;
+#[path = "terminal_socket_pre_enter.rs"]
+mod terminal_socket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nexus_harness_core::native_executable::resolve_opencode_executable;
 use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
 use async_trait::async_trait;
 use nexus_contracts::batch::{BatchCounts, NexusBatch};
@@ -56,6 +55,7 @@ use nexus_harness_claude::native::{
     forwarder::ClaudeHookObservationSink,
     transcript::{parse_hook_record, ClaudeHookRecord},
 };
+use nexus_harness_core::native_executable::resolve_opencode_executable;
 use nexus_harness_core::{native_harness_program, NativeProcessPlatform};
 use nexus_pty::PtySession;
 use portable_pty::CommandBuilder;
@@ -259,7 +259,11 @@ while True: time.sleep(1)
                     .model_observer_token,
                 first.model_observer_token
             );
-            state.pty_supervisor().unwrap().kill_and_wait(&session).await;
+            state
+                .pty_supervisor()
+                .unwrap()
+                .kill_and_wait(&session)
+                .await;
             state.presence.materialize_offline(&session).await.unwrap();
             state
                 .ensure_harness_live("native-model", "default")
@@ -534,7 +538,11 @@ const wait = p => new Promise(resolve => { const t = setInterval(() => {if(fs.ex
         first.model_observer_token,
         "hot path retains owner"
     );
-    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
+    state
+        .pty_supervisor()
+        .unwrap()
+        .kill_and_wait(&session)
+        .await;
     state.presence.materialize_offline(&session).await.unwrap();
     std::fs::remove_file(&witness).unwrap();
     std::fs::remove_file(dir.path().join("emit")).unwrap();
@@ -4633,12 +4641,14 @@ async fn claude_dropped_registration_after_transcript_acceptance_still_absorbs_h
     let hook1 = native_hook("UserPromptSubmit", "why did this happen?", 120);
     completion.observe_hooks(std::slice::from_ref(&hook1), Some(120), true);
     completion
-        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
-            session_id: Some("native".into()),
-            text: "why did this happen?".into(),
-            at_ms: None,
-            end_offset: 140,
-        }])
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "why did this happen?".into(),
+                at_ms: None,
+                end_offset: 140,
+            },
+        ])
         .await;
     assert!(reg1.was_accepted());
     drop(reg1);
@@ -4650,12 +4660,14 @@ async fn claude_dropped_registration_after_transcript_acceptance_still_absorbs_h
     // Case 2: Transcript accepts & drops registration BEFORE the late UserPromptSubmit hook arrives.
     let reg2 = completion.register_accepted_input("late hook prompt", observer.clone());
     completion
-        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
-            session_id: Some("native".into()),
-            text: "late hook prompt".into(),
-            at_ms: None,
-            end_offset: 200,
-        }])
+        .accept_transcript_inputs(&[
+            nexus_harness_claude::native::transcript::TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "late hook prompt".into(),
+                at_ms: None,
+                end_offset: 200,
+            },
+        ])
         .await;
     assert!(reg2.was_accepted());
     drop(reg2);
@@ -5799,11 +5811,8 @@ async fn outer_activation_fixture() -> (
     let executor = Arc::new(PtyTransport::default());
     let mut config = nexus_common::Config::default();
     config.revive_on_startup = false;
-    let state = crate::daemon::AppState::wire_with_turn_exec(
-        store.clone(),
-        &config,
-        executor.clone(),
-    );
+    let state =
+        crate::daemon::AppState::wire_with_turn_exec(store.clone(), &config, executor.clone());
     // Capture before the current-thread executor can poll boot. Its cloned AppState owns two
     // executor Arcs (agent and LoopWiring.turn_exec), released only when spawn_boot_respawn's
     // task exits. The keeper and periodic reconciler retain their Arcs; empty boot creates no
@@ -7510,10 +7519,17 @@ fn pi_headed_standing_instructions_materializes_in_session_dir_and_appends_flag(
             .join("s_pi_headed_instr")
             .join("standing-instructions.md")
     );
-    assert!(std::fs::read_to_string(&path).unwrap().contains("Pi rule ONE"));
+    assert!(std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("Pi rule ONE"));
 
     // Flag appends before `--` and does not duplicate if already present.
-    let mut args = vec!["--model".into(), "sonnet".into(), "--".into(), "prompt".into()];
+    let mut args = vec![
+        "--model".into(),
+        "sonnet".into(),
+        "--".into(),
+        "prompt".into(),
+    ];
     append_pi_standing_instructions_arg(&mut args, &path);
     assert_eq!(
         args,
@@ -7528,7 +7544,9 @@ fn pi_headed_standing_instructions_materializes_in_session_dir_and_appends_flag(
     );
     append_pi_standing_instructions_arg(&mut args, &path);
     assert_eq!(
-        args.iter().filter(|a| a.as_str() == "--append-system-prompt").count(),
+        args.iter()
+            .filter(|a| a.as_str() == "--append-system-prompt")
+            .count(),
         1
     );
 
@@ -7748,7 +7766,8 @@ fn headed_harness_program_resolution_honors_overrides_accepts_absolute_and_uses_
     let err = resolve_headed_harness_program("hermes", "hermes", "hermes", &cwd)
         .expect_err("relative NEXUS_HERMES_BIN must fail closed");
     assert!(
-        err.to_string().contains("must be an absolute executable path"),
+        err.to_string()
+            .contains("must be an absolute executable path"),
         "{err}"
     );
 }
@@ -8076,7 +8095,9 @@ async fn codex_bridge_options_carry_the_agent_scoped_decision_port() {
         .append_record(sample_record)
         .await
         .expect("broker HookRecordPort persists Codex record");
-    let persisted = broker.read_hook_records().expect("read broker hook records");
+    let persisted = broker
+        .read_hook_records()
+        .expect("read broker hook records");
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].harness, "codex");
     assert_eq!(persisted[0].session_id, "s_alpha");
@@ -8102,7 +8123,11 @@ async fn codex_bridge_options_carry_the_agent_scoped_decision_port() {
     let waiter = tokio::spawn(async move { port.request_permission(request).await });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let item = loop {
-        if let Some(item) = broker.open_pending_for_session("s_alpha").into_iter().next() {
+        if let Some(item) = broker
+            .open_pending_for_session("s_alpha")
+            .into_iter()
+            .next()
+        {
             break item;
         }
         assert!(tokio::time::Instant::now() < deadline, "offer never opened");
@@ -9211,11 +9236,7 @@ impl RootModelFixture {
         }
         let mut config = nexus_common::Config::default();
         config.revive_on_startup = false;
-        let state = crate::daemon::AppState::wire_with_registry(
-            store,
-            &config,
-            registry,
-        );
+        let state = crate::daemon::AppState::wire_with_registry(store, &config, registry);
         state.wait_for_runtime_identity_ready().await.unwrap();
         let mut req = shared_activation_request("root-model");
         req.cwd = Some(dir.path().to_string_lossy().into_owned());
@@ -9972,7 +9993,9 @@ async fn agy_empty_live_composer_with_dim_prompt_delivers_with_zero_clear_keys()
         "\x1b[2m───────────────────────────────────────────────────────────────────────────────\x1b[0m\r\n",
         "\x1b[2m> \x1b[0m\r\n",
     );
-    output.send(writer_agent_screen.as_bytes().to_vec()).unwrap();
+    output
+        .send(writer_agent_screen.as_bytes().to_vec())
+        .unwrap();
     while !terminal.contents().contains("Sign-in update needed") {
         tokio::task::yield_now().await;
     }
@@ -11121,17 +11144,13 @@ async fn unattempted_clear_keeps_original_without_a_saved_ghost(
 
 #[tokio::test]
 async fn claude_unattempted_clear_keeps_original_without_a_saved_ghost() {
-    unattempted_clear_keeps_original_without_a_saved_ghost(TuiSubmitStrategy::Claude, "❯")
-        .await;
+    unattempted_clear_keeps_original_without_a_saved_ghost(TuiSubmitStrategy::Claude, "❯").await;
 }
 
 #[tokio::test]
 async fn agy_unattempted_clear_keeps_original_without_a_saved_ghost() {
-    unattempted_clear_keeps_original_without_a_saved_ghost(
-        TuiSubmitStrategy::Antigravity,
-        ">",
-    )
-    .await;
+    unattempted_clear_keeps_original_without_a_saved_ghost(TuiSubmitStrategy::Antigravity, ">")
+        .await;
 }
 
 #[tokio::test]
@@ -11191,8 +11210,7 @@ async fn agy_footer_variants_submit_once_without_clear_loop() {
     let running_tray_footer = format!(
         "  ● [15:38:27] flock -x /tmp/work.lock cargo test ... running\r\n{rule}\r\n{muted}? for shortcuts   auto · Gemini 4 Neon · high   1 task(s) · /tasks\x1b[m"
     );
-    let esc_to_cancel_footer =
-        format!("{muted}esc to cancel   auto · Gemini 4 Neon · high\x1b[m");
+    let esc_to_cancel_footer = format!("{muted}esc to cancel   auto · Gemini 4 Neon · high\x1b[m");
     let running_tray_esc_footer = format!(
         "  ● [15:38:27] flock -x /tmp/work.lock cargo test ... running\r\n{rule}\r\n{muted}esc to cancel   auto · Gemini 4 Neon · high   1 task(s)\x1b[m"
     );
@@ -11200,7 +11218,10 @@ async fn agy_footer_variants_submit_once_without_clear_loop() {
     for (variant, extra_tray_and_footer) in [
         ("running-task-tray-with-shortcuts", running_tray_footer),
         ("esc-to-cancel-footer", esc_to_cancel_footer),
-        ("running-task-tray-with-esc-to-cancel", running_tray_esc_footer),
+        (
+            "running-task-tray-with-esc-to-cancel",
+            running_tray_esc_footer,
+        ),
     ] {
         let (output, _keepalive) = tokio::sync::broadcast::channel(64);
         let accepted = Arc::new(AtomicBool::new(false));
@@ -11704,7 +11725,10 @@ async fn owned_literal_hint_and_footer_payloads_submit_once() {
             "case={label} must write bracketed paste exactly once: {writes:?}"
         );
         assert_eq!(
-            writes.iter().filter(|bytes| bytes.as_slice() == b"\r").count(),
+            writes
+                .iter()
+                .filter(|bytes| bytes.as_slice() == b"\r")
+                .count(),
             1,
             "case={label} must press Enter exactly once: {writes:?}"
         );
@@ -11979,7 +12003,10 @@ async fn prefix_and_multiline_operator_drafts_preserved_and_restored() {
             );
             let writes = writer.writes.lock().unwrap();
             assert_eq!(
-                writes.iter().filter(|bytes| bytes.as_slice() == b"\r").count(),
+                writes
+                    .iter()
+                    .filter(|bytes| bytes.as_slice() == b"\r")
+                    .count(),
                 1,
                 "strategy={strategy:?} draft={draft_label} must press Enter exactly once"
             );
@@ -12380,8 +12407,7 @@ async fn fu2_line_oriented_multiline_cleanup_preserves_residual_ownership_until_
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_and_refuses_ctrl_b()
-{
+async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_and_refuses_ctrl_b() {
     use nexus_mux::transport::MuxListener;
     use nexus_mux::{
         mux_socket_path, read_client_frame, write_legacy_host_frame, write_manifest, ClientFrame,
@@ -12514,7 +12540,8 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
     assert!(!mux.supports_fenced_input());
     let terminal = ScreenModelBackend::wrap(mux.clone());
     tokio::time::timeout(Duration::from_secs(3), async {
-        while !(terminal.input_screen_available() && terminal.contents().contains("? for shortcuts"))
+        while !(terminal.input_screen_available()
+            && terminal.contents().contains("? for shortcuts"))
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -13719,17 +13746,12 @@ async fn submit_via_raw_input(
 }
 
 #[tokio::test]
-async fn headed_delivery_claude_raw_input_bus_and_operator_hold_subagent_view_without_navigation(
-) {
+async fn headed_delivery_claude_raw_input_bus_and_operator_hold_subagent_view_without_navigation() {
     let subagent_screen = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
     let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n❯ \r\n──────────────────────────────\r\n● main\r\n◯ worker · completed\r\n\x1b[3;3H";
 
     for (lane, label, payload) in [
-        (
-            Deliverylane::Bus,
-            "bus",
-            "DO_NOT_TYPE_IN_CLAUDE_SUBAGENT",
-        ),
+        (Deliverylane::Bus, "bus", "DO_NOT_TYPE_IN_CLAUDE_SUBAGENT"),
         (
             Deliverylane::Operator,
             "operator",
@@ -13786,8 +13808,7 @@ async fn headed_delivery_claude_raw_input_bus_and_operator_hold_subagent_view_wi
 }
 
 #[tokio::test]
-async fn headed_delivery_agy_raw_input_bus_and_operator_hold_subagent_view_without_navigation()
-{
+async fn headed_delivery_agy_raw_input_bus_and_operator_hold_subagent_view_without_navigation() {
     let details_screen = "\x1b[2J\x1b[Hmain › Codebase Researcher\r\nworked 8s · 3 steps · ID: sub-42\r\n──────────────────────────────\r\nReading files...\r\n  (1–4 of 4 lines)\r\n↑/↓ navigate · esc back\r\n";
     let main_screen = "\x1b[2J\x1b[HMain conversation\r\n──────────────────────────────\r\n> \r\n──────────────────────────────\r\n? for shortcuts\r\n\x1b[3;3H";
 
@@ -14315,10 +14336,7 @@ async fn headed_delivery_subagent_view_never_reaches_mux_fenced_or_ordinary_writ
 
     let subagent_screen = "\x1b[2J\x1b[HSubagent transcript\r\n──────────────────────────────\r\n❯ \x1b[2mMessage @worker…\x1b[0m\r\n──────────────────────────────\r\n◯ main\r\n● worker · completed\r\n";
 
-    for (lane, suffix) in [
-        (Deliverylane::Bus, "bus"),
-        (Deliverylane::Operator, "op"),
-    ] {
+    for (lane, suffix) in [(Deliverylane::Bus, "bus"), (Deliverylane::Operator, "op")] {
         let dir = tempfile::tempdir().unwrap();
         let sid = format!("s_t245_v2_reject_{suffix}");
         let token = "tok-t245-v2-reject";

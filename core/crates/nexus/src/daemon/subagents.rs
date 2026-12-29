@@ -109,7 +109,10 @@ impl HarnessSubagentSink {
         }
     }
 
-    pub fn background_process(registry: Arc<RuntimeSubagentRegistry>, source: &'static str) -> Self {
+    pub fn background_process(
+        registry: Arc<RuntimeSubagentRegistry>,
+        source: &'static str,
+    ) -> Self {
         Self {
             registry,
             source,
@@ -131,7 +134,12 @@ impl SubagentSourceSink for HarnessSubagentSink {
         self.kind
     }
 
-    fn upsert_live(&self, runtime_id: &str, agent_id: Option<&str>, mut entry: RuntimeSubagentSummary) {
+    fn upsert_live(
+        &self,
+        runtime_id: &str,
+        agent_id: Option<&str>,
+        mut entry: RuntimeSubagentSummary,
+    ) {
         entry.kind = self.kind;
         self.registry
             .upsert_with_source(runtime_id, agent_id, self.source, entry);
@@ -249,7 +257,10 @@ impl RuntimeSubagentRegistry {
     fn notify_live_change(&self, runtime_id: &str) {
         let hook = self.live_change_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
-            hook(runtime_id.to_string(), self.has_live_for_runtime(runtime_id));
+            hook(
+                runtime_id.to_string(),
+                self.has_live_for_runtime(runtime_id),
+            );
         }
     }
 
@@ -275,12 +286,7 @@ impl RuntimeSubagentRegistry {
     }
 
     /// Insert or update a tracked live subagent for `runtime_id`.
-    pub fn upsert(
-        &self,
-        runtime_id: &str,
-        agent_id: Option<&str>,
-        entry: RuntimeSubagentSummary,
-    ) {
+    pub fn upsert(&self, runtime_id: &str, agent_id: Option<&str>, entry: RuntimeSubagentSummary) {
         self.upsert_inner(runtime_id, agent_id, None, entry);
     }
 
@@ -339,7 +345,10 @@ impl RuntimeSubagentRegistry {
                 },
             );
             let after = bucket.sorted_summaries();
-            (before != after, (before != after).then(|| bucket.agent_id.clone()).flatten())
+            (
+                before != after,
+                (before != after).then(|| bucket.agent_id.clone()).flatten(),
+            )
         };
 
         if changed.0 {
@@ -698,8 +707,12 @@ impl RuntimeSubagentRegistry {
         }
 
         let mut changed: Vec<(String, String)> = Vec::new();
-        let mut finished: Vec<(String, Option<String>, RuntimeSubagentSummary, RecentSubagentStatus)> =
-            Vec::new();
+        let mut finished: Vec<(
+            String,
+            Option<String>,
+            RuntimeSubagentSummary,
+            RecentSubagentStatus,
+        )> = Vec::new();
         {
             let mut last_scanned = self.last_scanned.lock().unwrap();
 
@@ -742,9 +755,7 @@ impl RuntimeSubagentRegistry {
                 if prev_workers != next_workers.as_slice() {
                     let next_ids: HashSet<&str> =
                         next_workers.iter().map(|w| w.id.as_str()).collect();
-                    let prev_agent = last_scanned
-                        .get(runtime_id)
-                        .map(|(aid, _)| aid.clone());
+                    let prev_agent = last_scanned.get(runtime_id).map(|(aid, _)| aid.clone());
                     let notify_agent = if !agent_id.trim().is_empty() {
                         Some(agent_id.to_string())
                     } else {
@@ -763,10 +774,8 @@ impl RuntimeSubagentRegistry {
                     if next_workers.is_empty() {
                         last_scanned.remove(runtime_id);
                     } else {
-                        last_scanned.insert(
-                            runtime_id.to_string(),
-                            (agent_id.to_string(), next_workers),
-                        );
+                        last_scanned
+                            .insert(runtime_id.to_string(), (agent_id.to_string(), next_workers));
                     }
                     if let Some(aid) = notify_agent {
                         changed.push((runtime_id.to_string(), aid));
@@ -819,7 +828,9 @@ impl RuntimeSubagentRegistry {
             live: false,
         };
         let mut recent = self.recent.lock().unwrap();
-        recent.retain(|existing| !(existing.runtime_id == entry.runtime_id && existing.id == entry.id));
+        recent.retain(|existing| {
+            !(existing.runtime_id == entry.runtime_id && existing.id == entry.id)
+        });
         recent.push_front(entry);
         while recent.len() > MAX_RECENT_SUBAGENTS {
             recent.pop_back();

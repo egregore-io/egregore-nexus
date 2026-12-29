@@ -1,8 +1,8 @@
 use nexus_mux::{
     list_manifests, mux_socket_path, read_client_frame, read_host_frame, read_legacy_host_frame,
     read_manifest, remove_manifest, safe_session_id, write_client_frame, write_host_frame,
-    write_legacy_host_frame, write_manifest, ClientFrame, ClientRole, HostFrame, MuxError, MuxManifest,
-    ScreenState, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    write_legacy_host_frame, write_manifest, ClientFrame, ClientRole, HostFrame, MuxError,
+    MuxManifest, ScreenState, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use tempfile::TempDir;
 

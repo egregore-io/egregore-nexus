@@ -482,7 +482,11 @@ fn load_opencode_models_catalog_index(roots: &HostUserRoots) -> OpenCodeCatalogI
     let mut candidates = Vec::new();
     if let Ok(xdg_cache) = std::env::var("XDG_CACHE_HOME") {
         if !xdg_cache.trim().is_empty() {
-            candidates.push(PathBuf::from(xdg_cache).join("opencode").join("models.json"));
+            candidates.push(
+                PathBuf::from(xdg_cache)
+                    .join("opencode")
+                    .join("models.json"),
+            );
         }
     }
     if let Some(home) = roots.home.as_ref() {
@@ -560,9 +564,12 @@ fn is_disallowed_suggestion_slug(slug: &str, name: &str) -> bool {
 
 fn is_budget_or_fast_tier_slug(slug: &str) -> bool {
     let lower = slug.to_ascii_lowercase();
-    lower
-        .split(['-', '_', '/', '.', ':'])
-        .any(|tok| matches!(tok, "mini" | "nano" | "flash" | "lite" | "haiku" | "fast" | "small"))
+    lower.split(['-', '_', '/', '.', ':']).any(|tok| {
+        matches!(
+            tok,
+            "mini" | "nano" | "flash" | "lite" | "haiku" | "fast" | "small"
+        )
+    })
 }
 
 /// Deterministically choose one chat+tool-capable default model per signed-in OpenCode provider.
@@ -579,14 +586,20 @@ pub fn compute_opencode_suggested_by_provider(
     models: &[HarnessModelOption],
     catalog: Option<&OpenCodeCatalogIndex>,
 ) -> BTreeMap<String, String> {
-    let mut by_provider: BTreeMap<String, Vec<(&HarnessModelOption, Option<&OpenCodeCatalogMeta>)>> =
-        BTreeMap::new();
+    let mut by_provider: BTreeMap<
+        String,
+        Vec<(&HarnessModelOption, Option<&OpenCodeCatalogMeta>)>,
+    > = BTreeMap::new();
 
     for model in models {
         if model.requires_sign_in == Some(true) {
             continue;
         }
-        let Some(provider) = model.provider.as_deref().map(str::trim).filter(|p| !p.is_empty())
+        let Some(provider) = model
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
         else {
             continue;
         };
@@ -648,12 +661,8 @@ pub fn compute_opencode_suggested_by_provider(
                 .unwrap_or(b_model.id.as_str());
             let a_tier = u8::from(is_budget_or_fast_tier_slug(a_slug));
             let b_tier = u8::from(is_budget_or_fast_tier_slug(b_slug));
-            let a_date = a_meta
-                .and_then(|m| m.release_date.as_deref())
-                .unwrap_or("");
-            let b_date = b_meta
-                .and_then(|m| m.release_date.as_deref())
-                .unwrap_or("");
+            let a_date = a_meta.and_then(|m| m.release_date.as_deref()).unwrap_or("");
+            let b_date = b_meta.and_then(|m| m.release_date.as_deref()).unwrap_or("");
             a_tier
                 .cmp(&b_tier)
                 .then_with(|| b_date.cmp(a_date))
@@ -968,9 +977,8 @@ async fn run_opencode_models_probe(
         async move {
             let launch_spec =
                 resolve_windows_cmd_launch_spec(&exe_str, &args, None, &[], cfg!(windows)).ok()?;
-            let mut cmd = tokio::process::Command::from(
-                nexus_harness_core::build_std_command(&launch_spec),
-            );
+            let mut cmd =
+                tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
             configure_hidden_background_command(&mut cmd);
             tokio::time::timeout(PROBE_TIMEOUT, cmd.output())
                 .await
@@ -1040,11 +1048,10 @@ fn fresh_claude_disk_cache_entry(
     if force_refresh {
         return None;
     }
-    let wanted =
-        nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
-            version,
-            account_key,
-        );
+    let wanted = nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
+        version,
+        account_key,
+    );
     let entry = cache.entries_snapshot().into_iter().find(|e| {
         nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
             &e.claude_version,
@@ -1093,11 +1100,10 @@ async fn run_claude_models_probe(
         cache.refresh(&ctx, account_key).await.ok()?
     } else {
         let should_refresh = version.is_some_and(|ver| {
-            let wanted =
-                nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
-                    ver,
-                    account_key,
-                );
+            let wanted = nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
+                ver,
+                account_key,
+            );
             cache.entries_snapshot().into_iter().any(|e| {
                 nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::cache_key(
                     &e.claude_version,
@@ -1133,8 +1139,7 @@ async fn run_codex_models_probe(
     env: &[(String, String)],
     roots: &HostUserRoots,
 ) -> Option<CachedHarnessModelsEntry> {
-    let exe =
-        resolve_harness_executable_in_context_with_roots("codex", None, env, roots).ok()?;
+    let exe = resolve_harness_executable_in_context_with_roots("codex", None, env, roots).ok()?;
     let args = vec!["app-server".to_string()];
     let launch_spec =
         resolve_windows_cmd_launch_spec(&exe.to_string_lossy(), &args, None, &[], cfg!(windows))
@@ -1261,8 +1266,13 @@ fn spawn_background_models_refresh(
             "opencode" => run_opencode_models_probe(&env, &roots).await,
             "agy" => run_agy_models_probe().await,
             "claude" => {
-                run_claude_models_probe(&nexus_home, version.as_deref(), &account_key, force_refresh)
-                    .await
+                run_claude_models_probe(
+                    &nexus_home,
+                    version.as_deref(),
+                    &account_key,
+                    force_refresh,
+                )
+                .await
             }
             "codex" => run_codex_models_probe(&env, &roots).await,
             _ => None,

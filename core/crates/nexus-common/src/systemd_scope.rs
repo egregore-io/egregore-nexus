@@ -5,9 +5,9 @@
 //! runtimes without duplicating argv construction, validation, or bounded
 //! process-group cleanup logic.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::agent_memory::ScopeMemoryLimits;

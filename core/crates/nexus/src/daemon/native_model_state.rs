@@ -104,10 +104,8 @@ impl ClaudeTurnAncestry {
         let msg_set_bytes = message_id
             .filter(|m| !self.seen_message_ids.contains(*m))
             .map_or(0, str::len);
-        let bytes = record.record_id.len()
-            + message_id.map_or(0, str::len)
-            + parent_bytes
-            + msg_set_bytes;
+        let bytes =
+            record.record_id.len() + message_id.map_or(0, str::len) + parent_bytes + msg_set_bytes;
         if self.nodes.len() >= 4096 || bytes > 262_144usize.saturating_sub(self.bytes) {
             self.exhausted = true;
             return;
@@ -753,10 +751,7 @@ mod model_push_tests {
         let frames = published.lock().unwrap();
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0]["nativeSessionId"], "native_1");
-        assert_eq!(
-            frames[0]["modelCatalog"]["source"],
-            "claude.cli.initialize"
-        );
+        assert_eq!(frames[0]["modelCatalog"]["source"], "claude.cli.initialize");
     }
 
     #[tokio::test]
@@ -838,7 +833,12 @@ mod model_push_tests {
             effort_reason: None,
         };
         cache
-            .put("2.1.355", "acc_ultra", Some("/bin/claude"), cat_refreshed.clone())
+            .put(
+                "2.1.355",
+                "acc_ultra",
+                Some("/bin/claude"),
+                cat_refreshed.clone(),
+            )
             .unwrap();
         newer_session.clear_cached_model_catalog();
         assert_eq!(

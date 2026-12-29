@@ -26,14 +26,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexus::daemon::daemon_ipc::{call_daemon_ipc, read_daemon_ipc_endpoint};
-use nexus::tray_model::{
-    evaluate_quit_request, parse_roster_snapshot, should_complete_deferred_quit, DaemonRunState,
-    QuitDecision, TraySnapshot,
-};
 #[cfg(target_os = "windows")]
 use nexus::tray_model::{
     build_menu, tray_mutex_name, tray_restart_event_name, tray_stop_event_name, LensOpenTarget,
     TrayAction, TrayIconState, TrayMenuItem,
+};
+use nexus::tray_model::{
+    evaluate_quit_request, parse_roster_snapshot, should_complete_deferred_quit, DaemonRunState,
+    QuitDecision, TraySnapshot,
 };
 use nexus_contracts::{
     DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, Tier,
@@ -720,7 +720,11 @@ async fn run_live_event_subscriber(
         while let Ok(frame) = read_frame(&mut stream).await {
             let is_relevant = serde_json::from_slice::<serde_json::Value>(&frame)
                 .ok()
-                .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(ToString::to_string))
+                .and_then(|v| {
+                    v.get("event")
+                        .and_then(|e| e.as_str())
+                        .map(ToString::to_string)
+                })
                 .is_some_and(|ev| {
                     matches!(
                         ev.as_str(),
@@ -1096,8 +1100,8 @@ mod win_ui {
     use std::cell::RefCell;
     use std::ptr::{null, null_mut};
 
-    use std::io::Write;
     use nexus::tray_model::{embedded_ico_bytes, select_ico_frame};
+    use std::io::Write;
     use windows_sys::Win32::Foundation::{
         CloseHandle, FreeLibrary, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM,
         LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
@@ -1105,9 +1109,7 @@ mod win_ui {
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleW, GetProcAddress, LoadLibraryW,
     };
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
-    };
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
         WaitForSingleObject, EVENT_MODIFY_STATE,
@@ -1369,11 +1371,7 @@ mod win_ui {
         }
     }
 
-    fn append_menu_items(
-        hmenu: HMENU,
-        items: &[TrayMenuItem],
-        actions: &mut Vec<TrayAction>,
-    ) {
+    fn append_menu_items(hmenu: HMENU, items: &[TrayMenuItem], actions: &mut Vec<TrayAction>) {
         for item in items {
             match item {
                 TrayMenuItem::Separator => unsafe {
@@ -1435,12 +1433,8 @@ mod win_ui {
         fn ReleaseActCtx(h_act_ctx: HANDLE);
     }
 
-    type TaskDialogIndirectFn = unsafe extern "system" fn(
-        *const TASKDIALOGCONFIG,
-        *mut i32,
-        *mut i32,
-        *mut i32,
-    ) -> i32;
+    type TaskDialogIndirectFn =
+        unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
 
     const COMCTL_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -1661,7 +1655,12 @@ mod win_ui {
         let (hwnd, config, shared, cmd_tx) = UI_STATE.with(|cell| {
             let borrow = cell.borrow();
             let ui = borrow.as_ref().unwrap();
-            (ui.hwnd, ui.config.clone(), ui.shared.clone(), ui.cmd_tx.clone())
+            (
+                ui.hwnd,
+                ui.config.clone(),
+                ui.shared.clone(),
+                ui.cmd_tx.clone(),
+            )
         });
 
         match action {
@@ -2201,7 +2200,9 @@ mod tests {
 
         st.daemon_identity = Some(id_a.clone());
         let seq = st.live_event_seq;
-        let (gen1, armed_id) = st.arm_deferred_quit(&id_a).expect("should arm with matching identity");
+        let (gen1, armed_id) = st
+            .arm_deferred_quit(&id_a)
+            .expect("should arm with matching identity");
         assert_eq!(armed_id, id_a);
         assert!(st.can_execute_deferred_quit(gen1, &id_a, Some(&id_a), seq));
         // Replacement daemon with different identity is refused
@@ -2223,7 +2224,8 @@ mod tests {
     }
 
     #[test]
-    fn crash_history_reset_requires_stable_uptime_after_ipc_readiness_and_survives_eof_before_exit() {
+    fn crash_history_reset_requires_stable_uptime_after_ipc_readiness_and_survives_eof_before_exit()
+    {
         let now = Instant::now();
         // Never became IPC-ready (e.g., 30s startup readiness timeout): must NOT reset crash history
         assert!(!should_reset_crash_history(None, now));

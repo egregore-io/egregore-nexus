@@ -323,9 +323,7 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
         return Err(format!("process {pid} not found in ps"));
     }
     let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let ppid = parts
-        .next()
-        .and_then(|s| s.trim().parse::<u32>().ok());
+    let ppid = parts.next().and_then(|s| s.trim().parse::<u32>().ok());
     let comm = parts
         .next()
         .map(|s| s.trim().to_string())
@@ -980,7 +978,10 @@ fn extract_interpreter_script_arg(cmdline: &[String], is_python: bool) -> Option
 /// Extract the module name when a Python process is launched via `python -m <module>`,
 /// returning `None` for non-Python or non-`-m` invocations.
 pub fn extract_python_module_from_process(snapshot: &ProcessSnapshot) -> Option<String> {
-    let argv0_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
+    let argv0_base = snapshot
+        .cmdline
+        .first()
+        .map(|s| normalized_exec_basename(s));
     let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
     let is_py = argv0_base.as_deref().is_some_and(is_python_interpreter)
         || comm_base.as_deref().is_some_and(is_python_interpreter);
@@ -1047,12 +1048,19 @@ pub fn extract_script_path_from_process(
         let arg = extract_shell_script_arg(&snapshot.cmdline)?;
         return resolve_script_candidate(arg, cwd);
     }
-    let first_argv_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
+    let first_argv_base = snapshot
+        .cmdline
+        .first()
+        .map(|s| normalized_exec_basename(s));
     let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
-    if first_argv_base.as_deref().is_some_and(is_script_interpreter)
+    if first_argv_base
+        .as_deref()
+        .is_some_and(is_script_interpreter)
         || comm_base.as_deref().is_some_and(is_script_interpreter)
     {
-        let is_py = first_argv_base.as_deref().is_some_and(is_python_interpreter)
+        let is_py = first_argv_base
+            .as_deref()
+            .is_some_and(is_python_interpreter)
             || comm_base.as_deref().is_some_and(is_python_interpreter);
         let arg = extract_interpreter_script_arg(&snapshot.cmdline, is_py)?;
         return resolve_script_candidate(arg, cwd);
@@ -1213,7 +1221,11 @@ pub fn classify_process_harness(comm: Option<&str>, cmdline: &[String]) -> Optio
     let launcher = first_argv_base
         .as_deref()
         .filter(|base| is_runtime_launcher(base))
-        .or_else(|| comm_base.as_deref().filter(|base| is_runtime_launcher(base)));
+        .or_else(|| {
+            comm_base
+                .as_deref()
+                .filter(|base| is_runtime_launcher(base))
+        });
 
     if let Some(launcher) = launcher {
         for target in interpreter_program_targets(launcher, cmdline.get(1..).unwrap_or(&[])) {
@@ -1276,7 +1288,10 @@ fn bun_or_deno_option_takes_value(flag: &str) -> bool {
 
 fn pkg_runner_option_takes_value(launcher: &str, flag: &str) -> bool {
     match launcher {
-        "npx" | "pnpx" => matches!(flag, "-c" | "--call" | "--cache" | "--userconfig" | "--prefix"),
+        "npx" | "pnpx" => matches!(
+            flag,
+            "-c" | "--call" | "--cache" | "--userconfig" | "--prefix"
+        ),
         "uvx" => matches!(
             flag,
             "--with"
@@ -1649,16 +1664,18 @@ mod tests {
         assert_eq!(
             classify_process_harness(
                 Some("nexus"),
-                &["nexus".into(), "mux-host".into(), "--spec".into(), "/tmp/s.json".into()],
+                &[
+                    "nexus".into(),
+                    "mux-host".into(),
+                    "--spec".into(),
+                    "/tmp/s.json".into()
+                ],
             )
             .as_deref(),
             Some("nexus mux-host")
         );
         assert_eq!(
-            classify_process_harness(
-                Some("nexus"),
-                &["nexus".into(), "whoami".into()],
-            ),
+            classify_process_harness(Some("nexus"), &["nexus".into(), "whoami".into()],),
             None
         );
         assert_eq!(
@@ -1758,7 +1775,13 @@ mod tests {
             ),
             (
                 "python3",
-                vec!["python3", "-u", "/usr/local/bin/helper.py", "--agent", "codex"],
+                vec![
+                    "python3",
+                    "-u",
+                    "/usr/local/bin/helper.py",
+                    "--agent",
+                    "codex",
+                ],
             ),
         ] {
             let owned: Vec<String> = cmdline.into_iter().map(String::from).collect();
@@ -1825,7 +1848,10 @@ mod tests {
             ),
             (
                 "node",
-                vec!["node", "/usr/local/lib/node_modules/opencode/bin/opencode.js"],
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/opencode/bin/opencode.js",
+                ],
                 "opencode",
             ),
             (
@@ -1835,7 +1861,15 @@ mod tests {
             ),
             (
                 "python3.12",
-                vec!["python3", "-u", "-W", "ignore", "-m", "hermes_agent", "--serve"],
+                vec![
+                    "python3",
+                    "-u",
+                    "-W",
+                    "ignore",
+                    "-m",
+                    "hermes_agent",
+                    "--serve",
+                ],
                 "hermes",
             ),
             ("npx", vec!["npx", "-y", "@openai/codex", "--help"], "codex"),
@@ -1934,7 +1968,9 @@ mod tests {
                 ppid: Some(1),
                 comm: Some("nexus".into()),
                 cmdline: vec!["nexus".into(), "whoami".into()],
-                cgroup_text: Some("0::/user.slice/app.slice/nexus-mux-s_triage-1538-5.scope\n".into()),
+                cgroup_text: Some(
+                    "0::/user.slice/app.slice/nexus-mux-s_triage-1538-5.scope\n".into(),
+                ),
             },
         );
 

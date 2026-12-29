@@ -209,30 +209,36 @@ async fn build_state_for_harness(
     let kind = HarnessId::new(harness).unwrap();
     let kind_for_factory = kind.clone();
     let mode_owned = mode.to_string();
-    registry.register(&kind, Arc::new(move |ctx| {
-        let cmd = HarnessCommand {
-            program: "python3".into(),
-            args: vec!["-u".into(), script.to_string_lossy().into_owned()],
-            cwd: ctx.cwd.clone(),
-            env: vec![
-                ("TEST_ACP_LOG".into(), log_path.to_string_lossy().into_owned()),
-                (
-                    "TEST_ACP_GATE_DIR".into(),
-                    gate_dir.to_string_lossy().into_owned(),
-                ),
-                ("TEST_ACP_MODE".into(), mode_owned.clone()),
-            ],
-            ..Default::default()
-        };
-        match kind_for_factory.as_str() {
-            "opencode" => Arc::new(OpenCodeAdapter::with_command_and_context(cmd, ctx))
-                as Arc<dyn Adapter>,
-            "codex" => Arc::new(CodexAdapter::with_command(cmd)) as Arc<dyn Adapter>,
-            "claude" => Arc::new(ClaudeAdapter::with_command(cmd)) as Arc<dyn Adapter>,
-            "agy" => Arc::new(AntigravityAdapter::with_command(cmd)) as Arc<dyn Adapter>,
-            other => panic!("unexpected harness {other}"),
-        }
-    }));
+    registry.register(
+        &kind,
+        Arc::new(move |ctx| {
+            let cmd = HarnessCommand {
+                program: "python3".into(),
+                args: vec!["-u".into(), script.to_string_lossy().into_owned()],
+                cwd: ctx.cwd.clone(),
+                env: vec![
+                    (
+                        "TEST_ACP_LOG".into(),
+                        log_path.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "TEST_ACP_GATE_DIR".into(),
+                        gate_dir.to_string_lossy().into_owned(),
+                    ),
+                    ("TEST_ACP_MODE".into(), mode_owned.clone()),
+                ],
+                ..Default::default()
+            };
+            match kind_for_factory.as_str() {
+                "opencode" => Arc::new(OpenCodeAdapter::with_command_and_context(cmd, ctx))
+                    as Arc<dyn Adapter>,
+                "codex" => Arc::new(CodexAdapter::with_command(cmd)) as Arc<dyn Adapter>,
+                "claude" => Arc::new(ClaudeAdapter::with_command(cmd)) as Arc<dyn Adapter>,
+                "agy" => Arc::new(AntigravityAdapter::with_command(cmd)) as Arc<dyn Adapter>,
+                other => panic!("unexpected harness {other}"),
+            }
+        }),
+    );
 
     let config = Config {
         db_path: dir.join("nexus.db").to_string_lossy().into_owned(),
@@ -302,7 +308,8 @@ fn parse_agent_update(
 }
 
 #[tokio::test]
-async fn headless_launch_returns_before_first_turn_finishes_and_streams_live_across_all_harnesses() {
+async fn headless_launch_returns_before_first_turn_finishes_and_streams_live_across_all_harnesses()
+{
     for harness in ["opencode", "codex", "claude", "agy"] {
         let dir = tempfile::Builder::new()
             .prefix(&format!("fast-launch-{harness}-"))
@@ -311,9 +318,14 @@ async fn headless_launch_returns_before_first_turn_finishes_and_streams_live_acr
         let log_path = dir.path().join("frames.jsonl");
         let gate_dir = dir.path().join("gates");
         std::fs::create_dir_all(&gate_dir).unwrap();
-        let (state, store) =
-            build_state_for_harness(dir.path(), harness, log_path.clone(), gate_dir.clone(), "ok")
-                .await;
+        let (state, store) = build_state_for_harness(
+            dir.path(),
+            harness,
+            log_path.clone(),
+            gate_dir.clone(),
+            "ok",
+        )
+        .await;
 
         let mut ws_rx = state.ws.subscribe();
         let resp = tokio::time::timeout(
@@ -393,7 +405,10 @@ async fn headless_launch_returns_before_first_turn_finishes_and_streams_live_acr
         let end_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while !saw_turn_end {
             let remaining = end_deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!remaining.is_zero(), "{harness}: timed out waiting for TurnEnd");
+            assert!(
+                !remaining.is_zero(),
+                "{harness}: timed out waiting for TurnEnd"
+            );
             if let Ok(Ok(notif)) = tokio::time::timeout(remaining, ws_rx.recv()).await {
                 if let Some((kind, data)) = parse_agent_update(&notif, &resp.session_id) {
                     if kind == "turn_end" {
@@ -580,7 +595,10 @@ async fn headless_launch_agent_death_mid_turn_releases_hold_and_emits_error() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !saw_error_turn_end {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "timed out waiting for crash error TurnEnd");
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for crash error TurnEnd"
+        );
         if let Ok(Ok(notif)) = tokio::time::timeout(remaining, ws_rx.recv()).await {
             if let Some((kind, data)) = parse_agent_update(&notif, &resp.session_id) {
                 if kind == "turn_end"
@@ -631,7 +649,9 @@ async fn headless_launch_refused_before_session_preserves_rollback() {
         .await
         .expect_err("auth refusal on session/new must fail launch");
     assert!(
-        err.message.to_ascii_lowercase().contains("authentication required"),
+        err.message
+            .to_ascii_lowercase()
+            .contains("authentication required"),
         "unexpected error: {err:?}"
     );
     assert!(

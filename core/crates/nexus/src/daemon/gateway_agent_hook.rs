@@ -147,10 +147,7 @@ impl Drop for AgentHookOwner {
 }
 
 impl GatewayAgentHook {
-    pub(crate) fn attach_core_events(
-        &self,
-        hub: Arc<crate::daemon::core_events::CoreEventHub>,
-    ) {
+    pub(crate) fn attach_core_events(&self, hub: Arc<crate::daemon::core_events::CoreEventHub>) {
         if let Ok(mut slot) = self.core_events.lock() {
             *slot = Some(hub);
         }
@@ -167,11 +164,7 @@ impl GatewayAgentHook {
         let Some(turn_id) = turn_id else {
             return;
         };
-        let hub = self
-            .core_events
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
+        let hub = self.core_events.lock().ok().and_then(|slot| slot.clone());
         if let Some(hub) = hub {
             hub.mark_turn_dropped(
                 agent_id,

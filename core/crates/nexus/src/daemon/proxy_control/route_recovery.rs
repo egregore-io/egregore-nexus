@@ -38,14 +38,8 @@ pub fn classify_proxy_route_failure(
     error_kind: Option<&str>,
     reason: Option<&str>,
 ) -> Option<&'static str> {
-    let kind_lower = error_kind
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let reason_lower = reason
-        .map(str::trim)
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let kind_lower = error_kind.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let reason_lower = reason.map(str::trim).unwrap_or("").to_ascii_lowercase();
 
     match kind_lower.as_str() {
         "proxy_route_unknown" | "route_not_found" | "route_unknown" => {
@@ -357,7 +351,10 @@ mod tests {
         // Within 15s cooldown -> suppressed.
         assert!(!try_claim_relaunch_slot(&sid, t0 + 5_000));
         // After cooldown -> allowed.
-        assert!(try_claim_relaunch_slot(&sid, t0 + PROXY_RELAUNCH_COOLDOWN_MS + 1));
+        assert!(try_claim_relaunch_slot(
+            &sid,
+            t0 + PROXY_RELAUNCH_COOLDOWN_MS + 1
+        ));
         finish_relaunch_slot(&sid);
     }
 }

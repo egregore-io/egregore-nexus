@@ -217,9 +217,16 @@ async fn real_dm_roundtrip_commits_with_non_admin_remote_human_attribution() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.status, "done", "expected done, error={:?}", row.error_json);
+    assert_eq!(
+        row.status, "done",
+        "expected done, error={:?}",
+        row.error_json
+    );
     assert_eq!(row.caller_tier.as_deref(), Some("agent"));
-    assert_eq!(row.caller_principal_id.as_deref(), Some("device:dev_iphone"));
+    assert_eq!(
+        row.caller_principal_id.as_deref(),
+        Some("device:dev_iphone")
+    );
 
     assert_eq!(message_count(&state.store).await, 1);
 
@@ -294,24 +301,48 @@ async fn daemon_enforces_structural_device_caller_shape_and_trusts_gateway_polic
     // 1. Valid structural device caller passes without any `remote_device_policy` DB sync.
     let ok_enq = ipc_enqueue(
         &state,
-        Some(device_caller("dev_unmirrored", "dvs_sess_boundary", 1, 1, 1)),
+        Some(device_caller(
+            "dev_unmirrored",
+            "dvs_sess_boundary",
+            1,
+            1,
+            1,
+        )),
         "cmd_boundary_ok",
         "message.post.send",
         send_params.clone(),
     )
     .await;
-    assert!(ok_enq.error.is_none(), "expected gateway-boundary admission, got {ok_enq:?}");
+    assert!(
+        ok_enq.error.is_none(),
+        "expected gateway-boundary admission, got {ok_enq:?}"
+    );
     assert!(command_worker::process_next(&state).await.unwrap());
     assert_eq!(message_count(&state.store).await, 1);
 
     // 2. Structurally invalid or privilege-escalated device callers still fail closed with FORBIDDEN.
     let valid = device_caller("dev_bad", "dvs_sess_bad", 1, 1, 1);
     for (idx, bad) in [
-        DaemonIpcCaller { tier: Tier::Admin, ..valid.clone() },
-        DaemonIpcCaller { client_key: Some("ck_spoof".into()), ..valid.clone() },
-        DaemonIpcCaller { agent_id: Some("a_spoof".into()), ..valid.clone() },
-        DaemonIpcCaller { locality: Locality::Local, ..valid.clone() },
-        DaemonIpcCaller { principal_id: Some("device:other".into()), ..valid.clone() },
+        DaemonIpcCaller {
+            tier: Tier::Admin,
+            ..valid.clone()
+        },
+        DaemonIpcCaller {
+            client_key: Some("ck_spoof".into()),
+            ..valid.clone()
+        },
+        DaemonIpcCaller {
+            agent_id: Some("a_spoof".into()),
+            ..valid.clone()
+        },
+        DaemonIpcCaller {
+            locality: Locality::Local,
+            ..valid.clone()
+        },
+        DaemonIpcCaller {
+            principal_id: Some("device:other".into()),
+            ..valid.clone()
+        },
         DaemonIpcCaller {
             session_id: Some("not_dvs".into()),
             runtime_id: Some("not_dvs".into()),

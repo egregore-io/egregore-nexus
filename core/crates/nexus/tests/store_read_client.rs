@@ -721,8 +721,9 @@ async fn read_client_resolves_raw_pty_descriptor_when_endpoint_manifest_exists()
         .set_transport(&sender_agent_behavior.session_id, "pty")
         .await
         .unwrap();
-    let manifest_path =
-        nexus::daemon::terminal_socket::terminal_endpoint_manifest_path(&sender_agent_behavior.session_id);
+    let manifest_path = nexus::daemon::terminal_socket::terminal_endpoint_manifest_path(
+        &sender_agent_behavior.session_id,
+    );
     std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
     std::fs::write(
         &manifest_path,
@@ -1382,7 +1383,12 @@ async fn read_client_builds_claude_revive_plan_from_dead_headed_row() {
     let state = state().await;
     let sender_a = state
         .identity
-        .register(agent("harbor", "ck_harbor", hid("claude"), "/work/egregore"))
+        .register(agent(
+            "harbor",
+            "ck_harbor",
+            hid("claude"),
+            "/work/egregore",
+        ))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
@@ -1408,7 +1414,10 @@ async fn read_client_builds_claude_revive_plan_from_dead_headed_row() {
         Tier::Admin,
     );
     let plan = read.attach_revive_plan("harbor").await.unwrap();
-    let plan_by_session = read.attach_revive_plan(&sender_a.session_id.0).await.unwrap();
+    let plan_by_session = read
+        .attach_revive_plan(&sender_a.session_id.0)
+        .await
+        .unwrap();
 
     assert_eq!(plan.name, "harbor");
     assert_eq!(plan_by_session, plan);
@@ -1433,7 +1442,12 @@ async fn read_client_harvests_missing_claude_resume_id_before_revive_failure() {
     let bridge_dir = tmp.path().join("claude-sessions/s_harbor/bridge");
     let sender_a = state
         .identity
-        .register(agent("harbor", "ck_harbor", hid("claude"), "/work/egregore"))
+        .register(agent(
+            "harbor",
+            "ck_harbor",
+            hid("claude"),
+            "/work/egregore",
+        ))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
@@ -1503,7 +1517,12 @@ async fn read_client_refuses_ambiguous_claude_resume_harvest_before_revive() {
     let bridge_dir = tmp.path().join("claude-sessions/s_harbor/bridge");
     let sender_a = state
         .identity
-        .register(agent("harbor", "ck_harbor", hid("claude"), "/work/egregore"))
+        .register(agent(
+            "harbor",
+            "ck_harbor",
+            hid("claude"),
+            "/work/egregore",
+        ))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
@@ -1891,7 +1910,12 @@ async fn read_client_uses_native_opencode_session_for_revive_plan() {
     let state = state().await;
     let sender_agent = state
         .identity
-        .register(agent("alpha", "ck_alpha", hid("opencode"), "/work/opencode"))
+        .register(agent(
+            "alpha",
+            "ck_alpha",
+            hid("opencode"),
+            "/work/opencode",
+        ))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
@@ -2188,12 +2212,22 @@ async fn read_client_attach_exact_case_wins_and_ambiguous_case_fails_closed() {
     let state = state().await;
     let upper = state
         .identity
-        .register(agent("Timber", "ck_timber_upper", hid("codex"), "/work/upper"))
+        .register(agent(
+            "Timber",
+            "ck_timber_upper",
+            hid("codex"),
+            "/work/upper",
+        ))
         .await
         .unwrap();
     let lower = state
         .identity
-        .register(agent("timber", "ck_timber_lower", hid("codex"), "/work/lower"))
+        .register(agent(
+            "timber",
+            "ck_timber_lower",
+            hid("codex"),
+            "/work/lower",
+        ))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
@@ -2221,11 +2255,17 @@ async fn read_client_attach_exact_case_wins_and_ambiguous_case_fails_closed() {
     );
 
     assert_eq!(
-        read.pty_attach_descriptor("Timber").await.unwrap().session_id,
+        read.pty_attach_descriptor("Timber")
+            .await
+            .unwrap()
+            .session_id,
         upper.session_id
     );
     assert_eq!(
-        read.pty_attach_descriptor("timber").await.unwrap().session_id,
+        read.pty_attach_descriptor("timber")
+            .await
+            .unwrap()
+            .session_id,
         lower.session_id
     );
 

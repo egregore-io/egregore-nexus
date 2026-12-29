@@ -54,21 +54,27 @@ impl ProcessProvenanceProbe for SimpleProbe {
                 ppid: Some(1),
                 comm: Some("bash".into()),
                 cmdline: vec!["-bash".into()],
-                cgroup_text: Some("0::/user.slice/user-1000.slice/app-gnome-kitty-1.scope\n".into()),
+                cgroup_text: Some(
+                    "0::/user.slice/user-1000.slice/app-gnome-kitty-1.scope\n".into(),
+                ),
             }),
             101 => Ok(ProcessSnapshot {
                 pid: 101,
                 ppid: Some(100),
                 comm: Some("nexus".into()),
                 cmdline: vec!["nexus".into(), "admin".into()],
-                cgroup_text: Some("0::/user.slice/user-1000.slice/app-gnome-kitty-1.scope\n".into()),
+                cgroup_text: Some(
+                    "0::/user.slice/user-1000.slice/app-gnome-kitty-1.scope\n".into(),
+                ),
             }),
             200 => Ok(ProcessSnapshot {
                 pid: 200,
                 ppid: Some(1),
                 comm: Some("codex".into()),
                 cmdline: vec!["codex".into()],
-                cgroup_text: Some("0::/user.slice/user-1000.slice/nexus-pty-vector-200-1.scope\n".into()),
+                cgroup_text: Some(
+                    "0::/user.slice/user-1000.slice/nexus-pty-vector-200-1.scope\n".into(),
+                ),
             }),
             _ => Err(format!("missing pid {pid}")),
         }
@@ -173,7 +179,12 @@ fn agent_caller(name: &str, agent_id: &str, session_id: &str, client_key: &str) 
     }
 }
 
-fn query_req(id: &str, caller: DaemonIpcCaller, method: &str, params: serde_json::Value) -> DaemonIpcRequest {
+fn query_req(
+    id: &str,
+    caller: DaemonIpcCaller,
+    method: &str,
+    params: serde_json::Value,
+) -> DaemonIpcRequest {
     DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
         token: TEST_IPC_TOKEN.into(),
@@ -188,7 +199,8 @@ fn query_req(id: &str, caller: DaemonIpcCaller, method: &str, params: serde_json
 
 #[tokio::test]
 async fn key_attestation_one_id_uniqueness_and_tamper_detection() {
-    let tmp = std::env::temp_dir().join(format!("nexus-t1917-s1-{}", uuid::Uuid::new_v4().simple()));
+    let tmp =
+        std::env::temp_dir().join(format!("nexus-t1917-s1-{}", uuid::Uuid::new_v4().simple()));
     let key_dir = tmp.join("identity-keys");
     let store = Store::open(":memory:").await.unwrap();
     store.migrate().await.unwrap();
@@ -200,7 +212,10 @@ async fn key_attestation_one_id_uniqueness_and_tamper_detection() {
 
     // Seed file exists on disk with mode 0600, never stored in SQLite.
     let key_file = key_dir.join("a_vector.key");
-    assert!(key_file.is_file(), "Nexus-held identity key seed must exist on disk");
+    assert!(
+        key_file.is_file(),
+        "Nexus-held identity key seed must exist on disk"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -276,7 +291,10 @@ async fn key_attestation_one_id_uniqueness_and_tamper_detection() {
         .await
         .unwrap();
     let bad_verify = verify_agent_chain(&store, "a_vector").await.unwrap();
-    assert!(!bad_verify.valid, "tampered mint must fail chain verification");
+    assert!(
+        !bad_verify.valid,
+        "tampered mint must fail chain verification"
+    );
     assert!(!bad_verify.errors.is_empty());
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -285,9 +303,27 @@ async fn key_attestation_one_id_uniqueness_and_tamper_detection() {
 #[tokio::test]
 async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
     let state = test_state().await;
-    assert!(!state.process_identity_policy.read().unwrap().enforce_session_mint);
-    assert!(!state.process_identity_policy.read().unwrap().enforce_session_succession);
-    assert!(!state.process_identity_policy.read().unwrap().enforce_fork_isolation);
+    assert!(
+        !state
+            .process_identity_policy
+            .read()
+            .unwrap()
+            .enforce_session_mint
+    );
+    assert!(
+        !state
+            .process_identity_policy
+            .read()
+            .unwrap()
+            .enforce_session_succession
+    );
+    assert!(
+        !state
+            .process_identity_policy
+            .read()
+            .unwrap()
+            .enforce_fork_isolation
+    );
 
     // Seed 4 sessions:
     // 1. Valid minted session (`s_valid`)
@@ -297,7 +333,14 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
     seed_session(&state, "a_valid", "s_valid", "vector", "ck_valid").await;
     seed_session(&state, "a_unminted", "s_unminted", "build-queue", "ck_bq").await;
     seed_session(&state, "a_retired", "s_retired", "old-vector", "ck_retired").await;
-    seed_session(&state, "a_mismatch", "s_mismatch", "mismatch", "ck_presented_wrong").await;
+    seed_session(
+        &state,
+        "a_mismatch",
+        "s_mismatch",
+        "mismatch",
+        "ck_presented_wrong",
+    )
+    .await;
 
     let valid_mint = state
         .session_mints
@@ -372,15 +415,33 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
         .await
         .unwrap();
 
-    let agent_peer = PeerProvenance::UnixSocket { pid: Some(200), uid: Some(1000) };
-    let op_peer = PeerProvenance::UnixSocket { pid: Some(101), uid: Some(1000) };
+    let agent_peer = PeerProvenance::UnixSocket {
+        pid: Some(200),
+        uid: Some(1000),
+    };
+    let op_peer = PeerProvenance::UnixSocket {
+        pid: Some(101),
+        uid: Some(1000),
+    };
 
     // === 1. LOG-ONLY DEFAULT: all 4 succeed without disruption, 3 emit auth.mint.would_deny ===
     for (req_id, caller) in [
-        ("log-valid", agent_caller("vector", "a_valid", "s_valid", "ck_valid")),
-        ("log-unminted", agent_caller("build-queue", "a_unminted", "s_unminted", "ck_bq")),
-        ("log-retired", agent_caller("old-vector", "a_retired", "s_retired", "ck_retired")),
-        ("log-mismatch", agent_caller("mismatch", "a_mismatch", "s_mismatch", "ck_presented_wrong")),
+        (
+            "log-valid",
+            agent_caller("vector", "a_valid", "s_valid", "ck_valid"),
+        ),
+        (
+            "log-unminted",
+            agent_caller("build-queue", "a_unminted", "s_unminted", "ck_bq"),
+        ),
+        (
+            "log-retired",
+            agent_caller("old-vector", "a_retired", "s_retired", "ck_retired"),
+        ),
+        (
+            "log-mismatch",
+            agent_caller("mismatch", "a_mismatch", "s_mismatch", "ck_presented_wrong"),
+        ),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
@@ -392,35 +453,71 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
             None,
         )
         .await;
-        assert!(resp.error.is_none(), "{req_id} must keep working in log-only mode: {resp:?}");
+        assert!(
+            resp.error.is_none(),
+            "{req_id} must keep working in log-only mode: {resp:?}"
+        );
     }
 
     let snap = state.process_identity_auditor.snapshot(100);
     assert_eq!(snap.counts.mint_would_deny, 3);
     assert_eq!(snap.counts.mint_denied, 0);
-    assert!(snap.events.iter().any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny && e.reason == "unminted_session"));
-    assert!(snap.events.iter().any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny && e.reason == "retired_session_mint"));
-    assert!(snap.events.iter().any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny && e.reason == "mint_ticket_mismatch"));
+    assert!(snap
+        .events
+        .iter()
+        .any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny
+            && e.reason == "unminted_session"));
+    assert!(snap
+        .events
+        .iter()
+        .any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny
+            && e.reason == "retired_session_mint"));
+    assert!(snap
+        .events
+        .iter()
+        .any(|e| e.event_kind == IdentityAuditEventKind::MintWouldDeny
+            && e.reason == "mint_ticket_mismatch"));
 
     // === 2. ENFORCE SESSION MINT: valid passes, unminted/retired/mismatch FAIL CLOSED ===
-    state.process_identity_policy.write().unwrap().enforce_session_mint = true;
+    state
+        .process_identity_policy
+        .write()
+        .unwrap()
+        .enforce_session_mint = true;
 
     let valid_resp = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("enf-valid", agent_caller("vector", "a_valid", "s_valid", "ck_valid"), "whoami", json!({})),
+        query_req(
+            "enf-valid",
+            agent_caller("vector", "a_valid", "s_valid", "ck_valid"),
+            "whoami",
+            json!({}),
+        ),
         &agent_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(valid_resp.error.is_none(), "valid minted session must pass: {valid_resp:?}");
+    assert!(
+        valid_resp.error.is_none(),
+        "valid minted session must pass: {valid_resp:?}"
+    );
 
     for (req_id, caller) in [
-        ("enf-unminted", agent_caller("build-queue", "a_unminted", "s_unminted", "ck_bq")),
-        ("enf-retired", agent_caller("old-vector", "a_retired", "s_retired", "ck_retired")),
-        ("enf-mismatch", agent_caller("mismatch", "a_mismatch", "s_mismatch", "ck_presented_wrong")),
+        (
+            "enf-unminted",
+            agent_caller("build-queue", "a_unminted", "s_unminted", "ck_bq"),
+        ),
+        (
+            "enf-retired",
+            agent_caller("old-vector", "a_retired", "s_retired", "ck_retired"),
+        ),
+        (
+            "enf-mismatch",
+            agent_caller("mismatch", "a_mismatch", "s_mismatch", "ck_presented_wrong"),
+        ),
     ] {
         let resp = daemon_ipc::handle_request_with_key_proof(
             &state,
@@ -443,23 +540,39 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
     let show = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("mint-show", operator_caller(), "local.mint.show", json!({ "sessionId": "s_valid" })),
+        query_req(
+            "mint-show",
+            operator_caller(),
+            "local.mint.show",
+            json!({ "sessionId": "s_valid" }),
+        ),
         &op_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
         None,
     )
     .await;
-    assert!(show.error.is_none(), "operator local.mint.show must pass: {show:?}");
+    assert!(
+        show.error.is_none(),
+        "operator local.mint.show must pass: {show:?}"
+    );
     let show_val = show.result.unwrap();
     assert_eq!(show_val["mint"]["mintId"], valid_mint.mint_id);
     assert_eq!(show_val["verification"]["valid"], true);
-    assert!(!show_val.to_string().contains("ck_valid"), "plaintext client_key must never appear in mint show");
+    assert!(
+        !show_val.to_string().contains("ck_valid"),
+        "plaintext client_key must never appear in mint show"
+    );
 
     let chain = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("mint-chain", operator_caller(), "local.mint.chain", json!({ "agentId": "a_valid" })),
+        query_req(
+            "mint-chain",
+            operator_caller(),
+            "local.mint.chain",
+            json!({ "agentId": "a_valid" }),
+        ),
         &op_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
@@ -474,7 +587,12 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
     let verify = daemon_ipc::handle_request_with_key_proof(
         &state,
         TEST_IPC_TOKEN,
-        query_req("mint-verify", operator_caller(), "local.mint.verify", json!({ "agentId": "a_valid" })),
+        query_req(
+            "mint-verify",
+            operator_caller(),
+            "local.mint.verify",
+            json!({ "agentId": "a_valid" }),
+        ),
         &op_peer,
         &SimpleProbe,
         TEST_BOOT_ID,
@@ -500,5 +618,8 @@ async fn log_only_default_then_enforced_ticket_and_local_mint_ipc() {
         None,
     )
     .await;
-    assert_eq!(agent_denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+    assert_eq!(
+        agent_denied.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN)
+    );
 }

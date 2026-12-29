@@ -1098,7 +1098,8 @@ async fn forwarder_enriches_command_output_delta_with_shell_tool_and_started_tit
 }
 
 #[tokio::test]
-async fn turn_start_operator_prompt_confirms_0174_rollout_and_suppresses_pascal_user_message_echo() {
+async fn turn_start_operator_prompt_confirms_0174_rollout_and_suppresses_pascal_user_message_echo()
+{
     use std::io::Write as _;
     use std::time::Duration;
 
@@ -1174,10 +1175,12 @@ async fn turn_start_operator_prompt_confirms_0174_rollout_and_suppresses_pascal_
     let session = SessionId("s_t1071_0174".into());
     let transport = nexus_harness_codex::CodexAppServerTransport::new();
     transport.bind(session.clone(), cli.clone(), thread.clone());
-    let tracker = transport
-        .bound_tracker(&session)
-        .expect("bound tracker");
-    tracker.set_rollout_source(&thread, Some(sessions_dir.clone()), Some(rollout_path.clone()));
+    let tracker = transport.bound_tracker(&session).expect("bound tracker");
+    tracker.set_rollout_source(
+        &thread,
+        Some(sessions_dir.clone()),
+        Some(rollout_path.clone()),
+    );
 
     let sink = Arc::new(RecSink::default());
     let h = nexus_harness_codex::app_server::spawn_codex_forwarder_scoped(
@@ -1235,7 +1238,10 @@ async fn turn_start_operator_prompt_confirms_0174_rollout_and_suppresses_pascal_
     .await
     .expect("0.174.0 operator prompt must not time out waiting for receipt")
     .expect("0.174.0 operator prompt must succeed");
-    assert_eq!(admission, nexus_contracts::OperatorPromptAdmission::Submitted);
+    assert_eq!(
+        admission,
+        nexus_contracts::OperatorPromptAdmission::Submitted
+    );
     writer_task.await.unwrap();
 
     // Wait for the unrelated manual PascalCase UserMessage to arrive and ensure the Nexus-owned

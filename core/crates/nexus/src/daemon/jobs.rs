@@ -476,9 +476,12 @@ pub(crate) async fn deliver_job_message_with_status(
     delivery: &str,
 ) -> Result<JobDeliveryOutcome, String> {
     let target_project = resolve_reminder_project(state, target).await;
-    let durable_target =
-        crate::daemon::jobs_brief::resolve_durable_target_agent(state, Some(&target_project), target)
-            .await;
+    let durable_target = crate::daemon::jobs_brief::resolve_durable_target_agent(
+        state,
+        Some(&target_project),
+        target,
+    )
+    .await;
     let target_agent_id = if source_id.is_some() {
         durable_target.as_ref().map(|a| a.agent_id.clone()).or(
             crate::daemon::jobs_brief::resolve_target_agent_id(state, &target_project, target)
@@ -517,7 +520,9 @@ pub(crate) async fn deliver_job_message_with_status(
                     now_ms: now,
                 })
                 .await;
-            state.core_events.publish_jobs_updated(agent_id, source, "failed", now);
+            state
+                .core_events
+                .publish_jobs_updated(agent_id, source, "failed", now);
         }
         return Err(reason);
     }
@@ -577,7 +582,9 @@ pub(crate) async fn deliver_job_message_with_status(
                         now_ms: now,
                     })
                     .await;
-                state.core_events.publish_jobs_updated(agent_id, source, "delivered", now);
+                state
+                    .core_events
+                    .publish_jobs_updated(agent_id, source, "delivered", now);
             }
             Ok(JobDeliveryOutcome::Delivered(message_id))
         }
@@ -598,14 +605,19 @@ pub(crate) async fn deliver_job_message_with_status(
                         now_ms: now,
                     })
                     .await;
-                state.core_events.publish_jobs_updated(agent_id, source, "failed", now);
+                state
+                    .core_events
+                    .publish_jobs_updated(agent_id, source, "failed", now);
             }
             Err(reason)
         }
     }
 }
 
-async fn deliver_reminder(state: &AppState, job: &ScheduledJobRow) -> Result<JobDeliveryOutcome, String> {
+async fn deliver_reminder(
+    state: &AppState,
+    job: &ScheduledJobRow,
+) -> Result<JobDeliveryOutcome, String> {
     deliver_job_message_with_status(
         state,
         Some(&job.id),
@@ -672,7 +684,11 @@ async fn execute_due_script_job(
             message_id: None,
             error: Some("previous run still in progress".into()),
         };
-        let next_slot = if manual { job.next_run_at_ms } else { next_after };
+        let next_slot = if manual {
+            job.next_run_at_ms
+        } else {
+            next_after
+        };
         let disable = !manual && disable_after;
         ScheduledJobs::new(&state.store)
             .record_script_skip_and_advance(run, next_slot, disable)
@@ -683,7 +699,11 @@ async fn execute_due_script_job(
 
     let run_id = format!("jr_{}", Uuid::new_v4().simple());
     let started = now_ms();
-    let next_slot = if manual { job.next_run_at_ms } else { next_after };
+    let next_slot = if manual {
+        job.next_run_at_ms
+    } else {
+        next_after
+    };
     let disable = !manual && disable_after;
     if let Err(err) = ScheduledJobs::new(&state.store)
         .begin_script_run(&run_id, &job.id, scheduled_for, started, next_slot, disable)
@@ -738,14 +758,17 @@ async fn execute_due_script_job(
         return Ok("skipped".into());
     }
     let effective_job = latest_job.as_ref().unwrap_or(job);
-    let outcome = Box::pin(run_script_process(effective_job, state.shutdown_requested.clone())).await;
+    let outcome = Box::pin(run_script_process(
+        effective_job,
+        state.shutdown_requested.clone(),
+    ))
+    .await;
     drop(permit);
     state.job_exec.release_script_slot(&job.id);
 
     let finished = now_ms();
-    let succeeded = outcome.spawn_error.is_none()
-        && !outcome.timed_out
-        && outcome.exit_code == Some(0);
+    let succeeded =
+        outcome.spawn_error.is_none() && !outcome.timed_out && outcome.exit_code == Some(0);
     let status = if succeeded { "ok" } else { "failed" }.to_string();
     let run_error = outcome.spawn_error.clone().or_else(|| {
         if !succeeded {
@@ -797,7 +820,10 @@ async fn execute_due_script_job(
             body.push_str(outcome.output_excerpt.trim_end());
         }
         if body.trim().is_empty() {
-            body = format!("Job '{}' finished ({status}) in {}ms.", effective_job.name, outcome.duration_ms);
+            body = format!(
+                "Job '{}' finished ({status}) in {}ms.",
+                effective_job.name, outcome.duration_ms
+            );
         }
         match deliver_job_message_for_source(
             state,
@@ -826,7 +852,8 @@ async fn execute_due_script_job(
     };
     let final_error = run_error.or_else(|| delivery_error.clone());
     // Do NOT advance last_output_hash when delivery failed so on_change retries on the next run.
-    let update_hash = outcome.spawn_error.is_none() && !outcome.timed_out && delivery_error.is_none();
+    let update_hash =
+        outcome.spawn_error.is_none() && !outcome.timed_out && delivery_error.is_none();
     let run = NewScriptJobRun {
         id: run_id,
         job_id: job.id.clone(),
@@ -886,7 +913,11 @@ pub async fn execute_due_job(
 
     if let Some(reason) = direct_target_killed_reason(state, &job.target).await {
         let finished = now_ms();
-        let next_slot = if manual { job.next_run_at_ms } else { next_after };
+        let next_slot = if manual {
+            job.next_run_at_ms
+        } else {
+            next_after
+        };
         let disable = !manual && disable_after;
         let run = NewScheduledJobRun {
             id: format!("jr_{}", Uuid::new_v4().simple()),
@@ -917,7 +948,11 @@ pub async fn execute_due_job(
         Err(err) => ("failed".to_string(), "failed".to_string(), None, Some(err)),
     };
     let finished = now_ms();
-    let next_slot = if manual { job.next_run_at_ms } else { next_after };
+    let next_slot = if manual {
+        job.next_run_at_ms
+    } else {
+        next_after
+    };
     let disable = !manual && disable_after;
 
     let run = NewScheduledJobRun {
@@ -958,7 +993,9 @@ pub fn spawn_job_scheduler(state: Arc<AppState>) {
                         if job.kind == "script" {
                             let state_clone = state.clone();
                             tokio::spawn(async move {
-                                if let Err(err) = execute_due_job(&state_clone, &job, now, false).await {
+                                if let Err(err) =
+                                    execute_due_job(&state_clone, &job, now, false).await
+                                {
                                     tracing::warn!(job_id = %job.id, error = %err, "scheduled script job execution failed");
                                 }
                             });
@@ -1033,7 +1070,11 @@ pub async fn rpc_jobs_list(state: &AppState, caller: &Caller) -> Result<Value, S
     Ok(json!({ "jobs": visible }))
 }
 
-pub async fn rpc_jobs_get(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_get(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let id = params
         .get("id")
         .and_then(|v| v.as_str())
@@ -1322,14 +1363,24 @@ async fn prepare_new_job(
         .clamp(100, 60_000);
     let event_filter = params.get("eventFilter").cloned();
 
-    validate_script_job_fields(name, program, &args, cwd.as_deref(), target, notify_when, message)?;
+    validate_script_job_fields(
+        name,
+        program,
+        &args,
+        cwd.as_deref(),
+        target,
+        notify_when,
+        message,
+    )?;
 
     let operator = is_local_operator(state, caller).await;
     if !operator && caller.locality != nexus_contracts::Locality::Local {
         return Err("forbidden".into());
     }
     if kind == "subscribed" && operator && requested_enabled {
-        return Err("subscribed event triggers are not yet active; create with enabled: false".into());
+        return Err(
+            "subscribed event triggers are not yet active; create with enabled: false".into(),
+        );
     }
     let (enabled, approval_state, proposed_by_actor_id) = if operator {
         (requested_enabled, "approved".to_string(), None)
@@ -1432,7 +1483,11 @@ async fn prepare_new_job(
     }))
 }
 
-pub async fn rpc_jobs_create(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_create(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let created = match prepare_new_job(state, caller, params).await? {
         PreparedNewJob::Reminder(new_job) => ScheduledJobs::new(&state.store)
             .create(new_job)
@@ -1447,8 +1502,16 @@ pub async fn rpc_jobs_create(state: &AppState, caller: &Caller, params: &Value) 
         publish_job_proposal_question(state, &created);
     }
     state.jobs_wake.notify_one();
-    if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &created.target).await {
-        state.core_events.publish_jobs_updated(&agent_id, &created.id, "source_changed", created.updated_at_ms);
+    if let Some(agent_id) =
+        crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &created.target)
+            .await
+    {
+        state.core_events.publish_jobs_updated(
+            &agent_id,
+            &created.id,
+            "source_changed",
+            created.updated_at_ms,
+        );
     }
     Ok(json!({ "job": created }))
 }
@@ -1476,8 +1539,19 @@ pub async fn rpc_jobs_create_idempotent(
                 publish_job_proposal_question(state, &created);
             }
             state.jobs_wake.notify_one();
-            if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &created.target).await {
-                state.core_events.publish_jobs_updated(&agent_id, &created.id, "source_changed", created.updated_at_ms);
+            if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(
+                state,
+                &caller.project,
+                &created.target,
+            )
+            .await
+            {
+                state.core_events.publish_jobs_updated(
+                    &agent_id,
+                    &created.id,
+                    "source_changed",
+                    created.updated_at_ms,
+                );
             }
             Ok(JobsCreateIdempotentOutcome::Created(created))
         }
@@ -1495,7 +1569,11 @@ pub async fn rpc_jobs_create_idempotent(
     }
 }
 
-pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_update(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let id = params
         .get("id")
         .and_then(|v| v.as_str())
@@ -1549,7 +1627,10 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
             job.timeout_secs = Some(timeout.clamp(1, 600));
         }
         if let Some(nw) = params.get("notifyWhen").and_then(|v| v.as_str()) {
-            if !matches!(nw, "always" | "on_error" | "on_output" | "on_change" | "never") {
+            if !matches!(
+                nw,
+                "always" | "on_error" | "on_output" | "on_change" | "never"
+            ) {
                 return Err("invalid notifyWhen".into());
             }
             job.notify_when = Some(nw.into());
@@ -1557,7 +1638,10 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
         if let Some(rate) = params.get("maxEventsPerMinute").and_then(|v| v.as_i64()) {
             job.max_events_per_minute = Some(rate.clamp(1, 600));
         }
-        if let Some(backoff) = params.get("restartInitialBackoffMs").and_then(|v| v.as_i64()) {
+        if let Some(backoff) = params
+            .get("restartInitialBackoffMs")
+            .and_then(|v| v.as_i64())
+        {
             job.restart_initial_backoff_ms = Some(backoff.clamp(100, 60_000));
         }
         if params.get("eventFilter").is_some() {
@@ -1603,7 +1687,9 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
     if let Some(arr) = params.get("weekdays").and_then(|v| v.as_array()) {
         let mut weekdays = Vec::new();
         for item in arr {
-            let code = item.as_str().ok_or_else(|| "weekdays must be strings".to_string())?;
+            let code = item
+                .as_str()
+                .ok_or_else(|| "weekdays must be strings".to_string())?;
             let wd = parse_weekday(code)?;
             let canon = canonical_weekday(wd).to_string();
             if !weekdays.contains(&canon) {
@@ -1642,16 +1728,31 @@ pub async fn rpc_jobs_update(state: &AppState, caller: &Caller, params: &Value) 
         publish_job_proposal_settled(state, &updated.id, "approved");
     }
     state.jobs_wake.notify_one();
-    let new_agent_id = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target).await;
+    let new_agent_id =
+        crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target)
+            .await;
     if old_target != updated.target {
-        if let Some(old_agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &old_target).await {
+        if let Some(old_agent_id) =
+            crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &old_target)
+                .await
+        {
             if new_agent_id.as_deref() != Some(old_agent_id.as_str()) {
-                state.core_events.publish_jobs_updated(&old_agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+                state.core_events.publish_jobs_updated(
+                    &old_agent_id,
+                    &updated.id,
+                    "source_changed",
+                    updated.updated_at_ms,
+                );
             }
         }
     }
     if let Some(agent_id) = new_agent_id {
-        state.core_events.publish_jobs_updated(&agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+        state.core_events.publish_jobs_updated(
+            &agent_id,
+            &updated.id,
+            "source_changed",
+            updated.updated_at_ms,
+        );
     }
     Ok(json!({ "job": updated }))
 }
@@ -1701,13 +1802,25 @@ pub async fn rpc_jobs_set_enabled(
         publish_job_proposal_settled(state, &updated.id, "approved");
     }
     state.jobs_wake.notify_one();
-    if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target).await {
-        state.core_events.publish_jobs_updated(&agent_id, &updated.id, "source_changed", updated.updated_at_ms);
+    if let Some(agent_id) =
+        crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &updated.target)
+            .await
+    {
+        state.core_events.publish_jobs_updated(
+            &agent_id,
+            &updated.id,
+            "source_changed",
+            updated.updated_at_ms,
+        );
     }
     Ok(json!({ "job": updated }))
 }
 
-pub async fn rpc_jobs_delete(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_delete(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let id = params
         .get("id")
         .and_then(|v| v.as_str())
@@ -1734,14 +1847,23 @@ pub async fn rpc_jobs_delete(state: &AppState, caller: &Caller, params: &Value) 
     }
     state.jobs_wake.notify_one();
     if deleted {
-        if let Some(agent_id) = crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &job.target).await {
-            state.core_events.publish_jobs_updated(&agent_id, id, "source_changed", now_ms());
+        if let Some(agent_id) =
+            crate::daemon::jobs_brief::resolve_target_agent_id(state, &caller.project, &job.target)
+                .await
+        {
+            state
+                .core_events
+                .publish_jobs_updated(&agent_id, id, "source_changed", now_ms());
         }
     }
     Ok(json!({ "deleted": deleted, "id": id }))
 }
 
-pub async fn rpc_jobs_run_now(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_run_now(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let id = params
         .get("id")
         .and_then(|v| v.as_str())
@@ -1765,7 +1887,11 @@ pub async fn rpc_jobs_run_now(state: &AppState, caller: &Caller, params: &Value)
     Ok(json!({ "id": id, "status": status }))
 }
 
-pub async fn rpc_jobs_runs(state: &AppState, caller: &Caller, params: &Value) -> Result<Value, String> {
+pub async fn rpc_jobs_runs(
+    state: &AppState,
+    caller: &Caller,
+    params: &Value,
+) -> Result<Value, String> {
     let id = params
         .get("id")
         .and_then(|v| v.as_str())

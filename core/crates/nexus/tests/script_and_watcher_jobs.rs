@@ -62,10 +62,18 @@ async fn thread_messages(state: &AppState, thread_name: &str) -> Vec<String> {
     let resp = routing::route_request(
         state,
         Some(operator_caller()),
-        rpc(999, "history", json!({ "thread": thread_name, "limit": 100 })),
+        rpc(
+            999,
+            "history",
+            json!({ "thread": thread_name, "limit": 100 }),
+        ),
     )
     .await;
-    assert!(resp.error.is_none(), "history thread failed: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "history thread failed: {:?}",
+        resp.error
+    );
     resp.result
         .as_ref()
         .and_then(|v| v.get("entries").or_else(|| v.get("messages")))
@@ -163,7 +171,11 @@ async fn script_job_delivers_tail_output_on_error_and_respects_on_change_and_cle
         rpc(3, "jobs.runNow", json!({ "id": job_id })),
     )
     .await;
-    assert!(run_res.error.is_none(), "jobs.runNow failed: {:?}", run_res.error);
+    assert!(
+        run_res.error.is_none(),
+        "jobs.runNow failed: {:?}",
+        run_res.error
+    );
 
     let runs_res = routing::route_request(
         &state,
@@ -188,7 +200,11 @@ async fn script_job_delivers_tail_output_on_error_and_respects_on_change_and_cle
     );
 
     let msgs = thread_messages(&state, &thread_id).await;
-    assert_eq!(msgs.len(), 1, "expected one failure message in alerts thread");
+    assert_eq!(
+        msgs.len(),
+        1,
+        "expected one failure message in alerts thread"
+    );
     assert!(
         msgs[0].contains("FINAL_FAILURE_REASON: disk full"),
         "agent message must carry the tail of output, got: {}",
@@ -453,7 +469,10 @@ async fn agent_proposed_script_job_is_disabled_until_operator_enables() {
         rpc(2, "jobs.resume", json!({ "id": job_id })),
     )
     .await;
-    assert!(agent_resume.error.is_some(), "agent must not enable script job");
+    assert!(
+        agent_resume.error.is_some(),
+        "agent must not enable script job"
+    );
 
     let agent_run = routing::route_request(
         &state,
@@ -466,14 +485,13 @@ async fn agent_proposed_script_job_is_disabled_until_operator_enables() {
     let agent_edit = routing::route_request(
         &state,
         Some(helper.clone()),
-        rpc(
-            4,
-            "jobs.update",
-            json!({ "id": job_id, "enabled": true }),
-        ),
+        rpc(4, "jobs.update", json!({ "id": job_id, "enabled": true })),
     )
     .await;
-    assert!(agent_edit.error.is_some(), "agent must not update/enable script job");
+    assert!(
+        agent_edit.error.is_some(),
+        "agent must not update/enable script job"
+    );
 
     // Operator switches it on -> becomes enabled + approved.
     let op_resume = routing::route_request(
@@ -576,7 +594,11 @@ async fn watcher_job_stays_running_pushes_lines_and_json_rate_limits_and_restart
         ),
     )
     .await;
-    assert!(created.error.is_none(), "watcher create failed: {:?}", created.error);
+    assert!(
+        created.error.is_none(),
+        "watcher create failed: {:?}",
+        created.error
+    );
     let job_id = created.result.unwrap()["job"]["id"]
         .as_str()
         .unwrap()
@@ -684,7 +706,11 @@ async fn script_job_misfire_and_subscribed_placeholder_contract() {
         .unwrap()
         .to_string();
 
-    let mut job = ScheduledJobs::new(&store).get(&job_id).await.unwrap().unwrap();
+    let mut job = ScheduledJobs::new(&store)
+        .get(&job_id)
+        .await
+        .unwrap()
+        .unwrap();
     let now = now_ms();
     job.next_run_at_ms = Some(now - 300_000);
     ScheduledJobs::new(&store).update(&job).await.unwrap();
@@ -816,7 +842,11 @@ async fn unapproved_proposals_and_remote_admins_are_rejected_and_split_transport
         run_pending.error.is_some(),
         "jobs.runNow must refuse unapproved pending script proposals"
     );
-    let pending_row = ScheduledJobs::new(&store).get(&job_id).await.unwrap().unwrap();
+    let pending_row = ScheduledJobs::new(&store)
+        .get(&job_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         execute_due_job(&state, &pending_row, now_ms(), true)
             .await
@@ -835,7 +865,8 @@ async fn unapproved_proposals_and_remote_admins_are_rejected_and_split_transport
             ("jobs.runNow", json!({ "id": job_id })),
             ("jobs.delete", json!({ "id": job_id })),
         ] {
-            let resp = routing::route_request(&state, Some(caller.clone()), rpc(4, method, params)).await;
+            let resp =
+                routing::route_request(&state, Some(caller.clone()), rpc(4, method, params)).await;
             assert!(
                 resp.error.is_some(),
                 "{label} must be refused on {method} for script-family jobs"
@@ -900,7 +931,11 @@ async fn unapproved_proposals_and_remote_admins_are_rejected_and_split_transport
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_change_retries_after_delivery_error_and_discloses_approval_schedule_and_actors() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = AppState::wire(store.clone(), &Config::default());
 
@@ -940,7 +975,11 @@ async fn on_change_retries_after_delivery_error_and_discloses_approval_schedule_
     )
     .await;
     assert!(run1.error.is_none());
-    let row_after_fail = ScheduledJobs::new(&store).get(&job_id).await.unwrap().unwrap();
+    let row_after_fail = ScheduledJobs::new(&store)
+        .get(&job_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         row_after_fail.last_output_hash.is_none(),
         "last_output_hash must not advance when delivery fails"
@@ -972,13 +1011,17 @@ async fn on_change_retries_after_delivery_error_and_discloses_approval_schedule_
     .await;
     assert!(run2.error.is_none());
     assert_eq!(thread_messages(&state, missing_thread).await.len(), 1);
-    let row_after_ok = ScheduledJobs::new(&store).get(&job_id).await.unwrap().unwrap();
+    let row_after_ok = ScheduledJobs::new(&store)
+        .get(&job_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(row_after_ok.last_output_hash.is_some());
 
     // Proposal question must disclose schedule and allowedActors before approval.
     let filter = nexus::daemon::core_events::CoreEventFilter {
         events: std::collections::HashSet::from([
-            nexus::daemon::core_events::EVENT_LIVE_QUESTION.to_string(),
+            nexus::daemon::core_events::EVENT_LIVE_QUESTION.to_string()
         ]),
         sessions: None,
         agents: None,
@@ -1030,7 +1073,11 @@ async fn on_change_retries_after_delivery_error_and_discloses_approval_schedule_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_cancel_during_wait_does_not_restart_and_queued_script_rechecks_pause() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(dir.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = Arc::new(AppState::wire(store.clone(), &Config::default()));
     // It MUST NOT start a second time.
@@ -1080,7 +1127,11 @@ async fn watcher_cancel_during_wait_does_not_restart_and_queued_script_rechecks_
         1,
         "watcher must start exactly once when paused during child.wait, got: {lines:?}"
     );
-    let w_row = ScheduledJobs::new(&store).get(&w_id).await.unwrap().unwrap();
+    let w_row = ScheduledJobs::new(&store)
+        .get(&w_id)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(w_row.last_status.as_deref(), Some("stopped"));
 
     // 2. Queued script job rechecks paused state after acquiring the semaphore.
@@ -1153,7 +1204,11 @@ async fn watcher_cancel_during_wait_does_not_restart_and_queued_script_rechecks_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_output_excerpt_reserves_separator_and_keeps_both_tails() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(tmp.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = AppState::wire(store.clone(), &Config::default());
 
@@ -1219,7 +1274,11 @@ async fn script_output_excerpt_reserves_separator_and_keeps_both_tails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_preserves_partial_line_across_burst_flush_select() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(tmp.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = Arc::new(AppState::wire(store.clone(), &Config::default()));
 
@@ -1289,7 +1348,11 @@ async fn watcher_preserves_partial_line_across_burst_flush_select() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_terminates_process_group_before_restart_after_stdout_close_timeout() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(tmp.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = Arc::new(AppState::wire(store.clone(), &Config::default()));
 
@@ -1369,7 +1432,11 @@ async fn watcher_terminates_process_group_before_restart_after_stdout_close_time
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_terminates_children_before_restart_when_leader_exits_normally() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(tmp.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = Arc::new(AppState::wire(store.clone(), &Config::default()));
 
@@ -1446,14 +1513,22 @@ async fn watcher_terminates_children_before_restart_when_leader_exits_normally()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn watcher_terminates_child_inheriting_stdout_and_delivers_final_line_before_restart() {
     let tmp = tempfile::tempdir().unwrap();
-    let store = Arc::new(Store::open(tmp.path().join("nexus.db").to_str().unwrap()).await.unwrap());
+    let store = Arc::new(
+        Store::open(tmp.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
     store.migrate().await.unwrap();
     let state = Arc::new(AppState::wire(store.clone(), &Config::default()));
 
     let made = routing::route_request(
         &state,
         Some(operator_caller()),
-        rpc(1, "thread.new", json!({ "name": "inherited-stdout-alerts" })),
+        rpc(
+            1,
+            "thread.new",
+            json!({ "name": "inherited-stdout-alerts" }),
+        ),
     )
     .await;
     assert!(made.error.is_none(), "thread.new failed: {:?}", made.error);
@@ -1527,7 +1602,10 @@ async fn watcher_terminates_child_inheriting_stdout_and_delivers_final_line_befo
     state.job_exec.reconcile_watchers(&state).await;
 
     assert!(
-        observed.lines().next().is_some_and(|l| l.starts_with("GONE:")),
+        observed
+            .lines()
+            .next()
+            .is_some_and(|l| l.starts_with("GONE:")),
         "expected inherited-stdout child to be gone before second start, got: {observed:?}"
     );
     assert!(

@@ -155,14 +155,12 @@ async fn start_mock_proxy(
                                     }
                                     let mut rx = tx_req.subscribe();
                                     // Emit one buffered line once traffic arrives (test awaits first event).
-                                    let line = tokio::time::timeout(
-                                        Duration::from_secs(5),
-                                        rx.recv(),
-                                    )
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok)
-                                    .unwrap_or_default();
+                                    let line =
+                                        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                                            .await
+                                            .ok()
+                                            .and_then(Result::ok)
+                                            .unwrap_or_default();
                                     return Ok(hyper::Response::builder()
                                         .status(200)
                                         .header("content-type", "application/x-ndjson")
@@ -454,7 +452,11 @@ async fn legacy_and_generic_proxies_run_side_by_side_with_per_agent_choice_and_l
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(legacy_pkg.join("bin/nexus-proxy.mjs"), b"#!/usr/bin/env node\n").unwrap();
+    std::fs::write(
+        legacy_pkg.join("bin/nexus-proxy.mjs"),
+        b"#!/usr/bin/env node\n",
+    )
+    .unwrap();
 
     let generic_pkg = temp_home
         .path()
@@ -526,7 +528,9 @@ async fn legacy_and_generic_proxies_run_side_by_side_with_per_agent_choice_and_l
                 }
                 seen_req.lock().unwrap().push((slot, key));
                 let _ = sock
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
                     .await;
             });
         }
@@ -862,10 +866,9 @@ async fn slot_aware_proxy_enabled_isolates_legacy_and_generic_agents() {
     state
         .plugin_runtime
         .set_proxy_routing_endpoint_for(ProxySlot::Legacy, None);
-    state.plugin_runtime.set_proxy_routing_endpoint_for(
-        ProxySlot::Generic,
-        Some("http://127.0.0.1:49999".into()),
-    );
+    state
+        .plugin_runtime
+        .set_proxy_routing_endpoint_for(ProxySlot::Generic, Some("http://127.0.0.1:49999".into()));
 
     let (leg_slot, leg_enabled) = resolve_agent_proxy_slot_enabled(
         &state.store,
@@ -936,7 +939,8 @@ async fn slot_aware_proxy_enabled_isolates_legacy_and_generic_agents() {
 }
 
 #[tokio::test]
-async fn attached_account_waits_for_recovery_and_fails_closed_without_proxy_while_unattached_starts_direct() {
+async fn attached_account_waits_for_recovery_and_fails_closed_without_proxy_while_unattached_starts_direct(
+) {
     let temp_home = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -1036,7 +1040,11 @@ async fn absent_generic_package_settles_to_off_and_rejects_wrong_slot_package_na
         .unwrap(),
     )
     .unwrap();
-    std::fs::write(bad_generic_pkg.join("bin/nexus-proxy.mjs"), b"#!/usr/bin/env node\n").unwrap();
+    std::fs::write(
+        bad_generic_pkg.join("bin/nexus-proxy.mjs"),
+        b"#!/usr/bin/env node\n",
+    )
+    .unwrap();
 
     assert!(
         discover_proxy_package_dir_for(temp_home.path(), ProxySlot::Generic).is_none(),
@@ -1413,7 +1421,10 @@ async fn proxy_crash_mid_turn_leaves_turn_running_and_retrying_standin_finishes_
         attempts >= 2,
         "stand-in should have retried after mid-turn kill (attempts={attempts})"
     );
-    assert!(response.contains("ENDRIVER"), "unexpected response: {response}");
+    assert!(
+        response.contains("ENDRIVER"),
+        "unexpected response: {response}"
+    );
 
     // Active turn must NOT have been interrupted and NO turn_error chat notice may be emitted.
     assert!(
@@ -1526,7 +1537,10 @@ async fn proxy_stayed_away_and_intentional_switch_off_interrupt_turn_with_chat_n
         let delay = advance_recovery_or_interrupt_on_degraded(&state, ProxySlot::Legacy)
             .await
             .expect("recovery delay expected");
-        assert!(delay <= Duration::from_secs(8), "attempt {attempt} delay {delay:?}");
+        assert!(
+            delay <= Duration::from_secs(8),
+            "attempt {attempt} delay {delay:?}"
+        );
         assert_eq!(
             state.proxy_lifecycle_for(ProxySlot::Legacy).mode(),
             ProxyMode::Recovering
@@ -1617,7 +1631,10 @@ async fn proxy_stayed_away_and_intentional_switch_off_interrupt_turn_with_chat_n
     assert_eq!(global_off_notices.len(), 2);
     for (_, data) in &global_off_notices {
         assert_eq!(data["reason"], "proxy_switched_off");
-        assert!(data["message"].as_str().unwrap_or("").contains("switched off"));
+        assert!(data["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("switched off"));
     }
 }
 
@@ -1676,7 +1693,11 @@ async fn token_rotation_waits_for_active_turn_before_recycling_managed_proxy() {
             .collect()
     };
     let initial_pids = read_pids();
-    assert_eq!(initial_pids.len(), 1, "expected 1 initial proxy pid: {initial_pids:?}");
+    assert_eq!(
+        initial_pids.len(),
+        1,
+        "expected 1 initial proxy pid: {initial_pids:?}"
+    );
     let first_pid = initial_pids[0].0;
 
     // Install and enable a plugin declaring `proxy.routing` + storage so its DB token rotates
@@ -1799,7 +1820,9 @@ async fn token_rotation_waits_for_active_turn_before_recycling_managed_proxy() {
 
 #[test]
 fn oversized_standing_instructions_omitted_from_proxy_control_payload() {
-    use nexus::daemon::proxy_control::{hmac_signing::MAX_BODY_BYTES, insert_standing_instructions};
+    use nexus::daemon::proxy_control::{
+        hmac_signing::MAX_BODY_BYTES, insert_standing_instructions,
+    };
     use nexus_common::save_launch_config_snapshot;
     use nexus_contracts::{LaunchConfig, LaunchStandingInstructions};
 
@@ -1882,7 +1905,10 @@ async fn external_proxy_grant_stays_enabled_when_managed_package_absent() {
 
     // Register an external operator grant for `egregore.proxy` (Legacy slot) with no managed
     // proxy package installed under NEXUS_HOME.
-    let tx = store.begin_identity_write_txn("test_ext_grant").await.unwrap();
+    let tx = store
+        .begin_identity_write_txn("test_ext_grant")
+        .await
+        .unwrap();
     ProxyState::new(&store)
         .register_in_txn(
             &tx,
@@ -1933,7 +1959,9 @@ async fn external_proxy_grant_stays_enabled_when_managed_package_absent() {
         "external grant without managed package should not spawn a managed child"
     );
     assert!(
-        state.proxy_lifecycle_for(ProxySlot::Legacy).is_global_enabled(),
+        state
+            .proxy_lifecycle_for(ProxySlot::Legacy)
+            .is_global_enabled(),
         "external operator egregore.proxy grant must stay globally enabled at boot"
     );
     assert_eq!(
@@ -2446,7 +2474,10 @@ async fn ten_running_agents_resume_after_proxy_kill_with_zero_startup_503() {
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store, &Config::default())
         .with_nexus_home(temp_home.path().to_string_lossy().to_string());
-    let pty = state.pty_supervisor().expect("wire_pty provides PtySupervisor").clone();
+    let pty = state
+        .pty_supervisor()
+        .expect("wire_pty provides PtySupervisor")
+        .clone();
 
     let mut handle = spawn_proxy_supervisor(state.clone())
         .await

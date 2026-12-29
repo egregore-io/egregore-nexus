@@ -97,10 +97,9 @@ impl MuxHarness {
     /// Spawn a new detached `nexus mux-host` process and attach as `ClientRole::Daemon`.
     pub async fn spawn(req: SpawnMuxRequest) -> Result<Self, PtyError> {
         let nexus_home = req.nexus_home.clone();
-        let (manifest, client, hello, snapshot, events) =
-            nexus_mux::spawn_detached_mux_host(req)
-                .await
-                .map_err(pty_error_from_mux)?;
+        let (manifest, client, hello, snapshot, events) = nexus_mux::spawn_detached_mux_host(req)
+            .await
+            .map_err(pty_error_from_mux)?;
         Ok(Self::from_connected(
             nexus_home, manifest, client, hello, snapshot, events,
         ))
@@ -155,10 +154,12 @@ impl MuxHarness {
             nexus_mux::SocketOwnerProbe::NoListener => {}
             nexus_mux::SocketOwnerProbe::ActiveListener
             | nexus_mux::SocketOwnerProbe::Indeterminate(_) => {
-                return Err(pty_error_from_mux(nexus_mux::MuxError::HostAlreadyRunning {
-                    session_id: config.session_id.clone(),
-                    socket_path: config.socket_path.clone(),
-                }));
+                return Err(pty_error_from_mux(
+                    nexus_mux::MuxError::HostAlreadyRunning {
+                        session_id: config.session_id.clone(),
+                        socket_path: config.socket_path.clone(),
+                    },
+                ));
             }
         }
         let nexus_home = config.nexus_home.clone();
@@ -271,9 +272,7 @@ impl MuxHarness {
         snapshot: MuxInitialSnapshot,
         events: mpsc::Receiver<MuxStreamEvent>,
     ) -> Self {
-        Self::from_connected_with_pause(
-            nexus_home, manifest, client, hello, snapshot, events, None,
-        )
+        Self::from_connected_with_pause(nexus_home, manifest, client, hello, snapshot, events, None)
     }
 
     fn from_connected_with_pause(
@@ -528,7 +527,8 @@ async fn run_event_pump(
             if let Some(ref mut pause_rx) = pause_event_pump {
                 let mut pause_closed = false;
                 while *pause_rx.borrow_and_update() {
-                    if inner.detached.load(Ordering::Acquire) || inner.killed.load(Ordering::Acquire)
+                    if inner.detached.load(Ordering::Acquire)
+                        || inner.killed.load(Ordering::Acquire)
                     {
                         retire_handle(&inner);
                         return;
@@ -1037,9 +1037,11 @@ impl TerminalBackend for MuxHarness {
             }
         }
 
-        if send_coalesced_deltas(&state.retained_deltas, |bytes| bytes, |chunk| {
-            tx.try_send(chunk).map_err(|_| ())
-        })
+        if send_coalesced_deltas(
+            &state.retained_deltas,
+            |bytes| bytes,
+            |chunk| tx.try_send(chunk).map_err(|_| ()),
+        )
         .is_err()
         {
             return fail_closed_overflow(&self.inner, &mut state);
@@ -1107,11 +1109,7 @@ impl TerminalBackend for MuxHarness {
             })
             .is_err()
         {
-            return Some(fail_closed_epoch_overflow(
-                &self.inner,
-                &mut state,
-                epoch,
-            ));
+            return Some(fail_closed_epoch_overflow(&self.inner, &mut state, epoch));
         }
 
         if send_coalesced_deltas(
@@ -1124,11 +1122,7 @@ impl TerminalBackend for MuxHarness {
         )
         .is_err()
         {
-            return Some(fail_closed_epoch_overflow(
-                &self.inner,
-                &mut state,
-                epoch,
-            ));
+            return Some(fail_closed_epoch_overflow(&self.inner, &mut state, epoch));
         }
         state.retained_deltas.clear();
         state.retained_bytes = 0;
@@ -1166,8 +1160,7 @@ impl TerminalBackend for MuxHarness {
             return Err("mux host stream resyncing".into());
         }
         let state = self.inner.stream_state.lock().unwrap();
-        if !state.epoch_sinks.is_empty()
-            && !state.epoch_sinks.iter().any(|s| s.epoch.is_coherent())
+        if !state.epoch_sinks.is_empty() && !state.epoch_sinks.iter().any(|s| s.epoch.is_coherent())
         {
             return Err("mux host mirror seed pending".into());
         }
@@ -1241,10 +1234,8 @@ impl TerminalBackend for MuxHarness {
                     if outcome.applied {
                         Ok(())
                     } else {
-                        human_input.advance_to_watermark(
-                            outcome.viewer_input_seq,
-                            outcome.viewer_key_seq,
-                        );
+                        human_input
+                            .advance_to_watermark(outcome.viewer_input_seq, outcome.viewer_key_seq);
                         Err(PtyError::HumanInputInterrupted {
                             expected: expected_mux_viewer_seq,
                             actual: outcome.viewer_input_seq,

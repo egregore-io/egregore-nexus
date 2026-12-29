@@ -96,7 +96,11 @@ impl ModelCatalog {
                 }
             }
         }
-        if let Some(opt) = self.options.iter().find(|opt| opt.model_id == active_model_id) {
+        if let Some(opt) = self
+            .options
+            .iter()
+            .find(|opt| opt.model_id == active_model_id)
+        {
             return Some(opt.model_id.clone());
         }
         if let Some(opt) = self.options.iter().find(|opt| {
@@ -602,7 +606,9 @@ fn parse_models_array(models: &[Value]) -> Option<ModelCatalog> {
 pub(crate) fn is_valid_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
-        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 /// The command submission and its native confirmation each get a distinct,
@@ -663,9 +669,7 @@ impl SlashCommandStep {
             Self::Confirm if confirmation_matches(screen, command, hints) => b"\r",
             Self::CancelConfirmation if confirmation_dialog_present(screen) => b"\x1b",
             Self::CancelPicker
-                if command
-                    .strip_prefix("/model ")
-                    .is_some_and(is_valid_token)
+                if command.strip_prefix("/model ").is_some_and(is_valid_token)
                     && has_model_picker(screen) =>
             {
                 b"\x1b"
@@ -903,7 +907,8 @@ fn has_model_picker(screen: &str) -> bool {
         return false;
     };
     let body = &lines[title + 1..];
-    body.last().is_some_and(|hint| is_model_picker_footer_hint(hint))
+    body.last()
+        .is_some_and(|hint| is_model_picker_footer_hint(hint))
         && body.join(" ").starts_with(
             "Your pick is the default for new sessions. For other models, use --model. ",
         )

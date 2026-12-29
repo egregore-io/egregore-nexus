@@ -29,7 +29,9 @@ use std::time::Duration;
 
 use clap::Args;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::{watch, Mutex};
 
 use nexus_common::now;
@@ -158,7 +160,9 @@ async fn resolve_mcp_identity(args: &McpArgs) -> RegisterRequest {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: String::new(),
             request_id: format!("mcp-identity-{}", uuid::Uuid::new_v4()),
-            caller: Some(crate::local_operator::local_operator_ipc_caller(&args.project)),
+            caller: Some(crate::local_operator::local_operator_ipc_caller(
+                &args.project,
+            )),
             call: DaemonIpcCall::Query {
                 method: "local.mcp.resolveIdentity".into(),
                 params: serde_json::to_value(LegacyMcpIdentityRequest {
@@ -268,13 +272,21 @@ pub fn is_managed_agent_mcp(
     }
     if let (Some(env_key), Some(arg_key)) = (
         env_client_key.map(str::trim).filter(|s| !s.is_empty()),
-        args.client_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        args.client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
     ) {
         if env_key == arg_key {
             return true;
         }
     }
-    if let Some(agent) = args.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(agent) = args
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if !agent.eq_ignore_ascii_case("other") {
             return true;
         }
@@ -335,7 +347,8 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
         env_runtime_credential.as_deref(),
         env_client_key.as_deref(),
     );
-    let auto_register_identity = (!args.no_auto_register && !managed_agent).then(|| identity.clone());
+    let auto_register_identity =
+        (!args.no_auto_register && !managed_agent).then(|| identity.clone());
     let store_client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(client) => Some(client),
         Err(err) => {
@@ -1024,7 +1037,10 @@ mod tests {
         };
         let notif = channel::channel_notification_for_message(&dm);
         assert_eq!(notif["jsonrpc"], json!("2.0"));
-        assert!(notif.get("id").is_none(), "notification must not have an id");
+        assert!(
+            notif.get("id").is_none(),
+            "notification must not have an id"
+        );
         assert_eq!(notif["method"], json!("notifications/claude/channel"));
         assert_eq!(notif["params"]["content"], json!("hello from dm"));
         let meta = notif["params"]["meta"].as_object().unwrap();
@@ -1053,9 +1069,11 @@ mod tests {
         let meta2 = notif2["params"]["meta"].as_object().unwrap();
         for (k, v) in meta2 {
             assert!(
-                k.chars()
-                    .enumerate()
-                    .all(|(i, c)| if i == 0 { c.is_ascii_alphabetic() || c == '_' } else { c.is_ascii_alphanumeric() || c == '_' }),
+                k.chars().enumerate().all(|(i, c)| if i == 0 {
+                    c.is_ascii_alphabetic() || c == '_'
+                } else {
+                    c.is_ascii_alphanumeric() || c == '_'
+                }),
                 "meta key '{k}' must match [a-zA-Z_][a-zA-Z0-9_]*"
             );
             assert!(v.is_string(), "meta value for '{k}' must be a string");

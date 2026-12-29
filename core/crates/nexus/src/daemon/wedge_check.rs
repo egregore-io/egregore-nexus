@@ -134,7 +134,11 @@ mod tests {
 
     #[test]
     fn background_or_subagent_or_progress_keeps_active() {
-        for (prog, bg, sub) in [(true, false, false), (false, true, false), (false, false, true)] {
+        for (prog, bg, sub) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
             let ev = WedgeEvidence {
                 no_activity_secs: 900,
                 threshold_secs: 300,
@@ -160,7 +164,9 @@ mod tests {
             subagent_running: false,
         };
         match evaluate_wedge_check(dead_proc) {
-            WedgeCheckOutcome::ConfirmedWedged { summary, evidence, .. } => {
+            WedgeCheckOutcome::ConfirmedWedged {
+                summary, evidence, ..
+            } => {
                 assert!(summary.contains("process not alive"));
                 assert!(summary.contains("no activity for 10 min"));
                 assert!(!evidence.process_alive);
@@ -178,7 +184,9 @@ mod tests {
             subagent_running: false,
         };
         match evaluate_wedge_check(dead_input) {
-            WedgeCheckOutcome::ConfirmedWedged { summary, evidence, .. } => {
+            WedgeCheckOutcome::ConfirmedWedged {
+                summary, evidence, ..
+            } => {
                 assert!(summary.contains("harness not accepting input"));
                 assert!(summary.contains("no activity for 7 min"));
                 assert_eq!(evidence.accepting_input, Some(false));

@@ -1227,8 +1227,7 @@ for raw in sys.stdin:
 }
 
 #[tokio::test]
-async fn existing_prompt_observed_stays_completion_bound_and_respects_projection_tail_ordering()
-{
+async fn existing_prompt_observed_stays_completion_bound_and_respects_projection_tail_ordering() {
     let tmp = TempDir::new("r2-prompt-observed");
     let log = tmp.path().join("frames.jsonl");
     let gate = tmp.path().join("gate");
@@ -2138,12 +2137,21 @@ async fn acp_cancel_waits_for_prompt_settlement_before_returning() {
     let log = tmp.path().join("frames.jsonl");
     let gate_prefix = tmp.path().join("gate");
     let adapter = DirectEngineAdapter::new(
-        py_acp_command(tmp.path(), "delayed_cancel_settle", &log, Some(&gate_prefix)),
+        py_acp_command(
+            tmp.path(),
+            "delayed_cancel_settle",
+            &log,
+            Some(&gate_prefix),
+        ),
         AcpEngine::new(),
     );
     adapter.open_session().await.unwrap();
     let sink = Arc::new(RecordingSink::default());
-    let agent = Agent::new(AdapterRegistry::default(), Arc::new(StubIdentity), sink.clone());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
     let sid = SessionId("s_t1168_cancel_settle".into());
     agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
 
@@ -2159,12 +2167,18 @@ async fn acp_cancel_waits_for_prompt_settlement_before_returning() {
     else {
         panic!("expected Submitted");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     let entered = PathBuf::from(format!("{}.prompt1.entered", gate_prefix.display()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while !entered.exists() {
-        assert!(tokio::time::Instant::now() < deadline, "prompt1 never entered");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "prompt1 never entered"
+        );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
@@ -2190,7 +2204,11 @@ async fn acp_streaming_coalesces_burst_text_deltas() {
     );
     adapter.open_session().await.unwrap();
     let sink = Arc::new(RecordingSink::default());
-    let agent = Agent::new(AdapterRegistry::default(), Arc::new(StubIdentity), sink.clone());
+    let agent = Agent::new(
+        AdapterRegistry::default(),
+        Arc::new(StubIdentity),
+        sink.clone(),
+    );
     let sid = SessionId("s_t1168_burst".into());
     agent.bind_session(sid.clone(), "a", "p", adapter.clone(), false);
 
@@ -2206,9 +2224,14 @@ async fn acp_streaming_coalesces_burst_text_deltas() {
     else {
         panic!("expected Submitted");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
     agent.wait_for_turn_completion(&sid).await.unwrap();
-    agent.flush_pending_projections(Duration::from_secs(2)).await;
+    agent
+        .flush_pending_projections(Duration::from_secs(2))
+        .await;
 
     let events = sink.snapshot();
     let text_chunks: Vec<&str> = events
@@ -2224,7 +2247,10 @@ async fn acp_streaming_coalesces_burst_text_deltas() {
         .collect();
     let combined: String = text_chunks.iter().copied().collect();
     let expected: String = (0..20).map(|i| format!("w{i} ")).collect();
-    assert_eq!(combined, expected, "all 20 burst words must arrive intact in order");
+    assert_eq!(
+        combined, expected,
+        "all 20 burst words must arrive intact in order"
+    );
     assert!(
         text_chunks.len() < 10,
         "20 rapid burst text deltas must coalesce into fewer emitted frames, got {} frames: {text_chunks:?}",
@@ -2333,7 +2359,10 @@ for raw in sys.stdin:
             ("TEST_FRAME_LOG".into(), log.display().to_string()),
             ("TEST_REQ1_SEEN".into(), req1_seen.display().to_string()),
             ("TEST_REQ1_DONE".into(), req1_done.display().to_string()),
-            ("TEST_REQ2_RELEASE".into(), req2_release.display().to_string()),
+            (
+                "TEST_REQ2_RELEASE".into(),
+                req2_release.display().to_string(),
+            ),
         ],
     };
     let adapter = DirectEngineAdapter::new(cmd, AcpEngine::new());
@@ -2360,7 +2389,10 @@ for raw in sys.stdin:
     else {
         panic!("expected Submitted");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     // Wait until req1 is active inside the bridge.
     let wait_seen = tokio::time::timeout(Duration::from_secs(3), async {
@@ -2409,7 +2441,9 @@ for raw in sys.stdin:
     // Release req2 -> turn completes cleanly and all steered text arrived BEFORE TurnEnd.
     std::fs::write(&req2_release, "go").unwrap();
     agent.wait_for_turn_completion(&sid).await.unwrap();
-    agent.flush_pending_projections(Duration::from_secs(2)).await;
+    agent
+        .flush_pending_projections(Duration::from_secs(2))
+        .await;
 
     let events = sink.snapshot();
     let turn_end_idx = events
@@ -2657,14 +2691,21 @@ for raw in sys.stdin:
             &sid,
             "no we should have fixed the nexus bus for mcp".into(),
             sink.clone(),
-            user_input_event(&sid, "no we should have fixed the nexus bus for mcp", "cm_1"),
+            user_input_event(
+                &sid,
+                "no we should have fixed the nexus bus for mcp",
+                "cm_1",
+            ),
             TestFence::new(),
         )
         .await
     else {
         panic!("expected Submitted");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     // Wait until chunk 1 has been emitted by the fake agy bridge.
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -2689,7 +2730,9 @@ for raw in sys.stdin:
     assert!(steer_res.accepted);
 
     agent.wait_for_turn_completion(&sid).await.unwrap();
-    agent.flush_pending_projections(Duration::from_secs(2)).await;
+    agent
+        .flush_pending_projections(Duration::from_secs(2))
+        .await;
 
     let events = sink.snapshot();
     let mut pre_idx = None;
@@ -2705,7 +2748,10 @@ for raw in sys.stdin:
                 ..
             } => {
                 let text = data.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                let item_id = data.get("itemId").and_then(|v| v.as_str()).map(String::from);
+                let item_id = data
+                    .get("itemId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
                 if text.contains("Right — nexus-bus MCP itself") {
                     pre_idx = Some(idx);
                     pre_item_id = item_id.clone();
@@ -2777,7 +2823,10 @@ async fn submit_prompt_for_acceptance_marks_turn_native_open_immediately_before_
     else {
         panic!("expected Submitted");
     };
-    assert_eq!(receipt.wait().await, PromptTransportReceipt::AcceptedWritten);
+    assert_eq!(
+        receipt.wait().await,
+        PromptTransportReceipt::AcceptedWritten
+    );
 
     // BEFORE the fake ACP agent emits a single token (gate is still closed), observe_turn()
     // MUST already be TurnState::NativeOpen!

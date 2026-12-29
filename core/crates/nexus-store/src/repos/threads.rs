@@ -173,7 +173,10 @@ impl<'a> Threads<'a> {
 
         let dup_exists = {
             let mut rows = match tx
-                .query("SELECT 1 FROM threads WHERE name = ?1 LIMIT 1", params![name])
+                .query(
+                    "SELECT 1 FROM threads WHERE name = ?1 LIMIT 1",
+                    params![name],
+                )
                 .await
             {
                 Ok(rows) => rows,

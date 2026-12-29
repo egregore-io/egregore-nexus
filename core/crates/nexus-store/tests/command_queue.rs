@@ -88,13 +88,23 @@ async fn original_submission_lookup_is_owned_exact_and_not_viewport_limited() {
     let mut other = requester.clone();
     other.session_id = Some("other-human".into());
     assert!(queue
-        .snapshot_for_submission(&AgentId("a_osprey".into()), "s_osprey", "cm_cmd_104", &other)
+        .snapshot_for_submission(
+            &AgentId("a_osprey".into()),
+            "s_osprey",
+            "cm_cmd_104",
+            &other
+        )
         .await
         .unwrap()
         .commands
         .is_empty());
     assert!(queue
-        .snapshot_for_submission(&AgentId("a_osprey".into()), "s_osprey", "absent", &requester)
+        .snapshot_for_submission(
+            &AgentId("a_osprey".into()),
+            "s_osprey",
+            "absent",
+            &requester
+        )
         .await
         .unwrap()
         .commands
@@ -115,7 +125,12 @@ async fn original_submission_lookup_is_owned_exact_and_not_viewport_limited() {
         "x".repeat(257),
     ] {
         assert!(queue
-            .snapshot_for_submission(&AgentId("a_osprey".into()), "s_osprey", &invalid, &requester)
+            .snapshot_for_submission(
+                &AgentId("a_osprey".into()),
+                "s_osprey",
+                &invalid,
+                &requester
+            )
             .await
             .is_err());
     }
@@ -997,25 +1012,48 @@ async fn same_id_restart_adoption_and_respawn_fence_native_queued_with_started_a
         .unwrap();
 
     // Legacy unowned receipt without bootEpoch/bindingEpoch never surfaces nativeQueued.
-    intents.insert_pending(prompt("cmd_legacy_nq", 110)).await.unwrap();
+    intents
+        .insert_pending(prompt("cmd_legacy_nq", 110))
+        .await
+        .unwrap();
     let legacy_claim = intents.claim_next(115, 5_000).await.unwrap().unwrap();
-    assert!(intents.mark_prompt_started_for_claim(&legacy_claim, 116).await.unwrap());
+    assert!(intents
+        .mark_prompt_started_for_claim(&legacy_claim, 116)
+        .await
+        .unwrap());
     let legacy_json = r#"{"delivered":false,"accepted":true,"receipt":"native_queued","sessionId":"s_osprey","clientMessageId":"cm_cmd_legacy_nq"}"#;
     assert!(intents
-        .settle_prompt_claim(&legacy_claim, PromptCommandOutcome::Completed(legacy_json), 120)
+        .settle_prompt_claim(
+            &legacy_claim,
+            PromptCommandOutcome::Completed(legacy_json),
+            120
+        )
         .await
         .unwrap());
 
     // Current-owner acknowledgement in boot_1 at completed_at = 200 (runtime started_at = 100).
-    let binding_1 = daemon_state.runtime_binding_epoch("s_osprey").await.unwrap();
-    intents.insert_pending(prompt("cmd_boot1_nq", 150)).await.unwrap();
+    let binding_1 = daemon_state
+        .runtime_binding_epoch("s_osprey")
+        .await
+        .unwrap();
+    intents
+        .insert_pending(prompt("cmd_boot1_nq", 150))
+        .await
+        .unwrap();
     let boot1_claim = intents.claim_next(160, 5_000).await.unwrap().unwrap();
-    assert!(intents.mark_prompt_started_for_claim(&boot1_claim, 170).await.unwrap());
+    assert!(intents
+        .mark_prompt_started_for_claim(&boot1_claim, 170)
+        .await
+        .unwrap());
     let boot1_json = format!(
         r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_1","bindingEpoch":"{binding_1}","sessionId":"s_osprey","clientMessageId":"cm_cmd_boot1_nq"}}"#
     );
     assert!(intents
-        .settle_prompt_claim(&boot1_claim, PromptCommandOutcome::Completed(&boot1_json), 200)
+        .settle_prompt_claim(
+            &boot1_claim,
+            PromptCommandOutcome::Completed(&boot1_json),
+            200
+        )
         .await
         .unwrap());
 
@@ -1059,19 +1097,37 @@ async fn same_id_restart_adoption_and_respawn_fence_native_queued_with_started_a
     daemon_state.set_boot_epoch("boot_2", 500).await.unwrap();
     runtimes.mark_live("s_osprey").await.unwrap();
     assert_eq!(
-        runtimes.find_by_runtime_id("s_osprey").await.unwrap().unwrap().started_at,
+        runtimes
+            .find_by_runtime_id("s_osprey")
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at,
         100
     );
 
-    let binding_2 = daemon_state.runtime_binding_epoch("s_osprey").await.unwrap();
-    intents.insert_pending(prompt("cmd_boot2_nq", 550)).await.unwrap();
+    let binding_2 = daemon_state
+        .runtime_binding_epoch("s_osprey")
+        .await
+        .unwrap();
+    intents
+        .insert_pending(prompt("cmd_boot2_nq", 550))
+        .await
+        .unwrap();
     let boot2_claim = intents.claim_next(560, 5_000).await.unwrap().unwrap();
-    assert!(intents.mark_prompt_started_for_claim(&boot2_claim, 570).await.unwrap());
+    assert!(intents
+        .mark_prompt_started_for_claim(&boot2_claim, 570)
+        .await
+        .unwrap());
     let boot2_json = format!(
         r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_2","bindingEpoch":"{binding_2}","sessionId":"s_osprey","clientMessageId":"cm_cmd_boot2_nq"}}"#
     );
     assert!(intents
-        .settle_prompt_claim(&boot2_claim, PromptCommandOutcome::Completed(&boot2_json), 600)
+        .settle_prompt_claim(
+            &boot2_claim,
+            PromptCommandOutcome::Completed(&boot2_json),
+            600
+        )
         .await
         .unwrap());
 
@@ -1153,20 +1209,38 @@ async fn same_id_restart_adoption_and_respawn_fence_native_queued_with_started_a
         nexus_store::repos::agent_runtimes::SelectedRuntimeActivation::Applied(_)
     ));
     assert_eq!(
-        runtimes.find_by_runtime_id("s_osprey").await.unwrap().unwrap().started_at,
+        runtimes
+            .find_by_runtime_id("s_osprey")
+            .await
+            .unwrap()
+            .unwrap()
+            .started_at,
         100
     );
 
-    let binding_3 = daemon_state.runtime_binding_epoch("s_osprey").await.unwrap();
+    let binding_3 = daemon_state
+        .runtime_binding_epoch("s_osprey")
+        .await
+        .unwrap();
     assert_ne!(binding_3, binding_2);
-    intents.insert_pending(prompt("cmd_respawn_nq", 700)).await.unwrap();
+    intents
+        .insert_pending(prompt("cmd_respawn_nq", 700))
+        .await
+        .unwrap();
     let respawn_claim = intents.claim_next(710, 5_000).await.unwrap().unwrap();
-    assert!(intents.mark_prompt_started_for_claim(&respawn_claim, 720).await.unwrap());
+    assert!(intents
+        .mark_prompt_started_for_claim(&respawn_claim, 720)
+        .await
+        .unwrap());
     let respawn_json = format!(
         r#"{{"delivered":false,"accepted":true,"receipt":"native_queued","bootEpoch":"boot_2","bindingEpoch":"{binding_3}","sessionId":"s_osprey","clientMessageId":"cm_cmd_respawn_nq"}}"#
     );
     assert!(intents
-        .settle_prompt_claim(&respawn_claim, PromptCommandOutcome::Completed(&respawn_json), 730)
+        .settle_prompt_claim(
+            &respawn_claim,
+            PromptCommandOutcome::Completed(&respawn_json),
+            730
+        )
         .await
         .unwrap());
 
@@ -1326,8 +1400,8 @@ async fn queue_entries_uses_index_without_scanning_history_and_preserves_order()
             plan.push(row.get::<String>(3).unwrap());
         }
         assert!(
-            plan.iter()
-                .any(|d| d.contains("SEARCH command_intents USING INDEX idx_command_intents_kind_created")),
+            plan.iter().any(|d| d
+                .contains("SEARCH command_intents USING INDEX idx_command_intents_kind_created")),
             "expected idx_command_intents_kind_created in plan {plan:?}"
         );
         assert!(
@@ -1418,7 +1492,8 @@ async fn active_index_and_bounded_subscribe_reaping() {
         plan.push(row.get::<String>(3).unwrap());
     }
     assert!(
-        plan.iter().any(|d| d.contains("idx_command_intents_kind_active")),
+        plan.iter()
+            .any(|d| d.contains("idx_command_intents_kind_active")),
         "expected idx_command_intents_kind_active in plan {plan:?}"
     );
 

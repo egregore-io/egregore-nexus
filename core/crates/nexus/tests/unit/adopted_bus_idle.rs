@@ -317,14 +317,7 @@ fn adopted_claude_compaction_and_model_switch_hooks_preserve_idle_proof() {
         ),
         (
             "earlier unmatched Start before compaction",
-            [
-                CLAUDE_START,
-                pre_compact,
-                session_compact,
-                &start2,
-                &stop2,
-            ]
-            .concat(),
+            [CLAUDE_START, pre_compact, session_compact, &start2, &stop2].concat(),
         ),
     ] {
         fs::write(&path, history).unwrap();

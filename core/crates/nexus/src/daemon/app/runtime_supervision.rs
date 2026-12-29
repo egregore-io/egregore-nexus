@@ -438,12 +438,18 @@ impl AppState {
                     let _ = self
                         .record_operator_stop_under_lease(Some(&lease), rid, Some(aid))
                         .await;
-                    let _ = self.ds().clear_termination_mark(rid, Some(aid), now()).await;
+                    let _ = self
+                        .ds()
+                        .clear_termination_mark(rid, Some(aid), now())
+                        .await;
                     return Ok(());
                 }
                 nexus_store::repos::daemon_state::ExitClassification::PlannedReplacement
                 | nexus_store::repos::daemon_state::ExitClassification::DaemonOrHostShutdown => {
-                    let _ = self.ds().clear_termination_mark(rid, Some(aid), now()).await;
+                    let _ = self
+                        .ds()
+                        .clear_termination_mark(rid, Some(aid), now())
+                        .await;
                     return Ok(());
                 }
                 nexus_store::repos::daemon_state::ExitClassification::Crash => {

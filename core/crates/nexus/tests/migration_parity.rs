@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use nexus::daemon::workspace_cwd::{
     adopt_claude_legacy_transcript_safely, claude_project_slug, migrate_legacy_workspace_cwds,
-    ClaudeTranscriptAdoptionOutcome, WorkspaceCwdMigrationAction, WORKSPACE_CWD_MIGRATION_STATE_KEY,
+    ClaudeTranscriptAdoptionOutcome, WorkspaceCwdMigrationAction,
+    WORKSPACE_CWD_MIGRATION_STATE_KEY,
 };
 use nexus_store::Store;
 
@@ -19,8 +20,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn boot_migration_promotes_agy_preserves_claude_scrubs_internal_and_is_idempotent()
-{
+async fn boot_migration_promotes_agy_preserves_claude_scrubs_internal_and_is_idempotent() {
     let root = temp_dir("migration");
     let home = root.join("home");
     let nexus_home = home.join(".nexus");
@@ -76,10 +76,34 @@ async fn boot_migration_promotes_agy_preserves_claude_scrubs_internal_and_is_ide
 
     // Seed 4 agents + runtimes + sessions.
     for (aid, sid, harness, cwd, harness_sid) in [
-        ("a_agy", "s_agy_1", "agy", legacy_agy_cwd.as_str(), Some("conv-agy-1")),
-        ("a_codex", "s_codex_1", "codex", legacy_codex_cwd.as_str(), Some("thr-codex-1")),
-        ("a_claude", "s_claude_1", "claude", legacy_claude_cwd.as_str(), Some(claude_resume_id)),
-        ("a_real", "s_real_1", "codex", untouched_cwd.as_str(), Some("thr-real-1")),
+        (
+            "a_agy",
+            "s_agy_1",
+            "agy",
+            legacy_agy_cwd.as_str(),
+            Some("conv-agy-1"),
+        ),
+        (
+            "a_codex",
+            "s_codex_1",
+            "codex",
+            legacy_codex_cwd.as_str(),
+            Some("thr-codex-1"),
+        ),
+        (
+            "a_claude",
+            "s_claude_1",
+            "claude",
+            legacy_claude_cwd.as_str(),
+            Some(claude_resume_id),
+        ),
+        (
+            "a_real",
+            "s_real_1",
+            "codex",
+            untouched_cwd.as_str(),
+            Some("thr-real-1"),
+        ),
     ] {
         store
             .identity_conn()
@@ -136,16 +160,25 @@ async fn boot_migration_promotes_agy_preserves_claude_scrubs_internal_and_is_ide
         .unwrap();
     let mut cwds = std::collections::HashMap::<String, Option<String>>::new();
     while let Some(r) = rows.next().await.unwrap() {
-        cwds.insert(r.get::<String>(0).unwrap(), r.get::<Option<String>>(1).ok().flatten());
+        cwds.insert(
+            r.get::<String>(0).unwrap(),
+            r.get::<Option<String>>(1).ok().flatten(),
+        );
     }
-    assert_eq!(cwds.get("s_agy_1").cloned().flatten(), Some(promoted_ws.clone()));
+    assert_eq!(
+        cwds.get("s_agy_1").cloned().flatten(),
+        Some(promoted_ws.clone())
+    );
     assert_eq!(cwds.get("s_codex_1").cloned().flatten(), None);
     assert_eq!(
         cwds.get("s_claude_1").cloned().flatten(),
         Some(legacy_claude_cwd.clone()),
         "legacy Claude runtime with active transcript must keep cwd so --resume stays intact"
     );
-    assert_eq!(cwds.get("s_real_1").cloned().flatten(), Some(untouched_cwd.clone()));
+    assert_eq!(
+        cwds.get("s_real_1").cloned().flatten(),
+        Some(untouched_cwd.clone())
+    );
 
     // Verify harness_session_id (resume keys) are 100% preserved across all 4 sessions.
     let mut s_rows = store
@@ -191,17 +224,12 @@ async fn boot_migration_promotes_agy_preserves_claude_scrubs_internal_and_is_ide
     assert!(report
         .entries
         .iter()
-        .any(|e| e.runtime_id == "s_agy_1" && e.action == WorkspaceCwdMigrationAction::PromotedAgyAddDir));
-    assert!(report
-        .entries
-        .iter()
-        .any(|e| e.runtime_id == "s_codex_1"
-            && e.action == WorkspaceCwdMigrationAction::ScrubbedInternalFallback));
-    assert!(report
-        .entries
-        .iter()
-        .any(|e| e.runtime_id == "s_claude_1"
-            && e.action == WorkspaceCwdMigrationAction::DeferredClaudeTranscriptPreserved));
+        .any(|e| e.runtime_id == "s_agy_1"
+            && e.action == WorkspaceCwdMigrationAction::PromotedAgyAddDir));
+    assert!(report.entries.iter().any(|e| e.runtime_id == "s_codex_1"
+        && e.action == WorkspaceCwdMigrationAction::ScrubbedInternalFallback));
+    assert!(report.entries.iter().any(|e| e.runtime_id == "s_claude_1"
+        && e.action == WorkspaceCwdMigrationAction::DeferredClaudeTranscriptPreserved));
 
     drop(store);
     let _ = std::fs::remove_dir_all(&root);

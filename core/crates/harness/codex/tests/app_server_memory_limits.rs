@@ -60,9 +60,12 @@ fn app_server_spawn_command_normalizes_iec_decimal_and_infinity_and_fails_closed
     assert!(default_args.contains(&"--user".to_string()));
     assert!(default_args.contains(&"--scope".to_string()));
     assert!(default_args.contains(&"--property=Before=nexus-daemon.service".to_string()));
-    assert!(!default_args
-        .iter()
-        .any(|a| a.starts_with("--property=MemoryHigh=") || a.starts_with("--property=MemoryMax=")));
+    assert!(
+        !default_args
+            .iter()
+            .any(|a| a.starts_with("--property=MemoryHigh=")
+                || a.starts_with("--property=MemoryMax="))
+    );
 
     let inf = ScopeMemoryLimits {
         memory_high: Some("1.5G".to_string()),
@@ -108,16 +111,26 @@ fn app_server_spawn_command_normalizes_iec_decimal_and_infinity_and_fails_closed
         memory_max: None,
         tasks_max: None,
     };
-    assert!(build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid, false).is_err());
-    assert!(build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid, true).is_err());
+    assert!(
+        build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid, false).is_err()
+    );
+    assert!(
+        build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid, true).is_err()
+    );
 
     let invalid_tasks = ScopeMemoryLimits {
         memory_high: Some("2G".to_string()),
         memory_max: Some("3G".to_string()),
         tasks_max: Some(0),
     };
-    assert!(build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid_tasks, false).is_err());
-    assert!(build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid_tasks, true).is_err());
+    assert!(
+        build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid_tasks, false)
+            .is_err()
+    );
+    assert!(
+        build_app_server_spawn_command(&opts, "unix:///tmp/codex.sock", &invalid_tasks, true)
+            .is_err()
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -208,7 +221,11 @@ async fn start_with_memory_limits_wraps_actual_codex_app_server_and_preserves_ad
     // Verify normalized decimal-byte properties were emitted to systemd-run.
     let recorded = std::fs::read_to_string(&log_path).expect("systemd-run invocation recorded");
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 1, "expected exactly 1 scoped launch, got {lines:?}");
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly 1 scoped launch, got {lines:?}"
+    );
     assert!(lines[0].contains("--property=Before=nexus-daemon.service"));
     assert!(lines[0].contains("--property=MemoryHigh=1572864000"));
     assert!(lines[0].contains("--property=MemoryMax=3221225472"));

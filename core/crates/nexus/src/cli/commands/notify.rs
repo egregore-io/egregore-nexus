@@ -111,17 +111,21 @@ pub async fn notify(client: &StoreClient, args: NotifyArgs, json: bool) -> ExitC
         Ok(request) => request,
         Err(error) => return finish_with::<Ack>(Err(error), json, |_| String::new()),
     };
-    finish_with(client.notification_send(&request).await, json, |outcome| match outcome {
-        crate::cli::store_client::NotificationSendOutcome::Delivered(ack) => {
-            ack.message_id.0.clone()
-        }
-        crate::cli::store_client::NotificationSendOutcome::Muted {
-            status,
-            source,
-            agent_id,
-            ..
-        } => format!("{status} (source={source}, agent={agent_id})"),
-    })
+    finish_with(
+        client.notification_send(&request).await,
+        json,
+        |outcome| match outcome {
+            crate::cli::store_client::NotificationSendOutcome::Delivered(ack) => {
+                ack.message_id.0.clone()
+            }
+            crate::cli::store_client::NotificationSendOutcome::Muted {
+                status,
+                source,
+                agent_id,
+                ..
+            } => format!("{status} (source={source}, agent={agent_id})"),
+        },
+    )
 }
 
 fn require_target_value(kind: &str, value: &str) -> Result<(), ContractError> {

@@ -818,9 +818,12 @@ async fn read_sqlite_thread_model_provider(
     else {
         return Ok(None);
     };
-    let val: Option<String> = row
-        .get(0)
-        .map_err(|e| format!("decode threads.model_provider in {}: {e}", db_path.display()))?;
+    let val: Option<String> = row.get(0).map_err(|e| {
+        format!(
+            "decode threads.model_provider in {}: {e}",
+            db_path.display()
+        )
+    })?;
     Ok(val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
@@ -878,7 +881,12 @@ fn rewrite_rollout_session_meta_provider_atomic(
     let payload = parsed
         .get_mut("payload")
         .and_then(|v| v.as_object_mut())
-        .ok_or_else(|| format!("rollout {} session_meta missing payload object", rollout_path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "rollout {} session_meta missing payload object",
+                rollout_path.display()
+            )
+        })?;
     payload.insert(
         "model_provider".to_string(),
         serde_json::Value::String(new_provider.to_string()),
@@ -908,8 +916,7 @@ fn rewrite_rollout_session_meta_provider_atomic(
             .map_err(|e| format!("create temp rollout {}: {e}", tmp_path.display()))?;
         out.write_all(updated_line.as_bytes())
             .map_err(|e| format!("write updated session_meta: {e}"))?;
-        io::copy(&mut reader, &mut out)
-            .map_err(|e| format!("stream copy rollout tail: {e}"))?;
+        io::copy(&mut reader, &mut out).map_err(|e| format!("stream copy rollout tail: {e}"))?;
         out.sync_all()
             .map_err(|e| format!("sync temp rollout {}: {e}", tmp_path.display()))?;
         Ok(())

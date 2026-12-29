@@ -45,7 +45,8 @@ impl EventSink for CaptureSink {
 }
 
 #[tokio::test]
-async fn claude_forwarder_propagates_turn_origin_is_meta_and_wakeup_source_from_hook_and_transcript() {
+async fn claude_forwarder_propagates_turn_origin_is_meta_and_wakeup_source_from_hook_and_transcript(
+) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
@@ -166,7 +167,9 @@ async fn claude_forwarder_propagates_turn_origin_is_meta_and_wakeup_source_from_
 
     let sched = user_inputs
         .iter()
-        .find(|d| d.get("text").and_then(Value::as_str) == Some("Check the build queue and report back"))
+        .find(|d| {
+            d.get("text").and_then(Value::as_str) == Some("Check the build queue and report back")
+        })
         .expect("scheduled reminder UserInput must be emitted");
     assert_eq!(
         sched.get("turnOrigin").and_then(Value::as_str),
@@ -188,9 +191,18 @@ async fn claude_forwarder_propagates_turn_origin_is_meta_and_wakeup_source_from_
         .iter()
         .find(|d| d.get("text").and_then(Value::as_str) == Some("What is the status?"))
         .expect("human prompt UserInput must be emitted");
-    assert!(human.get("turnOrigin").is_none(), "human prompt must not fabricate turnOrigin: {human}");
-    assert!(human.get("isMeta").is_none(), "human prompt must not fabricate isMeta: {human}");
-    assert!(human.get("wakeupSource").is_none(), "human prompt must not fabricate wakeupSource: {human}");
+    assert!(
+        human.get("turnOrigin").is_none(),
+        "human prompt must not fabricate turnOrigin: {human}"
+    );
+    assert!(
+        human.get("isMeta").is_none(),
+        "human prompt must not fabricate isMeta: {human}"
+    );
+    assert!(
+        human.get("wakeupSource").is_none(),
+        "human prompt must not fabricate wakeupSource: {human}"
+    );
 }
 
 #[tokio::test]
@@ -321,8 +333,14 @@ async fn typed_repeat_of_wakeup_with_different_prompt_id_never_inherits_origin_m
 
     let sched = find_by_pid("prompt-sched-repeat");
     assert_eq!(sched.get("isMeta").and_then(Value::as_bool), Some(true));
-    assert_eq!(sched.get("turnOrigin").and_then(Value::as_str), Some("by_itself"));
-    assert_eq!(sched.get("wakeupSource").and_then(Value::as_str), Some("scheduled"));
+    assert_eq!(
+        sched.get("turnOrigin").and_then(Value::as_str),
+        Some("by_itself")
+    );
+    assert_eq!(
+        sched.get("wakeupSource").and_then(Value::as_str),
+        Some("scheduled")
+    );
 
     let human = find_by_pid("prompt-human-repeat");
     assert!(
@@ -462,7 +480,11 @@ async fn materializer_and_session_history_preserve_row_origin_marks() {
         .await
         .unwrap();
     let end_id = streams
-        .append(&sid, "turn_end", &json!({ "outcome": "completed" }).to_string())
+        .append(
+            &sid,
+            "turn_end",
+            &json!({ "outcome": "completed" }).to_string(),
+        )
         .await
         .unwrap();
 
@@ -480,7 +502,10 @@ async fn materializer_and_session_history_preserve_row_origin_marks() {
         .messages_for_session(&sid, 10)
         .await
         .unwrap();
-    let user_row = rows.iter().find(|r| r.role == "user").expect("materialized user row");
+    let user_row = rows
+        .iter()
+        .find(|r| r.role == "user")
+        .expect("materialized user row");
     let parsed: Value = serde_json::from_str(&user_row.content_json).unwrap();
     let block = &parsed["blocks"][0];
     assert_eq!(block["turnOrigin"], json!("by_itself"));

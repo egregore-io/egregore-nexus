@@ -175,7 +175,10 @@ async fn rollback_purges_exact_new_reservation_on_provider_limit_and_signin_refu
                 &rate_limit_err,
             )
             .await;
-        assert!(rolled_back, "{harness} new reservation must roll back on RateLimit");
+        assert!(
+            rolled_back,
+            "{harness} new reservation must roll back on RateLimit"
+        );
         assert!(
             Agents::new(&store)
                 .find_by_id(&identity.agent_id)

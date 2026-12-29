@@ -17,7 +17,12 @@ use nexus_harness_claude::native::forwarder::ClaudeHookObservationSink;
 use nexus_harness_claude::native::transcript::parse_hook_record as parse_claude_hook;
 use serde_json::json;
 
-fn entry(id: &str, who: &str, kind: RuntimeSubagentKind, started_at: i64) -> RuntimeSubagentSummary {
+fn entry(
+    id: &str,
+    who: &str,
+    kind: RuntimeSubagentKind,
+    started_at: i64,
+) -> RuntimeSubagentSummary {
     RuntimeSubagentSummary {
         id: id.to_string(),
         who: who.to_string(),
@@ -33,8 +38,16 @@ fn entry(id: &str, who: &str, kind: RuntimeSubagentKind, started_at: i64) -> Run
 fn registry_upsert_merge_dedupe_sort_and_clear() {
     let registry = RuntimeSubagentRegistry::new();
 
-    registry.upsert("rt-1", Some("a_1"), entry("b", "Plan", RuntimeSubagentKind::ClaudeSubagent, 200));
-    registry.upsert("rt-1", Some("a_1"), entry("a", "Explore", RuntimeSubagentKind::ClaudeSubagent, 100));
+    registry.upsert(
+        "rt-1",
+        Some("a_1"),
+        entry("b", "Plan", RuntimeSubagentKind::ClaudeSubagent, 200),
+    );
+    registry.upsert(
+        "rt-1",
+        Some("a_1"),
+        entry("a", "Explore", RuntimeSubagentKind::ClaudeSubagent, 100),
+    );
 
     // Upserting the same id preserves earlier started_at and merges task/model.
     let mut enriched = entry("a", "Explore", RuntimeSubagentKind::ClaudeSubagent, 500);
@@ -61,14 +74,21 @@ fn registry_upsert_merge_dedupe_sort_and_clear() {
         "rt-1",
         Some("a_1"),
         "source_b",
-        vec![entry("b-0", "Shell Runner", RuntimeSubagentKind::AgySubagent, 300)],
+        vec![entry(
+            "b-0",
+            "Shell Runner",
+            RuntimeSubagentKind::AgySubagent,
+            300,
+        )],
     );
     assert_eq!(registry.snapshot_for_runtime("rt-1", &[]).len(), 4);
 
     registry.clear_kind("rt-1", RuntimeSubagentKind::ClaudeSubagent);
     let after_kind_clear = registry.snapshot_for_runtime("rt-1", &[]);
     assert_eq!(after_kind_clear.len(), 2);
-    assert!(after_kind_clear.iter().all(|e| e.kind == RuntimeSubagentKind::AgySubagent));
+    assert!(after_kind_clear
+        .iter()
+        .all(|e| e.kind == RuntimeSubagentKind::AgySubagent));
 
     assert!(registry.remove("rt-1", "h-1"));
     assert!(!registry.remove("rt-1", "missing"));
@@ -252,10 +272,13 @@ fn projection_wakes(
 }
 
 #[tokio::test]
-async fn proc_worker_watcher_wakes_on_appearance_disappearance_and_runtime_stop_excluding_siblings() {
+async fn proc_worker_watcher_wakes_on_appearance_disappearance_and_runtime_stop_excluding_siblings()
+{
     let publisher = GatewayStreamPublisher::new(64);
     let mut rx = publisher.subscribe();
-    let registry = Arc::new(RuntimeSubagentRegistry::with_gateway_stream(Some(publisher)));
+    let registry = Arc::new(RuntimeSubagentRegistry::with_gateway_stream(Some(
+        publisher,
+    )));
 
     // Three active runtimes: rt-a (root pid 100), independent sibling rt-b (root pid 200),
     // and nested sibling rt-c (root pid 300 with ppid 100) to verify BFS sibling fencing.
@@ -370,14 +393,21 @@ async fn proc_worker_watcher_wakes_on_appearance_disappearance_and_runtime_stop_
     let current_snap = snapshot.lock().unwrap().clone();
     let attributed = scan_proc_snapshot_for_runtimes(
         &current_snap,
-        &[("rt-a".into(), 100), ("rt-b".into(), 200), ("rt-c".into(), 300)],
+        &[
+            ("rt-a".into(), 100),
+            ("rt-b".into(), 200),
+            ("rt-c".into(), 300),
+        ],
     );
     assert_eq!(attributed["rt-a"].len(), 1);
     assert_eq!(attributed["rt-a"][0].task.as_deref(), Some("audit"));
     assert_eq!(attributed["rt-b"].len(), 1);
     assert_eq!(attributed["rt-b"][0].task.as_deref(), Some("sibling-task"));
     assert_eq!(attributed["rt-c"].len(), 1);
-    assert_eq!(attributed["rt-c"][0].task.as_deref(), Some("nested-sibling"));
+    assert_eq!(
+        attributed["rt-c"][0].task.as_deref(),
+        Some("nested-sibling")
+    );
 
     // Steady state produces zero duplicate wakes.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -441,7 +471,12 @@ async fn proc_worker_watcher_wakes_on_appearance_disappearance_and_runtime_stop_
     let mut forged = HashMap::new();
     forged.insert(
         "rt-stopped".to_string(),
-        vec![entry("w-stopped", "codex exec", RuntimeSubagentKind::CodexExec, 10)],
+        vec![entry(
+            "w-stopped",
+            "codex exec",
+            RuntimeSubagentKind::CodexExec,
+            10,
+        )],
     );
     assert!(
         fresh_registry

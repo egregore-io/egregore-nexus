@@ -984,10 +984,8 @@ fn detect_direct_permission_menu(
                     break;
                 }
             }
-            let question_is_file_diff = matches!(
-                q_inferred_tool.as_str(),
-                "Edit" | "Write" | "Read" | "File"
-            );
+            let question_is_file_diff =
+                matches!(q_inferred_tool.as_str(), "Edit" | "Write" | "Read" | "File");
             if let Some(cat_ne_idx) = found_cat {
                 header = Some(DirectMenuHeader::Category {
                     header_ne_idx: cat_ne_idx,
@@ -1010,20 +1008,16 @@ fn detect_direct_permission_menu(
                     return None;
                 }
                 let preview = &non_empty[..question_ne_idx];
-                let nav_has_full_diff = nav_entry
-                    .trimmed
-                    .to_ascii_lowercase()
-                    .contains("full diff");
+                let nav_has_full_diff =
+                    nav_entry.trimmed.to_ascii_lowercase().contains("full diff");
                 if !nav_has_full_diff && !has_diff_preview_markers(preview) {
                     return None;
                 }
                 if question_entry.in_fence {
-                    let first_fence_pos = preview
-                        .iter()
-                        .position(|e| is_code_fence_line(e.trimmed));
-                    let last_fence_pos = preview
-                        .iter()
-                        .rposition(|e| is_code_fence_line(e.trimmed));
+                    let first_fence_pos =
+                        preview.iter().position(|e| is_code_fence_line(e.trimmed));
+                    let last_fence_pos =
+                        preview.iter().rposition(|e| is_code_fence_line(e.trimmed));
                     let first_pos = first_fence_pos?;
                     if first_pos == 0
                         || last_fence_pos.is_none_or(|p| p + 1 == question_ne_idx)
@@ -1269,10 +1263,12 @@ pub(crate) fn is_agy_mode_status_bar_line(trimmed: &str) -> bool {
             | "yolo"
             | "bypass"
     );
-    let has_agents_shortcut = segments
+    let has_agents_shortcut = segments.iter().any(|s| {
+        s.to_ascii_lowercase().contains("alt+[") && s.to_ascii_lowercase().contains("agent")
+    });
+    let has_needs_you = segments
         .iter()
-        .any(|s| s.to_ascii_lowercase().contains("alt+[") && s.to_ascii_lowercase().contains("agent"));
-    let has_needs_you = segments.iter().any(|s| parse_needs_you_segment(s).is_some());
+        .any(|s| parse_needs_you_segment(s).is_some());
     known_mode || has_agents_shortcut || has_needs_you
 }
 
@@ -1293,9 +1289,7 @@ pub fn extract_agy_needs_you_count(trimmed: &str) -> Option<usize> {
     if !is_agy_mode_status_bar_line(trimmed) {
         return None;
     }
-    trimmed
-        .split('·')
-        .find_map(parse_needs_you_segment)
+    trimmed.split('·').find_map(parse_needs_you_segment)
 }
 
 /// Last-resort generic attention fallback (`T-1918`): when no structured permission menu, subagent
@@ -1376,8 +1370,8 @@ fn verify_bordered_card_bottom_chrome(
     let Some(last) = non_rule.last() else {
         return false;
     };
-    let valid_bottom_bar = is_agy_active_subagent_status_bar_line(last)
-        || is_agy_mode_status_bar_line(last);
+    let valid_bottom_bar =
+        is_agy_active_subagent_status_bar_line(last) || is_agy_mode_status_bar_line(last);
     if !valid_bottom_bar {
         return false;
     }
@@ -1648,10 +1642,7 @@ fn is_numbered_diff_line(trimmed: &str) -> bool {
     } else {
         trimmed
     };
-    let digit_end = rest
-        .bytes()
-        .take_while(|b| b.is_ascii_digit())
-        .count();
+    let digit_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digit_end == 0 || digit_end > 6 {
         return false;
     }
@@ -1899,7 +1890,9 @@ fn infer_direct_menu_tool(category_line: Option<&str>, question_line: &str) -> S
         "Bash".to_string()
     } else if q_lower.contains("edit") {
         "Edit".to_string()
-    } else if q_lower.contains("write") || q_lower.contains("create") || q_lower.contains("creation")
+    } else if q_lower.contains("write")
+        || q_lower.contains("create")
+        || q_lower.contains("creation")
     {
         "Write".to_string()
     } else if q_lower.contains("read") {

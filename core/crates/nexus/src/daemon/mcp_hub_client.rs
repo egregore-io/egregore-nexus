@@ -445,7 +445,9 @@ struct ValidatedDiscovery {
     auto_approve_tools: Vec<String>,
 }
 
-fn read_and_validate_discovery(nexus_home: &Path) -> Result<Option<ValidatedDiscovery>, NexusError> {
+fn read_and_validate_discovery(
+    nexus_home: &Path,
+) -> Result<Option<ValidatedDiscovery>, NexusError> {
     let Some(info) = find_enabled_mcp_hub_plugin(nexus_home) else {
         return Ok(None);
     };
@@ -632,8 +634,8 @@ async fn exchange_hub_socket_frame<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 fn parse_hub_socket_response(raw: &[u8]) -> Result<Value, SocketCallError> {
-    let resp: HubIpcResponseWire = serde_json::from_slice(raw)
-        .map_err(|err| SocketCallError::Protocol {
+    let resp: HubIpcResponseWire =
+        serde_json::from_slice(raw).map_err(|err| SocketCallError::Protocol {
             code: "internal_error".into(),
             message: format!("malformed hub IPC response: {err}"),
         })?;
@@ -659,31 +661,30 @@ async fn call_hub_socket_raw(
     params: Value,
     timeout: Duration,
 ) -> Result<Value, SocketCallError> {
-    let stream = match tokio::time::timeout(timeout, tokio::net::UnixStream::connect(socket_path))
-        .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(err))
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return Err(SocketCallError::Offline);
-        }
-        Ok(Err(err)) => {
-            return Err(SocketCallError::Transport(format!(
-                "failed connecting to hub IPC socket '{}': {err}",
-                socket_path.display()
-            )));
-        }
-        Err(_) => {
-            return Err(SocketCallError::Transport(format!(
-                "timed out connecting to hub IPC socket '{}'",
-                socket_path.display()
-            )));
-        }
-    };
+    let stream =
+        match tokio::time::timeout(timeout, tokio::net::UnixStream::connect(socket_path)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err))
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(SocketCallError::Offline);
+            }
+            Ok(Err(err)) => {
+                return Err(SocketCallError::Transport(format!(
+                    "failed connecting to hub IPC socket '{}': {err}",
+                    socket_path.display()
+                )));
+            }
+            Err(_) => {
+                return Err(SocketCallError::Transport(format!(
+                    "timed out connecting to hub IPC socket '{}'",
+                    socket_path.display()
+                )));
+            }
+        };
 
     let req = json!({
         "id": format!("ipc_{}", uuid::Uuid::new_v4().simple()),
@@ -697,8 +698,16 @@ async fn call_hub_socket_raw(
     let io_res = tokio::time::timeout(timeout, exchange_hub_socket_frame(stream, &payload)).await;
     let raw = match io_res {
         Ok(Ok(b)) => b,
-        Ok(Err(err)) => return Err(SocketCallError::Transport(format!("hub IPC I/O error: {err}"))),
-        Err(_) => return Err(SocketCallError::Transport("hub IPC request timed out".into())),
+        Ok(Err(err)) => {
+            return Err(SocketCallError::Transport(format!(
+                "hub IPC I/O error: {err}"
+            )))
+        }
+        Err(_) => {
+            return Err(SocketCallError::Transport(
+                "hub IPC request timed out".into(),
+            ))
+        }
     };
     parse_hub_socket_response(&raw)
 }
@@ -775,8 +784,16 @@ async fn call_hub_socket_raw(
     let io_res = tokio::time::timeout(remaining, exchange_hub_socket_frame(pipe, &payload)).await;
     let raw = match io_res {
         Ok(Ok(b)) => b,
-        Ok(Err(err)) => return Err(SocketCallError::Transport(format!("hub IPC I/O error: {err}"))),
-        Err(_) => return Err(SocketCallError::Transport("hub IPC request timed out".into())),
+        Ok(Err(err)) => {
+            return Err(SocketCallError::Transport(format!(
+                "hub IPC I/O error: {err}"
+            )))
+        }
+        Err(_) => {
+            return Err(SocketCallError::Transport(
+                "hub IPC request timed out".into(),
+            ))
+        }
     };
     parse_hub_socket_response(&raw)
 }
@@ -862,12 +879,13 @@ async fn call_hub_plugin_oneshot(
 
     let fut = async {
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(req_line.as_bytes()).await.map_err(|e| {
-                ContractError {
+            stdin
+                .write_all(req_line.as_bytes())
+                .await
+                .map_err(|e| ContractError {
                     code: codes::INTERNAL_ERROR,
                     message: format!("write hub plugin stdin: {e}"),
-                }
-            })?;
+                })?;
             stdin.write_all(b"\n").await.map_err(|e| ContractError {
                 code: codes::INTERNAL_ERROR,
                 message: format!("write hub plugin newline: {e}"),
@@ -1071,7 +1089,9 @@ pub async fn issue_launch_token_with_policy(
     };
 
     let parsed: IssueTokenIpcResponse = serde_json::from_value(raw).map_err(|err| {
-        NexusError::Invalid(format!("malformed MCP hub tokens.issue IPC response: {err}"))
+        NexusError::Invalid(format!(
+            "malformed MCP hub tokens.issue IPC response: {err}"
+        ))
     })?;
 
     let resp_mode = parse_broker_mode(parsed.broker_mode.as_deref(), "tokens.issue")?;
@@ -1194,10 +1214,7 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
     )
     .await
     {
-        Ok(val) => val
-            .get("revokedCount")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        Ok(val) => val.get("revokedCount").and_then(Value::as_u64).unwrap_or(0),
         Err(_) => 0,
     }
 }

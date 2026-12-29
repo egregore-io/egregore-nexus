@@ -485,7 +485,10 @@ impl ScreenModelBackend {
     /// screen model (e.g. sign-in screen detection and prompt-return resolution).
     pub fn set_output_notify(&self, notify: Arc<Notify>) {
         if let Ok(mut guard) = self.output_notify.write() {
-            if guard.as_ref().is_some_and(|existing| Arc::ptr_eq(existing, &notify)) {
+            if guard
+                .as_ref()
+                .is_some_and(|existing| Arc::ptr_eq(existing, &notify))
+            {
                 return;
             }
             *guard = Some(notify);
@@ -1087,7 +1090,10 @@ impl ScreenModelBackend {
     /// The program painted at or after `at`: it is running, and what it was sent before that
     /// moment and has taken shows on the screen.
     pub fn painted_since(&self, at: Instant) -> bool {
-        self.last_paint.lock().unwrap().is_some_and(|last| last >= at)
+        self.last_paint
+            .lock()
+            .unwrap()
+            .is_some_and(|last| last >= at)
     }
 
     /// The daemon's last write, while the program has painted nothing since.
@@ -1175,14 +1181,13 @@ impl ScreenModelBackend {
         tokio::time::sleep(RESIZE_NUDGE).await;
         let mut size = self.size.lock().unwrap();
         let current = *size;
-        let (target_cols, target_rows) = if current == (nudge_cols, orig_rows)
-            || current == (orig_cols, orig_rows)
-        {
-            *size = (orig_cols, orig_rows);
-            (orig_cols, orig_rows)
-        } else {
-            current
-        };
+        let (target_cols, target_rows) =
+            if current == (nudge_cols, orig_rows) || current == (orig_cols, orig_rows) {
+                *size = (orig_cols, orig_rows);
+                (orig_cols, orig_rows)
+            } else {
+                current
+            };
         self.nudged_width.store(false, Ordering::Release);
         self.inner.resize(target_cols, target_rows)
     }
@@ -1562,10 +1567,7 @@ async fn read_screen(
                     backoff = REPAINT_RETRY;
                 }
             }
-            Event::Output(Ok(ScreenChunk::Epoch(LosslessChunk::Delta {
-                epoch,
-                mut bytes,
-            }))) => {
+            Event::Output(Ok(ScreenChunk::Epoch(LosslessChunk::Delta { epoch, mut bytes }))) => {
                 let mut trailing_error = None;
                 while bytes.len() < COALESCE_BUDGET_BYTES {
                     match reader.try_recv() {

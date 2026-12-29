@@ -17,7 +17,10 @@ impl TypedInputs {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((session.to_owned(), tracker));
     }
 
-    fn with<T>(&self, ask: impl FnOnce(&str, &DeliveryConfirmationTracker) -> Option<T>) -> Option<T> {
+    fn with<T>(
+        &self,
+        ask: impl FnOnce(&str, &DeliveryConfirmationTracker) -> Option<T>,
+    ) -> Option<T> {
         let bound = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (session, tracker) = bound?;
         ask(&session, tracker.get()?)
@@ -131,9 +134,9 @@ impl DeliveryConfirmationTracker {
     pub(crate) fn claim_native_row(&self, session: &str, text: &str) -> Option<String> {
         let digest = fingerprint(text)?;
         let mut typed = self.typed.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = typed.iter_mut().find(|t| {
-            t.begun && !t.in_file && t.session == session && t.digest == digest
-        })?;
+        let entry = typed
+            .iter_mut()
+            .find(|t| t.begun && !t.in_file && t.session == session && t.digest == digest)?;
         entry.in_file = true;
         match entry.ids.as_slice() {
             [id] if !id.starts_with("bus:") => Some(id.clone()),

@@ -291,7 +291,8 @@ fn launchd_restart_times_out_boundedly_if_service_never_unloads() {
 }
 
 #[test]
-fn launchd_start_falls_back_to_bootstrap_when_kickstart_races_113_and_does_not_retry_fatal_errors() {
+fn launchd_start_falls_back_to_bootstrap_when_kickstart_races_113_and_does_not_retry_fatal_errors()
+{
     let mut calls = Vec::new();
     let mut bootstrap_attempts = 0usize;
     let mut sleeps = 0usize;
@@ -668,7 +669,10 @@ fn gateway_unit_wires_recording_worker_when_provisioned() {
     assert!(unit.contains(&expected_root), "{unit}");
 
     let plist = launchd_plist(&s);
-    assert!(plist.contains("<key>NEXUS_RECORDING_PYTHON</key>"), "{plist}");
+    assert!(
+        plist.contains("<key>NEXUS_RECORDING_PYTHON</key>"),
+        "{plist}"
+    );
     assert!(plist.contains("<key>NEXUS_RECORDING_ROOT</key>"), "{plist}");
 }
 
@@ -737,8 +741,7 @@ fn service_definitions_inject_talk_links_env_when_enabled() {
 #[test]
 fn service_definitions_enforce_default_and_configured_memory_budget_mb() {
     use nexus::gateway_lifecycle::{
-        gateway_memory_budget_mb, gateway_node_options_for_budget,
-        DEFAULT_GATEWAY_MEMORY_BUDGET_MB,
+        gateway_memory_budget_mb, gateway_node_options_for_budget, DEFAULT_GATEWAY_MEMORY_BUDGET_MB,
     };
 
     // Default 192 MB budget when nexus.toml has no [gateway] section.
@@ -749,17 +752,23 @@ fn service_definitions_enforce_default_and_configured_memory_budget_mb() {
         "--max-old-space-size=192 --max-semi-space-size=4"
     );
     let unit = systemd_unit(&default_spec);
-    assert!(unit.contains("Environment=\"NODE_OPTIONS=--max-old-space-size=192 --max-semi-space-size=4\""));
+    assert!(unit
+        .contains("Environment=\"NODE_OPTIONS=--max-old-space-size=192 --max-semi-space-size=4\""));
     assert!(unit.contains("Environment=MALLOC_ARENA_MAX=2"));
     assert!(unit.contains("Environment=NEXUS_GATEWAY_MEMORY_BUDGET_MB=192"));
-    assert!(launchd_plist(&default_spec)
-        .contains("<key>NODE_OPTIONS</key><string>--max-old-space-size=192 --max-semi-space-size=4</string>"));
+    assert!(launchd_plist(&default_spec).contains(
+        "<key>NODE_OPTIONS</key><string>--max-old-space-size=192 --max-semi-space-size=4</string>"
+    ));
     assert!(windows_runner_script(&default_spec)
         .contains("$env:NODE_OPTIONS = '--max-old-space-size=192 --max-semi-space-size=4'"));
 
     // Explicit [gateway].memoryBudgetMb in nexus.toml overrides default and clamps to [128, 4096].
     let tmp = tempfile::tempdir().expect("tempdir");
-    std::fs::write(tmp.path().join("nexus.toml"), "[gateway]\nmemoryBudgetMb = 384\n").unwrap();
+    std::fs::write(
+        tmp.path().join("nexus.toml"),
+        "[gateway]\nmemoryBudgetMb = 384\n",
+    )
+    .unwrap();
     assert_eq!(gateway_memory_budget_mb(tmp.path()), 384);
     let custom_spec = GatewayServiceSpec {
         executable: PathBuf::from("/usr/bin/node"),
@@ -779,13 +788,18 @@ fn service_definitions_enforce_default_and_configured_memory_budget_mb() {
     assert!(!unit.contains("--optimize-for-size"));
 
     // Floor clamping: values below 128 MB clamp to 128 MB and enable --optimize-for-size.
-    std::fs::write(tmp.path().join("nexus.toml"), "[gateway]\nmemory_budget_mb = 32\n").unwrap();
+    std::fs::write(
+        tmp.path().join("nexus.toml"),
+        "[gateway]\nmemory_budget_mb = 32\n",
+    )
+    .unwrap();
     assert_eq!(gateway_memory_budget_mb(tmp.path()), 128);
     let tight_unit = systemd_unit(&custom_spec);
     assert!(tight_unit.contains(
         "ExecStart=\"/usr/bin/node\" \"--optimize-for-size\" \"/opt/nexus/nexus-gateway.mjs\""
     ));
-    assert!(tight_unit.contains("Environment=\"NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4\""));
+    assert!(tight_unit
+        .contains("Environment=\"NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4\""));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

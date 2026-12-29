@@ -852,9 +852,7 @@ fn json_to_text_value(v: Option<&serde_json::Value>, default: Option<&str>) -> R
         },
         Some(serde_json::Value::String(s)) => Ok(Value::Text(s.clone())),
         Some(serde_json::Value::Number(n)) => Ok(Value::Text(n.to_string())),
-        Some(serde_json::Value::Bool(b)) => {
-            Ok(Value::Text(if *b { "1" } else { "0" }.to_string()))
-        }
+        Some(serde_json::Value::Bool(b)) => Ok(Value::Text(if *b { "1" } else { "0" }.to_string())),
         Some(_) => Err(store_msg("invalid legacy text field type")),
     }
 }
@@ -901,7 +899,11 @@ struct LegacySnapshotArchives {
     conflicts: Vec<LegacyHistoryConflict>,
 }
 
-fn raw_id_hint(idx: &HashMap<&str, usize>, raw: &[serde_json::Value], fallback_index: usize) -> String {
+fn raw_id_hint(
+    idx: &HashMap<&str, usize>,
+    raw: &[serde_json::Value],
+    fallback_index: usize,
+) -> String {
     match legacy_col(idx, raw, "message_id") {
         Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
         _ => format!("row:{fallback_index}"),
@@ -1184,10 +1186,7 @@ fn build_bounded_warning_payload(
     (payload, listed_ids, final_omitted)
 }
 
-async fn persist_legacy_import_warning(
-    store: &Store,
-    report: &LegacyHistoryImportReport,
-) {
+async fn persist_legacy_import_warning(store: &Store, report: &LegacyHistoryImportReport) {
     if !report.has_warnings() {
         let _ = store
             .execute_identity_parameterized_write(
@@ -1401,33 +1400,38 @@ async fn import_legacy_gateway_history_with_batch_size(
     let tx = store
         .begin_identity_write_txn("history_legacy_import_finalize")
         .await?;
-    let finalize_res = async {
-        tx.execute(
-            "INSERT OR REPLACE INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
-            params![LEGACY_HISTORY_IMPORT_MARKER_KEY, marker_payload, completed_at],
-        )
-        .await?;
-        if let Some((ref warning_payload, _, _)) = warning_snapshot {
+    let finalize_res =
+        async {
             tx.execute(
+                "INSERT OR REPLACE INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![
+                    LEGACY_HISTORY_IMPORT_MARKER_KEY,
+                    marker_payload,
+                    completed_at
+                ],
+            )
+            .await?;
+            if let Some((ref warning_payload, _, _)) = warning_snapshot {
+                tx.execute(
                 "INSERT OR REPLACE INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
                 params![LEGACY_HISTORY_IMPORT_WARNING_KEY, warning_payload.as_str(), completed_at],
             )
             .await?;
-        } else {
+            } else {
+                tx.execute(
+                    "DELETE FROM daemon_state WHERE key = ?1",
+                    params![LEGACY_HISTORY_IMPORT_WARNING_KEY],
+                )
+                .await?;
+            }
             tx.execute(
-                "DELETE FROM daemon_state WHERE key = ?1",
-                params![LEGACY_HISTORY_IMPORT_WARNING_KEY],
+                "DELETE FROM daemon_state WHERE key >= ?1 AND key < ?2",
+                params![skip_gen_lo.as_str(), skip_gen_hi.as_str()],
             )
             .await?;
+            Ok::<_, NexusError>(())
         }
-        tx.execute(
-            "DELETE FROM daemon_state WHERE key >= ?1 AND key < ?2",
-            params![skip_gen_lo.as_str(), skip_gen_hi.as_str()],
-        )
-        .await?;
-        Ok::<_, NexusError>(())
-    }
-    .await;
+        .await;
     match finalize_res {
         Ok(()) => tx.commit().await?,
         Err(err) => {
@@ -2078,8 +2082,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_legacy_history_import_skips_generation_conflict_without_inserting_missing_core_row()
-    {
+    async fn boot_legacy_history_import_skips_generation_conflict_without_inserting_missing_core_row(
+    ) {
         let scratch = std::env::temp_dir().join(format!(
             "legacy-boot-gen-conflict-{}-{}",
             std::process::id(),
@@ -2126,7 +2130,10 @@ mod tests {
             assert_eq!(report.non_threads_inserted, 1);
             assert_eq!(report.non_threads_verified, 1);
             assert_eq!(report.skipped_ids(), vec!["m_gen_conflict".to_string()]);
-            assert_eq!(report.conflicts_by_kind.get("generation_conflict"), Some(&1));
+            assert_eq!(
+                report.conflicts_by_kind.get("generation_conflict"),
+                Some(&1)
+            );
 
             // The skipped row must NOT have been inserted into Core.
             let skipped_in_core = store
@@ -2227,7 +2234,10 @@ mod tests {
             let report = run_boot_legacy_history_import(store, &legacy_path)
                 .await
                 .expect("malformed rows must not fail startup");
-            assert_eq!(report.conflicts_by_kind.get("invalid_legacy_row"), Some(&60));
+            assert_eq!(
+                report.conflicts_by_kind.get("invalid_legacy_row"),
+                Some(&60)
+            );
 
             let raw_warning: String = store
                 .identity_conn()
@@ -2263,8 +2273,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn boot_legacy_history_import_preserves_skip_decisions_across_interruptions_at_every_stage()
-    {
+    async fn boot_legacy_history_import_preserves_skip_decisions_across_interruptions_at_every_stage(
+    ) {
         // Exercise an abort at every write boundary between the first write and completion:
         // 1. Mid-dataset between batch 1 (containing skipped rows) and batch 2 of non_threads.
         // 2. During orphan ledger pruning on core_history_imports.
@@ -2394,9 +2404,12 @@ mod tests {
 
                 // First run aborts at the injected stage with batch_size = 3 (puts both conflicts
                 // + m_d_batch_one in batch 1 and m_z_batch_two in batch 2).
-                let first_err = import_legacy_gateway_history_with_batch_size(store, &legacy_path, 3)
-                    .await
-                    .expect_err(&format!("case {label}: injected abort must fail first attempt"));
+                let first_err =
+                    import_legacy_gateway_history_with_batch_size(store, &legacy_path, 3)
+                        .await
+                        .expect_err(&format!(
+                            "case {label}: injected abort must fail first attempt"
+                        ));
                 assert!(
                     first_err.to_string().contains("simulated_"),
                     "case {label}: unexpected error: {first_err}"
@@ -2437,10 +2450,9 @@ mod tests {
                 }
 
                 // Second run resumes and completes cleanly.
-                let report =
-                    import_legacy_gateway_history_with_batch_size(store, &legacy_path, 3)
-                        .await
-                        .expect(&format!("case {label}: retry after abort must succeed"));
+                let report = import_legacy_gateway_history_with_batch_size(store, &legacy_path, 3)
+                    .await
+                    .expect(&format!("case {label}: retry after abort must succeed"));
                 assert!(report.legacy_present, "case {label}");
                 assert!(!report.already_imported, "case {label}");
                 assert_eq!(report.threads_verified, 1, "case {label}");
@@ -2520,17 +2532,28 @@ mod tests {
                         .next()
                         .await
                         .unwrap();
-                    assert!(present.is_some(), "case {label}: missing clean row {clean_id}");
+                    assert!(
+                        present.is_some(),
+                        "case {label}: missing clean row {clean_id}"
+                    );
                 }
 
                 // Completion marker and bounded warning are both committed, and temporary per-row
                 // skip scratch keys are cleaned up atomically.
                 let warn = read_legacy_history_import_warning(store)
                     .await
-                    .expect(&format!("case {label}: warning must be persisted with marker"));
+                    .expect(&format!(
+                        "case {label}: warning must be persisted with marker"
+                    ));
                 assert_eq!(warn["skippedCount"], 2, "case {label}");
-                assert_eq!(warn["conflictsByKind"]["content_conflict"], 1, "case {label}");
-                assert_eq!(warn["conflictsByKind"]["generation_conflict"], 1, "case {label}");
+                assert_eq!(
+                    warn["conflictsByKind"]["content_conflict"], 1,
+                    "case {label}"
+                );
+                assert_eq!(
+                    warn["conflictsByKind"]["generation_conflict"], 1,
+                    "case {label}"
+                );
 
                 let (skip_lo, skip_hi) =
                     skip_decision_generation_bounds(LEGACY_HISTORY_MIGRATION_ID);

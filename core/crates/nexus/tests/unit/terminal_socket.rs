@@ -27,7 +27,10 @@ async fn connect_and_drain_initial(
         .await
         .expect("timed out waiting for initial Resize")
         .unwrap();
-    assert!(matches!(first, TerminalFrame::Resize { cols: 80, rows: 24 }));
+    assert!(matches!(
+        first,
+        TerminalFrame::Resize { cols: 80, rows: 24 }
+    ));
     let second = tokio::time::timeout(Duration::from_secs(3), read_terminal_frame(&mut stream))
         .await
         .expect("timed out waiting for initial Output")
@@ -46,9 +49,7 @@ async fn expect_resize_frame(stream: &mut UnixStream, expected_cols: u16, expect
                     return;
                 }
                 TerminalFrame::Output(_) => continue,
-                other => panic!(
-                    "expected Resize({expected_cols}, {expected_rows}), got {other:?}"
-                ),
+                other => panic!("expected Resize({expected_cols}, {expected_rows}), got {other:?}"),
             }
         }
     })
@@ -58,10 +59,7 @@ async fn expect_resize_frame(stream: &mut UnixStream, expected_cols: u16, expect
 
 #[tokio::test]
 async fn multi_client_resize_broadcasts_and_same_size_reclaim_echoes() {
-    let dir = std::env::temp_dir().join(format!(
-        "nexus-t548-socket-test-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("nexus-t548-socket-test-{}", std::process::id()));
     let dir_str = dir.to_string_lossy().to_string();
     let _env = crate::cli::ambient::TestEnvGuard::new(&[(
         "NEXUS_TERMINAL_MANIFEST_DIR",
@@ -756,7 +754,9 @@ async fn manifest_is_written_atomically_with_0600_and_no_leftover_tmp() {
 
     let dir = std::env::temp_dir().join(format!("nexus-t1067-manifest-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let _guard = manifest_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = manifest_env_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let prev = std::env::var_os("NEXUS_TERMINAL_MANIFEST_DIR");
     std::env::set_var("NEXUS_TERMINAL_MANIFEST_DIR", &dir);
 
@@ -768,7 +768,11 @@ async fn manifest_is_written_atomically_with_0600_and_no_leftover_tmp() {
 
     let manifest_path = dir.join("s_t1067_atomic_manifest.json");
     assert!(manifest_path.exists());
-    let mode = std::fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777;
+    let mode = std::fs::metadata(&manifest_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(mode, 0o600);
     let parsed = read_terminal_endpoint_manifest(&session).expect("manifest readable");
     assert_eq!(parsed.token, endpoint.token);

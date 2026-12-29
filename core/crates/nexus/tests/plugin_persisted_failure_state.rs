@@ -23,9 +23,7 @@ use std::sync::{Arc, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use nexus::cli::plugin_registry::{
-    load_registry, ExtensionPointKind, PluginState,
-};
+use nexus::cli::plugin_registry::{load_registry, ExtensionPointKind, PluginState};
 use nexus::daemon::lifecycle::{
     collect_failed_plugins_from_registry, doctor_findings, DaemonPaths, DaemonStatus,
     DeadLetterStatus, GatewayStatus,
@@ -47,7 +45,8 @@ fn write_file(path: &Path, content: &str) {
 }
 
 #[tokio::test]
-async fn failed_boot_migration_persists_failure_fences_restarts_reports_truthfully_and_retries_safely() {
+async fn failed_boot_migration_persists_failure_fences_restarts_reports_truthfully_and_retries_safely(
+) {
     let dir = tempfile::Builder::new()
         .prefix("t1869-fail-state-")
         .tempdir_in("/tmp")
@@ -200,7 +199,9 @@ sys.exit(0)
     assert_eq!(failed_diag.len(), 1);
     assert_eq!(failed_diag[0].plugin_id, "recorder-fixture");
     assert_eq!(failed_diag[0].phase, "boot_migrate");
-    assert!(failed_diag[0].reason.contains("initial boot migration boom"));
+    assert!(failed_diag[0]
+        .reason
+        .contains("initial boot migration boom"));
 
     let doc_status = DaemonStatus {
         paths: DaemonPaths {
@@ -239,7 +240,10 @@ sys.exit(0)
         .expect("doctor_findings must report failed plugin");
     assert!(doc_hit.contains("desired: enabled"), "{doc_hit}");
     assert!(doc_hit.contains("initial boot migration boom"), "{doc_hit}");
-    assert!(doc_hit.contains("nexus plugins retry recorder-fixture"), "{doc_hit}");
+    assert!(
+        doc_hit.contains("nexus plugins retry recorder-fixture"),
+        "{doc_hit}"
+    );
 
     // Verify real `nexus plugins list`, `nexus plugins list --json`, and `nexus plugins status`
     // against this isolated NEXUS_HOME (no running daemon -> reads persisted registry.json).
@@ -266,8 +270,7 @@ sys.exit(0)
         .output()
         .expect("run nexus plugins list --json");
     assert!(list_json.status.success());
-    let parsed: Vec<Value> =
-        serde_json::from_slice(&list_json.stdout).expect("valid JSON array");
+    let parsed: Vec<Value> = serde_json::from_slice(&list_json.stdout).expect("valid JSON array");
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0]["desiredState"], json!("enabled"));
     assert_eq!(parsed[0]["actualState"], json!("failed"));
@@ -312,12 +315,14 @@ sys.exit(0)
         .retry_plugin("recorder-fixture", true, &fake_nexus)
         .await
         .unwrap_err();
-    assert!(retry_err.message.contains("still broken on retry"), "{retry_err:?}");
-    assert!(!pm2.is_enabled("recorder-fixture"));
     assert!(
-        pm2.check_fail_closed_boot_fence(ExtensionPointKind::McpTools)
-            .is_err()
+        retry_err.message.contains("still broken on retry"),
+        "{retry_err:?}"
     );
+    assert!(!pm2.is_enabled("recorder-fixture"));
+    assert!(pm2
+        .check_fail_closed_boot_fence(ExtensionPointKind::McpTools)
+        .is_err());
     assert!(db_engine
         .plugin_migration_completed("recorder-fixture")
         .await

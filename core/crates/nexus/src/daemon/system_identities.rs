@@ -29,9 +29,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use nexus_common::{hash_runtime_credential, now, NexusError};
-use nexus_contracts::{
-    codes, AgentUpdateKind, ContractError, EventSink, SessionId, Tier, WsEvent,
-};
+use nexus_contracts::{codes, AgentUpdateKind, ContractError, EventSink, SessionId, Tier, WsEvent};
 use nexus_store::repos::{
     agent_metadata_is_system_identity, AgentCredentials, AgentOwner, Agents, Metadata,
     MetadataEntity, MintContinuityKind, MintReason, NewAgent, NewAgentCredential, NewSession,
@@ -127,8 +125,10 @@ fn registry_lock() -> &'static tokio::sync::Mutex<()> {
 /// plaintext `nx_ck_...`). `nexus-store` hashes `sessions.client_key` at rest, so `handle_mint`
 /// reuse and trusted Gateway-forwarded system calls MUST read plaintext from here and never
 /// return the stored SHA-256 hash. Cleared automatically on daemon restart, revoke, or rotation.
-fn system_session_client_keys() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static KEYS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> = OnceLock::new();
+fn system_session_client_keys(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static KEYS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        OnceLock::new();
     KEYS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -340,7 +340,11 @@ pub(crate) async fn registered_fingerprint_for_agent(
     store: &Store,
     agent_id: &str,
 ) -> Option<(String, String)> {
-    let row = Agents::new(store).find_by_id(agent_id).await.ok().flatten()?;
+    let row = Agents::new(store)
+        .find_by_id(agent_id)
+        .await
+        .ok()
+        .flatten()?;
     let record = owned_record(&row).ok().flatten()?;
     if record.revoked() {
         return None;
@@ -469,7 +473,11 @@ fn storage_name(name: &str) -> Result<String, ContractError> {
         && !name.chars().any(char::is_control)
     {
         let digest = Sha256::digest(name.as_bytes());
-        let hex: String = digest.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
+        let hex: String = digest
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let base: String = Path::new(name)
             .file_name()
             .map(|base| base.to_string_lossy().chars().take(64).collect())
@@ -640,7 +648,10 @@ async fn ensure(
             None if half_created(&row) => {
                 let mut record = SystemRecord {
                     owner: LOCAL_OPERATOR_SESSION_ID.into(),
-                    owner_name: row.owner_name.clone().unwrap_or_else(local_operator_display_name),
+                    owner_name: row
+                        .owner_name
+                        .clone()
+                        .unwrap_or_else(local_operator_display_name),
                     name: name.clone(),
                     state: STATE_ACTIVE.into(),
                     fingerprint: params.fingerprint.clone(),
@@ -658,7 +669,10 @@ async fn ensure(
                     last_seen_at: None,
                     pending_mint: None,
                 };
-                record.record("created", json!({"fingerprint": params.fingerprint, "completed": true}));
+                record.record(
+                    "created",
+                    json!({"fingerprint": params.fingerprint, "completed": true}),
+                );
                 (row.agent_id, record, true)
             }
             None => {
@@ -953,9 +967,7 @@ async fn find_owned_by_unit_and_path(
             }
         }
     }
-    Ok(child_exact
-        .or(parent_unit_fallback)
-        .or(child_unit_fallback))
+    Ok(child_exact.or(parent_unit_fallback).or(child_unit_fallback))
 }
 
 fn validate_delegation_scope(raw: Option<String>) -> Result<Option<String>, NexusError> {
@@ -1013,7 +1025,9 @@ async fn register_manual(
     if let Some(parent) = normalized_parent.as_deref() {
         let parent_key = storage_name(parent).map_err(|e| NexusError::Invalid(e.message))?;
         let (_, parent_rec) = find_owned(store, &parent_key).await.map_err(|_| {
-            NexusError::NotFound(format!("parent system identity {parent:?} is not registered"))
+            NexusError::NotFound(format!(
+                "parent system identity {parent:?} is not registered"
+            ))
         })?;
         if parent_rec.revoked()
             || parent_rec.registration_mode != REG_MODE_MANUAL
@@ -1153,10 +1167,9 @@ async fn register_manual(
                     }),
                 })
                 .await?;
-            let row = agents
-                .find_by_id(&agent_id)
-                .await?
-                .ok_or_else(|| NexusError::Internal("newly created system identity disappeared".into()))?;
+            let row = agents.find_by_id(&agent_id).await?.ok_or_else(|| {
+                NexusError::Internal("newly created system identity disappeared".into())
+            })?;
             let mut record = SystemRecord {
                 owner: LOCAL_OPERATOR_SESSION_ID.into(),
                 owner_name,
@@ -1230,8 +1243,7 @@ async fn resolve_detected_script_identity_locked(
     systemd_unit: Option<&str>,
     dry_run: bool,
 ) -> Result<DetectedScriptResolution, NexusError> {
-    let key = storage_name(derived_name)
-        .map_err(|e| NexusError::Invalid(e.message))?;
+    let key = storage_name(derived_name).map_err(|e| NexusError::Invalid(e.message))?;
     let agents = Agents::new(store);
 
     let matched = if let Some(unit) = systemd_unit {
@@ -1260,7 +1272,8 @@ async fn resolve_detected_script_identity_locked(
             });
         }
         let hash_mismatch = observed_sha256.is_some_and(|obs| {
-            record.fingerprint.sha256 != SYNTHETIC_NO_FILE_SHA256 && record.fingerprint.sha256 != obs
+            record.fingerprint.sha256 != SYNTHETIC_NO_FILE_SHA256
+                && record.fingerprint.sha256 != obs
         });
         let content_changed = record.content_changed || hash_mismatch;
         if !dry_run {
@@ -1321,14 +1334,16 @@ async fn resolve_detected_script_identity_locked(
     // Prefer clean systemd unit stem over full home-folder file path for auto-registered units.
     let clean_display_name = if derived_name.contains('/') {
         systemd_unit
-            .and_then(|u| u.strip_suffix(".service").or_else(|| u.strip_suffix(".timer")))
+            .and_then(|u| {
+                u.strip_suffix(".service")
+                    .or_else(|| u.strip_suffix(".timer"))
+            })
             .filter(|stem| !stem.is_empty())
             .unwrap_or(derived_name)
     } else {
         derived_name
     };
-    let clean_key = storage_name(clean_display_name)
-        .map_err(|e| NexusError::Invalid(e.message))?;
+    let clean_key = storage_name(clean_display_name).map_err(|e| NexusError::Invalid(e.message))?;
 
     // Guard against collision with an existing agent name (including two units sharing one script).
     let final_key = if agents.find_by_name(&clean_key).await?.is_some() {
@@ -1484,10 +1499,7 @@ async fn revoke(store: &Store, key: &str, raw_name: &str) -> Result<Value, Nexus
                 }
                 cascade_child_ids.push(candidate.agent_id.clone());
                 if child_rec.delegated_login_epoch.take().is_some() {
-                    child_rec.record(
-                        "parent_revoked",
-                        json!({"parent": record.name}),
-                    );
+                    child_rec.record("parent_revoked", json!({"parent": record.name}));
                     write_record(store, &candidate.agent_id, &child_rec).await?;
                 }
             }
@@ -1622,7 +1634,10 @@ async fn refresh_fingerprint(
 }
 
 /// Check that `path` is a regular file owned by `daemon_uid` (or root) and not world-writable.
-fn verify_file_ownership_and_mode(path: &Path, daemon_uid: Option<u32>) -> Result<(), ContractError> {
+fn verify_file_ownership_and_mode(
+    path: &Path,
+    daemon_uid: Option<u32>,
+) -> Result<(), ContractError> {
     let meta = std::fs::metadata(path).map_err(|_| ContractError {
         code: codes::FORBIDDEN,
         message: format!("program entrypoint {} is unreadable", path.display()),
@@ -1630,7 +1645,10 @@ fn verify_file_ownership_and_mode(path: &Path, daemon_uid: Option<u32>) -> Resul
     if !meta.is_file() {
         return Err(ContractError {
             code: codes::FORBIDDEN,
-            message: format!("program entrypoint {} is not a regular file", path.display()),
+            message: format!(
+                "program entrypoint {} is not a regular file",
+                path.display()
+            ),
         });
     }
     #[cfg(unix)]
@@ -1715,9 +1733,12 @@ fn matches_python_module_entrypoint(
 
     // Anti-hijack: if the process is NOT running in Python `-I` isolated mode and `/proc/<pid>/environ`
     // is readable on Linux, ensure no earlier `PYTHONPATH` entry shadows this module with a different file!
-    let is_isolated = snap.cmdline.iter().skip(1).take_while(|a| *a != "-m").any(|a| {
-        a == "-I" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('I'))
-    });
+    let is_isolated = snap
+        .cmdline
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "-m")
+        .any(|a| a == "-I" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('I')));
     let mut pythonpath_dirs: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     if !is_isolated {
@@ -1846,8 +1867,13 @@ fn resolve_peer_entrypoint_for_record(
             .is_some_and(|u| peer.systemd_unit.as_deref() == Some(u));
         if let Some(pid) = peer.pid {
             if let Ok(snap) = probe.inspect_process(pid) {
-                if matches_python_module_entrypoint(pid, &snap, &expected_canon, probe, unit_matched)
-                {
+                if matches_python_module_entrypoint(
+                    pid,
+                    &snap,
+                    &expected_canon,
+                    probe,
+                    unit_matched,
+                ) {
                     return Some(expected_canon);
                 }
             }
@@ -1882,8 +1908,13 @@ fn resolve_peer_entrypoint_for_record(
                             return Some(expected_canon);
                         }
                     }
-                    if matches_python_module_entrypoint(anc_pid, &snap, &expected_canon, probe, true)
-                    {
+                    if matches_python_module_entrypoint(
+                        anc_pid,
+                        &snap,
+                        &expected_canon,
+                        probe,
+                        true,
+                    ) {
                         return Some(expected_canon);
                     }
                 }
@@ -2005,7 +2036,10 @@ pub(crate) async fn handle_mint(
             verify_file_ownership_and_mode(&matched_file, daemon_uid)?;
             let observed_sha = compute_file_sha256(&matched_file).ok_or_else(|| ContractError {
                 code: codes::FORBIDDEN,
-                message: format!("failed to hash program entrypoint {}", matched_file.display()),
+                message: format!(
+                    "failed to hash program entrypoint {}",
+                    matched_file.display()
+                ),
             })?;
             let matched_path_str = matched_file.to_string_lossy().into_owned();
             let ts = now();
@@ -2056,7 +2090,10 @@ pub(crate) async fn handle_mint(
                     )
                     .await;
                 }
-            } else if parent_rec.pending_fingerprint.as_ref().is_some_and(|p| ts > p.expires_at_ms)
+            } else if parent_rec
+                .pending_fingerprint
+                .as_ref()
+                .is_some_and(|p| ts > p.expires_at_ms)
             {
                 parent_rec.pending_fingerprint = None;
                 write_record(store, &parent_row.agent_id, &parent_rec)
@@ -2076,16 +2113,18 @@ pub(crate) async fn handle_mint(
             if parent_rec.registration_mode != REG_MODE_MANUAL {
                 return Err(ContractError {
                     code: codes::FORBIDDEN,
-                    message: "child identity selection requires a manually registered parent".into(),
+                    message: "child identity selection requires a manually registered parent"
+                        .into(),
                 });
             }
             let child_key = storage_name(&child_name)?;
-            let (child_row, mut child_rec) = find_owned(store, &child_key).await.map_err(|_| {
-                ContractError {
-                    code: codes::FORBIDDEN,
-                    message: format!("child system identity {child_name:?} is not registered"),
-                }
-            })?;
+            let (child_row, mut child_rec) =
+                find_owned(store, &child_key)
+                    .await
+                    .map_err(|_| ContractError {
+                        code: codes::FORBIDDEN,
+                        message: format!("child system identity {child_name:?} is not registered"),
+                    })?;
             if child_rec.revoked() {
                 return Err(ContractError {
                     code: codes::FORBIDDEN,
@@ -2113,12 +2152,11 @@ pub(crate) async fn handle_mint(
         }
     } else {
         // Open-broker auto-registration for unregistered scripts/programs (never refused, zero delegation).
-        let (derived_name, script_path) = derive_script_identity(peer).ok_or_else(|| {
-            ContractError {
+        let (derived_name, script_path) =
+            derive_script_identity(peer).ok_or_else(|| ContractError {
                 code: codes::UNAUTHORIZED,
                 message: "cannot derive script identity from peer process".into(),
-            }
-        })?;
+            })?;
         let display_name = requested_name.unwrap_or(derived_name);
         let resolved = resolve_detected_script_identity_locked(
             store,
@@ -2199,8 +2237,11 @@ pub(crate) async fn handle_mint(
     let mints = SessionMints::new(store);
     let mut reused: Option<(String, String, String, String)> = None;
     let passthrough_after_signer_stop = !enforce_login_proof && operator_login_epoch.is_none();
-    if target_record.delegated_login_epoch == operator_login_epoch || passthrough_after_signer_stop {
-        if let Ok(Some(active_mint)) = mints.find_latest_active_for_agent(&target_row.agent_id).await
+    if target_record.delegated_login_epoch == operator_login_epoch || passthrough_after_signer_stop
+    {
+        if let Ok(Some(active_mint)) = mints
+            .find_latest_active_for_agent(&target_row.agent_id)
+            .await
         {
             let expected_point = format!(
                 "{daemon_boot_id}:{}:{chain_suffix}",
@@ -2666,7 +2707,11 @@ pub(crate) async fn active_delegation_scope_for_agent(
     agent_id: &str,
     session_id: Option<&str>,
 ) -> Option<String> {
-    let row = Agents::new(&state.store).find_by_id(agent_id).await.ok().flatten()?;
+    let row = Agents::new(&state.store)
+        .find_by_id(agent_id)
+        .await
+        .ok()
+        .flatten()?;
     let record = owned_record(&row).ok().flatten()?;
     if record.revoked() || record.registration_mode != REG_MODE_MANUAL || record.content_changed {
         return None;
@@ -2678,7 +2723,10 @@ pub(crate) async fn active_delegation_scope_for_agent(
         return None;
     }
     if let Some(sid) = session_id {
-        if let Ok(Some(mint)) = SessionMints::new(&state.store).find_by_session_id(sid).await {
+        if let Ok(Some(mint)) = SessionMints::new(&state.store)
+            .find_by_session_id(sid)
+            .await
+        {
             if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
                 return None;
             }
@@ -2709,7 +2757,10 @@ pub(crate) async fn system_identity_session_is_active(
     ) {
         return false;
     }
-    if let Ok(Some(mint)) = SessionMints::new(store).find_by_session_id(session_id).await {
+    if let Ok(Some(mint)) = SessionMints::new(store)
+        .find_by_session_id(session_id)
+        .await
+    {
         if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
             return false;
         }
@@ -2717,8 +2768,7 @@ pub(crate) async fn system_identity_session_is_active(
     true
 }
 
-const EMPTY_BODY_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_BODY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn canonical_json_sha256(value: &Value) -> String {
     fn write_canonical(val: &Value, out: &mut String) {
@@ -2790,7 +2840,9 @@ fn validate_delegated_child_constraints(
         });
     };
     if suffix.trim().is_empty() || suffix.chars().any(|c| c.is_whitespace() || c == '/') {
-        return Err(invalid("loop child name suffix must be non-empty without whitespace or '/'"));
+        return Err(invalid(
+            "loop child name suffix must be non-empty without whitespace or '/'",
+        ));
     }
     if parent_name == "lens" {
         let Some(unit) = systemd_unit else {
@@ -2851,12 +2903,8 @@ pub(crate) async fn handle_as_delegated_parent(
             message: "a child system identity cannot register or manage sub-children".into(),
         });
     }
-    let scope = active_delegation_scope_for_agent(
-        state,
-        parent_agent_id,
-        Some(parent_session_id),
-    )
-    .await;
+    let scope =
+        active_delegation_scope_for_agent(state, parent_agent_id, Some(parent_session_id)).await;
     if scope.as_deref() != Some(DELEGATION_SCOPE_FULL_OPERATOR) {
         return Err(ContractError {
             code: codes::FORBIDDEN,
@@ -2895,7 +2943,12 @@ pub(crate) async fn handle_as_delegated_parent(
             )?;
             let _validated_scope = validate_delegation_scope(req.delegation_scope.clone())
                 .map_err(|e| e.to_contract_error())?;
-            let _ = (&req.operator_proof, parent_agent_id, parent_session_id, daemon_boot_id);
+            let _ = (
+                &req.operator_proof,
+                parent_agent_id,
+                parent_session_id,
+                daemon_boot_id,
+            );
             register_manual(
                 &state.store,
                 display_name,
@@ -2923,7 +2976,12 @@ pub(crate) async fn handle_as_delegated_parent(
                     ),
                 });
             }
-            let _ = (&req.operator_proof, parent_agent_id, parent_session_id, daemon_boot_id);
+            let _ = (
+                &req.operator_proof,
+                parent_agent_id,
+                parent_session_id,
+                daemon_boot_id,
+            );
             refresh_fingerprint(&state.store, &key, req, Some(&parent_rec.name))
                 .await
                 .map_err(|e| e.to_contract_error())
@@ -2943,7 +3001,12 @@ pub(crate) async fn handle_as_delegated_parent(
                     ),
                 });
             }
-            let _ = (&req.operator_proof, parent_agent_id, parent_session_id, daemon_boot_id);
+            let _ = (
+                &req.operator_proof,
+                parent_agent_id,
+                parent_session_id,
+                daemon_boot_id,
+            );
             revoke(&state.store, &key, &req.name)
                 .await
                 .map_err(|e| e.to_contract_error())
@@ -2956,7 +3019,9 @@ pub(crate) async fn handle_as_delegated_parent(
 }
 
 /// Return active manually-registered carrier descriptors for the desktop login signer service.
-pub(crate) async fn list_active_carrier_descriptors(store: &Store) -> Result<Vec<Value>, NexusError> {
+pub(crate) async fn list_active_carrier_descriptors(
+    store: &Store,
+) -> Result<Vec<Value>, NexusError> {
     let mut out = Vec::new();
     let ts = now();
     for row in Agents::new(store).list(None, true).await? {
@@ -3125,7 +3190,11 @@ pub(crate) async fn verify_peer_for_registered_system_agent(
     peer: &PeerCredentialsSummary,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Option<SystemFingerprintVerification> {
-    let row = Agents::new(store).find_by_id(agent_id).await.ok().flatten()?;
+    let row = Agents::new(store)
+        .find_by_id(agent_id)
+        .await
+        .ok()
+        .flatten()?;
     let record = owned_record(&row).ok().flatten()?;
     if record.revoked() {
         return None;

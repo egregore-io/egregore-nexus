@@ -82,7 +82,9 @@ fn records_finished_subagents_across_remove_replace_clear_and_proc_scan() {
     // Filter by agent_id
     let codex_agent_only = reg.recent_snapshot(Some("a_timber"), None, 10);
     assert_eq!(codex_agent_only.len(), 3);
-    assert!(codex_agent_only.iter().all(|s| s.agent_id.as_deref() == Some("a_timber")));
+    assert!(codex_agent_only
+        .iter()
+        .all(|s| s.agent_id.as_deref() == Some("a_timber")));
 
     // Filter by runtime_id + limit
     let rt2_only = reg.recent_snapshot(None, Some("rt_2"), 1);
@@ -96,7 +98,11 @@ fn recent_subagents_ring_buffer_is_bounded() {
     let now = nexus_common::now();
     for i in 0..(MAX_RECENT_SUBAGENTS + 25) {
         let id = format!("sub_{i}");
-        reg.upsert("rt_cap", Some("a_rover"), make_summary(&id, "Worker", "Task", now - 100));
+        reg.upsert(
+            "rt_cap",
+            Some("a_rover"),
+            make_summary(&id, "Worker", "Task", now - 100),
+        );
         assert!(reg.remove("rt_cap", &id));
     }
     let all = reg.recent_snapshot(None, None, 500);

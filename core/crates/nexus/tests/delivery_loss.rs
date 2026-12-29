@@ -284,7 +284,12 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
     )
     .await;
     state
-        .wake_thread_agents("t1098-thread", "default", "prism", &MessageId("m_thread_5".into()))
+        .wake_thread_agents(
+            "t1098-thread",
+            "default",
+            "prism",
+            &MessageId("m_thread_5".into()),
+        )
         .await;
     tokio::time::sleep(Duration::from_millis(80)).await;
 
@@ -322,8 +327,14 @@ async fn pre_injection_dead_and_unreachable_settlements_project_delivery_settled
     let path = unique_split_path("pre-injection-projection");
     let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon.compatibility_store());
-    seed_headed_claude_runtime(&store, "a_dead_t1098", "dead-agent", "s_dead_t1098", "offline")
-        .await;
+    seed_headed_claude_runtime(
+        &store,
+        "a_dead_t1098",
+        "dead-agent",
+        "s_dead_t1098",
+        "offline",
+    )
+    .await;
     Agents::new(&store)
         .mark_dead("a_dead_t1098", "operator_marked_dead")
         .await
@@ -634,8 +645,14 @@ async fn batch_pending_error_atomic_returning_and_attempt_fenced_cleanup() {
     seed_headed_claude_runtime(&store, "a_r1", "r1-agent", "s_r1", "online").await;
 
     let session = SessionId("s_r1".into());
-    enqueue_dm_with_obligation(&store, "m_r1_a", "prism", "r1-agent", "a_r1", "s_r1", "msg A").await;
-    enqueue_dm_with_obligation(&store, "m_r1_b", "prism", "r1-agent", "a_r1", "s_r1", "msg B").await;
+    enqueue_dm_with_obligation(
+        &store, "m_r1_a", "prism", "r1-agent", "a_r1", "s_r1", "msg A",
+    )
+    .await;
+    enqueue_dm_with_obligation(
+        &store, "m_r1_b", "prism", "r1-agent", "a_r1", "s_r1", "msg B",
+    )
+    .await;
 
     // Hold the transport write transaction so `mark_recipient_pending_error` queues behind it.
     let barrier = store.begin_write_txn("r1_test_barrier").await.unwrap();
@@ -759,7 +776,14 @@ async fn batch_pending_error_atomic_returning_and_attempt_fenced_cleanup() {
             .unwrap(),
         0
     );
-    assert_eq!(DeliveryObligations::new(&store).pending().await.unwrap().len(), 1);
+    assert_eq!(
+        DeliveryObligations::new(&store)
+            .pending()
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 
     // Explicit retry / new-attempt negative control: requeue A at attempt 1, verify stale
     // attempt=0 cleanup leaves A's current retry obligation intact.
@@ -777,12 +801,22 @@ async fn batch_pending_error_atomic_returning_and_attempt_fenced_cleanup() {
         .await
         .unwrap();
     let stale_removed = DeliveryObligations::new(&store)
-        .settle_pending_recipients(&[("m_r1_a".into(), Some("a_r1".into()), Some("s_r1".into()), 0)])
+        .settle_pending_recipients(&[(
+            "m_r1_a".into(),
+            Some("a_r1".into()),
+            Some("s_r1".into()),
+            0,
+        )])
         .await
         .unwrap();
-    assert_eq!(stale_removed, 0, "stale attempt=0 cleanup must not delete attempt=1 retry");
+    assert_eq!(
+        stale_removed, 0,
+        "stale attempt=0 cleanup must not delete attempt=1 retry"
+    );
     let after_stale = DeliveryObligations::new(&store).pending().await.unwrap();
-    assert!(after_stale.iter().any(|o| o.message_id == "m_r1_a" && o.attempt == 1));
+    assert!(after_stale
+        .iter()
+        .any(|o| o.message_id == "m_r1_a" && o.attempt == 1));
     assert_eq!(
         DeliveryObligations::new(&store)
             .settle_pending_recipients(&[(
@@ -917,7 +951,13 @@ async fn shared_message_projection_is_recipient_scoped_and_idempotent() {
     );
     assert_eq!(
         inbox
-            .mark_delivery_error(&m_err, &sb, TARGET_UNREACHABLE_ERROR_CODE, "B unreachable", None)
+            .mark_delivery_error(
+                &m_err,
+                &sb,
+                TARGET_UNREACHABLE_ERROR_CODE,
+                "B unreachable",
+                None
+            )
             .await
             .unwrap(),
         1
@@ -964,11 +1004,19 @@ async fn shared_message_projection_is_recipient_scoped_and_idempotent() {
 
     // CRITICAL R2 ASSERTION: A's terminal rows and parent `messages` MUST still exist!
     assert!(
-        inbox.gateway_delivery_effect(&m_err, &sa).await.unwrap().is_some(),
+        inbox
+            .gateway_delivery_effect(&m_err, &sa)
+            .await
+            .unwrap()
+            .is_some(),
         "B's projection must not erase A's unprojected error row on shared message"
     );
     assert!(
-        inbox.gateway_delivery_effect(&m_unk, &sa).await.unwrap().is_some(),
+        inbox
+            .gateway_delivery_effect(&m_unk, &sa)
+            .await
+            .unwrap()
+            .is_some(),
         "B's projection must not erase A's unprojected unknown row on shared message"
     );
     let msg_count: i64 = store
@@ -1005,7 +1053,10 @@ async fn shared_message_projection_is_recipient_scoped_and_idempotent() {
             {
                 observed.push((
                     event.payload["messageId"].as_str().unwrap().to_string(),
-                    event.payload["recipientAgentId"].as_str().unwrap().to_string(),
+                    event.payload["recipientAgentId"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
                     event.payload["state"].as_str().unwrap().to_string(),
                     event.payload["errorCode"].as_str().unwrap().to_string(),
                 ));

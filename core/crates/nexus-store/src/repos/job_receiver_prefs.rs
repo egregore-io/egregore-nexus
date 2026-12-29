@@ -178,7 +178,8 @@ impl<'a> JobReceiverPrefs<'a> {
                 "SELECT muted FROM job_receiver_mutes WHERE source = ?1 AND agent_id = ?2 LIMIT 1",
                 libsql::params![source, agent_id],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let Some(row) = rows.next().await.map_err(store_err)? else {
             return Ok(false);
         };
@@ -200,7 +201,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  LIMIT 1",
                 libsql::params![source, agent_id],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let Some(row) = rows.next().await.map_err(store_err)? else {
             return Ok(None);
         };
@@ -228,7 +230,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  ORDER BY source ASC",
                 libsql::params![agent_id],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             out.push(JobReceiverMuteRow {
@@ -257,7 +260,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  ORDER BY agent_id ASC",
                 libsql::params![source],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             out.push(JobReceiverMuteRow {
@@ -515,7 +519,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  ORDER BY last_seen_at_ms DESC",
                 libsql::params![agent_id],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             out.push(JobReceiverStatRow {
@@ -554,7 +559,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  ORDER BY agent_id ASC",
                 libsql::params![source],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             out.push(JobReceiverStatRow {
@@ -595,7 +601,8 @@ impl<'a> JobReceiverPrefs<'a> {
                  LIMIT ?3",
                 libsql::params![source, agent_id, clamped],
             )
-            .await.map_err(store_err)?;
+            .await
+            .map_err(store_err)?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await.map_err(store_err)? {
             out.push(JobReceiverMessageRow {

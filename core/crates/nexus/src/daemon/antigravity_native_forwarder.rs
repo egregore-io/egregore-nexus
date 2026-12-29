@@ -132,8 +132,9 @@ pub struct AntigravityTurnCompletion {
     queue_screen_probe: Mutex<
         Option<
             Arc<
-                dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
-                    + Send
+                dyn Fn() -> Option<
+                        nexus_harness_antigravity::native::input_queue::NativeQueueScreenState,
+                    > + Send
                     + Sync,
             >,
         >,
@@ -180,7 +181,14 @@ struct NativeQueueFingerprint {
     tray_observable: bool,
     sending: bool,
     send_now_available: bool,
-    tray: Vec<(String, bool, bool, nexus_contracts::NativeQueueItemOrigin, u32, Vec<String>)>,
+    tray: Vec<(
+        String,
+        bool,
+        bool,
+        nexus_contracts::NativeQueueItemOrigin,
+        u32,
+        Vec<String>,
+    )>,
     overflow_ids: Vec<String>,
     last_send_now_seq: Option<u64>,
 }
@@ -766,7 +774,8 @@ impl AntigravityTurnCompletion {
     pub(crate) fn set_queue_screen_probe(
         &self,
         probe: Arc<
-            dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
+            dyn Fn()
+                    -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
                 + Send
                 + Sync,
         >,
@@ -800,10 +809,12 @@ impl AntigravityTurnCompletion {
                 entries: rows
                     .into_iter()
                     .enumerate()
-                    .map(|(idx, preview)| nexus_harness_antigravity::native::input_queue::QueueEntry {
-                        preview,
-                        truncated: false,
-                        send_now: idx + 1 == count,
+                    .map(|(idx, preview)| {
+                        nexus_harness_antigravity::native::input_queue::QueueEntry {
+                            preview,
+                            truncated: false,
+                            send_now: idx + 1 == count,
+                        }
                     })
                     .collect(),
                 sending: false,
@@ -827,7 +838,13 @@ impl AntigravityTurnCompletion {
             .unwrap()
             .clone()
             .and_then(|probe| probe())
-            .map(|state| state.entries.into_iter().map(|entry| entry.preview).collect())
+            .map(|state| {
+                state
+                    .entries
+                    .into_iter()
+                    .map(|entry| entry.preview)
+                    .collect()
+            })
     }
 
     /// Total logical messages currently waiting in agy's native TUI queue tray (counting each
@@ -986,11 +1003,7 @@ impl AntigravityTurnCompletion {
                     .collect();
                 ids.sort();
                 if !ids.is_empty() || entry.preview.trim_start().starts_with("<nexus") {
-                    (
-                        NativeQueueItemOrigin::Bus,
-                        (ids.len().max(1)) as u32,
-                        ids,
-                    )
+                    (NativeQueueItemOrigin::Bus, (ids.len().max(1)) as u32, ids)
                 } else {
                     (NativeQueueItemOrigin::Terminal, 1, Vec::new())
                 }
@@ -1035,11 +1048,7 @@ impl AntigravityTurnCompletion {
     }
 
     /// Re-read live tray + Nexus overflow state and publish `queue.state` when anything changed.
-    pub(crate) async fn publish_native_queue_if_changed(
-        &self,
-        store: &Store,
-        session: &SessionId,
-    ) {
+    pub(crate) async fn publish_native_queue_if_changed(&self, store: &Store, session: &SessionId) {
         let Some(publisher) = self.queue_state_publisher.lock().unwrap().clone() else {
             return;
         };
@@ -2746,18 +2755,15 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 }
             }
             if state.native_session != record.conversation_id {
-                let recognized_subagent = record
-                    .conversation_id
-                    .as_deref()
-                    .and_then(|conv_id| {
-                        let belongs_to_this_root = match record.root_conversation_id.as_deref() {
-                            Some(root) => state.native_session.as_deref() == Some(root),
-                            None => true,
-                        };
-                        belongs_to_this_root
-                            .then(|| subagent_action_for_foreign_hook(conv_id, record))
-                            .flatten()
-                    });
+                let recognized_subagent = record.conversation_id.as_deref().and_then(|conv_id| {
+                    let belongs_to_this_root = match record.root_conversation_id.as_deref() {
+                        Some(root) => state.native_session.as_deref() == Some(root),
+                        None => true,
+                    };
+                    belongs_to_this_root
+                        .then(|| subagent_action_for_foreign_hook(conv_id, record))
+                        .flatten()
+                });
                 if let Some(action) = recognized_subagent {
                     subagent_actions.push(action);
                     // Subagent hooks belong to a child conversation, not the root turn. When a
@@ -2897,10 +2903,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         // `fullyIdle == false` on the parent conversation means background tasks
                         // (e.g. background commands, workflows, timers, or subagents) are still
                         // running after the foreground turn ended (T-1184).
-                        let conv_key = record
-                            .conversation_id
-                            .as_deref()
-                            .unwrap_or("root");
+                        let conv_key = record.conversation_id.as_deref().unwrap_or("root");
                         subagent_actions.push(AgySubagentHookAction::UpsertBackground(
                             RuntimeSubagentSummary {
                                 id: format!("agy-background-{conv_key}"),
@@ -3310,7 +3313,9 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
                 tracker.poll_once().await;
             }
             if let Some(owner) = completion.as_ref() {
-                owner.publish_native_queue_if_changed(&store, &session).await;
+                owner
+                    .publish_native_queue_if_changed(&store, &session)
+                    .await;
             }
             if let Some(owner) = completion.as_ref() {
                 if owner.should_poll_fast() {
@@ -3449,11 +3454,9 @@ fn apply_agy_subagent_actions(
     for action in actions {
         match action {
             AgySubagentHookAction::Upsert(summary) => {
-                tracker.sink.upsert_live(
-                    &tracker.runtime_id,
-                    tracker.agent_id.as_deref(),
-                    summary,
-                );
+                tracker
+                    .sink
+                    .upsert_live(&tracker.runtime_id, tracker.agent_id.as_deref(), summary);
             }
             AgySubagentHookAction::UpsertBackground(summary) => {
                 // Only synthesize a generic background-work placeholder when no explicit live
@@ -3511,7 +3514,10 @@ fn single_line_preview(raw: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
-    let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    let mut out: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
     out.push('…');
     out
 }
@@ -3590,7 +3596,11 @@ pub(crate) async fn enrich_native_queue_state(
         }
     }
 
-    overflow.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    overflow.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     for (idx, item) in overflow.iter_mut().enumerate() {
         item.index = idx as u32;
     }

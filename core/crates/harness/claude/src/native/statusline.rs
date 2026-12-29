@@ -91,7 +91,9 @@ fn decode_model(raw: &Value, effort: Option<String>) -> Option<ClaudeStatuslineM
 fn valid_token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
-        && !value.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
 }
 
 fn category<T>(value: Result<Option<T>, ()>) -> NativeTelemetryValue<T> {
@@ -177,18 +179,27 @@ fn context(raw: &Value, metadata: TelemetryMetadata) -> Result<Option<ContextObs
     let remaining_percent = quantity(raw, "remaining_percentage")?
         .map(percentage)
         .or_else(|| {
-            capacity.zip(used).filter(|(cap, _)| *cap > 0).and_then(|(cap, used)| {
-                let rem = cap.saturating_sub(used);
-                let pct = ((rem as f64 / cap as f64) * 100.0).clamp(0.0, 100.0).round();
-                TelemetryQuantity::new(pct).ok().map(|value| ContextPercentageValue {
-                    value,
-                    provenance: TelemetryProvenance::Estimated,
-                    basis: Some(
-                        TelemetryId::new("claude.statusline.capacity-minus-input-and-cache")
-                            .expect("static telemetry id"),
-                    ),
+            capacity
+                .zip(used)
+                .filter(|(cap, _)| *cap > 0)
+                .and_then(|(cap, used)| {
+                    let rem = cap.saturating_sub(used);
+                    let pct = ((rem as f64 / cap as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round();
+                    TelemetryQuantity::new(pct)
+                        .ok()
+                        .map(|value| ContextPercentageValue {
+                            value,
+                            provenance: TelemetryProvenance::Estimated,
+                            basis: Some(
+                                TelemetryId::new(
+                                    "claude.statusline.capacity-minus-input-and-cache",
+                                )
+                                .expect("static telemetry id"),
+                            ),
+                        })
                 })
-            })
         });
     if capacity.is_none() && used.is_none() && used_percent.is_none() && remaining_percent.is_none()
     {

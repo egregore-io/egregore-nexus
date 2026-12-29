@@ -42,7 +42,10 @@ pub struct ResolveArgs {
 
 /// Exit code 0 only when the name stands for exactly one identity.
 pub async fn resolve(client: &ReadClient, args: ResolveArgs, json: bool) -> ExitCode {
-    let resolution = match client.resolve_name(&args.name, args.kind.map(Into::into)).await {
+    let resolution = match client
+        .resolve_name(&args.name, args.kind.map(Into::into))
+        .await
+    {
         Ok(resolution) => resolution,
         Err(error) => return finish::<NameResolution>(Err(error), json),
     };
@@ -67,7 +70,13 @@ fn render(name: &str, resolution: &NameResolution) -> String {
         NameResolutionStatus::Ambiguous => vec![format!("{name} fits more than one:")],
         NameResolutionStatus::NotFound => vec![format!("{name} not found")],
     };
-    lines.extend(resolution.choices.iter().flatten().map(|choice| format!("  {}", line(choice))));
+    lines.extend(
+        resolution
+            .choices
+            .iter()
+            .flatten()
+            .map(|choice| format!("  {}", line(choice))),
+    );
     lines.extend(resolution.not_checked.iter().map(|entry| {
         let reason = match entry.reason {
             NameNotCheckedReason::Unreachable => "cannot be reached",
@@ -84,5 +93,10 @@ fn line(found: &NameRoute) -> String {
     } else {
         found.node.name.clone()
     };
-    format!("{}  {}  {}  {place}", found.id, found.kind.token(), found.name)
+    format!(
+        "{}  {}  {}  {place}",
+        found.id,
+        found.kind.token(),
+        found.name
+    )
 }

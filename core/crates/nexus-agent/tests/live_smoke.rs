@@ -160,9 +160,8 @@ async fn live_single_bubble_probe(label: &str, bridge_script: &str) {
     std::fs::create_dir_all(&dir).expect("temp isolated cwd");
     let cwd = dir.to_string_lossy().into_owned();
 
-    let engine = AcpEngine::for_harness(
-        nexus_contracts::HarnessId::new(label).expect("valid harness id"),
-    );
+    let engine =
+        AcpEngine::for_harness(nexus_contracts::HarnessId::new(label).expect("valid harness id"));
     let mut env = Vec::new();
     for key in ["CODEX_PATH", "CLAUDE_CODE_EXECUTABLE"] {
         if let Ok(val) = std::env::var(key) {
@@ -225,7 +224,9 @@ async fn live_single_bubble_probe(label: &str, bridge_script: &str) {
                 if let Some(obj) = ev.data.as_object() {
                     let meaningful = obj
                         .keys()
-                        .filter(|k| !matches!(k.as_str(), "id" | "toolCallId" | "streamEventId" | "_meta"))
+                        .filter(|k| {
+                            !matches!(k.as_str(), "id" | "toolCallId" | "streamEventId" | "_meta")
+                        })
                         .count();
                     if meaningful == 0 {
                         fieldless_tool_updates += 1;

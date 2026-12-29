@@ -11,9 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexus::daemon::proxy_control::claude_route::{
-    prepare_claude_proxy_route, restore_proxy_route,
-};
+use nexus::daemon::proxy_control::claude_route::{prepare_claude_proxy_route, restore_proxy_route};
 use nexus::daemon::{command_worker, daemon_ipc, AppState};
 use nexus_common::{new_proxy_opaque_id, sha256_hex, Config};
 use nexus_contracts::{
@@ -77,7 +75,11 @@ async fn query_status(state: &AppState) -> Value {
         },
     )
     .await;
-    assert!(resp.error.is_none(), "plugin.status error: {:?}", resp.error);
+    assert!(
+        resp.error.is_none(),
+        "plugin.status error: {:?}",
+        resp.error
+    );
     resp.result.expect("plugin.status result")
 }
 
@@ -175,11 +177,19 @@ async fn http1_post_json(
     }
     req.push_str("\r\n");
     req.push_str(body);
-    stream.write_all(req.as_bytes()).await.expect("write HTTP request");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write HTTP request");
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.expect("read HTTP response");
+    stream
+        .read_to_end(&mut raw)
+        .await
+        .expect("read HTTP response");
     let text = String::from_utf8_lossy(&raw).into_owned();
-    let (head, resp_body) = text.split_once("\r\n\r\n").expect("HTTP response separator");
+    let (head, resp_body) = text
+        .split_once("\r\n\r\n")
+        .expect("HTTP response separator");
     let status: u16 = head
         .lines()
         .next()
@@ -201,16 +211,32 @@ async fn core_rejects_package_root_overlapping_plugin_tree_before_key_provisioni
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(home.join("plugins"), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::set_permissions(&plugin_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::set_permissions(plugin_root.join("bin"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        plugin_root.join("bin"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
 
     std::fs::write(
         plugin_root.join("package.json"),
         r#"{"name":"@egregore/nexus-proxy","version":"0.0.0-dev.1","bin":{"nexus-proxy":"bin/nexus-proxy.mjs"}}"#,
     )
     .unwrap();
-    std::fs::set_permissions(plugin_root.join("package.json"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::write(plugin_root.join("bin/nexus-proxy.mjs"), "#!/usr/bin/env node\n").unwrap();
-    std::fs::set_permissions(plugin_root.join("bin/nexus-proxy.mjs"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        plugin_root.join("package.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_root.join("bin/nexus-proxy.mjs"),
+        "#!/usr/bin/env node\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        plugin_root.join("bin/nexus-proxy.mjs"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
 
     let manifest_path = root.join("external.manifest.json");
     let manifest_bytes = serde_json::to_vec(&json!({
@@ -241,7 +267,10 @@ async fn core_rejects_package_root_overlapping_plugin_tree_before_key_provisioni
         }),
     )
     .await;
-    assert_eq!(row.status, "error", "Core must refuse overlapping packageRoot: {row:?}");
+    assert_eq!(
+        row.status, "error",
+        "Core must refuse overlapping packageRoot: {row:?}"
+    );
     assert!(
         !plugin_root.join("grants").exists(),
         "Core must not create grants/ or provision control.key on overlap refusal"
@@ -321,11 +350,12 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         .spawn()
         .expect("spawn fake TLS Anthropic upstream");
     let mut upstream_stdout = BufReader::new(upstream_child.stdout.take().unwrap()).lines();
-    let upstream_ready_line = tokio::time::timeout(Duration::from_secs(5), upstream_stdout.next_line())
-        .await
-        .expect("upstream ready timeout")
-        .expect("read upstream line")
-        .expect("upstream printed port");
+    let upstream_ready_line =
+        tokio::time::timeout(Duration::from_secs(5), upstream_stdout.next_line())
+            .await
+            .expect("upstream ready timeout")
+            .expect("read upstream line")
+            .expect("upstream printed port");
     let upstream_port = serde_json::from_str::<Value>(&upstream_ready_line).unwrap()["port"]
         .as_u64()
         .unwrap() as u16;
@@ -406,14 +436,19 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         }),
     )
     .await;
-    assert_eq!(reg_row.status, "done", "Core registration failed: {reg_row:?}");
-    let reg_receipt: Value =
-        serde_json::from_str(reg_row.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        reg_row.status, "done",
+        "Core registration failed: {reg_row:?}"
+    );
+    let reg_receipt: Value = serde_json::from_str(reg_row.result_json.as_deref().unwrap()).unwrap();
     let grant_id = reg_receipt["grantId"].as_str().unwrap().to_string();
 
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let control_key_path = plugin_root.join("grants").join(&grant_id).join("control.key");
+    let control_key_path = plugin_root
+        .join("grants")
+        .join(&grant_id)
+        .join("control.key");
     let proxy_config = json!({
         "pluginInterface": 1,
         "grantId": grant_id,
@@ -472,16 +507,26 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
 
     // 7. Core plugin.status authenticates HMAC v1 health and reports Ready!
     let ready_status = query_status(&state).await;
-    assert_eq!(ready_status["state"], "ready", "expected ready: {ready_status}");
+    assert_eq!(
+        ready_status["state"], "ready",
+        "expected ready: {ready_status}"
+    );
     assert_eq!(ready_status["health"]["instanceId"], live_instance_id);
-    assert_eq!(ready_status["health"]["protocols"], json!(["anthropic.messages"]));
+    assert_eq!(
+        ready_status["health"]["protocols"],
+        json!(["anthropic.messages"])
+    );
 
     // 8. Prepare live headed Claude proxy route (launch + renew + witness acker) and send
     //    a real Claude /v1/messages request through ANTHROPIC_BASE_URL!
-    let route =
-        prepare_claude_proxy_route(&state, "a_headed_claude", "s_headed_claude", "r_headed_claude")
-            .await
-            .expect("prepare headed Claude proxy route");
+    let route = prepare_claude_proxy_route(
+        &state,
+        "a_headed_claude",
+        "s_headed_claude",
+        "r_headed_claude",
+    )
+    .await
+    .expect("prepare headed Claude proxy route");
     assert!(
         route
             .base_url
@@ -555,10 +600,14 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     );
 
     // 10. Also verify synchronous PtySupervisor::kill detaches and retires a second live route.
-    let route2 =
-        prepare_claude_proxy_route(&state, "a_headed_claude_2", "s_headed_claude_2", "r_headed_claude_2")
-            .await
-            .expect("prepare second headed Claude proxy route");
+    let route2 = prepare_claude_proxy_route(
+        &state,
+        "a_headed_claude_2",
+        "s_headed_claude_2",
+        "r_headed_claude_2",
+    )
+    .await
+    .expect("prepare second headed Claude proxy route");
     let url_path2 = route2
         .base_url
         .strip_prefix(&format!("http://127.0.0.1:{model_port}"))
@@ -574,8 +623,13 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     );
     // Give the background retire task a moment to complete against the local loopback proxy.
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let (retired_status2, retired_body2) =
-        http1_post_json(model_port, &format!("{url_path2}/v1/messages"), &[], &claude_req_body).await;
+    let (retired_status2, retired_body2) = http1_post_json(
+        model_port,
+        &format!("{url_path2}/v1/messages"),
+        &[],
+        &claude_req_body,
+    )
+    .await;
     assert_eq!(
         retired_status2, 503,
         "sync-killed supervisor route must refuse subsequent requests: {retired_body2}"

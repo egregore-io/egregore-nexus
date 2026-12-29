@@ -255,7 +255,9 @@ where
         Ok(Ok(())) => {}
         Ok(Err(payload)) => std::panic::resume_unwind(payload),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            panic!("{name} timed out after {WATCHDOG_TIMEOUT:?} (possible synchronous mutex deadlock)")
+            panic!(
+                "{name} timed out after {WATCHDOG_TIMEOUT:?} (possible synchronous mutex deadlock)"
+            )
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             panic!("{name} worker thread disconnected unexpectedly")
@@ -290,10 +292,7 @@ fn native_model_choice_happy_path_stages_submits_and_confirms() {
                 (b"\r".to_vec(), EXPECTED_MUX_VIEWER_SEQ),
             ]
         );
-        assert_eq!(
-            *rig.fake.phase.lock().unwrap(),
-            ScreenPhase::Confirmed
-        );
+        assert_eq!(*rig.fake.phase.lock().unwrap(), ScreenPhase::Confirmed);
     });
 }
 
@@ -335,10 +334,7 @@ fn native_model_choice_unauthorized_after_staging_cancels_with_backspaces() {
                 ),
             ]
         );
-        assert_eq!(
-            *rig.fake.phase.lock().unwrap(),
-            ScreenPhase::EmptyComposer
-        );
+        assert_eq!(*rig.fake.phase.lock().unwrap(), ScreenPhase::EmptyComposer);
     });
 }
 
@@ -370,10 +366,7 @@ fn native_model_choice_picker_search_open_cancels_with_escape() {
                 (b"\x1b".to_vec(), EXPECTED_MUX_VIEWER_SEQ),
             ]
         );
-        assert_eq!(
-            *rig.fake.phase.lock().unwrap(),
-            ScreenPhase::EmptyComposer
-        );
+        assert_eq!(*rig.fake.phase.lock().unwrap(), ScreenPhase::EmptyComposer);
     });
 }
 
@@ -491,7 +484,9 @@ fn native_model_choice_queue_entry_publishes_confirmed_snapshot() {
         assert_eq!(facts["confirmed"]["kind"], "configured");
         assert_eq!(facts["confirmed"]["nativeSessionId"], MODEL_ROOT);
         assert!(facts["rejected"].is_null(), "unexpected rejection: {facts}");
-        assert!(state.configured(MODEL_ROOT, &rig.screen, Some(&rig.catalog)).is_some());
+        assert!(state
+            .configured(MODEL_ROOT, &rig.screen, Some(&rig.catalog))
+            .is_some());
         assert_eq!(
             rig.fake.observed_writes.lock().unwrap().clone(),
             vec![
@@ -736,11 +731,17 @@ fn headed_agy_acp_call_executes_screen_rewind_driver_end_to_end() {
         fake.paint();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !(screen.input_screen_available() && screen.contents().contains(INITIAL_FOOTER)) {
-            assert!(Instant::now() < deadline, "timed out waiting for idle agy screen");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle agy screen"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let owner = Arc::new(AntigravityTurnCompletion::new(Some(MODEL_ROOT.into()), None));
+        let owner = Arc::new(AntigravityTurnCompletion::new(
+            Some(MODEL_ROOT.into()),
+            None,
+        ));
         let harness = super::super::AntigravityNativeHarness {
             model_choice: Arc::new(NativeModelChoice::default()),
             input: Arc::new(DummyInput),

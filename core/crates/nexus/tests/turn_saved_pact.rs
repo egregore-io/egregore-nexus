@@ -276,7 +276,11 @@ fn install_fake_recorder(nexus_home: &Path) -> PathBuf {
             }
         }
     });
-    fs::write(&reg_path, serde_json::to_vec_pretty(&registry_json).unwrap()).unwrap();
+    fs::write(
+        &reg_path,
+        serde_json::to_vec_pretty(&registry_json).unwrap(),
+    )
+    .unwrap();
     fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
     hooks_root
 }
@@ -331,9 +335,27 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
     // - Main Turn 5 (turnId turn_cont, marked incompleteContinuation: true): INCOMPLETE (`incomplete_turn`).
     // - Plus 1,400 filler rows AFTER an old complete turn (`turn_deep`) to prove NO 6x200 cap!
     let mut rows = vec![
-        mk_row(1, 0, "user_input", json!({ "text": "deep prompt", "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 1 }), 5_000),
-        mk_row(1, 1, "text", json!({ "text": "deep reply", "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 2 }), 5_100),
-        mk_row(1, 2, "turn_end", json!({ "ok": true, "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 3, "pieceCount": 3 }), 5_200),
+        mk_row(
+            1,
+            0,
+            "user_input",
+            json!({ "text": "deep prompt", "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 1 }),
+            5_000,
+        ),
+        mk_row(
+            1,
+            1,
+            "text",
+            json!({ "text": "deep reply", "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 2 }),
+            5_100,
+        ),
+        mk_row(
+            1,
+            2,
+            "turn_end",
+            json!({ "ok": true, "stepNumber": 1, "turnId": "turn_deep", "pieceSeq": 3, "pieceCount": 3 }),
+            5_200,
+        ),
     ];
     for i in 0..1_400u64 {
         rows.push(mk_row(
@@ -399,9 +421,27 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
         .await
         .unwrap();
     let legacy_rows = vec![
-        mk_row(1, 0, "user_input", json!({ "text": "old prompt", "stepNumber": 1 }), 1_000),
-        mk_row(1, 1, "text", json!({ "text": "old reply", "stepNumber": 1 }), 1_100),
-        mk_row(1, 2, "turn_end", json!({ "ok": true, "stepNumber": 1 }), 1_200),
+        mk_row(
+            1,
+            0,
+            "user_input",
+            json!({ "text": "old prompt", "stepNumber": 1 }),
+            1_000,
+        ),
+        mk_row(
+            1,
+            1,
+            "text",
+            json!({ "text": "old reply", "stepNumber": 1 }),
+            1_100,
+        ),
+        mk_row(
+            1,
+            2,
+            "turn_end",
+            json!({ "ok": true, "stepNumber": 1 }),
+            1_200,
+        ),
     ];
     fs::write(
         hooks_root.join(format!("{agent_id}__{}.json", legacy_session.0)),
@@ -608,7 +648,10 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
         json!({ "sessionId": session_id.0, "turnId": "turn_10" }),
     )
     .await;
-    assert!(denied.error.is_some(), "agent must be refused session.turn_saved");
+    assert!(
+        denied.error.is_some(),
+        "agent must be refused session.turn_saved"
+    );
 
     // 8. `live.turn_recorded` carries complete/expectedPieces/recordedPieces/missingPieces/dropped/reason.
     let rec_resp = send_query(
@@ -631,7 +674,11 @@ async fn session_turn_saved_verifies_finalized_turns_and_fails_closed() {
         }),
     )
     .await;
-    assert!(rec_resp.error.is_none(), "live.turn_recorded failed: {:?}", rec_resp.error);
+    assert!(
+        rec_resp.error.is_none(),
+        "live.turn_recorded failed: {:?}",
+        rec_resp.error
+    );
     let (_sub, snap) = state.core_events.subscribe(Default::default());
     let recorded = snap
         .recorded_turns

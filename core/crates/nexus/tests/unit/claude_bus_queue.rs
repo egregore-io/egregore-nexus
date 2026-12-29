@@ -751,10 +751,8 @@ async fn claude_bus_submitted_with_bound_hook_retains_until_late_transcript() {
         true,
     );
     let bus_prompt = "<nexus-batch>  <nexus id=\"m_66666666666666666666666666666666\" from=\"pulse\" kind=\"agent\" scope=\"dm\" target=\"dm:s_triage\" receiver=\"s_triage\">audit posted</nexus>\n</nexus-batch>\n";
-    let accepted = completion.register_bus_accepted_input(
-        bus_prompt.to_string(),
-        Arc::new(NoopBusAcceptance),
-    );
+    let accepted =
+        completion.register_bus_accepted_input(bus_prompt.to_string(), Arc::new(NoopBusAcceptance));
     // Claude fires UserPromptSubmit immediately on enqueue (binding the hook receipt),
     // WITHOUT writing a `.jsonl` `user` or `attachment: queued_command` row yet.
     let submit_hook = parse_hook_record(

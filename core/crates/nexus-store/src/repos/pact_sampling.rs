@@ -69,7 +69,9 @@ impl EvidenceLookupError {
             || lower.contains("disconnected")
         {
             Self::Unavailable
-        } else if lower.contains("invalid") || lower.contains("parse") || lower.contains("malformed")
+        } else if lower.contains("invalid")
+            || lower.contains("parse")
+            || lower.contains("malformed")
         {
             Self::InvalidResponse
         } else {
@@ -641,7 +643,11 @@ pub async fn lookup_store_evidence(
         store,
         candidate,
         &["proxy", "input_seen", "delivery.proxy.input_seen"],
-        &["delivery.proxy.input_seen", "proxy.input_seen", "input_seen"],
+        &[
+            "delivery.proxy.input_seen",
+            "proxy.input_seen",
+            "input_seen",
+        ],
     )
     .await;
     (pact, proxy)
@@ -708,9 +714,13 @@ pub async fn run_presweep_pact_samples_if_needed(
 
     let mut reports = Vec::with_capacity(pending_ids.len());
     for migration_id in pending_ids {
-        let report =
-            sample_imported_cohort_with_store_evidence(store, &migration_id, now_ms, PACT_SAMPLE_MAX)
-                .await?;
+        let report = sample_imported_cohort_with_store_evidence(
+            store,
+            &migration_id,
+            now_ms,
+            PACT_SAMPLE_MAX,
+        )
+        .await?;
         let marker_key = format!("{PACT_SAMPLED_STATE_PREFIX}{migration_id}");
         let summary_json = serde_json::json!({
             "migration_id": report.migration_id,
@@ -749,8 +759,7 @@ mod tests {
     struct FieldBuf(String);
     impl Visit for FieldBuf {
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .push_str(&format!("{}={:?} ", field.name(), value));
+            self.0.push_str(&format!("{}={:?} ", field.name(), value));
         }
         fn record_str(&mut self, field: &Field, value: &str) {
             self.0.push_str(&format!("{}={} ", field.name(), value));
@@ -818,7 +827,10 @@ mod tests {
             PactEvidenceStatus::Unverified
         );
         assert_eq!(
-            evaluate_evidence(Err(EvidenceLookupError::Timeout), Ok(EvidenceMatch::Missing)),
+            evaluate_evidence(
+                Err(EvidenceLookupError::Timeout),
+                Ok(EvidenceMatch::Missing)
+            ),
             PactEvidenceStatus::Unverified
         );
     }
@@ -944,7 +956,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_evidence_resolves_real_sessions_rejects_contradictions_and_surfaces_lookup_errors() {
+    async fn store_evidence_resolves_real_sessions_rejects_contradictions_and_surfaces_lookup_errors(
+    ) {
         let daemon = DaemonStore::open(":memory:").await.unwrap();
         let store = daemon.compatibility_store();
         let now_ms = 20 * 24 * 60 * 60 * 1000;
@@ -1058,11 +1071,7 @@ mod tests {
         );
 
         // 6. Lookup error on sessions table MUST NOT be swallowed -> Err -> Unverified!
-        store
-            .conn
-            .execute("DROP TABLE sessions", ())
-            .await
-            .unwrap();
+        store.conn.execute("DROP TABLE sessions", ()).await.unwrap();
         let (pact_err, proxy_err) = lookup_store_evidence(&store, &mk("m_real_sess")).await;
         assert_eq!(pact_err, Ok(EvidenceMatch::Missing));
         assert!(

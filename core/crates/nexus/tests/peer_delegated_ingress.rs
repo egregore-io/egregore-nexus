@@ -474,7 +474,10 @@ fn spawn_daemon_ipc_admits_uuid_and_renamed_legacy_peer_deliveries_and_resumes_r
             post_rename_remove_member.error
         );
 
-        let post_rename_dm_idem = format!("peer:dm:{uuid_ns}:agent:{}:d_dm_post_1", sender_agent_agent_id);
+        let post_rename_dm_idem = format!(
+            "peer:dm:{uuid_ns}:agent:{}:d_dm_post_1",
+            sender_agent_agent_id
+        );
         let post_rename_dm = daemon_ipc::call_daemon_ipc(
             home.path(),
             DaemonIpcRequest {
@@ -538,7 +541,10 @@ fn spawn_daemon_ipc_admits_uuid_and_renamed_legacy_peer_deliveries_and_resumes_r
         assert!(post_rename_th.error.is_none(), "{:?}", post_rename_th.error);
 
         // 4. Legacy backfilled link (`peer:milan:...`) after rename (`operator@milan-laptop`) also passes!
-        let legacy_dm_idem = format!("peer:dm:{legacy_ns}:agent:{}:d_legacy_1", sender_agent_agent_id);
+        let legacy_dm_idem = format!(
+            "peer:dm:{legacy_ns}:agent:{}:d_legacy_1",
+            sender_agent_agent_id
+        );
         let legacy_dm = daemon_ipc::call_daemon_ipc(
             home.path(),
             DaemonIpcRequest {

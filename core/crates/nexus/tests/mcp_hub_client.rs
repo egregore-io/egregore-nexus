@@ -58,11 +58,15 @@ fn register_fake_mcp_hub_plugin(nexus_home: &Path, state_dir_name: &str) -> Path
         }
     });
     let reg_path = nexus_home.join("plugins").join("registry.json");
-    write_private_file_atomic(&reg_path, &serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+    write_private_file_atomic(&reg_path, &serde_json::to_string_pretty(&registry).unwrap())
+        .unwrap();
     state_dir
 }
 
-async fn spawn_fake_hub_ipc_socket<F>(socket_path: PathBuf, handler: F) -> tokio::task::JoinHandle<()>
+async fn spawn_fake_hub_ipc_socket<F>(
+    socket_path: PathBuf,
+    handler: F,
+) -> tokio::task::JoinHandle<()>
 where
     F: Fn(&str, Value) -> Result<Value, (&'static str, String)> + Send + Sync + 'static,
 {
@@ -172,7 +176,10 @@ async fn issue_health_and_revoke_strictly_over_plugin_ipc_socket() {
         assert!(guard.is_armed());
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert_eq!(revoked_tokens.lock().unwrap().as_slice(), &["nxmcp_live_tok_1"]);
+    assert_eq!(
+        revoked_tokens.lock().unwrap().as_slice(),
+        &["nxmcp_live_tok_1"]
+    );
 
     let count = revoke_tokens_best_effort(
         dir.path(),

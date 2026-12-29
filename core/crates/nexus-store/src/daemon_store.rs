@@ -298,9 +298,10 @@ impl DaemonStore {
             crate::StoreLocation::parse(identity_path)
         {
             if let Ok(Some(old_marker)) = identity.schema_upgrade_needed().await {
-                if let Err(err) =
-                    crate::backup::backup_database_before_migration(Path::new(file_path), &old_marker)
-                {
+                if let Err(err) = crate::backup::backup_database_before_migration(
+                    Path::new(file_path),
+                    &old_marker,
+                ) {
                     tracing::warn!(
                         target: "nexus_store::backup",
                         path = %file_path,
@@ -333,7 +334,9 @@ impl DaemonStore {
             .map_err(store_error)?;
         identity
             .conn
-            .execute_batch(include_str!("../../../migrations/0005_core_thread_messages.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/0005_core_thread_messages.sql"
+            ))
             .await
             .map_err(store_error)?;
         // T-1868 Slice 1b: idempotent column upgrades for existing nexus.db stores before
@@ -349,8 +352,7 @@ impl DaemonStore {
             "INTEGER NOT NULL DEFAULT 0",
         )
         .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "model_report_json", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "model_report_json", "TEXT").await?;
         ensure_column_if_missing(
             &identity,
             "agent_runtimes",
@@ -358,12 +360,10 @@ impl DaemonStore {
             "TEXT",
         )
         .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT").await?;
         ensure_column_if_missing(&identity, "agent_runtimes", "account_login_handle", "TEXT")
             .await?;
-        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT")
-            .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_name", "TEXT").await?;
         identity
             .conn
             .execute_batch(
@@ -438,12 +438,16 @@ impl DaemonStore {
 
         transport
             .conn
-            .execute_batch(include_str!("../../../migrations/transport/0002_history_outbox.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/transport/0002_history_outbox.sql"
+            ))
             .await
             .map_err(store_error)?;
         transport
             .conn
-            .execute_batch(include_str!("../../../migrations/transport/0003_hook_notices.sql"))
+            .execute_batch(include_str!(
+                "../../../migrations/transport/0003_hook_notices.sql"
+            ))
             .await
             .map_err(store_error)?;
         ensure_column_if_missing(
@@ -696,7 +700,9 @@ async fn reconcile_transport_on_boot(
     };
 
     let ts = now();
-    let tx = transport.begin_write_txn("transport_boot_reconcile").await?;
+    let tx = transport
+        .begin_write_txn("transport_boot_reconcile")
+        .await?;
     let res = async {
         let cleared_live = tx.execute("DELETE FROM live_sessions", ()).await?
             + tx.execute("DELETE FROM sessions", ()).await?;
@@ -799,10 +805,7 @@ async fn reconcile_transport_on_boot(
         let mut dropped_orphan_in_flight = 0u64;
         for id in orphan_ids {
             dropped_orphan_in_flight += tx
-                .execute(
-                    "DELETE FROM in_flight WHERE in_flight_id = ?1",
-                    params![id],
-                )
+                .execute("DELETE FROM in_flight WHERE in_flight_id = ?1", params![id])
                 .await?;
         }
 
@@ -863,7 +866,10 @@ pub async fn reconcile_upgrade_binding_parity(
 
     let conn = store.identity_conn();
     let mut done_rows = conn
-        .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+        .query(
+            "SELECT value FROM daemon_state WHERE key = ?1",
+            [MARKER_KEY],
+        )
         .await
         .map_err(store_error)?;
     if done_rows.next().await.map_err(store_error)?.is_some() {
@@ -890,7 +896,10 @@ pub async fn reconcile_upgrade_binding_parity(
         .await?;
     let outcome: Result<(), NexusError> = async {
         let mut recheck = tx
-            .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+            .query(
+                "SELECT value FROM daemon_state WHERE key = ?1",
+                [MARKER_KEY],
+            )
             .await?;
         if recheck.next().await.map_err(store_error)?.is_some() {
             return Ok(());

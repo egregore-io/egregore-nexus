@@ -549,10 +549,8 @@ impl JsonRpc {
         timeout: Duration,
         admit: impl FnOnce(&mut dyn FnMut() -> Result<(), CodexRpcError>) -> Result<(), CodexRpcError>,
     ) -> Result<Value, CodexRpcError> {
-        self.request_prepared_with_timeout(method, timeout, |submit| {
-            admit(&mut || submit(&params))
-        })
-        .await
+        self.request_prepared_with_timeout(method, timeout, |submit| admit(&mut || submit(&params)))
+            .await
     }
 
     /// Wait for the writer before choosing the payload. The owner can stage and admit the

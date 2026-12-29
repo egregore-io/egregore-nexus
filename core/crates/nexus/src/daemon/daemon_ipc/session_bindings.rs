@@ -14,8 +14,9 @@ use std::path::Path;
 
 use super::*;
 use nexus_store::repos::{
-    load_pinned_operator_public_key_in_dir, DeliveryObligations, DeveloperEvents, SessionBindingRow,
-    SessionBindings, SignedTierPayload, UpdateSessionBindingAuth, AGENT_LIFECYCLE_TOPIC,
+    load_pinned_operator_public_key_in_dir, DeliveryObligations, DeveloperEvents,
+    SessionBindingRow, SessionBindings, SignedTierPayload, UpdateSessionBindingAuth,
+    AGENT_LIFECYCLE_TOPIC,
 };
 
 use crate::cli::plugin_registry::operator_public_key_dir;

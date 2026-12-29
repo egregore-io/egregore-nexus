@@ -314,7 +314,12 @@ async fn handle_messages_page(
             .await
         {
             for agent in agents {
-                if let Some(name) = agent.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(name) = agent
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     id_to_name.insert(agent.agent_id.clone(), name.to_string());
                     name_to_ids
                         .entry(name.to_string())
