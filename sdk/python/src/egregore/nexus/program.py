@@ -341,8 +341,8 @@ class ProgramIdentity:
 
     def gateway_token_sync(
         self,
-        *,
         origin: str | None = None,
+        *,
         force_refresh: bool = False,
         ttl_ms: int | None = None,
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
@@ -416,8 +416,8 @@ class ProgramIdentity:
 
     async def gateway_token(
         self,
-        *,
         origin: str | None = None,
+        *,
         force_refresh: bool = False,
         ttl_ms: int | None = None,
         timeout_ms: int = DEFAULT_TIMEOUT_MS,
@@ -465,8 +465,8 @@ def _cached_mint_matches_live_state(
 
 
 def connect_program_sync(
-    *,
     name: str | None = None,
+    *,
     child: str | None = None,
     nexus_home: str | os.PathLike[str] | None = None,
     project: str = "default",
@@ -544,8 +544,8 @@ def connect_program_sync(
 
 
 async def connect_program(
-    *,
     name: str | None = None,
+    *,
     child: str | None = None,
     nexus_home: str | os.PathLike[str] | None = None,
     project: str = "default",

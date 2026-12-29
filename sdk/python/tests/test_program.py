@@ -222,8 +222,8 @@ class ProgramIdentityTests(unittest.TestCase):
                 self.assertEqual(ident.delegation_scope, "full_operator")
                 self.assertEqual(ident.delegation_chain, ("local-operator", "sample"))
 
-                # Cached gateway token is reused for the same origin.
-                t1 = ident.gateway_token_sync(origin="http://127.0.0.1:4100/")
+                # Cached gateway token is reused for the same origin (positional and keyword).
+                t1 = ident.gateway_token_sync("http://127.0.0.1:4100/")
                 t2 = ident.gateway_token_sync(origin="http://127.0.0.1:4100")
                 self.assertEqual(t1.token, t2.token)
                 self.assertEqual(t1.origin, "http://127.0.0.1:4100")
@@ -239,7 +239,7 @@ class ProgramIdentityTests(unittest.TestCase):
                 state["unlocked"] = True
                 state["epoch"] = "epoch-2"
                 state["session"] = "s_sys_2"
-                ident2 = connect_program_sync(name="sample", nexus_home=tmp)
+                ident2 = connect_program_sync("sample", nexus_home=tmp)
                 self.assertEqual(state["mints"], 2)
                 self.assertEqual(ident2.session_id, "s_sys_2")
                 self.assertTrue(ident2.operator_session_unlocked)
