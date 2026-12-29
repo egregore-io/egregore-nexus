@@ -9,6 +9,11 @@ if TYPE_CHECKING:
     from .agents import Agents
     from .inbox import Inbox
     from .notifications import Notifications
+    from .job_runner import (
+        DEFAULT_BACKOFF_MS, DEFAULT_MAX_FAILURES, FileJobStateStore, JobContext,
+        JobRunner, JobSpec, MemoryJobStateStore, create_job_runner, define_job,
+        make_job_idempotency_key, verbatim_error_text,
+    )
     from .identities import BoundIdentities, Identities, IdentityError, bind_identities
     from .acp_client import AcpAuth, AcpClient
     from .acp_json import AcpFrame, JsonNumber, AcpProtocolError
@@ -33,6 +38,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Nexus", "NexusConfigError", "nexus", "Messaging", "Bus", "Agents", "Inbox", "Notifications",
+    "DEFAULT_BACKOFF_MS", "DEFAULT_MAX_FAILURES", "FileJobStateStore", "JobContext",
+    "JobRunner", "JobSpec", "MemoryJobStateStore", "create_job_runner", "define_job",
+    "make_job_idempotency_key", "verbatim_error_text",
     "BoundIdentities", "Identities", "IdentityError", "bind_identities",
     "AcpAuth", "AcpClient",
     "AcpChannel", "AcpFrame", "JsonNumber", "AcpProtocolError", "AcpRemoteError",
@@ -75,6 +83,13 @@ def __getattr__(name):
     elif name == "Notifications":
         from .notifications import Notifications
         value = Notifications
+    elif name in (
+        "DEFAULT_BACKOFF_MS", "DEFAULT_MAX_FAILURES", "FileJobStateStore", "JobContext",
+        "JobRunner", "JobSpec", "MemoryJobStateStore", "create_job_runner", "define_job",
+        "make_job_idempotency_key", "verbatim_error_text",
+    ):
+        from . import job_runner
+        value = getattr(job_runner, name)
     elif name in ("BoundIdentities", "Identities", "IdentityError", "bind_identities"):
         from . import identities
         value = getattr(identities, name)
