@@ -79,6 +79,8 @@ fn spawn_request() -> SpawnRequest {
         headless: true,
         backend: None,
         auto_reply: None,
+        model: None,
+        effort: None,
         launch_config: None,
     }
 }

@@ -114,6 +114,8 @@ async fn launch_claude(state: &AppState, name: &str) -> SessionId {
             harness_args: Vec::new(),
             backend: None,
             auto_reply: None,
+            model: None,
+            effort: None,
             launch_config: None,
         },
     )

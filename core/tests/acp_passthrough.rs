@@ -167,6 +167,8 @@ async fn full_acp_stream_relays_as_ordered_tagged_agent_updates() {
         harness_args: Vec::new(),
         backend: None,
         auto_reply: None,
+        model: None,
+        effort: None,
         launch_config: None,
     };
     let launched: nexus_contracts::SpawnResponse =
