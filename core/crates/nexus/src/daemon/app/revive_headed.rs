@@ -738,7 +738,7 @@ impl AppState {
         let sid = row.session_id.clone();
         let mut lease = self.acquire_revive_gate(&row).await;
         let mut hold_logged = false;
-        let (mut plan, _permit) = loop {
+        let (mut plan, _permit, deferred_stop_clear) = loop {
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
             // The original planner owns live/thread identity proof. It probes a cold branch
@@ -819,7 +819,15 @@ impl AppState {
                             "conditional recovery found an existing native owner",
                         ));
                     }
-                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                    // A failed ACP load must leave a stopped conversation protected from
+                    // automatic wakes, which can otherwise fall back to session/new.
+                    let deferred_stop_clear = authority == EnsureAuthority::ExplicitOperatorResume
+                        && matches!(&plan, RevivePlan::Acp(..))
+                        && self
+                            .is_stopped_checked(&sid.0, row.agent_id.as_deref().unwrap_or_default())
+                            .await
+                            .map_err(|e| e.to_contract_error())?;
+                    if authority == EnsureAuthority::ExplicitOperatorResume && !deferred_stop_clear {
                         self.clear_operator_stop_under_lease(
                             &lease,
                             &sid.0,
@@ -831,7 +839,7 @@ impl AppState {
                             .map_err(|e| e.to_contract_error())?;
                         revocation_epoch = lease.revocation_epoch();
                     }
-                    break (plan, permit);
+                    break (plan, permit, deferred_stop_clear);
                 }
                 Err(PlanRejection::ReadinessHold(reason)) => {
                     if authority == EnsureAuthority::ExplicitOperatorResume {
@@ -1051,6 +1059,19 @@ impl AppState {
             return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
         }
         let lease = self.acquire_revive_gate(&row).await;
+        // Only a successful, epoch-checked bind can lift the original stop.
+        let finish_resume = || async {
+            if deferred_stop_clear {
+                self.clear_operator_stop_under_lease(&lease, &sid.0, row.agent_id.as_deref())
+                    .await?;
+                self.enroll_supervision_locked(&row, true)
+                    .await
+                    .map_err(|e| e.to_contract_error())?;
+            }
+            self.complete_supervision_resume_locked(&row)
+                .await
+                .map_err(|e| e.to_contract_error())
+        };
         match Box::pin(self.bind_published_runtime_locked(
             &lease,
             u,
@@ -1062,9 +1083,8 @@ impl AppState {
         .await
         {
             Ok(outcome) => {
-                if let Err(error) = self.complete_supervision_resume_locked(&row).await {
+                if let Err(err) = finish_resume().await {
                     self.teardown_failed_operator_stop_clear(&sid).await;
-                    let err = error.to_contract_error();
                     tracing::warn!(
                         target: nexus_common::STRUCTURED_EVENT_TARGET,
                         event = "agent.resume.failed",
@@ -1103,13 +1123,13 @@ impl AppState {
             Err(BindFailure::Loser(loser, loss)) => {
                 let conditional = matches!(authority, EnsureAuthority::ConditionalRecovery(_));
                 let enrollment = if matches!(loss, BindLoss::AlreadyLive) && !conditional {
-                    self.complete_supervision_resume_locked(&row).await
+                    finish_resume().await
                 } else {
                     Ok(())
                 };
                 drop(lease);
                 loser.dispose_loser().await;
-                enrollment.map_err(|e| e.to_contract_error())?;
+                enrollment?;
                 match loss {
                     BindLoss::AlreadyLive if conditional => Err(pty_err(
                         "conditional recovery lost native ownership admission",
