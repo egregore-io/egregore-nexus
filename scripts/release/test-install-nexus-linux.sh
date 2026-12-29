@@ -160,16 +160,22 @@ grep -q 'RECOVERED:rel-new' "$B4/output.log" || { echo "FAIL case4: did not reco
 echo "PASS case4: real backup_pre_switch_state WAL copy failure aborts switch and recovers services"
 
 # Case 5: Migrates NEXUS_RECORDING_ROOT from nexus-gateway.service + drop-in override
-# into mode-0600 recording-root.json BEFORE systemctl stop.
+# into mode-0600 nexus.toml [recording].root BEFORE systemctl stop, preserving existing settings
+# and leaving the Gateway unit intact for rollback.
 B5="$(make_fixture case5)"
-mkdir -p "$B5/xdg/systemd/user/nexus-gateway.service.d"
-cat > "$B5/xdg/systemd/user/nexus-gateway.service" <<'EOF'
-[Service]
-Environment="NEXUS_RECORDING_ROOT=/custom/base-recordings"
+mkdir -p "$B5/xdg/systemd/user/nexus-gateway.service.d" "$B5/custom/base-recordings" "$B5/custom/override recordings"
+cat > "$B5/home/nexus.toml" <<'EOF'
+# existing operator setting
+[peer]
+allow_talk_links = true
 EOF
-cat > "$B5/xdg/systemd/user/nexus-gateway.service.d/10-override.conf" <<'EOF'
+cat > "$B5/xdg/systemd/user/nexus-gateway.service" <<EOF
 [Service]
-Environment="NEXUS_RECORDING_ROOT=/custom/override recordings"
+Environment="NEXUS_RECORDING_ROOT=${B5}/custom/base-recordings"
+EOF
+cat > "$B5/xdg/systemd/user/nexus-gateway.service.d/10-override.conf" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${B5}/custom/override recordings"
 EOF
 RC5="$(run_harness case5 "$B5" '
   export XDG_CONFIG_HOME="'"$B5"'/xdg"
@@ -190,29 +196,34 @@ RC5="$(run_harness case5 "$B5" '
   do_install
 ')"
 [[ "$RC5" -eq 0 ]] || { echo "FAIL case5: expected rc=0, got $RC5"; cat "$B5/output.log"; exit 1; }
-[[ "$(stat -c '%a' "$B5/home/recording-root.json")" == "600" ]] || { echo "FAIL case5: expected mode 600"; exit 1; }
-[[ "$(cat "$B5/home/recording-root.json")" == '{"root":"/custom/override recordings"}' ]] || {
-  echo "FAIL case5: unexpected recording-root.json: $(cat "$B5/home/recording-root.json")"
+[[ ! -e "$B5/home/recording-root.json" ]] || { echo "FAIL case5: must not write recording-root.json"; exit 1; }
+[[ "$(stat -c '%a' "$B5/home/nexus.toml")" == "600" ]] || { echo "FAIL case5: expected mode 600"; exit 1; }
+grep -q 'allow_talk_links = true' "$B5/home/nexus.toml" || { echo "FAIL case5: lost existing nexus.toml setting"; exit 1; }
+grep -q '^\[recording\]$' "$B5/home/nexus.toml" || { echo "FAIL case5: missing [recording] section"; exit 1; }
+grep -Fq "root = \"${B5}/custom/override recordings\"" "$B5/home/nexus.toml" || {
+  echo "FAIL case5: unexpected nexus.toml:"
+  cat "$B5/home/nexus.toml"
   exit 1
 }
-python3 - "$B5/output.log" <<'PY'
-import sys
-text = open(sys.argv[1], encoding="utf-8").read()
-assert "recording_root_migrated:gateway_unit:/custom/override recordings" in text, text
-PY
-echo "PASS case5: migrates Gateway unit + drop-in override to mode-0600 recording-root.json"
+grep -Fq "NEXUS_RECORDING_ROOT=${B5}/custom/override recordings" "$B5/xdg/systemd/user/nexus-gateway.service.d/10-override.conf" || {
+  echo "FAIL case5: modified Gateway drop-in"
+  exit 1
+}
+echo "PASS case5: migrates Gateway unit + drop-in override to mode-0600 nexus.toml [recording].root"
 
-# Case 6: Respects systemd Environment= reset and EnvironmentFile=.
+# Case 6: Per systemd.exec(5), EnvironmentFile= overrides Environment=, and empty resets clear
+# pending files BEFORE reading them.
 B6="$(make_fixture case6)"
-mkdir -p "$B6/xdg/systemd/user/nexus-gateway.service.d"
-printf 'NEXUS_RECORDING_ROOT="/from/envfile"\n' > "$B6/gw.env"
-cat > "$B6/xdg/systemd/user/nexus-gateway.service" <<'EOF'
+mkdir -p "$B6/xdg/systemd/user/nexus-gateway.service.d" "$B6/from/envfile"
+printf 'NEXUS_RECORDING_ROOT="%s/from/envfile"\n' "$B6" > "$B6/gw.env"
+cat > "$B6/xdg/systemd/user/nexus-gateway.service" <<EOF
 [Service]
-Environment="NEXUS_RECORDING_ROOT=/stale/base"
+Environment="NEXUS_RECORDING_ROOT=${B6}/inline"
+EnvironmentFile=${B6}/missing-cleared-later.env
 EOF
-cat > "$B6/xdg/systemd/user/nexus-gateway.service.d/20-reset.conf" <<EOF
+cat > "$B6/xdg/systemd/user/nexus-gateway.service.d/20-override.conf" <<EOF
 [Service]
-Environment=
+EnvironmentFile=
 EnvironmentFile=${B6}/gw.env
 EnvironmentFile=-${B6}/missing-optional.env
 EOF
@@ -221,73 +232,90 @@ RC6="$(run_harness case6 "$B6" '
   migrate_recording_root_config
 ')"
 [[ "$RC6" -eq 0 ]] || { echo "FAIL case6: expected rc=0, got $RC6"; cat "$B6/output.log"; exit 1; }
-[[ "$(cat "$B6/home/recording-root.json")" == '{"root":"/from/envfile"}' ]] || {
-  echo "FAIL case6: unexpected recording-root.json: $(cat "$B6/home/recording-root.json")"
+grep -Fq "root = \"${B6}/from/envfile\"" "$B6/home/nexus.toml" || {
+  echo "FAIL case6: EnvironmentFile= did not override Environment=:"
+  cat "$B6/home/nexus.toml"
   exit 1
 }
-echo "PASS case6: respects Environment= reset and EnvironmentFile="
+echo "PASS case6: EnvironmentFile= overrides Environment= and reset skips cleared missing file"
 
-# Case 7: Preserves existing recording-root.json verbatim.
+# Case 7: UnsetEnvironment=NEXUS_RECORDING_ROOT ignores inline and stale live systemctl env.
 B7="$(make_fixture case7)"
-mkdir -p "$B7/xdg/systemd/user"
-cat > "$B7/xdg/systemd/user/nexus-gateway.service" <<'EOF'
+mkdir -p "$B7/xdg/systemd/user/nexus-gateway.service.d" "$B7/home/recordings"
+printf '#!/usr/bin/env bash\necho "NEXUS_RECORDING_ROOT=%s/stale-live"\nexit 0\n' "$B7" > "$B7/bin/systemctl"
+chmod +x "$B7/bin/systemctl"
+cat > "$B7/xdg/systemd/user/nexus-gateway.service" <<EOF
 [Service]
-Environment="NEXUS_RECORDING_ROOT=/other/root"
+Environment="NEXUS_RECORDING_ROOT=${B7}/inline"
 EOF
-printf '{"root":"/existing/keep"}\n' > "$B7/home/recording-root.json"
-chmod 600 "$B7/home/recording-root.json"
+cat > "$B7/xdg/systemd/user/nexus-gateway.service.d/10-unset.conf" <<'EOF'
+[Service]
+UnsetEnvironment=NEXUS_RECORDING_ROOT
+EOF
 RC7="$(run_harness case7 "$B7" '
   export XDG_CONFIG_HOME="'"$B7"'/xdg"
   migrate_recording_root_config
 ')"
 [[ "$RC7" -eq 0 ]] || { echo "FAIL case7: expected rc=0, got $RC7"; cat "$B7/output.log"; exit 1; }
-[[ "$(cat "$B7/home/recording-root.json")" == '{"root":"/existing/keep"}' ]] || {
-  echo "FAIL case7: overwrote existing recording-root.json"
+B7_DEFAULT="${B7}/home"
+B7_DEFAULT="${B7_DEFAULT}/recordings"
+grep -Fq "root = \"${B7_DEFAULT}\"" "$B7/home/nexus.toml" || {
+  echo "FAIL case7: UnsetEnvironment= did not fall back to default:"
+  cat "$B7/home/nexus.toml"
   exit 1
 }
-echo "PASS case7: preserves existing recording-root.json"
+echo "PASS case7: UnsetEnvironment= clears inline and does not fall back to stale live env"
 
-# Case 8: Defaults to $NEXUS_HOME/recordings when Gateway has no NEXUS_RECORDING_ROOT.
+# Case 8: Preserves existing [recording].root in nexus.toml verbatim.
 B8="$(make_fixture case8)"
-mkdir -p "$B8/xdg/systemd/user"
-cat > "$B8/xdg/systemd/user/nexus-gateway.service" <<'EOF'
+mkdir -p "$B8/xdg/systemd/user" "$B8/other/root"
+cat > "$B8/xdg/systemd/user/nexus-gateway.service" <<EOF
 [Service]
-Environment="OTHER_VAR=1"
+Environment="NEXUS_RECORDING_ROOT=${B8}/other/root"
 EOF
+printf '[recording]\nroot = "/existing/keep"\n' > "$B8/home/nexus.toml"
+chmod 600 "$B8/home/nexus.toml"
 RC8="$(run_harness case8 "$B8" '
   export XDG_CONFIG_HOME="'"$B8"'/xdg"
   migrate_recording_root_config
 ')"
 [[ "$RC8" -eq 0 ]] || { echo "FAIL case8: expected rc=0, got $RC8"; cat "$B8/output.log"; exit 1; }
-[[ "$(stat -c '%a' "$B8/home/recording-root.json")" == "600" ]] || { echo "FAIL case8: expected mode 600"; exit 1; }
-[[ "$(cat "$B8/home/recording-root.json")" == "{\"root\":\"$B8/home/recordings\"}" ]] || {
-  echo "FAIL case8: unexpected default recording-root.json: $(cat "$B8/home/recording-root.json")"
+[[ "$(cat "$B8/home/nexus.toml")" == $'[recording]\nroot = "/existing/keep"' ]] || {
+  echo "FAIL case8: overwrote existing nexus.toml:"
+  cat "$B8/home/nexus.toml"
   exit 1
 }
-echo "PASS case8: defaults to NEXUS_HOME/recordings"
+echo "PASS case8: preserves existing [recording].root"
 
-# Case 9: Refuses symlink recording-root.json and never stops services.
+# Case 9: Missing root directory (both custom and default) must NOT be written or created.
 B9="$(make_fixture case9)"
-printf '{"root":"/target"}\n' > "$B9/outside.json"
-ln -s "$B9/outside.json" "$B9/home/recording-root.json"
+mkdir -p "$B9/xdg/systemd/user"
+cat > "$B9/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${B9}/does-not-exist"
+EOF
 RC9="$(run_harness case9 "$B9" '
   export XDG_CONFIG_HOME="'"$B9"'/xdg"
-  verify_staged_runtime() { :; }
-  confirm_warning() { :; }
-  mkdir -p "$RELEASE_DIR/runtime.staging"
-  do_install
+  migrate_recording_root_config
 ')"
-[[ "$RC9" -ne 0 ]] || { echo "FAIL case9: expected non-zero rc for symlink"; exit 1; }
-! grep -q '^--user stop' "$B9/systemctl.log" 2>/dev/null || { echo "FAIL case9: stopped services despite symlink error"; exit 1; }
-echo "PASS case9: refuses symlink recording-root.json before stopping services"
+[[ "$RC9" -eq 0 ]] || { echo "FAIL case9: expected rc=0, got $RC9"; cat "$B9/output.log"; exit 1; }
+[[ ! -e "$B9/home/nexus.toml" ]] || { echo "FAIL case9: wrote missing custom root into nexus.toml"; exit 1; }
+[[ ! -e "$B9/does-not-exist" ]] || { echo "FAIL case9: created missing custom directory"; exit 1; }
+B9B="$(make_fixture case9b)"
+mkdir -p "$B9B/xdg/systemd/user"
+RC9B="$(run_harness case9b "$B9B" '
+  export XDG_CONFIG_HOME="'"$B9B"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC9B" -eq 0 ]] || { echo "FAIL case9b: expected rc=0, got $RC9B"; cat "$B9B/output.log"; exit 1; }
+[[ ! -e "$B9B/home/nexus.toml" ]] || { echo "FAIL case9b: wrote missing default root into nexus.toml"; exit 1; }
+[[ ! -e "$B9B/home/recordings" ]] || { echo "FAIL case9b: created missing default recordings dir"; exit 1; }
+echo "PASS case9: missing custom/default directories are neither written nor created"
 
-# Case 10: Refuses relative NEXUS_RECORDING_ROOT and never stops services.
+# Case 10: Refuses symlink nexus.toml and never stops services.
 B10="$(make_fixture case10)"
-mkdir -p "$B10/xdg/systemd/user"
-cat > "$B10/xdg/systemd/user/nexus-gateway.service" <<'EOF'
-[Service]
-Environment="NEXUS_RECORDING_ROOT=relative/recordings"
-EOF
+printf '[recording]\nroot = "/target"\n' > "$B10/outside.toml"
+ln -s "$B10/outside.toml" "$B10/home/nexus.toml"
 RC10="$(run_harness case10 "$B10" '
   export XDG_CONFIG_HOME="'"$B10"'/xdg"
   verify_staged_runtime() { :; }
@@ -295,9 +323,98 @@ RC10="$(run_harness case10 "$B10" '
   mkdir -p "$RELEASE_DIR/runtime.staging"
   do_install
 ')"
-[[ "$RC10" -ne 0 ]] || { echo "FAIL case10: expected non-zero rc for relative root"; exit 1; }
-! grep -q '^--user stop' "$B10/systemctl.log" 2>/dev/null || { echo "FAIL case10: stopped services despite invalid root"; exit 1; }
-[[ ! -e "$B10/home/recording-root.json" ]] || { echo "FAIL case10: wrote invalid recording-root.json"; exit 1; }
-echo "PASS case10: refuses relative NEXUS_RECORDING_ROOT before stopping services"
+[[ "$RC10" -ne 0 ]] || { echo "FAIL case10: expected non-zero rc for symlink"; exit 1; }
+! grep -q '^--user stop' "$B10/systemctl.log" 2>/dev/null || { echo "FAIL case10: stopped services despite symlink error"; exit 1; }
+echo "PASS case10: refuses symlink nexus.toml before stopping services"
+
+# Case 11: Refuses relative NEXUS_RECORDING_ROOT and never stops services.
+B11="$(make_fixture case11)"
+mkdir -p "$B11/xdg/systemd/user"
+cat > "$B11/xdg/systemd/user/nexus-gateway.service" <<'EOF'
+[Service]
+Environment="NEXUS_RECORDING_ROOT=relative/recordings"
+EOF
+RC11="$(run_harness case11 "$B11" '
+  export XDG_CONFIG_HOME="'"$B11"'/xdg"
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  do_install
+')"
+[[ "$RC11" -ne 0 ]] || { echo "FAIL case11: expected non-zero rc for relative root"; exit 1; }
+! grep -q '^--user stop' "$B11/systemctl.log" 2>/dev/null || { echo "FAIL case11: stopped services despite invalid root"; exit 1; }
+[[ ! -e "$B11/home/nexus.toml" ]] || { echo "FAIL case11: wrote invalid nexus.toml"; exit 1; }
+echo "PASS case11: refuses relative NEXUS_RECORDING_ROOT before stopping services"
+
+# Case 12: EnvironmentFile=/missing then EnvironmentFile= reset succeeds.
+B12="$(make_fixture case12)"
+mkdir -p "$B12/xdg/systemd/user/nexus-gateway.service.d" "$B12/home/recordings"
+cat > "$B12/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+EnvironmentFile=${B12}/missing-required.env
+EOF
+cat > "$B12/xdg/systemd/user/nexus-gateway.service.d/10-clear.conf" <<'EOF'
+[Service]
+EnvironmentFile=
+EOF
+RC12="$(run_harness case12 "$B12" '
+  export XDG_CONFIG_HOME="'"$B12"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC12" -eq 0 ]] || { echo "FAIL case12: expected rc=0, got $RC12"; cat "$B12/output.log"; exit 1; }
+B12_DEFAULT="${B12}/home"
+B12_DEFAULT="${B12_DEFAULT}/recordings"
+grep -Fq "root = \"${B12_DEFAULT}\"" "$B12/home/nexus.toml" || {
+  echo "FAIL case12: unexpected nexus.toml:"
+  cat "$B12/home/nexus.toml"
+  exit 1
+}
+echo "PASS case12: EnvironmentFile=/missing followed by EnvironmentFile= reset succeeds"
+
+# Case 13: Upgrade -> rollback -> upgrade preserves [recording].root and Gateway unit.
+B13="$(make_fixture case13)"
+mkdir -p "$B13/xdg/systemd/user" "$B13/custom/rec"
+cat > "$B13/xdg/systemd/user/nexus-gateway.service" <<EOF
+[Service]
+Environment="NEXUS_RECORDING_ROOT=${B13}/custom/rec"
+EOF
+RC13="$(run_harness case13 "$B13" '
+  export XDG_CONFIG_HOME="'"$B13"'/xdg"
+  verify_staged_runtime() { :; }
+  confirm_warning() { :; }
+  backup_pre_switch_state() { :; }
+  snapshot_pre_switch_lens_plugin() { :; }
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  start_and_wait_stack() { return 0; }
+  upgrade_proxy_plugin_with_retry() { return 0; }
+  upgrade_accounts_plugin_with_retry() { return 0; }
+  upgrade_mcp_hub_plugin_with_retry() { return 0; }
+  upgrade_bundled_plugin_with_retry() { return 0; }
+  upgrade_lens_plugin_with_retry() { return 0; }
+  wait_daemon_ready() { return 0; }
+  wait_gateway_health() { return 0; }
+  verify_post_switch_with_retry() { return 0; }
+  do_install
+  do_rollback
+  mkdir -p "$RELEASE_DIR/runtime.staging"
+  do_install
+')"
+[[ "$RC13" -eq 0 ]] || { echo "FAIL case13: expected rc=0, got $RC13"; cat "$B13/output.log"; exit 1; }
+[[ "$(grep -c '^root = ' "$B13/home/nexus.toml")" -eq 1 ]] || {
+  echo "FAIL case13: duplicate root entries after upgrade->rollback->upgrade:"
+  cat "$B13/home/nexus.toml"
+  exit 1
+}
+grep -Fq "root = \"${B13}/custom/rec\"" "$B13/home/nexus.toml" || {
+  echo "FAIL case13: lost [recording].root:"
+  cat "$B13/home/nexus.toml"
+  exit 1
+}
+grep -Fq "NEXUS_RECORDING_ROOT=${B13}/custom/rec" "$B13/xdg/systemd/user/nexus-gateway.service" || {
+  echo "FAIL case13: Gateway unit modified:"
+  cat "$B13/xdg/systemd/user/nexus-gateway.service"
+  exit 1
+}
+echo "PASS case13: upgrade -> rollback -> upgrade preserves [recording].root and Gateway unit"
 
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
