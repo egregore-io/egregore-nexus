@@ -343,6 +343,46 @@ export class PeerNodeIdMismatchError extends Error {
   }
 }
 
+export class PeerLinkRemovedError extends Error {
+  readonly code = "peer_removed" as const;
+  readonly status = 403 as const;
+
+  constructor(
+    readonly reason: "link_removed" | "invite_predates_removal",
+    readonly linkId?: string,
+    readonly remoteNodeId?: string,
+  ) {
+    super(
+      reason === "invite_predates_removal"
+        ? "peer invite was created before this peer link was removed; create a brand-new invite to re-link"
+        : "peer link has been removed; create a brand-new invite to re-link",
+    );
+    this.name = "PeerLinkRemovedError";
+  }
+}
+
+export interface RemovedPeerLinkRecord {
+  linkId: string;
+  tokenHash: string;
+  remoteNodeId?: string;
+  nodeLabel: string;
+  originNodeId?: string;
+  removedBy?: string;
+  reason?: string;
+  removedAt: number;
+}
+
+export interface RemovePeerLinkResult {
+  removed: boolean;
+  tombstoned: boolean;
+  node: string;
+  linkId?: string;
+  remoteNodeId?: string;
+  removedAt?: number;
+  removedBy?: string;
+  reason?: string;
+}
+
 export async function suggestAvailableNodeAlias(
   db: Pick<Client, "execute">,
   baseNode: string,
@@ -604,6 +644,10 @@ export async function insertPeerLink(
   const tx = await db.transaction("write");
   let targetNode = cleanRequestedNode;
   try {
+    if (await isPeerTokenHashRemoved(tx, tokenHash)) {
+      await tx.rollback();
+      throw new PeerLinkRemovedError("link_removed");
+    }
     if (cleanRemoteNodeId !== null) {
       const existingById = await readPeerLinkRowByRemoteNodeId(tx, cleanRemoteNodeId);
       if (existingById) {
@@ -674,7 +718,11 @@ export async function insertPeerLink(
     }
     return row;
   } catch (error) {
-    if (error instanceof PeerNodeIdConflictError || error instanceof PeerNodeNameConflictError) {
+    if (
+      error instanceof PeerLinkRemovedError ||
+      error instanceof PeerNodeIdConflictError ||
+      error instanceof PeerNodeNameConflictError
+    ) {
       throw error;
     }
     await tx.rollback().catch(() => undefined);
@@ -1290,6 +1338,10 @@ export async function authenticateInboundPeerToken(
   localNodeName?: string,
   options: { claimedNodeId?: string; localNodeId?: string } = {},
 ): Promise<PeerLinkSecretRecord | null> {
+  const removed = await findRemovedPeerLinkByToken(db, token);
+  if (removed) {
+    throw new PeerLinkRemovedError("link_removed", removed.linkId, removed.remoteNodeId);
+  }
   await approveConsumedPeerInviteLinks(db, now);
   const candidates = await listPeerLinkSecrets(db);
   for (const link of candidates) {
@@ -1406,25 +1458,145 @@ export async function markAllPeerLinksDisconnected(db: Client, now = Date.now())
   });
 }
 
-export async function deletePeerLink(db: Client, node: string): Promise<boolean> {
-  if (!(await peerTablesExist(db))) return false;
+export async function isPeerTokenHashRemoved(
+  db: Pick<Client, "execute">,
+  tokenHash: string,
+): Promise<boolean> {
+  if (!(await peerRemovedLinksTableExists(db))) return false;
+  const clean = tokenHash.trim().toLowerCase();
+  if (!clean) return false;
+  const res = await db.execute({
+    sql: "SELECT 1 FROM gateway_peer_removed_links WHERE token_hash = ? LIMIT 1",
+    args: [clean],
+  });
+  return res.rows.length > 0;
+}
+
+export async function findRemovedPeerLinkByToken(
+  db: Pick<Client, "execute">,
+  token: string,
+): Promise<RemovedPeerLinkRecord | null> {
+  if (!(await peerRemovedLinksTableExists(db))) return null;
+  const candidates = await db.execute({
+    sql: `SELECT link_id, token_hash, remote_node_id, node_label, origin_node_id, removed_by, reason, removed_at
+          FROM gateway_peer_removed_links
+          ORDER BY removed_at DESC`,
+  });
+  for (const row of candidates.rows) {
+    if (verifyPeerTokenHash(token, String(row.token_hash))) {
+      return toRemovedPeerLinkRecord(row);
+    }
+  }
+  return null;
+}
+
+export async function getLatestRemovedPeerByRemoteNodeId(
+  db: Pick<Client, "execute">,
+  remoteNodeId: string,
+): Promise<RemovedPeerLinkRecord | null> {
+  if (!(await peerRemovedLinksTableExists(db))) return null;
+  const clean = remoteNodeId.trim().toLowerCase();
+  if (!isValidNodeUuid(clean)) return null;
+  const res = await db.execute({
+    sql: `SELECT link_id, token_hash, remote_node_id, node_label, origin_node_id, removed_by, reason, removed_at
+          FROM gateway_peer_removed_links
+          WHERE remote_node_id = ?
+          ORDER BY removed_at DESC, link_id ASC
+          LIMIT 1`,
+    args: [clean],
+  });
+  const row = res.rows[0];
+  return row ? toRemovedPeerLinkRecord(row) : null;
+}
+
+function toRemovedPeerLinkRecord(row: Row): RemovedPeerLinkRecord {
+  return {
+    linkId: String(row.link_id),
+    tokenHash: String(row.token_hash),
+    remoteNodeId: optionalString(row.remote_node_id)?.toLowerCase(),
+    nodeLabel: String(row.node_label),
+    originNodeId: optionalString(row.origin_node_id)?.toLowerCase(),
+    removedBy: optionalString(row.removed_by),
+    reason: optionalString(row.reason),
+    removedAt: Number(row.removed_at ?? 0),
+  };
+}
+
+export async function removePeerLinkPermanently(
+  db: Client,
+  node: string,
+  options: {
+    actorKind?: "local_admin" | "peer_notice" | "owner_sync";
+    actorId?: string | null;
+    reason?: string | null;
+    originNodeId?: string | null;
+    expectedGeneration?: number;
+    expectedLinkId?: string | null;
+    now?: number;
+  } = {},
+): Promise<RemovePeerLinkResult> {
+  const normalized = node.trim().toLowerCase();
+  if (!(await peerTablesExist(db))) {
+    return { removed: false, tombstoned: false, node: normalized };
+  }
   const hasRetiredLabels = await peerRetiredLabelsTableExists(db);
+  const hasRemovedLinks = await peerRemovedLinksTableExists(db);
   const hasDmOutbox = await peerDmOutboxTableExists(db);
-  const now = Date.now();
+  const now = options.now ?? Date.now();
+  const actorKind = options.actorKind ?? "local_admin";
+  const actorId = options.actorId?.trim() || null;
+  const removedBy = actorId ? `${actorKind}:${actorId}` : actorKind;
+  const reason = options.reason?.trim().slice(0, 256) || null;
+  const originNodeId =
+    options.originNodeId && isValidNodeUuid(options.originNodeId)
+      ? options.originNodeId.trim().toLowerCase()
+      : null;
+
   const tx = await db.transaction("write");
   try {
     const existingRes = await tx.execute({
-      sql: "SELECT link_id, remote_node_id FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
-      args: [node],
+      sql: "SELECT link_id, generation, token_hash, remote_node_id FROM gateway_peer_links WHERE node_name = ? LIMIT 1",
+      args: [normalized],
     });
     const existing = existingRes.rows[0];
     if (!existing) {
       await tx.rollback();
-      return false;
+      return { removed: false, tombstoned: false, node: normalized };
     }
+    const existingLinkId = optionalString(existing.link_id) ?? normalized;
+    const existingGeneration = Number(existing.generation);
+    if (
+      (options.expectedGeneration !== undefined && existingGeneration !== options.expectedGeneration) ||
+      (options.expectedLinkId && existingLinkId !== options.expectedLinkId)
+    ) {
+      await tx.rollback();
+      return { removed: false, tombstoned: false, node: normalized };
+    }
+    const existingTokenHash = String(existing.token_hash ?? "").trim().toLowerCase();
+    const existingRemoteNodeId = optionalString(existing.remote_node_id)?.toLowerCase() ?? null;
+
+    let tombstoned = false;
+    if (hasRemovedLinks && existingTokenHash) {
+      await tx.execute({
+        sql: `INSERT INTO gateway_peer_removed_links
+                (link_id, token_hash, remote_node_id, node_label, origin_node_id, removed_by, reason, removed_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(link_id) DO NOTHING`,
+        args: [
+          existingLinkId,
+          existingTokenHash,
+          existingRemoteNodeId,
+          normalized,
+          originNodeId,
+          removedBy,
+          reason,
+          now,
+        ],
+      });
+      tombstoned = true;
+    }
+
     if (hasRetiredLabels) {
-      const existingLinkId = optionalString(existing.link_id) ?? node;
-      const existingRemoteNodeId = optionalString(existing.remote_node_id)?.toLowerCase() ?? null;
       await tx.execute({
         sql: `INSERT INTO gateway_peer_retired_labels (label, link_id, remote_node_id, retired_at)
               VALUES (?, ?, ?, ?)
@@ -1432,45 +1604,60 @@ export async function deletePeerLink(db: Client, node: string): Promise<boolean>
                 link_id = excluded.link_id,
                 remote_node_id = COALESCE(excluded.remote_node_id, gateway_peer_retired_labels.remote_node_id),
                 retired_at = excluded.retired_at`,
-        args: [node, existingLinkId, existingRemoteNodeId, now],
+        args: [normalized, existingLinkId, existingRemoteNodeId, now],
       });
     }
     await tx.execute({
       sql: "DELETE FROM gateway_peer_remote_agents WHERE node_name = ?",
-      args: [node],
+      args: [normalized],
     });
     await tx.execute({
       sql: "DELETE FROM gateway_peer_shared_threads WHERE node_name = ?",
-      args: [node],
+      args: [normalized],
     });
     await tx.execute({
       sql: "DELETE FROM gateway_peer_thread_deliveries WHERE peer_node = ?",
-      args: [node],
+      args: [normalized],
     });
     await tx.execute({
       sql: "DELETE FROM gateway_peer_dm_deliveries WHERE peer_node = ?",
-      args: [node],
+      args: [normalized],
     });
     if (hasDmOutbox) {
       await tx.execute({
         sql: "DELETE FROM gateway_peer_dm_outbox WHERE peer_node = ?",
-        args: [node],
+        args: [normalized],
       });
     }
     await tx.execute({
       sql: "DELETE FROM gateway_peer_grants WHERE node_name = ?",
-      args: [node],
+      args: [normalized],
     });
     const res = await tx.execute({
       sql: "DELETE FROM gateway_peer_links WHERE node_name = ?",
-      args: [node],
+      args: [normalized],
     });
     await tx.commit();
-    return Number(res.rowsAffected ?? 0) > 0;
+    const removed = Number(res.rowsAffected ?? 0) > 0;
+    return {
+      removed,
+      tombstoned: removed && tombstoned,
+      node: normalized,
+      linkId: existingLinkId,
+      remoteNodeId: existingRemoteNodeId ?? undefined,
+      removedAt: now,
+      removedBy,
+      reason: reason ?? undefined,
+    };
   } catch (error) {
     await tx.rollback().catch(() => undefined);
     throw error;
   }
+}
+
+export async function deletePeerLink(db: Client, node: string): Promise<boolean> {
+  const result = await removePeerLinkPermanently(db, node);
+  return result.removed;
 }
 
 /**
@@ -3006,7 +3193,7 @@ export async function consumeInboundPeerInvite(
     throw new PeerNodeIdConflictError(rawClaimedNodeId, "local_node");
   }
   const candidates = await db.execute({
-    sql: `SELECT invite_id, node_name, mode, owner_agent_id, owner_name, token_hash, expires_at, grants_json, visibility_json
+    sql: `SELECT invite_id, node_name, mode, owner_agent_id, owner_name, token_hash, created_at, expires_at, grants_json, visibility_json
           FROM gateway_peer_invites
           WHERE typeof(protocol_version) = 'integer' AND protocol_version >= ${MIN_LINK_PROTOCOL_VERSION} AND consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?`,
     args: [now],
@@ -3021,6 +3208,7 @@ export async function consumeInboundPeerInvite(
   if (!matched) return null;
 
   const inviteId = String(matched.invite_id);
+  const inviteCreatedAt = Number(matched.created_at ?? 0);
   const rawInviteNode = String(matched.node_name);
   let wireNode: string;
   let isWildcard = false;
@@ -3049,7 +3237,22 @@ export async function consumeInboundPeerInvite(
   const tx = await db.transaction("write");
   let node = wireNode;
   try {
+    if (await isPeerTokenHashRemoved(tx, tokenHash)) {
+      await tx.rollback();
+      throw new PeerLinkRemovedError("link_removed");
+    }
     if (rawClaimedNodeId !== null) {
+      // Compare both timestamps on this host's own clock to prevent cross-host clock skew
+      // and ensure an invite created before a peer removal can never re-admit that node.
+      const latestRemoval = await getLatestRemovedPeerByRemoteNodeId(tx, rawClaimedNodeId);
+      if (latestRemoval && inviteCreatedAt <= latestRemoval.removedAt) {
+        await tx.rollback();
+        throw new PeerLinkRemovedError(
+          "invite_predates_removal",
+          latestRemoval.linkId,
+          rawClaimedNodeId,
+        );
+      }
       const existingById = await readPeerLinkRowByRemoteNodeId(tx, rawClaimedNodeId);
       if (existingById) {
         await tx.rollback();
@@ -3169,7 +3372,11 @@ export async function consumeInboundPeerInvite(
       remoteNodeId: optionalString(row.remote_node_id),
     };
   } catch (error) {
-    if (error instanceof PeerNodeIdConflictError || error instanceof PeerNodeNameConflictError) {
+    if (
+      error instanceof PeerLinkRemovedError ||
+      error instanceof PeerNodeIdConflictError ||
+      error instanceof PeerNodeNameConflictError
+    ) {
       throw error;
     }
     await tx.rollback().catch(() => undefined);
@@ -3225,6 +3432,10 @@ async function peerTablesExist(db: Pick<Client, "execute">): Promise<boolean> {
 
 async function peerRetiredLabelsTableExists(db: Pick<Client, "execute">): Promise<boolean> {
   return probePeerTable(db, "SELECT 1 FROM gateway_peer_retired_labels LIMIT 0");
+}
+
+async function peerRemovedLinksTableExists(db: Pick<Client, "execute">): Promise<boolean> {
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_removed_links LIMIT 0");
 }
 
 async function peerRelayMembersTableExists(db: Pick<Client, "execute">): Promise<boolean> {
@@ -3518,6 +3729,22 @@ export async function listPeerRelayNodes(db: Client): Promise<PeerRelayNodeRow[]
  * Return the candidate 32-byte PSKs (SHA-256 token hashes) for inbound E2E responder
  * authentication: active (non-refused) inbound links plus active unconsumed invites.
  */
+export async function listRemovedPeerRejectionPsks(
+  db: Pick<Client, "execute">,
+): Promise<Buffer[]> {
+  if (!(await peerRemovedLinksTableExists(db))) return [];
+  const res = await db.execute("SELECT token_hash FROM gateway_peer_removed_links");
+  const seen = new Set<string>();
+  const psks: Buffer[] = [];
+  for (const row of res.rows) {
+    const hex = typeof row.token_hash === "string" ? row.token_hash.trim().toLowerCase() : "";
+    if (!/^[0-9a-f]{64}$/.test(hex) || seen.has(hex)) continue;
+    seen.add(hex);
+    psks.push(Buffer.from(hex, "hex"));
+  }
+  return psks;
+}
+
 export async function listInboundPeerCandidatePsks(
   db: Client,
   now = Date.now(),

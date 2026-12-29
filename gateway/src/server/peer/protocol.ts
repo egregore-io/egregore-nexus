@@ -17,6 +17,8 @@ export function linkProtocolCompatibilityError(value: unknown): string | null {
 }
 export const PEER_WS_PATH = "/api/v1/peer/ws";
 export const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
+export const PEER_CLOSE_REMOVED = 4410;
+export const PEER_REMOVED_HEADER = "x-nexus-peer-removed";
 export const PEER_RELAY_REDACTED_FRAGMENT = "#…";
 export const PEER_RELAY_AUTH_SCHEME_NODE = "node-v1";
 export const PEER_RELAY_AUTH_HEADER = "x-nexus-relay-auth";
@@ -82,7 +84,7 @@ const peerNodeUuidSchema = z
 // Missing/legacy declarations must remain parseable; admission enforces the floor separately.
 const linkProtocolVersionSchema = z.number().int().min(1).optional();
 
-export type PeerCapability = "roster" | "session-proxy" | "bus" | "owner-profile";
+export type PeerCapability = "roster" | "session-proxy" | "bus" | "owner-profile" | "peer-remove";
 export type PeerLinkMode = "owner" | "talk";
 export type PeerLinkApprovalState = "approved" | "pending" | "refused";
 
@@ -184,6 +186,7 @@ export const DEFAULT_PEER_CAPABILITIES: readonly PeerCapability[] = [
   "session-proxy",
   "bus",
   "owner-profile",
+  "peer-remove",
 ];
 
 /** Canonical representation of one local agent exported by its home Gateway over a peer link. */
@@ -256,6 +259,14 @@ const peerOwnerFrameSchema = z.object({
   t: z.literal("peer.owner"),
   ownerName: z.string().trim().min(1).max(128),
   ownerEmail: z.string().trim().min(1).max(254).optional(),
+});
+
+const peerRemovedFrameSchema = z.object({
+  t: z.literal("peer.removed"),
+  linkId: z.string().min(1).max(128).optional(),
+  nodeId: peerNodeUuidSchema.optional(),
+  removedAt: z.number().finite(),
+  reason: z.string().max(256).optional(),
 });
 
 const peerPingFrameSchema = z.object({
@@ -333,6 +344,7 @@ export const peerFrameSchema = z.discriminatedUnion("t", [
   peerWelcomeFrameSchema,
   peerApprovalFrameSchema,
   peerOwnerFrameSchema,
+  peerRemovedFrameSchema,
   peerPingFrameSchema,
   peerPongFrameSchema,
   rosterSnapshotFrameSchema,

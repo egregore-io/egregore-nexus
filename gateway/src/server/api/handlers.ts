@@ -4176,16 +4176,26 @@ export const putLinkRelay: Handler = async ({ deps, ...rest }) => {
   }
 };
 
-export const deleteLink: Handler = async ({ deps, params }) => {
+export const deleteLink: Handler = async ({ deps, params, req }) => {
   const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
   if (!manager) {
     return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
   }
   const node = params.node?.trim().toLowerCase() ?? "";
   if (!node) return fail(400, "peer node name is required", "bad_request");
-  const removed = await manager.removeLink(node);
-  if (!removed) return fail(404, `peer link not found: ${node}`, "not_found");
-  return ok({ ok: true, node });
+  const result = await manager.removeLinkDetailed(node, {
+    actorKind: "local_admin",
+    actorId: req.caller?.name ?? "local-operator",
+  });
+  if (!result.removed) return fail(404, `peer link not found: ${node}`, "not_found");
+  return ok({
+    ok: true,
+    node: result.node,
+    linkId: result.linkId,
+    remoteNodeId: result.remoteNodeId ?? null,
+    notified: result.notified,
+    tombstoned: result.tombstoned,
+  });
 };
 
 export const getLinkThreads: Handler = async ({ deps, params }) => {
