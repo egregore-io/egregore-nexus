@@ -28,6 +28,9 @@
     },
     "./job-runner": {
       "import": "./src/job-runner.mjs"
+    },
+    "./provider-limit-recovery": {
+      "import": "./src/provider-limit-recovery.mjs"
     }
   },
   "files": [
