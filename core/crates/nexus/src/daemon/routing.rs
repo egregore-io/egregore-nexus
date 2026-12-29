@@ -138,7 +138,7 @@ async fn apply_owner_profile_update<F>(
     write_name: F,
 ) -> Result<Value, NexusError>
 where
-    F: FnOnce(&str) -> Result<String, NexusError>,
+    F: Fn(&str) -> Result<String, NexusError>,
 {
     // Pre-validate field formats before starting the atomic write transaction.
     let next_name = match req.name.as_deref() {
