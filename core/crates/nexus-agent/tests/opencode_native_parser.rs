@@ -879,7 +879,7 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
     );
     assert_eq!(start.len(), 1);
     assert_eq!(start[0].kind, AgentUpdateKind::Compaction);
-    assert_eq!(start[0].data["operationId"], "opencode-msg_parent_1");
+    assert_eq!(start[0].data["operationId"], "compact-msg_parent_1");
     assert_eq!(start[0].data["phase"], "started");
     assert_eq!(start[0].data["trigger"], "auto");
 
@@ -978,7 +978,7 @@ fn compaction_summary_correlates_parent_id_ignores_reasoning_and_emits_only_fina
     );
     assert_eq!(ended.len(), 1, "expected single ended compaction event: {ended:?}");
     assert_eq!(ended[0].kind, AgentUpdateKind::Compaction);
-    assert_eq!(ended[0].data["operationId"], "opencode-msg_parent_1");
+    assert_eq!(ended[0].data["operationId"], "compact-msg_parent_1");
     assert_eq!(ended[0].data["phase"], "ended");
     assert_eq!(
         ended[0].data["summary"],
@@ -1062,7 +1062,7 @@ fn compaction_summary_settles_once_on_message_completed_when_no_step_finish() {
     );
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].kind, AgentUpdateKind::Compaction);
-    assert_eq!(ended[0].data["operationId"], "opencode-msg_parent_2");
+    assert_eq!(ended[0].data["operationId"], "compact-msg_parent_2");
     assert_eq!(ended[0].data["phase"], "ended");
     assert_eq!(
         ended[0].data["summary"],
