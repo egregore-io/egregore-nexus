@@ -16,6 +16,7 @@ import {
   getGatewayStore,
   readSqliteStorageMetrics,
   runIncrementalVacuumBatch,
+  shouldUseDaemonPluginDb,
 } from "./client";
 import { ThreadClient } from "./threadClient";
 import { pruneProjectionEventsBatch } from "./repos/events";
@@ -737,6 +738,52 @@ describe("Gateway canonical store client", () => {
     } finally {
       await db.closeAndJoin();
     }
+  });
+
+  it("clears sharedStore after a failed direct open so a later call can recover", async () => {
+    const url = await temporaryStoreUrl();
+    await closeGatewayStore();
+    let attempts = 0;
+    const flakyOpen = (config: { url: string }) => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error("simulated early open failure");
+      }
+      return createClient(config);
+    };
+    const env = { NEXUS_GATEWAY_DB: url };
+    await expect(getGatewayStore(env, { open: flakyOpen })).rejects.toThrow(
+      "simulated early open failure",
+    );
+    await expect(getGatewayStore(env, { open: flakyOpen })).resolves.toBeDefined();
+    expect(attempts).toBe(2);
+    await closeGatewayStore();
+  });
+
+  it("prefers daemon plugin.db mode for managed service starts before daemon files exist", async () => {
+    const emptyHome = await mkdtemp(join(tmpdir(), "nexus-empty-managed-home-"));
+    temporaryDirectories.push(emptyHome);
+    expect(
+      shouldUseDaemonPluginDb({
+        NEXUS_HOME: emptyHome,
+        NEXUS_GATEWAY_DISCOVERY: "write",
+        NEXUS_GATEWAY_DAEMON_PLUGIN_DB: "1",
+      }),
+    ).toBe(true);
+    expect(
+      shouldUseDaemonPluginDb({
+        NEXUS_HOME: emptyHome,
+        NEXUS_GATEWAY_DISCOVERY: "write",
+        NEXUS_GATEWAY_DAEMON_PLUGIN_DB: "1",
+        NEXUS_GATEWAY_DB: `file:${join(emptyHome, "custom.db")}`,
+      }),
+    ).toBe(false);
+    expect(
+      shouldUseDaemonPluginDb({
+        NEXUS_HOME: emptyHome,
+        NEXUS_GATEWAY_DAEMON_PLUGIN_DB: "1",
+      }),
+    ).toBe(false);
   });
 });
 
