@@ -645,6 +645,110 @@ describe("zero-config peer linking & data-driven node-identity relay", () => {
     expect(resetRes.body).toMatchObject({ relayUrl: null, source: "unset" });
   });
 
+  it("persists and restores peer relay state without PRAGMA or pragma_table_info and recovers unset rows with active inbound links", async () => {
+    const relay = await startIsolatedRelay();
+    const catalogJson = JSON.stringify({
+      version: 1,
+      relays: [{ id: "local-test", label: "Local isolated relay", url: relay.httpUrl, default: true }],
+    });
+    const hostNode = await createZeroConfigNode("restricted-host", "Owner", {
+      writeHomeRelaysJson: catalogJson,
+    });
+    const peerNode = await createZeroConfigNode("relay-peer", "Peer", {
+      writeHomeRelaysJson: catalogJson,
+    });
+    const baseExecute = hostNode.db.execute.bind(hostNode.db);
+    hostNode.db.execute = (async (stmt: unknown) => {
+      const sql =
+        typeof stmt === "string"
+          ? stmt
+          : typeof stmt === "object" && stmt !== null && "sql" in stmt
+            ? String((stmt as { sql: unknown }).sql)
+            : "";
+      if (/\bpragma\b|\bpragma_table_info\b/i.test(sql)) {
+        throw new Error("authorizer denied: PRAGMA");
+      }
+      return baseExecute(stmt as Parameters<typeof baseExecute>[0]);
+    }) as typeof hostNode.db.execute;
+
+    const inviteRes = await jsonReq(hostNode, "POST", "/api/v1/links/invites", { mode: "talk" });
+    expect(inviteRes.status).toBe(201);
+    const { inviteCode } = inviteRes.body as { inviteCode: string };
+    expect(await getPeerRelayState(hostNode.db)).toMatchObject({
+      relayUrl: relay.httpUrl,
+      relaySource: "catalog",
+    });
+
+    const acceptRes = await jsonReq(peerNode, "POST", "/api/v1/links/accept", { inviteCode });
+    expect(acceptRes.status).toBe(201);
+    await waitFor(
+      async () =>
+        (((await jsonReq(hostNode, "GET", "/api/v1/links")).body as { links: Array<{ status: string }> })
+          .links[0]?.status ?? "") === "connected",
+      5_000,
+    );
+
+    // Restart BOTH sides over the same DBs without PRAGMA access: link reconnects automatically.
+    await hostNode.restart();
+    await peerNode.restart();
+    const afterRestart = await jsonReq(hostNode, "GET", "/api/v1/links/relay");
+    expect(afterRestart.status).toBe(200);
+    expect(afterRestart.body).toMatchObject({ relayUrl: relay.httpUrl, source: "catalog" });
+    await waitFor(
+      async () =>
+        ((await jsonReq(hostNode, "GET", "/api/v1/links/relay")).body as { connected?: boolean })
+          .connected === true &&
+        (((await jsonReq(hostNode, "GET", "/api/v1/links")).body as { links: Array<{ status: string }> })
+          .links[0]?.status ?? "") === "connected",
+      5_000,
+    );
+
+    // Simulate an existing node upgraded from unset (NULL) relay columns while keeping an active
+    // inbound link: restart re-onboards from catalog on the same slot and peer reconnects.
+    await baseExecute(
+      "UPDATE gateway_peer_relay_state SET relay_url = NULL, relay_source = NULL WHERE id = 1",
+    );
+    await hostNode.restart();
+    await peerNode.restart();
+    expect(await getPeerRelayState(hostNode.db)).toMatchObject({
+      relayUrl: relay.httpUrl,
+      relaySource: "catalog",
+    });
+    await waitFor(
+      async () =>
+        ((await jsonReq(hostNode, "GET", "/api/v1/links/relay")).body as { connected?: boolean })
+          .connected === true &&
+        (((await jsonReq(hostNode, "GET", "/api/v1/links")).body as { links: Array<{ status: string }> })
+          .links[0]?.status ?? "") === "connected",
+      5_000,
+    );
+    // Direct-only host (no relay slot ever created) must NOT enroll on restart even with a catalog present.
+    const directOnly = await createZeroConfigNode("direct-only-host", "Direct", {
+      writeHomeRelaysJson: catalogJson,
+    });
+    const directInvite = await jsonReq(directOnly, "POST", "/api/v1/links/invites", {
+      mode: "talk",
+      publicUrl: "http://127.0.0.1:49999",
+    });
+    expect(directInvite.status).toBe(201);
+    const enrolledBeforeDirectRestart = Number(
+      (await relay.db.execute("SELECT COUNT(*) AS c FROM gateway_peer_relay_nodes")).rows[0]?.c ?? 0,
+    );
+    const listenersBeforeDirectRestart = relay.relay.getStats().activeListeners;
+    await directOnly.restart();
+    expect(await getPeerRelayState(directOnly.db)).toBeNull();
+    expect(await jsonReq(directOnly, "GET", "/api/v1/links/relay")).toMatchObject({
+      status: 200,
+      body: { relayUrl: null, source: "unset", connected: false },
+    });
+    expect(relay.relay.getStats().activeListeners).toBe(listenersBeforeDirectRestart);
+    expect(
+      Number(
+        (await relay.db.execute("SELECT COUNT(*) AS c FROM gateway_peer_relay_nodes")).rows[0]?.c ?? 0,
+      ),
+    ).toBe(enrolledBeforeDirectRestart);
+  });
+
   it("loads shipped gateway/config/relays.json as data and keeps zero hardcoded relay hostnames in source code", async () => {
     const shippedCatalog = loadRelayCatalog({ nexusHome: join(tmpdir(), "nonexistent-nexus-home-t1344") });
     expect(shippedCatalog).not.toBeNull();
