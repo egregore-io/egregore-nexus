@@ -96,9 +96,36 @@ jobs:
         run: scripts/check rust-workspace
       - name: Restart-survival regression
         run: cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test store_client inbox_consume_reissues_after_daemon_boot_epoch_changes -- --exact
-      - name: Secret Service keyring boot regressions (none, locked, unlocked)
+      - name: Acceptance gate
+        run: scripts/check acceptance
+      - name: Rust formatting gate
+        run: scripts/check rust-fmt
+
+  keyring-secret-service:
+    name: Secret Service keyring boot
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Secret Service dependencies
+        run: sudo apt-get update && sudo apt-get install -y dbus gnome-keyring
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            core/target
+          key: cargo-keyring-${{ runner.os }}-${{ hashFiles('core/Cargo.lock') }}
+          restore-keys: |
+            cargo-keyring-${{ runner.os }}-
+            cargo-nodebug-${{ runner.os }}-
+      - name: Test boot with no keyring, unlocked Secret Service, and locked Secret Service
         run: |
-          sudo apt-get update && sudo apt-get install -y dbus gnome-keyring
           env -u DBUS_SESSION_BUS_ADDRESS NEXUS_KEYRING_TEST_MODE=none cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test secret_service_keyring_boot -- --nocapture
           dbus-run-session -- bash -euo pipefail -c '
             export XDG_DATA_HOME="$(mktemp -d)"
@@ -110,10 +137,6 @@ jobs:
             busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service Lock ao 1 /org/freedesktop/secrets/aliases/default
             NEXUS_KEYRING_TEST_MODE=locked NEXUS_REQUIRE_REAL_KEYRING=1 cargo test --manifest-path core/Cargo.toml -p egregore-nexus --test secret_service_keyring_boot -- --nocapture
           '
-      - name: Acceptance gate
-        run: scripts/check acceptance
-      - name: Rust formatting gate
-        run: scripts/check rust-fmt
 
   gateway:
     name: Gateway regression gates

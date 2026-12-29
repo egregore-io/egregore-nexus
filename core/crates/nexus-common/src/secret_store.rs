@@ -59,22 +59,24 @@ fn map_keyring_error(error: keyring::Error) -> SecretStoreError {
     }
 }
 
-/// Execute a blocking OS secret-store operation on a dedicated OS thread with no active Tokio
-/// runtime so `keyring`'s `async-secret-service` backend (`zbus::block_on`) can never panic with
-/// "Cannot start a runtime from within a runtime" regardless of the caller's executor.
-fn run_off_runtime<T: Send + 'static>(
+/// Execute a blocking OS secret-store operation on a dedicated scoped OS thread with no active
+/// Tokio runtime so `keyring`'s `async-secret-service` backend (`zbus::block_on`) can never panic
+/// with "Cannot start a runtime from within a runtime", and without copying secrets to the heap.
+fn run_off_runtime<'a, T: Send + 'a>(
     op: &'static str,
-    f: impl FnOnce() -> T + Send + 'static,
+    f: impl FnOnce() -> T + Send + 'a,
 ) -> Result<T, SecretStoreError> {
-    let handle = std::thread::Builder::new()
-        .name("nexus-keyring".into())
-        .spawn(f)
-        .map_err(|err| {
-            SecretStoreError::Unavailable(format!("spawn keyring thread for {op}: {err}"))
-        })?;
-    handle
-        .join()
-        .map_err(|_| SecretStoreError::Unavailable(format!("keyring thread panicked during {op}")))
+    std::thread::scope(|scope| {
+        let handle = std::thread::Builder::new()
+            .name("nexus-keyring".into())
+            .spawn_scoped(scope, f)
+            .map_err(|err| {
+                SecretStoreError::Unavailable(format!("spawn keyring thread for {op}: {err}"))
+            })?;
+        handle.join().map_err(|_| {
+            SecretStoreError::Unavailable(format!("keyring thread panicked during {op}"))
+        })
+    })
 }
 
 impl SecretBackend for OsBackend {
@@ -140,10 +142,8 @@ impl SecretBackend for OsBackend {
     }
 
     fn get(&self, service: &str, account: &str) -> Result<Option<String>, SecretStoreError> {
-        let service = service.to_string();
-        let account = account.to_string();
-        run_off_runtime("get", move || {
-            let entry = keyring::Entry::new(&service, &account).map_err(map_keyring_error)?;
+        run_off_runtime("get", || {
+            let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
             match entry.get_password() {
                 Ok(value) => Ok(Some(value)),
                 Err(keyring::Error::NoEntry) => Ok(None),
@@ -153,21 +153,16 @@ impl SecretBackend for OsBackend {
     }
 
     fn set(&self, service: &str, account: &str, secret: &str) -> Result<(), SecretStoreError> {
-        let service = service.to_string();
-        let account = account.to_string();
-        let secret = secret.to_string();
-        run_off_runtime("set", move || {
-            keyring::Entry::new(&service, &account)
-                .and_then(|entry| entry.set_password(&secret))
+        run_off_runtime("set", || {
+            keyring::Entry::new(service, account)
+                .and_then(|entry| entry.set_password(secret))
                 .map_err(map_keyring_error)
         })?
     }
 
     fn delete(&self, service: &str, account: &str) -> Result<(), SecretStoreError> {
-        let service = service.to_string();
-        let account = account.to_string();
-        run_off_runtime("delete", move || {
-            let entry = keyring::Entry::new(&service, &account).map_err(map_keyring_error)?;
+        run_off_runtime("delete", || {
+            let entry = keyring::Entry::new(service, account).map_err(map_keyring_error)?;
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
                 Err(error) => Err(map_keyring_error(error)),

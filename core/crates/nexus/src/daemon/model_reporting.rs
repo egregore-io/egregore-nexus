@@ -2648,6 +2648,12 @@ impl ModelReporting {
             .map_err(internal)
     }
 
+    #[doc(hidden)]
+    pub fn is_admitting_observers(&self) -> bool {
+        let registry = self.inner.registry.lock().unwrap();
+        registry.ready && !registry.shutdown
+    }
+
     /// Synchronous local fence; tracked writes retain ownership until async shutdown drains them.
     pub(crate) fn close_admission(&self) {
         {

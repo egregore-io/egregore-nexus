@@ -5,6 +5,7 @@
 #![cfg(target_os = "linux")]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nexus::daemon::app::AppState;
 use nexus::daemon::session_mint::{OwnerKeyState, SessionMintService};
@@ -120,16 +121,27 @@ async fn keyring_probe_and_boot_work_with_no_keyring_locked_or_unlocked_secret_s
     let owner_account = format!("{}/owner-mint-key", hex::encode(&digest[..8]));
     let _ = backend.delete(SERVICE, &owner_account);
 
-    // 3. Full daemon boot with unlocked Secret Service MUST reach ready state without panicking.
+    // 3. Full daemon boot with a file-backed DB (so `AppState::wire` mounts the real `OsBackend`
+    //    `SessionMintService` instead of `in_memory()`) MUST finish `initial_presence`, unlock
+    //    `owner_key_state` via `login_keyring`, and leave `model_reporting` admitting observers.
     let boot_dir = tempfile::tempdir().unwrap();
-    let boot_store = Arc::new(Store::open(":memory:").await.unwrap());
+    let boot_db_path = boot_dir.path().join("nexus.db");
+    let boot_store = Arc::new(Store::open(&boot_db_path.to_string_lossy()).await.unwrap());
     boot_store.migrate().await.unwrap();
-    let state = AppState::wire(boot_store, &Config::default())
-        .with_nexus_home(boot_dir.path().to_string_lossy().into_owned());
-    state
-        .wait_for_runtime_identity_ready()
+    let state = AppState::wire(boot_store, &Config::default());
+    tokio::time::timeout(Duration::from_secs(15), state.wait_initial_presence_ready())
         .await
+        .expect("daemon boot initial_presence timed out")
         .expect("daemon boot must stay healthy with unlocked Secret Service");
+    assert!(
+        state.model_reporting.is_admitting_observers(),
+        "model_reporting must be admitting observers after boot with unlocked Secret Service"
+    );
+    let boot_owner_state = state.session_mints.owner_key_state();
+    assert!(
+        matches!(boot_owner_state, OwnerKeyState::Unlocked { ref storage } if storage == "login_keyring"),
+        "expected boot task itself to unlock owner key in login_keyring, got {boot_owner_state:?}"
+    );
     let boot_canonical =
         std::fs::canonicalize(boot_dir.path()).unwrap_or_else(|_| boot_dir.path().to_path_buf());
     let boot_digest =

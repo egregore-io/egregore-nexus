@@ -262,6 +262,11 @@ impl AppState {
         self.boot_readiness.wait_ingress().await
     }
 
+    #[doc(hidden)]
+    pub async fn wait_initial_presence_ready(&self) -> Result<(), NexusError> {
+        self.boot_readiness.wait_initial_presence().await.map(|_| ())
+    }
+
     #[cfg(test)]
     pub(crate) async fn wait_for_boot_completed(&self) -> Result<(), NexusError> {
         self.boot_readiness.wait_boot_completed().await
