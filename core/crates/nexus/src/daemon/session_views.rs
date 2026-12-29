@@ -477,9 +477,14 @@ pub async fn handle_session_history(
     let mut has_more = false;
     let mut next_before: Option<String> = None;
 
-    let pact_cfg = resolve_pact_reader_config(Path::new(state.nexus_home()));
+    let pact_cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?;
 
-    if let (Some(cfg), Some(aid)) = (pact_cfg.as_ref(), agent_id.as_deref()) {
+    if let Some(cfg) = pact_cfg.as_ref() {
+        let aid = agent_id.as_deref().ok_or_else(|| RpcError {
+            code: nexus_contracts::codes::NOT_FOUND,
+            message: "PACT history unavailable: session has no agent identity".into(),
+            data: None,
+        })?;
         let (
             pact_cursor_in,
             pact_exhausted_in,
@@ -750,7 +755,7 @@ pub async fn handle_session_history(
             }
         }
     } else {
-        // No PACT reader or no agentId: SQLite-only read path.
+        // No configured or installed PACT recorder: SQLite-only read path.
         let sql_before_ref = match &before_cursor {
             Some(HistoryCursor::Sql {
                 started_at,
@@ -800,6 +805,7 @@ pub async fn handle_session_history(
         },
         "contiguousFinishedStep": contiguous_finished_step,
         "recordingState": recording_state,
+        "recordingSource": if pact_cfg.is_some() { "pact" } else { "sqlite" },
         "turns": turn_values,
         "openTurn": open_turn_out,
         "hasMore": has_more,
@@ -839,7 +845,7 @@ pub async fn handle_session_history_block(
     )?;
 
     if req.block_id.starts_with("pact:") {
-        let cfg = resolve_pact_reader_config(Path::new(state.nexus_home())).ok_or_else(|| {
+        let cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?.ok_or_else(|| {
             RpcError {
                 code: nexus_contracts::codes::NOT_FOUND,
                 message: "PACT history reader is unavailable".to_string(),

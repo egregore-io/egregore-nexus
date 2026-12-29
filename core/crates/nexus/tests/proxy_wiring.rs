@@ -721,6 +721,8 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    std::fs::write(home.join("nexus.toml"), format!("[recording]\nroot = {}\n", serde_json::json!(rec_root))).unwrap();
+
     // Add bundled ACP helpers (claude-agent-acp / codex-acp) to PATH if configured via env.
     if let Ok(raw) = std::env::var("NEXUS_E2E_ACP_DIR") {
         let acp_dir = PathBuf::from(raw);
@@ -820,7 +822,6 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
             .env("NEXUS_WEB_AUTH_MODE", "local-operator")
             .env("NEXUS_GATEWAY_DISCOVERY", "write")
             .env("NEXUS_RECORDING_PYTHON", &rec_python)
-            .env("NEXUS_RECORDING_ROOT", &rec_root)
             .env("NEXUS_RECORDING_GATEWAY_URL", &gw_url)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .output()
@@ -844,7 +845,6 @@ async fn live_isolated_claude_and_codex_proxy_pact_and_roles_e2e() {
             .env("NEXUS_WEB_AUTH_MODE", "local-operator")
             .env("NEXUS_GATEWAY_DISCOVERY", "write")
             .env("NEXUS_RECORDING_PYTHON", &rec_python)
-            .env("NEXUS_RECORDING_ROOT", &rec_root)
             .env("NEXUS_RECORDING_GATEWAY_URL", &gw_url)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .stdout(std::process::Stdio::null())

@@ -4903,13 +4903,16 @@ async fn handle_session_turn_saved(
         );
     };
 
-    let result = crate::daemon::pact_history::check_pact_turn_saved(
+    let result = match crate::daemon::pact_history::check_pact_turn_saved(
         std::path::Path::new(state.nexus_home()),
         &resolved_agent_id,
         &session_id,
         &query,
     )
-    .await;
+    .await {
+        Ok(result) => result,
+        Err(error) => return failure(request_id, error.code, error.message),
+    };
 
     DaemonIpcResponse::success(
         request_id,

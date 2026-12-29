@@ -213,6 +213,7 @@ async fn step_seven_saved_before_step_six_keeps_contiguous_finished_below_six() 
     );
 
     let res = call_rpc(&state, "session.history", json!({ "sessionId": "s_ooo" })).await;
+    assert_eq!(res["recordingSource"], "sqlite");
     // Step 7 is saved finished, but step 6 is still open -> contiguousFinishedStep MUST be 5, never 7!
     assert_eq!(res["contiguousFinishedStep"].as_u64(), Some(1_000_000_005));
     let blocks = res["turns"][0]["messages"][0]["blocks"].as_array().unwrap();

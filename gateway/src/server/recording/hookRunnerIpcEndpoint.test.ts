@@ -106,6 +106,7 @@ describe("hook-runner NEXUS_DAEMON_IPC_ENDPOINT allowlist", () => {
     mkdirSync(root, { mode: 0o700 });
     const isolatedHome = join(dir, "isolated-nexus-home");
     mkdirSync(isolatedHome, { mode: 0o700 });
+    writeFileSync(join(isolatedHome, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(root)}\n`);
     const dumpPath = join(dir, "attach-child-env.json");
     const fakeBin = join(dir, "fake-pact-recorder.mjs");
     writeFileSync(
@@ -180,7 +181,6 @@ describe("hook-runner NEXUS_DAEMON_IPC_ENDPOINT allowlist", () => {
       env: {
         NEXUS_HOME: isolatedHome,
         NEXUS_RECORDING_ENABLED: "1",
-        NEXUS_RECORDING_ROOT: root,
         NEXUS_RECORDING_BINARY: fakeBin,
       },
       cursorStore: {

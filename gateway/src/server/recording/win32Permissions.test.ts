@@ -76,7 +76,7 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
     await chmod(tokenFile, 0o666);
 
     const env: NodeJS.ProcessEnv = {
-      NEXUS_RECORDING_ROOT: root,
+      NEXUS_HOME: base,
       NEXUS_RECORDING_BINARY: worker,
       NEXUS_RECORDING_TOKEN_FILE: tokenFile,
     };
@@ -94,7 +94,8 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
 
       const link = join(base, "root-link");
       await symlink(root, link);
-      await expect(recordingConfig({ ...env, NEXUS_RECORDING_ROOT: link })).rejects.toThrow(
+      await writeFile(join(base, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(link)}\n`);
+      await expect(recordingConfig(env)).rejects.toThrow(
         "recording_symlink_refused",
       );
     });
@@ -359,7 +360,7 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
     await withWin32Platform(
       async () => {
         const cfg = await recordingConfig({
-          NEXUS_RECORDING_ROOT: recRoot,
+          NEXUS_HOME: base,
           NEXUS_RECORDING_BINARY: worker,
           NEXUS_RECORDING_TOKEN_FILE: tokenFile,
         });
@@ -378,7 +379,7 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
     await withWin32Platform(
       async () => {
         await expect(
-          recordingConfig({ NEXUS_RECORDING_ROOT: recRoot, NEXUS_RECORDING_BINARY: worker }),
+          recordingConfig({ NEXUS_HOME: base, NEXUS_RECORDING_BINARY: worker }),
         ).rejects.toThrow("recording_path_owner_invalid");
       },
       {
@@ -395,7 +396,7 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
     await withWin32Platform(
       async () => {
         await expect(
-          recordingConfig({ NEXUS_RECORDING_ROOT: recRoot, NEXUS_RECORDING_BINARY: worker }),
+          recordingConfig({ NEXUS_HOME: base, NEXUS_RECORDING_BINARY: worker }),
         ).rejects.toThrow("recording_permissions_invalid");
       },
       {
@@ -412,7 +413,7 @@ describe("Windows synthesized 0o777/0o666 permissions in Gateway", () => {
     await withWin32Platform(
       async () => {
         await expect(
-          recordingConfig({ NEXUS_RECORDING_ROOT: recRoot, NEXUS_RECORDING_BINARY: worker }),
+          recordingConfig({ NEXUS_HOME: base, NEXUS_RECORDING_BINARY: worker }),
         ).rejects.toThrow("recording_symlink_refused");
       },
       {

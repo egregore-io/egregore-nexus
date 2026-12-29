@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use nexus::gateway_service::{
-    discover_bundled_recording_env, launchd_plist, systemd_unit, GatewayServiceSpec,
+    discover_bundled_recording_python, launchd_plist, systemd_unit, GatewayServiceSpec,
 };
 
 #[test]
@@ -28,7 +28,7 @@ fn gateway_service_wires_bundled_recording_worker_when_present_and_omits_when_ab
     };
 
     // Absent bundled worker -> no recording env emitted.
-    assert_eq!(discover_bundled_recording_env(&spec), None);
+    assert_eq!(discover_bundled_recording_python(&spec), None);
     let unit_without = systemd_unit(&spec);
     assert!(!unit_without.contains("NEXUS_RECORDING_PYTHON"));
     assert!(!unit_without.contains("NEXUS_RECORDING_ROOT"));
@@ -44,10 +44,9 @@ fn gateway_service_wires_bundled_recording_worker_when_present_and_omits_when_ab
             .expect("chmod worker");
     }
 
-    let expected_root = nexus_home.join("recordings");
     assert_eq!(
-        discover_bundled_recording_env(&spec),
-        Some((worker_python.clone(), expected_root.clone()))
+        discover_bundled_recording_python(&spec),
+        Some(worker_python.clone())
     );
 
     let unit_with = systemd_unit(&spec);
@@ -55,14 +54,9 @@ fn gateway_service_wires_bundled_recording_worker_when_present_and_omits_when_ab
         unit_with.contains(&format!("NEXUS_RECORDING_PYTHON={}", worker_python.display())),
         "systemd unit missing NEXUS_RECORDING_PYTHON:\n{unit_with}"
     );
-    assert!(
-        unit_with.contains(&format!("NEXUS_RECORDING_ROOT={}", expected_root.display())),
-        "systemd unit missing NEXUS_RECORDING_ROOT:\n{unit_with}"
-    );
-
+    assert!(!unit_with.contains("NEXUS_RECORDING_ROOT"));
     let plist_with = launchd_plist(&spec);
     assert!(plist_with.contains("<key>NEXUS_RECORDING_PYTHON</key>"));
     assert!(plist_with.contains(&worker_python.to_string_lossy().to_string()));
-    assert!(plist_with.contains("<key>NEXUS_RECORDING_ROOT</key>"));
-    assert!(plist_with.contains(&expected_root.to_string_lossy().to_string()));
+    assert!(!plist_with.contains("NEXUS_RECORDING_ROOT"));
 }

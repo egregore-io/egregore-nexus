@@ -65,6 +65,7 @@ import {
   type ToolCallAgentMeta,
 } from "./toolCalls";
 import type { PersistentProcessRunnerOptions } from "./persistentProcessRunner";
+import { recordingRootSetting } from "../recording/config";
 import type { HotCacheStore } from "../recording/hotCacheSqlite";
 import { getGatewayHotCache } from "../recording/hotCacheRuntime";
 import type { BlockingOutboundGate } from "./blockingOutboundGate";
@@ -140,6 +141,7 @@ export class GatewayHookService {
     readonly toolCallsDispatcher?: ToolCallsHookDispatcher,
     private readonly db?: Client,
     private readonly ownerLockPath?: string,
+    private readonly recorderOwnsAgentHook = false,
   ) {}
 
   async start(): Promise<void> {
@@ -407,7 +409,7 @@ export class GatewayHookService {
     if (this.#closed || !this.toolCallsDispatcher) return;
     const wantsDirect =
       !this.agentOutput &&
-      !process.env.NEXUS_RECORDING_ROOT &&
+      !this.recorderOwnsAgentHook &&
       this.toolCallsDispatcher.hasEnabledHooks();
     if (wantsDirect && !this.#closeToolCallsAgentHook && this.connection?.registerAgentHook) {
       try {
@@ -573,6 +575,8 @@ export async function createGatewayHookService(
     toolCallsDispatcher,
     options.db,
     options.ownerLockPath,
+    Boolean(process.env.NEXUS_RECORDING_PYTHON || process.env.NEXUS_RECORDING_BINARY ||
+      (process.env.NEXUS_RECORDING_ENABLED !== "0" && await recordingRootSetting(options.nexusHome))),
   );
   try {
     await service.start();
