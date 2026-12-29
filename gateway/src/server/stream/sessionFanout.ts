@@ -86,9 +86,20 @@ export interface SessionUpstream {
   close(): void;
 }
 
+export interface SessionCatchupEndInfo {
+  lane: "agent" | "terminal";
+  epoch: string;
+  afterId: number;
+  evictedThrough?: number;
+}
+
 export type SessionUpstreamFactory = (
   sessionId: string,
-  handlers: { onFrame(frame: SessionFanoutFrame): void; onError(error: unknown): void },
+  handlers: {
+    onFrame(frame: SessionFanoutFrame): void;
+    onError(error: unknown): void;
+    onCatchupEnd?(info: SessionCatchupEndInfo): void;
+  },
 ) => SessionUpstream;
 
 interface SessionState {
@@ -96,6 +107,7 @@ interface SessionState {
   ring: SessionFanoutFrame[];
   subscribers: Set<SubscriberState>;
   droppedThrough: Map<string, number>;
+  catchupComplete: Set<string>;
   daemonBootId?: string;
   binding?: TrustedSessionBinding;
 }
@@ -108,6 +120,7 @@ export interface SessionCursor {
 interface SubscriberState {
   subscriber: FanoutSubscriber;
   cursor?: SessionCursor;
+  resumeFloor?: SessionCursor;
   initialized: boolean;
   closed: boolean;
 }
@@ -194,6 +207,7 @@ export class SessionFanoutHub {
       for (const state of this.sessions.values()) {
         state.ring = [];
         state.droppedThrough.clear();
+        state.catchupComplete.clear();
       }
     }
     this.outboundPolicyConfigured = true;
@@ -358,6 +372,7 @@ export class SessionFanoutHub {
     }
     if (state.daemonBootId && state.daemonBootId !== frame.epoch) {
       state.droppedThrough.clear();
+      state.catchupComplete.clear();
     }
     state.daemonBootId = frame.epoch;
     // Persist coalesced turn snapshots ONCE upstream of fanout (never per viewer),
@@ -381,12 +396,49 @@ export class SessionFanoutHub {
     }
   }
 
+  private recordCatchupEnd(sessionId: string, info: SessionCatchupEndInfo): void {
+    const state = this.sessions.get(sessionId);
+    if (!state) return;
+    if (state.daemonBootId && state.daemonBootId !== "unavailable" && state.daemonBootId !== info.epoch) {
+      state.droppedThrough.clear();
+      state.catchupComplete.clear();
+    }
+    state.daemonBootId = info.epoch;
+    const view: SessionStreamView = info.lane === "terminal" ? "terminal" : "nexus";
+    const key = floorKey(view, info.epoch);
+    state.catchupComplete.add(key);
+    const evictedThrough = typeof info.evictedThrough === "number"
+      && Number.isSafeInteger(info.evictedThrough)
+      && info.evictedThrough > 0
+      ? info.evictedThrough
+      : undefined;
+    if (evictedThrough !== undefined) {
+      state.droppedThrough.set(key, Math.max(state.droppedThrough.get(key) ?? 0, evictedThrough));
+    }
+    for (const tracked of [...state.subscribers]) {
+      if (!tracked.initialized || tracked.closed) continue;
+      const subLane = tracked.subscriber.view === "terminal" ? "terminal" : "agent";
+      if (subLane !== info.lane) continue;
+      const floor = tracked.resumeFloor;
+      tracked.resumeFloor = undefined;
+      if (
+        evictedThrough !== undefined
+        && floor
+        && floor.daemonBootId === info.epoch
+        && floor.id < evictedThrough
+      ) {
+        emitGap(state, tracked, info.epoch, "stale_cursor");
+      }
+    }
+  }
+
   private openSession(sessionId: string): SessionState {
     const state: SessionState = {
       upstream: undefined as unknown as SessionUpstream,
       ring: [],
       subscribers: new Set<SubscriberState>(),
       droppedThrough: new Map<string, number>(),
+      catchupComplete: new Set<string>(),
     };
     this.sessions.set(sessionId, state);
     const connect = () => this.upstream(sessionId, {
@@ -448,6 +500,9 @@ export class SessionFanoutHub {
       },
       onError: (error) => {
         for (const tracked of state.subscribers) tracked.subscriber.onError?.(error);
+      },
+      onCatchupEnd: (info) => {
+        this.recordCatchupEnd(sessionId, info);
       },
     });
     if (this.outboundPolicyConfigured) {
@@ -511,24 +566,29 @@ function replay(state: SessionState, tracked: SubscriberState): void {
     return;
   }
   const visible = currentVisibleFrames(state, subscriber.view, boot);
+  const key = floorKey(subscriber.view, boot);
+  if (requested) {
+    const droppedThrough = state.droppedThrough.get(key) ?? 0;
+    if (droppedThrough > 0 && requested.id < droppedThrough) {
+      emitGap(state, tracked, boot, "stale_cursor");
+      return;
+    }
+  }
   if (requested && visible.length === 0) {
     // The daemon sends `ready` before its durable catch-up rows. Keep filtering at the caller's
     // accepted boundary while making the transient empty-ring ambiguity explicit to the client.
+    if (!state.catchupComplete.has(key)) tracked.resumeFloor = requested;
     emitGap(state, tracked, boot, "empty_ring", requested.id);
     return;
   }
   if (requested) {
-    const droppedThrough = state.droppedThrough.get(floorKey(subscriber.view, boot)) ?? 0;
-    if (requested.id < droppedThrough) {
-      emitGap(state, tracked, boot, "stale_cursor");
-      return;
-    }
     const latest = visible.at(-1)!.id;
     if (requested.id > latest) {
       emitGap(state, tracked, boot, "ahead_cursor");
       return;
     }
     tracked.cursor = requested;
+    if (!state.catchupComplete.has(key)) tracked.resumeFloor = requested;
   }
   for (const frame of visible) deliverFrame(state, tracked, frame);
 }
@@ -682,7 +742,11 @@ export function decodeCursor(value: string | undefined): SessionCursor | null {
 
 function daemonSessionUpstream(
   sessionId: string,
-  handlers: { onFrame(frame: SessionFanoutFrame): void; onError(error: unknown): void },
+  handlers: {
+    onFrame(frame: SessionFanoutFrame): void;
+    onError(error: unknown): void;
+    onCatchupEnd?(info: SessionCatchupEndInfo): void;
+  },
 ): SessionUpstream {
   const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
   if (!connection) return { ready: Promise.resolve(), close() {} };
@@ -743,6 +807,20 @@ function daemonSessionUpstream(
       });
     },
     onError: handlers.onError,
+    onCatchupEnd: (raw) => {
+      if (!raw || typeof raw !== "object") return;
+      const frame = raw as { daemonBootId?: unknown; afterId?: unknown; evictedThrough?: unknown };
+      const boot = typeof frame.daemonBootId === "string" && frame.daemonBootId
+        ? frame.daemonBootId
+        : epoch();
+      const afterId = Number.isSafeInteger(frame.afterId) && Number(frame.afterId) >= 0
+        ? Number(frame.afterId)
+        : 0;
+      const evictedThrough = Number.isSafeInteger(frame.evictedThrough) && Number(frame.evictedThrough) > 0
+        ? Number(frame.evictedThrough)
+        : undefined;
+      handlers.onCatchupEnd?.({ lane: "agent", epoch: boot, afterId, evictedThrough });
+    },
   });
   const unsubRaw = connection.subscribe({ lane: "raw", sessionId, afterId: 0 }, {
     onFrame: (raw) => {
@@ -756,6 +834,20 @@ function daemonSessionUpstream(
       });
     },
     onError: handlers.onError,
+    onCatchupEnd: (raw) => {
+      if (!raw || typeof raw !== "object") return;
+      const frame = raw as { daemonBootId?: unknown; afterId?: unknown; evictedThrough?: unknown };
+      const boot = typeof frame.daemonBootId === "string" && frame.daemonBootId
+        ? frame.daemonBootId
+        : epoch();
+      const afterId = Number.isSafeInteger(frame.afterId) && Number(frame.afterId) >= 0
+        ? Number(frame.afterId)
+        : 0;
+      const evictedThrough = Number.isSafeInteger(frame.evictedThrough) && Number(frame.evictedThrough) > 0
+        ? Number(frame.evictedThrough)
+        : undefined;
+      handlers.onCatchupEnd?.({ lane: "agent", epoch: boot, afterId, evictedThrough });
+    },
   });
   return {
     ready: connection.ready,

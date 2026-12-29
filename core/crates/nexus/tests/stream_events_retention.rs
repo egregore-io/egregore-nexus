@@ -178,6 +178,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             session_id: session.0.clone(),
             daemon_boot_id: "boot_pruned".to_string(),
             after_id: 5,
+            evicted_through: Some(2),
         }
     );
 
@@ -244,6 +245,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             session_id: session.0.clone(),
             daemon_boot_id: "boot_pruned".to_string(),
             after_id: 6,
+            evicted_through: Some(3),
         }
     );
 
@@ -281,6 +283,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             session_id: session.0.clone(),
             daemon_boot_id: "boot_pruned".to_string(),
             after_id: 6,
+            evicted_through: Some(3),
         }
     );
 
@@ -327,6 +330,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             session_id: session.0.clone(),
             daemon_boot_id: "boot_pruned".to_string(),
             after_id: 6,
+            evicted_through: Some(3),
         }
     );
 

@@ -137,6 +137,7 @@ async fn gateway_stream_soak_observes_catchup_then_live_without_missing_ids() {
             session_id: session.0.clone(),
             daemon_boot_id: "boot_r1".into(),
             after_id: second,
+            evicted_through: None,
         }
     );
 

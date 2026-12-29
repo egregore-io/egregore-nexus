@@ -78,6 +78,15 @@ export interface DaemonPushDurableEventFrame {
   [key: string]: unknown;
 }
 
+export interface DaemonPushCatchupEndFrame {
+  t: "catchup.end";
+  lane: DaemonPushLane;
+  sessionId: string;
+  daemonBootId?: string;
+  afterId: number;
+  evictedThrough?: number;
+}
+
 export interface DaemonPushConnection {
   ready: Promise<void>;
   /** Authenticated daemon boot currently backing this connection. */
@@ -96,6 +105,7 @@ export interface DaemonPushConnection {
     handlers: {
       onFrame: (frame: unknown) => void;
       onError: (error: unknown) => void;
+      onCatchupEnd?: (frame: DaemonPushCatchupEndFrame) => void;
     },
   ): () => void;
   subscribeRawLive?(handlers: {

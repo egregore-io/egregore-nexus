@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { SessionFanoutHub, encodeCursor, type SessionFanoutFrame } from "./sessionFanout";
+import {
+  SessionFanoutHub,
+  encodeCursor,
+  type SessionCatchupEndInfo,
+  type SessionFanoutFrame,
+} from "./sessionFanout";
 
 describe("agent-session fanout", () => {
   it("uses one upstream for Nexus and AG-UI subscribers and replays its bounded cursor ring", async () => {
@@ -185,6 +190,156 @@ describe("agent-session fanout", () => {
       reason: "malformed_cursor",
     }));
     subscription.close();
+  });
+
+  it("emits stale_cursor after restart when daemon catchup.end reports evictedThrough above cursor", async () => {
+    let emit!: (frame: SessionFanoutFrame) => void;
+    let catchupEnd!: (info: SessionCatchupEndInfo) => void;
+    const hub = new SessionFanoutHub((_session, handlers) => {
+      emit = handlers.onFrame;
+      catchupEnd = handlers.onCatchupEnd!;
+      return {
+        ready: Promise.resolve(),
+        daemonBootId: () => "boot-a",
+        close() {},
+      };
+    });
+    const keeper = hub.subscribe("s_alpha", { view: "nexus", onFrame() {} });
+    await keeper.ready;
+    emit(agent(101, "one-oh-one", "boot-a"));
+    emit(agent(105, "one-oh-five", "boot-a"));
+    catchupEnd({ lane: "agent", epoch: "boot-a", afterId: 105, evictedThrough: 100 });
+
+    const stale = vi.fn();
+    const subStale = hub.subscribe("s_alpha", {
+      view: "nexus",
+      after: encodeCursor("boot-a", 50),
+      onFrame: stale,
+    });
+    await subStale.ready;
+    expect(stale).toHaveBeenCalledTimes(1);
+    expect(stale).toHaveBeenCalledWith(expect.objectContaining({
+      lane: "gap",
+      epoch: "boot-a",
+      reason: "stale_cursor",
+    }));
+
+    // Cursor exactly at evictedThrough has no missing rows and resumes cleanly.
+    const exact = vi.fn();
+    const subExact = hub.subscribe("s_alpha", {
+      view: "nexus",
+      after: encodeCursor("boot-a", 100),
+      onFrame: exact,
+    });
+    await subExact.ready;
+    expect(exact.mock.calls.map(([frame]) => [frame.lane, frame.id])).toEqual([
+      ["agent", 101],
+      ["agent", 105],
+    ]);
+
+    subStale.close();
+    subExact.close();
+    keeper.close();
+  });
+
+  it("does not emit false gaps for sparse cross-session stream ids without eviction", async () => {
+    let emit!: (frame: SessionFanoutFrame) => void;
+    let catchupEnd!: (info: SessionCatchupEndInfo) => void;
+    const hub = new SessionFanoutHub((_session, handlers) => {
+      emit = handlers.onFrame;
+      catchupEnd = handlers.onCatchupEnd!;
+      return {
+        ready: Promise.resolve(),
+        daemonBootId: () => "boot-a",
+        close() {},
+      };
+    });
+    const keeper = hub.subscribe("s_alpha", { view: "nexus", onFrame() {} });
+    await keeper.ready;
+    emit(agent(101, "one-oh-one", "boot-a"));
+    emit(agent(105, "one-oh-five", "boot-a"));
+    catchupEnd({ lane: "agent", epoch: "boot-a", afterId: 105 });
+
+    const received = vi.fn();
+    const reconnect = hub.subscribe("s_alpha", {
+      view: "nexus",
+      after: encodeCursor("boot-a", 50),
+      onFrame: received,
+    });
+    await reconnect.ready;
+    expect(received.mock.calls.map(([frame]) => [frame.lane, frame.id])).toEqual([
+      ["agent", 101],
+      ["agent", 105],
+    ]);
+
+    reconnect.close();
+    keeper.close();
+  });
+
+  it("emits stale_cursor when catchup.end arrives after a mid-catchup reconnect", async () => {
+    let emit!: (frame: SessionFanoutFrame) => void;
+    let catchupEnd!: (info: SessionCatchupEndInfo) => void;
+    const hub = new SessionFanoutHub((_session, handlers) => {
+      emit = handlers.onFrame;
+      catchupEnd = handlers.onCatchupEnd!;
+      return {
+        ready: Promise.resolve(),
+        daemonBootId: () => "boot-a",
+        close() {},
+      };
+    });
+    const keeper = hub.subscribe("s_alpha", { view: "nexus", onFrame() {} });
+    await keeper.ready;
+    emit(agent(101, "one-oh-one", "boot-a"));
+
+    const received = vi.fn();
+    const reconnect = hub.subscribe("s_alpha", {
+      view: "nexus",
+      after: encodeCursor("boot-a", 50),
+      onFrame: received,
+    });
+    await reconnect.ready;
+
+    catchupEnd({ lane: "agent", epoch: "boot-a", afterId: 101, evictedThrough: 100 });
+    expect(received.mock.calls.map(([frame]) => [frame.lane, frame.id, frame.reason ?? null])).toEqual([
+      ["agent", 101, null],
+      ["gap", 101, "stale_cursor"],
+    ]);
+
+    reconnect.close();
+    keeper.close();
+  });
+
+  it("emits stale_cursor on an empty ring when evictedThrough exceeds the requested cursor", async () => {
+    let catchupEnd!: (info: SessionCatchupEndInfo) => void;
+    const hub = new SessionFanoutHub((_session, handlers) => {
+      catchupEnd = handlers.onCatchupEnd!;
+      return {
+        ready: Promise.resolve(),
+        daemonBootId: () => "boot-a",
+        close() {},
+      };
+    });
+    const keeper = hub.subscribe("s_alpha", { view: "nexus", onFrame() {} });
+    await keeper.ready;
+    catchupEnd({ lane: "agent", epoch: "boot-a", afterId: 0, evictedThrough: 100 });
+
+    const received = vi.fn();
+    const reconnect = hub.subscribe("s_alpha", {
+      view: "nexus",
+      after: encodeCursor("boot-a", 50),
+      onFrame: received,
+    });
+    await reconnect.ready;
+    expect(received).toHaveBeenCalledTimes(1);
+    expect(received).toHaveBeenCalledWith(expect.objectContaining({
+      lane: "gap",
+      epoch: "boot-a",
+      reason: "stale_cursor",
+    }));
+
+    reconnect.close();
+    keeper.close();
   });
 });
 

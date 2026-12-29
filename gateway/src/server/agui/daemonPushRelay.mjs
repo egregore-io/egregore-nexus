@@ -742,6 +742,24 @@ class DaemonPushConnection {
       }
       return;
     }
+    if (frame.t === "catchup.end") {
+      if (!frame.sessionId) return;
+      const lane = frame.lane === "turn_observation"
+        ? "turn_observation"
+        : frame.lane === "developer_event"
+          ? "developer_event"
+          : frame.lane === "raw"
+            ? "raw"
+            : "agent";
+      if (lane === "turn_observation" && !this.#turnObservationSupported) return;
+      const key = subscriptionKey({ lane, sessionId: frame.sessionId });
+      const entry = this.#subscriptions.get(key);
+      if (!entry) return;
+      for (const handlers of [...entry.handlers]) {
+        handlers.onCatchupEnd?.(frame);
+      }
+      return;
+    }
     if (
       frame.t !== "agent.update"
       && frame.t !== "raw"
