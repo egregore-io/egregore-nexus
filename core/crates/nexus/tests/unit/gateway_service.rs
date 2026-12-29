@@ -626,7 +626,12 @@ fn windows_task_uses_native_action_fields() {
 #[test]
 fn gateway_unit_wires_recording_worker_when_provisioned() {
     let dir = tempfile::tempdir().unwrap();
-    let py = dir.path().join("runtime/recording-worker/bin/python");
+    let py = dir
+        .path()
+        .join("runtime")
+        .join("recording-worker")
+        .join("bin")
+        .join("python");
     std::fs::create_dir_all(py.parent().unwrap()).unwrap();
     std::fs::write(&py, "#!/bin/sh\n").unwrap();
     #[cfg(unix)]
