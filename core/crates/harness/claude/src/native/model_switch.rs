@@ -1458,5 +1458,5 @@ fn format_operator_switch_failure(r: &Request, reason: &str) -> String {
         (_, Some(effort)) => format!("model switch to {} (effort {effort})", r.model_id),
         (_, None) => format!("model switch to {}", r.model_id),
     };
-    format!("{change} did not apply ({reason}); the message was not sent")
+    format!("{change} did not apply ({reason}); the message was not sent — try again")
 }
