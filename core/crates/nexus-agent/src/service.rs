@@ -146,6 +146,9 @@ pub enum AcpResumeFallback {
     /// Automatic/legacy wake behavior: may open a fresh session if no configured-model
     /// restore hint prohibits it.
     AllowFreshSession,
+    /// Positive evidence that this launch never started a conversation. The old
+    /// provisional native id is replaced only on successful identity publication.
+    OpenEmptyConversation,
     /// Explicit operator resume (e.g. `nexus resume`): fail closed on any
     /// `adapter.resume(key)` error instead of silently opening a fresh session and
     /// overwriting stored conversation history.
@@ -1342,7 +1345,7 @@ impl Agent {
         let bounded_cleanup = cancellation.is_some();
         let opened = {
             let open = async {
-                let mut used_fresh_fallback = false;
+                let mut used_fresh_fallback = fallback == AcpResumeFallback::OpenEmptyConversation;
                 let opened = match resume_key {
                     Some(key) => match adapter.resume(key).await {
                         Ok(()) => Ok(()),

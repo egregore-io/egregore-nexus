@@ -1777,6 +1777,13 @@ async fn route_prompt(
     )
     .await?;
     let session = row.session_id.clone();
+    if state.bound_process_exited(&session) {
+        state.report_unhealthy_session(&session).await;
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::PRECONDITION_FAILED,
+            message: "The agent process exited. Resume the agent and retry the message.".into(),
+        }));
+    }
     if row.presence.as_deref() == Some("quota_exhausted")
         && !crate::daemon::quota_exhausted::has_reset_timer(&session)
     {

@@ -1411,6 +1411,17 @@ impl AppState {
             .await
     }
 
+    /// A missing binding or unknown process owner is not evidence of exit.
+    pub(crate) fn bound_process_exited(&self, sid: &SessionId) -> bool {
+        self.pty
+            .as_ref()
+            .is_some_and(|pty| pty.bound_harness_alive(sid) == Some(false))
+            || self
+                .agent_concrete
+                .as_ref()
+                .is_some_and(|agent| agent.native_owner_alive(sid) == Some(false))
+    }
+
     /// Health detection reports evidence under the exact lifecycle lease.
     /// - `InputHealth::Unresponsive(_)`: live stalled process stays report-only (`not_responding`),
     ///   retaining its exact backend and binding (T-1147).
@@ -1426,7 +1437,11 @@ impl AppState {
             return true;
         };
         let lease = self.acquire_revive_gate(&row).await;
-        let health = self.agent.check_harness_input_health(session);
+        let health = if self.bound_process_exited(session) {
+            Some(nexus_contracts::InputHealth::Dead)
+        } else {
+            self.agent.check_harness_input_health(session)
+        };
         match health {
             Some(nexus_contracts::InputHealth::Unresponsive(_)) => {
                 if let Err(error) = self.presence.materialize_not_responding(session).await {

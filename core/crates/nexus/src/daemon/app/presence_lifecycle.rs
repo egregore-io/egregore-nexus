@@ -300,52 +300,19 @@ impl AppState {
     /// Pull subscriptions can own delivery without a heartbeat-keeper event loop. Supervise
     /// the child independently and retire its terminal endpoint together with its runtime.
     async fn retire_exited_harnesses(&self) -> Result<(), NexusError> {
-        let Some(supervisor) = &self.pty else {
-            return Ok(());
-        };
-        for (sid, alive) in supervisor.session_liveness() {
-            if alive {
-                continue;
-            }
-            let Some(row) = Sessions::new(&self.store).find_by_session_id(&sid).await? else {
-                continue;
-            };
-            let _lease = self.acquire_revive_gate(&row).await;
-            if self.presence.is_background_offline_fenced() {
-                break;
-            }
-            if supervisor.bound_harness_alive(&sid) == Some(false) {
-                tracing::warn!(
-                    target: "nexus::presence",
-                    event = "session.dead_probe",
-                    outcome = "error",
-                    session_id = %sid,
-                    agent = %row.name.as_deref().unwrap_or(""),
-                    prior_presence = %row.presence.as_deref().unwrap_or("unknown"),
-                    "bound harness process is no longer alive"
-                );
-                if row.presence.as_deref() == Some("not_responding") {
-                    // Preserve `not_responding` set by periodic health / startup-revive; only
-                    // reap the exited backend handle without overwriting presence to `offline`.
-                    if !self.presence.is_background_offline_fenced() {
-                        supervisor.kill_and_wait(&sid).await;
-                    }
-                    continue;
+        if let Some(supervisor) = &self.pty {
+            for (sid, alive) in supervisor.session_liveness() {
+                if !alive {
+                    // Use the same leased exit check and bounded recovery as the keeper.
+                    // A monitored session must not remain online until another timer fires.
+                    self.report_unhealthy_session(&sid).await;
                 }
-                if self
-                    .loop_wiring
-                    .as_ref()
-                    .is_some_and(|w| w.is_session_monitored_by_heartbeat_keeper(&sid))
-                {
-                    // `heartbeat_keeper` owns dead-pane auto-recovery and `not_responding`
-                    // transitions for event-loop-monitored sessions; do not let
-                    // `presence_reconciler` race ahead and mark the runtime `offline`.
-                    continue;
-                }
-                self.handle_dead_harness_probe(&sid).await?;
-                // If shutdown won the offline transition, leave the witness for capture.
-                if !self.presence.is_background_offline_fenced() {
-                    supervisor.kill_and_wait(&sid).await;
+            }
+        }
+        if let Some(agent) = &self.agent_concrete {
+            for (sid, ready) in agent.session_liveness() {
+                if !ready && agent.native_owner_alive(&sid) == Some(false) {
+                    self.report_unhealthy_session(&sid).await;
                 }
             }
         }
@@ -1212,6 +1179,10 @@ impl AppState {
                 continue;
             }
             let sid = &row.session_id;
+            if self.bound_process_exited(sid) {
+                self.report_unhealthy_session(sid).await;
+                continue;
+            }
             let runtime_row = runtimes.find_by_runtime_id(&sid.0).await.ok().flatten();
             let mut os_pid = runtime_row
                 .as_ref()
