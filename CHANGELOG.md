@@ -16,7 +16,7 @@
 - The Lens store in Nexus (`lens.store.*`, `/api/v1/lens/store/*`) is closed: calls answer "not available", and its database is no longer created.
 
 ### Fixed
-- Resume can reopen an unused Claude agent. The first confirmed process exit takes the agent offline and prompts report the exit.
+- The first confirmed process exit takes the agent offline and prompts report the exit.
 - An automatic wake can no longer start a fresh conversation after a stopped ACP agent fails to resume.
 - Claude background commands leave the running list when their completion is queued. Command counts stay separate from subagent lists.
 - The daemon releases pending Gateway hook requests when the message check times out or is cancelled.
