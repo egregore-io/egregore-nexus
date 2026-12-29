@@ -2078,10 +2078,10 @@ mod tests {
 
     #[test]
     fn windows_named_pipe_address_is_deterministic_and_per_runtime_dir() {
-        let alpha_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\Alpha\.nexus\runtime"));
+        let alpha_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\alice\.nexus\runtime"));
         let alpha_posix =
-            raw_stream_pipe_name(std::path::Path::new(r"c:/users/alpha/.nexus/runtime"));
-        let beta_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\Beta\.nexus\runtime"));
+            raw_stream_pipe_name(std::path::Path::new(r"c:/users/alice/.nexus/runtime"));
+        let beta_win = raw_stream_pipe_name(std::path::Path::new(r"C:\Users\bob\.nexus\runtime"));
         assert!(alpha_win.starts_with(r"\\.\pipe\nexus-proxy-raw-stream-"));
         assert_eq!(alpha_win, alpha_posix);
         assert_ne!(alpha_win, beta_win);

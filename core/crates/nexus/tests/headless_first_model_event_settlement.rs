@@ -300,7 +300,7 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
     );
 
     // 1. Primary DM starts Turn 1 and must settle to `delivered` on the first model event.
-    let first = dm("m_t1183_turn1", "triage", "T-1166 failed Owner's live check");
+    let first = dm("m_t1183_turn1", "triage", "live check failed for owner");
     Messages::new(&store).insert(&first).await.unwrap();
     service.enqueue(&session, &first.id).await.unwrap();
 
@@ -373,7 +373,7 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
         .count();
     assert_eq!(cancels, 0, "mid-turn steer must never send session/cancel");
     assert_eq!(prompts.len(), 2, "both Turn 1 and mid-turn steer must reach agy");
-    assert!(prompts[0]["text"].as_str().unwrap().contains("T-1166 failed"));
+    assert!(prompts[0]["text"].as_str().unwrap().contains("live check failed"));
     assert!(prompts[1]["text"].as_str().unwrap().contains("Unblock: hand vector"));
 
     adapter.kill().await;

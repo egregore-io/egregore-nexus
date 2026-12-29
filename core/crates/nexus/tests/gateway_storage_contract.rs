@@ -115,7 +115,7 @@ fn gateway_manifest() -> PluginManifest {
     ] {
         tables.insert(name.to_string(), d14(ts_col));
     }
-    assert_eq!(tables.len(), 57, "57 Gateway durable tables per T-1868 Path A (gateway_mcp_acl retired)");
+    assert_eq!(tables.len(), 57, "57 Gateway durable tables (gateway_mcp_acl retired)");
 
     let consumes = CORE_SHARED_READ_VIEWS
         .iter()

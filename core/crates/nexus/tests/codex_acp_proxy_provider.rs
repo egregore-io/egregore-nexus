@@ -94,7 +94,7 @@ fn merge_for_resume_refuses_unmigrated_legacy_openai_provider_instead_of_silent_
     ];
 
     let err = merge_codex_proxy_config_env_for_resume(&mut env, TEST_BASE_URL, Some("openai"))
-        .expect_err("T-1864: unmigrated legacy provider must fail explicitly, never silently stay direct");
+        .expect_err("unmigrated legacy provider must fail explicitly, never silently stay direct");
     assert!(
         err.contains("migrated to nexus_proxy") && err.contains("refusing silent direct fallback"),
         "unexpected error message: {err}"
