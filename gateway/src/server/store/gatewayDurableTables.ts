@@ -32,6 +32,7 @@ export const GATEWAY_DURABLE_TABLES: readonly GatewayDurableTableSpec[] = Object
   { table: "gateway_principal_aliases", legacyTable: "principal_aliases", retention: "keep" },
   { table: "gateway_peer_links", legacyTable: "peer_links", retention: "keep" },
   { table: "gateway_peer_retired_labels", legacyTable: "peer_retired_labels", retention: "keep" },
+  { table: "gateway_peer_removed_links", legacyTable: "peer_removed_links", retention: "keep" },
   { table: "gateway_peer_remote_agents", legacyTable: "peer_remote_agents", retention: "keep" },
   { table: "gateway_peer_shared_threads", legacyTable: "peer_shared_threads", retention: "keep" },
   { table: "gateway_peer_grants", legacyTable: "peer_grants", retention: "keep" },

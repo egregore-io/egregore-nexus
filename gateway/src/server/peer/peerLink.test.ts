@@ -43,6 +43,7 @@ import {
   getPeerSharedThread,
   insertPeerLink,
   listProjectedRemoteAgents,
+  getLatestRemovedPeerByRemoteNodeId,
   markAllPeerLinksDisconnected,
   pinPeerRemoteNodeId,
   replacePeerRemoteAgents,
@@ -74,7 +75,14 @@ afterEach(async () => {
 
 async function createNode(
   name: string,
-  options: { allowTalkMode?: boolean; now?: () => number; pingIntervalMs?: number; changeBus?: GatewayChangeBus } = {},
+  options: {
+    allowTalkMode?: boolean;
+    now?: () => number;
+    pingIntervalMs?: number;
+    changeBus?: GatewayChangeBus;
+    remoteRemovalRetryInitialMs?: number;
+    remoteRemovalRetryMaxMs?: number;
+  } = {},
 ): Promise<NodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
@@ -89,6 +97,12 @@ async function createNode(
     changeBus: bus,
     reconnectInitialMs: 60,
     reconnectMaxMs: 150,
+    ...(options.remoteRemovalRetryInitialMs !== undefined
+      ? { remoteRemovalRetryInitialMs: options.remoteRemovalRetryInitialMs }
+      : {}),
+    ...(options.remoteRemovalRetryMaxMs !== undefined
+      ? { remoteRemovalRetryMaxMs: options.remoteRemovalRetryMaxMs }
+      : {}),
     pingIntervalMs: options.pingIntervalMs ?? 5_000,
     now: options.now,
     rosterDebounceMs: 15,
@@ -2509,6 +2523,205 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       expect(conflictAttempts).toBeGreaterThanOrEqual(2);
     } finally {
       await new Promise<void>((resolve) => conflictServer.close(() => resolve()));
+    }
+  });
+
+  it("removes a live peer mutually, records tombstones and audit rows, blocks stale pre-removal invites regardless of peer clock skew, and allows fresh re-linking", async () => {
+    let hostClock = 1_700_000_000_000;
+    const host = await createNode("host", { allowTalkMode: true });
+    const peer = await createNode("peer", { allowTalkMode: true });
+    const hostMgr = host.manager as unknown as { now: () => number };
+    const peerMgr = peer.manager as unknown as { now: () => number };
+    hostMgr.now = () => hostClock;
+    // Skew the peer clock far ahead to prove host-side invite checks never mix clocks.
+    peerMgr.now = () => hostClock + 60 * 60 * 1000;
+
+    await seedLocalAgent(host.db, host.bus, {
+      agentId: "a_host_bot",
+      name: "host-bot",
+      sessionId: "s_host_bot",
+      harness: "claude",
+    });
+    await seedLocalAgent(peer.db, peer.bus, {
+      agentId: "a_peer_bot",
+      name: "peer-bot",
+      sessionId: "s_peer_bot",
+      harness: "claude",
+    });
+
+    const initialInvite = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+    });
+    expect(initialInvite.inviteCode).toBeTruthy();
+
+    // Create an extra wildcard invite BEFORE removal to verify it cannot bypass removal later.
+    hostClock += 1_000;
+    const staleWildcardInvite = await host.manager.createInvite({
+      node: "*",
+      mode: "talk",
+      publicUrl: host.url,
+      expiresInMs: 7_200_000,
+    });
+    expect(staleWildcardInvite.inviteCode).toBeTruthy();
+
+    hostClock += 1_000;
+    await peer.manager.acceptInvite({ inviteCode: initialInvite.inviteCode });
+    await waitFor(() => host.manager.isPeerConnected("peer") && peer.manager.isPeerConnected("host"));
+    await waitFor(async () =>
+      (await canonicalMembers(peer.db)).some((m) => m.name === "host-bot@host"),
+    );
+
+    const oldHostLink = await getPeerLink(host.db, "peer");
+    expect(oldHostLink?.linkId).toBeTruthy();
+
+    hostClock += 1_000;
+    const removeRes = await handle(
+      {
+        method: "DELETE",
+        path: "/api/v1/links/peer",
+        query: {},
+        headers: {},
+        caller: adminCaller,
+      },
+      { db: async () => { throw new Error("unused"); }, canonicalDb: () => host.db, peerLinks: () => host.manager },
+    );
+    expect(removeRes.status).toBe(200);
+    expect(removeRes.body).toMatchObject({
+      ok: true,
+      node: "peer",
+      linkId: oldHostLink!.linkId,
+      remoteNodeId: peer.manager.localNodeId,
+      notified: true,
+      tombstoned: true,
+    });
+
+    // Both sides drop the link and projected remote agents immediately.
+    await waitFor(async () => {
+      const hostLink = await getPeerLink(host.db, "peer");
+      const peerLink = await getPeerLink(peer.db, "host");
+      return !hostLink && !peerLink;
+    });
+    expect(await listProjectedRemoteAgents(peer.db, { node: "host" })).toEqual([]);
+    expect(await listProjectedRemoteAgents(host.db, { node: "peer" })).toEqual([]);
+
+    // Durable tombstone + audit row recorded on host using host's own clock.
+    const hostTombstone = await getLatestRemovedPeerByRemoteNodeId(host.db, peer.manager.localNodeId);
+    expect(hostTombstone).toMatchObject({
+      linkId: oldHostLink!.linkId,
+      nodeLabel: "peer",
+      remoteNodeId: peer.manager.localNodeId,
+      removedBy: `local_admin:${adminCaller.name}`,
+      removedAt: hostClock,
+    });
+
+    // Stale wildcard invite created BEFORE removal is rejected with peer_removed (403).
+    hostClock += 1_000;
+    const staleAttempt = await peer.manager.acceptInvite({
+      inviteCode: staleWildcardInvite.inviteCode,
+    });
+    expect(staleAttempt.link.node).toBe("host");
+    await waitFor(async () => !(await getPeerLink(peer.db, "host")));
+
+    // A brand-new invite created AFTER removal cleanly re-links the same peer node.
+    hostClock += 1_000;
+    const freshInvite = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+    });
+    await peer.manager.acceptInvite({ inviteCode: freshInvite.inviteCode });
+    await waitFor(() => host.manager.isPeerConnected("peer") && peer.manager.isPeerConnected("host"));
+
+    // Old link tombstone stays permanently recorded even after fresh re-link.
+    const stillTombstoned = await host.db.execute({
+      sql: "SELECT link_id FROM gateway_peer_removed_links WHERE link_id = ?",
+      args: [oldHostLink!.linkId],
+    });
+    expect(stillTombstoned.rows).toHaveLength(1);
+  });
+
+  it("drops an offline-removed peer on its next direct reconnect attempt with 403 and x-nexus-peer-removed", async () => {
+    const host = await createNode("host", { allowTalkMode: true });
+    const peer = await createNode("peer", { allowTalkMode: true });
+    const invite = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+    });
+    await peer.manager.acceptInvite({ inviteCode: invite.inviteCode });
+    await waitFor(() => host.manager.isPeerConnected("peer") && peer.manager.isPeerConnected("host"));
+
+    // Simulate offline host-side removal without sending peer.removed first.
+    const removed = await host.manager.removeLinkDetailed("peer", {
+      actorKind: "local_admin",
+      actorId: "operator",
+      notifyPeer: false,
+    });
+    expect(removed.removed).toBe(true);
+    expect(removed.tombstoned).toBe(true);
+    expect(removed.notified).toBe(false);
+
+    // Wait for peer to observe the close (4410) and drop its local link automatically.
+    await waitFor(async () => !(await getPeerLink(peer.db, "host")));
+  });
+
+  it("keeps the live connection and tracking intact when durable removal fails", async () => {
+    const host = await createNode("host", {
+      allowTalkMode: true,
+      remoteRemovalRetryInitialMs: 40,
+      remoteRemovalRetryMaxMs: 80,
+    });
+    const peer = await createNode("peer", { allowTalkMode: true });
+    const invite = await host.manager.createInvite({
+      node: "peer",
+      mode: "talk",
+      publicUrl: host.url,
+    });
+    await peer.manager.acceptInvite({ inviteCode: invite.inviteCode });
+    await waitFor(() => host.manager.isPeerConnected("peer") && peer.manager.isPeerConnected("host"));
+
+    await host.db.execute(`
+      CREATE TRIGGER fail_removed_links_insert
+      BEFORE INSERT ON gateway_peer_removed_links
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated tombstone write failure');
+      END
+    `);
+
+    // 1. Local removal failure leaves host socket open and link intact.
+    await expect(host.manager.removeLinkDetailed("peer")).rejects.toThrow();
+    expect(host.manager.isPeerConnected("peer")).toBe(true);
+    expect(await getPeerLink(host.db, "peer")).toBeTruthy();
+
+    // 2. Inbound remote removal (dialing peer removes host and never dials again) while host
+    //    tombstone writes fail through peer.removed + 4410 close: host catches the rejection,
+    //    preserves the link, and retries persistence locally without another dial after recovery.
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => {
+      unhandled.push(err);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const removedByPeer = await peer.manager.removeLinkDetailed("host");
+      expect(removedByPeer.removed).toBe(true);
+      expect(removedByPeer.tombstoned).toBe(true);
+      expect(await getPeerLink(peer.db, "host")).toBeUndefined();
+
+      await waitFor(async () => {
+        const hostLink = await getPeerLink(host.db, "peer");
+        return hostLink?.lastError === "peer removal could not be saved locally; retrying";
+      });
+      expect(unhandled).toHaveLength(0);
+      expect(await getPeerLink(host.db, "peer")).toBeTruthy();
+
+      await host.db.execute("DROP TRIGGER fail_removed_links_insert");
+      await waitFor(async () => !(await getPeerLink(host.db, "peer")), 6_000);
+      const hostTombstones = await host.db.execute("SELECT link_id FROM gateway_peer_removed_links");
+      expect(hostTombstones.rows).toHaveLength(1);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
     }
   });
 });

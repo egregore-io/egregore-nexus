@@ -287,6 +287,7 @@ const LEGACY_REMOTE_STORE_EXPORT_TABLES: &[&str] = &[
     "gateway_notification_reads",
     "gateway_peer_links",
     "gateway_peer_retired_labels",
+    "gateway_peer_removed_links",
     "gateway_peer_remote_agents",
     "gateway_peer_shared_threads",
     "gateway_peer_grants",

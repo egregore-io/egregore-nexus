@@ -32,6 +32,7 @@ import {
 import {
   DEFAULT_PEER_CAPABILITIES,
   MAX_PEER_FRAME_BYTES,
+  PEER_CLOSE_REMOVED,
   PEER_NODE_UUID_REGEX,
   PEER_PROTOCOL_VERSION,
   PEER_RELAY_AUTH_ERROR_HEADER,
@@ -44,6 +45,7 @@ import {
   PEER_RELAY_NODE_SIG_HEADER,
   PEER_RELAY_NODE_TS_HEADER,
   PEER_RELAY_TIME_HEADER,
+  PEER_REMOVED_HEADER,
   LINK_PROTOCOL_VERSION,
   LINK_PROTOCOL_UPDATE_MESSAGE,
   LINK_PROTOCOL_CLOSE_REASON,
@@ -85,6 +87,7 @@ import {
   RELAY_SLOT_HEADER,
 } from "./relay";
 import {
+  PeerLinkRemovedError,
   PeerNodeIdConflictError,
   PeerNodeIdMismatchError,
   PeerNodeNameConflictError,
@@ -92,7 +95,6 @@ import {
   clearPeerRelaySetting,
   computePeerFingerprint,
   createPeerInvite,
-  deletePeerLink,
   generatePeerToken,
   getOrCreatePeerRelaySlot,
   getPeerLink,
@@ -105,6 +107,7 @@ import {
   listInboundPeerCandidatePsks,
   listInactiveInviteRejectionPsks,
   listLegacyPeerRejectionPsks,
+  listRemovedPeerRejectionPsks,
   listPeerInvites,
   listPeerLinks,
   listPeerLinkSecrets,
@@ -113,6 +116,7 @@ import {
   pinPeerRemoteNodeId,
   approveConsumedPeerInviteLinks,
   recordPeerLinkDisconnectedAt,
+  removePeerLinkPermanently,
   renamePeerLink,
   replacePeerRemoteAgents,
   revokePeerInvite,
@@ -230,6 +234,8 @@ export interface PeerLinkManagerOptions {
   changeBus?: GatewayChangeBus;
   reconnectInitialMs?: number;
   reconnectMaxMs?: number;
+  remoteRemovalRetryInitialMs?: number;
+  remoteRemovalRetryMaxMs?: number;
   dialTimeoutMs?: number;
   pingIntervalMs?: number;
   heartbeatIdleTimeoutMs?: number;
@@ -295,6 +301,25 @@ interface ActivePeerConnection {
   pendingRpcs: Map<string, PendingRpc>;
   outboundStreams: Map<string, ClientStreamSubscription>;
   inboundStreams: Map<string, InboundPeerStreamState>;
+}
+
+export interface RemoveLinkManagerOptions {
+  actorKind?: "local_admin" | "peer_notice" | "owner_sync";
+  actorId?: string | null;
+  reason?: string | null;
+  notifyPeer?: boolean;
+  expectedGeneration?: number;
+  expectedLinkId?: string | null;
+}
+
+export interface RemoveLinkDetailedResult {
+  removed: boolean;
+  tombstoned: boolean;
+  notified: boolean;
+  node: string;
+  linkId?: string;
+  remoteNodeId?: string | null;
+  removedAt?: number;
 }
 
 type InboundPeerAuthResult =
@@ -408,6 +433,8 @@ export class PeerLinkManager {
   private readonly changeBus: GatewayChangeBus;
   private readonly reconnectInitialMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly remoteRemovalRetryInitialMs: number;
+  private readonly remoteRemovalRetryMaxMs: number;
   readonly dialTimeoutMs: number;
   readonly pingIntervalMs: number;
   readonly heartbeatIdleTimeoutMs: number;
@@ -425,6 +452,8 @@ export class PeerLinkManager {
   private readonly linkGenerations = new Map<string, number>();
   private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly reconnectAttempts = new Map<string, number>();
+  private readonly remoteRemovalRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly remoteRemovalRetryAttempts = new Map<string, number>();
   private readonly outboundTargets = new Map<string, PeerLinkSecretRecord>();
   private readonly pendingDialSockets = new Set<PeerSocket>();
   private readonly dialOwners = new Map<string, { generation: number; ws: PeerSocket }>();
@@ -538,6 +567,11 @@ export class PeerLinkManager {
     this.changeBus = options.changeBus ?? gatewayChangeBus;
     this.reconnectInitialMs = Math.max(50, options.reconnectInitialMs ?? 500);
     this.reconnectMaxMs = Math.max(this.reconnectInitialMs, options.reconnectMaxMs ?? 10_000);
+    this.remoteRemovalRetryInitialMs = Math.max(25, options.remoteRemovalRetryInitialMs ?? 1_000);
+    this.remoteRemovalRetryMaxMs = Math.max(
+      this.remoteRemovalRetryInitialMs,
+      options.remoteRemovalRetryMaxMs ?? 30_000,
+    );
     this.dialTimeoutMs = Math.max(50, options.dialTimeoutMs ?? 15_000);
     this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 10_000);
     this.heartbeatIdleTimeoutMs = Math.max(
@@ -1217,6 +1251,11 @@ export class PeerLinkManager {
       clearTimeout(timer);
     }
     this.dialTimers.clear();
+    for (const timer of this.remoteRemovalRetryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.remoteRemovalRetryTimers.clear();
+    this.remoteRemovalRetryAttempts.clear();
     this.reconnectAttempts.clear();
     this.outboundTargets.clear();
     this.dialOwners.clear();
@@ -1538,6 +1577,9 @@ export class PeerLinkManager {
         ...(options.visibility ? { visibility: options.visibility } : {}),
       });
     } catch (error) {
+      if (error instanceof PeerLinkRemovedError) {
+        throw new PeerLinkError("peer_removed", error.message, 403);
+      }
       if (error instanceof PeerNodeIdConflictError) {
         throw new PeerLinkError("node_id_conflict", error.message, 409, {
           conflictingNodeId: error.remoteNodeId,
@@ -2422,26 +2464,181 @@ export class PeerLinkManager {
     return result.link;
   }
 
-  async removeLink(node: string): Promise<boolean> {
+  private clearRemoteRemovalRetry(node: string): void {
     const normalized = node.trim().toLowerCase();
+    const timer = this.remoteRemovalRetryTimers.get(normalized);
+    if (timer) {
+      clearTimeout(timer);
+      this.remoteRemovalRetryTimers.delete(normalized);
+    }
+    this.remoteRemovalRetryAttempts.delete(normalized);
+  }
+
+  private scheduleRemoteRemovalRetry(
+    node: string,
+    generation: number,
+    expectedLinkId: string | null | undefined,
+    reason: string,
+    direction: "inbound" | "outbound",
+  ): void {
+    const normalized = node.trim().toLowerCase();
+    if (this.stopped || !this.isCurrentGeneration(normalized, generation)) return;
+    if (this.remoteRemovalRetryTimers.has(normalized)) return;
+    const attempt = this.remoteRemovalRetryAttempts.get(normalized) ?? 0;
+    this.remoteRemovalRetryAttempts.set(normalized, attempt + 1);
+    const delayMs = Math.min(
+      this.remoteRemovalRetryMaxMs,
+      this.remoteRemovalRetryInitialMs * 2 ** Math.min(attempt, 10),
+    );
+    const timer = setTimeout(() => {
+      if (this.remoteRemovalRetryTimers.get(normalized) === timer) {
+        this.remoteRemovalRetryTimers.delete(normalized);
+      }
+      if (this.stopped || !this.isCurrentGeneration(normalized, generation)) return;
+      this.applyRemoteRemovalOrRetry(normalized, generation, reason, direction, expectedLinkId);
+    }, delayMs);
+    timer.unref?.();
+    this.remoteRemovalRetryTimers.set(normalized, timer);
+  }
+
+  private applyRemoteRemovalOrRetry(
+    node: string,
+    generation: number,
+    reason: string,
+    direction: "inbound" | "outbound",
+    expectedLinkId?: string | null,
+  ): void {
+    const normalized = node.trim().toLowerCase();
+    const existingTimer = this.remoteRemovalRetryTimers.get(normalized);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      this.remoteRemovalRetryTimers.delete(normalized);
+    }
+    let resolvedLinkId = expectedLinkId ?? null;
+    void (async () => {
+      if (!resolvedLinkId) {
+        const db = await this.getDb();
+        const current = await getPeerLink(db, normalized);
+        if (!current || current.generation !== generation) {
+          this.clearRemoteRemovalRetry(normalized);
+          return;
+        }
+        resolvedLinkId = current.linkId;
+      }
+      const res = await this.removeLinkDetailed(normalized, {
+        actorKind: "peer_notice",
+        actorId: normalized,
+        reason,
+        notifyPeer: false,
+        expectedGeneration: generation,
+        expectedLinkId: resolvedLinkId,
+      });
+      if (!res.removed) {
+        this.clearRemoteRemovalRetry(normalized);
+      }
+    })().catch((err) => {
+      console.warn("[gateway:peer] remote removal persistence failed; keeping link for retry", {
+        peer: normalized,
+        error: sanitizePeerDiagnosticText(err instanceof Error ? err.message : String(err)),
+      });
+      if (this.stopped || !this.isCurrentGeneration(normalized, generation)) return;
+      void this.markStatusBestEffort(normalized, generation, "disconnected", {
+        lastError: "peer removal could not be saved locally; retrying",
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.notifyRosterChanged();
+      });
+      this.scheduleRemoteRemovalRetry(normalized, generation, resolvedLinkId, reason, direction);
+      const target = this.outboundTargets.get(normalized);
+      if (direction === "outbound" && target && target.generation === generation) {
+        this.scheduleReconnect(normalized, generation);
+      }
+    });
+  }
+
+  async removeLinkDetailed(
+    node: string,
+    options: RemoveLinkManagerOptions = {},
+  ): Promise<RemoveLinkDetailedResult> {
+    const normalized = node.trim().toLowerCase();
+    const removedAt = this.now();
+    const db = await this.getDb();
+    // Commit durable removal + tombstone BEFORE tearing down in-memory tracking,
+    // active sockets, or reconnect state so a DB failure never leaves an open untracked
+    // socket or silently drops a link that returns on restart.
+    const result = await removePeerLinkPermanently(db, normalized, {
+      actorKind: options.actorKind ?? "local_admin",
+      actorId: options.actorId ?? null,
+      reason: options.reason ?? null,
+      originNodeId: this.localNodeId ?? null,
+      expectedGeneration: options.expectedGeneration,
+      expectedLinkId: options.expectedLinkId,
+      now: removedAt,
+    });
+
+    if (!result.removed) {
+      return {
+        removed: false,
+        tombstoned: false,
+        notified: false,
+        node: normalized,
+      };
+    }
+
+    this.clearRemoteRemovalRetry(normalized);
     this.visibilityRevision++;
-    // Fence immediately so any in-flight async work from this link is inert.
     this.linkGenerations.delete(normalized);
     this.cancelReconnect(normalized);
     this.outboundTargets.delete(normalized);
     this.lastRosterDigestByPeer.delete(normalized);
+    const pendingDial = this.dialOwners.get(normalized);
+    if (pendingDial) {
+      this.dialOwners.delete(normalized);
+      void closeWebSocketQuietly(pendingDial.ws, PEER_CLOSE_REMOVED, "peer_removed");
+    }
     const existing = this.active.get(normalized);
     if (existing) {
       this.active.delete(normalized);
+    }
+
+    let notified = false;
+    if (existing) {
+      // Only send peer.removed when the remote peer advertised "peer-remove" during handshake,
+      // so older peers never fail with close 1008 on an unknown frame type.
+      if (
+        options.notifyPeer !== false &&
+        existing.capabilities?.has("peer-remove") &&
+        existing.ws.readyState === WebSocket.OPEN
+      ) {
+        this.sendFrame(existing.ws, {
+          t: "peer.removed",
+          linkId: result.linkId,
+          nodeId: this.localNodeId,
+          removedAt: result.removedAt ?? removedAt,
+          reason: options.reason?.trim() || "removed_by_peer",
+        });
+        notified = true;
+      }
       this.cleanupConnectionState(existing, "link removed");
-      void closeWebSocketQuietly(existing.ws, 1000, "link removed");
+      void closeWebSocketQuietly(existing.ws, PEER_CLOSE_REMOVED, "peer_removed");
     }
-    const db = await this.getDb();
-    const deleted = await deletePeerLink(db, normalized);
-    if (deleted) {
-      this.notifyRosterChanged();
-    }
-    return deleted;
+
+    this.changeBus.publish("peer-links");
+    this.notifyRosterChanged();
+    return {
+      removed: result.removed,
+      tombstoned: result.tombstoned,
+      notified,
+      node: normalized,
+      linkId: result.linkId,
+      remoteNodeId: result.remoteNodeId ?? null,
+      removedAt: result.removedAt,
+    };
+  }
+
+  async removeLink(node: string, options: RemoveLinkManagerOptions = {}): Promise<boolean> {
+    const result = await this.removeLinkDetailed(node, options);
+    return result.removed;
   }
 
   /**
@@ -2599,6 +2796,24 @@ export class PeerLinkManager {
         },
       );
     } catch (error) {
+      if (error instanceof PeerLinkRemovedError) {
+        this.logInboundAuthRefusal({
+          transport,
+          reason: error.reason,
+          httpStatus: 403,
+          wsCloseCode: PEER_CLOSE_REMOVED,
+          claimedNode: cleanClaimedNode,
+          error,
+        });
+        return {
+          ok: false,
+          httpStatus: 403,
+          httpText: "Forbidden",
+          wsCloseCode: PEER_CLOSE_REMOVED,
+          wsReason: "peer_removed",
+          extraHeaders: { [PEER_REMOVED_HEADER]: "1" },
+        };
+      }
       if (error instanceof PeerLinkError && error.code === "node_identity_unavailable") {
         this.logInboundAuthRefusal({
           transport,
@@ -3718,12 +3933,13 @@ export class PeerLinkManager {
         candidatePsks: async () => {
           const db = await this.getDb();
           const now = this.now();
-          // Inactive invite and legacy PSKs can decrypt only the pre-auth refusal frame so
-          // peers immediately receive a plain-language reason (expired/used/revoked).
+          // Inactive invite, legacy, and removed PSKs can decrypt only the pre-auth refusal frame
+          // so peers immediately receive a plain-language reason or 4410 peer_removed.
           return [
             ...await listInboundPeerCandidatePsks(db, now),
             ...await listInactiveInviteRejectionPsks(db, now),
             ...await listLegacyPeerRejectionPsks(db),
+            ...await listRemovedPeerRejectionPsks(db),
           ];
         },
         handshakeTimeoutMs: this.e2eHandshakeTimeoutMs,
@@ -4168,6 +4384,8 @@ export class PeerLinkManager {
 
     let unexpectedResponseHandled = false;
     ws.on("unexpected-response", (_req, res) => {
+      const removedHeader = res.headers[PEER_REMOVED_HEADER];
+      const status = res.statusCode;
       const rawInviteErr = res.headers["x-nexus-invite-error"];
       const inviteErr = typeof rawInviteErr === "string" ? rawInviteErr.trim() : "";
       const plain =
@@ -4181,6 +4399,24 @@ export class PeerLinkManager {
                 ? "This invitation code is not valid for this computer."
                 : undefined;
       res.resume();
+      if (!attached && ownsDial() && status === 403 && removedHeader === "1") {
+        unexpectedResponseHandled = true;
+        dialErrorRecorded = true;
+        this.clearDialTimer(link.node);
+        consumeEarlyFrames();
+        this.pendingDialSockets.delete(ws);
+        this.dialOwners.delete(link.node);
+        this.notifyConnectAttemptSettled(link.node);
+        this.applyRemoteRemovalOrRetry(
+          link.node,
+          gen,
+          "peer_removed_on_reconnect",
+          "outbound",
+          link.linkId,
+        );
+        ws.close();
+        return;
+      }
       if (plain && !attached && ownsDial()) {
         unexpectedResponseHandled = true;
         dialErrorRecorded = true;
@@ -4200,11 +4436,11 @@ export class PeerLinkManager {
         ws.close();
         return;
       }
-      if (!attached && ownsDial() && res.statusCode) {
+      if (!attached && ownsDial() && status) {
         unexpectedResponseHandled = true;
         dialErrorRecorded = true;
         this.markDialStatus(link.node, gen, "error", {
-          lastError: `Unexpected server response: ${res.statusCode}`,
+          lastError: `Unexpected server response: ${status}`,
           resetRosterSync: true,
         });
       }
@@ -4229,6 +4465,16 @@ export class PeerLinkManager {
       this.dialOwners.delete(link.node);
       this.notifyConnectAttemptSettled(link.node);
       const closeDetail = reason.toString("utf8").trim();
+      if (code === PEER_CLOSE_REMOVED) {
+        this.applyRemoteRemovalOrRetry(
+          link.node,
+          gen,
+          closeDetail || "peer_removed_on_reconnect",
+          "outbound",
+          link.linkId,
+        );
+        return;
+      }
       const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
       const closeError = describePeerCloseError(code, reason, isRelay);
       const effectiveError =
@@ -4393,7 +4639,13 @@ export class PeerLinkManager {
         void closeWebSocketQuietly(ws, 1008, "invalid peer frame");
         return;
       }
-      if (frame.t === "peer.hello" || frame.t === "peer.welcome" || frame.t === "peer.approval" || frame.t === "peer.owner") {
+      if (
+        frame.t === "peer.hello" ||
+        frame.t === "peer.welcome" ||
+        frame.t === "peer.approval" ||
+        frame.t === "peer.owner" ||
+        frame.t === "peer.removed"
+      ) {
         conn.controlChain = conn.controlChain
           .then(() => this.handleFrame(conn, frame))
           .catch((error) => {
@@ -4426,6 +4678,15 @@ export class PeerLinkManager {
       if (wasActive && !this.stopped && this.isCurrentGeneration(currentLabel, generation)) {
         this.lastRosterDigestByPeer.delete(currentLabel);
         const closeDetail = reason.toString("utf8").trim();
+        if (code === PEER_CLOSE_REMOVED) {
+          this.applyRemoteRemovalOrRetry(
+            currentLabel,
+            generation,
+            closeDetail || "peer_removed_on_reconnect",
+            direction,
+          );
+          return;
+        }
         const nonReconnectable = isNonReconnectablePeerClose(code, closeDetail);
         const closeError = describePeerCloseError(code, reason, isRelayTransport);
         if (nonReconnectable) {
@@ -4613,6 +4874,19 @@ export class PeerLinkManager {
           await this.pushLocalRosterTo(conn);
           this.notifyPeerConnected(conn.node);
         }
+        return;
+      }
+      case "peer.removed": {
+        if (frame.nodeId && conn.remoteNodeId && frame.nodeId !== conn.remoteNodeId) {
+          void closeWebSocketQuietly(conn.ws, 1008, "peer removed node identity mismatch");
+          return;
+        }
+        this.applyRemoteRemovalOrRetry(
+          conn.node,
+          conn.generation,
+          frame.reason ?? "removed_by_peer",
+          conn.direction,
+        );
         return;
       }
       case "peer.owner": {
@@ -4982,6 +5256,9 @@ export class PeerLinkManager {
       }
       return true;
     } catch (error) {
+      if (error instanceof PeerLinkRemovedError) {
+        throw new PeerLinkError("peer_removed", error.message, 403);
+      }
       if (error instanceof PeerNodeIdConflictError) {
         await this.failClosedIdentityError(
           conn,
@@ -5609,7 +5886,7 @@ function parseUpgradeHttpStatus(error: Error): number | undefined {
 }
 
 function isNonReconnectablePeerClose(code: number, detail: string): boolean {
-  if (code === 4403) return true;
+  if (code === 4403 || code === PEER_CLOSE_REMOVED) return true;
   if (code === 4401 && detail.startsWith("This invitation")) return true;
   if (
     code === 4409 &&
@@ -5623,6 +5900,7 @@ function isNonReconnectablePeerClose(code: number, detail: string): boolean {
 }
 
 function defaultCloseErrorForCode(code: number): string {
+  if (code === PEER_CLOSE_REMOVED) return "peer_removed";
   return code === 4403 ? "node_id_mismatch" : "node_id_conflict";
 }
 
@@ -5683,6 +5961,8 @@ function describePeerCloseError(
   const relayReason = describeRelayCloseReason(code, reason);
   if (relayReason) return relayReason;
   switch (code) {
+    case PEER_CLOSE_REMOVED:
+      return detail ? `Peer removed this link: ${detail} (4410)` : "Peer removed this link (4410)";
     case 4403:
       return detail || "Peer refused this link (4403)";
     case 4409:

@@ -60,6 +60,7 @@ fn gateway_manifest() -> PluginManifest {
         "gateway_principal_aliases",
         "gateway_peer_links",
         "gateway_peer_retired_labels",
+        "gateway_peer_removed_links",
         "gateway_peer_remote_agents",
         "gateway_peer_shared_threads",
         "gateway_peer_grants",
@@ -115,7 +116,11 @@ fn gateway_manifest() -> PluginManifest {
     ] {
         tables.insert(name.to_string(), d14(ts_col));
     }
-    assert_eq!(tables.len(), 57, "57 Gateway durable tables (gateway_mcp_acl retired)");
+    assert_eq!(
+        tables.len(),
+        58,
+        "58 Gateway durable tables (including gateway_peer_removed_links)"
+    );
 
     let consumes = CORE_SHARED_READ_VIEWS
         .iter()
@@ -188,7 +193,7 @@ fn gateway_current_manifest_validates_and_pins_stream_db_owner_and_tier() {
     assert_eq!(real_manifest.tier, PluginTier::Privileged);
     assert_eq!(real_manifest.state_dir.as_deref(), Some("gateway-plugin"));
     let real_storage = real_manifest.storage.as_ref().expect("gateway storage");
-    assert_eq!(real_storage.tables.len(), 57);
+    assert_eq!(real_storage.tables.len(), 58);
     assert_eq!(real_storage.owned_files.len(), 1);
     assert_eq!(real_storage.owned_files[0].file, "stream.db");
     assert_eq!(real_storage.consumes.len(), 18);

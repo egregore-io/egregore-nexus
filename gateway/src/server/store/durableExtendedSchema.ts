@@ -25,6 +25,7 @@ export const GATEWAY_EXTENDED_DURABLE_TABLE_NAMES = Object.freeze([
   // Peer relay, tunnels & peer delivery ledgers (14)
   "gateway_peer_links",
   "gateway_peer_retired_labels",
+  "gateway_peer_removed_links",
   "gateway_peer_remote_agents",
   "gateway_peer_shared_threads",
   "gateway_peer_grants",
@@ -165,6 +166,21 @@ export const GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS: readonly string[] = Obj
     remote_node_id TEXT,
     retired_at BIGINT NOT NULL
   )`,
+
+  `CREATE TABLE IF NOT EXISTS gateway_peer_removed_links (
+    link_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL,
+    remote_node_id TEXT,
+    node_label TEXT NOT NULL,
+    origin_node_id TEXT,
+    removed_by TEXT,
+    reason TEXT,
+    removed_at BIGINT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_gateway_peer_removed_links_token_hash
+    ON gateway_peer_removed_links(token_hash)`,
+  `CREATE INDEX IF NOT EXISTS idx_gateway_peer_removed_links_remote_node_id
+    ON gateway_peer_removed_links(remote_node_id)`,
 
   `CREATE TABLE IF NOT EXISTS gateway_peer_remote_agents (
     node_name TEXT NOT NULL,

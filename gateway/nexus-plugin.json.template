@@ -31,6 +31,7 @@
       "gateway_principal_aliases": { "retention": "keep" },
       "gateway_peer_links": { "retention": "keep" },
       "gateway_peer_retired_labels": { "retention": "keep" },
+      "gateway_peer_removed_links": { "retention": "keep" },
       "gateway_peer_remote_agents": { "retention": "keep" },
       "gateway_peer_shared_threads": { "retention": "keep" },
       "gateway_peer_grants": { "retention": "keep" },
