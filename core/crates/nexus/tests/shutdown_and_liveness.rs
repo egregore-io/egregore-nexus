@@ -1516,7 +1516,7 @@ impl Adapter for EmptyConversation {
 }
 
 #[tokio::test]
-async fn stopped_before_first_message_reopens_same_agent_without_loading_missing_chat() {
+async fn missing_conversation_refuses_resume_and_first_probe_retires_exited_process() {
     let home = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.db_path = home.path().join("nexus.db").to_string_lossy().into_owned();
@@ -1588,24 +1588,41 @@ async fn stopped_before_first_message_reopens_same_agent_without_loading_missing
             );
             models.set_explicit_model(&sid, None).await.unwrap();
         }
+        // Without unused-agent fresh-chat reopening, resume refuses and preserves the stored root.
         let result = explicit_revive_response(&state, &sid).await;
-        assert!(result.error.is_none(), "{harness}: {:?}", result.error);
-        let resumed = Sessions::new(&store)
+        assert!(
+            result.error.is_some(),
+            "{harness}: missing conversation must refuse resume instead of opening a fresh chat"
+        );
+        assert!(!processes[harness].load(Ordering::SeqCst));
+        let unchanged = Sessions::new(&store)
             .find_by_session_id(&sid)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(resumed.agent_id, original.agent_id);
-        assert_eq!(resumed.presence.as_deref(), Some("online"));
-        assert_ne!(resumed.harness_session_id, original.harness_session_id);
+        assert_eq!(unchanged.agent_id, original.agent_id);
+        assert_eq!(unchanged.harness_session_id, original.harness_session_id);
         let saved = nexus_common::load_launch_config_snapshot(home.path(), &sid)
             .unwrap()
             .unwrap();
         assert_eq!(saved.instructions.unwrap().text, "Use the project guide");
+
+        // Verify first-probe exited-process retirement independently on a live runtime.
+        let live_req: SpawnRequest = serde_json::from_value(serde_json::json!({
+            "kind": harness, "name": format!("retire-{harness}"), "project": PROJECT,
+            "cwd": home.path(), "headless": true
+        }))
+        .unwrap();
+        let live_sid = state
+            .launch_agent(live_req, PROJECT, Some(&local_operator()))
+            .await
+            .unwrap()
+            .session_id;
+        assert!(processes[harness].load(Ordering::SeqCst));
         processes[harness].store(false, Ordering::SeqCst);
         state.reconcile_stale_presence_once().await.unwrap();
         let retired = AgentRuntimes::new(&store)
-            .find_by_runtime_id(&sid.0)
+            .find_by_runtime_id(&live_sid.0)
             .await
             .unwrap()
             .unwrap();

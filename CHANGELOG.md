@@ -18,6 +18,7 @@
 ### Fixed
 - You can read previously saved chats with the Gateway off, even if your recordings are in a custom folder. If Nexus cannot read the archive, it shows an error. While the Gateway is off, new chats and replies are not saved yet.
 - Resume can reopen an unused Claude agent. The first confirmed process exit takes the agent offline and prompts report the exit.
+- The first confirmed process exit takes the agent offline and prompts report the exit.
 - An automatic wake can no longer start a fresh conversation after a stopped ACP agent fails to resume.
 - Claude background commands leave the running list when their completion is queued. Command counts stay separate from subagent lists.
 - The daemon releases pending Gateway hook requests when the message check times out or is cancelled.
