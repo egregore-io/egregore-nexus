@@ -35,6 +35,7 @@ import {
   getPeerSharedThread,
   getPriorSharedThread,
   hashPeerToken,
+  isPeerAuthorizedForAgent,
   listPeerGrants,
   listPeerInvites,
   listPeerLinkSecrets,
@@ -46,6 +47,7 @@ import {
   proxyRemoteSessionAcpRequestRespond,
   proxyRemoteSessionAcpRequestsList,
   proxyRemoteSessionHistory,
+  proxyRemoteSessionInterrupt,
   proxyRemoteSessionPrompt,
   registerPeerSessionHandlers,
   resolveRemoteSessionTarget,
@@ -660,6 +662,9 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       {},
     );
     expect(privHistory.status).toBe(403);
+    const privHistoryText = await privHistory.text();
+    expect(privHistoryText).toContain("restricted to owner links");
+    expect(privHistoryText).not.toContain("not granted");
 
     // 5. Owner-only raw HITL: Dana cannot list/respond EVEN IF SQLite `peer_grants` is tampered.
     hostNode.openHitlItems.push({
@@ -1644,6 +1649,77 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       await raceManager.stop();
       rawDb.close();
       await rm(rawFolder, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses talk session access in plain words when gateway_peer_grants is absent while propagating real DB errors", async () => {
+    const hostNode = await createTalkNode("owner-host", "Owner");
+    const dana = await createTalkNode("dana-desktop", "Dana");
+    await seedLocalAgent(hostNode.db, hostNode.bus, { agentId: "a_shared", name: "shared-bot", sessionId: "s_shared" });
+    const inv = await hostNode.manager.createInvite({ node: "dana-desktop", mode: "talk" });
+    await dana.manager.acceptInvite({ inviteCode: inv.inviteCode });
+    await waitFor(async () =>
+      (await hostNode.manager.listLinks()).some((l) => l.node === "dana-desktop" && l.status === "connected"),
+    );
+    await hostNode.manager.approveLink("dana-desktop");
+    await waitFor(async () =>
+      (await dana.manager.listLinks()).some((l) => l.node === "owner-host" && l.approvalState === "approved"),
+    );
+    await hostNode.db.execute("DROP TABLE IF EXISTS gateway_peer_grants");
+
+    expect(
+      await isPeerAuthorizedForAgent(hostNode.db, { peerNode: "dana-desktop", agentId: "a_shared", capability: "dm" }),
+    ).toBe(true);
+    for (const capability of ["session.read", "session.prompt", "session.interrupt"] as const) {
+      expect(
+        await isPeerAuthorizedForAgent(hostNode.db, { peerNode: "dana-desktop", agentId: "a_shared", capability }),
+      ).toBe(false);
+    }
+
+    const authz = authorizeOriginRemoteSessionCaller(humanCaller("Dana"), "dana-desktop", "session.prompt");
+    if (!authz.ok) throw new Error("expected origin operator caller");
+    const target = {
+      node: "owner-host",
+      agentId: "a_shared",
+      sessionId: "s_shared",
+      runtimeId: "s_shared",
+      remoteName: "shared-bot",
+      qualifiedName: "shared-bot@owner-host",
+    };
+
+    const histRes = await proxyRemoteSessionHistory(dana.manager, target, authz.peerCaller, {});
+    expect(histRes.status).toBe(403);
+    const histText = await histRes.text();
+    expect(histText).toContain("restricted to owner links");
+    expect(histText).not.toContain("not granted");
+    expect(histText).not.toContain("no such table");
+
+    const promptRes = await proxyRemoteSessionPrompt(dana.manager, target, authz.peerCaller, { text: "hello" });
+    expect(promptRes.status).toBe(403);
+    const promptText = await promptRes.text();
+    expect(promptText).toContain("send a message instead");
+    expect(promptText).not.toContain("not granted");
+
+    const intRes = await proxyRemoteSessionInterrupt(dana.manager, target, authz.peerCaller, {});
+    expect(intRes.status).toBe(403);
+    const intText = await intRes.text();
+    expect(intText).toContain("stopping a turn");
+    expect(intText).not.toContain("not granted");
+
+    const origExecute = hostNode.db.execute.bind(hostNode.db);
+    hostNode.db.execute = (async (stmt: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : String((stmt as { sql?: string } | null)?.sql ?? "");
+      if (sql.includes("gateway_peer_grants")) {
+        throw new Error("disk I/O error");
+      }
+      return origExecute(stmt as Parameters<Client["execute"]>[0]);
+    }) as Client["execute"];
+    try {
+      await expect(
+        isPeerAuthorizedForAgent(hostNode.db, { peerNode: "dana-desktop", agentId: "a_shared", capability: "session.read" }),
+      ).rejects.toThrow("disk I/O error");
+    } finally {
+      hostNode.db.execute = origExecute;
     }
   });
 });

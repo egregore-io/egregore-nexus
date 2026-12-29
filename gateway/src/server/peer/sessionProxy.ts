@@ -490,13 +490,25 @@ export function registerPeerSessionHandlers(
       expectedGeneration: ctx.linkGeneration,
     });
     if (!allowed) {
-      throw new PeerLinkError(
-        "forbidden",
+      const message =
         operation === "session.hitl"
           ? `permission prompts for ${agentId} are restricted to its owner`
-          : `peer ${ctx.peerNode} is not granted ${operation} on agent ${agentId}`,
-        403,
-      );
+          : operation === "session.read"
+            ? `opening chat history and state for ${agentId} is restricted to owner links`
+            : operation === "session.prompt"
+              ? `sending prompts directly to ${agentId}'s session is restricted to owner links; send a message instead`
+              : operation === "session.interrupt"
+                ? `stopping a turn for ${agentId} is restricted to owner links`
+                : operation === "session.switchMode"
+                  ? `changing the mode or model for ${agentId} is restricted to owner links`
+                  : operation === "session.control"
+                    ? `controlling ${agentId}'s session is restricted to owner links`
+                    : operation === "session.terminal"
+                      ? `opening a terminal for ${agentId} is restricted to owner links`
+                      : operation === "agent.lifecycle"
+                        ? "managing agents on this computer is restricted to owner links"
+                        : `access to ${agentId} is restricted to owner links`;
+      throw new PeerLinkError("forbidden", message, 403);
     }
 
     const homeTarget = await canonicalAgentSessionTarget(db, {

@@ -2986,13 +2986,21 @@ export async function isPeerAuthorizedForAgent(
   ) {
     return false;
   }
-  const res = await db.execute({
-    sql: `SELECT capabilities_json
-          FROM gateway_peer_grants
-          WHERE node_name = ? AND subject_kind = 'agent' AND subject_id = ? AND revoked_at IS NULL
-          LIMIT 1`,
-    args: [input.peerNode, input.agentId],
-  });
+  let res;
+  try {
+    res = await db.execute({
+      sql: `SELECT capabilities_json
+            FROM gateway_peer_grants
+            WHERE node_name = ? AND subject_kind = 'agent' AND subject_id = ? AND revoked_at IS NULL
+            LIMIT 1`,
+      args: [input.peerNode, input.agentId],
+    });
+  } catch (error) {
+    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) {
+      return false;
+    }
+    throw error;
+  }
   const row = res.rows[0];
   if (!row) return false;
   const caps = parseCapabilities(row.capabilities_json);
