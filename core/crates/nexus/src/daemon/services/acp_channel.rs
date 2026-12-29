@@ -20,7 +20,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const FRAME_BYTES: usize = super::super::daemon_ipc::MAX_DAEMON_IPC_FRAME_LEN;
+// Keep the ACP channel contract at 16 MiB (matching Gateway validateAck and the public ingress
+// limitation text), independent of daemon_ipc::MAX_DAEMON_IPC_FRAME_LEN.
+pub const FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const QUEUE_BYTES: usize = 32 * 1024 * 1024;
 pub const QUEUE_FRAMES: usize = 16;
 pub const INFLIGHT: usize = 32;
