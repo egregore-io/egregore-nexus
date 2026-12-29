@@ -182,6 +182,14 @@ mod daemon {
     pub(crate) mod quota_exhausted {
         pub(crate) fn clear_tracked_only(_session: &nexus_contracts::SessionId) {}
     }
+    pub(crate) mod routing {
+        pub(crate) fn clear_availability_notices_for_recipient(
+            _agent_id: Option<&str>,
+            _session_id: &str,
+            _name: Option<&str>,
+        ) {
+        }
+    }
     pub(crate) mod services {
         pub(crate) use crate::presence;
     }
