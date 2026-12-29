@@ -1992,6 +1992,37 @@ async fn verify_request_process_identity(
                         }
                         None => None,
                     };
+                    if let Some(result) = verification {
+                        match result {
+                            super::process_identity::SystemFingerprintVerification::Matched => {
+                                system_fingerprint_verified = true;
+                            }
+                            super::process_identity::SystemFingerprintVerification::Mismatch {
+                                reason,
+                            } => {
+                                audit.record_gate_event(
+                                    policy.enforce_process_ancestry,
+                                    "process_ancestry",
+                                    "system_identity_fingerprint_mismatch",
+                                    &method_label,
+                                    claimed_name.as_deref(),
+                                    claimed_kind,
+                                    verified_kind,
+                                    reason,
+                                    Some(&sess.session_id.0),
+                                    &peer_creds,
+                                );
+                                if policy.enforce_process_ancestry {
+                                    return Err((
+                                        codes::UNAUTHORIZED,
+                                        format!(
+                                            "system identity process fingerprint mismatch ({reason})"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let mut system_service_content_changed = false;
                     if !is_trusted_forwarder
                         && !system_fingerprint_verified
@@ -2027,15 +2058,21 @@ async fn verify_request_process_identity(
                             {
                                 Ok(resolution) => match resolution {
                                     DetectedScriptResolution::AutoRegistered { agent_id, name } => {
-                                        let _ = state
-                                            .ensure_signed_session_mint(
-                                                &sess.session_id.0,
-                                                &agent_id,
-                                                "system",
-                                                &key,
-                                                Some(nexus_store::repos::MintReason::Launch),
-                                            )
-                                            .await;
+                                        if sess
+                                            .agent_id
+                                            .as_deref()
+                                            .is_none_or(|existing| existing == agent_id)
+                                        {
+                                            let _ = state
+                                                .ensure_signed_session_mint(
+                                                    &sess.session_id.0,
+                                                    &agent_id,
+                                                    "system",
+                                                    &key,
+                                                    Some(nexus_store::repos::MintReason::Launch),
+                                                )
+                                                .await;
+                                        }
                                         audit.record_script_event(
                                             policy.enforce_script_identity,
                                             "auto_registered_script",
@@ -2055,15 +2092,21 @@ async fn verify_request_process_identity(
                                     } => {
                                         system_service_content_changed = content_changed;
                                         if !content_changed {
-                                            let _ = state
-                                                .ensure_signed_session_mint(
-                                                    &sess.session_id.0,
-                                                    &agent_id,
-                                                    "system",
-                                                    &key,
-                                                    Some(nexus_store::repos::MintReason::Launch),
-                                                )
-                                                .await;
+                                            if sess
+                                                .agent_id
+                                                .as_deref()
+                                                .is_none_or(|existing| existing == agent_id)
+                                            {
+                                                let _ = state
+                                                    .ensure_signed_session_mint(
+                                                        &sess.session_id.0,
+                                                        &agent_id,
+                                                        "system",
+                                                        &key,
+                                                        Some(nexus_store::repos::MintReason::Launch),
+                                                    )
+                                                    .await;
+                                            }
                                         } else {
                                             audit.record_script_event(
                                                 policy.enforce_script_identity,
@@ -2097,37 +2140,6 @@ async fn verify_request_process_identity(
                         }
                     }
                     let _ = system_service_content_changed;
-                    if let Some(result) = verification {
-                        match result {
-                            super::process_identity::SystemFingerprintVerification::Matched => {
-                                system_fingerprint_verified = true;
-                            }
-                            super::process_identity::SystemFingerprintVerification::Mismatch {
-                                reason,
-                            } => {
-                                audit.record_gate_event(
-                                    policy.enforce_process_ancestry,
-                                    "process_ancestry",
-                                    "system_identity_fingerprint_mismatch",
-                                    &method_label,
-                                    claimed_name.as_deref(),
-                                    claimed_kind,
-                                    verified_kind,
-                                    reason,
-                                    Some(&sess.session_id.0),
-                                    &peer_creds,
-                                );
-                                if policy.enforce_process_ancestry {
-                                    return Err((
-                                        codes::UNAUTHORIZED,
-                                        format!(
-                                            "system identity process fingerprint mismatch ({reason})"
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
                 }
                 if session_is_system {
                     if let Some(agent_id) = sess.agent_id.as_deref() {
@@ -5873,7 +5885,34 @@ pub(super) async fn resolve_registered_client_key(
             }
         }
         None => match session.name.as_deref() {
-            Some(name) => identity.resolve(&session.project, name).await?,
+            Some(name) => match identity.resolve(&session.project, name).await {
+                Ok(resolved) => resolved,
+                // An unbound app/system session (agent_id IS NULL) must not lock itself out when
+                // auto-registration creates a matching `agents` row with the same unit/script name
+                // without back-filling `sessions.agent_id`.
+                Err(err)
+                    if !session.is_agent()
+                        && err.code == codes::NOT_FOUND
+                        && err.message.contains("has no runtime session") =>
+                {
+                    Caller {
+                        agent_id: None,
+                        session: session.session_id.clone(),
+                        name: name.to_string(),
+                        project: session.project.clone(),
+                        tier: Tier::from_stored(session.tier.as_str()),
+                        locality: session
+                            .entity_kind()
+                            .map_err(|error| error.to_contract_error())?
+                            .0,
+                        access: session
+                            .access()
+                            .map_err(|error| error.to_contract_error())?,
+                        principal_id,
+                    }
+                }
+                Err(err) => return Err(err),
+            },
             None => {
                 return Err(unauthorized(
                     "daemon IPC caller session has no durable agent identity",

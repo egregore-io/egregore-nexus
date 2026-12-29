@@ -916,6 +916,30 @@ async fn find_owned_by_script_path(
     Ok(child_match)
 }
 
+async fn find_owned_by_script_path_without_unit(
+    store: &Store,
+    script_path: &str,
+) -> Result<Option<(AgentRow, SystemRecord)>, NexusError> {
+    let mut child_match: Option<(AgentRow, SystemRecord)> = None;
+    for row in Agents::new(store).list(None, true).await? {
+        if let Some(record) = owned_record(&row)? {
+            let has_unit = record
+                .systemd_unit
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty());
+            if !has_unit && record.fingerprint.path == script_path {
+                if record.parent_name.is_none() {
+                    return Ok(Some((row, record)));
+                }
+                if child_match.is_none() {
+                    child_match = Some((row, record));
+                }
+            }
+        }
+    }
+    Ok(child_match)
+}
+
 async fn find_owned_by_unit_and_path(
     store: &Store,
     systemd_unit: &str,
@@ -1235,8 +1259,12 @@ async fn resolve_detected_script_identity_locked(
     let agents = Agents::new(store);
 
     let matched = if let Some(unit) = systemd_unit {
-        // When a systemd unit is known, never collapse two distinct units sharing a script/binary.
-        find_owned_by_unit_and_path(store, unit, Some(script_path)).await?
+        // Match an explicit unit registration first; if none exists, fall back to a manual
+        // path-only identity (no systemd_unit bound) without collapsing two distinct units.
+        match find_owned_by_unit_and_path(store, unit, Some(script_path)).await? {
+            Some(found) => Some(found),
+            None => find_owned_by_script_path_without_unit(store, script_path).await?,
+        }
     } else {
         match find_owned_by_script_path(store, script_path).await? {
             Some(found) => Some(found),
