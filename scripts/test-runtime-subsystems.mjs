@@ -341,3 +341,32 @@ test("worker staging requires a matching clean recorder checkout and removes sta
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("worker staging honors a monorepo plugin path and rejects escaping paths", () => {
+  const root = mkdtempSync(join(tmpdir(), "optional-worker-path-"));
+  try {
+    const repoRoot = join(root, "core");
+    const dest = join(root, "dest");
+    const monorepoDir = join(root, "lens");
+    const src = join(monorepoDir, "nexus-pact-recorder/integrations/pact-recorder/src/nexus_pact_recorder");
+    mkdirSync(src, { recursive: true });
+    mkdirSync(join(repoRoot, "plugins"), { recursive: true });
+    mkdirSync(join(repoRoot, "sdk/python/src/egregore"), { recursive: true });
+    writeFileSync(join(src, "worker.py"), "# fixture");
+    const git = (...args) => execFileSync("git", args, { cwd: monorepoDir, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture");
+    const commit = git("rev-parse", "HEAD");
+    const pin = path => writeFileSync(join(repoRoot, "plugins/official.json"), JSON.stringify([
+      { name: "pact-recorder", distribution: "optional", path, commit },
+    ]));
+    pin("../escape");
+    assert.throws(() => stageRuntimeSubsystems({ repoRoot, dest, recorderDir: monorepoDir }), /inside the checkout/);
+    pin("nexus-pact-recorder");
+    assert.equal(stageRuntimeSubsystems({ repoRoot, dest, recorderDir: monorepoDir }).subsystems.recordingWorker.commit, commit);
+    verifyRuntimeSubsystems(dest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
