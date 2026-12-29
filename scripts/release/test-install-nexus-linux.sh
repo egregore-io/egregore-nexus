@@ -431,9 +431,13 @@ RC14="$(run_harness case14 "$B14" '
 ')"
 [[ "$RC14" -eq 0 ]] || { echo "FAIL case14: expected rc=0, got $RC14"; cat "$B14/output.log"; exit 1; }
 python3 - "$B14/home/nexus.toml" <<'PY'
-import sys, tomli
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 text = open(sys.argv[1], encoding="utf-8").read()
-doc = tomli.loads(text)
+doc = tomllib.loads(text)
 assert doc == {"recording": {"root": "/keep"}}, doc
 assert text.count("recording") == 1, text
 PY
@@ -455,10 +459,14 @@ RC15="$(run_harness case15 "$B15" '
 ')"
 [[ "$RC15" -eq 0 ]] || { echo "FAIL case15: expected rc=0, got $RC15"; cat "$B15/output.log"; exit 1; }
 python3 - "$B15/home/nexus.toml" "$B15/home" <<'PY'
-import os, sys, tomli
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 text = open(sys.argv[1], encoding="utf-8").read()
 expected_root = os.path.join(sys.argv[2], "recordings")
-doc = tomli.loads(text)
+doc = tomllib.loads(text)
 assert doc["note"] == "[recording]\nnot a header\n", repr(doc["note"])
 assert doc["recording"]["root"] == expected_root, doc
 PY
@@ -478,10 +486,14 @@ RC16="$(run_harness case16 "$B16" '
 ')"
 [[ "$RC16" -eq 0 ]] || { echo "FAIL case16: expected rc=0, got $RC16"; cat "$B16/output.log"; exit 1; }
 python3 - "$B16/home/nexus.toml" "$B16/home" <<'PY'
-import os, sys, tomli
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 text = open(sys.argv[1], encoding="utf-8").read()
 expected_root = os.path.join(sys.argv[2], "recordings")
-doc = tomli.loads(text)
+doc = tomllib.loads(text)
 assert doc == {"recording": {"enabled": True, "root": expected_root}}, doc
 PY
 echo "PASS case16: quoted ['recording'] without root updated cleanly"
@@ -500,5 +512,79 @@ RC17="$(run_harness case17 "$B17" '
 [[ "$RC17" -ne 0 ]] || { echo "FAIL case17: expected non-zero rc for invalid TOML"; exit 1; }
 ! grep -q '^--user stop' "$B17/systemctl.log" 2>/dev/null || { echo "FAIL case17: stopped services despite invalid TOML"; exit 1; }
 echo "PASS case17: invalid existing nexus.toml fails closed before stopping services"
+
+# Case 18: Dotted recording.note multiline string inserts recording.root BEFORE the statement.
+B18="$(make_fixture case18)"
+mkdir -p "$B18/xdg/systemd/user" "$B18/home/recordings"
+cat > "$B18/home/nexus.toml" <<'EOF'
+recording.note = """
+text
+"""
+EOF
+chmod 600 "$B18/home/nexus.toml"
+RC18="$(run_harness case18 "$B18" '
+  export XDG_CONFIG_HOME="'"$B18"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC18" -eq 0 ]] || { echo "FAIL case18: expected rc=0, got $RC18"; cat "$B18/output.log"; exit 1; }
+python3 - "$B18/home/nexus.toml" "$B18/home" <<'PY'
+import os, sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+text = open(sys.argv[1], encoding="utf-8").read()
+expected_root = os.path.join(sys.argv[2], "recordings")
+doc = tomllib.loads(text)
+assert doc == {"recording": {"note": "text\n", "root": expected_root}}, doc
+PY
+echo "PASS case18: dotted recording.note multiline string handled cleanly"
+
+# Case 19: Unicode-escaped quoted ["recor\u0064ing"] with existing root is preserved.
+B19="$(make_fixture case19)"
+mkdir -p "$B19/xdg/systemd/user" "$B19/home/recordings"
+cat > "$B19/home/nexus.toml" <<'EOF'
+["recor\u0064ing"]
+root = "/keep-unicode"
+EOF
+chmod 600 "$B19/home/nexus.toml"
+RC19="$(run_harness case19 "$B19" '
+  export XDG_CONFIG_HOME="'"$B19"'/xdg"
+  migrate_recording_root_config
+')"
+[[ "$RC19" -eq 0 ]] || { echo "FAIL case19: expected rc=0, got $RC19"; cat "$B19/output.log"; exit 1; }
+python3 - "$B19/home/nexus.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+text = open(sys.argv[1], encoding="utf-8").read()
+doc = tomllib.loads(text)
+assert doc == {"recording": {"root": "/keep-unicode"}}, doc
+PY
+echo "PASS case19: unicode-escaped quoted [\"recor\\u0064ing\"] preserved"
+
+# Case 20: Without tomllib/tomli (Python 3.10 + PYTHONNOUSERSITE=1), fail closed before stop.
+if python3 -c 'import tomllib' 2>/dev/null; then
+  echo "SKIP case20: stdlib tomllib is present on this Python"
+elif PYTHONNOUSERSITE=1 python3 -c 'import tomli' 2>/dev/null; then
+  echo "SKIP case20: system tomli is installed on this Python"
+else
+  B20="$(make_fixture case20)"
+  mkdir -p "$B20/xdg/systemd/user" "$B20/home/recordings"
+  printf 'port = broken\n' > "$B20/home/nexus.toml"
+  RC20="$(run_harness case20 "$B20" '
+    export PYTHONNOUSERSITE=1
+    export XDG_CONFIG_HOME="'"$B20"'/xdg"
+    verify_staged_runtime() { :; }
+    confirm_warning() { :; }
+    mkdir -p "$RELEASE_DIR/runtime.staging"
+    do_install
+  ')"
+  [[ "$RC20" -ne 0 ]] || { echo "FAIL case20: expected fail-closed rc without tomllib/tomli"; cat "$B20/output.log"; exit 1; }
+  ! grep -q '^--user stop' "$B20/systemctl.log" 2>/dev/null || { echo "FAIL case20: stopped services without TOML parser"; exit 1; }
+  echo "PASS case20: fails closed without tomllib/tomli before stopping services"
+fi
 
 echo "INSTALLER_FAILURE_PATH_TESTS_PASS"
