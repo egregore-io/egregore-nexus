@@ -78,6 +78,7 @@ fn claude_public_turn_boundaries_preserve_null_reason_and_failure_evidence() {
     let stop = turn_boundary_event(&TurnBoundary::Stop {
         reason: None,
         last_assistant_message: None,
+        producer_turn_id: None,
     });
     assert_eq!(stop.data, json!({"reason":null}));
     preserves(stop.kind, stop.data);
@@ -85,6 +86,7 @@ fn claude_public_turn_boundaries_preserve_null_reason_and_failure_evidence() {
         error: Some("rate_limit".into()),
         error_details: None,
         last_assistant_message: None,
+        producer_turn_id: None,
     });
     assert_eq!(
         failed.data,

@@ -170,6 +170,18 @@ mod transport_capture_tests {
 mod daemon {
     pub(crate) use crate::agent_session_materializer;
     pub(crate) use crate::model_reporting;
+    pub(crate) mod account_launch {
+        pub(crate) async fn lookup_account_ref(
+            _store: &nexus_store::Store,
+            _agent_id: &str,
+            _harness: &str,
+        ) -> Option<String> {
+            None
+        }
+    }
+    pub(crate) mod quota_exhausted {
+        pub(crate) fn clear_tracked_only(_session: &nexus_contracts::SessionId) {}
+    }
     pub(crate) mod services {
         pub(crate) use crate::presence;
     }
