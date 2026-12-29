@@ -3266,12 +3266,18 @@ export async function getOrCreatePeerRelaySlot(
 
 async function peerRelayStateColumnsExist(db: Pick<Client, "execute">): Promise<boolean> {
   try {
-    const res = await db.execute(
-      "SELECT 1 FROM pragma_table_info('gateway_peer_relay_state') WHERE name = 'relay_url' LIMIT 1",
-    );
-    return res.rows.length > 0;
-  } catch {
-    return false;
+    await db.execute("SELECT relay_url, relay_source FROM gateway_peer_relay_state LIMIT 0");
+    return true;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      /no such (?:table: (?:main\.)?gateway_peer_relay_state|column: (?:relay_url|relay_source))/i.test(
+        error.message,
+      )
+    ) {
+      return false;
+    }
+    throw error;
   }
 }
 

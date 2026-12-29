@@ -1089,6 +1089,14 @@ export class PeerLinkManager {
             await this.ensureRelaySlot(db);
             this.connectRelayListener();
           }
+        } else if (persisted && (await hasActivePeerRelayNeeds(db, this.now()))) {
+          const resolved = await this.resolveOrOnboardPeerRelay(db);
+          if (resolved) {
+            this.relayUrl = resolved.url;
+            this.relaySource = resolved.source;
+            await this.ensureRelaySlot(db);
+            this.connectRelayListener();
+          }
         }
       }
     }
