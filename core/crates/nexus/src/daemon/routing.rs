@@ -1849,7 +1849,7 @@ async fn route_restart(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
-    require_operator_authority(state, caller, "restart").await?;
+    let actor = require_operator_authority(state, caller, "restart").await?;
     let request: nexus_contracts::RestartRequest = parse(&req.params)?;
     if request.launch_config.is_some()
         && caller
@@ -1860,8 +1860,44 @@ async fn route_restart(
             "launchConfig is restricted to owner operator restarts",
         ));
     }
+    tracing::info!(
+        target: "nexus::lifecycle",
+        actor = %actor.name,
+        actor_agent_id = actor.agent_id.as_ref().map(|a| a.0.as_str()).unwrap_or(""),
+        actor_session_id = %actor.session.0,
+        target_session_id = %request.session_id.0,
+        now = request.now,
+        detached = request.detached,
+        "runtime restart requested"
+    );
+    if request.detached {
+        let state_clone = state.clone();
+        let sid = request.session_id.clone();
+        let launch_cfg = request.launch_config.clone();
+        let force_now = request.now;
+        let actor_name = actor.name.clone();
+        tokio::spawn(async move {
+            if let Err(err) = state_clone
+                .restart_runtime(&sid, launch_cfg.as_ref(), force_now)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::lifecycle",
+                    actor = %actor_name,
+                    target_session_id = %sid.0,
+                    error = %err.message,
+                    "detached runtime restart failed"
+                );
+            }
+        });
+        return Ok(json!({
+            "sessionId": request.session_id,
+            "scheduled": true,
+            "now": request.now,
+        }));
+    }
     let response = state
-        .restart_runtime(&request.session_id, request.launch_config.as_ref())
+        .restart_runtime(&request.session_id, request.launch_config.as_ref(), request.now)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

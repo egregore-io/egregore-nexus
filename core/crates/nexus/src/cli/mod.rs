@@ -68,6 +68,8 @@ pub enum Command {
     // interactive attach
     /// Bring a stopped runtime back (headed or headless ACP) using its stored transport, mode, and native resume id, without attaching.
     Resume(commands::resume::ResumeArgs),
+    /// Restart an agent runtime in place over the daemon's own socket (same identity, conversation, grants, and waiting messages).
+    Restart(commands::restart::RestartArgs),
     /// Switch a registered runtime between headed (PTY) and headless (ACP) modes in place without changing its identity or conversation.
     Switch(commands::switch::SwitchArgs),
     Attach(commands::attach::AttachArgs),
@@ -263,6 +265,17 @@ pub async fn run(cli: Cli) -> ExitCode {
                 Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
             };
             commands::resume::resume(&store, &read, a, json).await
+        }
+        Command::Restart(a) => {
+            let store = match resolve_store_client().await {
+                Ok(store) => store,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            let read = match resolve_read_client().await {
+                Ok(read) => read,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            commands::restart::restart(&store, &read, a, json).await
         }
         Command::Switch(a) => {
             let store = match resolve_store_client().await {

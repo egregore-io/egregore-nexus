@@ -208,6 +208,13 @@ pub struct RestartRequest {
     /// Optional freshly resolved per-agent launch config handed over on explicit operator restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_config: Option<crate::LaunchConfig>,
+    /// Skip waiting for idle / background work / drafts and cycle the runtime immediately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub now: bool,
+    /// Return immediately after scheduling the restart (used for self-restart so the caller
+    /// finishes cleanly before its own process is stopped).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 /// Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records
