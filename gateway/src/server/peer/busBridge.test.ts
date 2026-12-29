@@ -1170,7 +1170,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(submitCount).toBe(2);
   });
 
-  it("fails honestly with 503 (not delivered) when posting to a shared thread or sending a DM while the peer is unreachable", async () => {
+  it("queues both DMs and shared-thread posts when the peer is unreachable", async () => {
     const desk = await createBusNode("desk", "owner");
     const box2 = await createBusNode("box2", "operator");
     await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
@@ -1194,7 +1194,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(shareRes.status).toBe(201);
 
-    // Disconnect box2 -> DM queues for store-and-forward (T-1680) while shared-thread post fails honestly with 503 ("not delivered").
+    // Disconnect box2 -> both DMs and shared-thread posts queue durably for delivery on reconnect.
     await box2.manager.stop();
     await box2.stopServer();
     await waitFor(() => !desk.manager.isPeerConnected("box2"));
@@ -1227,10 +1227,14 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(offlinePostRes.status).toBe(503);
-    expect(JSON.stringify(offlinePostRes.body)).toContain("not delivered");
+    expect(offlinePostRes.status).toBe(201);
     const deskHistory = await canonicalThreadHistory(desk.db, "ops-shared", { limit: 20 });
-    expect(deskHistory.rows).toHaveLength(0);
+    expect(deskHistory.rows.map((r) => r.body)).toEqual(["post while offline"]);
+    const pendingPost = await desk.db.execute(
+      "SELECT peer_node, thread_name, remote_message_id FROM gateway_peer_thread_deliveries WHERE peer_node = 'box2' AND thread_name = 'ops-shared'",
+    );
+    expect(pendingPost.rows).toHaveLength(1);
+    expect(pendingPost.rows[0]?.remote_message_id).toBeNull();
   });
 
   it("does not re-mirror an idempotent REST receipt to a freshly approved same-name thread", async () => {
@@ -1664,7 +1668,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(offlineRestRes.status).toBe(503);
+    expect(offlineRestRes.status).toBe(201);
+    const pendingOffline = await desk.db.execute(
+      "SELECT peer_node, thread_name, remote_message_id FROM gateway_peer_thread_deliveries WHERE peer_node = 'box2' AND thread_name = 'sync-thread' AND remote_message_id IS NULL",
+    );
+    expect(pendingOffline.rows).toHaveLength(1);
   });
 
   it("historical human/operator DM and daemon implicit replies stay bound to peer A across rename + retired-label reuse attempt with zero delivery to B", async () => {
