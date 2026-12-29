@@ -199,18 +199,24 @@ class JobContext:
         self.sent_count = 0
         self._send_seq = 0
 
+    def next_send_key(self) -> str:
+        """Reserve and return the next deterministic per-send idempotency key for this slot."""
+        send_key = make_job_idempotency_key(self._job.id, f"{self.idempotency_key}:send:{self._send_seq}")
+        self._send_seq += 1
+        return send_key
+
     async def send(
         self,
         target: dict[str, str],
         body: str,
         *,
         source: str | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Deliver one notification using a deterministic per-send key for this slot."""
         norm = _normalize_target(target)
         assert norm is not None
-        send_key = make_job_idempotency_key(self._job.id, f"{self.idempotency_key}:send:{self._send_seq}")
-        self._send_seq += 1
+        send_key = idempotency_key if isinstance(idempotency_key, str) and idempotency_key else self.next_send_key()
         resp = await self._runner._deliver(
             norm,
             body,
@@ -289,6 +295,7 @@ class JobRunner:
                 "activeSlot": None,
                 "pendingBody": None,
                 "pendingTarget": None,
+                "pendingKey": None,
                 "lastCompletedKey": None,
                 "suppressedCount": 0,
             }
@@ -451,6 +458,7 @@ class JobRunner:
             st["activeSlot"] = None
             st["pendingBody"] = None
             st["pendingTarget"] = None
+            st["pendingKey"] = None
             st["nextRunAtMs"] = now_ms + job.interval_ms
             await self._store.save(self._state)
             return
@@ -458,17 +466,23 @@ class JobRunner:
         ctx = JobContext(self, job, now_ms=now_ms, idempotency_key=slot_key)
         try:
             if isinstance(st.get("pendingBody"), str) and isinstance(st.get("pendingTarget"), dict):
-                await ctx.send(st["pendingTarget"], st["pendingBody"])
+                await ctx.send(
+                    st["pendingTarget"],
+                    st["pendingBody"],
+                    idempotency_key=st.get("pendingKey") if isinstance(st.get("pendingKey"), str) else None,
+                )
             else:
                 result = await job.run(ctx)
                 if isinstance(result, dict) and not result.get("skip") and isinstance(result.get("body"), str):
                     target = _normalize_target(result.get("target")) or job.owner
                     if target is None:
                         raise ValueError(f"Job '{job.id}' returned a body with no target or owner")
+                    pending_key = ctx.next_send_key()
                     st["pendingBody"] = result["body"]
                     st["pendingTarget"] = target
+                    st["pendingKey"] = pending_key
                     await self._store.save(self._state)
-                    await ctx.send(target, result["body"])
+                    await ctx.send(target, result["body"], idempotency_key=pending_key)
         except Exception as exc:  # noqa: BLE001 - capture verbatim failure for retry + owner notice
             err_text = verbatim_error_text(exc)
             failures = int(st.get("consecutiveFailures") or 0) + 1
@@ -498,6 +512,7 @@ class JobRunner:
         st["activeSlot"] = None
         st["pendingBody"] = None
         st["pendingTarget"] = None
+        st["pendingKey"] = None
         st["nextRunAtMs"] = now_ms + job.interval_ms
         if ctx.suppressed:
             st["suppressedCount"] = int(st.get("suppressedCount") or 0) + 1

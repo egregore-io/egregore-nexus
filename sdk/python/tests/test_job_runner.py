@@ -389,6 +389,55 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent[2]["idempotencyKey"], first_key)
         self.assertEqual(sent[3]["idempotencyKey"], second_key)
 
+    async def test_pending_return_body_preserves_exact_send_key_after_ctx_send_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "runner-state.json"
+            now = 1_000
+            fail_returned = True
+            sent = []
+
+            async def _send(p):
+                sent.append(p)
+                if p["body"] == "B" and fail_returned:
+                    raise _NexusError("lost ack for B")
+                return {"messageId": f"m_{len(sent)}"}
+
+            async def _send_then_return(ctx):
+                await ctx.send({"kind": "name", "name": "pm"}, "A")
+                return {"target": {"kind": "name", "name": "pm"}, "body": "B"}
+
+            first_runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            first_runner.register(
+                define_job(id="combo", interval_ms=60_000, owner={"kind": "name", "name": "owner"}, run=_send_then_return)
+            )
+            await first_runner.tick()
+            now += 60_000
+            await first_runner.tick()
+            self.assertEqual([c["body"] for c in sent], ["A", "B"])
+            key_a, key_b = sent[0]["idempotencyKey"], sent[1]["idempotencyKey"]
+            self.assertNotEqual(key_a, key_b)
+
+            # Restart and replay B -> MUST reuse key_b, NEVER key_a.
+            fail_returned = False
+            now += DEFAULT_BACKOFF_MS[0]
+            restarted_runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            restarted_runner.register(
+                define_job(id="combo", interval_ms=60_000, owner={"kind": "name", "name": "owner"}, run=_send_then_return)
+            )
+            await restarted_runner.tick()
+            self.assertEqual([c["body"] for c in sent], ["A", "B", "B"])
+            self.assertEqual(sent[2]["idempotencyKey"], key_b)
+            self.assertNotEqual(sent[2]["idempotencyKey"], key_a)
+            self.assertEqual(restarted_runner.statuses()[0]["state"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main()
