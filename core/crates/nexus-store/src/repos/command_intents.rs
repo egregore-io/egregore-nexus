@@ -1823,7 +1823,7 @@ impl<'a> CommandIntents<'a> {
             })
             .to_string();
 
-            let _identity_guard = self.store.lock_split_identity_write().await;
+            let _identity_guard = self.store.lock_identity_write().await;
             // Revalidate under the write lock so a restart fence acquired mid-scan wins over a
             // stale `active == 0` read and queued mail survives teardown/respawn.
             if !expired_by_ttl && target_sid.as_deref().is_some_and(&is_restarting) {
