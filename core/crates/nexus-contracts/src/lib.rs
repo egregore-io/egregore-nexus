@@ -249,8 +249,8 @@ pub use search::{
     SearchResponse,
 };
 pub use send::{
-    is_remote_qualified_name, validate_send_body, validate_send_request, Ack, ReplyTarget,
-    SendRequest, SendTarget,
+    is_remote_qualified_name, validate_send_body, validate_send_request, Ack,
+    RecipientAvailability, ReplyTarget, SendRequest, SendTarget,
 };
 pub use source::{
     PushRequest, PushResponse, Source, SourceListResponse, SourceRef, SourceRegisterRequest,
