@@ -2555,6 +2555,8 @@ impl PluginManager {
                             timeout_ms: hook.timeout_ms,
                             fail_mode: PluginFailMode::Open,
                             tool_prefix: None,
+                            include_body: false,
+                            max_body_bytes: None,
                         },
                         effective_timeout_ms: hook
                             .timeout_ms

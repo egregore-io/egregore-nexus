@@ -375,6 +375,12 @@ async fn start_mock_proxy(
                                         headers: vec![],
                                         caller: None,
                                         step: None,
+                                        hook_changes: Vec::new(),
+                                        before_headers: None,
+                                        before_body_base64: None,
+                                        before_body_omitted: false,
+                                        before_body_bytes: None,
+                                        before_body_sha256: None,
                                     };
                                     let line = format!("{}\n", serde_json::to_string(&rec).unwrap());
                                     let _ = tx_req.send(line);
@@ -1137,6 +1143,12 @@ async fn exchange_stop_targets_only_owning_agent_slot_without_cross_slot_fallbac
                 headers: vec![],
                 caller: None,
                 step: None,
+                hook_changes: Vec::new(),
+                before_headers: None,
+                before_body_base64: None,
+                before_body_omitted: false,
+                before_body_bytes: None,
+                before_body_sha256: None,
             },
         )
         .await;

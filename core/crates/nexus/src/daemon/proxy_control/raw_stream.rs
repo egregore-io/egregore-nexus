@@ -44,6 +44,63 @@ const DEFAULT_READ_LIMIT: usize = 256;
 const MAX_READ_LIMIT: usize = 1_024;
 const MAX_WAIT_MS: u64 = 10_000;
 
+/// Idempotently allocate the durable conversation step for one proxied model exchange.
+/// Shared by `plugin.proxy.evaluate_request` (pre-send) and `RawStreamHub::ingest` so the
+/// proxy, the recorder feed, and the core raw stream carry the exact same `StepStamp`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn allocate_proxy_exchange_step(
+    state: &AppState,
+    session_id: &str,
+    helper_id: Option<String>,
+    turn_id: Option<String>,
+    parent_turn_id: Option<String>,
+    exchange_id: &str,
+    headers: &[(String, String)],
+    ts_ms: i64,
+) -> Option<StepStamp> {
+    if session_id.trim().is_empty() || exchange_id.trim().is_empty() {
+        return None;
+    }
+    let provider_id = headers
+        .iter()
+        .find(|(k, _)| {
+            let lower = k.to_ascii_lowercase();
+            lower == "x-request-id"
+                || lower == "anthropic-request-id"
+                || lower == "x-client-request-id"
+        })
+        .map(|(_, v)| v.as_str());
+    let dedup_key =
+        canonical_step_dedup_key("model_exchange", provider_id, Some(exchange_id), Some(0));
+    match ConversationSteps::new(&state.store)
+        .allocate_step(NewConversationStep {
+            session_id: session_id.to_string(),
+            helper_id,
+            turn_id: turn_id.or_else(|| Some(exchange_id.to_string())),
+            parent_turn_id,
+            step_id: None,
+            dedup_key,
+            kind: "model_exchange".to_string(),
+            source: "proxy".to_string(),
+            occurred_at_ms: Some(ts_ms),
+            payload: None,
+        })
+        .await
+    {
+        Ok(alloc) => Some(alloc.step.stamp()),
+        Err(error) => {
+            tracing::error!(
+                target: "nexus::conversation_steps",
+                session_id = %session_id,
+                exchange_id = %exchange_id,
+                error = %error,
+                "failed to allocate durable step number for proxied exchange"
+            );
+            None
+        }
+    }
+}
+
 /// Caller identity attached by Nexus to every raw-stream exchange.
 /// Any field Nexus does not know is `"unknown"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -70,6 +127,10 @@ impl Default for RawStreamCaller {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// One numbered record on the raw proxy stream.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -93,6 +154,42 @@ pub enum RawStreamRecord {
         caller: Option<RawStreamCaller>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         step: Option<StepStamp>,
+        #[serde(
+            default,
+            rename = "hookChanges",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        hook_changes: Vec<crate::daemon::plugin_runtime::ProxyHookChange>,
+        #[serde(
+            default,
+            rename = "beforeHeaders",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before_headers: Option<Vec<(String, String)>>,
+        #[serde(
+            default,
+            rename = "beforeBodyBase64",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before_body_base64: Option<String>,
+        #[serde(
+            default,
+            rename = "beforeBodyOmitted",
+            skip_serializing_if = "is_false"
+        )]
+        before_body_omitted: bool,
+        #[serde(
+            default,
+            rename = "beforeBodyBytes",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before_body_bytes: Option<usize>,
+        #[serde(
+            default,
+            rename = "beforeBodySha256",
+            skip_serializing_if = "Option::is_none"
+        )]
+        before_body_sha256: Option<String>,
     },
     RequestPiece {
         #[serde(default)]
@@ -238,14 +335,33 @@ impl RawStreamRecord {
     fn approx_bytes(&self) -> usize {
         match self {
             Self::Start {
+                method,
                 path,
                 query,
                 headers,
+                hook_changes,
+                before_headers,
+                before_body_base64,
+                before_body_sha256,
                 ..
             } => {
-                128 + path.len()
+                128 + method.len()
+                    + path.len()
                     + query.len()
                     + headers.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                    + hook_changes
+                        .iter()
+                        .map(|c| {
+                            32 + c.plugin_id.len()
+                                + c.action.len()
+                                + c.reason.as_deref().map_or(0, str::len)
+                        })
+                        .sum::<usize>()
+                    + before_headers.as_ref().map_or(0, |hs| {
+                        hs.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>()
+                    })
+                    + before_body_base64.as_deref().map_or(0, str::len)
+                    + before_body_sha256.as_deref().map_or(0, str::len)
             }
             Self::RequestPiece { data, .. } | Self::ResponsePiece { data, .. } => 96 + data.len(),
             Self::ResponseHead { headers, .. } => {
@@ -469,11 +585,14 @@ impl RawStreamHub {
                 ts,
                 headers,
                 caller,
+                step: existing_step,
                 ..
             } => {
                 let (resolved_caller, session_id, agent_id, headed) =
                     self.resolve_caller(state, binding_id, caller.as_ref()).await;
-                let stamped = if let Some(ref sid) = session_id {
+                let stamped = if let Some(stamp) = existing_step.clone() {
+                    Some(stamp)
+                } else if let Some(ref sid) = session_id {
                     let helper_id = resolved_caller.labels.get("helperId").cloned();
                     let parent_turn_id = resolved_caller.labels.get("parentTurnId").cloned();
                     let turn_id = resolved_caller
@@ -481,49 +600,18 @@ impl RawStreamHub {
                         .get("turnId")
                         .cloned()
                         .or_else(|| Some(exchange_id.clone()));
-                    let provider_id = headers
-                        .iter()
-                        .find(|(k, _)| {
-                            let lower = k.to_ascii_lowercase();
-                            lower == "x-request-id"
-                                || lower == "anthropic-request-id"
-                                || lower == "x-client-request-id"
-                        })
-                        .map(|(_, v)| v.as_str());
-                    let dedup_key = canonical_step_dedup_key(
-                        "model_exchange",
-                        provider_id,
-                        Some(exchange_id),
-                        Some(0),
-                    );
                     let ts_ms = if *ts > 0 { *ts } else { nexus_common::now() };
-                    match ConversationSteps::new(&state.store)
-                        .allocate_step(NewConversationStep {
-                            session_id: sid.clone(),
-                            helper_id,
-                            turn_id,
-                            parent_turn_id,
-                            step_id: None,
-                            dedup_key,
-                            kind: "model_exchange".to_string(),
-                            source: "proxy".to_string(),
-                            occurred_at_ms: Some(ts_ms),
-                            payload: None,
-                        })
-                        .await
-                    {
-                        Ok(alloc) => Some(alloc.step.stamp()),
-                        Err(error) => {
-                            tracing::error!(
-                                target: "nexus::conversation_steps",
-                                session_id = %sid,
-                                exchange_id = %exchange_id,
-                                error = %error,
-                                "failed to allocate durable step number for raw proxy exchange"
-                            );
-                            None
-                        }
-                    }
+                    allocate_proxy_exchange_step(
+                        state,
+                        sid,
+                        helper_id,
+                        turn_id,
+                        parent_turn_id,
+                        exchange_id,
+                        headers,
+                        ts_ms,
+                    )
+                    .await
                 } else {
                     None
                 };
@@ -1582,6 +1670,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -1615,6 +1709,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -1698,6 +1798,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -1827,6 +1933,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -1862,6 +1974,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -1880,6 +1998,12 @@ mod tests {
                     headers: vec![],
                     caller: None,
                     step: None,
+                    hook_changes: Vec::new(),
+                    before_headers: None,
+                    before_body_base64: None,
+                    before_body_omitted: false,
+                    before_body_bytes: None,
+                    before_body_sha256: None,
                 },
             )
             .await;
@@ -2340,5 +2464,104 @@ mod tests {
             "stream consumer must stop after a single 404 response"
         );
         srv.abort();
+    }
+
+    #[test]
+    fn start_approx_bytes_counts_before_body_headers_and_hook_changes() {
+        let mut ring = Ring::new(MAX_RING_RECORDS, MAX_RING_BYTES);
+        let big_body = "A".repeat(4 * 1024 * 1024);
+        for i in 0..8u64 {
+            let rec = RawStreamRecord::Start {
+                number: i + 1,
+                exchange_id: format!("ex_{i}"),
+                binding_id: "b1".to_string(),
+                ts: 1_700_000_000_000 + i as i64,
+                method: "POST".to_string(),
+                path: "/v1/messages".to_string(),
+                query: String::new(),
+                headers: vec![("content-type".into(), "application/json".into())],
+                caller: None,
+                step: None,
+                hook_changes: vec![crate::daemon::plugin_runtime::ProxyHookChange {
+                    plugin_id: "audit-hook".into(),
+                    action: "modified".into(),
+                    reason: Some("rewrote payload".into()),
+                    body_changed: true,
+                    headers_changed: false,
+                    upstream_changed: false,
+                }],
+                before_headers: Some(vec![("x-orig".into(), "v".repeat(1024))]),
+                before_body_base64: Some(big_body.clone()),
+                before_body_omitted: false,
+                before_body_bytes: None,
+                before_body_sha256: None,
+            };
+            assert!(
+                rec.approx_bytes() > 4 * 1024 * 1024 + 1024,
+                "approx_bytes must include before_body_base64, before_headers, and hook_changes"
+            );
+            ring.push(rec);
+        }
+        assert!(
+            ring.total_bytes <= MAX_RING_BYTES,
+            "ring total_bytes {} exceeded cap {}",
+            ring.total_bytes,
+            MAX_RING_BYTES
+        );
+        assert!(
+            ring.records.len() <= 4,
+            "ring must evict old large Start records instead of retaining all 8 (got {})",
+            ring.records.len()
+        );
+    }
+
+    #[test]
+    fn start_serde_preserves_bounded_pre_hook_omission_metadata() {
+        let digest = "a".repeat(64);
+        let wire = serde_json::json!({
+            "kind": "start",
+            "number": 7,
+            "exchangeId": "ex_large",
+            "bindingId": "b_large",
+            "ts": 1_700_000_000_001i64,
+            "method": "POST",
+            "path": "/v1/messages",
+            "query": "",
+            "headers": [["content-type", "application/json"]],
+            "hookChanges": [{
+                "pluginId": "body-hook",
+                "action": "modified",
+                "reason": "trimmed",
+                "bodyChanged": true,
+                "headersChanged": false,
+                "upstreamChanged": false
+            }],
+            "beforeBodyOmitted": true,
+            "beforeBodyBytes": 13_631_488usize,
+            "beforeBodySha256": digest
+        });
+        let parsed: RawStreamRecord =
+            serde_json::from_value(wire).expect("parse bounded pre-hook start record");
+        match &parsed {
+            RawStreamRecord::Start {
+                before_body_base64,
+                before_body_omitted,
+                before_body_bytes,
+                before_body_sha256,
+                ..
+            } => {
+                assert!(before_body_base64.is_none());
+                assert!(*before_body_omitted);
+                assert_eq!(*before_body_bytes, Some(13_631_488));
+                assert_eq!(before_body_sha256.as_deref(), Some(digest.as_str()));
+            }
+            other => panic!("expected Start, got {other:?}"),
+        }
+        let reencoded: serde_json::Value =
+            serde_json::to_value(&parsed).expect("serialize Start record");
+        assert_eq!(reencoded["beforeBodyOmitted"], serde_json::json!(true));
+        assert_eq!(reencoded["beforeBodyBytes"], serde_json::json!(13_631_488));
+        assert_eq!(reencoded["beforeBodySha256"], serde_json::json!(digest));
+        assert!(reencoded.get("beforeBodyBase64").is_none());
     }
 }

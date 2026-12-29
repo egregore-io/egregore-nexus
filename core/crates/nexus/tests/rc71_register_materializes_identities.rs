@@ -279,6 +279,8 @@ if "--plugin-worker" in sys.argv:
             timeout_ms: 5_000,
             fail_mode: PluginFailMode::Open,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         }],
         hooks: vec![],
         lifecycle_states: vec![],

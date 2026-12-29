@@ -223,6 +223,8 @@ fn manifest_current_validation_and_legacy_compat() {
         timeout_ms: 2000,
         fail_mode: PluginFailMode::Open,
         tool_prefix: Some("inbox__".into()),
+        include_body: false,
+        max_body_bytes: None,
     });
     m.lifecycle_states.push(PluginLifecycleStateSpec {
         name: "identity_moved".into(),
@@ -315,6 +317,8 @@ async fn hot_lifecycle_interop_grants_upgrade_rollback_purge_and_volatile_boot()
         timeout_ms: 250,
         fail_mode: PluginFailMode::Open,
         tool_prefix: None,
+        include_body: false,
+        max_body_bytes: None,
     });
     prod_m.lifecycle_states.push(PluginLifecycleStateSpec {
         name: "prod_ready".into(),
@@ -1279,6 +1283,8 @@ async fn boot_migration_timeout_and_hook_failure_fence_fail_closed() {
             timeout_ms: 500,
             fail_mode: PluginFailMode::Closed,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         },
         PluginExtensionPointBinding {
             point: ExtensionPointKind::ProxyRequest,
@@ -1288,6 +1294,8 @@ async fn boot_migration_timeout_and_hook_failure_fence_fail_closed() {
             timeout_ms: 500,
             fail_mode: PluginFailMode::Closed,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         },
         PluginExtensionPointBinding {
             point: ExtensionPointKind::LifecycleTransition,
@@ -1297,6 +1305,8 @@ async fn boot_migration_timeout_and_hook_failure_fence_fail_closed() {
             timeout_ms: 500,
             fail_mode: PluginFailMode::Open,
             tool_prefix: None,
+            include_body: false,
+            max_body_bytes: None,
         },
     ];
     let fc_pkg = build_plugin_pkg(
