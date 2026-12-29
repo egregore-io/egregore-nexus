@@ -221,6 +221,9 @@ class ProgramIdentityTests(unittest.TestCase):
                 self.assertEqual(ident.credential, "cred_secret")
                 self.assertEqual(ident.delegation_scope, "full_operator")
                 self.assertEqual(ident.delegation_chain, ("local-operator", "sample"))
+                # Secrets must be redacted from default dataclass repr.
+                self.assertNotIn("cred_secret", repr(ident))
+                self.assertNotIn("ck_1", repr(ident))
 
                 # Cached gateway token is reused for the same origin (positional and keyword).
                 t1 = ident.gateway_token_sync("http://127.0.0.1:4100/")
@@ -228,6 +231,7 @@ class ProgramIdentityTests(unittest.TestCase):
                 self.assertEqual(t1.token, t2.token)
                 self.assertEqual(t1.origin, "http://127.0.0.1:4100")
                 self.assertEqual(state["tokens"], 1)
+                self.assertNotIn(t1.token, repr(t1))
 
                 # Invalid origin rejected before IPC.
                 with self.assertRaises(ProgramIdentityError):
@@ -235,16 +239,49 @@ class ProgramIdentityTests(unittest.TestCase):
                 with self.assertRaises(ProgramIdentityError):
                     ident.gateway_token_sync(origin="http://user:pw@127.0.0.1:4100")
 
-                # Login epoch change invalidates cached mint and purges old-session token cache.
+                # Same-boot login epoch change rejects stale token reuse on retained identity.
                 state["unlocked"] = True
                 state["epoch"] = "epoch-2"
                 state["session"] = "s_sys_2"
+                with self.assertRaises(ProgramIdentityError) as ctx:
+                    ident.gateway_token_sync("http://127.0.0.1:4100")
+                self.assertEqual(ctx.exception.code, "wrong_boot")
+                self.assertEqual(state["tokens"], 1)
+
                 ident2 = connect_program_sync("sample", nexus_home=tmp)
                 self.assertEqual(state["mints"], 2)
                 self.assertEqual(ident2.session_id, "s_sys_2")
                 self.assertTrue(ident2.operator_session_unlocked)
                 t3 = ident2.gateway_token_sync(origin="http://127.0.0.1:4100")
                 self.assertNotEqual(t3.token, t1.token)
+
+                # clear_program_cache during an in-flight mint must not let it repopulate the cache.
+                entered = threading.Event()
+                orig_mints = state["mints"]
+                orig_handle = daemon.handler
+
+                def slow_mint(frame):
+                    if frame["call"]["method"] == "local.system.mint":
+                        entered.set()
+                        time.sleep(0.05)
+                    return orig_handle(frame)
+
+                daemon.handler = slow_mint
+                holder = []
+                t = threading.Thread(
+                    target=lambda: holder.append(
+                        connect_program_sync("sample", nexus_home=tmp, force_refresh=True)
+                    )
+                )
+                t.start()
+                self.assertTrue(entered.wait(timeout=2))
+                clear_program_cache()
+                t.join(timeout=5)
+                self.assertEqual(len(holder), 1)
+                self.assertEqual(state["mints"], orig_mints + 1)
+                daemon.handler = orig_handle
+                connect_program_sync("sample", nexus_home=tmp)
+                self.assertEqual(state["mints"], orig_mints + 2)
 
                 # Boot change fails closed on old mint object.
                 daemon.write_endpoint("boot-2")
@@ -331,9 +368,14 @@ class ProgramIdentityTests(unittest.TestCase):
                 daemon.close()
 
     def test_operator_signer_and_canonical_digest(self):
-        # Matches JS canonicalJson key-sort without spaces.
+        # Matches JS canonicalJson key-sort without spaces and integral float parity.
         expected = hashlib.sha256(b'{"a":1,"b":"x"}').hexdigest()
         self.assertEqual(canonical_target_digest({"b": "x", "a": 1}), expected)
+        self.assertEqual(canonical_target_digest({"b": "x", "a": 1.0}), expected)
+        with self.assertRaises(ProgramIdentityError):
+            canonical_target_digest({"bad": float("nan")})
+        with self.assertRaises(ProgramIdentityError):
+            canonical_target_digest({"bad": float("inf")})
 
         with tempfile.TemporaryDirectory() as tmp:
             missing = os.path.join(tmp, "nope.sock")

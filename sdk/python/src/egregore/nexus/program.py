@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -54,6 +55,7 @@ class OperatorSessionLockedError(ProgramIdentityError):
 
 
 _cache_lock = threading.Lock()
+_cache_generation = 0
 _mint_cache: dict[tuple[str, str, str, str], ProgramIdentity] = {}
 _token_cache: dict[tuple[str, str, str, str, str], GatewayToken] = {}
 _inflight_locks: dict[tuple[Any, ...], threading.Lock] = {}
@@ -61,7 +63,9 @@ _inflight_locks: dict[tuple[Any, ...], threading.Lock] = {}
 
 def clear_program_cache() -> None:
     """Clear all cached program mints and Gateway bootstrap tokens."""
+    global _cache_generation
     with _cache_lock:
+        _cache_generation += 1
         _mint_cache.clear()
         _token_cache.clear()
 
@@ -237,8 +241,33 @@ def _daemon_ipc_query(
     return result
 
 
+def _normalize_canonical_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ProgramIdentityError("invalid_response", "non-finite number is not valid canonical JSON")
+        return int(value) if value.is_integer() else value
+    if isinstance(value, (list, tuple)):
+        return [_normalize_canonical_value(item) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ProgramIdentityError("invalid_response", "canonical JSON object keys must be strings")
+            out[k] = _normalize_canonical_value(v)
+        return out
+    raise ProgramIdentityError("invalid_response", f"unsupported canonical JSON value type: {type(value).__name__}")
+
+
 def _canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        _normalize_canonical_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
 
 
 def canonical_target_digest(target: Any) -> str:
@@ -256,7 +285,7 @@ def encode_operator_proof(proof: dict[str, Any]) -> str:
 class GatewayToken:
     """Short-lived program Gateway bearer token returned by ``local.system.gatewayToken``."""
 
-    token: str
+    token: str = field(repr=False)
     origin: str | None
     name: str
     agent_id: str
@@ -283,9 +312,9 @@ class ProgramIdentity:
     session_id: str
     mint_id: str
     mint_hash: str
-    client_key: str
+    client_key: str = field(repr=False)
     daemon_boot_id: str
-    credential: str | None
+    credential: str | None = field(repr=False)
     delegation_scope: str | None
     delegated_from: str | None
     delegation_chain: tuple[str, ...]
@@ -359,16 +388,23 @@ class ProgramIdentity:
         lock = _key_lock(("token", cache_key))
         with lock:
             now_ms = int(time.time() * 1000)
+            endpoint = _read_endpoint(self.nexus_home)
+            if endpoint["daemonBootId"] != self.daemon_boot_id:
+                raise ProgramIdentityError("wrong_boot", "daemon restarted since program mint")
+            if not _cached_mint_matches_live_state(self, endpoint, self.daemon_boot_id, timeout_ms):
+                with _cache_lock:
+                    stale = [k for k in _token_cache if k[2] == self.session_id]
+                    for k in stale:
+                        _token_cache.pop(k, None)
+                raise ProgramIdentityError("wrong_boot", "operator login epoch changed; reconnect program identity")
             if not force_refresh:
                 with _cache_lock:
                     cached = _token_cache.get(cache_key)
                 if cached is not None and cached.expires_at - GATEWAY_TOKEN_REFRESH_MARGIN_MS > now_ms:
-                    if _read_endpoint(self.nexus_home)["daemonBootId"] == self.daemon_boot_id:
-                        return cached
+                    return cached
 
-            endpoint = _read_endpoint(self.nexus_home)
-            if endpoint["daemonBootId"] != self.daemon_boot_id:
-                raise ProgramIdentityError("wrong_boot", "daemon restarted since program mint")
+            with _cache_lock:
+                gen = _cache_generation
             params: dict[str, Any] = {}
             if normalized_origin is not None:
                 params["origin"] = normalized_origin
@@ -411,7 +447,8 @@ class ProgramIdentity:
                 expires_at=expires_at,
             )
             with _cache_lock:
-                _token_cache[cache_key] = token_obj
+                if _cache_generation == gen:
+                    _token_cache[cache_key] = token_obj
             return token_obj
 
     async def gateway_token(
@@ -486,6 +523,8 @@ def connect_program_sync(
             if cached is not None and _cached_mint_matches_live_state(cached, endpoint, boot_id, timeout_ms):
                 return cached
 
+        with _cache_lock:
+            gen = _cache_generation
         params: dict[str, Any] = {"project": project}
         if name is not None:
             params["name"] = name
@@ -534,12 +573,13 @@ def connect_program_sync(
             nexus_home=home,
         )
         with _cache_lock:
-            prev = _mint_cache.get(cache_key)
-            _mint_cache[cache_key] = identity
-            if prev is not None and prev.session_id != identity.session_id:
-                stale = [k for k in _token_cache if k[2] == prev.session_id]
-                for k in stale:
-                    _token_cache.pop(k, None)
+            if _cache_generation == gen:
+                prev = _mint_cache.get(cache_key)
+                _mint_cache[cache_key] = identity
+                if prev is not None and prev.session_id != identity.session_id:
+                    stale = [k for k in _token_cache if k[2] == prev.session_id]
+                    for k in stale:
+                        _token_cache.pop(k, None)
         return identity
 
 
