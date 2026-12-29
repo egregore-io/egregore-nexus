@@ -31,7 +31,7 @@ use nexus_store::repos::scheduled_jobs::{LiveCommandOutcomeRow, LiveCommandOutco
 use crate::daemon::routing::{route_request, route_request_with_provenance};
 use crate::daemon::AppState;
 
-const ALLOWED_LIVE_COMMAND_METHODS: [&str; 35] = [
+const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
     "chat.prompt",
     "chat.send",
     "chat.stop",
@@ -64,6 +64,7 @@ const ALLOWED_LIVE_COMMAND_METHODS: [&str; 35] = [
     "jobs.resume",
     "jobs.delete",
     "jobs.runNow",
+    "jobs.set_muted",
     "settings.agentMemory.set",
     "settings.agentMemory.setAgent",
     "settings.agentMemory.deleteAgent",
@@ -700,7 +701,8 @@ pub(super) async fn handle_live_command(
         | "jobs.pause"
         | "jobs.resume"
         | "jobs.delete"
-        | "jobs.runNow" => {
+        | "jobs.runNow"
+        | "jobs.set_muted" => {
             Box::pin(dispatch_routed_command(
                 state,
                 request_id,

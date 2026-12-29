@@ -3386,6 +3386,27 @@ async fn route_request_inner(
                 .await
                 .map_err(map_job_rpc_error)
         }
+        "jobs.for_agent" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs_brief::rpc_jobs_for_agent(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.set_muted" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs_brief::rpc_jobs_set_muted(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
+        "jobs.recent_messages" => {
+            let c = require(caller)?;
+            let params = p.clone().unwrap_or(Value::Null);
+            crate::daemon::jobs_brief::rpc_jobs_recent_messages(state, c, &params)
+                .await
+                .map_err(map_job_rpc_error)
+        }
         "send" => {
             let c = require(caller)?;
             Box::pin(route_send_request(state, c, p, provenance)).await
