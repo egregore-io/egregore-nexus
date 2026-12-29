@@ -1793,6 +1793,7 @@ async fn submit_paste(
     let mut nudged = false;
     let mut answered = false;
     let mut next_enter = Instant::now() + timing.paste_settle;
+    let mut paste_painted = false;
     // Before the first Enter: until the paste must show. After one: until a receipt is due.
     // Restarted when a hold ends.
     let mut deadline = Instant::now() + timing.paste_visible;
@@ -1951,6 +1952,10 @@ async fn submit_paste(
         match ink {
             ComposerInk::Ink => {
                 crate::daemon::prompt_timing::record_composer_verified();
+                if !paste_painted && enters == 0 {
+                    paste_painted = true;
+                    next_enter = next_enter.max(now + timing.paste_settle);
+                }
                 if last_key(target.terminal) == key_mark {
                     target
                         .owner
@@ -3101,6 +3106,15 @@ async fn clear_composer_attempt_fenced(
             return (ClearComposerOutcome::Cleared, None);
         }
         if !key(&[0x15]).await || !key(&[0x7f]).await {
+            return (ClearComposerOutcome::failed(write_attempted), fence_error);
+        }
+        tokio::time::sleep(timing.poll).await;
+        if composer_cleared_and_empty(target, owned_paste) {
+            return (ClearComposerOutcome::Cleared, None);
+        }
+        // Collapsed paste chips can survive Ctrl+A/K/U + Backspace when the cursor sits
+        // at column 0 ahead of the chip. Move to end-of-line and delete both ways.
+        if !key(&[0x05]).await || !key(&[0x7f]).await || !key(b"\x1b[3~").await {
             return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
         update_progress(&mut stall_deadline);
