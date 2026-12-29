@@ -278,11 +278,8 @@ describe("Gateway member reconciliation against daemon durable agents (read-only
 
     const bootstrapFrame = {
       t: "bootstrap.snapshot",
-      identities: [
-        { agentId: "a_live", name: "alpha", tier: "agent", metadata: { project: "default", kind: "agent" } },
-        { agentId: "a_offline", name: "grace", tier: "agent", metadata: { project: "ops", kind: "local.agent" } },
-        { agentId: "a_orbit", name: "orbit", tier: "agent", metadata: { project: "default", kind: "agent" } },
-      ],
+      capturedAt: 100,
+      agents: [],
       runtimes: [],
     } as unknown as ProjectionFrame;
 
@@ -293,10 +290,10 @@ describe("Gateway member reconciliation against daemon durable agents (read-only
     daemonAgents = ["a_live", "a_offline"];
     stub.receive(bootstrapFrame);
 
-    await vi.waitFor(() => {
+    await vi.waitFor(async () => {
       expect(fetchDurableAgentIds).toHaveBeenCalledTimes(2);
+      expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).not.toContain("a_orbit");
     });
-    expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).not.toContain("a_orbit");
 
     await service.close();
     expect(await service.reconcileMembersNow()).toEqual({ status: "aborted", droppedAgentIds: [] });
