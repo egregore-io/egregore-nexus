@@ -259,6 +259,16 @@ NEXUS_HOOK_GATEWAY_MODE=required nexus daemon start
 This is a transport setting, not a per-message field. `after_receipt` never blocks recipient
 delivery. When Gateway returns, accepted-message projection replay resumes receipt processing.
 
+For `before_send`, the optional Gateway deadline starts at two seconds. A connected Gateway
+can advertise a longer budget, up to eight seconds, subject to the remaining hook chain time.
+If the Gateway advertises an enabled `on_failure = "reject"` hook, a timeout, disconnect
+during evaluation or full request queue blocks the send even in optional mode. The daemon
+discards the pending request when the chain deadline expires. A late reply cannot change the decision.
+
+If the Gateway cannot write its audit record, it logs a warning and still applies the hook
+decision. The audit history may be incomplete. Conflicting evaluation or invocation identities
+remain errors.
+
 For `before_auto_reply`, `NEXUS_HOOK_GATEWAY_MODE=required` fails closed when Gateway is
 unavailable, disconnected, or lacks `before_auto_reply` capability. In `optional` mode, missing
 Gateway/capability allows auto-reply, but once a provider advertises `before_auto_reply`, any

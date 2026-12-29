@@ -364,7 +364,7 @@ async fn fail_closed_before_send_never_bypasses_on_timeout_disconnect_or_backpre
     assert_eq!(disc_err.code, nexus_contracts::codes::HOOK_GATEWAY_UNAVAILABLE);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn advertised_before_send_timeout_waits_past_optional_default_so_slow_rejection_applies() {
     let bridge = GatewayHookBridge::new(4);
     let (provider, mut incoming) = bridge.connect(GatewayHookCapabilities {
@@ -373,7 +373,7 @@ async fn advertised_before_send_timeout_waits_past_optional_default_so_slow_reje
         events: vec!["before_send".to_string()],
         active_events: Some(vec!["before_send".to_string()]),
         fail_closed_events: Some(vec!["before_send".to_string()]),
-        event_timeouts_ms: Some(BTreeMap::from([("before_send".to_string(), 250)])),
+        event_timeouts_ms: Some(BTreeMap::from([("before_send".to_string(), 6000)])),
     });
 
     let responder = tokio::spawn(async move {
@@ -381,8 +381,8 @@ async fn advertised_before_send_timeout_waits_past_optional_default_so_slow_reje
         let HookEvaluationRequest::BeforeSend(req) = eval.request else {
             panic!("expected before_send");
         };
-        // Exceeds the 25ms base timeout, but finishes well within the 250ms advertised budget.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // The decision arrives after the optional deadline and within the advertised budget.
+        tokio::time::sleep(Duration::from_secs(3)).await;
         provider.complete(
             eval.correlation_id,
             Ok(HookEvaluationResponse::BeforeSend(
@@ -400,7 +400,7 @@ async fn advertised_before_send_timeout_waits_past_optional_default_so_slow_reje
     let port = GatewayMessageHookPort::new(
         Some(bridge),
         HookGatewayMode::Optional,
-        Duration::from_millis(25),
+        GatewayMessageHookPort::default_timeout_for(HookGatewayMode::Optional),
     );
     let req = match request("he_slow_reject") {
         HookEvaluationRequest::BeforeSend(req) => req,

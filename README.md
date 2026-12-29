@@ -21,6 +21,9 @@
 Gateway operators can configure [blocking outbound hooks](./docs/gateway-outbound-hooks.md)
 with per-lane policy, durable audit and fail-closed lifecycle handling.
 
+[Before-send hooks](docs/hooks.md#failure-and-availability-behavior) can reject a message
+even when the Gateway takes longer than two seconds to answer.
+
 Owners can [open Egregore Lens on a phone](./docs/getting-started.md#lens-on-a-phone)
 at `/lens/` on their existing Nexus Remote Access URL. Connection keepalives
 do not extend the owner's sign-in. Paired devices can [access the Lens store](docs/rest-api.md#lens-store-batches) within their granted scopes.

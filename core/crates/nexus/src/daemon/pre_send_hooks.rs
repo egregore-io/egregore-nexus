@@ -1051,13 +1051,13 @@ mod tests {
             events: vec!["before_send".into()],
             active_events: Some(vec!["before_send".into()]),
             fail_closed_events: Some(vec!["before_send".into()]),
-            event_timeouts_ms: Some(std::collections::BTreeMap::from([("before_send".into(), 60)])),
+            event_timeouts_ms: Some(std::collections::BTreeMap::from([("before_send".into(), 6000)])),
         });
         let events = Arc::new(RecordingEvents::default());
         let port = CoreMessageHookPort::with_gateway(
             Some(bridge.clone()),
             HookGatewayMode::Optional,
-            Duration::from_millis(50),
+            Duration::from_secs(2),
             Duration::from_millis(120),
             events.clone(),
         );
@@ -1072,6 +1072,9 @@ mod tests {
             .await
             .expect_err("fail-closed Gateway hook timeout must refuse even in Optional mode");
         assert_eq!(err.code, codes::HOOK_GATEWAY_UNAVAILABLE);
+
+        // The chain deadline expired before the Gateway deadline. No reply may be retained.
+        assert_eq!(bridge.pending_count(), 0);
 
         // 2. Gateway remote error MUST propagate as INTERNAL_ERROR even in Optional mode.
         let (provider2, mut rx2) = bridge.connect(nexus_contracts::GatewayHookCapabilities {
