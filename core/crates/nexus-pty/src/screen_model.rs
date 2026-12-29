@@ -1090,6 +1090,11 @@ impl ScreenModelBackend {
         self.last_paint.lock().unwrap().is_some_and(|last| last >= at)
     }
 
+    /// Timestamp of the daemon's most recent PTY write, if any.
+    pub fn last_daemon_write(&self) -> Option<Instant> {
+        *self.last_daemon_write.lock().unwrap()
+    }
+
     /// The daemon's last write, while the program has painted nothing since.
     pub fn unpainted_daemon_write(&self) -> Option<Instant> {
         let written = (*self.last_daemon_write.lock().unwrap())?;
