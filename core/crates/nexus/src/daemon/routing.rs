@@ -240,12 +240,17 @@ where
     let email_changed = next_email != prev_email;
     let share_changed = next_share != prev_share;
 
-    let mut meta_val: Value = cur_meta_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or_else(|| json!({}));
+    let mut meta_val: Value = match cur_meta_json.as_deref() {
+        None => json!({}),
+        Some(raw) if raw.trim().is_empty() => json!({}),
+        Some(raw) => serde_json::from_str(raw).map_err(|err| {
+            NexusError::Invalid(format!("malformed owner metadata_json: {err}"))
+        })?,
+    };
     if !meta_val.is_object() {
-        meta_val = json!({});
+        return Err(NexusError::Invalid(
+            "malformed owner metadata_json: expected JSON object".into(),
+        ));
     }
     let prev_meta_val = meta_val.clone();
     if let Some(obj) = meta_val.as_object_mut() {
@@ -3247,37 +3252,80 @@ async fn route_request_inner(
                         .to_contract_error(),
                 ));
             }
-            let owner = Agents::new(&state.store)
-                .find_human_owner()
-                .await
-                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
-                .ok_or_else(|| {
-                    contract_to_rpc(
-                        &NexusError::NotFound("owner identity not found".into())
-                            .to_contract_error(),
-                    )
-                })?;
-            let profile = nexus_store::repos::OwnerProfile::new(&state.store)
-                .get(&owner.agent_id)
-                .await
-                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
-            let meta = nexus_store::repos::Metadata::new(&state.store)
-                .get(
-                    &owner.project,
-                    nexus_store::repos::MetadataEntity::Agent,
-                    &owner.agent_id,
+            // Single consistent joined read so owner identity, profile, metadata, and revision
+            // always come from the same database snapshot.
+            let mut rows = state
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT a.agent_id, a.name, a.metadata_json, COALESCE(a.metadata_revision, 0), \
+                            p.email, p.share_email_with_peers, p.updated_at_ms \
+                     FROM agents a \
+                     LEFT JOIN owner_profile p ON p.owner_id = a.agent_id \
+                     WHERE a.agent_id LIKE 'h_%' AND a.role = 'owner' AND a.disabled_at IS NULL \
+                     ORDER BY a.created_at ASC, a.agent_id ASC LIMIT 1",
+                    (),
                 )
                 .await
-                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?
+            else {
+                return Err(contract_to_rpc(
+                    &NexusError::NotFound("owner identity not found".into())
+                        .to_contract_error(),
+                ));
+            };
+            let owner_id: String = row
+                .get(0)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let owner_name: Option<String> = row
+                .get(1)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let meta_json: Option<String> = row
+                .get(2)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let revision: i64 = row
+                .get(3)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let email: Option<String> = row
+                .get(4)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let share_flag: Option<i64> = row
+                .get(5)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let updated_at_ms: Option<i64> = row
+                .get(6)
+                .map_err(|e| contract_to_rpc(&NexusError::Store(e.to_string()).to_contract_error()))?;
+            let meta_val: Value = match meta_json.as_deref() {
+                None => json!({}),
+                Some(raw) if raw.trim().is_empty() => json!({}),
+                Some(raw) => serde_json::from_str(raw).map_err(|err| {
+                    contract_to_rpc(
+                        &NexusError::Invalid(format!("malformed owner metadata_json: {err}"))
+                            .to_contract_error(),
+                    )
+                })?,
+            };
+            if !meta_val.is_object() {
+                return Err(contract_to_rpc(
+                    &NexusError::Invalid(
+                        "malformed owner metadata_json: expected JSON object".into(),
+                    )
+                    .to_contract_error(),
+                ));
+            }
             Ok(json!({
-                "ownerId": owner.agent_id,
-                "name": owner.name,
-                "displayName": meta.metadata.get("displayName").cloned().unwrap_or(Value::Null),
-                "avatar": meta.metadata.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
-                "email": profile.as_ref().and_then(|row| row.email.clone()),
-                "shareEmailWithPeers": profile.as_ref().is_some_and(|row| row.share_email_with_peers),
-                "revision": meta.revision,
-                "updatedAtMs": profile.as_ref().map(|row| row.updated_at_ms),
+                "ownerId": owner_id,
+                "name": owner_name,
+                "displayName": meta_val.get("displayName").cloned().unwrap_or(Value::Null),
+                "avatar": meta_val.get(nexus_store::repos::metadata::AGENT_AVATAR_METADATA_KEY).cloned().unwrap_or(Value::Null),
+                "email": email,
+                "shareEmailWithPeers": share_flag.is_some_and(|v| v != 0),
+                "revision": revision,
+                "updatedAtMs": updated_at_ms,
             }))
         }
         "owner.profile.sharedEmail" => {

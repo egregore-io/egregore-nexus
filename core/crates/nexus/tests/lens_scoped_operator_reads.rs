@@ -665,6 +665,61 @@ for line in sys.stdin:
     assert_eq!(after_fail["shareEmailWithPeers"], json!(false));
     assert_eq!(after_fail["revision"], json!(rev_before_fail));
 
+    // 3g. Malformed metadata_json MUST be rejected by BOTH owner.profile.get and owner.profile.update
+    //     (never silently treated as `{}` and overwritten).
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "UPDATE agents SET metadata_json = '{not-valid-json' WHERE role = 'owner'",
+            (),
+        )
+        .await
+        .unwrap();
+    let bad_get = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "owner.profile.get",
+        json!({}),
+    )
+    .await;
+    assert!(
+        bad_get.error.is_some(),
+        "owner.profile.get must reject malformed metadata_json: {bad_get:?}"
+    );
+    let bad_update = send_ipc_query(
+        &sock,
+        &token,
+        Some(local_operator_caller()),
+        "live.command",
+        sign_live_command(
+            &key,
+            &att,
+            boot_id,
+            "op-prof-malformed",
+            "owner.profile.update",
+            &json!({ "displayName": "Should Not Overwrite", "expectedRevision": rev_before_fail }),
+        ),
+    )
+    .await;
+    assert!(
+        bad_update.error.is_some(),
+        "owner.profile.update must reject malformed metadata_json: {bad_update:?}"
+    );
+    let mut raw_rows = state
+        .store
+        .identity_conn()
+        .query("SELECT metadata_json FROM agents WHERE role = 'owner'", ())
+        .await
+        .unwrap();
+    let raw_row = raw_rows.next().await.unwrap().unwrap();
+    assert_eq!(
+        raw_row.get::<String>(0).unwrap(),
+        "{not-valid-json",
+        "malformed metadata_json must not be overwritten"
+    );
+
     state
         .plugin_manager
         .worker_pool()
