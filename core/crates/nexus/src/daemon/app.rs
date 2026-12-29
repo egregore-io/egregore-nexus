@@ -301,6 +301,19 @@ impl SessionStopFence {
             .collect()
     }
 
+    /// Sessions currently undergoing a restart/mode-switch teardown and respawn. Exempt from the
+    /// transient `agent_runtimes.active == 0` DLQ sweep so queued mail survives restarts.
+    pub(crate) fn restarting_sessions(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(session_id, state)| {
+                (state.restart_in_flight > 0).then(|| session_id.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
         self.sessions.lock().unwrap().get(session_id).is_some_and(
             |state| state.in_flight > 0 || state.restart_in_flight > 0 || state.epoch != claimed_epoch,
@@ -1530,6 +1543,11 @@ impl AppState {
     #[doc(hidden)]
     pub fn stop_fence_in_flight_sessions_for_test(&self) -> Vec<String> {
         self.stop_fence.in_flight_sessions()
+    }
+
+    #[doc(hidden)]
+    pub fn stop_fence_restarting_sessions_for_test(&self) -> Vec<String> {
+        self.stop_fence.restarting_sessions()
     }
 
     /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).

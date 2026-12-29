@@ -1684,6 +1684,20 @@ impl<'a> CommandIntents<'a> {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<Vec<CommandIntentRow>, NexusError> {
+        self.dead_letter_undeliverable_prompt_steers_excluding(now_ms, ttl_ms, &[])
+            .await
+    }
+
+    /// Same as [`Self::dead_letter_undeliverable_prompt_steers`], except sessions in
+    /// `restarting_sessions` are exempt from the transient `agent_runtimes.active == 0` DLQ check
+    /// while a restart/mode-switch tears down and respawns their runtime. TTL expiration still
+    /// applies so stuck commands never linger indefinitely.
+    pub async fn dead_letter_undeliverable_prompt_steers_excluding(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+        restarting_sessions: &[String],
+    ) -> Result<Vec<CommandIntentRow>, NexusError> {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
         let mut rows = self
             .store
@@ -1736,18 +1750,22 @@ impl<'a> CommandIntents<'a> {
                 .or_else(|| candidate.idempotency_key.clone());
 
             let runtime_dead = if let Some(sid) = target_sid.as_deref() {
-                let mut rt_rows = self
-                    .store
-                    .identity_conn()
-                    .query(
-                        "SELECT active FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
-                        params![sid],
-                    )
-                    .await
-                    .map_err(store_err)?;
-                match rt_rows.next().await.map_err(store_err)? {
-                    Some(r) => r.get::<i64>(0).map_err(store_err)? == 0,
-                    None => false,
+                if restarting_sessions.iter().any(|s| s == sid) {
+                    false
+                } else {
+                    let mut rt_rows = self
+                        .store
+                        .identity_conn()
+                        .query(
+                            "SELECT active FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
+                            params![sid],
+                        )
+                        .await
+                        .map_err(store_err)?;
+                    match rt_rows.next().await.map_err(store_err)? {
+                        Some(r) => r.get::<i64>(0).map_err(store_err)? == 0,
+                        None => false,
+                    }
                 }
             } else {
                 false

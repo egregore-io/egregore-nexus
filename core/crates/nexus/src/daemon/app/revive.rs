@@ -992,14 +992,10 @@ impl AppState {
         // Final fenced teardown admission (ZERO awaits between guard acquisition and teardown):
         // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
         // no bus hold + no live subagents + no operator revocation, and retain the guard through
-        // `teardown_harness_row`. Explicit `--now` restarts bypass idle/draft/background waits
-        // while holding a non-destructive restart fence that excludes concurrent delivery and
-        // preserves queued mail across teardown and respawn.
-        let _forced_restart_fence = if force_now {
-            Some(self.begin_session_restart_fence(&session.0))
-        } else {
-            None
-        };
+        // `teardown_harness_row`. Explicit `--now` restarts bypass idle/draft/background waits.
+        // In both paths, hold a non-destructive restart fence across teardown and respawn so
+        // concurrent delivery is deferred (never dropped) and transient `active = 0` never
+        // dead-letters queued mail.
         let teardown_guard = if force_now {
             LiveTeardownGuard::None
         } else {
@@ -1019,6 +1015,7 @@ impl AppState {
             }
             guard
         };
+        let _restart_fence = self.begin_session_restart_fence(&session.0);
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != initial_revocation_epoch
         {

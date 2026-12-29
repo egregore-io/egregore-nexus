@@ -462,3 +462,63 @@ async fn route_restart_enforces_caller_tiers_with_gateway_off() {
     .await;
     assert_eq!(resp.error.unwrap().code, codes::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn restart_fence_prevents_dlq_during_transient_runtime_stop() {
+    let state = wire_state().await;
+    let target = state
+        .identity
+        .register(register_req("dlq-agent", "ck_dlq", Tier::Agent))
+        .await
+        .unwrap();
+    let sid = target.session_id.clone();
+    let repo = CommandIntents::new(&state.store);
+    let now_ms = nexus_common::time::now();
+    repo.insert_pending(new_prompt_intent("p_during_restart", &sid, "hello", now_ms))
+        .await
+        .unwrap();
+
+    // Simulate the transient teardown window of `harness.restart` where `agent_runtimes.active = 0`
+    // while the non-destructive restart fence is held.
+    state
+        .store
+        .conn
+        .execute(
+            "UPDATE agent_runtimes SET active = 0 WHERE runtime_id = ?1",
+            [sid.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let restart_guard = state.begin_session_restart_fence_for_test(&sid.0);
+    let restarting = state.stop_fence_restarting_sessions_for_test();
+    assert_eq!(restarting, vec![sid.0.clone()]);
+
+    let dlq_during = repo
+        .dead_letter_undeliverable_prompt_steers_excluding(
+            now_ms + 100,
+            CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+            &restarting,
+        )
+        .await
+        .unwrap();
+    assert!(
+        dlq_during.is_empty(),
+        "queued mail must NOT be dead-lettered during restart teardown: {dlq_during:?}"
+    );
+    let still_pending = repo.get("p_during_restart").await.unwrap().unwrap();
+    assert_eq!(still_pending.status, "pending");
+
+    // Once the restart fence drops with the runtime still inactive (real stop), DLQ applies.
+    drop(restart_guard);
+    assert!(state.stop_fence_restarting_sessions_for_test().is_empty());
+    let dlq_after = repo
+        .dead_letter_undeliverable_prompt_steers_excluding(
+            now_ms + 200,
+            CommandIntents::DEFAULT_PROMPT_STEER_DLQ_TTL_MS,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(dlq_after.len(), 1);
+    assert_eq!(dlq_after[0].command_id, "p_during_restart");
+}
