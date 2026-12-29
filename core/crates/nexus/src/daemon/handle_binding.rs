@@ -204,7 +204,7 @@ fn is_gateway_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> b
         .inspect_process(pid)
         .ok()
         .and_then(|snapshot| snapshot.cgroup_text)
-        .is_some_and(|cgroup| cgroup.contains("nexus-gateway.service"))
+        .is_some_and(|cgroup| is_exact_service_cgroup(&cgroup, "nexus-gateway.service"))
 }
 
 /// Match an exact systemd unit segment in `/proc/<pid>/cgroup` so non-service `.scope` or
