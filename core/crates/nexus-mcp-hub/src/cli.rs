@@ -623,9 +623,6 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             note,
             expected_revision,
         } => {
-            if let Err(msg) = check_agent_session_env_guard() {
-                return fail_cli(msg, json_mode);
-            }
             let params = json!({
                 "agent": agent,
                 "target": target,
@@ -640,9 +637,6 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             note,
             expected_revision,
         } => {
-            if let Err(msg) = check_agent_session_env_guard() {
-                return fail_cli(msg, json_mode);
-            }
             let params = json!({
                 "agent": agent,
                 "target": target,
@@ -656,9 +650,6 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             target,
             expected_revision,
         } => {
-            if let Err(msg) = check_agent_session_env_guard() {
-                return fail_cli(msg, json_mode);
-            }
             let params = json!({
                 "agent": agent,
                 "target": target,
@@ -755,7 +746,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
 }
 
 async fn run_daemon_op(nexus_home: &Path, method: &str, params: Value, json_mode: bool) -> ExitCode {
-    match LiveBrokerClient::operator_query(nexus_home, method, params).await {
+    match LiveBrokerClient::caller_query(nexus_home, method, params).await {
         Ok(val) => {
             println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             ExitCode::SUCCESS

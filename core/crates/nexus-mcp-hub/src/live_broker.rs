@@ -633,10 +633,35 @@ impl LiveBrokerClient {
         Ok(resp.result.unwrap_or(Value::Null))
     }
 
-    /// Execute an operator-level daemon query (used by `nexus-mcp-hub grant/revoke/list/...` CLI
-    /// commands when talking to the daemon).
+    /// Execute an operator-level daemon query (used strictly by the daemon-supervised Hub server
+    /// when invoking `plugin.mcp.*` bridge tools).
     pub async fn operator_query(
         nexus_home: &Path,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let caller = local_operator_caller_json();
+        Self::query_with_caller(nexus_home, caller, method, params).await
+    }
+
+    /// Execute a CLI daemon query attributed to the real caller:
+    /// - If no agent-session env vars are set, sends the local human operator caller (still
+    ///   verified by the daemon via kernel peer provenance).
+    /// - If any agent-session env var is set, requires a non-empty `NEXUS_CLIENT_KEY` or
+    ///   `NEXUS_SESSION_KEY_FILE`, sends `kind: "agent"` / `tier: "agent"` with that credential,
+    ///   and never sends `local-operator`, `kind: "human"`, `tier: "admin"`, or `NEXUS_TIER`.
+    pub async fn caller_query(
+        nexus_home: &Path,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, HubError> {
+        let caller = resolve_cli_caller_json()?;
+        Self::query_with_caller(nexus_home, caller, method, params).await
+    }
+
+    async fn query_with_caller(
+        nexus_home: &Path,
+        caller: Value,
         method: &str,
         params: Value,
     ) -> Result<Value, HubError> {
@@ -644,15 +669,7 @@ impl LiveBrokerClient {
             "version": DAEMON_IPC_PROTOCOL_VERSION,
             "token": "",
             "requestId": format!("cli-{}", Uuid::new_v4()),
-            "caller": {
-                "name": "operator",
-                "project": "default",
-                "sessionId": LOCAL_OPERATOR_SESSION_ID,
-                "runtimeId": LOCAL_OPERATOR_SESSION_ID,
-                "kind": "human",
-                "locality": "local",
-                "tier": "admin",
-            },
+            "caller": caller,
             "call": {
                 "mode": "query",
                 "method": method,
@@ -667,6 +684,91 @@ impl LiveBrokerClient {
         }
         Ok(resp.result.unwrap_or(Value::Null))
     }
+}
+
+fn local_operator_caller_json() -> Value {
+    json!({
+        "name": "operator",
+        "project": "default",
+        "sessionId": LOCAL_OPERATOR_SESSION_ID,
+        "runtimeId": LOCAL_OPERATOR_SESSION_ID,
+        "kind": "human",
+        "locality": "local",
+        "tier": "admin",
+    })
+}
+
+/// Build the daemon IPC `caller` JSON object from explicit environment lookup so callers cannot
+/// spoof `local-operator`, `kind: "human"`, or `NEXUS_TIER`.
+pub fn build_cli_caller_json<F>(get_env: F) -> Result<Value, HubError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |name: &str| -> Option<String> {
+        get_env(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let client_key_env = non_empty("NEXUS_CLIENT_KEY");
+    let key_file_env = non_empty("NEXUS_SESSION_KEY_FILE");
+    let agent_id = non_empty("NEXUS_AGENT_ID");
+    let session_id = non_empty("NEXUS_SESSION_ID");
+    let runtime_id = non_empty("NEXUS_RUNTIME_ID");
+    let has_agent_env = client_key_env.is_some()
+        || key_file_env.is_some()
+        || agent_id.is_some()
+        || session_id.is_some()
+        || runtime_id.is_some();
+    if !has_agent_env {
+        return Ok(local_operator_caller_json());
+    }
+    let client_key = match client_key_env {
+        Some(key) => key,
+        None => {
+            let Some(path) = key_file_env else {
+                return Err(HubError::PermissionDenied(
+                    "agent caller is missing NEXUS_CLIENT_KEY or NEXUS_SESSION_KEY_FILE".into(),
+                ));
+            };
+            let raw = std::fs::read_to_string(&path).map_err(|err| {
+                HubError::PermissionDenied(format!("failed to read agent session key file: {err}"))
+            })?;
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(HubError::PermissionDenied(
+                    "agent session key file is empty".into(),
+                ));
+            }
+            trimmed
+        }
+    };
+    let name = non_empty("NEXUS_NAME");
+    let project = non_empty("NEXUS_PROJECT").unwrap_or_else(|| "default".to_string());
+    let mut caller = json!({
+        "project": project,
+        "clientKey": client_key,
+        "kind": "agent",
+        "locality": "local",
+        "tier": "agent",
+    });
+    let obj = caller.as_object_mut().expect("caller object");
+    if let Some(name) = name {
+        obj.insert("name".into(), Value::String(name));
+    }
+    if let Some(agent_id) = agent_id {
+        obj.insert("agentId".into(), Value::String(agent_id));
+    }
+    if let Some(session_id) = session_id {
+        obj.insert("sessionId".into(), Value::String(session_id));
+    }
+    if let Some(runtime_id) = runtime_id {
+        obj.insert("runtimeId".into(), Value::String(runtime_id));
+    }
+    Ok(caller)
+}
+
+fn resolve_cli_caller_json() -> Result<Value, HubError> {
+    build_cli_caller_json(|name| std::env::var(name).ok())
 }
 
 #[async_trait]

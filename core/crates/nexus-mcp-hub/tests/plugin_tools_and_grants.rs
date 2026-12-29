@@ -912,3 +912,74 @@ async fn live_broker_operator_query_passes_strict_local_operator_for_plugin_tool
     let _ = sd_tx.send(true);
     let _ = srv.await;
 }
+
+#[test]
+fn build_cli_caller_json_never_spoofs_operator_or_trusts_nexus_tier() {
+    use nexus_mcp_hub::live_broker::build_cli_caller_json;
+
+    // 1. No agent env -> human local-operator caller.
+    let op = build_cli_caller_json(|_| None).expect("operator caller");
+    assert_eq!(op["sessionId"], json!("local-operator"));
+    assert_eq!(op["kind"], json!("human"));
+    assert_eq!(op["tier"], json!("admin"));
+
+    // 2. Agent with NEXUS_CLIENT_KEY and spoofed NEXUS_TIER=admin -> sends agent credential and
+    //    tier hint "agent" (daemon verifies authoritative tier), never local-operator.
+    let agent = build_cli_caller_json(|k| match k {
+        "NEXUS_CLIENT_KEY" => Some("ck_admin_test".into()),
+        "NEXUS_AGENT_ID" => Some("a_admin".into()),
+        "NEXUS_SESSION_ID" => Some("s_admin".into()),
+        "NEXUS_NAME" => Some("alpha".into()),
+        "NEXUS_PROJECT" => Some("nexus".into()),
+        "NEXUS_TIER" => Some("admin".into()),
+        _ => None,
+    })
+    .expect("agent caller");
+    assert_eq!(agent["kind"], json!("agent"));
+    assert_eq!(agent["tier"], json!("agent"));
+    assert_eq!(agent["clientKey"], json!("ck_admin_test"));
+    assert_eq!(agent["agentId"], json!("a_admin"));
+    assert_eq!(agent["sessionId"], json!("s_admin"));
+    assert_eq!(agent["name"], json!("alpha"));
+    assert_eq!(agent["project"], json!("nexus"));
+    assert_ne!(agent["sessionId"], json!("local-operator"));
+
+    // 3. Agent with NEXUS_SESSION_KEY_FILE reads trimmed credential and ignores NEXUS_TIER.
+    let tmp = tempfile::Builder::new()
+        .prefix("hb-key-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let key_file = tmp.path().join("session.key");
+    std::fs::write(&key_file, "ck_from_file\n").unwrap();
+    let key_file_str = key_file.to_string_lossy().to_string();
+    let from_file = build_cli_caller_json(|k| match k {
+        "NEXUS_SESSION_KEY_FILE" => Some(key_file_str.clone()),
+        "NEXUS_TIER" => Some("admin".into()),
+        _ => None,
+    })
+    .expect("key-file caller");
+    assert_eq!(from_file["kind"], json!("agent"));
+    assert_eq!(from_file["tier"], json!("agent"));
+    assert_eq!(from_file["clientKey"], json!("ck_from_file"));
+    assert_eq!(from_file["project"], json!("default"));
+
+    // 4. Agent env without credential fails closed.
+    let err = build_cli_caller_json(|k| match k {
+        "NEXUS_AGENT_ID" => Some("a_missing_key".into()),
+        "NEXUS_TIER" => Some("admin".into()),
+        _ => None,
+    })
+    .expect_err("missing credential must fail closed");
+    assert!(err.to_string().contains("NEXUS_CLIENT_KEY"));
+
+    // 5. Empty key file fails closed.
+    let empty_file = tmp.path().join("empty.key");
+    std::fs::write(&empty_file, "   \n").unwrap();
+    let empty_file_str = empty_file.to_string_lossy().to_string();
+    let err = build_cli_caller_json(|k| match k {
+        "NEXUS_SESSION_KEY_FILE" => Some(empty_file_str.clone()),
+        _ => None,
+    })
+    .expect_err("empty key file must fail closed");
+    assert!(err.to_string().contains("empty"));
+}

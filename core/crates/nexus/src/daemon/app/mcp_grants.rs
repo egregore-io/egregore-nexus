@@ -96,7 +96,11 @@ impl AppState {
 }
 
 fn actor_label(caller: &Caller) -> String {
-    format!("operator:{}:{}", caller.project, caller.name)
+    if let Some(agent_id) = caller.agent_id.as_ref() {
+        format!("agent:{}:{}:{}", caller.project, caller.name, agent_id.0)
+    } else {
+        format!("operator:{}:{}", caller.project, caller.name)
+    }
 }
 
 fn to_hub_effect(effect: McpGrantEffect) -> HubGrantEffect {
