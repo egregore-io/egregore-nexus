@@ -943,13 +943,13 @@ async fn notify_auto_prefers_thread_over_different_case_muted_agent_and_reports_
         .await
         .unwrap();
     register_agent(&store, "a_sam_upper", "Sam").await;
+    let sender_id = sender
+        .agent_id
+        .as_ref()
+        .map(|id| id.0.as_str())
+        .unwrap_or(&sender.session_id.0);
     Threads::new(&store)
-        .create(
-            &ThreadId("th_sam".into()),
-            "sam",
-            "default",
-            &sender.agent_id.as_ref().unwrap().0,
-        )
+        .create(&ThreadId("th_sam".into()), "sam", "default", sender_id)
         .await
         .unwrap();
     JobReceiverPrefs::new(&store)
