@@ -2987,9 +2987,17 @@ impl AgentTurnExecutionPort for HeldLifecycleBoundary {
     async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
         panic!("must not remove")
     }
-    async fn acp_state(&self, _: &SessionId) -> PortResult<serde_json::Value> {
+    async fn acp_call(
+        &self,
+        _: &SessionId,
+        _: &str,
+        _: serde_json::Value,
+    ) -> Result<serde_json::Value, RpcError> {
         self.entered.notify_one();
         self.release.notified().await;
+        Ok(json!({}))
+    }
+    async fn acp_state(&self, _: &SessionId) -> PortResult<serde_json::Value> {
         Ok(json!({}))
     }
 }
@@ -3000,8 +3008,10 @@ async fn hold_lifecycle_boundary(
     state.agent = held.clone();
     let state = state.clone();
     let task = tokio::spawn(async move {
+        // Hold the canonical runtime_revive_gate via acp_session_call (read-only
+        // acp_session_state intentionally stopped acquiring that gate).
         state
-            .acp_session_state(
+            .acp_session_call(
                 // The local operator (a human admin): since T-1234 2(b) a non-human admin's reach
                 // stops at protected agents, and this fixture's runtime is admin-tier.
                 &Caller {
@@ -3014,9 +3024,11 @@ async fn hold_lifecycle_boundary(
                     access: None,
                     principal_id: None,
                 },
-                nexus::daemon::services::acp_session::StateRequest {
+                nexus::daemon::services::acp_session::CallRequest {
                     agent_id: "channel-agent".into(),
                     expected_session_id: "channel-runtime".into(),
+                    method: "session/set_mode".into(),
+                    params: json!({"sessionId": "channel-runtime", "modeId": "default"}),
                 },
             )
             .await
