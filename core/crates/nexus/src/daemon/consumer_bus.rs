@@ -93,12 +93,19 @@ pub(super) async fn route(
     mut p: Value,
     kind: Option<Kind>,
 ) -> Result<Value, RpcError> {
+    let delegated_system = caller.tier == nexus_contracts::Tier::System
+        && caller.locality == nexus_contracts::Locality::Local
+        && caller.agent_id.is_some()
+        && caller.access.as_deref()
+            == Some(super::system_identities::DELEGATED_FULL_OPERATOR_ACCESS)
+        && !device_authority::is_verified_device_caller(caller);
     let operator = routing::is_local_operator_caller(caller)
+        || delegated_system
         || device_authority::is_verified_gateway_owner_caller(caller);
     let service = caller.session.0 == GATEWAY_SERVICE_SESSION_ID
         && caller.access.as_deref() == Some("gateway");
     let peer = matches!(caller.access.as_deref(), Some("peer" | "peer:owner"));
-    let local_operator_only = routing::is_local_operator_caller(caller)
+    let local_operator_only = (routing::is_local_operator_caller(caller) || delegated_system)
         && !peer
         && !service
         && !device_authority::is_verified_device_caller(caller);
@@ -261,7 +268,13 @@ pub(super) async fn route(
             summary: None,
             provenance: Provenance {
                 from: caller.name.clone(),
-                kind: kind.unwrap_or(if operator { Kind::Human } else { Kind::Agent }),
+                kind: kind.unwrap_or(if delegated_system {
+                    Kind::System
+                } else if operator {
+                    Kind::Human
+                } else {
+                    Kind::Agent
+                }),
                 locality: caller.locality,
                 access: caller.access.clone(),
                 via: None,

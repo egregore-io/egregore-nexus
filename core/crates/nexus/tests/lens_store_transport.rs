@@ -1806,3 +1806,768 @@ async fn lens_store_allows_registered_full_operator_program_and_refuses_plain_or
         "non-delegated Tier::System program must be refused on lens.store.batch"
     );
 }
+
+async fn query_consumer_binding(state: &AppState, name: &str) -> (String, String, i64) {
+    let mut rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT owner, consumer, cursor FROM bus_consumers WHERE name = ?1",
+            libsql::params![name],
+        )
+        .await
+        .expect("query bus_consumers");
+    let row = rows
+        .next()
+        .await
+        .expect("read bus_consumers row")
+        .expect("expected bus_consumers row");
+    (
+        row.get::<String>(0).expect("owner"),
+        row.get::<String>(1).expect("consumer"),
+        row.get::<i64>(2).expect("cursor"),
+    )
+}
+
+#[tokio::test]
+async fn delegated_program_consumer_bus_fresh_and_negative_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, state) = build_state(&dir, "boot_bus_fresh", 500).await;
+    let state = state.with_nexus_home(dir.path().to_string_lossy().into_owned());
+
+    let lens_entry = dir.path().join("lens-desktop.mjs");
+    std::fs::write(&lens_entry, "console.log('lens-bus');\n").unwrap();
+    let lens_canon = std::fs::canonicalize(&lens_entry).unwrap();
+    let lens_sha = compute_file_sha256(&lens_canon).unwrap();
+
+    let plain_entry = dir.path().join("plain-bus-worker.mjs");
+    std::fs::write(&plain_entry, "console.log('plain-bus');\n").unwrap();
+    let plain_canon = std::fs::canonicalize(&plain_entry).unwrap();
+    let plain_sha = compute_file_sha256(&plain_canon).unwrap();
+
+    let uid = OsProcessProvenanceProbe.current_euid().unwrap_or(1000);
+    let mut probe = SyntheticLensProbe::new(uid);
+    probe.add_proc(
+        100,
+        Some(1),
+        "nexus",
+        vec!["/usr/local/bin/nexus".into()],
+        Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(dir.path()),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 100,
+            tpgid: 100,
+        }),
+    );
+    probe.add_proc(
+        200,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), lens_canon.to_string_lossy().into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/lens-projects-run.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(dir.path()),
+        None,
+    );
+    probe.add_proc(
+        300,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), plain_canon.to_string_lossy().into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/plain-bus-worker.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(dir.path()),
+        None,
+    );
+    probe.add_proc(
+        400,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), "/tmp/unregistered-bus.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/session-2.scope\n".into()),
+        Some("/usr/bin/node"),
+        Some(dir.path()),
+        None,
+    );
+
+    let operator_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(100),
+    };
+    let lens_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(200),
+    };
+    let plain_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(300),
+    };
+    let spoof_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(400),
+    };
+
+    let make_req = |caller: Option<DaemonIpcCaller>, method: &str, params: Value| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: format!("req_{}", uuid::Uuid::new_v4()),
+        token: "test-ipc-tok".into(),
+        caller,
+        call: DaemonIpcCall::Query {
+            method: method.into(),
+            params,
+        },
+    };
+
+    // Register & mint delegated Lens program and plain non-delegated system worker.
+    let reg_lens = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(local_operator("owner")),
+            "local.system.register",
+            json!({
+                "name": "lens",
+                "systemdUnit": "lens-projects-run.service",
+                "fingerprint": { "path": lens_canon.to_string_lossy(), "sha256": lens_sha },
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(reg_lens.error.is_none(), "register lens failed: {reg_lens:?}");
+
+    let mint_lens = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(None, "local.system.mint", json!({ "name": "lens" })),
+        &lens_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(mint_lens.error.is_none(), "mint lens failed: {mint_lens:?}");
+    let mint_body = mint_lens.result.unwrap();
+    let lens_caller = DaemonIpcCaller {
+        name: Some("lens".into()),
+        project: "default".into(),
+        session_id: Some(mint_body["sessionId"].as_str().unwrap().to_string()),
+        runtime_id: None,
+        kind: Kind::System,
+        locality: Locality::Local,
+        tier: Tier::System,
+        access: None,
+        principal_id: None,
+        agent_id: Some(mint_body["agentId"].as_str().unwrap().to_string()),
+        client_key: Some(mint_body["clientKey"].as_str().unwrap().to_string()),
+        device_authority: None,
+    };
+
+    let reg_plain = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(local_operator("owner")),
+            "local.system.register",
+            json!({
+                "name": "plain-bus-worker",
+                "systemdUnit": "plain-bus-worker.service",
+                "delegationScope": "none",
+                "fingerprint": { "path": plain_canon.to_string_lossy(), "sha256": plain_sha },
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(reg_plain.error.is_none(), "register plain failed: {reg_plain:?}");
+
+    let mint_plain = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(None, "local.system.mint", json!({ "name": "plain-bus-worker" })),
+        &plain_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(mint_plain.error.is_none(), "mint plain failed: {mint_plain:?}");
+    let plain_body = mint_plain.result.unwrap();
+    let plain_caller = DaemonIpcCaller {
+        name: Some("plain-bus-worker".into()),
+        project: "default".into(),
+        session_id: Some(plain_body["sessionId"].as_str().unwrap().to_string()),
+        runtime_id: None,
+        kind: Kind::System,
+        locality: Locality::Local,
+        tier: Tier::System,
+        access: None,
+        principal_id: None,
+        agent_id: Some(plain_body["agentId"].as_str().unwrap().to_string()),
+        client_key: Some(plain_body["clientKey"].as_str().unwrap().to_string()),
+        device_authority: None,
+    };
+
+    // 1. Fresh store: delegated Lens registers lens.live:* and lens.req:* aliases, sends, receives, and acks once.
+    for alias in ["lens.live:dev-fresh", "lens.req:board"] {
+        let reg = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), "bus.register", json!({ "name": alias })),
+            &lens_peer,
+            &probe,
+            "boot_bus_fresh",
+            None,
+        )
+        .await;
+        assert!(reg.error.is_none(), "register {alias} failed: {:?}", reg.error);
+        let (owner, _, _) = query_consumer_binding(&state, alias).await;
+        assert_eq!(owner, "local-operator");
+
+        let sent = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(
+                Some(lens_caller.clone()),
+                "bus.send",
+                json!({ "to": alias, "payload": "eyJraW5kIjoicGluZyJ9", "ttlMs": 60000 }),
+            ),
+            &lens_peer,
+            &probe,
+            "boot_bus_fresh",
+            None,
+        )
+        .await;
+        assert!(sent.error.is_none(), "send to {alias} failed: {:?}", sent.error);
+        assert_eq!(sent.result.unwrap()["fanout"], json!(1));
+
+        let recv = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(
+                Some(lens_caller.clone()),
+                "bus.receive",
+                json!({ "name": alias, "limit": 10 }),
+            ),
+            &lens_peer,
+            &probe,
+            "boot_bus_fresh",
+            None,
+        )
+        .await;
+        assert!(recv.error.is_none(), "receive {alias} failed: {:?}", recv.error);
+        let deliveries = recv.result.unwrap()["deliveries"].as_array().unwrap().clone();
+        assert_eq!(deliveries.len(), 1);
+        let delivery_id = deliveries[0]["id"].as_str().unwrap().to_string();
+
+        let ack = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(
+                Some(lens_caller.clone()),
+                "bus.ack",
+                json!({ "name": alias, "ids": [delivery_id] }),
+            ),
+            &lens_peer,
+            &probe,
+            "boot_bus_fresh",
+            None,
+        )
+        .await;
+        assert!(ack.error.is_none(), "ack {alias} failed: {:?}", ack.error);
+        assert_eq!(ack.result.unwrap()["count"], json!(1));
+    }
+
+    // 2. Fresh store: delegated Lens operates pact.tool_events + lens-board-attribution end-to-end.
+    #[cfg(unix)]
+    let wake_sock = {
+        let wake_path = dir.path().join("pact-tool-events-wake.sock");
+        let sock = std::os::unix::net::UnixDatagram::bind(&wake_path).expect("bind wake sock");
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .expect("set wake timeout");
+        sock
+    };
+
+    for (method, params) in [
+        ("bus.create", json!({ "channel": "pact.tool_events", "channelType": "normal" })),
+        ("bus.register", json!({ "name": "lens-board-attribution" })),
+        (
+            "bus.subscribe",
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution" }),
+        ),
+    ] {
+        let resp = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), method, params),
+            &lens_peer,
+            &probe,
+            "boot_bus_fresh",
+            None,
+        )
+        .await;
+        assert!(resp.error.is_none(), "{method} failed: {:?}", resp.error);
+    }
+
+    let tool_send = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(lens_caller.clone()),
+            "bus.send",
+            json!({
+                "channel": "pact.tool_events",
+                "payload": "eyJldmVudCI6InRvb2wifQ==",
+                "ttlMs": 60000,
+                "idempotencyKey": "fresh-tool-event-1",
+            }),
+        ),
+        &lens_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(tool_send.error.is_none(), "pact.tool_events send failed: {:?}", tool_send.error);
+    assert_eq!(tool_send.result.unwrap()["fanout"], json!(1));
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 8];
+        let (n, _) = wake_sock.recv_from(&mut buf).expect("wake datagram");
+        assert_eq!(n, 1);
+        assert_eq!(buf[0], b'w');
+    }
+
+    let tool_recv = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(lens_caller.clone()),
+            "bus.receive",
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution", "limit": 10 }),
+        ),
+        &lens_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(tool_recv.error.is_none(), "board receive failed: {:?}", tool_recv.error);
+    let tool_deliveries = tool_recv.result.unwrap()["deliveries"].as_array().unwrap().clone();
+    assert_eq!(tool_deliveries.len(), 1);
+    let tool_ack = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(lens_caller.clone()),
+            "bus.ack",
+            json!({ "name": "lens-board-attribution", "ids": [tool_deliveries[0]["id"]] }),
+        ),
+        &lens_peer,
+        &probe,
+        "boot_bus_fresh",
+        None,
+    )
+    .await;
+    assert!(tool_ack.error.is_none(), "board ack failed: {:?}", tool_ack.error);
+    assert_eq!(tool_ack.result.unwrap()["count"], json!(1));
+
+    // 3. Negative guards:
+    //    (a) Plain non-delegated Tier::System program is refused on restricted channel and aliases.
+    //    (b) Spoofed unregistered Tier::System with wire `access: "system:full_operator"` is refused.
+    //    (c) Stolen Lens `clientKey` presented by an unmatched OS process is refused.
+    let mut spoofed_wire = plain_caller.clone();
+    spoofed_wire.access = Some("system:full_operator".into());
+    let mut stolen_lens_caller = lens_caller.clone();
+    stolen_lens_caller.access = Some("system:full_operator".into());
+
+    for (label, caller, peer) in [
+        ("plain-system", &plain_caller, &plain_peer),
+        ("spoofed-wire-access", &spoofed_wire, &plain_peer),
+        ("stolen-key-wrong-process", &stolen_lens_caller, &spoof_peer),
+    ] {
+        for (method, params) in [
+            ("bus.register", json!({ "name": "lens.live:dev-fresh" })),
+            ("bus.register", json!({ "name": "lens.req:board" })),
+            ("bus.register", json!({ "name": "lens-board-attribution" })),
+            (
+                "bus.subscribe",
+                json!({ "channel": "pact.tool_events", "name": "lens-board-attribution" }),
+            ),
+            (
+                "bus.receive",
+                json!({ "channel": "pact.tool_events", "name": "lens-board-attribution", "limit": 10 }),
+            ),
+            (
+                "bus.send",
+                json!({ "channel": "pact.tool_events", "payload": "e30=", "ttlMs": 60000 }),
+            ),
+        ] {
+            let denied = daemon_ipc::handle_request_with_key_proof(
+                &state,
+                "test-ipc-tok",
+                make_req(Some(caller.clone()), method, params),
+                peer,
+                &probe,
+                "boot_bus_fresh",
+                None,
+            )
+            .await;
+            assert!(
+                denied.error.is_some(),
+                "{label} must be refused for {method}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn delegated_program_consumer_bus_preserves_upgraded_operator_consumers_leases_and_cursors() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, state) = build_state(&dir, "boot_bus_upgrade", 500).await;
+    let state = state.with_nexus_home(dir.path().to_string_lossy().into_owned());
+
+    let lens_entry = dir.path().join("lens-upgrade.mjs");
+    std::fs::write(&lens_entry, "console.log('lens-upgrade');\n").unwrap();
+    let lens_canon = std::fs::canonicalize(&lens_entry).unwrap();
+    let lens_sha = compute_file_sha256(&lens_canon).unwrap();
+
+    let uid = OsProcessProvenanceProbe.current_euid().unwrap_or(1000);
+    let mut probe = SyntheticLensProbe::new(uid);
+    probe.add_proc(
+        100,
+        Some(1),
+        "nexus",
+        vec!["/usr/local/bin/nexus".into()],
+        Some("0::/user.slice/user-1000.slice/session-1.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(dir.path()),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 100,
+            tpgid: 100,
+        }),
+    );
+    probe.add_proc(
+        200,
+        Some(1),
+        "node",
+        vec!["/usr/bin/node".into(), lens_canon.to_string_lossy().into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/lens-projects-run.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(dir.path()),
+        None,
+    );
+
+    let operator_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(100),
+    };
+    let lens_peer = PeerProvenance::UnixSocket {
+        uid: Some(uid),
+        pid: Some(200),
+    };
+
+    let make_req = |caller: Option<DaemonIpcCaller>, method: &str, params: Value| DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: format!("req_{}", uuid::Uuid::new_v4()),
+        token: "test-ipc-tok".into(),
+        caller,
+        call: DaemonIpcCall::Query {
+            method: method.into(),
+            params,
+        },
+    };
+
+    // 1. Legacy operator creates channel, registers consumers, acks message 1 (advancing cursor),
+    //    and leaves message 2 actively leased in flight before cutover.
+    let legacy = local_operator("owner");
+    for (method, params) in [
+        ("bus.create", json!({ "channel": "pact.tool_events", "channelType": "normal" })),
+        ("bus.register", json!({ "name": "lens-board-attribution" })),
+        (
+            "bus.subscribe",
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution" }),
+        ),
+        ("bus.register", json!({ "name": "lens.live:dev-upgrade" })),
+    ] {
+        let resp = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(legacy.clone()), method, params),
+            &operator_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await;
+        assert!(resp.error.is_none(), "legacy {method} failed: {:?}", resp.error);
+    }
+
+    // Seed two messages on pact.tool_events and two on lens.live:dev-upgrade:
+    // ack msg 1 -> cursor > 0; receive msg 2 -> active lease retained across cutover.
+    let mut pending_leases: HashMap<&str, (String, i64)> = HashMap::new();
+    for (consumer_name, send_params, recv_params) in [
+        (
+            "lens-board-attribution",
+            json!({ "channel": "pact.tool_events", "payload": "eyJtIjoxfQ==", "ttlMs": 60000 }),
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution", "limit": 1, "leaseMs": 120000 }),
+        ),
+        (
+            "lens.live:dev-upgrade",
+            json!({ "to": "lens.live:dev-upgrade", "payload": "eyJtIjoxfQ==", "ttlMs": 60000 }),
+            json!({ "name": "lens.live:dev-upgrade", "limit": 1, "leaseMs": 120000 }),
+        ),
+    ] {
+        for _ in 0..2 {
+            let s = daemon_ipc::handle_request_with_key_proof(
+                &state,
+                "test-ipc-tok",
+                make_req(Some(legacy.clone()), "bus.send", send_params.clone()),
+                &operator_peer,
+                &probe,
+                "boot_bus_upgrade",
+                None,
+            )
+            .await;
+            assert!(s.error.is_none(), "legacy send failed: {:?}", s.error);
+        }
+        let first = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(legacy.clone()), "bus.receive", recv_params.clone()),
+            &operator_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await
+        .result
+        .unwrap();
+        let d1 = first["deliveries"][0]["id"].as_str().unwrap().to_string();
+        let ack1 = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(legacy.clone()), "bus.ack", json!({ "name": consumer_name, "ids": [d1] })),
+            &operator_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await;
+        assert!(ack1.error.is_none(), "legacy ack1 failed: {:?}", ack1.error);
+
+        let second = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(legacy.clone()), "bus.receive", recv_params),
+            &operator_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await
+        .result
+        .unwrap();
+        let d2 = second["deliveries"][0]["id"].as_str().unwrap().to_string();
+        let seq2 = second["deliveries"][0]["sequence"].as_i64().unwrap();
+        pending_leases.insert(consumer_name, (d2, seq2));
+    }
+
+    let (board_owner_before, board_id_before, board_cursor_before) =
+        query_consumer_binding(&state, "lens-board-attribution").await;
+    let (live_owner_before, live_id_before, live_cursor_before) =
+        query_consumer_binding(&state, "lens.live:dev-upgrade").await;
+    assert_eq!(board_owner_before, "local-operator");
+    assert_eq!(live_owner_before, "local-operator");
+    assert!(board_cursor_before > 0);
+    assert!(live_cursor_before > 0);
+
+    // 2. Cutover: register & mint delegated Lens program; take over without any human caller.
+    let reg_lens = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(
+            Some(legacy.clone()),
+            "local.system.register",
+            json!({
+                "name": "lens",
+                "systemdUnit": "lens-projects-run.service",
+                "fingerprint": { "path": lens_canon.to_string_lossy(), "sha256": lens_sha },
+            }),
+        ),
+        &operator_peer,
+        &probe,
+        "boot_bus_upgrade",
+        None,
+    )
+    .await;
+    assert!(reg_lens.error.is_none(), "register lens failed: {reg_lens:?}");
+
+    let mint_lens = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        "test-ipc-tok",
+        make_req(None, "local.system.mint", json!({ "name": "lens" })),
+        &lens_peer,
+        &probe,
+        "boot_bus_upgrade",
+        None,
+    )
+    .await;
+    assert!(mint_lens.error.is_none(), "mint lens failed: {mint_lens:?}");
+    let mint_body = mint_lens.result.unwrap();
+    let lens_caller = DaemonIpcCaller {
+        name: Some("lens".into()),
+        project: "default".into(),
+        session_id: Some(mint_body["sessionId"].as_str().unwrap().to_string()),
+        runtime_id: None,
+        kind: Kind::System,
+        locality: Locality::Local,
+        tier: Tier::System,
+        access: None,
+        principal_id: None,
+        agent_id: Some(mint_body["agentId"].as_str().unwrap().to_string()),
+        client_key: Some(mint_body["clientKey"].as_str().unwrap().to_string()),
+        device_authority: None,
+    };
+
+    // Re-register and re-subscribe as delegated Lens.
+    for (method, params) in [
+        ("bus.create", json!({ "channel": "pact.tool_events", "channelType": "normal" })),
+        ("bus.register", json!({ "name": "lens-board-attribution" })),
+        (
+            "bus.subscribe",
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution" }),
+        ),
+        ("bus.register", json!({ "name": "lens.live:dev-upgrade" })),
+    ] {
+        let resp = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), method, params),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await;
+        assert!(resp.error.is_none(), "delegated {method} failed: {:?}", resp.error);
+    }
+
+    // Consumer IDs and cursors are preserved intact across cutover.
+    let (_, board_id_after, board_cursor_after) =
+        query_consumer_binding(&state, "lens-board-attribution").await;
+    let (_, live_id_after, live_cursor_after) =
+        query_consumer_binding(&state, "lens.live:dev-upgrade").await;
+    assert_eq!(board_id_after, board_id_before);
+    assert_eq!(board_cursor_after, board_cursor_before);
+    assert_eq!(live_id_after, live_id_before);
+    assert_eq!(live_cursor_after, live_cursor_before);
+
+    // Active pre-cutover leases are NOT redelivered while still leased.
+    for (name, recv_params, send_params) in [
+        (
+            "lens-board-attribution",
+            json!({ "channel": "pact.tool_events", "name": "lens-board-attribution", "limit": 10 }),
+            json!({ "channel": "pact.tool_events", "payload": "eyJtIjozfQ==", "ttlMs": 60000 }),
+        ),
+        (
+            "lens.live:dev-upgrade",
+            json!({ "name": "lens.live:dev-upgrade", "limit": 10 }),
+            json!({ "to": "lens.live:dev-upgrade", "payload": "eyJtIjozfQ==", "ttlMs": 60000 }),
+        ),
+    ] {
+        let while_leased = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), "bus.receive", recv_params.clone()),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(
+            while_leased["deliveries"].as_array().unwrap().len(),
+            0,
+            "{name} must preserve pending pre-cutover lease without double delivery"
+        );
+
+        // Sending msg 3 delivers ONLY msg 3 (exactly-once), then delegated Lens settles both
+        // pre-cutover msg 2 and post-cutover msg 3, advancing the cursor contiguously.
+        let s3 = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), "bus.send", send_params),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await;
+        assert!(s3.error.is_none(), "post-cutover send failed: {:?}", s3.error);
+        assert_eq!(s3.result.unwrap()["fanout"], json!(1));
+
+        let page3 = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), "bus.receive", recv_params.clone()),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await
+        .result
+        .unwrap();
+        let d3_list = page3["deliveries"].as_array().unwrap();
+        assert_eq!(d3_list.len(), 1);
+        let d3 = d3_list[0]["id"].as_str().unwrap().to_string();
+        let seq3 = d3_list[0]["sequence"].as_i64().unwrap();
+        let (d2, seq2) = pending_leases.get(name).unwrap();
+        assert!(seq3 > *seq2);
+
+        let ack_both = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(
+                Some(lens_caller.clone()),
+                "bus.ack",
+                json!({ "name": name, "ids": [d2, d3] }),
+            ),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await;
+        assert!(ack_both.error.is_none(), "ack both failed: {:?}", ack_both.error);
+        let ack_body = ack_both.result.unwrap();
+        assert_eq!(ack_body["count"], json!(2));
+        assert!(ack_body["cursor"].as_i64().unwrap() >= seq3);
+
+        let drained = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            "test-ipc-tok",
+            make_req(Some(lens_caller.clone()), "bus.receive", recv_params),
+            &lens_peer,
+            &probe,
+            "boot_bus_upgrade",
+            None,
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(drained["deliveries"].as_array().unwrap().len(), 0);
+    }
+}
