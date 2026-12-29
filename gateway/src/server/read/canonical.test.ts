@@ -701,12 +701,14 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     });
     expect(bgMembers.find((m) => m.name === "alpha")?.presence).toBe("busy");
     expect(bgMembers.find((m) => m.name === "alpha")?.backgroundTasks).toBe(1);
+    expect(bgMembers.find((m) => m.name === "alpha")?.subagents).toBeUndefined();
     const bgRuntimes = await canonicalRuntimes(db, {
       includeStopped: true,
       subagentsByRuntimeId: { r_alpha_live: [bgProcess] },
     });
     expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.presence).toBe("busy");
     expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.backgroundTasks).toBe(1);
+    expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.subagents).toBeUndefined();
 
     db.close();
   });

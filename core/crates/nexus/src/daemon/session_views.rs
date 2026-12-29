@@ -217,7 +217,7 @@ pub async fn handle_agents_roster(
         let is_active = active_rt
             .as_ref()
             .is_some_and(|rt| rt.active && rt.stopped_at.is_none());
-        let live_subagents = if is_active {
+        let mut live_subagents = if is_active {
             session_id
                 .as_deref()
                 .and_then(|sid| subagents_by_runtime.get(sid))
@@ -228,6 +228,7 @@ pub async fn handle_agents_roster(
         };
         let background_tasks =
             crate::daemon::idle::background_tasks_wire_count(&live_subagents).unwrap_or(0);
+        live_subagents.retain(|entry| !entry.kind.is_background_process());
         let open_questions = session_id
             .as_deref()
             .and_then(|sid| open_questions_by_session.get(sid))

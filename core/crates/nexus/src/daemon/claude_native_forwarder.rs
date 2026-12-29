@@ -50,7 +50,7 @@ use nexus_harness_claude::native::{
     statusline_capture::StatuslineSnapshot,
     transcript::{
         ClaudeHookRecord, ClaudeTranscriptQueueState, TranscriptQueueOperation,
-        TranscriptUserInput, TranscriptUserInputRow,
+        TranscriptQueueOperationKind, TranscriptUserInput, TranscriptUserInputRow,
     },
     transcript_watch::TranscriptFileWatcher,
     turn_observation::ClaudeNativeTurnRecordKind,
@@ -320,6 +320,8 @@ pub(super) struct ClaudeActivity {
     /// `UserPromptSubmit` reusing a prior turn's `prompt_id` closes cleanly on its fresh `Stop`,
     /// while a stale/duplicate `Stop` for an already-closed `prompt_id` never closes a newer turn.
     closed_prompt_ids: VecDeque<String>,
+    // Late Stop snapshots must not resurrect a task whose completion arrived first.
+    finished_commands: VecDeque<String>,
     /// Bounded recent prompt ids named by a main `UserPromptSubmit` of the current native session.
     /// Claude may give the turn a new id after its submit hook ran; its `Stop` then names an id
     /// no submit ever carried.
@@ -788,6 +790,7 @@ impl ClaudeTurnCompletion {
                 open_turn_id: None,
                 open_turn_origin: None,
                 closed_prompt_ids: VecDeque::new(),
+                finished_commands: VecDeque::new(),
                 submitted_prompt_ids: VecDeque::new(),
                 open_reused_closed_prompt_id: false,
                 hook_generation: 0,
@@ -3278,6 +3281,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.open_turn_id = None;
                     state.open_turn_origin = None;
                     state.closed_prompt_ids.clear();
+                    state.finished_commands.clear();
                     state.closed_prompt_turn_keys.clear();
                     state.hook_generation = state.hook_generation.wrapping_add(1);
                     state.hook_submit_turn_keys.clear();
@@ -3362,8 +3366,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         .as_deref()
                         .and_then(completed_task_notification_id)
                     {
+                        record_finished_command(&mut state.finished_commands, &task_id);
                         subagent_actions
-                            .push(SubagentHookAction::Remove(format!("claude-bg-{task_id}")));
+                            .push(SubagentHookAction::Remove(background_command_key(&task_id)));
                         subagent_actions.push(SubagentHookAction::Remove(format!(
                             "claude-subagent-{task_id}"
                         )));
@@ -3723,9 +3728,9 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                     model: None,
                                     live: true,
                                 });
-                            } else {
+                            } else if !state.finished_commands.contains(&bg.id) {
                                 background_summaries.push(RuntimeSubagentSummary {
-                                    id: format!("claude-bg-{}", bg.id),
+                                    id: background_command_key(&bg.id),
                                     who: bg
                                         .agent_type
                                         .clone()
@@ -4028,17 +4033,25 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
     fn observe_transcript_source(&self, path: &Path, file_id: Option<&str>, file_len: u64) {
         *self.transcript_source.lock().unwrap() =
             Some((path.to_path_buf(), file_id.map(str::to_owned), file_len));
+        let mut finished = Vec::new();
         let seeded_visible = self
             .transcript_queue
             .lock()
             .unwrap()
-            .bind_source(path, file_id, file_len);
+            .bind_source_with_queue_observer(path, file_id, file_len, |op| {
+                if let Some(task) = queued_completion(op) {
+                    finished.push(task);
+                }
+            });
+        self.retire_queued_commands(finished);
         if seeded_visible {
             self.submission_notify.notify_waiters();
             self.notify.notify_waiters();
         }
     }
     fn observe_queue_operations(&self, ops: &[TranscriptQueueOperation]) {
+        // A completion can be queued for hours before the next submit or Stop.
+        self.retire_queued_commands(ops.iter().filter_map(queued_completion).collect());
         let mut enqueued = false;
         {
             let mut queue = self.transcript_queue.lock().unwrap();
@@ -4644,6 +4657,57 @@ fn extract_xml_tag_value<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let end = rest.find(&close)?;
     let val = rest[..end].trim();
     (!val.is_empty() && val.len() <= 256 && !val.chars().any(char::is_control)).then_some(val)
+}
+
+fn background_command_key(id: &str) -> String {
+    format!("claude-bg-{id}")
+}
+
+fn record_finished_command(ids: &mut VecDeque<String>, id: &str) {
+    if !ids.iter().any(|known| known == id) {
+        ids.push_back(id.to_owned());
+        if ids.len() > 256 {
+            ids.pop_front();
+        }
+    }
+}
+
+fn queued_completion(op: &TranscriptQueueOperation) -> Option<(String, String)> {
+    if op.kind != TranscriptQueueOperationKind::Enqueue {
+        return None;
+    }
+    let id = completed_task_notification_id(op.content.as_deref()?)?;
+    Some((op.session_id.clone()?, id))
+}
+
+impl ClaudeTurnCompletion {
+    fn retire_queued_commands(&self, finished: Vec<(String, String)>) {
+        if finished.is_empty() {
+            return;
+        }
+        let matching = {
+            let mut state = self.activity.lock().unwrap();
+            if !state.valid_owner {
+                return;
+            }
+            let mut matching = Vec::new();
+            for (session, id) in finished {
+                if state.native_session.as_deref() == Some(session.as_str()) {
+                    record_finished_command(&mut state.finished_commands, &id);
+                    matching.push(id);
+                }
+            }
+            matching
+        };
+        let Some(tracker) = self.subagents.lock().unwrap().clone() else {
+            return;
+        };
+        for id in matching {
+            tracker
+                .sink
+                .remove_live(&tracker.runtime_id, &background_command_key(&id));
+        }
+    }
 }
 
 /// Extract the finished background task id when a `<task-notification>` prompt reports a terminal

@@ -97,7 +97,7 @@ name core/crates/nexus/src/daemon/app/startup_revive.rs|28
 name core/crates/nexus/src/daemon/app/teardown.rs|18
 name core/crates/nexus/src/daemon/approval_mode.rs|36
 name core/crates/nexus/src/daemon/auth_sign_in.rs|49
-name core/crates/nexus/src/daemon/claude_native_forwarder.rs|63
+name core/crates/nexus/src/daemon/claude_native_forwarder.rs|62
 name core/crates/nexus/src/daemon/claude_resume_harvest.rs|23
 name core/crates/nexus/src/daemon/core_events.rs|41
 name core/crates/nexus/src/daemon/daemon_ipc/account_bindings.rs|8
