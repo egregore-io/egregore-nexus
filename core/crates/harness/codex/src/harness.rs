@@ -256,22 +256,39 @@ impl CodexAdapter {
                 .find(|(k, _)| k == "NEXUS_SESSION_ID")
                 .map(|(_, v)| v.trim().to_string())
                 .filter(|v| !v.is_empty());
+            let env_nexus_home = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_HOME")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(nexus_common::resolve_nexus_home);
             let mut extra_skill_dirs: Vec<std::path::PathBuf> = Vec::new();
-            if let Some(cfg) = ctx.launch_config.as_ref() {
-                if !cfg.skills.is_empty() {
-                    let skills_root = session_id_segment
-                        .as_deref()
-                        .map(|sid| {
-                            nexus_common::resolve_nexus_home()
-                                .join("runtime")
-                                .join("codex-sessions")
-                                .join(sid)
-                                .join("skills")
-                        })
-                        .unwrap_or_else(skill::shared_skills_dir);
-                    nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
-                        .map_err(|e| format!("materialize Codex launch skills: {e}"))?;
-                    extra_skill_dirs.push(skills_root);
+            let desired_skills: &[nexus_contracts::LaunchSkillSpec] = ctx
+                .launch_config
+                .as_ref()
+                .map(|c| c.skills.as_slice())
+                .unwrap_or(&[]);
+            let session_skills_root = session_id_segment.as_deref().map(|sid| {
+                env_nexus_home
+                    .join("runtime")
+                    .join("codex-sessions")
+                    .join(sid)
+                    .join("skills")
+            });
+            if !desired_skills.is_empty() {
+                let skills_root = session_skills_root
+                    .clone()
+                    .unwrap_or_else(skill::shared_skills_dir);
+                nexus_common::materialize_managed_launch_skills(&skills_root, desired_skills)
+                    .map_err(|e| format!("materialize Codex launch skills: {e}"))?;
+                extra_skill_dirs.push(skills_root);
+            } else if let Some(skills_root) = session_skills_root.as_ref() {
+                if skills_root.exists() {
+                    nexus_common::materialize_managed_launch_skills(skills_root, &[])
+                        .map_err(|e| format!("prune Codex launch skills: {e}"))?;
                 }
             }
             // Resolve ONE `CODEX_HOME` per session (T-1864 / T-1865):

@@ -136,30 +136,47 @@ impl OpenCodeAdapter {
         };
         let command = &mut launch.command;
         command.env = ctx.env.clone();
-        let (skills_error, session_skills_root) = if let Some(cfg) = ctx.launch_config.as_ref() {
-            if cfg.skills.is_empty() {
-                (None, None)
-            } else {
-                let skills_root = ctx
-                    .env
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k == "NEXUS_SESSION_ID")
-                    .map(|(_, v)| v.trim())
-                    .filter(|v| !v.is_empty())
-                    .map(|sid| {
-                        nexus_common::resolve_nexus_home()
-                            .join("opencode-headless-sessions")
-                            .join(sid)
-                            .join("skills")
-                    })
-                    .unwrap_or_else(super::skill::shared_skills_dir);
-                let err = nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
-                    .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
-                    .err();
-                (err, Some(skills_root))
-            }
+        let env_nexus_home = ctx
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "NEXUS_HOME")
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(nexus_common::resolve_nexus_home);
+        let session_skills_path = ctx
+            .env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "NEXUS_SESSION_ID")
+            .map(|(_, v)| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|sid| {
+                env_nexus_home
+                    .join("opencode-headless-sessions")
+                    .join(sid)
+                    .join("skills")
+            });
+        let desired_skills: &[nexus_contracts::LaunchSkillSpec] = ctx
+            .launch_config
+            .as_ref()
+            .map(|c| c.skills.as_slice())
+            .unwrap_or(&[]);
+        let (skills_error, session_skills_root) = if !desired_skills.is_empty() {
+            let skills_root = session_skills_path
+                .clone()
+                .unwrap_or_else(super::skill::shared_skills_dir);
+            let err = nexus_common::materialize_managed_launch_skills(&skills_root, desired_skills)
+                .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
+                .err();
+            (err, Some(skills_root))
         } else {
+            if let Some(skills_root) = session_skills_path.as_ref() {
+                if skills_root.exists() {
+                    let _ = nexus_common::materialize_managed_launch_skills(skills_root, &[]);
+                }
+            }
             (None, None)
         };
         let preparation_error = add_launch_config(command, &ctx, session_skills_root.as_deref())
@@ -313,6 +330,23 @@ fn add_launch_config(
         Some(ov) => ov,
         None => serde_json::json!({}),
     };
+    let session_instr_dir = ctx
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "NEXUS_HOME")
+        .zip(
+            ctx.env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_SESSION_ID"),
+        )
+        .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+        .map(|((_, home), (_, sid))| {
+            Path::new(home)
+                .join("opencode-instructions")
+                .join(sid.trim())
+        });
     if let Some(launch_cfg) = ctx.launch_config.as_ref() {
         let suppressed = ctx
             .mcp_hub
@@ -330,37 +364,20 @@ fn add_launch_config(
             overlay = merge_launch_config_into_opencode_json(overlay, launch_cfg, suppressed)?;
         }
         if let Some(instr) = launch_cfg.instructions.as_ref() {
-            let instr_dir = ctx
-                .env
-                .iter()
-                .rev()
-                .find(|(k, _)| k == "NEXUS_HOME")
-                .zip(
-                    ctx.env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_SESSION_ID"),
-                )
-                .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
-                .map(|((_, home), (_, sid))| {
-                    Path::new(home)
+            let instr_dir = session_instr_dir.or_else(|| {
+                Some(
+                    nexus_common::resolve_nexus_home()
                         .join("opencode-instructions")
-                        .join(sid.trim())
-                })
-                .or_else(|| {
-                    Some(
-                        nexus_common::resolve_nexus_home()
-                            .join("opencode-instructions")
-                            .join("shared"),
-                    )
-                });
+                        .join("shared"),
+                )
+            });
             if let Some(dir) = instr_dir {
                 if let Some(path) = nexus_common::materialize_standing_instructions_file(
                     &dir,
                     "standing-instructions.md",
                     Some(instr),
                 )
-                .map_err(|e| format!("materialize OpenCode standing instructions: {e}"))?
+                .map_err(|e| format!("materialize standing instructions: {e}"))?
                 {
                     let path_str = path.to_string_lossy().into_owned();
                     if let Some(ov_obj) = overlay.as_object_mut() {
@@ -375,6 +392,24 @@ fn add_launch_config(
                     }
                 }
             }
+        } else if let Some(dir) = session_instr_dir {
+            if dir.join("standing-instructions.md").exists() {
+                let _ = nexus_common::materialize_standing_instructions_file(
+                    &dir,
+                    "standing-instructions.md",
+                    None,
+                )
+                .map_err(|e| format!("prune standing instructions: {e}"))?;
+            }
+        }
+    } else if let Some(dir) = session_instr_dir {
+        if dir.join("standing-instructions.md").exists() {
+            let _ = nexus_common::materialize_standing_instructions_file(
+                &dir,
+                "standing-instructions.md",
+                None,
+            )
+            .map_err(|e| format!("prune standing instructions: {e}"))?;
         }
     }
     let supplied = command

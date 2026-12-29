@@ -271,7 +271,17 @@ impl AppState {
             .map_err(|error| error.to_contract_error())?;
         let epoch = lease.revocation_epoch();
         drop(lease);
-        let (session_id, _) = Box::pin(self.ensure_via_two_stage_holding_spawn(
+        crate::daemon::launch_config::clear_spawn_launch_config_read(
+            std::path::Path::new(&self.nexus_home),
+            &request.session_id,
+        );
+        let boot_snapshot = crate::daemon::role_delivery::read_session_launch_config_locked(
+            std::path::Path::new(&self.nexus_home),
+            &request.session_id,
+        )
+        .ok()
+        .flatten();
+        let (session_id, outcome) = Box::pin(self.ensure_via_two_stage_holding_spawn(
             row,
             None,
             EnsureAuthority::ConditionalRecovery(claimed),
@@ -280,6 +290,21 @@ impl AppState {
         .await?;
         if session_id != request.session_id {
             return Err(conflict("recovery returned a different canonical session"));
+        }
+        if matches!(
+            outcome,
+            super::revive_headed::EnsureOutcome::Respawned { .. }
+        ) {
+            let _ = crate::daemon::role_delivery::commit_spawned_launch_config(
+                std::path::Path::new(&self.nexus_home),
+                &session_id,
+                boot_snapshot.as_ref(),
+            );
+        } else {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                &session_id,
+            );
         }
         Ok(SpawnResponse { session_id })
     }

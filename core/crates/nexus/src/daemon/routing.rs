@@ -1486,6 +1486,7 @@ pub(crate) async fn route_request_with_provenance(
         "recoverySnapshot" | "recover" => Box::pin(route_recovery(state, &caller, &req)).await,
         "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
         "restart" => Box::pin(route_restart(state, &caller, &req)).await,
+        "applyLaunchConfig" => Box::pin(route_apply_launch_config(state, &caller, &req)).await,
         "stop" => {
             Box::pin(route_stop(
                 state,
@@ -1861,6 +1862,30 @@ async fn route_restart(
     }
     let response = state
         .restart_runtime(&request.session_id, request.launch_config.as_ref())
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Apply or clear a session's resolved launch configuration and role artifacts without forcing a
+/// restart. Restricted to verified local owner operators (device principals rejected).
+async fn route_apply_launch_config(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_operator_authority(state, caller, "apply launch config").await?;
+    if caller
+        .as_ref()
+        .is_some_and(super::device_authority::is_verified_device_caller)
+    {
+        return Err(unauthorized(
+            "launchConfig is restricted to owner operator sessions",
+        ));
+    }
+    let request: nexus_contracts::ApplyLaunchConfigRequest = parse(&req.params)?;
+    let response = state
+        .apply_session_launch_config(&request.session_id, request.launch_config.as_ref())
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

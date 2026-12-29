@@ -33,6 +33,26 @@ async function fixture(recoveryReply: unknown = recoverySnapshot) {
   const daemonQuery = vi.fn(async (method: string, params?: unknown) => {
     if (method === "takeover") return params;
     if (method === "recoverySnapshot") return recoveryReply;
+    if (method === "applyLaunchConfig") {
+      const p = params as { sessionId: string; launchConfig?: { instructions?: { roleId?: string; projectId?: string } } };
+      return {
+        sessionId: p.sessionId,
+        applied: true,
+        roleId: p.launchConfig?.instructions?.roleId ?? null,
+        projectId: p.launchConfig?.instructions?.projectId ?? null,
+        report: {
+          harness: "agy",
+          mode: "headless",
+          instructions: { support: "workaround", mechanism: "AGENTS.md", survivesCompaction: true },
+          skills: { support: "native", mechanism: "skills", survivesCompaction: true },
+          mcpTools: { support: "native", mechanism: "hub", survivesCompaction: true },
+          builtinTools: { support: "unsupported", mechanism: "none", survivesCompaction: false },
+          liveUpdateApplied: true,
+          restartRequired: false,
+          limitations: [],
+        },
+      };
+    }
     if (method !== "local.lifecycle.status") throw new Error(`unexpected daemon query ${method}`);
     const { commandId } = params as { commandId: string };
     const res = await db.$client.execute({
@@ -618,5 +638,74 @@ describe("lifecycle and launch payload size bounds", () => {
       error: { code: "payload_too_large", message: "launch payload exceeds 4 MiB" },
     });
     expect(f.submit).not.toHaveBeenCalled();
+  });
+
+  it("PUT /api/v1/agents/:id/launch-config applies and clears role config for owner and refuses device principals or wrong sessions", async () => {
+    const f = await fixture();
+    const launchConfig = {
+      version: 1,
+      instructions: {
+        text: "## Role Instructions (reviewer)\nVerify changes.",
+        roleId: "reviewer",
+        projectId: "proj-alpha",
+      },
+    };
+
+    const applyRes = await f.dispatch(
+      new Request("http://localhost/api/v1/agents/a_ben/launch-config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "s_ben", launchConfig }),
+      }),
+    );
+    expect(applyRes.status).toBe(200);
+    const applyBody = await applyRes.json();
+    expect(applyBody).toMatchObject({
+      sessionId: "s_ben",
+      applied: true,
+      roleId: "reviewer",
+      projectId: "proj-alpha",
+    });
+    expect(f.daemonQuery).toHaveBeenCalledWith(
+      "applyLaunchConfig",
+      { sessionId: "s_ben", launchConfig },
+      expect.objectContaining({ name: "operator" }),
+    );
+
+    const clearRes = await f.dispatch(
+      new Request("http://localhost/api/v1/agents/a_ben/launch-config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "s_ben", launchConfig: null }),
+      }),
+    );
+    expect(clearRes.status).toBe(200);
+    expect(await clearRes.json()).toMatchObject({ sessionId: "s_ben", applied: true, roleId: null });
+    expect(f.daemonQuery).toHaveBeenCalledWith(
+      "applyLaunchConfig",
+      { sessionId: "s_ben" },
+      expect.objectContaining({ name: "operator" }),
+    );
+
+    const wrongSession = await f.dispatch(
+      new Request("http://localhost/api/v1/agents/a_ben/launch-config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "s_other", launchConfig }),
+      }),
+    );
+    expect(wrongSession.status).toBe(404);
+
+    vi.mocked(resolveGatewayCaller).mockResolvedValueOnce({
+      caller: { ...operator, devicePrincipal: { deviceId: "dev_1", scope: "full" } } as never,
+    });
+    const deviceRes = await f.dispatch(
+      new Request("http://localhost/api/v1/agents/a_ben/launch-config", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: "s_ben", launchConfig }),
+      }),
+    );
+    expect(deviceRes.status).toBe(403);
   });
 });

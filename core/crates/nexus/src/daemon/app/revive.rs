@@ -78,6 +78,20 @@ impl AppState {
         if identity.disabled_at.is_some() {
             return Err(invalid("agent identity is disabled"));
         }
+        let boot_snapshot = if launch_config.is_none() {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            );
+            crate::daemon::role_delivery::read_session_launch_config_locked(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let mut launch_cfg_guard = if let Some(cfg) = launch_config {
             Some(
                 crate::daemon::launch_config::apply_launch_config_before_spawn(
@@ -91,14 +105,33 @@ impl AppState {
         } else {
             None
         };
+        let respawned = std::sync::atomic::AtomicBool::new(false);
         let resumed = self
-            .explicit_resume_row_with_authority_tracked(row, None, authority, signing_handled)
+            .explicit_resume_row_with_authority_tracked(
+                row,
+                None,
+                authority,
+                signing_handled,
+                Some(&respawned),
+            )
             .await?;
         if &resumed != session {
             return Err(invalid("resume returned a different canonical session"));
         }
+        let did_respawn = respawned.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(ref mut guard) = launch_cfg_guard {
-            guard.commit();
+            guard.commit_with_respawn(did_respawn);
+        } else if did_respawn {
+            let _ = crate::daemon::role_delivery::commit_spawned_launch_config(
+                std::path::Path::new(&self.nexus_home),
+                session,
+                boot_snapshot.as_ref(),
+            );
+        } else {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            );
         }
         Ok(nexus_contracts::SpawnResponse {
             session_id: resumed,
@@ -114,7 +147,31 @@ impl AppState {
         &self,
         req: nexus_contracts::SwitchModeRequest,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
-        Box::pin(self.switch_runtime_mode_inner(req, false)).await
+        let session = req.session_id.clone();
+        crate::daemon::launch_config::clear_spawn_launch_config_read(
+            std::path::Path::new(&self.nexus_home),
+            &session,
+        );
+        let boot_snapshot = crate::daemon::role_delivery::read_session_launch_config_locked(
+            std::path::Path::new(&self.nexus_home),
+            &session,
+        )
+        .ok()
+        .flatten();
+        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, false)).await?;
+        if did_respawn {
+            let _ = crate::daemon::role_delivery::commit_spawned_launch_config(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+                boot_snapshot.as_ref(),
+            );
+        } else {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                &session,
+            );
+        }
+        Ok(resp)
     }
 
     /// Operator restart (`harness.restart`): the mode-switch path targeting the runtime's current
@@ -133,6 +190,20 @@ impl AppState {
             .ok_or_else(|| {
                 NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
             })?;
+        let boot_snapshot = if launch_config.is_none() {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            );
+            crate::daemon::role_delivery::read_session_launch_config_locked(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            )
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let mut launch_cfg_guard = if let Some(cfg) = launch_config {
             let agent_id = row.agent_id.as_deref().ok_or_else(|| {
                 NexusError::Invalid(format!(
@@ -163,18 +234,85 @@ impl AppState {
             session_id: session.clone(),
             headless: effective_transport.as_deref() == Some("acp"),
         };
-        let resp = Box::pin(self.switch_runtime_mode_inner(req, true)).await?;
+        let (resp, did_respawn) = Box::pin(self.switch_runtime_mode_inner(req, true)).await?;
         if let Some(ref mut guard) = launch_cfg_guard {
-            guard.commit();
+            guard.commit_with_respawn(did_respawn);
+        } else if did_respawn {
+            let _ = crate::daemon::role_delivery::commit_spawned_launch_config(
+                std::path::Path::new(&self.nexus_home),
+                session,
+                boot_snapshot.as_ref(),
+            );
+        } else {
+            crate::daemon::launch_config::clear_spawn_launch_config_read(
+                std::path::Path::new(&self.nexus_home),
+                session,
+            );
         }
         Ok(resp)
+    }
+
+    /// Apply or clear a session's resolved [`nexus_contracts::LaunchConfig`] through the unified
+    /// role-delivery adapter without forcing a restart, updating both the persisted snapshot and
+    /// harness-specific session role artifacts.
+    pub(crate) async fn apply_session_launch_config(
+        &self,
+        session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+    ) -> Result<nexus_contracts::ApplyLaunchConfigResponse, ContractError> {
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("session {session}")).to_contract_error()
+            })?;
+        if !row.is_agent() {
+            return Err(
+                NexusError::Invalid(format!("cannot apply launchConfig to non-agent {session}"))
+                    .to_contract_error(),
+            );
+        }
+        let harness = row
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("other");
+        let effective_transport =
+            crate::daemon::preferred_mode::resolve_effective_transport(
+                std::path::Path::new(&self.nexus_home),
+                row.agent_id.as_deref(),
+                row.transport.as_deref(),
+                row.agent.as_deref(),
+            );
+        let mode = if effective_transport.as_deref() == Some("acp") {
+            "headless"
+        } else {
+            "headed"
+        };
+        let runtime = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+            .map_err(|error| error.to_contract_error())?;
+        let session_live = runtime
+            .as_ref()
+            .is_some_and(|rt| rt.active && rt.stopped_at.is_none());
+        crate::daemon::role_delivery::apply_session_launch_config(
+            std::path::Path::new(&self.nexus_home),
+            session,
+            harness,
+            mode,
+            launch_config,
+            session_live,
+        )
     }
 
     async fn switch_runtime_mode_inner(
         &self,
         req: nexus_contracts::SwitchModeRequest,
         force_cycle: bool,
-    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+    ) -> Result<(nexus_contracts::SwitchModeResponse, bool), ContractError> {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum SwitchableHarness {
             Agy,
@@ -484,16 +622,19 @@ impl AppState {
             if pre_headless == req.headless && pre_live && !force_cycle {
                 match (&pre_prompt_readiness, pre_unhealthy) {
                     (nexus_contracts::PromptReadiness::Ready, false) => {
-                        return Ok(nexus_contracts::SwitchModeResponse {
-                            session_id: session.clone(),
-                            agent_id: nexus_contracts::AgentId(initial_agent_id),
-                            name: pre_display_name,
-                            headless: req.headless,
-                            transport: target_transport.to_string(),
-                            native_session_id: pre_native_key,
-                            attach_command: pre_attach_command,
-                            switched: false,
-                        });
+                        return Ok((
+                            nexus_contracts::SwitchModeResponse {
+                                session_id: session.clone(),
+                                agent_id: nexus_contracts::AgentId(initial_agent_id),
+                                name: pre_display_name,
+                                headless: req.headless,
+                                transport: target_transport.to_string(),
+                                native_session_id: pre_native_key,
+                                attach_command: pre_attach_command,
+                                switched: false,
+                            },
+                            false,
+                        ));
                     }
                     (nexus_contracts::PromptReadiness::Unknown(reason), false) => {
                         tracing::warn!(
@@ -749,16 +890,19 @@ impl AppState {
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
         if currently_headless == req.headless && currently_live && !force_cycle {
-            return Ok(nexus_contracts::SwitchModeResponse {
-                session_id: session.clone(),
-                agent_id: nexus_contracts::AgentId(initial_agent_id),
-                name: display_name,
-                headless: req.headless,
-                transport: target_transport.to_string(),
-                native_session_id: native_key,
-                attach_command,
-                switched: false,
-            });
+            return Ok((
+                nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: native_key,
+                    attach_command,
+                    switched: false,
+                },
+                false,
+            ));
         }
 
         if same_mode_stopped {
@@ -776,7 +920,7 @@ impl AppState {
             }
             let revocation_epoch = lease.revocation_epoch();
             drop(lease);
-            let (resumed_sid, _) = self
+            let (resumed_sid, outcome) = self
                 .ensure_via_two_stage_holding_spawn(
                     fresh_row,
                     Some(&native_key),
@@ -789,16 +933,20 @@ impl AppState {
                     "mode switch revive returned a different canonical session",
                 ));
             }
-            return Ok(nexus_contracts::SwitchModeResponse {
-                session_id: session.clone(),
-                agent_id: nexus_contracts::AgentId(initial_agent_id),
-                name: display_name,
-                headless: req.headless,
-                transport: target_transport.to_string(),
-                native_session_id: native_key,
-                attach_command,
-                switched: false,
-            });
+            let did_respawn = matches!(outcome, EnsureOutcome::Respawned { .. });
+            return Ok((
+                nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: native_key,
+                    attach_command,
+                    switched: false,
+                },
+                did_respawn,
+            ));
         }
 
         // Capture live ACP execution/approval mode BEFORE entering the zero-await teardown
@@ -1193,12 +1341,13 @@ impl AppState {
         .await;
 
         match revive_result {
-            Ok((resumed_sid, _)) => {
+            Ok((resumed_sid, outcome)) => {
                 if &resumed_sid != session {
                     return Err(conflict(
                         "mode switch revive returned a different canonical session",
                     ));
                 }
+                let did_respawn = matches!(outcome, EnsureOutcome::Respawned { .. });
                 if currently_headless != req.headless {
                     self.append_agent_lifecycle_best_effort(
                         &display_name,
@@ -1227,16 +1376,19 @@ impl AppState {
                         "failed to persist preferred mode for identity"
                     );
                 }
-                Ok(nexus_contracts::SwitchModeResponse {
-                    session_id: session.clone(),
-                    agent_id: nexus_contracts::AgentId(initial_agent_id),
-                    name: display_name,
-                    headless: req.headless,
-                    transport: target_transport.to_string(),
-                    native_session_id: native_key,
-                    attach_command,
-                    switched: true,
-                })
+                Ok((
+                    nexus_contracts::SwitchModeResponse {
+                        session_id: session.clone(),
+                        agent_id: nexus_contracts::AgentId(initial_agent_id),
+                        name: display_name,
+                        headless: req.headless,
+                        transport: target_transport.to_string(),
+                        native_session_id: native_key,
+                        attach_command,
+                        switched: true,
+                    },
+                    did_respawn,
+                ))
             }
             Err(error) => {
                 // Roll back the durable transport/mode tuple when no target transport bound so
@@ -1420,7 +1572,7 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<SessionId, ContractError> {
-        self.explicit_resume_row_with_authority_tracked(row, requested_key, authority, None)
+        self.explicit_resume_row_with_authority_tracked(row, requested_key, authority, None, None)
             .await
     }
 
@@ -1430,12 +1582,14 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
         signing_handled: Option<&std::sync::atomic::AtomicBool>,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SessionId, ContractError> {
         self.ensure_alive_row_with_native_request_for_authority_tracked(
             row,
             requested_key,
             authority,
             signing_handled,
+            respawned,
         )
         .await
     }
@@ -1730,6 +1884,7 @@ impl AppState {
             requested_key,
             authority,
             None,
+            None,
         )
         .await
     }
@@ -1740,6 +1895,7 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
         signing_handled: Option<&std::sync::atomic::AtomicBool>,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SessionId, ContractError> {
         let route = revive_route(row.transport.as_deref());
         if let Some(requested) = requested_key {
@@ -1750,22 +1906,35 @@ impl AppState {
         }
         match route {
             ReviveRoute::Acp => {
-                self.ensure_live_row_with_key_and_authority(row, requested_key, authority)
-                    .await
-            }
-            ReviveRoute::Pty => {
-                self.ensure_harness_live_row_with_authority_tracked(row, authority, signing_handled)
-                    .await
-            }
-            ReviveRoute::CodexAppServer => {
-                self.ensure_codex_appserver_live_row_with_thread_and_authority(row, None, authority)
-                    .await
-            }
-            ReviveRoute::OpenCodePlugin => {
-                self.ensure_opencode_plugin_live_row_with_key_and_authority(
+                self.ensure_live_row_with_key_and_authority_tracked(
                     row,
                     requested_key,
                     authority,
+                    respawned,
+                )
+                .await
+            }
+            ReviveRoute::Pty => {
+                self.ensure_harness_live_row_with_authority_tracked(
+                    row,
+                    authority,
+                    signing_handled,
+                    respawned,
+                )
+                .await
+            }
+            ReviveRoute::CodexAppServer => {
+                self.ensure_codex_appserver_live_row_with_thread_and_authority_tracked(
+                    row, None, authority, respawned,
+                )
+                .await
+            }
+            ReviveRoute::OpenCodePlugin => {
+                self.ensure_opencode_plugin_live_row_with_key_and_authority_tracked(
+                    row,
+                    requested_key,
+                    authority,
+                    respawned,
                 )
                 .await
             }
@@ -1815,9 +1984,25 @@ impl AppState {
 
     pub(crate) async fn ensure_codex_appserver_live_row_with_thread_and_authority(
         &self,
+        row: SessionRow,
+        requested_thread_id: Option<&str>,
+        authority: EnsureAuthority,
+    ) -> Result<SessionId, ContractError> {
+        self.ensure_codex_appserver_live_row_with_thread_and_authority_tracked(
+            row,
+            requested_thread_id,
+            authority,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_codex_appserver_live_row_with_thread_and_authority_tracked(
+        &self,
         mut row: SessionRow,
         requested_thread_id: Option<&str>,
         authority: EnsureAuthority,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SessionId, ContractError> {
         if row.name.is_none() {
             return Err(
@@ -1843,6 +2028,11 @@ impl AppState {
         let (sid, outcome) = self
             .ensure_via_two_stage(row, requested_thread_id, authority)
             .await?;
+        if matches!(outcome, EnsureOutcome::Respawned { .. }) {
+            if let Some(flag) = respawned {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
             let missing_runtime = AgentRuntimes::new(&self.store)
@@ -1911,6 +2101,22 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<SessionId, ContractError> {
+        self.ensure_opencode_plugin_live_row_with_key_and_authority_tracked(
+            row,
+            requested_key,
+            authority,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn ensure_opencode_plugin_live_row_with_key_and_authority_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SessionId, ContractError> {
         if row.name.is_none() {
             return Err(
                 NexusError::Invalid("cannot revive unnamed OpenCode runtime".into())
@@ -1929,6 +2135,11 @@ impl AppState {
         let (sid, outcome) = self
             .ensure_via_two_stage(row, requested_key, authority)
             .await?;
+        if matches!(outcome, EnsureOutcome::Respawned { .. }) {
+            if let Some(flag) = respawned {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
             let missing_runtime = AgentRuntimes::new(&self.store)
@@ -1972,7 +2183,7 @@ impl AppState {
         row: SessionRow,
         authority: EnsureAuthority,
     ) -> Result<SessionId, ContractError> {
-        self.ensure_harness_live_row_with_authority_tracked(row, authority, None)
+        self.ensure_harness_live_row_with_authority_tracked(row, authority, None, None)
             .await
     }
 
@@ -1981,6 +2192,7 @@ impl AppState {
         row: SessionRow,
         authority: EnsureAuthority,
         signing_handled: Option<&std::sync::atomic::AtomicBool>,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<SessionId, ContractError> {
         if row.name.is_none() {
             return Err(
@@ -1999,7 +2211,9 @@ impl AppState {
             || row.transport.as_deref() == Some("codex-appserver")
         {
             return self
-                .ensure_codex_appserver_live_row_with_thread_and_authority(row, None, authority)
+                .ensure_codex_appserver_live_row_with_thread_and_authority_tracked(
+                    row, None, authority, respawned,
+                )
                 .await;
         }
         if self.pty.is_none() {
@@ -2012,6 +2226,11 @@ impl AppState {
         let (sid, outcome) = self
             .ensure_via_two_stage_tracked(row, None, authority, signing_handled)
             .await?;
+        if matches!(outcome, EnsureOutcome::Respawned { .. }) {
+            if let Some(flag) = respawned {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
             self.verify_already_live_prompt_readiness(&sid)?;
             if self.agent.is_harness_alive(&sid) == Some(true) {

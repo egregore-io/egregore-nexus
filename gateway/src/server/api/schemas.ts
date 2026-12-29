@@ -369,6 +369,12 @@ export const agentLifecycleStatusQuerySchema = z.object({
   sessionId: lifecycleExactIdSchema,
 }).strict();
 
+/** PUT /agents/:id/launch-config → applyLaunchConfig (updates or clears role launch artifacts). */
+export const applyLaunchConfigSchema = z.object({
+  sessionId: lifecycleExactIdSchema,
+  launchConfig: launchConfigSchema.nullable().optional(),
+}).strict();
+
 /** POST /agents/:id/tier → admin.grantTier (name comes from the path param). */
 export const grantTierSchema = z.object({
   tier: tierSchema,

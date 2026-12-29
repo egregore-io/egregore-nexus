@@ -218,9 +218,9 @@ function isAgentLaunchPostPath(path: string, method: string): boolean {
   return method.toUpperCase() === "POST" && path.replace(/\/+$/, "") === "/api/v1/agents";
 }
 
-/** Operator lifecycle submit/status; identity is checked before the body or target is read. */
+/** Operator lifecycle submit/status and role launch-config update; identity is checked before the body or target is read. */
 function isAgentLifecyclePath(path: string): boolean {
-  return /^\/api\/v1\/agents\/[^/]+\/(?:lifecycle(?:\/[^/]+)?|recovery)$/.test(path.replace(/\/+$/, ""));
+  return /^\/api\/v1\/agents\/[^/]+\/(?:lifecycle(?:\/[^/]+)?|recovery|launch-config)$/.test(path.replace(/\/+$/, ""));
 }
 
 function isAcpRequestRespondPath(path: string, method: string): boolean {
@@ -921,7 +921,10 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
 
-    if (isAgentLifecyclePath(apiReq.path) && apiReq.method.toUpperCase() === "POST") {
+    if (
+      isAgentLifecyclePath(apiReq.path) &&
+      (apiReq.method.toUpperCase() === "POST" || apiReq.method.toUpperCase() === "PUT")
+    ) {
       const bounded = await readBoundedUtf8Body(request, MAX_AGENT_LIFECYCLE_BODY_BYTES);
       if (bounded.tooLarge) {
         return json({ error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 MiB" } }, 413);

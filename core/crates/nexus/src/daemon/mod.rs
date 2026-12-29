@@ -84,6 +84,7 @@ pub mod external_holder;
 pub mod preferred_mode;
 pub mod quota_exhausted;
 pub mod retention_policy;
+pub mod role_delivery;
 pub mod routed_acp_sessions;
 pub mod routing;
 pub mod routing_turn_exec;

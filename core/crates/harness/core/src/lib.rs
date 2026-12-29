@@ -561,6 +561,92 @@ pub trait Harness: Send + Sync {
     fn synchronous_hook_translator(&self) -> Option<Arc<dyn SynchronousHookTranslator>> {
         None
     }
+
+    /// Synchronize (or prune when `instructions` is `None` and `skills` is empty) this harness's
+    /// session-scoped on-disk role artifacts. Returns `true` when the change takes effect live on
+    /// an already-running session without a restart.
+    fn sync_role_launch_artifacts(
+        &self,
+        _nexus_home: &std::path::Path,
+        _session: &nexus_contracts::SessionId,
+        _mode: &str,
+        _instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+        _skills: &[nexus_contracts::LaunchSkillSpec],
+    ) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
+    /// Honest capability report describing how this harness delivers or enforces role instructions,
+    /// skills, MCP tools, and built-in tools for `mode` (`headed` or `headless`).
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        let normalized_mode = normalize_role_mode(mode);
+        let (mcp_tools, mcp_note) = mcp_hub_role_capability(hub_enforced);
+        let token = self.agent_token();
+        let note = format!(
+            "Harness '{token}' has no native role-delivery adapter; role instructions and tools cannot be enforced automatically."
+        );
+        let mut limitations = Vec::new();
+        if let Some(m) = mcp_note {
+            limitations.push(m);
+        }
+        limitations.push(note.clone());
+        let unsupported = nexus_contracts::RoleSurfaceCapability {
+            support: nexus_contracts::RoleDeliverySupport::Unsupported,
+            mechanism: "none".to_string(),
+            survives_compaction: false,
+            note: Some(note),
+        };
+        nexus_contracts::RoleDeliveryCapabilityReport {
+            harness: token.to_string(),
+            mode: normalized_mode.to_string(),
+            instructions: unsupported.clone(),
+            skills: unsupported.clone(),
+            mcp_tools,
+            builtin_tools: unsupported,
+            live_update_applied,
+            restart_required: true,
+            limitations,
+        }
+    }
+}
+
+/// Normalize a runtime mode string for role delivery reporting (`"headed"` or `"headless"`).
+pub fn normalize_role_mode(mode: &str) -> &'static str {
+    if mode.trim().eq_ignore_ascii_case("headed") {
+        "headed"
+    } else {
+        "headless"
+    }
+}
+
+/// Shared MCP Hub tool-enforcement capability summary reused by every harness adapter.
+pub fn mcp_hub_role_capability(
+    hub_enforced: Option<bool>,
+) -> (nexus_contracts::RoleSurfaceCapability, Option<String>) {
+    let note = match hub_enforced {
+        Some(false) => Some(
+            "MCP Hub deny-all enforcement is off (log-only mode); role tool limits are advisory until enforcement is enabled."
+                .to_string(),
+        ),
+        None => Some("MCP Hub grant enforcement state is not verified locally.".to_string()),
+        Some(true) => None,
+    };
+    let cap = nexus_contracts::RoleSurfaceCapability {
+        support: if hub_enforced == Some(false) {
+            nexus_contracts::RoleDeliverySupport::Workaround
+        } else {
+            nexus_contracts::RoleDeliverySupport::Native
+        },
+        mechanism: "Nexus MCP Hub per-agent grants".to_string(),
+        survives_compaction: true,
+        note: note.clone(),
+    };
+    (cap, note)
 }
 
 /// Minimal generic harness for runtimes that need only the default contract.

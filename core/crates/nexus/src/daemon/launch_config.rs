@@ -12,8 +12,9 @@ use nexus_contracts::{
 use serde_json::json;
 
 pub use nexus_common::launch_config::{
-    launch_config_snapshot_path, load_launch_config_snapshot, remove_launch_config_snapshot,
-    save_launch_config_snapshot,
+    clear_spawn_launch_config_read, launch_config_snapshot_path, load_launch_config_snapshot,
+    load_launch_config_snapshot_for_spawn, remove_launch_config_snapshot,
+    save_launch_config_snapshot, take_spawn_launch_config_read,
 };
 
 const MAX_PREEXISTING_MCP_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
@@ -29,6 +30,9 @@ pub struct LaunchConfigSnapshotGuard {
     nexus_home: PathBuf,
     session: SessionId,
     previous: Option<LaunchConfig>,
+    written: Option<LaunchConfig>,
+    expected_gen: Option<u64>,
+    pinned_initial_baseline: bool,
     armed: bool,
 }
 
@@ -43,21 +47,97 @@ impl LaunchConfigSnapshotGuard {
             nexus_home: nexus_home.to_path_buf(),
             session: session.clone(),
             previous,
+            written: None,
+            expected_gen: None,
+            pinned_initial_baseline: false,
             armed: true,
         }
     }
 
-    /// Disarm rollback once the launch or resume has committed.
-    pub fn commit(&mut self) {
-        self.armed = false;
+    pub(crate) fn new_armed_fenced(
+        nexus_home: &Path,
+        session: &SessionId,
+        previous: Option<LaunchConfig>,
+        written: LaunchConfig,
+        expected_gen: u64,
+        pinned_initial_baseline: bool,
+    ) -> Self {
+        Self {
+            nexus_home: nexus_home.to_path_buf(),
+            session: session.clone(),
+            previous,
+            written: Some(written),
+            expected_gen: Some(expected_gen),
+            pinned_initial_baseline,
+            armed: true,
+        }
     }
 
-    /// Explicitly restore the previous snapshot (or delete the newly created snapshot).
+    /// Disarm rollback once the launch, resume, or restart has committed and advance the session's
+    /// live applied baseline only when a new runtime process actually spawned, binding the
+    /// baseline to the exact snapshot consumed by spawn (if recorded) rather than an earlier
+    /// staged write or a later post-read update.
+    pub fn commit_with_respawn(&mut self, respawned: bool) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        if !respawned {
+            clear_spawn_launch_config_read(&self.nexus_home, &self.session);
+            return;
+        }
+        let state = crate::daemon::role_delivery::session_launch_config_state(
+            &self.nexus_home,
+            &self.session,
+        );
+        let _lock = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let consumed = take_spawn_launch_config_read(&self.nexus_home, &self.session);
+        let applied = match consumed {
+            Some(ref snap) => snap.as_ref(),
+            None => self.written.as_ref(),
+        };
+        if consumed.is_some() || self.written.is_some() {
+            let _ = crate::daemon::role_delivery::save_applied_baseline_locked(
+                &self.nexus_home,
+                &self.session,
+                applied,
+            );
+        }
+    }
+
+    /// Disarm rollback once a fresh launch or confirmed respawn has committed and record the
+    /// booted launch config as the session's live applied baseline.
+    pub fn commit(&mut self) {
+        self.commit_with_respawn(true);
+    }
+
+    /// Explicitly restore the previous snapshot (or delete the newly created snapshot), fenced by
+    /// the per-session generation so a failed restart never overwrites a newer concurrent update.
     pub fn rollback(&mut self) {
         if !self.armed {
             return;
         }
         self.armed = false;
+        let state = crate::daemon::role_delivery::session_launch_config_state(
+            &self.nexus_home,
+            &self.session,
+        );
+        let _lock = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+        clear_spawn_launch_config_read(&self.nexus_home, &self.session);
+        if let Some(expected) = self.expected_gen {
+            let current_gen = state
+                .generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if current_gen != expected {
+                tracing::info!(
+                    session = %self.session.0,
+                    expected_gen = expected,
+                    current_gen = current_gen,
+                    "skipping stale launch-config rollback because a newer update already committed"
+                );
+                return;
+            }
+        }
         match &self.previous {
             Some(prev) => {
                 let _ = save_launch_config_snapshot(&self.nexus_home, &self.session, prev);
@@ -66,6 +146,15 @@ impl LaunchConfigSnapshotGuard {
                 let _ = remove_launch_config_snapshot(&self.nexus_home, &self.session);
             }
         }
+        if self.pinned_initial_baseline {
+            let _ = crate::daemon::role_delivery::remove_applied_baseline_locked(
+                &self.nexus_home,
+                &self.session,
+            );
+        }
+        state
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -662,12 +751,72 @@ pub fn scan_persisted_launch_configs(
     out
 }
 
+/// Atomically persist a session's [`LaunchConfig`] snapshot under the shared per-session lock
+/// and return an armed, generation-fenced [`LaunchConfigSnapshotGuard`].
+pub fn persist_launch_config_with_guard(
+    nexus_home: &Path,
+    session: &SessionId,
+    config: &LaunchConfig,
+) -> Result<LaunchConfigSnapshotGuard, ContractError> {
+    let state = crate::daemon::role_delivery::session_launch_config_state(nexus_home, session);
+    let _lock = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+    clear_spawn_launch_config_read(nexus_home, session);
+    let previous = load_launch_config_snapshot(nexus_home, session).map_err(|e| ContractError {
+        code: nexus_contracts::codes::INTERNAL_ERROR,
+        message: format!("read existing launch config snapshot: {e}"),
+    })?;
+    let pinned_initial_baseline =
+        if crate::daemon::role_delivery::load_applied_baseline_locked(nexus_home, session)
+            .map_err(|e| ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: format!("read applied session launch config baseline: {e}"),
+            })?
+            .is_none()
+        {
+            crate::daemon::role_delivery::save_applied_baseline_locked(
+                nexus_home,
+                session,
+                previous.as_ref(),
+            )
+            .map_err(|e| ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: format!("persist applied session launch config baseline: {e}"),
+            })?;
+            true
+        } else {
+            false
+        };
+    if let Err(e) = save_launch_config_snapshot(nexus_home, session, config) {
+        if pinned_initial_baseline {
+            let _ = crate::daemon::role_delivery::remove_applied_baseline_locked(
+                nexus_home, session,
+            );
+        }
+        return Err(ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("persist launch config snapshot: {e}"),
+        });
+    }
+    let expected_gen = state
+        .generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    Ok(LaunchConfigSnapshotGuard::new_armed_fenced(
+        nexus_home,
+        session,
+        previous,
+        config.clone(),
+        expected_gen,
+        pinned_initial_baseline,
+    ))
+}
+
 /// Validate, atomically persist (`0600`), and sync MCP Hub grants for a resolved per-agent
 /// [`LaunchConfig`] strictly before spawning or resuming a harness runtime.
 ///
 /// Returns an armed [`LaunchConfigSnapshotGuard`]; if grant sync fails, the snapshot is rolled
 /// back immediately before returning `Err`. Callers must call `guard.commit()` once spawn/resume
-/// succeeds so spawn failures also roll back cleanly.
+/// succeeds so spawn failures also roll back cleanly without clobbering concurrent updates.
 pub async fn apply_launch_config_before_spawn(
     nexus_home: &Path,
     session: &SessionId,
@@ -680,17 +829,7 @@ pub async fn apply_launch_config_before_spawn(
             code: nexus_contracts::codes::INVALID_PARAMS,
             message: msg,
         })?;
-    let previous = load_launch_config_snapshot(nexus_home, session).ok().flatten();
-    save_launch_config_snapshot(nexus_home, session, config).map_err(|e| ContractError {
-        code: nexus_contracts::codes::INTERNAL_ERROR,
-        message: format!("persist launch config snapshot: {e}"),
-    })?;
-    let mut guard = LaunchConfigSnapshotGuard {
-        nexus_home: nexus_home.to_path_buf(),
-        session: session.clone(),
-        previous,
-        armed: true,
-    };
+    let mut guard = persist_launch_config_with_guard(nexus_home, session, config)?;
     if let Err(err) = sync_launch_config_hub_grants(nexus_home, agent_id, config).await {
         guard.rollback();
         return Err(err);

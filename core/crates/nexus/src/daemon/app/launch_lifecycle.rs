@@ -788,6 +788,17 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<SessionId, nexus_contracts::ContractError> {
+        self.ensure_live_row_with_key_and_authority_tracked(row, requested_key, authority, None)
+            .await
+    }
+
+    pub(crate) async fn ensure_live_row_with_key_and_authority_tracked(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        respawned: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<SessionId, nexus_contracts::ContractError> {
         let session = row.session_id.clone();
         if row.name.is_none() {
             return Err(
@@ -867,6 +878,11 @@ impl AppState {
                 return Err(err);
             }
         };
+        if matches!(outcome, EnsureOutcome::Respawned { .. }) {
+            if let Some(flag) = respawned {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
         if row.is_agent() && matches!(outcome, EnsureOutcome::AlreadyLive) {
             // T-1864: never report AlreadyLive as a successful wake/resume unless we have
             // positive prompt/queue readiness proof. Unknown readiness is reported honestly

@@ -41,6 +41,19 @@ impl HarnessContract for HermesHarness {
         nexus_harness_hermes::hooks::hermes_hook_capabilities(mode)
     }
 
+    fn role_delivery_capabilities(
+        &self,
+        mode: &str,
+        live_update_applied: bool,
+        hub_enforced: Option<bool>,
+    ) -> nexus_contracts::RoleDeliveryCapabilityReport {
+        nexus_harness_hermes::hermes_role_delivery_capabilities(
+            mode,
+            live_update_applied,
+            hub_enforced,
+        )
+    }
+
     fn has_native_thread_binding(&self) -> bool {
         true
     }
