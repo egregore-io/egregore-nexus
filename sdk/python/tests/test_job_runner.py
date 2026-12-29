@@ -237,6 +237,119 @@ class JobRunnerTests(unittest.IsolatedAsyncioTestCase):
         await runner.stop()
         self.assertEqual(runner.statuses()[0]["pendingTasks"], 0)
 
+    async def test_concurrent_ticks_serialize_and_never_double_dispatch(self) -> None:
+        now = 1_000
+        runs = 0
+
+        async def _send(_p):
+            return {"messageId": "m_1"}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+
+        async def _slow(_ctx):
+            nonlocal runs
+            runs += 1
+            await asyncio.sleep(0.03)
+            return {"skip": True}
+
+        runner.register(define_job(id="serial-job", interval_ms=60_000, owner={"kind": "name", "name": "pm"}, run=_slow))
+        await runner.tick()
+        now += 60_000
+        await asyncio.gather(runner.tick(), runner.tick(), runner.tick())
+        self.assertEqual(runs, 1)
+
+    async def test_task_self_reschedule_survives_with_distinct_delivery_key(self) -> None:
+        now = 1_000
+        sent = []
+
+        async def _send(p):
+            sent.append(p)
+            return {"messageId": f"m_{len(sent)}"}
+
+        runner = create_job_runner(client=_FakeClient(_send), state_store=MemoryJobStateStore(), clock=lambda: now)
+        rescheduled = False
+
+        async def _handler(ctx):
+            nonlocal rescheduled
+            if not rescheduled:
+                rescheduled = True
+                await runner.schedule_task("chain", "same-id", due_at_ms=2_000, payload={"step": 2})
+                return {"body": "first run"}
+            return {"body": "second run"}
+
+        runner.register(define_job(id="chain", owner={"kind": "name", "name": "pm"}, run=_handler))
+        await runner.schedule_task("chain", "same-id", due_at_ms=1_000, payload={"step": 1})
+        await runner.tick()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(runner.statuses()[0]["pendingTasks"], 1)
+
+        now = 2_000
+        await runner.tick()
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(runner.statuses()[0]["pendingTasks"], 0)
+        self.assertNotEqual(sent[0]["idempotencyKey"], sent[1]["idempotencyKey"])
+
+    async def test_muted_owner_alert_keeps_failed_terminal_across_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "runner-state.json"
+            now = 1_000
+            attempts = 0
+
+            async def _send(p):
+                nonlocal attempts
+                if p["body"].startswith("Job '"):
+                    return {}  # muted owner alert
+                attempts += 1
+                raise _NexusError("permanent failure")
+
+            runner = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            runner.register(
+                define_job(
+                    id="muted-alert-job",
+                    interval_ms=60_000,
+                    owner={"kind": "name", "name": "owner"},
+                    backoff_ms=(10_000, 10_000, 10_000),
+                    run=lambda _c: asyncio.sleep(0, result={"target": {"kind": "name", "name": "pm"}, "body": "hi"}),
+                )
+            )
+            await runner.tick()
+            for _ in range(3):
+                now += 60_000
+                await runner.tick()
+
+            self.assertEqual(attempts, 3)
+            st = runner.statuses()[0]
+            self.assertEqual(st["state"], "failed")
+            self.assertEqual(st["lastError"], "permanent failure")
+            self.assertGreaterEqual(st["suppressedCount"], 1)
+            self.assertTrue(st["ownerNotified"])
+
+            # Restarting must NOT restart the exhausted job or hide 'failed'.
+            restarted = create_job_runner(
+                client=_FakeClient(_send),
+                state_store=FileJobStateStore(state_path),
+                clock=lambda: now,
+            )
+            restarted.register(
+                define_job(
+                    id="muted-alert-job",
+                    interval_ms=60_000,
+                    owner={"kind": "name", "name": "owner"},
+                    backoff_ms=(10_000, 10_000, 10_000),
+                    run=lambda _c: asyncio.sleep(0, result={"target": {"kind": "name", "name": "pm"}, "body": "hi"}),
+                )
+            )
+            await restarted.load()
+            now += 600_000
+            await restarted.tick()
+            self.assertEqual(attempts, 3)
+            self.assertEqual(restarted.statuses()[0]["state"], "failed")
+            self.assertEqual(restarted.statuses()[0]["lastError"], "permanent failure")
+
 
 if __name__ == "__main__":
     unittest.main()

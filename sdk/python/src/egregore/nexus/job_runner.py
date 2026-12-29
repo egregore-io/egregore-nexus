@@ -14,6 +14,7 @@ import json
 import os
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -243,7 +244,13 @@ class JobRunner:
         self._stop_requested = False
         self._loop_task: asyncio.Task[None] | None = None
         self._active_tick: asyncio.Task[None] | None = None
+        self._tick_lock: asyncio.Lock | None = None
         self._wake_event: asyncio.Event | None = None
+
+    def _get_tick_lock(self) -> asyncio.Lock:
+        if self._tick_lock is None:
+            self._tick_lock = asyncio.Lock()
+        return self._tick_lock
 
     def register(self, job: JobSpec) -> None:
         if not isinstance(job, JobSpec):
@@ -274,6 +281,7 @@ class JobRunner:
                 "lastError": None,
                 "lastOutcome": None,
                 "ownerNotified": False,
+                "ownerAlertSuppressed": False,
                 "activeKey": None,
                 "activeSlot": None,
                 "pendingBody": None,
@@ -323,8 +331,10 @@ class JobRunner:
             idempotency_key=idem_key,
         )
         if _is_muted_ack(resp):
+            # Record suppression without overwriting terminal 'failed' state or restarting retries.
             state["suppressedCount"] = int(state.get("suppressedCount") or 0) + 1
-            state["lastOutcome"] = "suppressed"
+            state["ownerAlertSuppressed"] = True
+            state["ownerNotified"] = True
             return
         state["ownerNotified"] = True
 
@@ -349,6 +359,7 @@ class JobRunner:
         entry: dict[str, Any] = {
             "jobId": job_id,
             "taskId": clean_task,
+            "instanceId": uuid.uuid4().hex,
             "dueAtMs": int(due_at_ms),
             "payload": payload if isinstance(payload, dict) else {},
             "owner": _normalize_target(owner),
@@ -356,6 +367,7 @@ class JobRunner:
             "consecutiveFailures": 0,
             "lastError": None,
             "ownerNotified": False,
+            "ownerAlertSuppressed": False,
             "activeKey": None,
             "suppressedCount": 0,
         }
@@ -385,24 +397,28 @@ class JobRunner:
         self._wake()
 
     async def tick(self) -> None:
-        """Execute all currently due interval jobs (single catch-up) and one-shot tasks."""
-        await self._ensure_loaded()
-        now_ms = int(self._clock())
+        """Execute all currently due interval jobs (single catch-up) and one-shot tasks.
 
-        for job in list(self._jobs.values()):
-            if job.interval_ms is not None:
-                await self._run_interval_job(job, now_ms)
+        Serialized with a lock so overlapping ticks never dispatch a due handler twice.
+        """
+        async with self._get_tick_lock():
+            await self._ensure_loaded()
+            now_ms = int(self._clock())
 
-        tasks = self._state.setdefault("tasks", {})
-        for key in list(tasks.keys()):
-            task = tasks.get(key)
-            if not isinstance(task, dict) or task.get("status") != "pending":
-                continue
-            job = self._jobs.get(str(task.get("jobId") or ""))
-            if job is None:
-                continue
-            if int(task.get("dueAtMs") or 0) <= now_ms:
-                await self._run_task(job, key, task, now_ms)
+            for job in list(self._jobs.values()):
+                if job.interval_ms is not None:
+                    await self._run_interval_job(job, now_ms)
+
+            tasks = self._state.setdefault("tasks", {})
+            for key in list(tasks.keys()):
+                task = tasks.get(key)
+                if not isinstance(task, dict) or task.get("status") != "pending":
+                    continue
+                job = self._jobs.get(str(task.get("jobId") or ""))
+                if job is None:
+                    continue
+                if int(task.get("dueAtMs") or 0) <= now_ms:
+                    await self._run_task(job, key, task, now_ms)
 
     async def _run_interval_job(self, job: JobSpec, now_ms: int) -> None:
         assert job.interval_ms is not None
@@ -489,9 +505,13 @@ class JobRunner:
         await self._store.save(self._state)
 
     async def _run_task(self, job: JobSpec, key: str, task: dict[str, Any], now_ms: int) -> None:
+        instance_id = task.get("instanceId")
+        if not isinstance(instance_id, str) or not instance_id:
+            instance_id = uuid.uuid4().hex
+            task["instanceId"] = instance_id
         slot_key = task.get("activeKey")
         if not isinstance(slot_key, str) or not slot_key:
-            slot_key = make_job_idempotency_key(job.id, f"task:{task['taskId']}")
+            slot_key = make_job_idempotency_key(job.id, f"task:{task['taskId']}:{instance_id}")
             task["activeKey"] = slot_key
             await self._store.save(self._state)
 
@@ -504,34 +524,41 @@ class JobRunner:
                     raise ValueError(f"Task '{key}' returned a body with no target or owner")
                 await ctx.send(target, result["body"])
         except Exception as exc:  # noqa: BLE001
+            current = self._state.setdefault("tasks", {}).get(key)
+            if not isinstance(current, dict) or current.get("instanceId") != instance_id:
+                return
             err_text = verbatim_error_text(exc)
-            failures = int(task.get("consecutiveFailures") or 0) + 1
-            task["consecutiveFailures"] = failures
-            task["lastError"] = err_text
+            failures = int(current.get("consecutiveFailures") or 0) + 1
+            current["consecutiveFailures"] = failures
+            current["lastError"] = err_text
             if failures >= job.max_failures:
-                task["status"] = "failed"
-                owner = task.get("owner") or job.owner
-                if owner is not None and not task.get("ownerNotified"):
+                current["status"] = "failed"
+                owner = current.get("owner") or job.owner
+                if owner is not None and not current.get("ownerNotified"):
                     try:
                         resp = await self._deliver(
                             owner,
-                            f"Job '{job.id}' task '{task['taskId']}' failed {job.max_failures} times. Reason: {err_text}",
+                            f"Job '{job.id}' task '{current['taskId']}' failed {job.max_failures} times. Reason: {err_text}",
                             source=job.source or job.id,
-                            idempotency_key=make_job_idempotency_key(job.id, f"task-alert:{task['taskId']}"),
+                            idempotency_key=make_job_idempotency_key(job.id, f"task-alert:{current['taskId']}:{instance_id}"),
                         )
-                        if not _is_muted_ack(resp):
-                            task["ownerNotified"] = True
+                        if _is_muted_ack(resp):
+                            current["suppressedCount"] = int(current.get("suppressedCount") or 0) + 1
+                            current["ownerAlertSuppressed"] = True
+                        current["ownerNotified"] = True
                     except Exception:  # noqa: BLE001
                         pass
             else:
                 backoff = job.backoff_ms[min(failures - 1, len(job.backoff_ms) - 1)]
-                task["dueAtMs"] = now_ms + backoff
+                current["dueAtMs"] = now_ms + backoff
             await self._store.save(self._state)
             return
 
-        # Completed one-shot tasks are removed durably.
-        self._state["tasks"].pop(key, None)
-        await self._store.save(self._state)
+        # Remove only this exact task instance; preserve replacements scheduled under the same ID.
+        current = self._state.setdefault("tasks", {}).get(key)
+        if isinstance(current, dict) and current.get("instanceId") == instance_id:
+            self._state["tasks"].pop(key, None)
+            await self._store.save(self._state)
 
     def statuses(self) -> list[dict[str, Any]]:
         """Return UI-ready status rows for all registered jobs, surfacing exhausted tasks."""
