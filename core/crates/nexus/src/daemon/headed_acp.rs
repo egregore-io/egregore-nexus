@@ -703,7 +703,12 @@ impl Scope {
             _ => None,
         };
         if let Some(update) = update {
-            self.update(update);
+            // Internal dispatch attachments only read reception/result/turn-end control frames;
+            // omitting display `session/update` frames prevents bursts > MAX_FRAMES from tripping
+            // `AcpPortError::StreamGap` during prompt delivery.
+            if !self.allow_internal_dispatch_kind {
+                self.update(update);
+            }
         }
         let mut state = self.state.lock().unwrap();
         state.last_projected_event_id = state.last_projected_event_id.max(stream_event_id);
