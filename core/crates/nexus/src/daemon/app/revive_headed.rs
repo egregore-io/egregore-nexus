@@ -851,7 +851,12 @@ impl AppState {
                     if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
                         return Err(pty_err("conditional recovery found a live native owner"));
                     }
-                    if authority.is_explicit_operator() {
+                    let watch_active = self.startup_revive.has_active_post_publish_watch(&sid.0);
+                    let stopped = self
+                        .is_stopped_checked(&sid.0, row.agent_id.as_deref().unwrap_or_default())
+                        .await
+                        .map_err(|e| e.to_contract_error())?;
+                    if authority.is_explicit_operator() && (!watch_active || stopped) {
                         self.clear_operator_stop_under_lease(
                             &lease,
                             &sid.0,
@@ -859,12 +864,14 @@ impl AppState {
                         )
                         .await?;
                     }
-                    self.enroll_supervision_locked(
-                        &row,
-                        authority.is_explicit_operator(),
-                    )
-                    .await
-                    .map_err(|e| e.to_contract_error())?;
+                    if !watch_active || stopped {
+                        self.enroll_supervision_locked(
+                            &row,
+                            authority.is_explicit_operator(),
+                        )
+                        .await
+                        .map_err(|e| e.to_contract_error())?;
+                    }
                     return Ok((sid, EnsureOutcome::AlreadyLive));
                 }
                 Ok(plan) => {
