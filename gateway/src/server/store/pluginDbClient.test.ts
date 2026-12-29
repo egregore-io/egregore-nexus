@@ -109,11 +109,11 @@ describe("Gateway v2 manifest & durable table catalog", () => {
     expect(manifest.storage.prefix).toBe(GATEWAY_TABLE_PREFIX);
     expect(manifest.storage.volatile).toBe(false);
 
-    // Exact 57 durable tables (after retiring gateway_logs).
+    // Exact 58 durable tables (including gateway_peer_removed_links).
     const manifestTables = Object.keys(manifest.storage.tables);
-    expect(manifestTables).toHaveLength(57);
-    expect(GATEWAY_DURABLE_TABLES).toHaveLength(57);
-    expect(LEGACY_TO_GATEWAY_TABLE.size).toBe(57);
+    expect(manifestTables).toHaveLength(58);
+    expect(GATEWAY_DURABLE_TABLES).toHaveLength(58);
+    expect(LEGACY_TO_GATEWAY_TABLE.size).toBe(58);
 
     for (const spec of GATEWAY_DURABLE_TABLES) {
       expect(spec.table.startsWith("gateway_")).toBe(true);

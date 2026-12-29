@@ -202,16 +202,16 @@ describe("(extended): remaining 29/43 durable tables & portable repos", () => {
     const coreSet = new Set<string>(CORE_DURABLE_TABLES);
     const extSet = new Set<string>(GATEWAY_EXTENDED_DURABLE_TABLE_NAMES);
     expect(coreSet.size).toBe(14);
-    expect(extSet.size).toBe(43);
+    expect(extSet.size).toBe(44);
 
-    // Zero overlap between durableSchema.ts (14) and durableExtendedSchema.ts (43).
+    // Zero overlap between durableSchema.ts (14) and durableExtendedSchema.ts (44).
     for (const t of extSet) {
       expect(coreSet.has(t)).toBe(false);
     }
 
-    // Exact union equals all 57 tables in manifest & GATEWAY_DURABLE_TABLES.
+    // Exact union equals all 58 tables in manifest & GATEWAY_DURABLE_TABLES.
     const union = new Set<string>([...coreSet, ...extSet]);
-    expect(union.size).toBe(57);
+    expect(union.size).toBe(58);
     expect(new Set(Object.keys(manifest.storage.tables))).toEqual(union);
     expect(new Set(GATEWAY_DURABLE_TABLES.map((t) => t.table))).toEqual(union);
 
@@ -262,7 +262,7 @@ describe("(extended): remaining 29/43 durable tables & portable repos", () => {
     expect(new Set(physicalTables.map((r) => r.name))).toEqual(
       new Set<string>(Object.keys(manifest.storage.tables)),
     );
-    expect(physicalTables).toHaveLength(57);
+    expect(physicalTables).toHaveLength(58);
 
     for (const [table, decl] of Object.entries(manifest.storage.tables)) {
       if (decl.retention === "14d") {

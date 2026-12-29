@@ -466,6 +466,11 @@ async function exerciseRemotePackedLanes(
       cwd: installed.foreignCwd,
       env,
     });
+    let childStderr = "";
+    const MAX_CHILD_STDERR_CHARS = 16_384;
+    child.stderr?.on("data", (chunk: Buffer) => {
+      childStderr = (childStderr + String(chunk)).slice(-MAX_CHILD_STDERR_CHARS);
+    });
     try {
       // Health is the unauthenticated startup/readiness contract even when the
       // installed Gateway runs in remote-human auth mode.
@@ -609,6 +614,7 @@ async function exerciseRemotePackedLanes(
         frame.type === "developer.event" &&
         (frame.event as { messageId?: unknown } | undefined)?.messageId === "m_replay_packed"
       ),
+      `subscribe replay (${childStderr.slice(-400)})`,
     );
     expect(subscribeFrames).toContainEqual(expect.objectContaining({
       t: "subscribe.ack",
@@ -632,6 +638,7 @@ async function exerciseRemotePackedLanes(
         frame.type === "developer.event" &&
         (frame.event as { messageId?: unknown } | undefined)?.messageId === "m_live_packed"
       ),
+      "live thread developer.event",
     );
     const postResponse = await fetch(`${httpBase}/api/v1/messages`, {
       method: "POST",
@@ -694,6 +701,7 @@ async function exerciseRemotePackedLanes(
         (frame.event as { data?: { text?: unknown } } | undefined)?.data?.text ===
           "distinctive-packed-session-relay"
       ),
+      "session agent.update relay",
     );
     await push.waitForFrame((frame) =>
       frame.t === "subscribe" && frame.lane === "agent" && frame.sessionId === "s_packed"
@@ -966,10 +974,22 @@ async function collectFrames(
   socket: WebSocket,
   send: () => void,
   done: (frames: Array<Record<string, unknown>>) => boolean,
+  label = "packed WS frame wait",
 ): Promise<Array<Record<string, unknown>>> {
   return new Promise((resolveFrames, reject) => {
     const frames: Array<Record<string, unknown>> = [];
-    const timer = setTimeout(() => reject(new Error("packed WS frame wait timed out")), 10_000);
+    const timer = setTimeout(
+      () => {
+        const summary = frames.map((frame) => ({
+          ...(frame.t !== undefined ? { t: frame.t } : {}),
+          ...(frame.type !== undefined ? { type: frame.type } : {}),
+          ...(frame.status !== undefined ? { status: frame.status } : {}),
+          ...(frame.clientMessageId !== undefined ? { clientMessageId: frame.clientMessageId } : {}),
+        }));
+        reject(new Error(`${label} timed out (readyState=${socket.readyState}, frames=${JSON.stringify(summary)})`));
+      },
+      10_000,
+    );
     const finish = () => {
       clearTimeout(timer);
       socket.off("error", onError);
