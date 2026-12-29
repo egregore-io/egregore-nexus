@@ -44,6 +44,10 @@ on:
         description: 'Cycle count for lifecycle-case4-soak20'
         required: false
         default: '20'
+      repeat:
+        description: 'Consecutive sealed-container runs (fail-fast on any failure)'
+        required: false
+        default: '1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -103,8 +107,13 @@ jobs:
           MATRIX_FILTER: ${{ inputs.filter || 'lifecycle-case3-restart,lifecycle-case5-messages,lifecycle-case8-refusal-and-terminal,lifecycle-case9-gateway-off' }}
           NEXUS_MATRIX_HARNESSES: ${{ inputs.harnesses || '' }}
           NEXUS_MATRIX_SOAK_CYCLES: ${{ inputs.soak_cycles || '20' }}
+          MATRIX_REPEAT: ${{ inputs.repeat || '1' }}
         run: |
-          bash scripts/nexus-agent-matrix.sh \
-            --stage "${RUNNER_TEMP}/nexus-lifecycle-stage" \
-            --filter "${MATRIX_FILTER}" \
-            --timeout 600
+          repeat="${MATRIX_REPEAT:-1}"
+          for i in $(seq 1 "${repeat}"); do
+            echo "=== Consecutive sealed run ${i}/${repeat} ==="
+            bash scripts/nexus-agent-matrix.sh \
+              --stage "${RUNNER_TEMP}/nexus-lifecycle-stage" \
+              --filter "${MATRIX_FILTER}" \
+              --timeout 600
+          done

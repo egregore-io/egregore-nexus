@@ -10,6 +10,7 @@ import {
   parseRestartCliJson,
   waitForRestartTeardownWindow,
 } from './stop-resume-restart-cases.mjs';
+import { assertSealedContainerRuntime } from './sealed-guard.mjs';
 
 test('evaluateTerminalAttachOutput rejects silent timeout with zero output', () => {
   const res = evaluateTerminalAttachOutput({
@@ -387,4 +388,74 @@ test('waitForRestartTeardownWindow rejects settled restart and empty PID list, a
   });
   assert.equal(observed.observedExit, true);
   assert.deepEqual(observed.exitedPids, [77]);
+});
+
+test('assertSealedContainerRuntime refuses non-container hosts, existing ~/.nexus, escaped NEXUS_HOME, and active nexus-daemon.service', () => {
+  const containerFs = (extra = {}) => (p) => Boolean(p === '/.dockerenv' || extra[p]);
+  const inactiveSystemd = () => ({ status: 3, stdout: 'inactive\n' });
+  const activeSystemd = () => ({ status: 0, stdout: 'active\n' });
+
+  // 1. Non-container host is refused immediately.
+  const nonContainer = assertSealedContainerRuntime({
+    env: { HOME: '/work', NEXUS_HOME: '/work/h' },
+    nexusHome: '/work/h',
+    existsSync: () => false,
+    readFileSync: () => '0::/\n',
+    homedirFn: () => '/work',
+    userInfoFn: () => ({ homedir: '/work' }),
+    runSync: inactiveSystemd,
+  });
+  assert.equal(nonContainer.ok, false);
+  assert.match(nonContainer.reason, /throwaway container/i);
+
+  // 2. Existing ~/.nexus directory is refused even inside a container.
+  const realHomeNexus = assertSealedContainerRuntime({
+    env: { HOME: '/home/operator', NEXUS_HOME: '/work/h' },
+    nexusHome: '/work/h',
+    existsSync: containerFs({ '/home/operator/.nexus': true }),
+    readFileSync: () => '',
+    homedirFn: () => '/home/operator',
+    userInfoFn: () => ({ homedir: '/home/operator' }),
+    runSync: inactiveSystemd,
+  });
+  assert.equal(realHomeNexus.ok, false);
+  assert.match(realHomeNexus.reason, /real ~\/\.nexus/i);
+
+  // 3. Inherited NEXUS_HOME outside /work/ is refused.
+  const escapedHome = assertSealedContainerRuntime({
+    env: { HOME: '/work', NEXUS_HOME: '/tmp/other-nexus' },
+    existsSync: containerFs(),
+    readFileSync: () => '',
+    homedirFn: () => '/work',
+    userInfoFn: () => ({ homedir: '/work' }),
+    runSync: inactiveSystemd,
+  });
+  assert.equal(escapedHome.ok, false);
+  assert.match(escapedHome.reason, /strictly inside \/work\//i);
+
+  // 4. Active nexus-daemon.service is refused.
+  const activeSvc = assertSealedContainerRuntime({
+    env: { HOME: '/work', NEXUS_HOME: '/work/h' },
+    nexusHome: '/work/h',
+    existsSync: containerFs(),
+    readFileSync: () => '',
+    homedirFn: () => '/work',
+    userInfoFn: () => ({ homedir: '/work' }),
+    runSync: activeSystemd,
+  });
+  assert.equal(activeSvc.ok, false);
+  assert.match(activeSvc.reason, /nexus-daemon\.service/i);
+
+  // 5. Clean sealed container passes.
+  const clean = assertSealedContainerRuntime({
+    env: { HOME: '/work', NEXUS_HOME: '/work/h' },
+    nexusHome: '/work/h',
+    existsSync: containerFs(),
+    readFileSync: () => '',
+    homedirFn: () => '/work',
+    userInfoFn: () => ({ homedir: '/work' }),
+    runSync: inactiveSystemd,
+  });
+  assert.equal(clean.ok, true);
+  assert.equal(clean.nexusHome, '/work/h');
 });

@@ -48,6 +48,19 @@ if [[ -z "$STAGE_DIR" || ! -d "$STAGE_DIR" ]]; then
   exit 2
 fi
 
+if [[ -d "${HOME:-}/.nexus" ]]; then
+  echo "ERROR: refusing to run agent matrix on a machine with an existing ~/.nexus (${HOME}/.nexus)" >&2
+  exit 2
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+  svc_state="$(systemctl --user is-active nexus-daemon.service 2>/dev/null || true)"
+  if [[ "$svc_state" == "active" || "$svc_state" == "activating" || "$svc_state" == "reloading" ]]; then
+    echo "ERROR: refusing to run agent matrix while nexus-daemon.service is ${svc_state}" >&2
+    exit 2
+  fi
+fi
+
 STAGE_DIR="$(realpath "$STAGE_DIR")"
 case "$STAGE_DIR" in
   "$HOME/.nexus"|"$HOME/.nexus/"*)
