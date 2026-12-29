@@ -1564,6 +1564,18 @@ async fn explicit_operator_resume_refuses_silent_fresh_acp_fallback_and_preserve
         .unwrap();
     seed_managed_acp_capsule(&state, &row, "conv-kane-acp-158").await;
 
+    {
+        let lease = state.acquire_revive_gate(&row).await;
+        state
+            .record_operator_stop_under_lease(
+                Some(&lease),
+                &registered.session_id.0,
+                row.agent_id.as_deref(),
+            )
+            .await
+            .unwrap();
+    }
+
     // Transient resume failure during explicit operator resume must fail closed,
     // never fall back to session/new, and leave stored root/transport/cwd intact.
     let err = state
@@ -1614,9 +1626,19 @@ async fn explicit_operator_resume_refuses_silent_fresh_acp_fallback_and_preserve
     assert_eq!(capsule_after_fail.backend.as_deref(), Some("acp"));
     assert_eq!(capsule_after_fail.cwd.as_deref(), Some(orig_cwd.as_str()));
 
+    // A wake after the failed resume must not replace the stopped conversation.
+    let wake = state.ensure_alive_row(after_fail.clone()).await;
+    assert_eq!(native.news.load(Ordering::SeqCst), 0);
+    assert!(wake.is_err());
+    assert_eq!(native.resumes.load(Ordering::SeqCst), 1);
+
     // Once the transient failure clears, explicit retry resumes the exact original conversation.
     native.fail_resume.store(false, Ordering::SeqCst);
     let resumed_sid = state.explicit_resume_row(after_fail, None).await.unwrap();
+    assert!(!state
+        .is_stopped_checked(&registered.session_id.0, row.agent_id.as_deref().unwrap())
+        .await
+        .unwrap());
     assert_eq!(resumed_sid, registered.session_id);
     assert_eq!(native.resumes.load(Ordering::SeqCst), 2);
     assert_eq!(native.news.load(Ordering::SeqCst), 0);

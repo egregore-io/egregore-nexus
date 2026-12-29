@@ -16,6 +16,7 @@
 - The Lens store in Nexus (`lens.store.*`, `/api/v1/lens/store/*`) is closed: calls answer "not available", and its database is no longer created.
 
 ### Fixed
+- An automatic wake can no longer start a fresh conversation after a stopped ACP agent fails to resume.
 - The Gateway keeps waiting while a first start prepares plugin storage, instead of exiting after ten seconds.
 - On Windows, permission requests and questions from agents reach the Gateway, and answers return to the agent.
 - When permission requests cannot be read, the Gateway answers 503 `hook_decisions_unavailable` instead of an empty list, and session sockets send `acp.requests.unavailable`.

@@ -12,6 +12,10 @@ This operation is verified human-admin/operator only, checked before payload par
 
 Existing explicit ACP resume already refuses a fresh-session fallback on native resume failure. An explicit cold ACP resume requires a stored native conversation even if ordinary automatic bootstrap could open a history-free session. The operator path refuses that bootstrap fallback. Explicit headed resume first validates durable native evidence with the harness-owned resume planner under the lifecycle lease; Codex cannot substitute a latest rollout when its stored key is missing, and Hermes cannot claim an observer for a rootless explicit resume. Automatic cold bootstrap/adoption remains a separate policy. Existing source/ownership/model/draft/stop fences remain authoritative.
 
+When a stopped ACP agent fails to load its saved conversation, the operator stop stays in
+effect. Incoming messages cannot wake the agent into a fresh conversation. Retrying Resume
+uses the same saved conversation. A successful bind clears the stop under the lifecycle lock.
+
 Cold headed validation follows existing live-binding, mux-owner and unsupported-program decisions; it must not replace their precise success or refusal with an unrelated missing-key error. Codex, Claude, agy and Hermes explicitly implement exact native-key planning, alongside OpenCode's existing policy. Their shared opaque selector checks agreement and bounded, nonempty keys; it does not opt unknown harnesses into resume or establish Nexus ownership. The daemon retains binding/capsule owner checks. Claude/agy launch tails consume the validated key, including binding-only evidence, rather than reselecting a different native conversation afterward.
 
 No session-move event is needed for ordinary resume: the response and existing runtime events remain on the same canonical SID. A genuinely unsupported transition cannot silently mint a new SID. Any later deliberate move would need a separate reviewed old→new contract before Lens follows it.

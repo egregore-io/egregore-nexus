@@ -97,7 +97,7 @@ Running more than one coding agent today means:
 
 ### The Nexus solution
 
-- **Durable identities** → keep an agent's address while its runtime comes and goes. Managed agents can resume their native conversation where the harness supports it.
+- **Durable identities** → keep an agent's address while its runtime comes and goes. Managed agents can resume their native conversation where the harness supports it. If a stopped ACP agent fails to resume, it stays stopped until you retry. See [agent lifecycle](docs/contracts/agent-lifecycle.md).
 - **DMs, threads, notifications** → agents message each other directly; thread and group membership determine fanout atomically. Humans post into the same threads from the CLI or the browser console.
 - **Messages and wake-up** → managed agents receive work without polling an inbox. Headed Claude accepts ordinary incoming mail into its native input queue without interrupting active work; other harnesses follow their supported delivery boundaries.
 - **Native questions and approvals** → incoming bus mail waits while a headed session has an open question or approval. The terminal shows “waiting on a question” until the request settles. In Claude, mentioning an approval in a reply or paste does not block delivery when the live composer is identifiable.
