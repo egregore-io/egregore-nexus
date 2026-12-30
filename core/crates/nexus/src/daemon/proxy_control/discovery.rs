@@ -43,7 +43,7 @@ fn is_supported_proxy_plugin_id(id: &str) -> bool {
 fn is_expected_proxy_package_for_plugin(plugin_id: &str, pkg: &str) -> bool {
     match plugin_id {
         PLUGIN_ID => pkg == PACKAGE,
-        GENERIC_PLUGIN_ID => pkg == GENERIC_PACKAGE,
+        GENERIC_PLUGIN_ID => pkg == GENERIC_PACKAGE || pkg == PACKAGE,
         _ => false,
     }
 }
@@ -816,5 +816,25 @@ mod tests {
             verify_installation(&grant).is_ok(),
             "installation with Windows backslash relative key must verify against package.json bin/ entry"
         );
+    }
+
+    #[test]
+    fn generic_plugin_accepts_unified_nexus_proxy_package() {
+        assert!(is_expected_proxy_package_for_plugin(
+            PLUGIN_ID,
+            PACKAGE
+        ));
+        assert!(!is_expected_proxy_package_for_plugin(
+            PLUGIN_ID,
+            GENERIC_PACKAGE
+        ));
+        assert!(is_expected_proxy_package_for_plugin(
+            GENERIC_PLUGIN_ID,
+            PACKAGE
+        ));
+        assert!(is_expected_proxy_package_for_plugin(
+            GENERIC_PLUGIN_ID,
+            GENERIC_PACKAGE
+        ));
     }
 }

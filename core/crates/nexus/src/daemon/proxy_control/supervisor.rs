@@ -45,7 +45,15 @@ const PROXY_LEASE_FILENAME: &str = "proxy-pid.json";
 fn is_expected_package_name_for_slot(name: &str, slot: ProxySlot) -> bool {
     match slot {
         ProxySlot::Legacy => name == PACKAGE_NAME,
-        ProxySlot::Generic => name == GENERIC_PACKAGE_NAME,
+        ProxySlot::Generic => name == GENERIC_PACKAGE_NAME || name == PACKAGE_NAME,
+    }
+}
+
+fn native_proxy_bin_rel() -> &'static str {
+    if cfg!(windows) {
+        "bin/nexus-proxy.exe"
+    } else {
+        "bin/nexus-proxy"
     }
 }
 
@@ -736,13 +744,16 @@ pub fn discover_proxy_package_dir(nexus_home: &Path) -> Option<PathBuf> {
 /// 3. `<current_exe_dir>/../nexus-proxy-generic`
 /// 4. `<current_exe_dir>/../share/nexus-proxy-generic`
 /// 5. `<current_exe_dir>/share/nexus-proxy-generic`
+/// 6. Unified `@egregore/nexus-proxy` package locations (only when a native binary exists):
+///    `<nexus_home>/plugins/egregore.proxy/package`, `<current_exe_dir>/../nexus-proxy`,
+///    `<current_exe_dir>/../share/nexus-proxy`, `<current_exe_dir>/share/nexus-proxy`.
 pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    let (env_var, plugin_parts, rel_dir_parts): (&str, &[&str], [&[&str]; 3]) = match slot {
+    let (env_var, plugin_parts, rel_dir_parts): (&str, &[&str], Vec<&[&str]>) = match slot {
         ProxySlot::Legacy => (
             "NEXUS_PROXY_PACKAGE_DIR",
             &["plugins", "egregore.proxy", "package"],
-            [
+            vec![
                 &["..", "nexus-proxy"],
                 &["..", "share", "nexus-proxy"],
                 &["share", "nexus-proxy"],
@@ -751,10 +762,13 @@ pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Opt
         ProxySlot::Generic => (
             "NEXUS_GENERIC_PROXY_PACKAGE_DIR",
             &["plugins", "egregore.proxy.generic", "package"],
-            [
+            vec![
                 &["..", "nexus-proxy-generic"],
                 &["..", "share", "nexus-proxy-generic"],
                 &["share", "nexus-proxy-generic"],
+                &["..", "nexus-proxy"],
+                &["..", "share", "nexus-proxy"],
+                &["share", "nexus-proxy"],
             ],
         ),
     };
@@ -769,6 +783,14 @@ pub fn discover_proxy_package_dir_for(nexus_home: &Path, slot: ProxySlot) -> Opt
             .iter()
             .fold(nexus_home.to_path_buf(), |acc, part| acc.join(part)),
     );
+    if slot == ProxySlot::Generic {
+        candidates.push(
+            nexus_home
+                .join("plugins")
+                .join("egregore.proxy")
+                .join("package"),
+        );
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             for parts in rel_dir_parts {
@@ -796,11 +818,10 @@ fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
-    if !val
-        .get("name")
-        .and_then(|v| v.as_str())
-        .is_some_and(|n| is_expected_package_name_for_slot(n, slot))
-    {
+    let Some(pkg_name) = val.get("name").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if !is_expected_package_name_for_slot(pkg_name, slot) {
         return false;
     }
     let Some(version) = val.get("version").and_then(|v| v.as_str()) else {
@@ -816,6 +837,9 @@ fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
     else {
         return false;
     };
+    if slot == ProxySlot::Generic && pkg_name == PACKAGE_NAME {
+        return select_proxy_bin_entry_for_slot(dir, bin_rel, slot, None).is_ok();
+    }
     join_proxy_package_rel_path(dir, bin_rel).is_ok_and(|p| p.is_file())
 }
 
@@ -840,12 +864,49 @@ fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, Str
         .and_then(|b| b.get("nexus-proxy"))
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing bin.nexus-proxy".to_string())?;
-    let bin_rel = select_proxy_bin_entry(
+    let bin_rel = select_proxy_bin_entry_for_slot(
         dir,
         bin_rel_raw,
+        slot,
         std::env::var("NEXUS_PROXY_IMPL").ok().as_deref(),
     )?;
     Ok((pkg_name, version, bin_rel))
+}
+
+fn select_proxy_bin_entry_for_slot(
+    dir: &Path,
+    default_bin_raw: &str,
+    slot: ProxySlot,
+    impl_override: Option<&str>,
+) -> Result<String, String> {
+    if impl_override.is_some_and(|v| v.trim().eq_ignore_ascii_case("js")) {
+        return select_proxy_bin_entry(dir, default_bin_raw, impl_override);
+    }
+    match slot {
+        ProxySlot::Legacy => {
+            let js_entry = "bin/nexus-proxy.mjs";
+            if join_proxy_package_rel_path(dir, js_entry).is_ok_and(|p| p.is_file()) {
+                return Ok(js_entry.to_string());
+            }
+            select_proxy_bin_entry(dir, default_bin_raw, impl_override)
+        }
+        ProxySlot::Generic => {
+            if let Ok(normalized) = normalize_proxy_package_rel_str(default_bin_raw) {
+                if !normalized.ends_with(".mjs")
+                    && join_proxy_package_rel_path(dir, &normalized).is_ok_and(|p| p.is_file())
+                {
+                    return Ok(normalized);
+                }
+            }
+            let native_rel = native_proxy_bin_rel();
+            if join_proxy_package_rel_path(dir, native_rel).is_ok_and(|p| p.is_file()) {
+                return Ok(native_rel.to_string());
+            }
+            Err(format!(
+                "generic proxy slot requires native binary '{native_rel}'"
+            ))
+        }
+    }
 }
 
 fn select_proxy_bin_entry(
@@ -4642,5 +4703,59 @@ mod proxy_supervisor_tests {
             "expected proxy_provision_failed nesting reason, got {:?}",
             generic_lc.last_reason()
         );
+    }
+
+    #[test]
+    fn unified_staged_proxy_package_routes_generic_to_native_and_legacy_to_js() {
+        let temp = tempfile::tempdir().unwrap();
+        let pkg_dir = temp.path().join("plugins").join("egregore.proxy").join("package");
+        let bin_dir = pkg_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let native_rel = native_proxy_bin_rel();
+        let native_name = Path::new(native_rel).file_name().unwrap();
+        std::fs::write(bin_dir.join("nexus-proxy.mjs"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_vec(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.3.10",
+                "bin": { "nexus-proxy": native_rel }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // JS-only package (native binary missing) must be rejected by Generic and accepted by Legacy.
+        assert!(!is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+        let js_only_pkg = pkg_dir.join("package.json");
+        std::fs::write(
+            &js_only_pkg,
+            serde_json::to_vec(&json!({
+                "name": PACKAGE_NAME,
+                "version": "0.3.10",
+                "bin": { "nexus-proxy": "bin/nexus-proxy.mjs" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Legacy));
+        assert!(!is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+
+        // Adding the native binary makes the same @egregore/nexus-proxy bundle valid for both slots.
+        std::fs::write(bin_dir.join(native_name), b"native-stub").unwrap();
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Generic));
+        assert!(is_valid_source_package_dir(&pkg_dir, ProxySlot::Legacy));
+        assert_eq!(
+            discover_proxy_package_dir_for(temp.path(), ProxySlot::Generic).as_deref(),
+            Some(pkg_dir.as_path())
+        );
+        assert_eq!(
+            discover_proxy_package_dir_for(temp.path(), ProxySlot::Legacy).as_deref(),
+            Some(pkg_dir.as_path())
+        );
+        let (_, _, gen_bin) = read_package_meta(&pkg_dir, ProxySlot::Generic).unwrap();
+        let (_, _, leg_bin) = read_package_meta(&pkg_dir, ProxySlot::Legacy).unwrap();
+        assert_eq!(gen_bin, native_rel);
+        assert_eq!(leg_bin, "bin/nexus-proxy.mjs");
     }
 }
