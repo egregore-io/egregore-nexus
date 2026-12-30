@@ -523,6 +523,11 @@ function buildUpdateParams(boundId: string, patch: Record<string, unknown>): Rec
   return params;
 }
 
+export interface JobPermitScope {
+  readonly capabilities: readonly string[];
+  lookup(kind: string, id: string): Data | undefined;
+}
+
 export class ScheduledJob extends NexusObject {
   static readonly listMethod = 'jobs.list';
   static readonly getMethod = 'jobs.get';
@@ -543,6 +548,18 @@ export class ScheduledJob extends NexusObject {
     }
     super(binding, snapshot.id.trim());
     Object.freeze(this);
+  }
+
+  static decodeList(value: unknown): readonly ScheduledJobSnapshot[] {
+    return decodeJobList(value);
+  }
+
+  static decodeGet(value: unknown, expectedId: string): ScheduledJobSnapshot {
+    return decodeWrappedJob(value, expectedId);
+  }
+
+  static decodeForAgent(value: unknown, expectedAgentId: string): JobForAgentResult {
+    return decodeForAgent(value, expectedAgentId);
   }
 
   static list(binding: ObjectBinding): Promise<Answer<readonly ScheduledJobSnapshot[]>> {
@@ -814,7 +831,7 @@ function validOptionalJobFields(p: Data): boolean {
   return true;
 }
 
-export function permitsJob(call: unknown): boolean {
+export function permitsJob(call: unknown, scope?: JobPermitScope): boolean {
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   if (call.method === ScheduledJob.listMethod) return exact(call.params);
   if (call.method === ScheduledJob.getMethod) {
@@ -855,7 +872,8 @@ export function permitsJob(call: unknown): boolean {
   if (
     call.method !== 'live.command' ||
     !exact(call.params, 'callId', 'method', 'params') ||
-    !text(call.params.callId)
+    !text(call.params.callId) ||
+    !scope
   ) {
     return false;
   }
@@ -863,16 +881,22 @@ export function permitsJob(call: unknown): boolean {
   const p = call.params.params;
   if (!record(p)) return false;
 
+  // jobs.create requires a separate one-use main-process confirmation bound to window, generation,
+  // callId, and exact payload; keep renderer live.command create disabled until that exists.
   if (innerMethod === ScheduledJob.createMethod) {
-    return hasOnlyKeys(p, CREATE_KEYS) && text(p.name, 256) && validOptionalJobFields(p);
+    return false;
   }
   if (innerMethod === ScheduledJob.updateMethod) {
-    return (
-      hasOnlyKeys(p, UPDATE_KEYS) &&
-      text(p.id, 256) &&
-      Object.keys(p).length > 1 &&
-      validOptionalJobFields(p)
-    );
+    if (
+      !hasOnlyKeys(p, UPDATE_KEYS) ||
+      !text(p.id, 256) ||
+      Object.keys(p).length <= 1 ||
+      !validOptionalJobFields(p)
+    ) {
+      return false;
+    }
+    const id = p.id.trim();
+    return scope.lookup('ScheduledJob', id)?.id === id;
   }
   if (
     innerMethod === ScheduledJob.pauseMethod ||
@@ -880,15 +904,24 @@ export function permitsJob(call: unknown): boolean {
     innerMethod === ScheduledJob.deleteMethod ||
     innerMethod === ScheduledJob.runNowMethod
   ) {
-    return exact(p, 'id') && text(p.id, 256);
+    if (!exact(p, 'id') || !text(p.id, 256)) return false;
+    const id = p.id.trim();
+    return scope.lookup('ScheduledJob', id)?.id === id;
   }
   if (innerMethod === ScheduledJob.setMutedMethod) {
-    return (
-      exact(p, 'source', 'agentId', 'enabled') &&
-      text(p.source, 256) &&
-      text(p.agentId, 256) &&
-      typeof p.enabled === 'boolean'
-    );
+    if (
+      !exact(p, 'source', 'agentId', 'enabled') ||
+      !text(p.source, 256) ||
+      !text(p.agentId, 256) ||
+      typeof p.enabled !== 'boolean'
+    ) {
+      return false;
+    }
+    const source = p.source.trim();
+    const agentId = p.agentId.trim();
+    const agent = scope.lookup('Agent', agentId);
+    const pair = scope.lookup('JobSource', `${agentId}\0${source}`);
+    return agent?.agentId === agentId && pair?.agentId === agentId && pair.source === source;
   }
   return false;
 }

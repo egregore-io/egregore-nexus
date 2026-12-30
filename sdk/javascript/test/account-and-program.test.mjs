@@ -103,7 +103,18 @@ test('Account reads and signed mutations work over local daemon IPC with strict 
   });
 
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
-  const scope = { capabilities: nexus.capabilities, lookup: () => undefined };
+  const rows = new Map([
+    ['Account:acct_1', { id: 'acct_1' }],
+    ['AccountRemoval:acct_1', { id: 'acct_1', revision: 'rev_1' }],
+    ['Agent:a_builder', { agentId: 'a_builder' }],
+    ['LoginHarness:codex', { harness: 'codex' }],
+    ['AccountLogin:login_1', { loginId: 'login_1' }],
+  ]);
+  const emptyScope = { capabilities: nexus.capabilities, lookup: () => undefined };
+  const scope = {
+    capabilities: nexus.capabilities,
+    lookup: (kind, id) => rows.get(`${kind}:${id}`),
+  };
   const binding = {
     ...nexus,
     signal: new AbortController().signal,
@@ -119,16 +130,135 @@ test('Account reads and signed mutations work over local daemon IPC with strict 
     },
   };
 
+  // Unbound mutations and loginStatus queries are refused without bound rows in scope.
+  assert.equal(
+    permits({ mode: 'query', method: 'accounts.login.status', params: { loginId: 'login_1' } }, emptyScope),
+    false,
+  );
+  assert.equal(
+    permits({ mode: 'query', method: 'accounts.login.status', params: { loginId: 'login_1' } }, scope),
+    true,
+  );
   assert.equal(
     permits(
       {
         mode: 'query',
         method: 'live.command',
-        params: { callId: 'c1', method: 'accounts.attach', params: { agentId: 'a1', own: true, accountId: 'acct_1' } },
+        params: { callId: 'c1', method: 'accounts.rename', params: { id: 'acct_1', label: 'New' } },
+      },
+      emptyScope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c2', method: 'accounts.remove', params: { id: 'acct_1', revision: 'wrong_rev' } },
       },
       scope,
     ),
     false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c2b', method: 'accounts.remove', params: { id: 'acct_1', revision: 'rev_1' } },
+      },
+      scope,
+    ),
+    true,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c3', method: 'accounts.attach', params: { agentId: 'a_other', accountId: 'acct_1' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c3b', method: 'accounts.attach', params: { agentId: 'a_builder', accountId: 'acct_other' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c4', method: 'accounts.attach', params: { agentId: 'a_builder', own: true, accountId: 'acct_1' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c5', method: 'accounts.login.start', params: { harness: 'claude' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c5b', method: 'accounts.login.start', params: { harness: 'codex', accountId: 'acct_missing' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c5c', method: 'accounts.login.start', params: { harness: 'codex', accountId: 'acct_1' } },
+      },
+      scope,
+    ),
+    true,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c6', method: 'accounts.login.cancel', params: { loginId: 'login_other' } },
+      },
+      scope,
+    ),
+    false,
+  );
+  assert.equal(
+    permits(
+      {
+        mode: 'query',
+        method: 'live.command',
+        params: { callId: 'c6b', method: 'accounts.login.cancel', params: { loginId: 'login_1' } },
+      },
+      scope,
+    ),
+    true,
   );
 
   const list = await Account.list(binding);
@@ -281,7 +411,12 @@ test('Account loginStatus, startLogin, and cancelLogin strictly validate LoginSe
   });
 
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
-  const scope = { capabilities: nexus.capabilities, lookup: () => undefined };
+  const rows = new Map([
+    ['LoginHarness:codex', { harness: 'codex' }],
+    ['Account:acct_1', { id: 'acct_1' }],
+    ['AccountLogin:login_12345678', { loginId: 'login_12345678' }],
+  ]);
+  const scope = { capabilities: nexus.capabilities, lookup: (kind, id) => rows.get(`${kind}:${id}`) };
   const binding = {
     ...nexus,
     signal: new AbortController().signal,
@@ -308,7 +443,7 @@ test('Account loginStatus, startLogin, and cancelLogin strictly validate LoginSe
     expiresAt: '2026-12-30T11:00:00Z',
   };
 
-  // loginStatus rejects empty object and mismatched loginId, accepts valid snapshot.
+  // loginStatus rejects empty object, mismatched loginId, and malformed URLs (including https:example.org), accepts valid snapshot.
   nextReply = {};
   assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
   nextReply = { ...validSnapshot, loginId: 'login_other999' };
@@ -316,6 +451,8 @@ test('Account loginStatus, startLogin, and cancelLogin strictly validate LoginSe
   nextReply = { ...validSnapshot, url: 'javascript:alert(1)' };
   assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
   nextReply = { ...validSnapshot, url: 'https://' };
+  assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
+  nextReply = { ...validSnapshot, url: 'https:example.org/device' };
   assert.equal((await Account.loginStatus(binding, 'login_12345678')).state, 'unknown');
   nextReply = validSnapshot;
   const statusOk = await Account.loginStatus(binding, 'login_12345678');

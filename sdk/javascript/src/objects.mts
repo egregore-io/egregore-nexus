@@ -18,11 +18,14 @@ export {
   permitsAccount,
   type AccountListResult,
   type AccountLoginHarness,
+  type AccountLoginHarnessEntry,
   type AccountLoginMode,
   type AccountLoginSnapshot,
   type AccountLoginStartInput,
   type AccountLoginState,
+  type AccountPermitScope,
   type AccountRecord,
+  type AccountRemovalPlan,
   type AgentProxyState,
 } from './account.mjs';
 export {
@@ -46,6 +49,7 @@ export {
   type JobMisfirePolicy,
   type JobMuteResult,
   type JobNotifyWhen,
+  type JobPermitScope,
   type JobRecentMessage,
   type JobRecentMessagesResult,
   type JobRunNowResult,
@@ -105,8 +109,8 @@ export class Agent extends NexusObject {
 type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string): Data | undefined };
 export function permits(call: unknown, scope: Scope): boolean {
   if (permitsMe(call) || permitsScriptIdentity(call)) return true;
-  if (permitsAccount(call) || permitsProgram(call)) return true;
-  if (permitsJob(call)) return true;
+  if (permitsAccount(call, scope) || permitsProgram(call)) return true;
+  if (permitsJob(call, scope)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);

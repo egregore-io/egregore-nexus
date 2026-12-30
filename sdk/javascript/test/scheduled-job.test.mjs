@@ -293,33 +293,68 @@ describe('ScheduledJob SDK object', () => {
     assert.ok(seen.every(entry => entry.operator === false));
   });
 
-  it('enforces strict permitsJob allowlist for reads and live.command mutations', () => {
-    const scope = { capabilities: [], lookup: () => undefined };
-    assert.equal(permits({ mode: 'query', method: 'jobs.list', params: {} }, scope), true);
-    assert.equal(permits({ mode: 'query', method: 'jobs.get', params: { id: 'job_1' } }, scope), true);
-    assert.equal(permits({ mode: 'query', method: 'jobs.runs', params: { id: 'job_1', limit: 25 } }, scope), true);
-    assert.equal(permitsJob({ mode: 'query', method: 'jobs.runs', params: { id: 'job_1', limit: 501 } }), false);
-    assert.equal(permitsJob({ mode: 'query', method: 'jobs.recent_messages', params: { source: 'job_1', agentId: 'a_1', limit: 21 } }), false);
+  it('enforces strict bound-scope permitsJob allowlist for reads and live.command mutations', () => {
+    const emptyScope = { capabilities: [], lookup: () => undefined };
+    const boundScope = {
+      capabilities: [],
+      lookup(kind, id) {
+        if (kind === 'ScheduledJob' && id === 'job_1') return { id: 'job_1' };
+        if (kind === 'Agent' && id === 'a_1') return { agentId: 'a_1' };
+        if (kind === 'JobSource' && id === 'a_1\0job_1') return { agentId: 'a_1', source: 'job_1' };
+        return undefined;
+      },
+    };
+    assert.equal(permits({ mode: 'query', method: 'jobs.list', params: {} }, emptyScope), true);
+    assert.equal(permits({ mode: 'query', method: 'jobs.get', params: { id: 'job_1' } }, emptyScope), true);
+    assert.equal(permits({ mode: 'query', method: 'jobs.runs', params: { id: 'job_1', limit: 25 } }, emptyScope), true);
+    assert.equal(permitsJob({ mode: 'query', method: 'jobs.runs', params: { id: 'job_1', limit: 501 } }, boundScope), false);
+    assert.equal(permitsJob({ mode: 'query', method: 'jobs.recent_messages', params: { source: 'job_1', agentId: 'a_1', limit: 21 } }, boundScope), false);
+
+    // Unbound mutations are strictly refused.
     assert.equal(permits({
       mode: 'query',
       method: 'live.command',
       params: { callId: 'c1', method: 'jobs.pause', params: { id: 'job_1' } },
-    }, scope), true);
+    }, emptyScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c1b', method: 'jobs.pause', params: { id: 'job_1' } },
+    }, boundScope), true);
     assert.equal(permitsJob({
       mode: 'query',
       method: 'live.command',
       params: { callId: 'c2', method: 'jobs.update', params: { id: 'job_1' } },
-    }), false);
+    }, boundScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2b', method: 'jobs.update', params: { id: 'job_1', enabled: false } },
+    }, boundScope), true);
+
+    // jobs.create stays disabled until one-use main confirmation exists.
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c3', method: 'jobs.create', params: { name: 'Ok' } },
+    }, boundScope), false);
+
+    // jobs.set_muted requires BOTH bound Agent and exact bound (agentId, source) JobSource pair.
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c4', method: 'jobs.set_muted', params: { source: 'job_1', agentId: 'a_1', enabled: false } },
+    }, boundScope), true);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c4b', method: 'jobs.set_muted', params: { source: 'job_other', agentId: 'a_1', enabled: false } },
+    }, boundScope), false);
     assert.equal(permitsJob({
       mode: 'query',
       method: 'live.command',
-      params: { callId: 'c3', method: 'jobs.create', params: { name: 'Ok', extraField: true } },
-    }), false);
-    assert.equal(permitsJob({
-      mode: 'query',
-      method: 'live.command',
-      params: { callId: 'c4', method: 'jobs.set_muted', params: { source: 'job_1', agentId: 'a_1', enabled: 'yes' } },
-    }), false);
+      params: { callId: 'c4c', method: 'jobs.set_muted', params: { source: 'job_1', agentId: 'a_1', enabled: 'yes' } },
+    }, boundScope), false);
   });
 
   it('rejects id overrides on update before transport and verifies confirmed enabled state on update', async () => {
