@@ -113,6 +113,7 @@ def run_bounded_command(
     timeout_secs: int | float,
     out_dir: pathlib.Path,
     tag: str,
+    cwd: pathlib.Path | None = None,
 ) -> tuple[int | None, str, bool]:
     """Run cmd in its own process group with stdout/stderr written to files.
 
@@ -126,6 +127,8 @@ def run_bounded_command(
     timed_out = False
     returncode: int | None = None
     popen_kwargs: dict[str, object] = {"env": env}
+    if cwd is not None:
+        popen_kwargs["cwd"] = str(cwd)
     if os.name == "posix":
         popen_kwargs["start_new_session"] = True
     try:
@@ -155,13 +158,47 @@ def run_bounded_command(
                 raise
         stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace")
         stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
-        return returncode, stdout_text + "\n" + stderr_text, timed_out
+        # Keep stdout last so trailing diagnostics on timeout show test progress
+        # rather than being drowned out by earlier stderr output.
+        combined = (
+            f"{stderr_text}\n{stdout_text}"
+            if stderr_text and stdout_text
+            else (stdout_text or stderr_text)
+        )
+        return returncode, combined, timed_out
     finally:
         for path in (stdout_path, stderr_path):
             try:
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def extract_test_executables(
+    json_output: str, expected_kinds: set[str]
+) -> list[tuple[str, str]]:
+    """Extract sorted (target_name, executable) pairs from cargo --message-format=json."""
+    found: dict[str, str] = {}
+    for line in json_output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("reason") != "compiler-artifact":
+            continue
+        exe = obj.get("executable")
+        if not exe:
+            continue
+        if not obj.get("profile", {}).get("test", False):
+            continue
+        kinds = set(obj.get("target", {}).get("kind") or ())
+        if not (kinds & expected_kinds):
+            continue
+        target_name = str(obj.get("target", {}).get("name") or pathlib.Path(exe).name)
+        found[target_name] = str(exe)
+    return sorted(found.items())
 
 
 def known_timeouts_by_binary(known: dict[str, dict[str, str]]) -> dict[str, list[str]]:
@@ -306,35 +343,17 @@ def run_suite(
             env["RUSTUP_HOME"] = rustup_home
         env.setdefault("RUST_MIN_STACK", "33554432")
 
-        for label, extra, prebuild in (
-            ("--lib", ["--lib"], True),
-            ("--bins", ["--bins"], True),
-            ("--doc", ["--doc"], False),
+        nexus_crate_dir = core_dir / "crates" / "nexus"
+
+        # Build --lib and --bins once with --no-run --message-format=json and execute
+        # the built test binaries directly so cargo does not re-trigger build.rs and
+        # recompile egregore-nexus inside the per-phase test execution timeout.
+        for label, extra, expected_kinds in (
+            ("--lib", ["--lib"], {"lib", "rlib", "proc-macro"}),
+            ("--bins", ["--bins"], {"bin"}),
         ):
             print(f"── rust-baseline: {label:<7s} ───────────────", flush=True)
-            if prebuild:
-                build_phase = subprocess.run(
-                    [
-                        "cargo",
-                        "test",
-                        "--manifest-path",
-                        str(manifest),
-                        "-p",
-                        "egregore-nexus",
-                        *extra,
-                        "--no-run",
-                    ],
-                    env=env,
-                    check=False,
-                )
-                if build_phase.returncode != 0:
-                    print(
-                        f"rust-baseline-gate: FAIL ({label} build failed)",
-                        file=sys.stderr,
-                    )
-                    return 1
-            t_phase = time.monotonic()
-            phase_rc, phase_out, phase_to = run_bounded_command(
+            build_phase = subprocess.run(
                 [
                     "cargo",
                     "test",
@@ -343,30 +362,101 @@ def run_suite(
                     "-p",
                     "egregore-nexus",
                     *extra,
-                    "--no-fail-fast",
+                    "--no-run",
+                    "--message-format=json",
                 ],
+                stdout=subprocess.PIPE,
+                stderr=sys.stderr,
+                text=True,
                 env=env,
-                timeout_secs=timeout_secs,
-                out_dir=logs_dir,
-                tag=f"phase-{label}",
+                check=False,
             )
-            dt_phase = time.monotonic() - t_phase
-            if phase_to:
-                tail = "\n".join(phase_out.splitlines()[-60:])
-                if tail.strip():
-                    print(tail, file=sys.stderr, flush=True)
+            if build_phase.returncode != 0:
                 print(
-                    f"rust-baseline-gate: FAIL ({label} timed out after {dt_phase:.1f}s)",
+                    f"rust-baseline-gate: FAIL ({label} build failed)",
                     file=sys.stderr,
                 )
                 return 1
-            if phase_rc != 0:
-                if phase_out.strip():
-                    print(phase_out, file=sys.stderr, flush=True)
-                print(f"rust-baseline-gate: FAIL ({label} failed)", file=sys.stderr)
+            phase_exes = extract_test_executables(build_phase.stdout, expected_kinds)
+            if not phase_exes:
+                print(
+                    f"rust-baseline-gate: FAIL (no {label} test executables built)",
+                    file=sys.stderr,
+                )
                 return 1
-            summ, _ = find_libtest_summary(phase_out)
-            print(f"    {label} PASS ({dt_phase:.1f}s) {summ}", flush=True)
+            phase_failed = False
+            for exe_name, exe_path in phase_exes:
+                t_phase = time.monotonic()
+                phase_rc, phase_out, phase_to = run_bounded_command(
+                    [exe_path],
+                    env=env,
+                    timeout_secs=timeout_secs,
+                    out_dir=logs_dir,
+                    tag=f"phase-{label}-{exe_name}",
+                    cwd=nexus_crate_dir,
+                )
+                dt_phase = time.monotonic() - t_phase
+                if phase_to:
+                    tail = "\n".join(phase_out.splitlines()[-60:])
+                    if tail.strip():
+                        print(tail, file=sys.stderr, flush=True)
+                    print(
+                        f"rust-baseline-gate: FAIL ({label} {exe_name} timed out after {dt_phase:.1f}s)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                if phase_rc != 0:
+                    if phase_out.strip():
+                        print(phase_out, file=sys.stderr, flush=True)
+                    print(
+                        f"rust-baseline-gate: FAIL ({label} {exe_name} failed)",
+                        file=sys.stderr,
+                    )
+                    phase_failed = True
+                    continue
+                summ, _ = find_libtest_summary(phase_out)
+                print(
+                    f"    {label} {exe_name} PASS ({dt_phase:.1f}s) {summ}",
+                    flush=True,
+                )
+            if phase_failed:
+                return 1
+
+        print("── rust-baseline: --doc   ───────────────", flush=True)
+        t_doc = time.monotonic()
+        doc_rc, doc_out, doc_to = run_bounded_command(
+            [
+                "cargo",
+                "test",
+                "--manifest-path",
+                str(manifest),
+                "-p",
+                "egregore-nexus",
+                "--doc",
+                "--no-fail-fast",
+            ],
+            env=env,
+            timeout_secs=max(timeout_secs, 600),
+            out_dir=logs_dir,
+            tag="phase-doc",
+        )
+        dt_doc = time.monotonic() - t_doc
+        if doc_to:
+            tail = "\n".join(doc_out.splitlines()[-60:])
+            if tail.strip():
+                print(tail, file=sys.stderr, flush=True)
+            print(
+                f"rust-baseline-gate: FAIL (--doc timed out after {dt_doc:.1f}s)",
+                file=sys.stderr,
+            )
+            return 1
+        if doc_rc != 0:
+            if doc_out.strip():
+                print(doc_out, file=sys.stderr, flush=True)
+            print("rust-baseline-gate: FAIL (--doc failed)", file=sys.stderr)
+            return 1
+        doc_summ, _ = find_libtest_summary(doc_out)
+        print(f"    --doc PASS ({dt_doc:.1f}s) {doc_summ}", flush=True)
 
         print("── rust-baseline: build integration tests ─", flush=True)
         build_res = subprocess.run(
@@ -391,20 +481,7 @@ def run_suite(
             print("rust-baseline-gate: FAIL (integration test build failed)", file=sys.stderr)
             return 1
 
-        binaries: dict[str, str] = {}
-        for line in build_res.stdout.splitlines():
-            if not line.startswith("{"):
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if (
-                obj.get("reason") == "compiler-artifact"
-                and obj.get("executable")
-                and obj.get("target", {}).get("kind") == ["test"]
-            ):
-                binaries[obj["target"]["name"]] = obj["executable"]
+        binaries = dict(extract_test_executables(build_res.stdout, {"test"}))
 
         if not binaries:
             print("rust-baseline-gate: FAIL (no integration test binaries built)", file=sys.stderr)
