@@ -26,6 +26,8 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod account_bindings;
+#[cfg(target_os = "linux")]
+mod desktop_peer;
 mod events;
 mod lens_store;
 pub(crate) mod live_command;
@@ -199,6 +201,8 @@ struct DaemonIpcWireRequest {
     request: DaemonIpcRequest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_proof: Option<SessionKeyProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator_proof: Option<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     persistent: bool,
 }
@@ -689,7 +693,7 @@ pub async fn call_daemon_ipc(
                 now(),
             )
         });
-    let wire = DaemonIpcWireRequest { request, key_proof, persistent: false };
+    let wire = DaemonIpcWireRequest { request, key_proof, operator_proof: None, persistent: false };
     tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &wire))
         .await
         .map_err(|_| {
@@ -1020,6 +1024,7 @@ where
     };
     let mut request = wire.request;
     let key_proof = wire.key_proof;
+    let operator_proof = wire.operator_proof;
     // These keep the connection open after the answer.
     let subscribes_events = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == events::SUBSCRIBE);
@@ -1038,7 +1043,7 @@ where
                 &provenance,
                 probe.as_ref(),
                 boot_secrets.as_deref(),
-                key_proof.as_ref(), None,
+                key_proof.as_ref(), operator_proof.as_ref(), None,
             )
             .await;
             return write_connection_response(&mut stream, &state, &response).await;
@@ -1047,11 +1052,12 @@ where
             .as_deref()
             .map(|s| s.daemon_boot_id.as_str())
             .unwrap_or("");
-        if let Err((code, reason)) = Box::pin(verify_request_process_identity(
+        if let Err((code, reason)) = Box::pin(verify_frame_identity(
             &state,
             &mut request,
             daemon_boot_id,
             key_proof.as_ref(),
+            operator_proof.as_ref(),
             &provenance,
             probe.as_ref(),
             false,
@@ -1108,7 +1114,7 @@ where
         };
     }
     let persistent = wire.persistent;
-    let mut frame = DaemonIpcWireRequest { request, key_proof, persistent };
+    let mut frame = DaemonIpcWireRequest { request, key_proof, operator_proof, persistent };
     let mut reader = tokio::io::BufReader::with_capacity(128 * 1024, stream);
     loop {
         let mut admissions = Admissions::default();
@@ -1135,7 +1141,8 @@ where
                     break;
                 }
                 boxed_dispatch(|| serve_rpc(reader.get_mut(), &state, &expected_token, &provenance,
-                    view.as_ref(), boot_secrets.as_deref(), frame, &mut admissions)).await?;
+                    if frame.operator_proof.is_some() { probe.as_ref() } else { view.as_ref() },
+                    boot_secrets.as_deref(), frame, &mut admissions)).await?;
                 if !persistent || !object { break; }
                 // Never wait for another byte while reusing this group's OS view.
                 let buf = reader.buffer();
@@ -1213,7 +1220,7 @@ async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
             DaemonIpcCall::Query { method, .. }
                 if matches!(method.as_str(), "session.history" | "session.history.block")
         );
-    let DaemonIpcWireRequest { request, key_proof, .. } = wire;
+    let DaemonIpcWireRequest { request, key_proof, operator_proof, .. } = wire;
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
     let ipc_started = std::time::Instant::now();
@@ -1260,7 +1267,7 @@ async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
             tokio::select! {
                 response = boxed_dispatch(|| handle_request_inner(
                     state, expected_token, request, provenance, probe, boot_secrets,
-                    key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                    key_proof.as_ref(), operator_proof.as_ref(), boot_secrets.map(|_| &mut pending),
                 )).instrument(ipc_span.clone()) => response,
                 _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
                 _ = wait_for_peer_disconnect(writer) => return Ok(()),
@@ -1269,7 +1276,7 @@ async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
             tokio::select! {
                 response = boxed_dispatch(|| handle_request_inner(
                     state, expected_token, request, provenance, probe, boot_secrets,
-                    key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                    key_proof.as_ref(), operator_proof.as_ref(), boot_secrets.map(|_| &mut pending),
                 )).instrument(ipc_span.clone()) => response,
                 _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
             }
@@ -1513,7 +1520,7 @@ pub async fn handle_request_with_provenance(
         provenance,
         probe,
         None,
-        None, None,
+        None, None, None,
     )
     .await
 }
@@ -1540,7 +1547,7 @@ pub async fn handle_request_with_key_proof(
         provenance,
         probe,
         secrets.as_ref(),
-        key_proof, None,
+        key_proof, None, None,
     )
     .await
 }
@@ -3185,6 +3192,65 @@ where
     Box::pin(make())
 }
 
+// Used by both ordinary RPCs and the long-lived subscription entry point.
+#[allow(clippy::too_many_arguments)]
+async fn verify_frame_identity(
+    state: &AppState,
+    request: &mut DaemonIpcRequest,
+    boot: &str,
+    key: Option<&SessionKeyProof>,
+    signed: Option<&Value>,
+    peer: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    allow_hub: bool,
+) -> Result<VerifiedIpcIdentityContext, (i32, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::operator_proof::SignedOperatorProof;
+        let denied = |message: String| (codes::FORBIDDEN, message);
+        let method = match &request.call {
+            DaemonIpcCall::Query { method, .. } => method.as_str(),
+            _ => "",
+        };
+        if let Some(raw) = signed {
+            if key.is_some() || matches!(method, "local.operator.token"
+                | "local.operator.proof.register" | "local.operator.proof.verify")
+            {
+                return Err(denied("invalid desktop credential request".into()));
+            }
+            let proof = SignedOperatorProof::from_wire_value(raw)
+                .map_err(|e| denied(e.message()))?;
+            let binding = desktop_peer::verify(state, peer, probe).await.map_err(denied)?;
+            if let DaemonIpcCall::Query { method, params } = &request.call {
+                if matches!(method.as_str(), "live.command" | "live.command.status") {
+                    let inner = SignedOperatorProof::from_wire_value(&params["operatorProof"])
+                        .map_err(|e| denied(e.message()))?;
+                    if inner.attestation != proof.attestation {
+                        return Err(denied("command signer does not match desktop peer".into()));
+                    }
+                }
+            }
+            let target = serde_json::to_value(&request.call).map_err(|e| denied(e.to_string()))?;
+            state.operator_proofs.verify_desktop(binding, &proof, "daemon.ipc", &target, now())
+                .map_err(|e| denied(e.message()))?;
+            strip_reserved_daemon_params(&mut request.call);
+            request.caller = Some(operator_evidence(&live_command::operator_caller(state)));
+            return Ok(VerifiedIpcIdentityContext::default());
+        }
+        if matches!(method, "live.command" | "live.command.status")
+            || (method != "local.operator.proof.register"
+                && peer.pid().is_some_and(|pid| state.operator_proofs.desktop_registered(pid, probe)))
+        {
+            return Err(denied("missing_operator_proof".into()));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if signed.is_some() {
+        return Err((codes::FORBIDDEN, "desktop proof is unavailable on this platform".into()));
+    }
+    verify_request_process_identity(state, request, boot, key, peer, probe, allow_hub).await
+}
+
 async fn handle_request_inner(
     state: &AppState,
     expected_token: &str,
@@ -3193,6 +3259,7 @@ async fn handle_request_inner(
     probe: &dyn ProcessProvenanceProbe,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
     key_proof: Option<&SessionKeyProof>,
+    operator_proof: Option<&Value>,
     pending: Option<&mut Option<NewCommandIntent>>,
 ) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
@@ -3216,11 +3283,12 @@ async fn handle_request_inner(
     let daemon_boot_id = boot_secrets
         .map(|s| s.daemon_boot_id.as_str())
         .unwrap_or("");
-    let mut verified_ctx = match Box::pin(verify_request_process_identity(
+    let mut verified_ctx = match Box::pin(verify_frame_identity(
         state,
         &mut request,
         daemon_boot_id,
         key_proof,
+        operator_proof,
         provenance,
         probe,
         true,
@@ -4150,7 +4218,7 @@ async fn handle_query(
         .await;
     }
     if method == "local.operator.proof.verify" {
-        return live_command::handle_verify_operator_proof(state, request_id, params, boot_secrets)
+        return live_command::handle_verify_operator_proof(state, request_id, params, boot_secrets, caller.as_ref(), probe)
             .await;
     }
     if method == "live.command" {

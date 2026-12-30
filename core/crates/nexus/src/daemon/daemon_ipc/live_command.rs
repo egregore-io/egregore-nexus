@@ -265,10 +265,17 @@ pub(super) async fn handle_register_operator_key(
             .operator_proofs
             .bind_daemon_boot_id(&secrets.daemon_boot_id);
     }
-    match state
-        .operator_proofs
-        .register_operator_pubkey(&req.pubkey, peer_pid, now())
-    {
+    #[cfg(target_os = "linux")]
+    let registered = {
+        let binding = match super::desktop_peer::verify(state, provenance, probe).await {
+            Ok(binding) => binding,
+            Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
+        };
+        state.operator_proofs.register_desktop(&req.pubkey, binding, now())
+    };
+    #[cfg(not(target_os = "linux"))]
+    let registered = state.operator_proofs.register_operator_pubkey(&req.pubkey, peer_pid, now());
+    match registered {
         Ok(attestation) => DaemonIpcResponse::success(
             request_id,
             json!({
@@ -289,6 +296,8 @@ pub(super) async fn handle_verify_operator_proof(
     request_id: String,
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
+    caller: Option<&DaemonIpcCaller>,
+    probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -315,8 +324,29 @@ pub(super) async fn handle_verify_operator_proof(
             "action is required for local.operator.proof.verify",
         );
     }
-    match verified_proof(state, boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target) {
-        Ok((proof, _)) => DaemonIpcResponse::success(
+    #[cfg(target_os = "linux")]
+    let verified = {
+        if caller.and_then(|c| c.access.as_deref()) != Some("system:plugin:lens")
+            || req.action != "bridge.connect"
+        {
+            return failure(request_id, codes::FORBIDDEN, "verified desktop bridge required");
+        }
+        let proof = match SignedOperatorProof::from_wire_value(&req.operator_proof.unwrap_or_default()) {
+            Ok(proof) => proof,
+            Err(err) => return proof_failure(request_id, err),
+        };
+        let binding = match super::desktop_peer::verify_live(state, proof.attestation.pid, probe).await {
+            Ok(binding) => binding,
+            Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
+        };
+        state.operator_proofs.verify_desktop(binding, &proof, &req.action, &req.target, now())
+            .map(|_| proof)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let verified = verified_proof(state, boot_secrets, req.operator_proof.as_ref(), req.action.trim(), &req.target)
+        .map(|(proof, _)| proof);
+    match verified {
+        Ok(proof) => DaemonIpcResponse::success(
             request_id,
             json!({
                 "ok": true,

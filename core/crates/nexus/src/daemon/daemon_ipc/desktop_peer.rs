@@ -104,6 +104,15 @@ pub(super) async fn verify(
     if !cfg!(target_os = "linux") || probe.current_euid() != Some(uid) {
         return Err("desktop user could not be verified".into());
     }
+    verify_live(state, pid, probe).await
+}
+
+// The supervised bridge checks its own socket peer against this verified PID.
+pub(super) async fn verify_live(
+    state: &AppState,
+    pid: u32,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<Binding, String> {
     let (binding, pids) = inspect(pid, probe).ok_or("eligible live desktop process required")?;
     let active = nexus_store::repos::AgentRuntimes::new(&state.store)
         .list_active_runtime_pids()
@@ -236,6 +245,42 @@ mod tests {
                 verify(&state, &peer(21), &probe).await.unwrap(),
                 (21, 21, Some((20, 20)))
             );
+        }
+        // Exercise the actual wire path, including subscriptions and a stolen
+        // proof from another eligible process before the legitimate request.
+        use crate::daemon::operator_proof::{canonical_target_digest, SignedOperatorProof};
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use ed25519_dalek::{Signer, SigningKey};
+        use serde_json::json;
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let time = nexus_common::now();
+        let attestation = state.operator_proofs.register_desktop(
+            &STANDARD.encode(key.verifying_key().as_bytes()), (20, 20, None), time,
+        ).unwrap();
+        let call = json!({"mode":"query","method":"live.subscribe","params":{}});
+        let mut proof = SignedOperatorProof {
+            daemon_boot_id: attestation.daemon_boot_id.clone(),
+            action: "daemon.ipc".into(),
+            target_digest: canonical_target_digest(&call),
+            nonce: "subscribe".into(),
+            issued_at_ms: time,
+            attestation,
+            sig: String::new(),
+        };
+        proof.sig = STANDARD.encode(key.sign(&proof.signing_bytes()).to_bytes());
+        for (pid, accepted) in [(21, false), (20, true), (20, false)] {
+            let mut wire: super::super::DaemonIpcWireRequest = serde_json::from_value(json!({
+                "version": 1, "token": "endpoint", "requestId": "read",
+                "call": call, "operatorProof": proof,
+            })).unwrap();
+            let result = super::super::verify_frame_identity(
+                &state, &mut wire.request, "", None, wire.operator_proof.as_ref(),
+                &peer(pid), &probe, false,
+            ).await;
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                assert!(super::super::is_local_operator(wire.request.caller.as_ref().unwrap()));
+            }
         }
         assert!(verify(
             &state,
