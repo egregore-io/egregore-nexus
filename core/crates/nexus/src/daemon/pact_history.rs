@@ -337,6 +337,7 @@ pub(crate) struct PactTurnItem {
     pub continues_before: bool,
 }
 
+#[derive(Debug)]
 pub(crate) struct PactHistoryPageResult {
     pub turns: Vec<Value>,
     pub turn_items: Vec<PactTurnItem>,
