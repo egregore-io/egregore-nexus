@@ -706,35 +706,49 @@ function resolveIpcEndpoint(opts) {
   return { socketPath, token };
 }
 
+function textFromPayload(p) {
+  if (typeof p.text === 'string') return p.text;
+  if (typeof p.value === 'string') return p.value;
+  if (typeof p.delta === 'string') return p.delta;
+  if (typeof p.content === 'string') return p.content;
+  return '';
+}
+
 function mapLivePieceToReported(frame) {
   if (!frame || typeof frame !== 'object' || frame.event !== 'live.piece') return null;
   const data = frame.data && typeof frame.data === 'object' ? frame.data : {};
-  const rawKind = typeof data.kind === 'string' ? data.kind.toLowerCase() : '';
-  const text = typeof data.text === 'string'
-    ? data.text
-    : (typeof data.value === 'string' ? data.value : (typeof data.delta === 'string' ? data.delta : ''));
+  const pieceKind = typeof data.pieceKind === 'string' ? data.pieceKind.toLowerCase() : '';
+  const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
+  const text = textFromPayload(payload);
   let bare = null;
-  if (rawKind === 'text' || (!rawKind && text)) {
+  if (pieceKind === 'text' || pieceKind === 'text_preview') {
     bare = { kind: 'text', value: text };
-  } else if (rawKind === 'thinking' || rawKind === 'reasoning') {
+  } else if (pieceKind === 'thinking') {
     bare = { kind: 'thinking', value: text };
-  } else if (rawKind === 'tool_call' || rawKind === 'tool_use' || rawKind === 'toolcall') {
+  } else if (pieceKind === 'tool_call') {
     bare = {
       kind: 'toolCall',
-      tool: typeof data.tool === 'string' ? data.tool : (typeof data.name === 'string' ? data.name : 'unknown'),
-      input: data.input ?? data.args ?? null,
+      tool: typeof payload.tool === 'string'
+        ? payload.tool
+        : (typeof payload.name === 'string' ? payload.name : 'unknown'),
+      input: payload.input ?? payload.args ?? null,
     };
-  } else if (rawKind === 'message') {
-    bare = { kind: 'message', role: typeof data.role === 'string' ? data.role : 'assistant', text };
-  } else if (rawKind === 'error') {
-    bare = { kind: 'error', reason: typeof data.reason === 'string' ? data.reason : (typeof data.message === 'string' ? data.message : text) };
+  } else if (pieceKind === 'user_input') {
+    bare = { kind: 'message', role: 'user', text };
+  } else if (pieceKind === 'error' || (pieceKind === 'unknown' && typeof data.rawKind === 'string' && data.rawKind.toLowerCase() === 'error')) {
+    bare = {
+      kind: 'error',
+      reason: typeof payload.reason === 'string'
+        ? payload.reason
+        : (typeof payload.message === 'string' ? payload.message : text),
+    };
   }
   if (!bare) return null;
   const caller = {
-    agent: typeof frame.agentId === 'string' && frame.agentId ? frame.agentId : (typeof data.agent === 'string' ? data.agent : undefined),
-    session: typeof frame.sessionId === 'string' && frame.sessionId ? frame.sessionId : (typeof data.session === 'string' ? data.session : undefined),
+    agent: typeof frame.agentId === 'string' && frame.agentId ? frame.agentId : undefined,
+    session: typeof frame.sessionId === 'string' && frame.sessionId ? frame.sessionId : undefined,
     program: typeof data.program === 'string' && data.program ? data.program : undefined,
-    model: typeof data.model === 'string' && data.model ? data.model : undefined,
+    model: typeof payload.model === 'string' && payload.model ? payload.model : undefined,
   };
   return {
     bare,
@@ -746,20 +760,35 @@ function mapLivePieceToReported(frame) {
   };
 }
 
+let liveSubSeq = 0;
+
 function subscribeNexusLiveReported(nexus, options = {}) {
   const { socketPath, token } = resolveIpcEndpoint(options);
   if (!socketPath) return null;
   const signal = options.signal;
+  const onError = typeof options.onError === 'function' ? options.onError : undefined;
+  const onClose = typeof options.onClose === 'function' ? options.onClose : undefined;
   const agentId = typeof options.agentId === 'string' && options.agentId.trim() ? options.agentId.trim() : undefined;
+  const requestId = `live-reported-${++liveSubSeq}`;
   let sock = null;
   let closed = false;
-  const stop = () => {
+  let acked = false;
+  const finish = (err) => {
     if (closed) return;
     closed = true;
+    signal?.removeEventListener('abort', onAbort);
     try { sock?.destroy(); } catch {}
+    if (err && onError && !signal?.aborted) {
+      try { onError(err); } catch {}
+    }
+    if (onClose) {
+      try { onClose(); } catch {}
+    }
   };
-  if (signal?.aborted) return { stop };
-  signal?.addEventListener('abort', stop, { once: true });
+  const onAbort = () => finish();
+  const stop = () => finish();
+  if (signal?.aborted) return { stop, get closed() { return true; } };
+  signal?.addEventListener('abort', onAbort, { once: true });
 
   sock = net.createConnection(socketPath);
   let buf = Buffer.alloc(0);
@@ -768,7 +797,7 @@ function subscribeNexusLiveReported(nexus, options = {}) {
     const req = {
       version: 1,
       token,
-      requestId: `live-reported-${Date.now()}`,
+      requestId,
       caller: options.caller ?? {
         name: 'nexus-sdk',
         project: 'default',
@@ -779,7 +808,7 @@ function subscribeNexusLiveReported(nexus, options = {}) {
         tier: 'admin',
       },
       call: {
-        type: 'query',
+        mode: 'query',
         method: 'live.subscribe',
         params: {
           events: ['live.piece', 'live.agent_status'],
@@ -790,37 +819,62 @@ function subscribeNexusLiveReported(nexus, options = {}) {
     const body = Buffer.from(JSON.stringify(req), 'utf8');
     const hdr = Buffer.alloc(4);
     hdr.writeUInt32BE(body.length, 0);
-    try { sock.write(Buffer.concat([hdr, body])); } catch {}
+    try { sock.write(Buffer.concat([hdr, body])); } catch (err) { finish(err); }
   });
   sock.on('data', (chunk) => {
     if (closed) return;
     buf = buf.length === 0 ? Buffer.from(chunk) : Buffer.concat([buf, chunk]);
-    while (buf.length >= 4) {
+    while (buf.length >= 4 && !closed) {
       const len = buf.readUInt32BE(0);
       if (len === 0 || len > MAX_IPC_FRAME_BYTES) {
-        stop();
+        finish(new Error('invalid live.subscribe frame size'));
         return;
       }
       if (buf.length < 4 + len) return;
       const raw = buf.subarray(4, 4 + len);
       buf = buf.subarray(4 + len);
+      let frame;
       try {
-        const frame = JSON.parse(raw.toString('utf8'));
-        const mapped = mapLivePieceToReported(frame);
-        if (mapped) {
-          nexus.emitReported?.(mapped.bare, mapped.meta);
+        frame = JSON.parse(raw.toString('utf8'));
+      } catch (err) {
+        finish(err);
+        return;
+      }
+      if (!acked) {
+        if (frame?.requestId !== requestId) {
+          finish(new Error('uncorrelated live.subscribe ACK'));
+          return;
         }
-      } catch {}
+        if (frame.error) {
+          const msg = typeof frame.error.message === 'string' && frame.error.message
+            ? frame.error.message
+            : 'live.subscribe refused';
+          const err = new Error(msg);
+          if (frame.error.code !== undefined) err.code = frame.error.code;
+          finish(err);
+          return;
+        }
+        if (!frame.result || !Array.isArray(frame.result.events)) {
+          finish(new Error('invalid live.subscribe ACK payload'));
+          return;
+        }
+        acked = true;
+        continue;
+      }
+      const mapped = mapLivePieceToReported(frame);
+      if (mapped) {
+        nexus.emitReported?.(mapped.bare, mapped.meta);
+      }
     }
   });
-  sock.on('error', () => {
-    // Fallback stream errors never block recovery probing.
-  });
-  sock.on('close', () => {
-    closed = true;
-    signal?.removeEventListener('abort', stop);
-  });
-  return { stop };
+  sock.on('error', (err) => finish(err));
+  sock.on('close', () => finish());
+  return {
+    stop,
+    get closed() {
+      return closed;
+    },
+  };
 }
 
 export function connectNexusRawStream(nexus, options = {}) {
@@ -926,15 +980,21 @@ export function connectNexusRawStream(nexus, options = {}) {
           if (err instanceof UnsupportedStopError) throw err;
           // Reported fallback poll errors never stop recovery probing.
         }
-      } else if (useDefaultReported && !activeReportedSub) {
-        activeReportedSub = subscribeNexusLiveReported(nexus, {
+      } else if (useDefaultReported && (!activeReportedSub || activeReportedSub.closed)) {
+        activeReportedSub = null;
+        const sub = subscribeNexusLiveReported(nexus, {
           socketPath: rpcSocketPath,
           nexusHome: opts.nexusHome,
           token: opts.token,
           caller: opts.caller,
           agentId: opts.agentId,
           signal: controller.signal,
+          onError,
+          onClose: () => {
+            if (activeReportedSub === sub) activeReportedSub = null;
+          },
         });
+        activeReportedSub = sub;
       }
       await sleepWithAbort(probeIntervalMs, controller.signal);
     }

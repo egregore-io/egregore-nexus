@@ -656,7 +656,7 @@ test('RPC transport re-enters fallback on proxy_unavailable, stops raw reads, an
   assert.ok(texts.some((t) => t.value === 'recovered-rpc' && t.source === 'seen'));
 });
 
-test('socket transport uses default live.subscribe fallback during outage and auto-recovers without pullReported', async () => {
+test('socket transport uses default live.subscribe (call.mode + real wire shape), reconnects after fallback disconnect, surfaces refusal, and auto-recovers', async () => {
   const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs');
   const os = await import('node:os');
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-sock-recov-'));
@@ -667,7 +667,9 @@ test('socket transport uses default live.subscribe fallback during outage and au
 
   let proxyUp = true;
   let rawConnections = 0;
-  let liveSubscribed = false;
+  let liveSubCount = 0;
+  const liveCallModes = [];
+  const errors = [];
 
   const ipcServer = net.createServer((sock) => {
     let buf = Buffer.alloc(0);
@@ -701,15 +703,60 @@ test('socket transport uses default live.subscribe fallback during outage and au
             result: { globalEnabled: true, proxyOn: proxyUp },
           });
         } else if (req.call?.method === 'live.subscribe') {
-          liveSubscribed = true;
-          sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece'] } });
-          sendFrame({
-            event: 'live.piece',
-            liveSeq: 1,
-            agentId: 'a1',
-            sessionId: 's1',
-            data: { kind: 'text', text: 'default-live-piece', program: 'claude' },
-          });
+          liveCallModes.push(req.call?.mode);
+          liveSubCount += 1;
+          const subIdx = liveSubCount;
+          if (req.call?.mode !== 'query') {
+            sendFrame({
+              version: 1,
+              requestId: req.requestId,
+              error: { code: -32602, message: 'missing call.mode' },
+            });
+            sock.end();
+            return;
+          }
+          if (subIdx === 1) {
+            // First subscription succeeds, delivers real 0.3.9 live.piece wire shape, then drops while offline.
+            sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece', 'live.agent_status'] } });
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 1,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'text',
+                program: 'claude',
+                turnId: 'turn-1',
+                stepId: 'step-1',
+                payload: { text: 'default-live-piece-1' },
+              },
+            });
+            setTimeout(() => sock.end(), 15);
+          } else if (subIdx === 2) {
+            // Second subscription tests correlated refusal surfacing.
+            sendFrame({
+              version: 1,
+              requestId: req.requestId,
+              error: { code: -32015, message: 'live.subscribe forbidden' },
+            });
+            sock.end();
+          } else {
+            // Third subscription reconnects while still offline and delivers second piece.
+            sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece', 'live.agent_status'] } });
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 2,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'text',
+                program: 'claude',
+                turnId: 'turn-1',
+                stepId: 'step-2',
+                payload: { text: 'default-live-piece-2' },
+              },
+            });
+          }
         }
       }
     });
@@ -751,12 +798,16 @@ test('socket transport uses default live.subscribe fallback during outage and au
       nexusHome: tmpDir,
       probeIntervalMs: 15,
       retryDelayMs: 15,
+      onError: (err) => errors.push(err),
     });
 
-    await new Promise((r) => setTimeout(r, 80));
-    assert.equal(liveSubscribed, true, 'must subscribe to default live.subscribe during socket outage');
+    await new Promise((r) => setTimeout(r, 140));
+    assert.ok(liveSubCount >= 3, `expected fallback reconnects while offline, got ${liveSubCount}`);
+    assert.ok(liveCallModes.every((m) => m === 'query'), `call.mode must always be 'query', got ${JSON.stringify(liveCallModes)}`);
+    assert.ok(errors.some((e) => /live\.subscribe forbidden/.test(e.message)), 'correlated subscribe refusal must surface via onError');
     assert.equal(nexus.path, 'reported');
-    assert.ok(texts.some((t) => t.value === 'default-live-piece' && t.source === 'reported'));
+    assert.ok(texts.some((t) => t.value === 'default-live-piece-1' && t.source === 'reported'));
+    assert.ok(texts.some((t) => t.value === 'default-live-piece-2' && t.source === 'reported'));
 
     proxyUp = true;
     await new Promise((r) => setTimeout(r, 90));
