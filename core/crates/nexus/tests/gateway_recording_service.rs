@@ -4297,6 +4297,9 @@ else:
                     if let Some(seq) = v["ack"].as_u64() {
                         max_ack_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
                         if seq >= 15 {
+                            // Keep Connection 2 open until the client shuts down so `feed_ready`
+                            // stays `true` while the test verifies native-hook suppression!
+                            let _ = tokio::time::timeout(Duration::from_secs(5), r2.read_u32()).await;
                             break;
                         }
                     }
@@ -4952,7 +4955,7 @@ else:
             end_reason: None,
             stopped_by_hook: false,
             truncated: false,
-            ts_ms: 2009,
+            ts_ms: 2006,
         });
         let piece1 = &pre_plan.pieces[0];
         let dest1 = nexus::daemon::chat_history::record(
@@ -4960,7 +4963,7 @@ else:
             &piece1.session_id,
             piece1.kind,
             &piece1.data,
-            2009,
+            2006,
             false,
             true,
         )
@@ -6354,9 +6357,9 @@ else:
         let distinct_race_turns: std::collections::BTreeSet<String> = race_records
             .iter()
             .filter_map(|r| {
-                r["document"]["data"]["turnId"]
-                    .as_str()
-                    .map(ToOwned::to_owned)
+                let doc: serde_json::Value =
+                    serde_json::from_str(r["canonicalDoc"].as_str()?).ok()?;
+                doc["data"]["turnId"].as_str().map(ToOwned::to_owned)
             })
             .collect();
         assert_eq!(
