@@ -46,15 +46,17 @@ impl<'a> StreamRaw<'a> {
     pub async fn append(&self, session_id: &SessionId, chunk: &[u8]) -> Result<i64, NexusError> {
         let caps = raw_caps();
         let chunk = cap_chunk(chunk, caps.byte_cap);
-        self.store
+        let id = self.store
             .stream_conn()
-            .execute(
-                "INSERT INTO mem.stream_raw (session_id, chunk, created_at) VALUES (?1, ?2, ?3)",
+            .query(
+                "INSERT INTO mem.stream_raw (session_id, chunk, created_at) VALUES (?1, ?2, ?3) RETURNING id",
                 params![session_id.0.clone(), chunk.as_ref().to_vec(), now()],
             )
             .await
-            .map_err(store_err)?;
-        let id = self.store.stream_conn().last_insert_rowid();
+            .map_err(store_err)?
+            .next().await.map_err(store_err)?
+            .ok_or_else(|| NexusError::Store("stream insert returned no ID".into()))?
+            .get::<i64>(0).map_err(store_err)?;
         self.trim_session(session_id, caps).await?;
         Ok(id)
     }

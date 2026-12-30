@@ -92,11 +92,11 @@ impl<'a> Messages<'a> {
         };
         let txn = self.store.begin_write_txn("messages.insert").await?;
         let result = async {
-            txn.execute(
+            let rowid = txn.insert_id(
                 "INSERT INTO messages (message_id, from_name, kind, to_name, thread_id, topic, \
                      summary, body, provenance, project, created_at, from_agent_id, to_agent_id, \
                      metadata_json) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) RETURNING rowid",
                 params![
                     msg.id.0.clone(),
                     msg.from.clone(),
@@ -119,7 +119,6 @@ impl<'a> Messages<'a> {
             // Compatibility stores retain the legacy local FTS index. In split daemon mode,
             // search/history are Gateway-owned and `messages_fts` intentionally does not exist.
             if !self.store.has_split_authority() {
-                let rowid = txn.last_insert_rowid();
                 txn.execute(
                     "INSERT INTO messages_fts (rowid, summary, body) VALUES (?1, ?2, ?3)",
                     params![rowid, msg.summary.clone(), msg.body.clone()],

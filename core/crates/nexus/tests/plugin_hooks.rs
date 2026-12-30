@@ -2017,3 +2017,46 @@ async fn settled_hook_fires_when_transport_message_row_is_absent_after_restart()
     assert_eq!(heard[0]["outcome"], "unknown");
     assert_eq!(heard[0]["code"], "delivery_outcome_unknown");
 }
+
+#[tokio::test]
+async fn a_failed_notice_still_commits_the_message_without_partial_delivery() {
+    let home = Home::new().await;
+    home.listen_to_messages(&listener(home.path(), "0")).await;
+    let sender = home.agent("sender").await;
+    home.state
+        .store
+        .conn
+        .execute_batch(
+            "CREATE TRIGGER reject_notice BEFORE INSERT ON hook_notices_due
+         BEGIN SELECT RAISE(ABORT,'listener unavailable'); END;",
+        )
+        .await
+        .unwrap();
+    let id = home
+        .send(&sender, SendTarget::dm_name("operator"), "still delivered")
+        .await;
+    let mut rows = home
+        .state
+        .store
+        .conn
+        .query(
+            "SELECT body, (SELECT count(*) FROM hook_notices) FROM messages WHERE message_id = ?1",
+            [id.as_str()],
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "still delivered");
+    assert_eq!(row.get::<i64>(1).unwrap(), 0);
+    drop(rows);
+    home.state
+        .store
+        .conn
+        .execute("DROP TRIGGER reject_notice", ())
+        .await
+        .unwrap();
+    let next = home
+        .send(&sender, SendTarget::dm_name("operator"), "next")
+        .await;
+    assert_eq!(home.heard_messages(1).await[0]["messageId"], json!(next));
+}

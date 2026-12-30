@@ -548,6 +548,18 @@ impl DaemonStore {
             ))
             .await
             .map_err(store_error)?;
+        // Older writers could link listeners to another table's row ID. Remove both
+        // kinds of orphan before a future notice can reuse a dangling sequence.
+        transport
+            .conn
+            .execute_batch(
+                "DELETE FROM hook_notices_due WHERE NOT EXISTS
+                (SELECT 1 FROM hook_notices WHERE seq = hook_notices_due.seq);
+             DELETE FROM hook_notices WHERE NOT EXISTS
+                (SELECT 1 FROM hook_notices_due WHERE seq = hook_notices.seq);",
+            )
+            .await
+            .map_err(store_error)?;
         ensure_column_if_missing(
             &transport,
             "history_outbox_quarantine",

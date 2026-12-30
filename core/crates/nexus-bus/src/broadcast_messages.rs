@@ -970,7 +970,10 @@ async fn write_notes(
     if let Some(stamp) = step {
         stamp_payload_with_step(&mut notice, stamp);
     }
-    HookNotices::add(tx, MESSAGE_ACCEPTED_HOOK, &notice, &plugins).await?;
+    if let Err(error) = HookNotices::add(tx, MESSAGE_ACCEPTED_HOOK, &notice, &plugins).await {
+        tracing::error!(%error, message_id = %msg.id.0, "message accepted without plugin notice");
+        return Ok(false);
+    }
     Ok(true)
 }
 

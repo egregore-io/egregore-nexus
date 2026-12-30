@@ -176,6 +176,21 @@ impl WriteTxn {
         self.conn.query(sql, params).await.map_err(store_err)
     }
 
+    /// Read the ID from this insert, never from connection-wide state shared across awaits.
+    pub(crate) async fn insert_id(
+        &self,
+        sql: &str,
+        params: impl IntoParams,
+    ) -> Result<i64, NexusError> {
+        let mut rows = self.query(sql, params).await?;
+        let row = rows
+            .next()
+            .await
+            .map_err(store_err)?
+            .ok_or_else(|| NexusError::Store("insert returned no ID".into()))?;
+        row.get(0).map_err(store_err)
+    }
+
     /// Last insert rowid from this transaction's pinned connection.
     pub fn last_insert_rowid(&self) -> i64 {
         self.conn.last_insert_rowid()
