@@ -271,7 +271,7 @@ pub(super) async fn handle_register_operator_key(
             Ok(binding) => binding,
             Err(reason) => return failure(request_id, codes::FORBIDDEN, reason),
         };
-        state.operator_proofs.register_desktop(&req.pubkey, binding, now())
+        state.operator_proofs.enroll_desktop(&req.pubkey, binding, probe, now())
     };
     #[cfg(not(target_os = "linux"))]
     let registered = state.operator_proofs.register_operator_pubkey(&req.pubkey, peer_pid, now());
