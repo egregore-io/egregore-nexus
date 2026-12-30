@@ -353,7 +353,7 @@ test('thread operations bind the original identity and reject ambiguous answers'
   const scope = {
     lookup: () => ({ threadId: 'original', name: 'old' }) };
   const transport = { write: (bytes, options) => nexus.transport.write(bytes, {
-    ...options, authorize: (call, capabilities) => permits(call, { ...scope, capabilities }),
+    ...options, authorize: (call, capabilities) => options?.authorize?.(call, capabilities) && permits(call, { ...scope, capabilities }),
   }) };
   const pending = new Map();
   const binding = { transport, current: () => true, capabilities: [], daemonBootId: nexus.daemonBootId,
@@ -494,6 +494,7 @@ test('losing one grant after write leaves its sibling intact and idle sockets re
     return { version: 1, requestId, result: call.params.callId };
   });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  daemon.advertise(['thread.rename.guarded.v1']);
   const { transport } = await Nexus.connect({ nexusHome: daemon.home, timeoutMs: 300 });
   const send = async callId => JSON.parse(await transport.write(Buffer.from(JSON.stringify({
     mode: 'query', method: 'live.command', params: { callId, method: 'thread.rename', params: {} },
