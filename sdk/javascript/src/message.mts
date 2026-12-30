@@ -4,6 +4,8 @@ type Data = Record<string, unknown>;
 type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string): Data | undefined };
 
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
+const exact = (v: unknown, ...keys: string[]): v is Data =>
+  record(v) && Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
 const text = (v: unknown, max = 1024): v is string => typeof v === 'string' && !!v.trim() && v.length <= max;
 const positiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 const finiteNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -63,13 +65,13 @@ function isMessageEntry(value: unknown): value is MessageEntry {
     && typeof value.body === 'string';
 }
 
-function decodeMessageRead(value: unknown): MessageEntry {
+function decodeMessageRead(expectedId: string, value: unknown): MessageEntry {
   if (!record(value)) throw new TypeError('Invalid message response');
   const row = record(value.message) ? value.message : value;
   const messageId = text(row.messageId, 512) ? row.messageId : text(row.id, 512) ? row.id : null;
   const when = finiteNumber(row.when) ? row.when : finiteNumber(row.createdAt) ? row.createdAt : null;
-  if (!messageId || typeof row.from !== 'string' || when === null || typeof row.body !== 'string') {
-    throw new TypeError('Invalid message entry');
+  if (!messageId || messageId !== expectedId || typeof row.from !== 'string' || when === null || typeof row.body !== 'string') {
+    throw new TypeError('Invalid or mismatched message entry');
   }
   return { ...row, messageId, from: row.from, when, body: row.body };
 }
@@ -113,13 +115,19 @@ function decodeReceipt(value: unknown): MessageReceipt {
   return { ...value, messageId: value.messageId };
 }
 
-function decodeSeen(value: unknown): SeenResult {
+function decodeSeen(expectedScope: UnreadScope, expectedTarget: string, value: unknown): SeenResult {
   if (!record(value) || value.ok !== true || typeof value.scope !== 'string'
-      || !(UNREAD_SCOPES as readonly string[]).includes(value.scope)
       || !text(value.target, 512) || !finiteNumber(value.seenAt)) {
     throw new TypeError('Invalid unread seen result');
   }
-  return { ...value, ok: true, scope: value.scope as UnreadScope, target: value.target, seenAt: value.seenAt };
+  const scope = value.scope.trim().toLowerCase();
+  const target = value.target.trim();
+  if (!(UNREAD_SCOPES as readonly string[]).includes(scope)
+      || scope !== expectedScope.trim().toLowerCase()
+      || target !== expectedTarget.trim()) {
+    throw new TypeError('Mismatched unread seen result');
+  }
+  return { ...value, ok: true, scope: scope as UnreadScope, target, seenAt: value.seenAt };
 }
 
 function decodeNotificationReceipt(value: unknown): MessageReceipt {
@@ -146,7 +154,7 @@ export class Message extends NexusObject {
   }
 
   read(): Promise<Answer<MessageEntry>> {
-    return this.call(Message.readMethod, { id: this.id }, decodeMessageRead, { query: true });
+    return this.call(Message.readMethod, { id: this.id }, value => decodeMessageRead(this.id, value), { query: true });
   }
 
   static search(
@@ -257,7 +265,12 @@ export class Message extends NexusObject {
     if (input.lastMessageId !== undefined) params.lastMessageId = input.lastMessageId;
     if (input.lastAt !== undefined) params.lastAt = input.lastAt;
     if (input.messageIds !== undefined) params.messageIds = input.messageIds;
-    return collection.call(Message.seenMethod, params, decodeSeen, { callId });
+    return collection.call(
+      Message.seenMethod,
+      params,
+      value => decodeSeen(input.scope, input.target, value),
+      { callId },
+    );
   }
 }
 
@@ -296,37 +309,38 @@ export function permitsMessage(call: Data, scope: Scope): boolean {
   }
 
   if (call.method !== 'live.command') return false;
-  if (!text(target.callId, 256) || typeof target.method !== 'string' || !record(target.params)) return false;
+  if (!exact(target, 'callId', 'method', 'params') || !text(target.callId, 256)
+      || typeof target.method !== 'string' || !record(target.params)) {
+    return false;
+  }
   const p = target.params;
 
   if (target.method === Message.dmMethod) {
+    // Window DMs must pin a granted Agent identity; name-only resolution belongs to trusted host callers.
     if (!onlyKeys(p, ['agentId', 'name', 'body', 'mention', 'idempotencyKey', 'metadata'])) return false;
-    if (!text(p.body, 200000) || !text(p.idempotencyKey, 256) || p.idempotencyKey !== target.callId) return false;
-    if (!Array.isArray(p.mention) || !p.mention.every(m => text(m, 256))) return false;
-    if (p.metadata !== undefined && !record(p.metadata)) return false;
-    if (p.agentId !== undefined) {
-      if (!text(p.agentId, 256)) return false;
-      const agent = scope.lookup('Agent', p.agentId);
-      if (!agent || agent.agentId !== p.agentId) return false;
-      if (p.name !== undefined && (!text(p.name, 256) || agent.name !== p.name)) return false;
-      return true;
-    }
-    return text(p.name, 256);
-  }
-
-  if (target.method === Message.postMethod) {
-    if (!onlyKeys(p, ['thread', 'expectedThreadId', 'body', 'mention', 'idempotencyKey', 'metadata'])) return false;
-    if (!text(p.thread, 256) || !text(p.body, 200000) || !text(p.idempotencyKey, 256) || p.idempotencyKey !== target.callId) {
+    if (!text(p.agentId, 256) || !text(p.body, 200000) || !text(p.idempotencyKey, 256)
+        || p.idempotencyKey !== target.callId) {
       return false;
     }
     if (!Array.isArray(p.mention) || !p.mention.every(m => text(m, 256))) return false;
     if (p.metadata !== undefined && !record(p.metadata)) return false;
-    if (p.expectedThreadId !== undefined) {
-      if (!text(p.expectedThreadId, 256)) return false;
-      const row = scope.lookup('Thread', p.expectedThreadId);
-      return row?.threadId === p.expectedThreadId && row.name === p.thread;
-    }
+    const agent = scope.lookup('Agent', p.agentId);
+    if (!agent || agent.agentId !== p.agentId) return false;
+    if (p.name !== undefined && (!text(p.name, 256) || agent.name !== p.name)) return false;
     return true;
+  }
+
+  if (target.method === Message.postMethod) {
+    // Window posts must pin a granted Thread identity; name-only resolution belongs to trusted host callers.
+    if (!onlyKeys(p, ['thread', 'expectedThreadId', 'body', 'mention', 'idempotencyKey', 'metadata'])) return false;
+    if (!text(p.thread, 256) || !text(p.expectedThreadId, 256) || !text(p.body, 200000)
+        || !text(p.idempotencyKey, 256) || p.idempotencyKey !== target.callId) {
+      return false;
+    }
+    if (!Array.isArray(p.mention) || !p.mention.every(m => text(m, 256))) return false;
+    if (p.metadata !== undefined && !record(p.metadata)) return false;
+    const row = scope.lookup('Thread', p.expectedThreadId);
+    return row?.threadId === p.expectedThreadId && row.name === p.thread;
   }
 
   if (target.method === Message.seenMethod) {
@@ -339,7 +353,16 @@ export function permitsMessage(call: Data, scope: Scope): boolean {
     if (p.messageIds !== undefined && (!Array.isArray(p.messageIds) || !p.messageIds.every(id => text(id, 512)))) {
       return false;
     }
-    return true;
+    if (p.scope === 'thread') {
+      if (!text(p.threadId, 256)) return false;
+      const row = scope.lookup('Thread', p.threadId);
+      return row?.threadId === p.threadId && (row.name === p.target || row.threadId === p.target);
+    }
+    if (p.scope === 'dm' || p.scope === 'agent') {
+      const agent = scope.lookup('Agent', p.target);
+      return agent?.agentId === p.target;
+    }
+    return false;
   }
 
   return false;

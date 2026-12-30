@@ -42,7 +42,7 @@ async function startFakeDaemon(dir, onRequest) {
   };
 }
 
-test('Message reads, searches, lists DM history/recency, sends DM/post, and marks seen over local transport', async t => {
+test('Message reads, searches, lists DM history/recency, sends pinned DM/post/seen, and rejects mismatched replies', async t => {
   const { Nexus } = await import('../src/connection.mjs');
   const { Message, permits } = await import('../dist/objects.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-msg-'));
@@ -50,6 +50,8 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
   const thread = { threadId: 't_ops', name: 'ops' };
   const seen = [];
   let enforced = false;
+  let readMismatch = false;
+  let seenMismatch = false;
 
   const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }, boot) => {
     const ok = value => ({ version: 1, requestId, result: value });
@@ -64,7 +66,8 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
     if (call.method === 'messages.read') {
       assert.equal(caller?.sessionId, 'local-operator');
       seen.push(['read', call.params]);
-      return ok({ message: { id: call.params.id, from: 'worker', createdAt: 1000, body: 'hi', futureField: true } });
+      const id = readMismatch ? 'm_other' : call.params.id;
+      return ok({ message: { id, from: 'worker', createdAt: 1000, body: 'hi', futureField: true } });
     }
     if (call.method === 'messages.search') {
       seen.push(['search', call.params]);
@@ -103,8 +106,12 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
       assert.ok(call.params.operatorProof?.sig);
       seen.push([call.params.method, call.params.params]);
       if (call.params.method === 'unread.seen') {
+        if (seenMismatch) {
+          return ok({ callId: call.params.callId, ok: true, status: 'done',
+            result: { ok: true, scope: 'dm', target: 'other', seenAt: 3000 } });
+        }
         return ok({ callId: call.params.callId, ok: true, status: 'done',
-          result: { ok: true, scope: 'thread', target: 'ops', seenAt: 3000, extra: true } });
+          result: { ok: true, scope: call.params.params.scope, target: call.params.params.target, seenAt: 3000, extra: true } });
       }
       return ok({ callId: call.params.callId, ok: true, status: 'done', result: { messageId: 'm_sent', extra: 1 } });
     }
@@ -113,6 +120,12 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const emptyScope = { capabilities: nexus.capabilities, lookup: () => undefined };
+  const grantedScope = {
+    capabilities: nexus.capabilities,
+    lookup: (kind, id) => kind === 'Agent' && id === agent.agentId ? agent
+      : kind === 'Thread' && id === thread.threadId ? thread : undefined,
+  };
   const binding = {
     ...nexus,
     signal: new AbortController().signal,
@@ -121,19 +134,58 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
     transport: {
       write: (bytes, options) => nexus.transport.write(bytes, {
         ...options,
-        authorize: call => permits(call, {
-          capabilities: nexus.capabilities,
-          lookup: (kind, id) => kind === 'Agent' && id === agent.agentId ? agent
-            : kind === 'Thread' && id === thread.threadId ? thread : undefined,
-        }),
+        authorize: call => permits(call, grantedScope),
       }),
     },
   };
+
+  // Name-only DM/post and unpinned seen MUST fail window permits (even with empty grants).
+  assert.equal(
+    permits({
+      mode: 'query', method: 'live.command',
+      params: { callId: 'dm-name', method: 'message.dm', params: { name: 'worker', body: 'hi', mention: [], idempotencyKey: 'dm-name' } },
+    }, emptyScope),
+    false,
+  );
+  assert.equal(
+    permits({
+      mode: 'query', method: 'live.command',
+      params: { callId: 'post-name', method: 'message.post', params: { thread: 'ops', body: 'hi', mention: [], idempotencyKey: 'post-name' } },
+    }, emptyScope),
+    false,
+  );
+  assert.equal(
+    permits({
+      mode: 'query', method: 'live.command',
+      params: { callId: 'seen-no-tid', method: 'unread.seen', params: { scope: 'thread', target: 'ops' } },
+    }, grantedScope),
+    false,
+  );
+  assert.equal(
+    permits({
+      mode: 'query', method: 'live.command',
+      params: { callId: 'seen-empty', method: 'unread.seen', params: { scope: 'thread', target: 'ops', threadId: 't_ops' } },
+    }, emptyScope),
+    false,
+  );
+  // Extra keys on live.command envelope are rejected.
+  assert.equal(
+    permits({
+      mode: 'query', method: 'live.command',
+      params: { callId: 'dm-1', method: 'message.dm', extra: 1, params: { agentId: 'a_worker', body: 'hi', mention: [], idempotencyKey: 'dm-1' } },
+    }, grantedScope),
+    false,
+  );
 
   const single = await new Message(binding, { messageId: 'm_1' }).read();
   assert.equal(single.state, 'done');
   assert.equal(single.value.messageId, 'm_1');
   assert.equal(single.value.body, 'hi');
+
+  // read(A) receiving message B settles unknown.
+  readMismatch = true;
+  assert.equal((await new Message(binding, { messageId: 'm_1' }).read()).state, 'unknown');
+  readMismatch = false;
 
   const found = await Message.search(binding, 'hello', { limit: 10, thread: 'ops' });
   assert.equal(found.state, 'done');
@@ -152,34 +204,63 @@ test('Message reads, searches, lists DM history/recency, sends DM/post, and mark
   assert.equal(dmRes.state, 'done');
   assert.equal(dmRes.value.messageId, 'm_sent');
 
+  // Name-only DM through window permits is blocked before touching the wire.
+  assert.equal((await Message.dm(binding, { name: 'worker' }, 'unpinned', { idempotencyKey: 'dm-unpinned' })).state, 'not_reached');
+
   const postRes = await Message.post(binding, 'ops', 'status update', { expectedThreadId: 't_ops', idempotencyKey: 'post-1' });
   assert.equal(postRes.state, 'done');
   assert.equal(postRes.value.messageId, 'm_sent');
+
+  // Name-only post and mismatched thread name are blocked by permits before leaving transport.
+  assert.equal((await Message.post(binding, 'ops', 'unpinned', { idempotencyKey: 'post-unpinned' })).state, 'not_reached');
+  assert.equal((await Message.post(binding, 'other', 'bad', { expectedThreadId: 't_ops', idempotencyKey: 'post-bad' })).state, 'not_reached');
 
   const seenRes = await Message.seen(binding, { scope: 'thread', target: 'ops', threadId: 't_ops', lastMessageId: 'm_sent', lastAt: 3000 });
   assert.equal(seenRes.state, 'done');
   assert.equal(seenRes.value.seenAt, 3000);
 
-  // Unknown threadId or mismatched thread name is rejected by permits before leaving transport.
-  const badPost = await Message.post(binding, 'other', 'bad', { expectedThreadId: 't_ops', idempotencyKey: 'post-bad' });
-  assert.equal(badPost.state, 'not_reached');
+  // seen(thread A) receiving dm B settles unknown.
+  seenMismatch = true;
+  assert.equal((await Message.seen(binding, { scope: 'thread', target: 'ops', threadId: 't_ops' })).state, 'unknown');
+  seenMismatch = false;
 
   // Mismatched live stream epoch in reply yields unknown instead of trusting mixed rows.
-  const badEpoch = await Message.dmHistory(binding, 'bad-epoch');
-  assert.equal(badEpoch.state, 'unknown');
+  assert.equal((await Message.dmHistory(binding, 'bad-epoch')).state, 'unknown');
 
   // Enforced login proof refuses direct query reads.
   enforced = true;
   assert.equal((await Message.dmHistory(binding, 'worker')).state, 'refused');
-  assert.deepEqual(seen.map(([m]) => m), ['read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen', 'dm.history']);
+  assert.deepEqual(
+    seen.map(([m]) => m),
+    ['read', 'read', 'search', 'dm.history', 'dm.recency', 'message.dm', 'message.post', 'unread.seen', 'unread.seen', 'dm.history'],
+  );
 });
 
-test('Question lists pending requests and sends signed answers bound to session and request identity', async t => {
+test('Question validates session filter, real DecisionReplyPayload/DecisionReplyOk, and snapshot method/runtimeId', async t => {
   const { Nexus } = await import('../src/connection.mjs');
   const { Question, permits } = await import('../dist/objects.mjs');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-q-'));
-  const pendingQuestion = { requestId: 'q_perm_1', sessionId: 's_worker', title: 'Allow command?' };
+  const pendingPermission = {
+    requestId: 'q_perm_1',
+    sessionId: 's_worker',
+    method: 'session/request_permission',
+    runtimeId: 'rt_worker',
+    title: 'Allow command?',
+  };
+  const pendingElicitation = {
+    requestId: 'q_elic_1',
+    sessionId: 's_worker',
+    method: 'elicitation/create',
+    runtimeId: 'rt_worker',
+    title: 'Choose target',
+  };
+  const snapshots = new Map([
+    [pendingPermission.requestId, pendingPermission],
+    [pendingElicitation.requestId, pendingElicitation],
+  ]);
   const calls = [];
+  let pendingLeakOtherSession = false;
+  let answerReplyMode = 'ok';
 
   const daemon = await startFakeDaemon(dir, ({ requestId, call, caller }, boot) => {
     const ok = value => ({ version: 1, requestId, result: value });
@@ -194,18 +275,49 @@ test('Question lists pending requests and sends signed answers bound to session 
     if (call.method === 'questions.pending') {
       assert.equal(caller?.sessionId, 'local-operator');
       calls.push(['questions.pending', call.params]);
-      return ok({ ok: true, items: [{ ...pendingQuestion, extraMeta: true }] });
+      if (pendingLeakOtherSession) {
+        return ok({ ok: true, items: [{ requestId: 'q_other', sessionId: 's_other', method: 'session/request_permission', runtimeId: 'rt_other' }] });
+      }
+      return ok({ ok: true, items: [pendingPermission, pendingElicitation] });
     }
     if (call.method === 'live.command' && call.params.method === 'question.answer') {
       assert.ok(call.params.operatorProof?.sig);
       calls.push(['question.answer', call.params.params]);
-      return ok({ callId: call.params.callId, ok: true, status: 'done', result: { settled: true } });
+      if (answerReplyMode === 'empty') {
+        return ok({ callId: call.params.callId, ok: true, status: 'done', result: {} });
+      }
+      if (answerReplyMode === 'wrong_id') {
+        return ok({
+          callId: call.params.callId,
+          ok: true,
+          status: 'done',
+          result: { requestId: 'q_other', state: 'answered', resolvedBy: 'lens', settledAtMs: 1700000000000 },
+        });
+      }
+      const reqId = call.params.params.requestId;
+      const isPerm = call.params.params.payload.method === 'session/request_permission';
+      return ok({
+        callId: call.params.callId,
+        ok: true,
+        status: 'done',
+        result: {
+          requestId: reqId,
+          state: 'answered',
+          resolvedBy: 'lens',
+          ...(isPerm ? { selectedOptionId: 'allow_once' } : {}),
+          settledAtMs: 1700000001000,
+        },
+      });
     }
     throw new Error(`unexpected method: ${call.method}`);
   });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
   const nexus = await Nexus.connect({ nexusHome: daemon.home });
+  const scope = {
+    capabilities: nexus.capabilities,
+    lookup: (kind, id) => kind === 'Question' ? snapshots.get(id) : undefined,
+  };
   const binding = {
     ...nexus,
     signal: new AbortController().signal,
@@ -214,29 +326,94 @@ test('Question lists pending requests and sends signed answers bound to session 
     transport: {
       write: (bytes, options) => nexus.transport.write(bytes, {
         ...options,
-        authorize: call => permits(call, {
-          capabilities: nexus.capabilities,
-          lookup: (kind, id) => kind === 'Question' && id === pendingQuestion.requestId ? pendingQuestion : undefined,
-        }),
+        authorize: call => permits(call, scope),
       }),
     },
   };
 
+  // Extra live.command envelope key rejected.
+  assert.equal(
+    permits({
+      mode: 'query',
+      method: 'live.command',
+      params: {
+        callId: 'c1',
+        method: 'question.answer',
+        extra: true,
+        params: {
+          sessionId: 's_worker',
+          requestId: 'q_perm_1',
+          payload: { method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'selected', optionId: 'allow_once' } },
+        },
+      },
+    }, scope),
+    false,
+  );
+
   const listed = await Question.pending(binding, { sessionId: 's_worker' });
   assert.equal(listed.state, 'done');
-  assert.equal(listed.value.items.length, 1);
-  assert.equal(listed.value.items[0].requestId, 'q_perm_1');
+  assert.equal(listed.value.items.length, 2);
 
-  const q = new Question(binding, { requestId: listed.value.items[0].requestId, sessionId: 's_worker' });
-  const answered = await q.answer({ kind: 'permission', optionId: 'allow_once' }, { reason: 'operator approved' });
-  assert.equal(answered.state, 'done');
-  assert.equal(answered.value.settled, true);
+  // Session-filtered pending returning a foreign session settles unknown.
+  pendingLeakOtherSession = true;
+  assert.equal((await Question.pending(binding, { sessionId: 's_worker' })).state, 'unknown');
+  pendingLeakOtherSession = false;
+
+  // 1. Permission payload with real DecisionReplyOk receipt.
+  const qPerm = new Question(binding, { requestId: 'q_perm_1', sessionId: 's_worker' });
+  const permAnswered = await qPerm.answer(
+    { method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'selected', optionId: 'allow_once' } },
+    { reason: 'operator approved' },
+  );
+  assert.equal(permAnswered.state, 'done');
+  assert.equal(permAnswered.value.requestId, 'q_perm_1');
+  assert.equal(permAnswered.value.state, 'answered');
+  assert.equal(permAnswered.value.resolvedBy, 'lens');
+  assert.equal(permAnswered.value.selectedOptionId, 'allow_once');
+  assert.equal(permAnswered.value.settledAtMs, 1700000001000);
+
+  // 2. Elicitation payload with real DecisionReplyOk receipt.
+  const qElic = new Question(binding, { requestId: 'q_elic_1', sessionId: 's_worker' });
+  const elicAnswered = await qElic.answer(
+    { method: 'elicitation/create', runtimeId: 'rt_worker', action: 'accept', content: { env: 'prod' } },
+  );
+  assert.equal(elicAnswered.state, 'done');
+  assert.equal(elicAnswered.value.requestId, 'q_elic_1');
+  assert.equal(elicAnswered.value.settledAtMs, 1700000001000);
+
+  // Empty {} or mismatched requestId receipt settles unknown (never done).
+  answerReplyMode = 'empty';
+  assert.equal(
+    (await qPerm.answer({ method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'cancelled' } })).state,
+    'unknown',
+  );
+  answerReplyMode = 'wrong_id';
+  assert.equal(
+    (await qPerm.answer({ method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'cancelled' } })).state,
+    'unknown',
+  );
+  answerReplyMode = 'ok';
+
+  // Mismatched method or runtimeId vs pending snapshot is rejected by permits before touching the wire.
+  assert.equal(
+    (await qPerm.answer({ method: 'elicitation/create', runtimeId: 'rt_worker', action: 'accept' })).state,
+    'not_reached',
+  );
+  assert.equal(
+    (await qPerm.answer({ method: 'session/request_permission', runtimeId: 'rt_wrong', outcome: { outcome: 'cancelled' } })).state,
+    'not_reached',
+  );
 
   // Stale/changed sessionId fails permits before touching the wire.
-  pendingQuestion.sessionId = 's_other';
-  const stale = await q.answer({ kind: 'permission', optionId: 'allow_once' });
-  assert.equal(stale.state, 'not_reached');
-  assert.deepEqual(calls.map(([m]) => m), ['questions.pending', 'question.answer']);
+  pendingPermission.sessionId = 's_other';
+  assert.equal(
+    (await qPerm.answer({ method: 'session/request_permission', runtimeId: 'rt_worker', outcome: { outcome: 'cancelled' } })).state,
+    'not_reached',
+  );
+  assert.deepEqual(
+    calls.map(([m]) => m),
+    ['questions.pending', 'questions.pending', 'question.answer', 'question.answer', 'question.answer', 'question.answer'],
+  );
 });
 
 test('Message.notifyBoard sends durable notification.send with fixed source, classifies muted as refused, and stays blocked in window permits', async t => {
@@ -339,7 +516,9 @@ test('Message.notifyBoard sends durable notification.send with fixed source, cla
 
   // Correlated already_settled on question.answer maps to refused (not unknown).
   enforced = false;
-  const settled = await new Question(hostBinding, { requestId: 'q_1', sessionId: 's_1' }).answer({ kind: 'permission', optionId: 'allow' });
+  const settled = await new Question(hostBinding, { requestId: 'q_1', sessionId: 's_1' }).answer(
+    { method: 'session/request_permission', runtimeId: 'rt_1', outcome: { outcome: 'selected', optionId: 'allow_once' } },
+  );
   assert.equal(settled.state, 'refused');
   assert.equal(settled.reason, 'already_settled');
   assert.equal(typeof Question.decodePending, 'function');

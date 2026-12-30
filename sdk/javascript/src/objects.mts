@@ -49,8 +49,11 @@ export {
 export {
   Question,
   permitsQuestion,
+  type ElicitationAnswerPayload,
   type PendingQuestionsResult,
+  type PermissionAnswerPayload,
   type QuestionAnswerPayload,
+  type QuestionAnswerReceipt,
   type QuestionSnapshot,
 } from './question.mjs';
 
