@@ -132,3 +132,29 @@ async fn bounded_snapshot_never_exceeds_budget_when_non_turn_sections_dominate()
         "shedding snapshot sections must mark snapshot truncated"
     );
 }
+
+#[tokio::test]
+async fn fresh_health_or_removal_supersedes_a_coalesced_warning() {
+    use nexus::daemon::core_events::SubscriberDelivery;
+    for remove in [false, true] {
+        let hub = Arc::new(CoreEventHub::with_limits(1, 4096));
+        let (sub, _) = hub.subscribe(all_live_filter());
+        hub.publish_queue_state(None, "other", json!({"pending": 1}), 1);
+        hub.publish_agent_health(Some("a".into()), "s", 2, json!({"healthy": false}));
+        let _ = sub.next().await;
+        if remove {
+            hub.retain_agent_health_sessions(&HashSet::new(), 3);
+        } else {
+            hub.publish_agent_health(Some("a".into()), "s", 3, json!({"healthy": true}));
+        }
+        // Queue changes come after coalesced health. The marker must follow
+        // recovery immediately without replaying the warning.
+        hub.publish_queue_state(None, "marker", json!({"pending": 0}), 4);
+        let SubscriberDelivery::Frame { frame, .. } = sub.next().await else { panic!("missing recovery") };
+        assert_eq!(frame.event, EVENT_LIVE_AGENT_HEALTH);
+        assert_eq!(frame.data["healthy"], true);
+        assert_eq!(frame.data["removed"] == true, remove);
+        let SubscriberDelivery::Frame { frame, .. } = sub.next().await else { panic!("missing marker") };
+        assert_eq!(frame.session_id.as_deref(), Some("marker"));
+    }
+}

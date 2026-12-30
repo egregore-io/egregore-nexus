@@ -136,7 +136,9 @@ pub async fn handle_agents_roster(
 
     // Live readers already share a single event-driven doctor scan. A standalone
     // roster still needs a snapshot, without any per-chat privileged request.
-    if !state.core_events.has_health_subscriber() {
+    let expired = state.core_events.health_deadline.borrow()
+        .is_some_and(|due| due <= nexus_common::now());
+    if expired || !state.core_events.has_health_subscriber() {
         Box::pin(state.publish_agent_health_snapshot(None)).await;
     }
 

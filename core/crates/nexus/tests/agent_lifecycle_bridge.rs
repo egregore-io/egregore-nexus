@@ -661,9 +661,20 @@ async fn live_agent_health_delivers_snapshot_and_deduplicates_unchanged_updates(
     // millisecond age counters emits 0 frames.
     let initial = health_list[0].clone();
     assert_eq!(initial["health"], *health);
-    for private in ["private", "secret", "4321", "2147483647", "muxHostExe", "quotaAccountRef"] {
-        assert!(!initial.to_string().contains(private), "unsafe health event: {initial}");
-    }
+    assert_eq!(initial, json!({
+        "agentId": "a_health",
+        "sessionId": "s_health",
+        "registryActive": true,
+        "healthy": false,
+        "discrepancies": health["reasons"],
+        "health": health,
+        "checkedAtMs": initial["checkedAtMs"].as_i64().unwrap(),
+    }));
+    assert!(health["reasons"].as_array().unwrap().iter().all(|reason| matches!(
+        reason.as_str(),
+        Some("process_dead" | "backend_unavailable" | "quota_exhausted" | "external_holder" |
+             "inconsistent_state" | "prompt_not_ready" | "input_unresponsive")
+    )));
     let mut same_health_newer_ts = initial.clone();
     same_health_newer_ts["checkedAtMs"] = json!(now() + 9999);
     same_health_newer_ts["oldestPendingAgeMs"] = json!(12_345);

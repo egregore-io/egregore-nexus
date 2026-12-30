@@ -369,3 +369,30 @@ async fn delivery_stalled_ignores_message_pending_on_other_session() {
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+#[tokio::test]
+async fn live_stall_expires_without_another_delivery_or_roster_read() {
+    use nexus::daemon::core_events::{CoreEventFilter, SubscriberDelivery, EVENT_LIVE_AGENT_HEALTH};
+    let (_dir, store, state) = open_split_state("doctor-stall-expiry").await;
+    let sid = SessionId("s_stall_expiry".into());
+    register_agent(&state, &store, "a_stall_expiry", &sid, "worker", "ck_expiry").await;
+    let at = nexus_common::now() - 30 * 60 * 1_000 + 2_000;
+    insert_message_and_enqueue(&store, "m_expiry", &sid, at - 1, "pending").await;
+    record_stall_event(&store, "worker", &sid, "m_expiry", at).await;
+    let (sub, _) = state.core_events.subscribe(CoreEventFilter {
+        events: [EVENT_LIVE_AGENT_HEALTH.into()].into(),
+        sessions: Some([sid.0.clone()].into()),
+        ..Default::default()
+    });
+    state.ensure_agent_health_watcher();
+    state.publish_agent_health_snapshot(None).await;
+    let next = || async {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(6), sub.next())
+            .await.expect("health event before timeout");
+        let SubscriberDelivery::Frame { frame, .. } = event else { panic!("health gap") };
+        frame.data["health"]["reasons"].as_array().unwrap().clone()
+    };
+    assert!(next().await.contains(&serde_json::json!("delivery_stalled")));
+    assert!(!next().await.contains(&serde_json::json!("delivery_stalled")));
+    state.teardown_owned_transports_for_shutdown().await;
+}
