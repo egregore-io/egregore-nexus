@@ -141,7 +141,7 @@ fn is_authenticated_proxy_routing_plugin(
         })
 }
 
-fn is_authenticated_proxy_dependent_plugin(
+pub(super) fn is_authenticated_proxy_dependent_plugin(
     state: &AppState,
     params: &Value,
     caller: Option<&DaemonIpcCaller>,
@@ -2572,7 +2572,7 @@ mod proxy_access_control_tests {
             "accounts-provider".to_string(),
             active_plugin(
                 "accounts-provider",
-                &[],
+                &["proxy"],
                 &[ACCOUNTS_PROVIDER_CAPABILITY],
                 Some(accounts_tok.clone()),
             ),
@@ -2779,6 +2779,26 @@ mod proxy_access_control_tests {
                 "account_binding.list",
                 json!({}),
             ),
+            (
+                "proxy-mode-unrel",
+                "proxy.mode.get",
+                json!({ "pluginToken": unrelated_tok }),
+            ),
+            (
+                "proxy-mode-missing",
+                "proxy.mode.get",
+                json!({}),
+            ),
+            (
+                "proxy-status-unrel",
+                "proxy.status",
+                json!({ "pluginToken": unrelated_tok }),
+            ),
+            (
+                "proxy-status-missing",
+                "proxy.status",
+                json!({}),
+            ),
         ] {
             let resp = send(req_id, Some(strict_operator()), method, params, same_uid.clone()).await;
             assert!(
@@ -2787,6 +2807,26 @@ mod proxy_access_control_tests {
                     Some(codes::UNAUTHORIZED | codes::FORBIDDEN)
                 ),
                 "expected {req_id} ({method}) to be denied with auth error under strict policy: {resp:?}"
+            );
+        }
+
+        // 4b. Same-UID proxy-dependent plugin succeeds on proxy.mode.get and proxy.status
+        // under strict policy without a controlling TTY.
+        for (req_id, method) in [
+            ("proxy-mode-accounts", "proxy.mode.get"),
+            ("proxy-status-accounts", "proxy.status"),
+        ] {
+            let resp = send(
+                req_id,
+                Some(strict_operator()),
+                method,
+                json!({ "pluginToken": accounts_tok }),
+                same_uid.clone(),
+            )
+            .await;
+            assert!(
+                resp.error.is_none(),
+                "expected {req_id} ({method}) ok with proxy-dependent token: {resp:?}"
             );
         }
 
