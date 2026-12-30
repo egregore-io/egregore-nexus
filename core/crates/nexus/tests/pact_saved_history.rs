@@ -3274,6 +3274,28 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
     use nexus_store::repos::{
         AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
     };
+    async fn bind_session(store: &Store, program: &str, sid: &str, aid: &str) {
+        Sessions::new(store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some("hook-fixture".into()),
+                agent: Some(program.into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("hook-fixture-key".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(store)
+            .set_agent_id(&SessionId(sid.into()), aid)
+            .await
+            .unwrap();
+    }
     for program in ["claude", "codex", "opencode", "agy"] {
         let fx = PactTestFixture::create();
         let db = fx.nexus_home.join("nexus.db");
@@ -3301,26 +3323,7 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
                 })
                 .await
                 .unwrap();
-            Sessions::new(store)
-                .create(NewSession {
-                    session_id: SessionId(sid.into()),
-                    name: Some("hook-fixture".into()),
-                    agent: Some(program.into()),
-                    kind: "agent".into(),
-                    role: None,
-                    tier: "agent".into(),
-                    harness_session_id: None,
-                    client_key: Some("hook-fixture-key".into()),
-                    cwd: None,
-                    project: "default".into(),
-                    transport: None,
-                })
-                .await
-                .unwrap();
-            Sessions::new(store)
-                .set_agent_id(&SessionId(sid.into()), aid)
-                .await
-                .unwrap();
+            bind_session(store, program, sid, aid).await;
             AgentRuntimes::new(store)
                 .create(NewAgentRuntime {
                     runtime_id: sid.into(),
@@ -3376,6 +3379,9 @@ async fn installed_recorder_owns_only_turns_started_while_attached() {
                     before = page["nextBefore"].clone();
                     assert_eq!(before.is_string(), i > 0);
                 }
+                // Boot reconciliation clears live sessions. Rebind the returning
+                // harness only after checking history with no live process.
+                bind_session(&state.store, program, sid, aid).await;
                 recorder = Some(attach_recorder(&mut state).await);
             }
             for (ord, kind) in [
