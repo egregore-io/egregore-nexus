@@ -2011,6 +2011,49 @@ impl PactRecorderSupervisor {
         }
     }
 
+    /// The dedicated recorder is not a worker-pool plugin. Bind its receipts to
+    /// the live, unreaped hook-runner child, never the fence or a second copy.
+    pub(crate) fn owns_receipt_peer(
+        &self,
+        pid: u32,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+    ) -> bool {
+        let Some(runner) = self.runner.lock().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        let Ok(mut child) = runner.child.try_lock() else { return false };
+        let Some(child) = child.as_mut() else { return false };
+        if child.id() != Some(pid) || !matches!(child.try_wait(), Ok(None)) {
+            return false;
+        }
+        let Some(start) = probe.process_start_ticks(pid).filter(|ticks| *ticks > 0) else {
+            return false;
+        };
+        let home = &self.config.nexus_home;
+        let Ok(registry) = load_registry(home) else { return false };
+        let Some(binary) = discover_plugin_recorder_binary(home, &registry) else { return false };
+        if self.config.binary.canonicalize().ok().as_ref() != Some(&binary)
+            || probe.process_exe(pid).and_then(|p| p.canonicalize().ok()).as_ref() != Some(&binary)
+        {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(image) = std::fs::metadata(format!("/proc/{pid}/exe")) else { return false };
+            let Ok(file) = std::fs::metadata(&binary) else { return false };
+            if (image.dev(), image.ino()) != (file.dev(), file.ino()) {
+                return false;
+            }
+        }
+        self.terminal_error().is_none() && runner.is_alive()
+            && probe.process_start_ticks(pid) == Some(start)
+            && matches!(child.try_wait(), Ok(None))
+            && self.runner.lock().is_ok_and(|slot| {
+                slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &runner))
+            })
+    }
+
     pub fn is_healthy(&self) -> bool {
         if self.terminal_error().is_some() {
             return false;

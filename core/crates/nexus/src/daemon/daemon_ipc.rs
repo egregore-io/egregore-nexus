@@ -67,6 +67,7 @@ pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
 #[derive(Debug, Default)]
 struct VerifiedIpcIdentityContext {
     lease: Option<super::routing::IdentityLease>,
+    recorder_receipt: Option<Box<super::proxy_control::events::ProxyDeliveryEvent>>,
     /// True only when the daemon itself rewrote `request.caller` to a verified system identity
     /// (never settable from wire input).
     daemon_stamped_system_caller: bool,
@@ -1583,6 +1584,21 @@ async fn verified_gateway_forwarder(
     super::handle_binding::is_verified_gateway_candidate(home.to_path_buf(), peer).await
 }
 
+/// Only the notification emitted after a successful recorder write.
+fn recorder_receipt(params: &serde_json::Value) -> Option<super::proxy_control::events::ProxyDeliveryEvent> {
+    let fields = params.as_object()?;
+    if fields.keys().any(|key| !matches!(key.as_str(),
+        "kind" | "tier" | "agentId" | "sessionId" | "clientMessageId" | "traceId" | "ts"))
+        || params["kind"] != "pact_recorded" || params["tier"] != "pact"
+        || ["agentId", "sessionId", "clientMessageId"].iter().any(|key| {
+            !params[*key].as_str().is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return None;
+    }
+    serde_json::from_value(params.clone()).ok()
+}
+
 /// Unified T-1234 + T-1241 + T-1225 + T-940 peer provenance, process-ancestry, session-key-proof,
 /// operator-TTY, script system-identity, and sender-kind provenance verification gate.
 ///
@@ -1672,6 +1688,27 @@ async fn verify_request_process_identity(
         _ => None,
     };
     if let Some(pid) = pid {
+        if let DaemonIpcCall::Query { method, params } = &request.call {
+            if method == "proxy.event" {
+                if let Some(feeder) = state.ws.gateway_stream_publisher()
+                    .and_then(|gateway| gateway.daemon_pact_feeder())
+                {
+                    if feeder.is_healthy() && feeder.supervisor()
+                        .is_some_and(|recorder| recorder.owns_receipt_peer(pid, probe))
+                    {
+                        verify_operator_provenance_with_probe(provenance, probe)
+                            .map_err(|reason| (codes::UNAUTHORIZED, reason.message()))?;
+                        let receipt = recorder_receipt(params)
+                            .ok_or_else(|| (codes::FORBIDDEN, "invalid recorder receipt".into()))?;
+                        request.caller = None;
+                        return Ok(VerifiedIpcIdentityContext {
+                            recorder_receipt: Some(Box::new(receipt)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
         let manager = &state.plugin_manager;
         if let Some(id) = manager.worker_pool().direct_program(manager, pid, probe)
             .map_err(|reason| (codes::UNAUTHORIZED, reason.into()))?
@@ -3168,6 +3205,20 @@ async fn handle_request_inner(
         Ok(ctx) => ctx,
         Err((code, reason)) => return failure(request_id, code, reason),
     };
+    if let Some(receipt) = verified_ctx.recorder_receipt.take() {
+        let sid = nexus_contracts::SessionId(receipt.session_id.clone().unwrap_or_default());
+        let session = nexus_store::repos::Sessions::new(&state.store)
+            .find_by_session_id(&sid).await;
+        if !matches!(session, Ok(Some(row)) if row.agent_id == receipt.agent_id) {
+            return failure(request_id, codes::FORBIDDEN, "recorder session owner unavailable");
+        }
+        return match Box::pin(super::proxy_control::events::ingest_proxy_event_for_verified_plugin(
+            state, *receipt,
+        )).await {
+            Ok(ack) => DaemonIpcResponse::success(request_id, serde_json::to_value(ack).unwrap()),
+            Err(error) => store_failure(request_id, error),
+        };
+    }
     let lease = verified_ctx.lease.take();
     match sending_plugin(state, &request.call, provenance, probe) {
         Ok(None) => {}

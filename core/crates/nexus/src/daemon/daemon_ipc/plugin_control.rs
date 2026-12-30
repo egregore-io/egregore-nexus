@@ -2766,6 +2766,22 @@ mod proxy_access_control_tests {
             }
         };
 
+        let receipt = json!({
+            "kind": "pact_recorded", "tier": "pact", "agentId": "a_bound",
+            "sessionId": "s_proxy_test", "clientMessageId": "message", "ts": 123,
+        });
+        let parse = crate::daemon::daemon_ipc::recorder_receipt;
+        assert!(parse(&receipt).is_some());
+        for (key, value) in [("kind", "input_seen"), ("tier", "proxy"),
+            ("clientMessageId", ""), ("accountLoginHandle", "other")] {
+            let mut changed = receipt.clone();
+            changed[key] = json!(value);
+            assert!(parse(&changed).is_none());
+        }
+        let unverified = send("unverified-receipt", Some(strict_operator()),
+            "proxy.event", receipt, same_uid.clone()).await;
+        assert!(unverified.error.is_some(), "a receipt alone cannot identify the runner");
+
         // 1. Same-UID proxy.routing plugin succeeds on proxy.event and proxy.raw_stream.ingest.
         let ev_ok = send(
             "ev-ok",
