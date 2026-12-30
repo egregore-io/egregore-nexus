@@ -164,9 +164,13 @@ async fn start_test_daemon(
     AppState,
 ) {
     let home = tempfile::tempdir().expect("tempdir");
-    let store = Arc::new(Store::open(":memory:").await.expect("open memory store"));
+    let config = Config {
+        db_path: home.path().join("nexus.db").to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let store = Arc::new(Store::open(&config.db_path).await.expect("open test store"));
     store.migrate().await.expect("migrate");
-    let state = AppState::wire(store, &Config::default())
+    let state = AppState::wire(store, &config)
         .with_nexus_home(home.path().to_string_lossy().into_owned());
     state
         .wait_for_runtime_identity_ready()
