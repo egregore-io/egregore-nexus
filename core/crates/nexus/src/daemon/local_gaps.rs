@@ -476,18 +476,33 @@ pub(crate) async fn handle_notification_feed(
     }
     let mut raw_notifs: Vec<RawNotif> = Vec::new();
     let mut notif_message_ids: HashSet<String> = HashSet::new();
-    match state
-        .store
-        .identity_conn()
-        .query(
-            "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
-             FROM gateway_notifications \
-             ORDER BY created_at DESC, notification_id DESC \
-             LIMIT ?1",
-            params![MAX_SOURCE_SCAN_ROWS],
-        )
-        .await
-    {
+    let notif_query = if let Some(b) = before {
+        state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
+                 FROM gateway_notifications \
+                 WHERE created_at < ?1 \
+                 ORDER BY created_at DESC, notification_id DESC \
+                 LIMIT ?2",
+                params![b, MAX_SOURCE_SCAN_ROWS],
+            )
+            .await
+    } else {
+        state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
+                 FROM gateway_notifications \
+                 ORDER BY created_at DESC, notification_id DESC \
+                 LIMIT ?1",
+                params![MAX_SOURCE_SCAN_ROWS],
+            )
+            .await
+    };
+    match notif_query {
         Ok(mut rows) => {
             while let Some(row) = rows.next().await.map_err(|e| ContractError {
                 code: codes::INTERNAL_ERROR,
@@ -692,20 +707,37 @@ pub(crate) async fn handle_notification_feed(
         settled_at: Option<i64>,
     }
     let mut raw_failures: Vec<RawDeliveryFailure> = Vec::new();
-    match state
-        .store
-        .identity_conn()
-        .query(
-            "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
-                    created_at, updated_at \
-             FROM delivery_obligations \
-             WHERE state IN ('error', 'unknown', 'failed') \
-             ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC \
-             LIMIT ?1",
-            params![MAX_SOURCE_SCAN_ROWS],
-        )
-        .await
-    {
+    let fail_query = if let Some(b) = before {
+        state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                        created_at, updated_at \
+                 FROM delivery_obligations \
+                 WHERE state IN ('error', 'unknown', 'failed') \
+                   AND COALESCE(updated_at, created_at, 0) < ?1 \
+                 ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC \
+                 LIMIT ?2",
+                params![b, MAX_SOURCE_SCAN_ROWS],
+            )
+            .await
+    } else {
+        state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT message_id, recipient_agent_id, recipient_runtime_id, state, \
+                        created_at, updated_at \
+                 FROM delivery_obligations \
+                 WHERE state IN ('error', 'unknown', 'failed') \
+                 ORDER BY COALESCE(updated_at, created_at, 0) DESC, message_id DESC \
+                 LIMIT ?1",
+                params![MAX_SOURCE_SCAN_ROWS],
+            )
+            .await
+    };
+    match fail_query {
         Ok(mut rows) => {
             while let Ok(Some(row)) = rows.next().await {
                 let message_id = match opt_non_empty(row.get::<Option<String>>(0).unwrap_or(None)) {

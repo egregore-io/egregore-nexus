@@ -788,6 +788,63 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
 }
 
 #[tokio::test]
+async fn notification_feed_pages_past_scan_cap_with_before() {
+    let (_dir, state) = setup_state().await;
+    state
+        .store
+        .identity_conn()
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS gateway_notifications (
+                notification_id TEXT PRIMARY KEY,
+                message_id TEXT,
+                source TEXT,
+                target_json TEXT,
+                summary TEXT,
+                body TEXT,
+                created_at INTEGER
+            );",
+        )
+        .await
+        .unwrap();
+
+    // Seed 1,005 notifications so the oldest 5 lie beyond MAX_SOURCE_SCAN_ROWS (1,000).
+    let base_ts = 1_700_000_000_000i64;
+    let mut sql = String::from("BEGIN;");
+    for i in 0..1_005i64 {
+        let ts = base_ts + i;
+        sql.push_str(&format!(
+            "INSERT INTO gateway_notifications \
+             (notification_id, message_id, source, target_json, summary, body, created_at) \
+             VALUES ('n_{i}', NULL, 'cron', '{{}}', 'job {i}', 'ok', {ts});"
+        ));
+    }
+    sql.push_str("COMMIT;");
+    state
+        .store
+        .identity_conn()
+        .execute_batch(&sql)
+        .await
+        .unwrap();
+
+    let oldest = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "notification.feed",
+        json!({ "kind": "notification", "limit": 200, "before": base_ts + 5 }),
+    )
+    .await;
+    assert!(oldest.error.is_none(), "{:?}", oldest.error);
+    let items = oldest.result.unwrap()["items"].as_array().cloned().unwrap();
+    assert_eq!(
+        items.len(),
+        5,
+        "before cursor must reach rows past scan cap"
+    );
+    assert_eq!(items[0]["id"], "n_4");
+    assert_eq!(items[4]["id"], "n_0");
+}
+
+#[tokio::test]
 async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
     let (_dir, state) = setup_state().await;
     let owner_id = state
