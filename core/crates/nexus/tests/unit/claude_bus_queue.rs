@@ -1390,3 +1390,218 @@ async fn claude_fresh_enqueue_evidence_survives_idle_submit_hook_until_credit() 
     assert!(tracked.transcript_credited);
     assert!(!tracked.was_native_queued);
 }
+
+#[tokio::test]
+async fn claude_receipt_attribution_is_invariant_to_timestamps_across_same_file_repeats_and_rotation()
+{
+    use nexus_harness_claude::native::forwarder::{file_identity, ClaudeHookObservationSink};
+    use nexus_harness_claude::native::transcript::{
+        TranscriptQueueOperation, TranscriptQueueOperationKind, TranscriptUserInput,
+    };
+    use std::io::Write as _;
+
+    // Vary ONLY row timestamps across earlier (-60s), equal (0), and later (+60s): every single
+    // attribution decision (same-file post-fence admit, same-file pre-fence reject, repeated send
+    // send-order credit, rotated plain-text replay -> unknown, rotated embedded bus ID -> admit
+    // once + fence replay, and queue-operation enqueue) must be 100% invariant.
+    for delta_ms in [-60_000_i64, 0_i64, 60_000_i64] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        std::fs::write(&path, "{\"seed\":1}\n").unwrap();
+        let meta0 = std::fs::symlink_metadata(&path).unwrap();
+        let fid1 = file_identity(&meta0);
+        let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+        ClaudeHookObservationSink::observe_transcript_source(
+            &*completion,
+            &path,
+            Some(&fid1),
+            meta0.len(),
+        );
+
+        // 1. Repeated identical sends ("ok", "ok") on the same file:
+        //    - Pre-Enter row at or before refreshed EOF is rejected regardless of timestamp.
+        //    - First post-Enter row credits send 1 only (never send 2), regardless of timestamp.
+        //    - Second post-Enter row credits send 2, regardless of timestamp.
+        let reg1 = completion.register_accepted_input("ok", Arc::new(NoopBusAcceptance));
+        completion.hold_receipts_until_enter("ok", Arc::new(|| false));
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(f, "{{\"pre\":\"ok\"}}").unwrap();
+            f.flush().unwrap();
+        }
+        let pre_eof = std::fs::symlink_metadata(&path).unwrap().len();
+        completion.release_receipts_after_enter("ok");
+
+        let reg2 = completion.register_accepted_input("ok", Arc::new(NoopBusAcceptance));
+        completion.hold_receipts_until_enter("ok", Arc::new(|| false));
+        completion.release_receipts_after_enter("ok");
+
+        let base_ms = nexus_common::now();
+        let stamped_ms = u64::try_from((base_ms + delta_ms).max(1)).unwrap();
+
+        // Pre-Enter enqueue and user row must be rejected even with +60s timestamp.
+        completion.observe_queue_operations(&[TranscriptQueueOperation {
+            kind: TranscriptQueueOperationKind::Enqueue,
+            content: Some("ok".into()),
+            session_id: Some("native".into()),
+            at_ms: Some(stamped_ms),
+            end_offset: pre_eof,
+        }]);
+        assert!(
+            !reg1.is_queued_in_active_turn(),
+            "delta={delta_ms}: pre-Enter enqueue must be rejected"
+        );
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "ok".into(),
+                at_ms: Some(stamped_ms),
+                end_offset: pre_eof,
+            }])
+            .await;
+        assert!(
+            !reg1.was_accepted() && !reg2.was_accepted(),
+            "delta={delta_ms}: pre-Enter row must be rejected"
+        );
+
+        // Post-Enter enqueue at post_eof1 binds send 1 regardless of earlier/equal/later clock.
+        let post_eof1 = pre_eof + 64;
+        completion.observe_queue_operations(&[TranscriptQueueOperation {
+            kind: TranscriptQueueOperationKind::Enqueue,
+            content: Some("ok".into()),
+            session_id: Some("native".into()),
+            at_ms: Some(stamped_ms),
+            end_offset: post_eof1,
+        }]);
+        assert!(
+            reg1.is_queued_in_active_turn(),
+            "delta={delta_ms}: post-Enter same-file enqueue must bind oldest send"
+        );
+        assert!(
+            !reg2.is_queued_in_active_turn(),
+            "delta={delta_ms}: single enqueue must not bind second identical send"
+        );
+
+        // First post-Enter transcript row credits send 1 only.
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "ok".into(),
+                at_ms: Some(stamped_ms),
+                end_offset: post_eof1,
+            }])
+            .await;
+        assert!(
+            reg1.was_accepted(),
+            "delta={delta_ms}: first post-Enter row must credit send 1"
+        );
+        assert!(
+            !reg2.was_accepted(),
+            "delta={delta_ms}: first post-Enter row must not credit send 2"
+        );
+
+        // Replaying the same offset row never credits send 2.
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "ok".into(),
+                at_ms: Some(stamped_ms),
+                end_offset: post_eof1,
+            }])
+            .await;
+        assert!(!reg2.was_accepted());
+
+        // Second post-Enter transcript row credits send 2.
+        let post_eof2 = post_eof1 + 64;
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "ok".into(),
+                at_ms: Some(stamped_ms),
+                end_offset: post_eof2,
+            }])
+            .await;
+        assert!(
+            reg2.was_accepted(),
+            "delta={delta_ms}: second post-Enter row must credit send 2"
+        );
+
+        // 2. Rotation to a different file identity (`fid1` -> `fid2`):
+        //    - Plain text without embedded ID or independent continuity MUST remain unknown even
+        //      with a +60s future timestamp (prevents copied/replayed rows admitting on rotation).
+        //    - Embedded bus ID MUST be admitted across rotation regardless of earlier/equal/later
+        //      timestamp, and a replay of that same row is fenced.
+        let reg_rot_plain =
+            completion.register_accepted_input("copied on rotate", Arc::new(NoopBusAcceptance));
+        let bus_text = "<nexus-batch>  <nexus id=\"m_88888888888888888888888888888888\" from=\"sender\" kind=\"agent\" scope=\"dm\" target=\"dm:s_peer\" receiver=\"s_peer\">rotated bus</nexus>\n</nexus-batch>\n";
+        let reg_rot_bus =
+            completion.register_bus_accepted_input(bus_text, Arc::new(NoopBusAcceptance));
+
+        let rot_path = tmp.path().join("session.rot.jsonl");
+        std::fs::write(&rot_path, "{\"rotated\":true}\n").unwrap();
+        std::fs::rename(&rot_path, &path).unwrap();
+        let meta_rot = std::fs::symlink_metadata(&path).unwrap();
+        let fid2 = file_identity(&meta_rot);
+        assert_ne!(fid1, fid2);
+        ClaudeHookObservationSink::observe_transcript_source(
+            &*completion,
+            &path,
+            Some(&fid2),
+            meta_rot.len(),
+        );
+
+        completion.observe_queue_operations(&[TranscriptQueueOperation {
+            kind: TranscriptQueueOperationKind::Enqueue,
+            content: Some("copied on rotate".into()),
+            session_id: Some("native".into()),
+            at_ms: Some(stamped_ms),
+            end_offset: 512,
+        }]);
+        assert!(
+            !reg_rot_plain.is_queued_in_active_turn(),
+            "delta={delta_ms}: rotated plain-text enqueue without continuity must not bind"
+        );
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: "copied on rotate".into(),
+                at_ms: Some(stamped_ms),
+                end_offset: 512,
+            }])
+            .await;
+        assert!(
+            !reg_rot_plain.was_accepted(),
+            "delta={delta_ms}: plain-text row on rotation without continuity must stay unknown"
+        );
+
+        // Embedded bus ID on rotation IS admitted regardless of clock.
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: bus_text.into(),
+                at_ms: Some(stamped_ms),
+                end_offset: 768,
+            }])
+            .await;
+        assert!(
+            reg_rot_bus.was_accepted(),
+            "delta={delta_ms}: embedded bus ID on rotation must be admitted regardless of clock"
+        );
+
+        // Replay of the exact same rotated bus row for a second registration is fenced.
+        let reg_rot_bus_dup =
+            completion.register_bus_accepted_input(bus_text, Arc::new(NoopBusAcceptance));
+        completion
+            .accept_transcript_inputs(&[TranscriptUserInput {
+                session_id: Some("native".into()),
+                text: bus_text.into(),
+                at_ms: Some(stamped_ms),
+                end_offset: 768,
+            }])
+            .await;
+        assert!(
+            !reg_rot_bus_dup.was_accepted(),
+            "delta={delta_ms}: replayed rotated bus row must remain fenced"
+        );
+    }
+}

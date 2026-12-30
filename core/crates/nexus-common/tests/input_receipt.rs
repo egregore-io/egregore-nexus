@@ -194,8 +194,9 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
     assert!(next_sec_coarse.is_strictly_after(base_ns));
     assert!(next_sec_coarse.is_not_before_for_same_file_append(base_ns));
 
-    // Rotated file, missing baseline file_id, and offset-0 rows remain strict: reject missing,
-    // older, and same-second coarse timestamps.
+    // Rotated file, missing baseline file_id, and offset-0 rows are rejected regardless of
+    // timestamp (earlier, equal, or later): callers require embedded IDs or independent
+    // structural continuity rather than trusting clocks.
     assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
@@ -228,7 +229,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         0,
         Some(same_sec_coarse)
     ));
-    assert!(row_is_fresh_for_pending(
+    assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -236,7 +237,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         200,
         Some(same_sec_later_ms)
     ));
-    assert!(row_is_fresh_for_pending(
+    assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -244,11 +245,10 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         200,
         Some(next_sec_coarse)
     ));
-    // Unchanged same file requires monotonic byte offset strictly beyond snapshot AND rejects
-    // strictly older coarse seconds or earlier sub-second timestamps, while admitting same-second
-    // coarse whole-second timestamps (e.g. Antigravity RFC 3339 `...Z`), fresh sub-second, or
-    // timestamp-less appends strictly past the offset fence.
-    assert!(!row_is_fresh_for_pending(
+    // Unchanged same file relies strictly on monotonic byte offset strictly beyond the Enter
+    // fence (`row_end_offset > after_offset`) and is 100% invariant to earlier, equal, later, or
+    // missing timestamps.
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -256,7 +256,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         150,
         Some(RowTimestamp::from_unix_ns(base_ns - 5_000_000_000, false))
     ));
-    assert!(!row_is_fresh_for_pending(
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -264,7 +264,7 @@ fn rfc3339_freshness_rejects_same_second_coarse_rows_and_tracks_subsecond_order(
         150,
         Some(prev_sec_coarse)
     ));
-    assert!(!row_is_fresh_for_pending(
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -377,10 +377,12 @@ fn millisecond_rfc3339_timestamp_truncation_admits_same_ms_same_file_append() {
     assert!(same_ms_from_millis.is_not_before_for_same_file_append(base_ns));
     assert!(!same_ms_from_millis.is_strictly_after(base_ns));
 
-    // Strictly earlier millisecond is still rejected even on a same-file append.
+    // Earlier millisecond on a same-file append strictly past the byte fence is STILL admitted
+    // by `row_is_fresh_for_pending` (no clock rejection), while `is_not_before_for_same_file_append`
+    // still reflects raw timestamp ordering.
     let earlier_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.716Z").unwrap();
     assert!(!earlier_ms.is_not_before_for_same_file_append(base_ns));
-    assert!(!row_is_fresh_for_pending(
+    assert!(row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,
@@ -389,11 +391,12 @@ fn millisecond_rfc3339_timestamp_truncation_admits_same_ms_same_file_append() {
         Some(earlier_ms),
     ));
 
-    // Next millisecond is fresh everywhere (including rotation).
+    // Next millisecond on a rotated file is still rejected by `row_is_fresh_for_pending` without
+    // independent continuity or embedded IDs.
     let next_ms = parse_rfc3339_timestamp("2026-11-29T12:00:00.718Z").unwrap();
     assert!(next_ms.is_not_before_for_same_file_append(base_ns));
     assert!(next_ms.is_strictly_after(base_ns));
-    assert!(row_is_fresh_for_pending(
+    assert!(!row_is_fresh_for_pending(
         Some("fid-1"),
         100,
         base_ns,

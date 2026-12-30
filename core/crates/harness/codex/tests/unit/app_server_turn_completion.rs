@@ -390,11 +390,12 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         .take_rollout_user_message_row("fake-thread", &no_ts_row)
         .is_empty());
 
-    // Fresh post-registration subsecond timestamp on rotated file confirms once.
+    // Plain-text row on rotated file without embedded ID or explicit turn_id MUST stay unknown
+    // even with a future post-registration subsecond timestamp (no clock admission on rotation).
     let fresh_ns = after_reg_ns + 50_000;
     let fresh_raw = format_rfc3339_ns(fresh_ns);
-    let fresh_row = crate::app_server::turn_completion::RolloutUserMessageRow {
-        id: Some("msg-fresh-1".into()),
+    let plain_rotated = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-plain-rot".into()),
         text: "ping".into(),
         raw_timestamp: Some(fresh_raw.clone()),
         timestamp: parse_rfc3339_timestamp(&fresh_raw),
@@ -403,8 +404,23 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         turn_id: None,
         thread_id: None,
     };
+    assert!(tracker
+        .take_rollout_user_message_row("fake-thread", &plain_rotated)
+        .is_empty());
+
+    // Explicit turn_id continuity on rotated file confirms once regardless of timestamp.
+    let explicit_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-fresh-1".into()),
+        text: "ping".into(),
+        raw_timestamp: Some(format_rfc3339_ns(after_reg_ns - 60_000_000_000)),
+        timestamp: parse_rfc3339_timestamp(&format_rfc3339_ns(after_reg_ns - 60_000_000_000)),
+        end_offset: 448,
+        file_id: Some("rotated-file".into()),
+        turn_id: Some("t1".into()),
+        thread_id: None,
+    };
     assert_eq!(
-        tracker.take_rollout_user_message_row("fake-thread", &fresh_row),
+        tracker.take_rollout_user_message_row("fake-thread", &explicit_row),
         vec![(
             Some("t1".into()),
             InputReceiptKind::exact_prompt(),
@@ -419,13 +435,14 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
     let replayed = crate::app_server::turn_completion::RolloutUserMessageRow {
         end_offset: 128,
         file_id: Some("rotated-file-2".into()),
-        ..fresh_row
+        turn_id: Some("t2".into()),
+        ..explicit_row
     };
     assert!(tracker
         .take_rollout_user_message_row("fake-thread", &replayed)
         .is_empty());
 
-    // A genuinely new second row confirms the second pending input.
+    // A genuinely new second row with explicit turn_id confirms the second pending input.
     let fresh_ns_2 = nexus_common::time::now_ns() + 50_000;
     let fresh_raw_2 = format_rfc3339_ns(fresh_ns_2);
     let fresh_row_2 = crate::app_server::turn_completion::RolloutUserMessageRow {
@@ -435,7 +452,7 @@ fn codex_rollout_rotation_rejects_copied_old_coarse_same_second_and_replays() {
         timestamp: parse_rfc3339_timestamp(&fresh_raw_2),
         end_offset: 256,
         file_id: Some("rotated-file-2".into()),
-        turn_id: None,
+        turn_id: Some("t2".into()),
         thread_id: None,
     };
     assert_eq!(
@@ -528,9 +545,26 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         }
     };
 
-    // Same-inode append past EOF with explicitly older sub-second timestamp must be rejected.
+    // Same-inode row at or before the pre-registration EOF fence MUST be rejected even with a
+    // future timestamp (file identity + monotonic offset continuity, never clocks).
+    let future_raw = format_rfc3339_ns(after_reg_ns + 60_000_000_000);
+    let pre_fence_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+        id: Some("msg-same-pre-fence".into()),
+        text: "same-ping".into(),
+        raw_timestamp: Some(future_raw.clone()),
+        timestamp: parse_rfc3339_timestamp(&future_raw),
+        end_offset: before_offset,
+        file_id: Some(same_fid.clone()),
+        turn_id: None,
+        thread_id: None,
+    };
+    assert!(tracker
+        .take_rollout_user_message_row("same-thread", &pre_fence_row)
+        .is_empty());
+
+    // Same-inode append strictly past EOF confirms t1 regardless of an earlier clock.
     let older_raw = format_rfc3339_ns(after_reg_ns - 5_000_000_000);
-    let stale_row = crate::app_server::turn_completion::RolloutUserMessageRow {
+    let earlier_post_eof_row = crate::app_server::turn_completion::RolloutUserMessageRow {
         id: Some("msg-same-old".into()),
         text: "same-ping".into(),
         raw_timestamp: Some(older_raw.clone()),
@@ -540,45 +574,16 @@ fn codex_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_append() {
         turn_id: None,
         thread_id: None,
     };
-    assert!(tracker
-        .take_rollout_user_message_row("same-thread", &stale_row)
-        .is_empty());
-
-    // Same-inode append past EOF with strictly older coarse second must be rejected.
-    let prev_sec = same_sec - 1;
-    let prev_coarse_row = crate::app_server::turn_completion::RolloutUserMessageRow {
-        id: Some("msg-same-prev-coarse".into()),
-        text: "same-ping".into(),
-        raw_timestamp: Some(format_rfc3339_ns(prev_sec * 1_000_000_000)),
-        timestamp: Some(RowTimestamp::from_unix_ns(prev_sec * 1_000_000_000, false)),
-        end_offset: before_offset + 96,
-        file_id: Some(same_fid.clone()),
-        turn_id: None,
-        thread_id: None,
-    };
-    assert!(tracker
-        .take_rollout_user_message_row("same-thread", &prev_coarse_row)
-        .is_empty());
-
-    // Same-inode append past EOF with coarse same-second timestamp confirms t1.
-    let coarse_row = crate::app_server::turn_completion::RolloutUserMessageRow {
-        id: Some("msg-same-coarse".into()),
-        text: "same-ping".into(),
-        raw_timestamp: Some(format_rfc3339_ns(same_sec * 1_000_000_000)),
-        timestamp: Some(RowTimestamp::from_unix_ns(same_sec * 1_000_000_000, false)),
-        end_offset: before_offset + 128,
-        file_id: Some(same_fid.clone()),
-        turn_id: None,
-        thread_id: None,
-    };
     assert_eq!(
-        tracker.take_rollout_user_message_row("same-thread", &coarse_row),
+        tracker.take_rollout_user_message_row("same-thread", &earlier_post_eof_row),
         vec![(
             Some("t1".into()),
             InputReceiptKind::exact_prompt(),
             "same-ping".into()
         )]
     );
+
+    let _ = (same_sec, RowTimestamp::from_unix_ns(0, false));
 
     // Same-inode fresh post-registration sub-second append confirms t2.
     let q2 = tracker.queue_accepted_user_input_echo("same-thread", "same-fresh".into());

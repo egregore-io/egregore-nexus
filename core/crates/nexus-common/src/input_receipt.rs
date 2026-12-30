@@ -377,32 +377,49 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Shared native-record post-paste freshness check across same-file appends, file rotations, and
-/// synthetic timestamps.
+/// Shared native-record continuity check based strictly on file identity and monotonic byte
+/// append sequence — never on wall-clock timestamps.
+///
+/// - Same file identity (`Some(before) == Some(actual)` or synthetic `(None, None)`): admits
+///   strictly post-fence appends (`row_end_offset > after_offset`, `row_end_offset > 0`),
+///   invariant to earlier, equal, or later row timestamps.
+/// - File rotation, missing baseline identity, or missing byte offset (`row_end_offset == 0`):
+///   returns `false` so callers require explicit embedded IDs or independent structural continuity
+///   instead of admitting copied/replayed rows from timestamps.
 pub fn row_is_fresh_for_pending(
     before_file_id: Option<&str>,
     after_offset: u64,
-    registered_at_ns: i128,
+    _registered_at_ns: i128,
     row_file_id: Option<&str>,
     row_end_offset: u64,
-    row_timestamp: Option<RowTimestamp>,
+    _row_timestamp: Option<RowTimestamp>,
 ) -> bool {
-    if row_end_offset == 0 {
-        return row_timestamp.is_some_and(|ts| ts.is_strictly_after(registered_at_ns));
+    if row_end_offset == 0 || row_end_offset <= after_offset {
+        return false;
     }
     match (before_file_id, row_file_id) {
-        (Some(before), Some(actual)) if before == actual => {
-            row_end_offset > after_offset
-                && row_timestamp
-                    .is_none_or(|ts| ts.is_not_before_for_same_file_append(registered_at_ns))
-        }
-        (None, None) => {
-            row_end_offset > after_offset
-                && row_timestamp
-                    .is_none_or(|ts| ts.is_not_before_for_same_file_append(registered_at_ns))
-        }
-        _ => row_timestamp.is_some_and(|ts| ts.is_strictly_after(registered_at_ns)),
+        (Some(before), Some(actual)) => before == actual,
+        (None, None) => true,
+        _ => false,
     }
+}
+
+/// True when a row lies at or before the Enter byte fence on the same file identity.
+/// Such rows were already present before Enter and must never credit a pending input,
+/// even when they carry matching text or embedded IDs.
+pub fn row_is_pre_fence_on_same_file(
+    before_file_id: Option<&str>,
+    after_offset: u64,
+    row_file_id: Option<&str>,
+    row_end_offset: u64,
+) -> bool {
+    row_end_offset > 0
+        && row_end_offset <= after_offset
+        && match (before_file_id, row_file_id) {
+            (Some(before), Some(actual)) => before == actual,
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 /// Advance a pending input's transcript file identity and byte EOF fence at the Enter boundary

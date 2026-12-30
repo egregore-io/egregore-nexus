@@ -2198,7 +2198,9 @@ async fn claude_transcript_rotation_rejects_copied_old_coarse_same_second_and_re
         "copied pre-registration, coarse same-second, and timestamp-less rotated rows must not confirm"
     );
 
-    // Append genuinely post-registration sub-second row -> confirms reg1 once.
+    // Appending a plain-text row with even a future timestamp on a rotated file (without
+    // embedded IDs or independent structural continuity) MUST still stay unknown — never admit
+    // copied/rotated plain text by clock.
     let fresh1_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
     let fresh1_row = serde_json::json!({
         "type": "user",
@@ -2216,24 +2218,85 @@ async fn claude_transcript_rotation_rejects_copied_old_coarse_same_second_and_re
             .unwrap();
         writeln!(f, "{fresh1_row}").unwrap();
     }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !reg1.was_accepted(),
+        "plain-text row in rotated file without embedded ID or continuity must stay unknown even with future timestamp"
+    );
+
+    // An embedded bus ID appended to the rotated file DOES confirm regardless of timestamp, and a
+    // second rotation replaying that exact row is fenced by RowIdentityFence.
+    let bus1 = "<nexus-batch>  <nexus id=\"m_11111111111111111111111111111111\" from=\"sender\" kind=\"agent\" scope=\"dm\" target=\"dm:s_peer\" receiver=\"s_peer\">rotate bus</nexus>\n</nexus-batch>\n";
+    let reg_bus1 = completion.register_bus_accepted_input(bus1, observer.clone());
+    replace_file_atomically(
+        &transcript_path,
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-rot-seed-1",
+                "sessionId": "claude-r1",
+                "timestamp": "2020-01-01T00:00:00Z",
+                "message": {"role": "user", "content": "rotated seed 1"}
+            })
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let bus1_row = serde_json::json!({
+        "type": "user",
+        "uuid": "u-bus-rot-1",
+        "sessionId": "claude-r1",
+        "timestamp": "2020-01-01T00:00:00Z",
+        "message": {"role": "user", "content": bus1}
+    })
+    .to_string();
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{bus1_row}").unwrap();
+    }
     tokio::time::timeout(Duration::from_secs(1), async {
-        while !reg1.was_accepted() {
+        while !reg_bus1.was_accepted() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("fresh subsecond row in rotated file confirms first registration");
+    .expect("embedded bus ID confirms across rotation regardless of clock");
 
-    // Register a second identical input and rotate again copying `fresh1_row`: must be fenced.
-    let reg2 = completion.register_accepted_input("rotate prompt", observer.clone());
-    replace_file_atomically(&transcript_path, &format!("{fresh1_row}\n"));
+    // Register a second identical bus input and rotate again replaying `bus1_row`: must be fenced.
+    let reg_bus2 = completion.register_bus_accepted_input(bus1, observer.clone());
+    replace_file_atomically(
+        &transcript_path,
+        &format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-rot-seed-2",
+                "sessionId": "claude-r1",
+                "timestamp": "2020-01-01T00:00:00Z",
+                "message": {"role": "user", "content": "rotated seed 2"}
+            })
+        ),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript_path)
+            .unwrap();
+        writeln!(f, "{bus1_row}").unwrap();
+    }
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
-        !reg2.was_accepted(),
-        "persistent row-identity fence must reject replayed row across rotation"
+        !reg_bus2.was_accepted(),
+        "persistent row-identity fence must reject replayed bus row across rotation"
     );
 
-    let fresh2_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
+    // A genuinely new row appended on the SAME file (different uuid, post-EOF) confirms reg_bus2.
     {
         use std::io::Write as _;
         let mut f = std::fs::OpenOptions::new()
@@ -2245,21 +2308,21 @@ async fn claude_transcript_rotation_rejects_copied_old_coarse_same_second_and_re
             "{}",
             serde_json::json!({
                 "type": "user",
-                "uuid": "u-fresh-2",
+                "uuid": "u-bus-rot-2",
                 "sessionId": "claude-r1",
-                "timestamp": fresh2_ts,
-                "message": {"role": "user", "content": "rotate prompt"}
+                "timestamp": "2020-01-01T00:00:00Z",
+                "message": {"role": "user", "content": bus1}
             })
         )
         .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(1), async {
-        while !reg2.was_accepted() {
+        while !reg_bus2.was_accepted() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("fresh second row confirms second registration");
+    .expect("distinct post-rotation bus row confirms second registration");
     assert_eq!(observer.calls().len(), 2);
     handle.abort();
 }
@@ -2387,7 +2450,8 @@ async fn claude_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_appe
             .unwrap()
     );
 
-    // Append stale sub-second and strictly older coarse-second rows to SAME inode past EOF -> rejected.
+    // Same-inode post-EOF append confirms reg1 even with an earlier clock (no clock rejection),
+    // while a second identical row does not double-credit reg1.
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -2395,7 +2459,7 @@ async fn claude_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_appe
             .unwrap();
         writeln!(
             f,
-            "{}\n{}",
+            "{}",
             serde_json::json!({
                 "type": "user",
                 "uuid": "u-same-old",
@@ -2403,23 +2467,20 @@ async fn claude_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_appe
                 "timestamp": old_ts,
                 "message": {"role": "user", "content": "same inode prompt"}
             }),
-            serde_json::json!({
-                "type": "user",
-                "uuid": "u-same-prev-coarse",
-                "sessionId": "claude-r1-same",
-                "timestamp": prev_sec_coarse_ts,
-                "message": {"role": "user", "content": "same inode prompt"}
-            }),
         )
         .unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    assert!(
-        !reg1.was_accepted(),
-        "same-inode append carrying stale sub-second or prior-second coarse timestamp must not confirm"
-    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !reg1.was_accepted() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("same-inode post-EOF append confirms reg1 regardless of earlier clock");
 
-    // Same-inode coarse same-second append past EOF confirms reg1.
+    // Same-inode coarse same-second append past EOF confirms a second registration cleanly.
+    let reg_coarse = completion.register_accepted_input("same inode coarse", observer.clone());
+    let _ = prev_sec_coarse_ts;
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -2433,18 +2494,18 @@ async fn claude_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_appe
                 "uuid": "u-same-coarse",
                 "sessionId": "claude-r1-same",
                 "timestamp": same_sec_coarse_ts,
-                "message": {"role": "user", "content": "same inode prompt"}
+                "message": {"role": "user", "content": "same inode coarse"}
             })
         )
         .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(1), async {
-        while !reg1.was_accepted() {
+        while !reg_coarse.was_accepted() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("same-inode coarse same-second append confirms reg1");
+    .expect("same-inode coarse same-second append confirms reg_coarse");
 
     // Same-inode fresh post-registration sub-second append confirms reg_fresh.
     let reg_fresh = completion.register_accepted_input("same inode fresh", observer.clone());
@@ -2501,7 +2562,7 @@ async fn claude_same_inode_rejects_stale_copy_and_accepts_fresh_or_timeless_appe
     })
     .await
     .expect("same-inode timestamp-less append past EOF confirms reg2");
-    assert_eq!(observer.calls().len(), 3);
+    assert_eq!(observer.calls().len(), 4);
     handle.abort();
 }
 

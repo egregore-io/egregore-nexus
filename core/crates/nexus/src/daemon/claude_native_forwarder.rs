@@ -29,8 +29,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nexus_common::input_receipt::{
     carries_expected_ids, normalize_line_endings, queue_carries_expected_ids, queue_preview_prefix,
-    record_ids, refresh_transcript_fence_at_enter, row_is_fresh_for_pending, sha256_hex_parts,
-    unique_queue_prefix, InputReceiptKind, RowIdentityFence, RowTimestamp,
+    record_ids, refresh_transcript_fence_at_enter, row_is_fresh_for_pending,
+    row_is_pre_fence_on_same_file, sha256_hex_parts, unique_queue_prefix, InputReceiptKind,
+    RowIdentityFence, RowTimestamp,
 };
 use nexus_common::NexusError;
 use nexus_contracts::ids::SessionId;
@@ -2760,16 +2761,6 @@ impl ClaudeTurnCompletion {
                         {
                             continue;
                         }
-                        if !row_is_fresh_for_pending(
-                            pending.transcript_file_id.as_deref(),
-                            pending.transcript_after_offset,
-                            pending.registered_at_ns,
-                            current_file_id.as_deref(),
-                            row.input.end_offset,
-                            row.timestamp,
-                        ) {
-                            continue;
-                        }
                         let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
                             InputReceiptKind::BusEnvelope { expected_ids }
                                 if !expected_ids.is_empty() =>
@@ -2803,6 +2794,30 @@ impl ClaudeTurnCompletion {
                                 || classify_submitted_prompt(&pending.text, &row.input.text) == pass
                         };
                         if !matched {
+                            continue;
+                        }
+                        if row_is_pre_fence_on_same_file(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            current_file_id.as_deref(),
+                            row.input.end_offset,
+                        ) {
+                            continue;
+                        }
+                        // Continuity is proven by either (a) unique embedded message IDs carried
+                        // by the row (safe even across file rotation, fenced by RowIdentityFence)
+                        // or (b) same-file identity + monotonic append offset strictly past Enter.
+                        // Never use clocks to admit rotated plain text or reject post-fence rows.
+                        let has_continuity = expected_ids.is_some()
+                            || row_is_fresh_for_pending(
+                                pending.transcript_file_id.as_deref(),
+                                pending.transcript_after_offset,
+                                pending.registered_at_ns,
+                                current_file_id.as_deref(),
+                                row.input.end_offset,
+                                row.timestamp,
+                            );
+                        if !has_continuity {
                             continue;
                         }
                         if entry_is_bus {
@@ -2908,27 +2923,18 @@ impl ClaudeTurnCompletion {
                     {
                         continue;
                     }
-                    if !row_is_fresh_for_pending(
-                        pending.transcript_file_id.as_deref(),
-                        pending.transcript_after_offset,
-                        pending.registered_at_ns,
-                        current_file_id.as_deref(),
-                        op.end_offset,
-                        op_timestamp,
-                    ) {
-                        continue;
-                    }
                     if pending.native_session.is_some()
                         && op.session_id.is_some()
                         && pending.native_session != op.session_id
                     {
                         continue;
                     }
-                    let (entry_is_bus, matched) = match &pending.receipt_kind {
+                    let (entry_is_bus, has_embedded_ids, matched) = match &pending.receipt_kind {
                         InputReceiptKind::BusEnvelope { expected_ids }
                             if !expected_ids.is_empty() =>
                         {
                             (
+                                true,
                                 true,
                                 pass == PromptReceipt::Exact
                                     && carries_expected_ids(expected_ids, &ids),
@@ -2936,11 +2942,32 @@ impl ClaudeTurnCompletion {
                         }
                         InputReceiptKind::BusEnvelope { .. } | InputReceiptKind::ExactPrompt => (
                             false,
+                            false,
                             classify_submitted_prompt(&pending.text, content) == pass
                                 || matches_local_command(&pending.text, content),
                         ),
                     };
                     if !matched {
+                        continue;
+                    }
+                    if row_is_pre_fence_on_same_file(
+                        pending.transcript_file_id.as_deref(),
+                        pending.transcript_after_offset,
+                        current_file_id.as_deref(),
+                        op.end_offset,
+                    ) {
+                        continue;
+                    }
+                    let has_continuity = has_embedded_ids
+                        || row_is_fresh_for_pending(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            pending.registered_at_ns,
+                            current_file_id.as_deref(),
+                            op.end_offset,
+                            op_timestamp,
+                        );
+                    if !has_continuity {
                         continue;
                     }
                     pending.queued_in_active_turn.store(true, Ordering::SeqCst);
@@ -2967,11 +2994,10 @@ impl ClaudeTurnCompletion {
 }
 
 fn claude_row_identity(row: &TranscriptUserInputRow, file_id: Option<&str>) -> String {
-    if row.uuid.is_some() || row.raw_timestamp.is_some() {
+    if let Some(uuid) = row.uuid.as_deref().filter(|s| !s.is_empty()) {
         sha256_hex_parts(&[
             "claude-row",
-            row.uuid.as_deref().unwrap_or(""),
-            row.raw_timestamp.as_deref().unwrap_or(""),
+            uuid,
             row.input.session_id.as_deref().unwrap_or(""),
             normalize_line_endings(&row.input.text).as_ref(),
         ])
