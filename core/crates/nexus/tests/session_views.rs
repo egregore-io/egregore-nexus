@@ -1040,10 +1040,36 @@ async fn plain_restart(program: &str) {
             .unwrap();
         AppState::wire(Arc::new(db.compatibility_store()), &Config::default()).with_nexus_home(home)
     };
-    let params = json!({"sessionId":sid.0,"agentId":format!("a_{program}")});
+    let aid = format!("a_{program}");
+    let params = json!({"sessionId":sid.0,"agentId":aid});
     let turn;
     {
         let state = open().await;
+        use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime};
+        Agents::new(&state.store)
+            .create(NewAgent {
+                agent_id: aid.clone(),
+                project: "default".into(),
+                name: Some(format!("plain-{program}")),
+                default_harness: Some(program.into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&state.store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.0.clone(),
+                agent_id: aid.clone(),
+                harness: program.into(),
+                cwd: None,
+                transport: None,
+                presence: Some("busy".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
         state
             .ws
             .emit(update(
