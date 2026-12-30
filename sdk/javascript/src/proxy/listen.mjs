@@ -1,6 +1,6 @@
 /** Proxy stream listener: one shape across all formats and programs. Never throws. */
 
-import { makeEvent, normalizeCaller, UNKNOWN } from '../shape/events.mjs';
+import { makeEvent, normalizeCaller, UNKNOWN, UnsupportedStopError } from '../shape/events.mjs';
 import { errorKindFromStatus } from '../formats/format.mjs';
 import { anthropic } from '../formats/anthropic/index.mjs';
 import { openai } from '../formats/openai/index.mjs';
@@ -84,7 +84,8 @@ export class Nexus {
       try { return Boolean(f && typeof f.speaks === 'function' && f.speaks(path)); } catch { return false; }
     });
     const read = format ? format.reader() : () => [{ kind: 'unknown' }];
-    const onStop = typeof info.stop === 'function' ? info.stop : () => {};
+    const hasStop = typeof info.stop === 'function';
+    const onStop = hasStop ? info.stop : undefined;
 
     let callerState = info.caller && typeof info.caller === 'object' ? { ...info.caller } : {};
 
@@ -94,13 +95,16 @@ export class Nexus {
     );
 
     const stopWith = (reason) => {
+      if (!hasStop) {
+        throw new UnsupportedStopError();
+      }
       try {
         const refusal = format && typeof format.refuse === 'function'
           ? format.refuse(reason)
           : genericRefusal(reason);
         onStop(refusal);
       } catch {
-        // Never throw from stop().
+        // Never throw from stop() when a stop hook is attached.
       }
     };
 
@@ -242,7 +246,8 @@ export class Nexus {
       if (listener.program && listener.program !== prog) continue;
       try {
         listener.run(event);
-      } catch {
+      } catch (err) {
+        if (err instanceof UnsupportedStopError) throw err;
         // A listener fault never breaks the stream or other listeners.
       }
     }
@@ -252,6 +257,7 @@ export class Nexus {
 export {
   EVENT_KINDS,
   UNKNOWN,
+  UnsupportedStopError,
   makeEvent,
   normalizeCaller,
 } from '../shape/events.mjs';

@@ -1,5 +1,9 @@
 export declare const UNKNOWN: 'unknown';
 
+export declare class UnsupportedStopError extends Error {
+  constructor(message?: string);
+}
+
 export declare const EVENT_KINDS: readonly [
   'message',
   'text',

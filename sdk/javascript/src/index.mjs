@@ -362,6 +362,7 @@ export {
 
 export {
   Nexus,
+  UnsupportedStopError,
   DEFAULT_FORMATS,
   DEFAULT_HARNESSES,
   EVENT_KINDS,

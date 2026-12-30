@@ -49,6 +49,13 @@ export function normalizeCaller(caller, extraLabels) {
  * Always attaches agent, session, number, caller, original, and label().
  * Never throws.
  */
+export class UnsupportedStopError extends Error {
+  constructor(message = 'stop() is not supported on a live or read-only stream without a stop hook') {
+    super(message);
+    this.name = 'UnsupportedStopError';
+  }
+}
+
 export function makeEvent(bare, meta) {
   const info = meta && typeof meta === 'object' ? meta : {};
   const caller = normalizeCaller(info.caller, info.extraLabels);
@@ -71,12 +78,17 @@ export function makeEvent(bare, meta) {
   };
 
   if (event.kind === 'toolCall') {
-    const onStop = typeof info.stop === 'function' ? info.stop : () => {};
+    const hasStop = typeof info.stop === 'function';
+    const onStop = hasStop ? info.stop : undefined;
     event.stop = (reason) => {
+      if (!hasStop) {
+        throw new UnsupportedStopError();
+      }
       try {
         onStop(typeof reason === 'string' ? reason : String(reason ?? ''));
-      } catch {
-        // Never throw from a stop callback.
+      } catch (err) {
+        if (err instanceof UnsupportedStopError) throw err;
+        // Never throw from a stop callback when a stop hook is attached.
       }
     };
   }

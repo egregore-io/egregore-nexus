@@ -10,6 +10,7 @@ import type { HarnessTable } from '../harnesses/index.mjs';
 export {
   EVENT_KINDS,
   UNKNOWN,
+  UnsupportedStopError,
   makeEvent,
   normalizeCaller,
   type Bare,

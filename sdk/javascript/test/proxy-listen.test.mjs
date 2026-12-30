@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Nexus } from '../src/proxy/listen.mjs';
+import { Nexus, UnsupportedStopError } from '../src/proxy/listen.mjs';
 
 test('same listener handles Claude, Hermes (Codex format), Google, and unknown programs', () => {
   const nexus = new Nexus();
@@ -72,6 +72,7 @@ test('same listener handles Claude, Hermes (Codex format), Google, and unknown p
   const googleEx = nexus.exchange({
     path: '/v1internal:streamGenerateContent',
     caller: { agent: 'a3', session: 's3', program: 'antigravity', model: 'gemini', login: 'google-1' },
+    stop: (r) => stopped.push(r),
   });
   googleEx(0, { candidates: [{ content: { parts: [{ functionCall: { id: 'fc_1', name: 'invoke_subagent', args: {} } }] } }] });
 
@@ -84,10 +85,14 @@ test('same listener handles Claude, Hermes (Codex format), Google, and unknown p
 
   assert.deepEqual(toolCalls, ['claude:Agent', 'claude:Agent', 'antigravity:invoke_subagent']);
   assert.deepEqual(subagents, ['claude:tu_1:build', 'claude:tu_2:missing', 'antigravity:fc_1:missing']);
-  assert.equal(stopped.length, 1);
+  assert.equal(stopped.length, 2);
   assert.deepEqual(stopped[0], {
     status: 403,
     body: { type: 'error', error: { type: 'permission_error', message: 'Say what this is for.' } },
+  });
+  assert.deepEqual(stopped[1], {
+    status: 403,
+    body: { error: { code: 403, status: 'PERMISSION_DENIED', message: 'Say what this is for.' } },
   });
   assert.deepEqual(hermesText, ['Hello@alpha/sync']);
   assert.deepEqual(usages, [
@@ -122,4 +127,31 @@ test('raw numbered stream feed (begin, piece, end) handles UTF-8 splits, limits,
   nexus.feed({ kind: 'end', exchangeId: 'ex_1', number: 4 });
 
   assert.deepEqual(seen, ['limit:1:50', 'text:3:Grüße 🚀']);
+});
+
+test('stop() refuses loudly with UnsupportedStopError when no stop hook is wired (live/read-only stream)', () => {
+  const nexus = new Nexus();
+  nexus.on('subagentStart', (call) => {
+    call.stop('blocked');
+  });
+
+  assert.throws(() => {
+    nexus.feed({
+      kind: 'begin',
+      exchangeId: 'live_1',
+      number: 1,
+      path: '/v1internal:streamGenerateContent',
+      caller: { agent: 'a1', session: 's1', program: 'antigravity' },
+    });
+    nexus.feed({
+      kind: 'piece',
+      exchangeId: 'live_1',
+      number: 2,
+      payload: { candidates: [{ content: { parts: [{ functionCall: { id: 'fc_1', name: 'invoke_subagent', args: {} } }] } }] },
+    });
+  }, (err) => {
+    assert.ok(err instanceof UnsupportedStopError);
+    assert.match(err.message, /stop\(\) is not supported/);
+    return true;
+  });
 });
