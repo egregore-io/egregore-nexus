@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
-publish = false
+publish = ["crates-io"]
 description = "Local framed socket and named-pipe transport for talking to the local Nexus daemon."
 
 [dependencies]
