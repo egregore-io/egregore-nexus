@@ -1884,10 +1884,24 @@ async fn anonymous_whoami_resolves_bound_agent_with_ed25519_proof_and_fails_clos
         Some(6101),
         None,
     );
-    // Interactive TTY outside any bound session tree -> local-operator.
+    // Interactive TTY under an interactive shell outside any bound session tree -> local-operator.
+    probe.add_proc(
+        619,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
+        Some("/bin/bash"),
+        Some(6199),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 620,
+            tpgid: 620,
+        }),
+    );
     probe.add_proc(
         620,
-        Some(1),
+        Some(619),
         "nexus-identities",
         vec!["nexus-identities".into(), "inbox".into(), "list".into()],
         Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
