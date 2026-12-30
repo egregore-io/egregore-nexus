@@ -764,13 +764,20 @@ pub fn discover_proxy_package_dir_with_report(
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    discover_proxy_package_dir_from_exe_with_report(nexus_home, exe_dir.as_deref(), slot)
+    let impl_override = std::env::var("NEXUS_PROXY_IMPL").ok();
+    discover_proxy_package_dir_from_exe_with_report(
+        nexus_home,
+        exe_dir.as_deref(),
+        slot,
+        impl_override.as_deref(),
+    )
 }
 
 fn discover_proxy_package_dir_from_exe_with_report(
     nexus_home: &Path,
     exe_dir: Option<&Path>,
     slot: ProxySlot,
+    impl_override: Option<&str>,
 ) -> (Option<PathBuf>, Vec<(PathBuf, String)>) {
     let mut candidates = Vec::new();
     let (env_var, plugin_parts, rel_dir_parts): (&str, &[&str], Vec<&[&str]>) = match slot {
@@ -829,7 +836,7 @@ fn discover_proxy_package_dir_from_exe_with_report(
     }
     let mut searched = Vec::with_capacity(candidates.len());
     for candidate in candidates {
-        match validate_source_package_dir(&candidate, slot) {
+        match validate_source_package_dir_with_impl(&candidate, slot, impl_override) {
             Ok(()) => return (Some(candidate), searched),
             Err(reason) => searched.push((candidate, reason)),
         }
@@ -845,7 +852,11 @@ fn format_searched_proxy_candidates(searched: &[(PathBuf, String)]) -> String {
         .join("; ")
 }
 
-fn validate_source_package_dir(dir: &Path, slot: ProxySlot) -> Result<(), String> {
+fn validate_source_package_dir_with_impl(
+    dir: &Path,
+    slot: ProxySlot,
+    impl_override: Option<&str>,
+) -> Result<(), String> {
     if !dir.exists() {
         return Err("directory absent".to_string());
     }
@@ -873,7 +884,7 @@ fn validate_source_package_dir(dir: &Path, slot: ProxySlot) -> Result<(), String
         .and_then(|v| v.as_str())
         .ok_or_else(|| "missing package.json bin.nexus-proxy".to_string())?;
     if slot == ProxySlot::Generic && pkg_name == PACKAGE_NAME {
-        select_proxy_bin_entry_for_slot(dir, bin_rel, slot, None).map(|_| ())
+        select_proxy_bin_entry_for_slot(dir, bin_rel, slot, impl_override).map(|_| ())
     } else {
         let bin_path = join_proxy_package_rel_path(dir, bin_rel)?;
         if bin_path.is_file() {
@@ -886,7 +897,7 @@ fn validate_source_package_dir(dir: &Path, slot: ProxySlot) -> Result<(), String
 
 #[cfg(test)]
 fn is_valid_source_package_dir(dir: &Path, slot: ProxySlot) -> bool {
-    validate_source_package_dir(dir, slot).is_ok()
+    validate_source_package_dir_with_impl(dir, slot, None).is_ok()
 }
 
 fn read_package_meta(dir: &Path, slot: ProxySlot) -> Result<(String, String, String), String> {
@@ -4823,31 +4834,52 @@ mod proxy_supervisor_tests {
         )
         .unwrap();
 
+        let expected_plugins_proxy = bin_dir.join("..").join("plugins").join("proxy");
+        let expected_stale_js = bin_dir.join("..").join("nexus-proxy");
+
         let (found_generic, searched_generic) = discover_proxy_package_dir_from_exe_with_report(
             nexus_home.path(),
             Some(&bin_dir),
             ProxySlot::Generic,
+            None,
         );
-        assert_eq!(found_generic.as_deref(), Some(plugins_proxy_dir.as_path()));
+        assert_eq!(found_generic.as_deref(), Some(expected_plugins_proxy.as_path()));
         assert!(
             searched_generic
                 .iter()
-                .all(|(p, _)| p != &stale_js_dir),
+                .all(|(p, _)| p != &expected_stale_js),
             "plugins/proxy should be checked before stale nexus-proxy: {searched_generic:?}"
         );
 
-        // When no native package exists anywhere, report includes every searched path and reason.
+        // Removing the native package causes Generic discovery to fail with default mode
+        // while listing both stage paths, and succeed explicitly with NEXUS_PROXY_IMPL=js.
         std::fs::remove_dir_all(&plugins_proxy_dir).unwrap();
         let (absent_generic, absent_searched) = discover_proxy_package_dir_from_exe_with_report(
             nexus_home.path(),
             Some(&bin_dir),
             ProxySlot::Generic,
+            None,
         );
         assert!(absent_generic.is_none());
-        let summary = format_searched_proxy_candidates(&absent_searched);
         assert!(
-            summary.contains("plugins/proxy") && summary.contains("nexus-proxy"),
-            "expected both stage paths in absence report: {summary}"
+            absent_searched.iter().any(|(p, _)| p == &expected_plugins_proxy),
+            "expected plugins/proxy candidate in absence report: {absent_searched:?}"
+        );
+        assert!(
+            absent_searched.iter().any(|(p, _)| p == &expected_stale_js),
+            "expected nexus-proxy candidate in absence report: {absent_searched:?}"
+        );
+
+        let (js_override_found, _) = discover_proxy_package_dir_from_exe_with_report(
+            nexus_home.path(),
+            Some(&bin_dir),
+            ProxySlot::Generic,
+            Some("js"),
+        );
+        assert_eq!(
+            js_override_found.as_deref(),
+            Some(expected_stale_js.as_path()),
+            "NEXUS_PROXY_IMPL=js must allow Generic discovery to accept a JS-only unified package"
         );
     }
 

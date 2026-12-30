@@ -553,18 +553,21 @@ impl AppState {
                 }
             }
         }
-        if slot == crate::daemon::proxy_control::lifecycle::ProxySlot::Generic
-            && lifecycle.is_supervised()
-            && !self.plugin_runtime.is_proxy_routing_ready_for(slot)
-            && mode != crate::daemon::proxy_control::lifecycle::ProxyMode::On
-        {
+        let last_reason = lifecycle.last_reason();
+        if should_warn_generic_unavailable(
+            slot,
+            lifecycle.is_supervised(),
+            self.plugin_runtime.is_proxy_routing_ready_for(slot),
+            lifecycle.is_global_enabled(),
+            last_reason.as_deref(),
+        ) {
             tracing::warn!(
                 target: "nexus::proxy",
                 event = "proxy.launch.generic_unavailable",
                 agent_id = %agent_id,
                 mode = ?mode,
-                reason = %lifecycle.last_reason().unwrap_or_else(|| "not ready".to_string()),
-                "default Rust proxy slot 'generic' is unavailable; never falling back silently to legacy — restart with NEXUS_PROXY_IMPL=js or set proxyChoice to legacy to proceed"
+                reason = %last_reason.unwrap_or_else(|| "not ready after waiting".to_string()),
+                "default Rust proxy slot 'generic' is unavailable or not ready after waiting; never falling back silently to legacy — restart with NEXUS_PROXY_IMPL=js or set proxyChoice to legacy to proceed"
             );
         }
         (slot, mode)
@@ -3158,5 +3161,90 @@ fn default_unattached_pty_size() -> portable_pty::PtySize {
         cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+/// True when launching on `ProxySlot::Generic` should emit a loud unavailability warning:
+/// warns for `On` still unready after the startup wait, `Recovering`/`Degraded`, or `Off`
+/// caused by `managed_proxy_unavailable` / `proxy_provision_failed` — never for intentional `Off`.
+fn should_warn_generic_unavailable(
+    slot: crate::daemon::proxy_control::lifecycle::ProxySlot,
+    supervised: bool,
+    routing_ready: bool,
+    global_enabled: bool,
+    last_reason: Option<&str>,
+) -> bool {
+    if slot != crate::daemon::proxy_control::lifecycle::ProxySlot::Generic
+        || !supervised
+        || routing_ready
+    {
+        return false;
+    }
+    global_enabled
+        || last_reason.is_some_and(|r| {
+            r.starts_with("managed_proxy_unavailable") || r.starts_with("proxy_provision_failed")
+        })
+}
+
+#[cfg(test)]
+mod generic_warn_tests {
+    use super::should_warn_generic_unavailable;
+    use crate::daemon::proxy_control::lifecycle::ProxySlot;
+
+    #[test]
+    fn warns_on_unready_timeout_and_failure_but_not_intentional_off() {
+        // On + unready after timeout (global_enabled = true, routing_ready = false) -> WARN.
+        assert!(should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            false,
+            true,
+            None,
+        ));
+        // Auto-disabled because package is absent or failed provisioning -> WARN.
+        assert!(should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            false,
+            false,
+            Some("managed_proxy_unavailable: no native proxy package found"),
+        ));
+        assert!(should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            false,
+            false,
+            Some("proxy_provision_failed: nesting exceeds limit"),
+        ));
+        // Intentional operator Off -> quiet.
+        assert!(!should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            false,
+            false,
+            Some("operator_disabled"),
+        ));
+        assert!(!should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            false,
+            false,
+            None,
+        ));
+        // Ready or Legacy slot -> quiet.
+        assert!(!should_warn_generic_unavailable(
+            ProxySlot::Generic,
+            true,
+            true,
+            true,
+            None,
+        ));
+        assert!(!should_warn_generic_unavailable(
+            ProxySlot::Legacy,
+            true,
+            false,
+            true,
+            None,
+        ));
     }
 }
