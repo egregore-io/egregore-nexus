@@ -952,6 +952,27 @@ impl<'a> SessionBindings<'a> {
             .await?;
         Ok(changed > 0)
     }
+
+    /// Delete a brand-new unattached binding row if initial creation failed Hub auth sync before
+    /// any session ever attached, so a failed `create` leaves no stale row in `session_bindings`.
+    pub async fn delete_unattached_at_version(
+        &self,
+        agent_id: &str,
+        tier_version: i64,
+    ) -> Result<bool, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let changed = self
+            .store
+            .execute_identity_parameterized_write(
+                "session_binding_delete_unattached_at_version",
+                "DELETE FROM session_bindings \
+                 WHERE agent_id = ?1 AND active_session_id IS NULL \
+                   AND status = 'active' AND tier_version = ?2",
+                params![agent_id, tier_version],
+            )
+            .await?;
+        Ok(changed > 0)
+    }
 }
 
 async fn query_binding_tx(

@@ -293,6 +293,16 @@ pub(super) async fn handle_query(
             {
                 Ok(confirmed) => confirmed,
                 Err(err) => {
+                    if outcome.previous_tier.is_none()
+                        && outcome.binding.active_session_id.is_none()
+                    {
+                        let _ = SessionBindings::new(&state.store)
+                            .delete_unattached_at_version(
+                                &outcome.binding.agent_id,
+                                outcome.binding.tier_version,
+                            )
+                            .await;
+                    }
                     return failure(
                         request_id,
                         codes::INTERNAL_ERROR,
