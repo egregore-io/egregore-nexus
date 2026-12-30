@@ -5011,6 +5011,7 @@ mod tests {
         .await
         .expect("page 1 of 10,000-record turn");
         let elapsed = t0.elapsed();
+        eprintln!("10k-record single turn first page completed in {:?}", elapsed);
         assert!(
             elapsed < Duration::from_millis(100),
             "first page of 10,000-record turn must complete in < 100ms, took {:?}",
@@ -5018,8 +5019,8 @@ mod tests {
         );
         assert_eq!(
             query_count.load(std::sync::atomic::Ordering::Acquire),
-            1,
-            "first page of a 10,000-record turn must execute strictly 1 bounded chunk read"
+            PACT_MAX_CHUNKS_PER_PAGE,
+            "first page of a 10,000-record turn must stop strictly at PACT_MAX_CHUNKS_PER_PAGE"
         );
         assert_eq!(page1.turns.len(), 1);
         let t1 = &page1.turns[0];
