@@ -1439,9 +1439,8 @@ async fn system_identity_renames_threads_and_an_agent_still_cannot() {
         .expect("a system identity renames threads");
 
     // The daemon's own `thread.rename` method applies the same rule.
-    let rpc = |caller: nexus_contracts::Caller, from: &str, to: &str| {
+    let rpc = |caller: nexus_contracts::Caller, params: Value| {
         let state = state.clone();
-        let params = serde_json::to_value(rename(from, to)).unwrap();
         async move {
             nexus::daemon::dispatch(
                 &state,
@@ -1456,8 +1455,16 @@ async fn system_identity_renames_threads_and_an_agent_still_cannot() {
             .await
         }
     };
-    assert!(rpc(blake, "lane-b", "lane-c").await.error.is_some());
-    let renamed = rpc(system, "lane-b", "lane-c").await;
+    let params = json!({"name":"lane-b", "newName":"lane-c"});
+    assert!(rpc(blake, params.clone()).await.error.is_some());
+    for invalid in [Value::Null, json!(""), json!(42)] {
+        let mut guarded = params.clone();
+        guarded["expectedThreadId"] = invalid;
+        assert!(rpc(system.clone(), guarded).await.error.is_some());
+    }
+    let stale = json!({"name":"lane-b", "newName":"lane-b", "expectedThreadId":"other"});
+    assert!(rpc(system.clone(), stale).await.error.is_some());
+    let renamed = rpc(system, params).await;
     assert!(renamed.error.is_none(), "{:?}", renamed.error);
 }
 
