@@ -646,27 +646,14 @@ async fn authorize_conversation_steps_read(
     caller: &Caller,
     session_id: &str,
 ) -> Result<(), RpcError> {
-    if caller.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(caller)
-    {
-        return Ok(());
-    }
-    if caller.session.0 == session_id {
-        return Ok(());
-    }
-    if let Some(caller_agent) = caller.agent_id.as_ref().map(|a| a.0.as_str()) {
-        let owns_session = Sessions::new(&state.store)
-            .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.agent_id.as_deref() == Some(caller_agent));
-        if owns_session {
-            return Ok(());
-        }
-    }
-    Err(unauthorized(
-        "not authorized to read conversation steps for another session",
-    ))
+    let authoritative_agent_id =
+        super::session_views::resolve_agent_id_for_session(&state.store, session_id).await;
+    super::session_views::require_history_access(
+        caller,
+        session_id,
+        authoritative_agent_id.as_deref(),
+        "conversation.steps",
+    )
 }
 
 fn parse_dlq_since(raw: Option<&str>) -> Result<Option<i64>, ContractError> {

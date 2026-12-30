@@ -3809,3 +3809,266 @@ async fn legacy_sql_helper_matches_only_its_own_pact_prompt_without_step_keys() 
         assert_eq!(prompts, ["sibling", "child", "foreground"], "limit={limit}");
     }
 }
+
+#[tokio::test]
+async fn history_and_steps_enforce_authoritative_session_owner_before_reading() {
+    use nexus_contracts::codes;
+
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    insert_session(&store, "sess_owner_a", "ag_owner_a", "worker_a").await;
+    insert_session(&store, "sess_owner_b", "ag_owner_b", "worker_b").await;
+
+    // Seed saved SQLite message + block + conversation step + PACT rows + live open turn for B.
+    let msg_repo = AgentSessionMessages::new(&store);
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_b_1".into(),
+            session_id: "sess_owner_b".into(),
+            turn_id: "turn_sql_b_1".into(),
+            ordinal: 0,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "confidential beta reply" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2000,
+            updated_at: 2005,
+            finalized_at: Some(2005),
+        })
+        .await
+        .unwrap();
+    msg_repo
+        .upsert_message(NewAgentSessionMessage {
+            id: "msg_a_1".into(),
+            session_id: "sess_owner_a".into(),
+            turn_id: "turn_sql_a_1".into(),
+            ordinal: 0,
+            role: "assistant".into(),
+            author: None,
+            content_json: json!({
+                "schema": 1,
+                "blocks": [{ "type": "text", "text": "alpha own reply" }]
+            })
+            .to_string(),
+            status: "finalized".into(),
+            first_stream_event_id: 1,
+            last_stream_event_id: 1,
+            created_at: 2000,
+            updated_at: 2005,
+            finalized_at: Some(2005),
+        })
+        .await
+        .unwrap();
+
+    fx.write_pact_rows(
+        "ag_owner_b",
+        "sess_owner_b",
+        &[
+            mk_row(
+                1,
+                0,
+                "rec_iso_b_1",
+                "user_input",
+                json!({ "turnId": "turn-b-1", "pieceSeq": 1, "text": "secret beta prompt" }),
+            ),
+            mk_row(
+                1,
+                1,
+                "rec_iso_b_2",
+                "turn_end",
+                json!({ "turnId": "turn-b-1", "pieceSeq": 2, "pieceCount": 2, "ok": true }),
+            ),
+        ],
+    );
+
+    let state = fx.state_with(store);
+    // Attach an active live open turn on B so any pre-auth open_turn leak would be observable.
+    state.core_events.publish_live_piece(
+        Some("ag_owner_b".into()),
+        "sess_owner_b",
+        None,
+        None,
+        Some("claude".into()),
+        "text",
+        Some(1),
+        Some("sid_b_live".into()),
+        Some("turn_b_live".into()),
+        Some(1),
+        3000,
+        json!({ "text": "live secret prompt on beta" }),
+    );
+
+    let ordinary_agent_a = Caller {
+        agent_id: Some(AgentId("ag_owner_a".into())),
+        session: SessionId("sess_owner_a".into()),
+        name: "worker_a".into(),
+        project: "default".into(),
+        tier: Tier::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+    };
+    let privileged_agent_a = Caller {
+        tier: Tier::Admin,
+        ..ordinary_agent_a.clone()
+    };
+    let local_program_reader = Caller {
+        agent_id: Some(AgentId("sys_reader".into())),
+        session: SessionId("sys:reader".into()),
+        name: "reader-tool".into(),
+        project: "default".into(),
+        tier: Tier::System,
+        locality: nexus_contracts::Locality::Local,
+        access: Some("system:local_program_read".into()),
+        principal_id: None,
+    };
+    let gateway_owner = Caller {
+        agent_id: None,
+        session: SessionId("dvs_owner_session".into()),
+        name: "owner".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: nexus_contracts::Locality::Trusted,
+        access: Some("owner".into()),
+        principal_id: Some("owner:primary".into()),
+    };
+
+    let call_as = |caller: Caller, method: &str, params: Value| {
+        let state = state.clone();
+        let method = method.to_string();
+        async move {
+            route_request(
+                &state,
+                Some(caller),
+                Request {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: None,
+                    method,
+                    params: Some(params),
+                },
+            )
+            .await
+        }
+    };
+
+    // Every non-operator caller (ordinary agent, privileged Tier::Admin agent, local_program_read
+    // system principal) must be refused BEFORE reading SQL, live open turn, or PACT for:
+    // 1. another agent's sessionId with attacker's own/fabricated agentId
+    // 2. another agent's sessionId alone
+    // 3. another agent's name
+    // 4. unknown/unowned sessionId (with or without fabricated agentId)
+    // 5. session.history.block on another agent's session
+    // 6. conversation.steps.list and conversation.steps.helpers on another agent's session
+    for caller in [ordinary_agent_a.clone(), privileged_agent_a.clone(), local_program_reader] {
+        for (method, params) in [
+            (
+                "session.history",
+                json!({ "sessionId": "sess_owner_b", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_owner_b" })),
+            ("session.history", json!({ "name": "worker_b" })),
+            ("session.history", json!({ "agentId": "ag_owner_b" })),
+            (
+                "session.history",
+                json!({ "sessionId": "sess_unknown_owner", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_unknown_owner" })),
+            (
+                "session.history.block",
+                json!({ "sessionId": "sess_owner_b", "blockId": "msg_b_1:0" }),
+            ),
+            (
+                "conversation.steps.list",
+                json!({ "sessionId": "sess_owner_b" }),
+            ),
+            (
+                "conversation.steps.helpers",
+                json!({ "sessionId": "sess_owner_b" }),
+            ),
+        ] {
+            let resp = call_as(caller.clone(), method, params.clone()).await;
+            let err = resp
+                .error
+                .unwrap_or_else(|| panic!("expected FORBIDDEN for {method} {params} by {:?}", caller.name));
+            assert_eq!(
+                err.code, codes::FORBIDDEN,
+                "wrong error code for {method} {params}: {err:?}"
+            );
+            assert!(resp.result.is_none());
+        }
+    }
+    // Refusals must happen BEFORE touching the PACT recorder.
+    assert!(
+        fx.read_query_log().is_empty(),
+        "unauthorized history reads must never reach the PACT reader"
+    );
+
+    // Agent A (ordinary and privileged) can still read its OWN verified session.
+    for caller in [ordinary_agent_a, privileged_agent_a] {
+        for (method, params) in [
+            (
+                "session.history",
+                json!({ "sessionId": "sess_owner_a", "agentId": "ag_owner_a" }),
+            ),
+            ("session.history", json!({ "sessionId": "sess_owner_a" })),
+            ("session.history", json!({ "name": "worker_a" })),
+            (
+                "session.history.block",
+                json!({ "sessionId": "sess_owner_a", "blockId": "msg_a_1:0" }),
+            ),
+            (
+                "conversation.steps.list",
+                json!({ "sessionId": "sess_owner_a" }),
+            ),
+        ] {
+            let resp = call_as(caller.clone(), method, params.clone()).await;
+            assert!(
+                resp.error.is_none(),
+                "self-read {method} {params} failed: {:?}",
+                resp.error
+            );
+        }
+    }
+
+    // Genuine local operator (person / authenticated live.stream Lens bridge) and verified
+    // Gateway owner can read B's history, block, and steps, while inconsistent (sessionId, agentId)
+    // pairs are still rejected before reading.
+    for op in [operator_caller(), gateway_owner] {
+        let mismatch = call_as(
+            op.clone(),
+            "session.history",
+            json!({ "sessionId": "sess_owner_b", "agentId": "ag_owner_a" }),
+        )
+        .await;
+        assert_eq!(mismatch.error.expect("mismatch error").code, codes::FORBIDDEN);
+
+        let hist = call_as(op.clone(), "session.history", json!({ "sessionId": "sess_owner_b" })).await;
+        assert!(hist.error.is_none(), "operator history failed: {:?}", hist.error);
+        let hist_val = hist.result.unwrap();
+        assert_eq!(hist_val["agentId"], "ag_owner_b");
+        assert!(hist_val["openTurn"].is_object());
+
+        let blk = call_as(
+            op.clone(),
+            "session.history.block",
+            json!({ "sessionId": "sess_owner_b", "blockId": "msg_b_1:0" }),
+        )
+        .await;
+        assert!(blk.error.is_none(), "operator block failed: {:?}", blk.error);
+        assert_eq!(blk.result.unwrap()["block"]["text"], "confidential beta reply");
+
+        let steps = call_as(
+            op,
+            "conversation.steps.list",
+            json!({ "sessionId": "sess_owner_b" }),
+        )
+        .await;
+        assert!(steps.error.is_none(), "operator steps failed: {:?}", steps.error);
+    }
+}

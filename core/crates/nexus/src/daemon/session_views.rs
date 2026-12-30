@@ -70,26 +70,38 @@ fn require_operator_or_admin(caller: &Caller, method: &str) -> Result<(), RpcErr
     })
 }
 
-fn require_history_access(
+/// Returns `true` strictly for a genuine verified human operator (local operator, including the
+/// supervised local `live.stream` Lens bridge acting on the operator's behalf over daemon IPC, a
+/// verified Gateway owner passkey session, or a verified owner peer link). Never admits ordinary
+/// or privileged (`Tier::Admin`) agents, `Tier::System` / local-program-read callers, or remote
+/// devices.
+pub(crate) fn is_history_operator_caller(caller: &Caller) -> bool {
+    super::routing::is_local_operator_caller(caller)
+        || super::device_authority::is_verified_gateway_owner_caller(caller)
+        || super::device_authority::is_verified_owner_peer_caller(caller)
+}
+
+pub(crate) fn require_history_access(
     caller: &Caller,
     target_session_id: &str,
-    target_agent_id: Option<&str>,
+    authoritative_agent_id: Option<&str>,
     method: &str,
 ) -> Result<(), RpcError> {
-    if caller.tier == Tier::Admin {
+    if is_history_operator_caller(caller) {
         return Ok(());
     }
-    if caller.session.0 == target_session_id {
-        return Ok(());
-    }
-    if let (Some(c_aid), Some(t_aid)) = (caller.agent_id.as_ref(), target_agent_id) {
+    // Non-operator callers (including privileged `Tier::Admin` agents and `Tier::System` callers)
+    // must match the authoritative session owner resolved from Nexus's own store. Unknown session
+    // ownership is denied fail-closed.
+    if let (Some(c_aid), Some(t_aid)) = (caller.agent_id.as_ref(), authoritative_agent_id) {
         if c_aid.0 == t_aid {
             return Ok(());
         }
     }
+    let _ = target_session_id;
     Err(RpcError {
         code: nexus_contracts::codes::FORBIDDEN,
-        message: format!("{method} requires operator authority or matching agent identity"),
+        message: format!("{method} requires operator authority or matching verified session owner"),
         data: None,
     })
 }
@@ -914,6 +926,13 @@ pub async fn handle_session_history_block(
     };
 
     let sid = req.session_id.trim();
+    if sid.is_empty() {
+        return Err(RpcError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: "session.history.block requires non-empty sessionId".to_string(),
+            data: None,
+        });
+    }
     let target_agent_id = resolve_agent_id_for_session(&state.store, sid).await;
     require_history_access(
         caller,
@@ -990,7 +1009,7 @@ pub async fn handle_session_history_block(
     }))
 }
 
-async fn resolve_agent_id_for_session(
+pub(crate) async fn resolve_agent_id_for_session(
     store: &nexus_store::Store,
     sid: &str,
 ) -> Option<String> {
@@ -1022,18 +1041,29 @@ async fn resolve_history_target(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let agent_id = req
+        let authoritative_agent_id = resolve_agent_id_for_session(&state.store, sid).await;
+        if let Some(req_aid) = req
             .agent_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let resolved_agent_id = if agent_id.is_some() {
-            agent_id
-        } else {
-            resolve_agent_id_for_session(&state.store, sid).await
-        };
-        return Ok((sid.to_string(), resolved_agent_id));
+        {
+            if authoritative_agent_id.as_deref() != Some(req_aid) {
+                return Err(RpcError {
+                    code: nexus_contracts::codes::FORBIDDEN,
+                    message: "session.history agentId does not match authoritative session owner"
+                        .to_string(),
+                    data: None,
+                });
+            }
+        }
+        require_history_access(
+            caller,
+            sid,
+            authoritative_agent_id.as_deref(),
+            "session.history",
+        )?;
+        return Ok((sid.to_string(), authoritative_agent_id));
     }
 
     let agents_repo = Agents::new(&state.store);
@@ -1066,12 +1096,22 @@ async fn resolve_history_target(
     };
 
     let Some(row) = agent_row else {
+        if !is_history_operator_caller(caller) {
+            return Err(RpcError {
+                code: nexus_contracts::codes::FORBIDDEN,
+                message: "session.history requires operator authority or matching verified session owner"
+                    .to_string(),
+                data: None,
+            });
+        }
         return Err(RpcError {
             code: nexus_contracts::codes::NOT_FOUND,
             message: "agent not found".to_string(),
             data: None,
         });
     };
+
+    require_history_access(caller, "", Some(&row.agent_id), "session.history")?;
 
     let runtimes = AgentRuntimes::new(&state.store);
     let rt = if let Some(active) = runtimes.active_for_agent(&row.agent_id).await.ok().flatten() {
