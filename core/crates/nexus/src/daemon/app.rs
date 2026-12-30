@@ -1309,51 +1309,27 @@ impl AppState {
             return status;
         };
 
-        if !daemon_recorder_cutover_enabled() {
-            if let Some(old) = gateway_stream.detach_daemon_pact_recorder() {
-                *self
-                    .pact_recorder_active_fingerprint
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
-                old.shutdown().await;
-            }
-            gateway_stream.set_agent_hook_superseded_by_daemon(false);
-            let reason = PactRecorderNotConfiguredReason::CutoverDisabled;
-            let status = DaemonPactRecorderStatus {
-                state: "not_configured".to_string(),
-                reason: Some(reason.as_str().to_string()),
-                message: Some(reason.message().to_string()),
-                root: None,
-                acquired: false,
-            };
-            if self.update_pact_recorder_status(status.clone()) {
-                tracing::info!(
-                    target: "nexus::pact_recorder",
-                    reason = reason.as_str(),
-                    message = reason.message(),
-                    "daemon-owned PACT recorder not started"
-                );
-            }
-            return status;
-        }
-
         // Never detach or replace an already-running daemon PACT recorder while Nexus is running:
-        // disabling, upgrading, or changing the recording folder takes effect on the next Nexus
-        // restart so in-flight turns and queued spool records are never disrupted mid-session.
+        // disabling, upgrading, toggling cutover, or changing the recording folder takes effect
+        // on the next Nexus restart so in-flight turns and queued spool records are never
+        // disrupted mid-session. Only daemon exit shuts down an active recorder.
         if let Some(active) = gateway_stream.daemon_pact_feeder() {
             let acquired = active.is_healthy();
             let active_root = active.config().root.display().to_string();
-            let resolved = resolve_pact_writer_config_detailed(self.nexus_home_path());
-            let still_matches = match &resolved {
-                Ok(PactWriterResolution::Ready(writer_cfg)) => {
-                    let desired_fp = pact_writer_fingerprint(writer_cfg);
-                    self.pact_recorder_active_fingerprint
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .as_ref()
-                        == Some(&desired_fp)
+            let still_matches = if !daemon_recorder_cutover_enabled() {
+                false
+            } else {
+                match resolve_pact_writer_config_detailed(self.nexus_home_path()) {
+                    Ok(PactWriterResolution::Ready(writer_cfg)) => {
+                        let desired_fp = pact_writer_fingerprint(&writer_cfg);
+                        self.pact_recorder_active_fingerprint
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .as_ref()
+                            == Some(&desired_fp)
+                    }
+                    _ => false,
                 }
-                _ => false,
             };
             let status = if still_matches {
                 DaemonPactRecorderStatus {
@@ -1380,6 +1356,27 @@ impl AppState {
                     target: "nexus::pact_recorder",
                     active_root = %active_root,
                     "PACT recorder plugin or configuration changed while running; keeping active recorder until next Nexus restart"
+                );
+            }
+            return status;
+        }
+
+        if !daemon_recorder_cutover_enabled() {
+            gateway_stream.set_agent_hook_superseded_by_daemon(false);
+            let reason = PactRecorderNotConfiguredReason::CutoverDisabled;
+            let status = DaemonPactRecorderStatus {
+                state: "not_configured".to_string(),
+                reason: Some(reason.as_str().to_string()),
+                message: Some(reason.message().to_string()),
+                root: None,
+                acquired: false,
+            };
+            if self.update_pact_recorder_status(status.clone()) {
+                tracing::info!(
+                    target: "nexus::pact_recorder",
+                    reason = reason.as_str(),
+                    message = reason.message(),
+                    "daemon-owned PACT recorder not started"
                 );
             }
             return status;
