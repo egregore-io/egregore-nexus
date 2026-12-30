@@ -1329,6 +1329,26 @@ async fn resolve_dm_recipient_availability(
     from_script: bool,
 ) -> Option<nexus_contracts::RecipientAvailability> {
     let sessions = Sessions::new(&state.store);
+    if target_agent_id.is_none() {
+        if let Some(name) = target_name {
+            match nexus_store::repos::Threads::new(&state.store)
+                .find_active_any_by_name(name)
+                .await
+            {
+                Ok(Some(_)) => return None,
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::bus",
+                        recipient = name,
+                        error = %err,
+                        "failed to check active thread name before recipient availability"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
     let target_row = if let Some(aid) = target_agent_id {
         match sessions.find_by_agent_id(&aid.0).await {
             Ok(row) => row,
@@ -1379,19 +1399,6 @@ async fn resolve_dm_recipient_availability(
         .unwrap_or(caller.session.0.as_str());
 
     let Some(row) = target_row else {
-        if target_agent_id.is_none() {
-            if let Some(name) = target_name {
-                if nexus_store::repos::Threads::new(&state.store)
-                    .find_any_by_name(name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some()
-                {
-                    return None;
-                }
-            }
-        }
         let recipient_key = target_agent_id
             .map(|id| id.0.clone())
             .or_else(|| target_name.map(str::to_string))?;
@@ -6116,10 +6123,40 @@ mod pre_write_settlement_tests {
     }
 
     #[tokio::test]
-    async fn resolve_dm_recipient_availability_skips_thread_names() {
+    async fn resolve_dm_recipient_availability_matches_active_thread_precedence() {
         let store = Arc::new(Store::open(":memory:").await.unwrap());
         store.migrate().await.unwrap();
         let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let shared_sid = SessionId("s_same_name_offline".into());
+        let shared_aid = nexus_contracts::AgentId("a_same_name_offline".into());
+        Sessions::new(&store)
+            .create(nexus_store::repos::NewSession {
+                session_id: shared_sid.clone(),
+                name: Some("shared-room".into()),
+                agent: Some("other".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some("ck_same_name_offline".into()),
+                cwd: None,
+                project: "default".into(),
+                transport: Some("pty".into()),
+            })
+            .await
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE sessions SET agent_id = ?1 WHERE session_id = ?2",
+                libsql::params![shared_aid.0.clone(), shared_sid.0.clone()],
+            )
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_presence(&shared_sid, nexus_contracts::Presence::NotResponding)
+            .await
+            .unwrap();
         nexus_store::repos::Threads::new(&store)
             .create(
                 &nexus_contracts::ThreadId("t_shared_room_test".into()),
@@ -6143,7 +6180,22 @@ mod pre_write_settlement_tests {
             resolve_dm_recipient_availability(&state, &caller, Some("shared-room"), None, false)
                 .await
                 .is_none(),
-            "sending to a thread name must not report an unavailable agent"
+            "active thread must win over same-named offline session for name-only sends"
         );
+        let by_id =
+            resolve_dm_recipient_availability(&state, &caller, Some("shared-room"), Some(&shared_aid), false)
+                .await
+                .expect("explicit agent_id must ignore active thread name");
+        assert_eq!(by_id.state, "unreachable");
+
+        nexus_store::repos::Threads::new(&store)
+            .archive("shared-room")
+            .await
+            .unwrap();
+        let archived_fallback =
+            resolve_dm_recipient_availability(&state, &caller, Some("shared-room"), None, false)
+                .await
+                .expect("archived thread must fall back to same-named offline session");
+        assert_eq!(archived_fallback.state, "unreachable");
     }
 }

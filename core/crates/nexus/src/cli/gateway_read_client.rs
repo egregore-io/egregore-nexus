@@ -1434,4 +1434,127 @@ mod tests {
         assert_eq!(err.code.as_deref(), Some("local_operator_token_timeout"));
         assert!(!err.is_connection_error());
     }
+
+    #[tokio::test]
+    async fn shared_thread_peer_lookup_returns_approved_peers_and_times_out_when_gateway_stalls() {
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store, &Config::default());
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let probe = Arc::new(CleanTerminalProbe {
+            uid: test_euid(),
+        });
+        let ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
+            state,
+            "boot-shared-notice-unit".into(),
+            home.path(),
+            probe.clone(),
+        )
+        .unwrap();
+
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let app = Router::new()
+            .route(
+                "/api/v1/links",
+                axum::routing::get({
+                    let stall = stall.clone();
+                    move || async move {
+                        if stall.load(std::sync::atomic::Ordering::SeqCst) {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
+                        axum::Json(json!({
+                            "links": [
+                                {"node": "desk", "approvalState": "approved"},
+                                {"node": "pending-box", "approvalState": "pending"}
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/links/desk/threads",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "node": "desk",
+                        "threads": [{"threadName": "shared-room"}]
+                    }))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        std::fs::write(
+            home.path().join("gateway.json"),
+            serde_json::to_vec(&json!({
+                "pid": std::process::id(),
+                "url": format!("http://{addr}"),
+                "localBusToken": "bus-tok-unit"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let home_path = home.path().to_path_buf();
+        let (peers, stalled_peers, stalled_elapsed) = tokio::task::spawn_blocking(move || {
+            with_test_env_vars(
+                &[
+                    ("NEXUS_REST_TOKEN", None),
+                    ("NEXUS_NAME", None),
+                    ("NEXUS_AGENT_ID", None),
+                    ("NEXUS_CLIENT_KEY", None),
+                    ("NEXUS_SESSION_ID", None),
+                    ("NEXUS_AGENT", None),
+                    ("NEXUS_MCP_TOKEN", None),
+                    ("CLAUDECODE", None),
+                    ("CODEX_THREAD_ID", None),
+                    ("OPENCODE_SESSION_ID", None),
+                    ("ANTIGRAVITY_AGENT", None),
+                    ("GEMINI_CLI_SESSION_ID", None),
+                    ("HERMES_SESSION_ID", None),
+                ],
+                move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async move {
+                        let client = GatewayReadClient::discover_loopback(&home_path)
+                            .unwrap()
+                            .with_operator_provenance_probe(probe);
+                        let peers = crate::cli::store_client::shared_thread_peers_for_gateway_with_deadline(
+                            &client,
+                            "shared-room",
+                            std::time::Duration::from_millis(500),
+                        )
+                        .await;
+                        stall.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let start = std::time::Instant::now();
+                        let stalled_peers = crate::cli::store_client::shared_thread_peers_for_gateway_with_deadline(
+                            &client,
+                            "shared-room",
+                            std::time::Duration::from_millis(250),
+                        )
+                        .await;
+                        (peers, stalled_peers, start.elapsed())
+                    })
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(peers, vec!["desk".to_string()]);
+        assert!(stalled_peers.is_empty());
+        assert!(
+            stalled_elapsed < std::time::Duration::from_secs(1),
+            "stalled gateway lookup must abort within deadline, took {stalled_elapsed:?}"
+        );
+
+        server.abort();
+        ipc.shutdown().await;
+    }
 }
