@@ -1021,3 +1021,224 @@ async fn recording_state_reports_not_recording_when_gateway_hook_absent() {
         "This chat is not being recorded"
     );
 }
+
+async fn plain_restart(program: &str) {
+    use nexus_contracts::{EventSink, WsEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_str().unwrap();
+    let path = dir.path().join("nexus.db");
+    let settings = dir.path().join("nexus.toml");
+    let sid = SessionId(format!("s_{program}"));
+    let update = |kind, data| WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind,
+        data,
+    };
+    let open = || async {
+        let db = nexus_store::DaemonStore::open(path.to_str().unwrap())
+            .await
+            .unwrap();
+        AppState::wire(Arc::new(db.compatibility_store()), &Config::default()).with_nexus_home(home)
+    };
+    let params = json!({"sessionId":sid.0,"agentId":format!("a_{program}")});
+    let turn;
+    {
+        let state = open().await;
+        state
+            .ws
+            .emit(update(
+                AgentUpdateKind::UserInput,
+                json!({"text":"question","program":program,"clientMessageId":"cm_q"}),
+            ))
+            .await;
+        state
+            .ws
+            .emit(update(
+                AgentUpdateKind::Text,
+                json!({"text":"before ","program":program,"itemId":"answer"}),
+            ))
+            .await;
+        let opening = call_rpc(&state, "session.history", params.clone()).await;
+        assert_eq!(opening["recordingSourceVersion"], 1);
+        assert_eq!(opening["recordingSource"], "sqlite");
+        assert_eq!(opening["turns"], json!([]));
+        assert!(opening["openTurn"].is_object());
+        let mut rows = state
+            .store
+            .identity_conn()
+            .query(
+                "SELECT turn_id FROM chat_turn_owners WHERE owner='sqlite'",
+                (),
+            )
+            .await
+            .unwrap();
+        turn = rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap();
+    }
+    std::fs::write(&settings, "[recording]\nenabled=true\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("runtime/recording-worker/bin")).unwrap();
+    let worker = dir.path().join("runtime/recording-worker/bin/python");
+    std::fs::write(&worker, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    {
+        let state = open().await;
+        state
+            .ws
+            .emit(update(
+                AgentUpdateKind::Text,
+                json!({"text":"after","program":program,"itemId":"answer"}),
+            ))
+            .await;
+        state
+            .ws
+            .emit(update(
+                AgentUpdateKind::TurnEnd,
+                json!({"status":"completed","program":program}),
+            ))
+            .await;
+    }
+    std::fs::write(&settings, "[recording]\nenabled=false\n").unwrap();
+    let state = open().await;
+    use nexus::daemon::retention_policy::{reap_operational_tables, OperationalRetentionPolicy};
+    reap_operational_tables(
+        &state.store,
+        OperationalRetentionPolicy {
+            retention_ms: 1000,
+            materializer_retention_ms: 1000,
+            interval_ms: 1000,
+            size_threshold_mb: 0,
+            delivery_timeout_ttl_ms: 1000,
+            prompt_steer_dlq_ttl_ms: 1000,
+            delivery_sweep_interval_ms: 1000,
+            subscription_next_retention_ms: 1000,
+        },
+        nexus_common::now() + 72 * 3600 * 1000,
+    )
+    .await
+    .unwrap();
+    let result = call_rpc(&state, "session.history", params.clone()).await;
+    assert_eq!(result["recordingSourceVersion"], 1);
+    assert_eq!(result["recordingSource"], "sqlite");
+    assert_eq!(result["turns"][0]["turnId"], turn);
+    assert_eq!(
+        result["turns"][0]["messages"][0]["blocks"][0]["text"],
+        "question"
+    );
+    assert_eq!(
+        result["turns"][0]["messages"][1]["blocks"][0]["text"],
+        "before after"
+    );
+    state
+        .ws
+        .emit(update(AgentUpdateKind::Text, json!({"text":"disabled"})))
+        .await;
+    state
+        .ws
+        .emit(update(AgentUpdateKind::TurnEnd, json!({})))
+        .await;
+    let latest = call_rpc(
+        &state,
+        "session.history",
+        json!({"sessionId":sid.0,"limitTurns":1}),
+    )
+    .await;
+    assert_eq!(
+        latest["turns"][0]["messages"][0]["blocks"][0]["text"],
+        "disabled"
+    );
+    let older = call_rpc(
+        &state,
+        "session.history",
+        json!({"sessionId":sid.0,"before":latest["nextBefore"]}),
+    )
+    .await;
+    assert_eq!(older["turns"][0]["turnId"], turn);
+    assert_eq!(older["recordingSegmentId"], latest["recordingSegmentId"]);
+    let block = &older["turns"][0]["messages"][1]["blocks"][0];
+    let full = call_rpc(
+        &state,
+        "session.history.block",
+        json!({"sessionId":sid.0,"blockId":block["blockId"]}),
+    )
+    .await;
+    assert_eq!(full["block"]["text"], "before after");
+}
+
+#[tokio::test]
+async fn claude_plain_history_survives_restart() {
+    plain_restart("claude").await;
+}
+#[tokio::test]
+async fn codex_plain_history_survives_restart() {
+    plain_restart("codex").await;
+}
+#[tokio::test]
+async fn opencode_plain_history_survives_restart() {
+    plain_restart("opencode").await;
+}
+#[tokio::test]
+async fn agy_plain_history_survives_restart() {
+    plain_restart("agy").await;
+}
+
+#[tokio::test]
+async fn restarted_plain_lane_settles_only_the_interrupted_secondary_prompt() {
+    use nexus_contracts::{EventSink, WsEvent};
+    let home = tempfile::tempdir().unwrap();
+    let open = || async {
+        let db = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        AppState::wire(Arc::new(db.compatibility_store()), &Config::default())
+            .with_nexus_home(home.path().to_string_lossy().into_owned())
+    };
+    let update = |kind, data| WsEvent::AgentUpdate {
+        session_id: SessionId("s_shared".into()),
+        kind,
+        data,
+    };
+    {
+        let state = open().await;
+        for client in ["first", "second"] {
+            state
+                .ws
+                .emit(update(
+                    AgentUpdateKind::UserInput,
+                    json!({"clientMessageId":client,"text":client}),
+                ))
+                .await;
+        }
+    }
+    let state = open().await;
+    state
+        .ws
+        .emit(update(
+            AgentUpdateKind::TurnEnd,
+            json!({"clientMessageId":"second","status":"interrupted","_provenBoundary":true}),
+        ))
+        .await;
+    state
+        .ws
+        .emit(update(
+            AgentUpdateKind::Text,
+            json!({"text":"still running"}),
+        ))
+        .await;
+    let mut rows=state.store.identity_conn().query("SELECT client,finished IS NULL,COUNT(*) FROM chat_turn_owners JOIN chat_plain_pieces ON position=turn_position GROUP BY position ORDER BY position",()).await.unwrap();
+    for (client, open, count) in [("first", 1, 3), ("second", 0, 1)] {
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), client);
+        assert_eq!(row.get::<i64>(1).unwrap(), open);
+        assert_eq!(row.get::<i64>(2).unwrap(), count);
+    }
+    assert!(rows.next().await.unwrap().is_none());
+}

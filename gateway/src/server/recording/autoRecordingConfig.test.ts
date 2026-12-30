@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:http";
-import { recordingConfig, recordingDisabledReason } from "./config";
+import { recorderOwnsAgentHook, recordingConfig, recordingDisabledReason } from "./config";
 import { attachGatewayRecording } from "./service";
 
 const roots: string[] = [];
@@ -29,6 +29,8 @@ describe("bundled recording-worker auto-discovery and disabled diagnostics", () 
     const workerPython = join(workerBinDir, "python");
     await writeFile(workerPython, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
+    expect(await recorderOwnsAgentHook(nexusHome, { NEXUS_RECORDING_BUNDLE_ROOT: bundleRoot })).toBe(true);
+    await expect(lstat(join(nexusHome, "recordings"))).rejects.toMatchObject({ code: "ENOENT" });
     const cfg = await recordingConfig({
       NEXUS_HOME: nexusHome,
       NEXUS_RECORDING_BUNDLE_ROOT: bundleRoot,
@@ -49,8 +51,14 @@ describe("bundled recording-worker auto-discovery and disabled diagnostics", () 
       NEXUS_RECORDING_BUNDLE_ROOT: bundleRoot,
       NEXUS_RECORDING_ENABLED: "0",
     };
+    expect(await recorderOwnsAgentHook(nexusHome, disabledEnv)).toBe(false);
     expect(await recordingConfig(disabledEnv)).toBeNull();
     expect(recordingDisabledReason(disabledEnv)).toBe("explicitly_disabled");
+    await writeFile(join(nexusHome, "nexus.toml"), `[recording]\nroot = ${JSON.stringify(cfg!.root)}\n`);
+    expect(await recorderOwnsAgentHook(nexusHome, {})).toBe(false);
+    await writeFile(join(nexusHome, "nexus.toml"), "[recording]\nenabled = false\n");
+    expect(await recorderOwnsAgentHook(nexusHome, { NEXUS_RECORDING_PYTHON: workerPython })).toBe(false);
+    expect(await recordingConfig({ NEXUS_HOME: nexusHome, NEXUS_RECORDING_PYTHON: workerPython })).toBeNull();
   });
 
   it("auto-discovers recording-worker under NEXUS_HOME/runtime/recording-worker/bin/python", async () => {

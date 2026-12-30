@@ -1647,7 +1647,8 @@ async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
     use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
     use nexus_store::DaemonStore;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let fixture = PactTestFixture::create();
+    let tmp = &fixture._temp;
     let daemon_store = DaemonStore::open_with_transport(
         &tmp.path().join("nexus.db").to_string_lossy(),
         &tmp.path().join("transport.db").to_string_lossy(),
@@ -1661,7 +1662,10 @@ async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
     );
 
     let hub = Arc::new(CoreEventHub::new());
-    let (live_sub, _snap) = hub.subscribe(CoreEventFilter::default());
+    let (live_sub, _snap) = hub.subscribe(CoreEventFilter {
+        events: ["live.piece".into()].into(),
+        ..Default::default()
+    });
     let sink = WsSink::new(64, Some(Arc::clone(&store)));
     sink.attach_core_events(hub.clone());
     let sid = SessionId("sess_split_guard".into());
@@ -1697,7 +1701,7 @@ async fn split_store_ws_sink_skips_sql_materialization_and_turn_recorded() {
     let mut saw_turn_recorded = false;
     while let Ok(delivery) = tokio::time::timeout(Duration::from_millis(50), live_sub.next()).await {
         if let SubscriberDelivery::Frame { frame, .. } = delivery {
-            if frame.event == "live.turn_recorded" {
+            if frame.data["pieceKind"] == "turn_recorded" {
                 saw_turn_recorded = true;
             }
         }
@@ -3204,4 +3208,565 @@ async fn scrolling_back_two_thousand_turns_across_multi_origin_and_sql_keeps_cur
         "must scroll back through all 2,000 turns without early EOF or duplicates (max_cursor_len={max_cursor_len})"
     );
     assert_eq!(collected_prompts, expected, "turns must be strictly ordered #2000 down to #1");
+}
+
+use nexus::daemon::gateway_stream_socket::{
+    serve_gateway_stream_connection, write_gateway_client_frame, GatewayStreamClientFrame,
+    GatewayStreamPublisher,
+};
+use tokio::io::{AsyncReadExt, DuplexStream};
+
+async fn recorder_frame(stream: &mut DuplexStream) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let mut bytes = vec![0; stream.read_u32().await.unwrap() as usize];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let frame: Value = serde_json::from_slice(&bytes).unwrap();
+            if !matches!(frame["t"].as_str(), Some("projection" | "projection.batch")) {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("recorder frame")
+}
+
+async fn attach_recorder(
+    state: &mut AppState,
+) -> (
+    DuplexStream,
+    tokio::task::JoinHandle<Result<(), nexus_common::NexusError>>,
+) {
+    let publisher = GatewayStreamPublisher::new(32);
+    state.ws = state.ws.clone().with_gateway_stream(publisher.clone());
+    let (mut stream, server) = tokio::io::duplex(65536);
+    let task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        state.store.clone(),
+        publisher,
+        "secret".into(),
+        "boot".into(),
+    ));
+    write_gateway_client_frame(
+        &mut stream,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "secret".into(),
+            subscriptions: vec![],
+            hooks: Some(nexus_contracts::GatewayHookCapabilities {
+                protocol_version: 1,
+                generation: "recorder".into(),
+                events: vec!["agent.output".into()],
+                ..Default::default()
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(recorder_frame(&mut stream).await["t"], "ready");
+    assert_eq!(recorder_frame(&mut stream).await["t"], "agent.hook.ready");
+    (stream, task)
+}
+
+#[tokio::test]
+async fn installed_recorder_owns_only_turns_started_while_attached() {
+    use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+    use nexus_store::repos::{
+        AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+    };
+    for program in ["claude", "codex", "opencode", "agy"] {
+        let fx = PactTestFixture::create();
+        let db = fx.nexus_home.join("nexus.db");
+        let open = || async {
+            let split = nexus_store::DaemonStore::open(db.to_str().unwrap())
+                .await
+                .unwrap();
+            fx.state_with(Arc::new(split.compatibility_store()))
+        };
+        let sid = "s_saved";
+        let aid = "a_saved";
+        let mut state = open().await;
+        {
+            let store = &state.store;
+
+            Agents::new(store)
+                .create(NewAgent {
+                    agent_id: aid.into(),
+                    project: "default".into(),
+                    name: Some("hook-fixture".into()),
+                    default_harness: Some(program.into()),
+                    role: None,
+                    tier: Some("agent".into()),
+                    owner: None,
+                })
+                .await
+                .unwrap();
+            Sessions::new(store)
+                .create(NewSession {
+                    session_id: SessionId(sid.into()),
+                    name: Some("hook-fixture".into()),
+                    agent: Some(program.into()),
+                    kind: "agent".into(),
+                    role: None,
+                    tier: "agent".into(),
+                    harness_session_id: None,
+                    client_key: Some("hook-fixture-key".into()),
+                    cwd: None,
+                    project: "default".into(),
+                    transport: None,
+                })
+                .await
+                .unwrap();
+            Sessions::new(store)
+                .set_agent_id(&SessionId(sid.into()), aid)
+                .await
+                .unwrap();
+            AgentRuntimes::new(store)
+                .create(NewAgentRuntime {
+                    runtime_id: sid.into(),
+                    agent_id: aid.into(),
+                    harness: program.into(),
+                    cwd: None,
+                    transport: None,
+                    presence: Some("busy".into()),
+                    active: true,
+                })
+                .await
+                .unwrap();
+        }
+        let emit = |kind, text: &str| WsEvent::AgentUpdate {
+            session_id: SessionId(sid.into()),
+            kind,
+            data: match kind {
+                AgentUpdateKind::UserInput => {
+                    json!({"text":text, "clientMessageId":text, "program":program})
+                }
+                AgentUpdateKind::Text => {
+                    json!({"text":format!("answer {text}"), "program":program})
+                }
+                _ => json!({"status":"completed","program":program}),
+            },
+        };
+        let read =
+            |before: Value| json!({"sessionId":sid,"agentId":aid,"before":before,"limitTurns":1});
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        let mut recorder = Some(attach_recorder(&mut state).await);
+        for (index, text) in ["start", "one", "two", "three", "four", "five"]
+            .into_iter()
+            .enumerate()
+        {
+            if index == 1 {
+                let (stream, task) = recorder.take().unwrap();
+                drop(stream);
+                task.await.unwrap().unwrap();
+            }
+            if index == 4 {
+                drop(state);
+                state = open().await;
+                let page = call_rpc(&state, "session.history", read(Value::Null)).await;
+                assert_eq!(page["recordingSource"], "sqlite");
+                assert_eq!(page["turns"][0]["turnId"], ids[3]);
+                recorder = Some(attach_recorder(&mut state).await);
+            }
+            for (ord, kind) in [
+                AgentUpdateKind::UserInput,
+                AgentUpdateKind::Text,
+                AgentUpdateKind::TurnEnd,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                state.ws.emit(emit(kind, text)).await;
+                if let Some((stream, _)) = &mut recorder {
+                    let frame = recorder_frame(stream).await;
+                    let doc = &frame["event"]["document"];
+                    if ord == 0 {
+                        assert_eq!(doc["data"]["text"], text);
+                    }
+                    rows.push(mk_row(
+                        index as u64 + 1,
+                        ord as u64,
+                        &format!("{text}_{ord}"),
+                        doc["kind"].as_str().unwrap(),
+                        doc["data"].clone(),
+                    ));
+                }
+            }
+            let row = state
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT turn_id,owner FROM chat_turn_owners ORDER BY position DESC LIMIT 1",
+                    (),
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                row.get::<String>(1).unwrap(),
+                if recorder.is_some() { "pact" } else { "sqlite" }
+            );
+            ids.push(row.get::<String>(0).unwrap());
+            fx.write_pact_rows(aid, sid, &rows);
+        }
+        let mut before = Value::Null;
+        for i in (0..6).rev() {
+            let page = call_rpc(&state, "session.history", read(before)).await;
+            assert_eq!(
+                page["recordingSource"],
+                if (1..=3).contains(&i) {
+                    "sqlite"
+                } else {
+                    "pact"
+                }
+            );
+            assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+            assert_eq!(page["turns"][0]["turnId"], ids[i], "{program} turn {i}");
+            before = page["nextBefore"].clone();
+            assert_eq!(before.is_string(), i > 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn plain_interval_keeps_both_archive_boundaries_after_reopen() {
+    use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+    let fx = PactTestFixture::create();
+    let settings = fx.nexus_home.join("nexus.toml");
+    let db = fx.nexus_home.join("nexus.db");
+    let open = || async {
+        let split = nexus_store::DaemonStore::open(db.to_str().unwrap())
+            .await
+            .unwrap();
+        fx.state_with(Arc::new(split.compatibility_store()))
+    };
+    let sid = "s_saved";
+    let aid = "a_saved";
+    let mut rows = Vec::new();
+    let mut ids = Vec::new();
+    let mut anchor = Value::Null;
+    {
+        let mut state = open().await;
+        let _recorder = attach_recorder(&mut state).await;
+        for (rev, text) in [
+            (1, "older"),
+            (2, "pact_old"),
+            (3, "plain_old"),
+            (4, "plain"),
+            (5, "superseded"),
+            (6, "newer"),
+        ] {
+            let pact = !matches!(rev, 3 | 4);
+            let replaced: &[&str] = match rev {
+                4 => &["pact_old"],
+                6 => &["plain_old", "superseded"],
+                _ => &[],
+            };
+            fs::write(&settings, format!("[recording]\nenabled={}\n", pact)).unwrap();
+            for (kind, data) in [
+                (
+                    AgentUpdateKind::UserInput,
+                    json!({"text":text,"clientMessageId":text,"supersedesClientMessageIds":replaced}),
+                ),
+                (AgentUpdateKind::TurnEnd, json!({"ok":true})),
+            ] {
+                state
+                    .ws
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: SessionId(sid.into()),
+                        kind,
+                        data,
+                    })
+                    .await;
+            }
+            let id = state
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT turn_id FROM chat_turn_owners ORDER BY position DESC LIMIT 1",
+                    (),
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap();
+            if pact {
+                rows.push(mk_row(
+                    rev,
+                    0,
+                    text,
+                    "user_input",
+                    json!({"turnId":id,"pieceSeq":1,"text":text,"clientMessageId":text,
+                        "supersedesClientMessageIds":replaced}),
+                ));
+                rows.push(mk_row(
+                    rev,
+                    1,
+                    &format!("{text}_end"),
+                    "turn_end",
+                    json!({"turnId":id,"pieceSeq":2,"pieceCount":2,"ok":true}),
+                ));
+            }
+            if matches!(rev, 1 | 4 | 6) {
+                ids.push(id);
+            }
+            if rev == 4 {
+                let page = call_rpc(
+                    &state,
+                    "session.history",
+                    json!({"sessionId":sid,"agentId":aid}),
+                )
+                .await;
+                assert_eq!(page["recordingSource"], "sqlite");
+                anchor = page["nextBefore"].clone();
+                assert!(anchor.is_string());
+            }
+        }
+        fx.write_pact_rows(aid, sid, &rows);
+    }
+    let state = open().await;
+    let params =
+        |before: Value| json!({"sessionId":sid,"agentId":aid,"before":before,"limitTurns":1});
+    let newest = call_rpc(&state, "session.history", params(Value::Null)).await;
+    fs::rename(&fx.hooks_root, fx.nexus_home.join("paused")).unwrap();
+    let middle = call_rpc(
+        &state,
+        "session.history",
+        params(newest["nextBefore"].clone()),
+    )
+    .await;
+    fs::rename(fx.nexus_home.join("paused"), &fx.hooks_root).unwrap();
+    let oldest = call_rpc(
+        &state,
+        "session.history",
+        params(middle["nextBefore"].clone()),
+    )
+    .await;
+    for (i, page) in [&oldest, &middle, &newest].into_iter().enumerate() {
+        assert_eq!(
+            page["recordingSource"],
+            if i == 1 { "sqlite" } else { "pact" }
+        );
+        assert_eq!(page["turns"].as_array().unwrap().len(), 1);
+        assert_eq!(page["turns"][0]["turnId"], ids[i]);
+    }
+    assert_eq!(oldest["hasMore"], false);
+    let anchored = call_rpc(&state, "session.history", params(anchor)).await;
+    assert_eq!(anchored["turns"], oldest["turns"]);
+    assert_ne!(oldest["recordingSegmentId"], newest["recordingSegmentId"]);
+    fs::rename(&fx.hooks_root, fx.nexus_home.join("offline")).unwrap();
+    let still_readable = call_rpc(
+        &state,
+        "session.history",
+        params(newest["nextBefore"].clone()),
+    )
+    .await;
+    assert_eq!(still_readable["turns"], middle["turns"]);
+    let resp = route_request(
+        &state,
+        Some(operator_caller()),
+        Request {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id: None,
+            method: "session.history".into(),
+            params: Some(params(middle["nextBefore"].clone())),
+        },
+    )
+    .await;
+    assert_eq!(
+        resp.error.unwrap().data.unwrap()["reason"],
+        "recording_segment_unavailable"
+    );
+}
+
+#[tokio::test]
+async fn plain_rewinds_filter_legacy_pact_prompts_only_in_their_own_lane() {
+    use nexus_contracts::{AgentUpdateKind, EventSink, WsEvent};
+    let fx = PactTestFixture::create();
+    let sid = "s_saved";
+    let aid = "a_saved";
+    let db = fx.nexus_home.join("nexus.db");
+    let open = || async {
+        let store = nexus_store::DaemonStore::open(db.to_str().unwrap())
+            .await
+            .unwrap();
+        fx.state_with(Arc::new(store.compatibility_store()))
+    };
+    // These records predate the ownership index and have no turnId.
+    let mut rows = vec![];
+    for (rev, text, helper, client, parent) in [
+        (1, "keep foreground", None, "shared", "another"),
+        (2, "keep sibling", Some("sibling"), "shared", "branch"),
+        (3, "replace helper", Some("child"), "shared", "child-parent"),
+        (4, "replace by parent", None, "old", "branch"),
+        (5, "keep helper", Some("child"), "foreground-only", "other"),
+        (6, "replace by client", None, "foreground-only", "last"),
+    ] {
+        rows.push(mk_row(
+            rev,
+            0,
+            text,
+            "user_input",
+            json!({"text":text,"helperId":helper,"clientMessageId":client,"parentUuid":parent}),
+        ));
+        rows.push(mk_row(
+            rev,
+            1,
+            &format!("end_{rev}"),
+            "turn_end",
+            json!({"helperId":helper,"ok":true}),
+        ));
+    }
+    fx.write_pact_rows(aid, sid, &rows);
+    fs::write(
+        fx.nexus_home.join("nexus.toml"),
+        "[recording]\nenabled=false\n",
+    )
+    .unwrap();
+    {
+        let state = open().await;
+        for (helper, client, parent, replaced) in [
+            (None, "new", "branch", None),
+            (None, "explicit", "replacement", Some("foreground-only")),
+            (Some("child"), "new-child", "another", Some("shared")),
+        ] {
+            let mut prompt = json!({"text":client,"helperId":helper,"clientMessageId":client,"parentUuid":parent});
+            if let Some(id) = replaced {
+                prompt["supersedesClientMessageId"] = json!(id);
+            }
+            for (kind, data) in [
+                (AgentUpdateKind::UserInput, prompt),
+                (
+                    AgentUpdateKind::TurnEnd,
+                    json!({"helperId":helper,"ok":true}),
+                ),
+            ] {
+                state
+                    .ws
+                    .emit(WsEvent::AgentUpdate {
+                        session_id: SessionId(sid.into()),
+                        kind,
+                        data,
+                    })
+                    .await;
+            }
+        }
+    }
+    let mut before = Value::Null;
+    let mut archive = vec![];
+    for _ in 0..10 {
+        let state = open().await;
+        let page = call_rpc(
+            &state,
+            "session.history",
+            json!({"sessionId":sid,"agentId":aid,"limitTurns":1,"before":before}),
+        )
+        .await;
+        assert_eq!(page["turns"].as_array().unwrap().len(), 1, "{page}");
+        if page["recordingSource"] == "pact" {
+            archive.push(
+                page["turns"][0]["messages"][0]["blocks"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        before = page["nextBefore"].clone();
+        if before.is_null() {
+            break;
+        }
+    }
+    assert!(before.is_null());
+    assert_eq!(archive, ["keep helper", "keep sibling", "keep foreground"]);
+}
+
+#[tokio::test]
+async fn legacy_sql_helper_matches_only_its_own_pact_prompt_without_step_keys() {
+    let fx = PactTestFixture::create();
+    let store = migrated().await;
+    let sid = SessionId("sess_shared".into());
+    insert_session(&store, &sid.0, "ag_shared", "shared").await;
+    let repo = AgentSessionMessages::new(&store);
+    let ts = 1_700_000_002_001;
+    let turn = repo.begin_or_get_open_turn(&sid, 10, ts).await.unwrap();
+    repo.upsert_message(NewAgentSessionMessage {
+        id: "msg_helper".into(),
+        session_id: sid.0.clone(),
+        turn_id: turn.id,
+        ordinal: 0,
+        role: "user".into(),
+        author: Some("operator".into()),
+        content_json: json!({"blocks": [{
+            "type": "text", "text": "SQL tail", "clientMessageId": "shared", "helperId": "child"
+        }]})
+        .to_string(),
+        status: "final".into(),
+        first_stream_event_id: 10,
+        last_stream_event_id: 10,
+        created_at: ts,
+        updated_at: ts,
+        finalized_at: Some(ts),
+    })
+    .await
+    .unwrap();
+    repo.finalize_turn(&sid, 10, ts, "final").await.unwrap();
+
+    let mut rows = vec![];
+    for (rev, text, helper) in [
+        (1, "foreground", None),
+        (2, "child", Some("child")),
+        (3, "sibling", Some("sibling")),
+    ] {
+        rows.push(mk_row(
+            rev,
+            0,
+            text,
+            "user_input",
+            json!({
+                "text": text, "clientMessageId": "shared", "helperId": helper
+            }),
+        ));
+        rows.push(mk_row(
+            rev,
+            1,
+            &format!("end_{rev}"),
+            "turn_end",
+            json!({"ok":true,"helperId":helper}),
+        ));
+    }
+    fx.write_pact_rows("ag_shared", &sid.0, &rows);
+    let state = fx.state_with(store);
+    for limit in [1, 5] {
+        let mut before = Value::Null;
+        let mut prompts = vec![];
+        for _ in 0..6 {
+            let page = call_rpc(
+                &state,
+                "session.history",
+                json!({
+                    "sessionId":sid.0, "limitTurns":limit, "before":before
+                }),
+            )
+            .await;
+            for turn in page["turns"].as_array().unwrap() {
+                let message = &turn["messages"][0];
+                assert_eq!(message["clientMessageId"], "shared");
+                prompts.push(message["blocks"][0]["text"].as_str().unwrap().to_owned());
+            }
+            before = page["nextBefore"].clone();
+            if before.is_null() {
+                break;
+            }
+        }
+        assert!(before.is_null());
+        assert_eq!(prompts, ["sibling", "child", "foreground"], "limit={limit}");
+    }
 }

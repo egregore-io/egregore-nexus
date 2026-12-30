@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use crate::daemon::chat_history::Destination;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -966,6 +967,148 @@ impl WsSink {
             turn_registry: Arc::new(Mutex::new(TurnLaneRegistry::default())),
             lane_locks: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    async fn resume_chat(&self, store: &Store, sid: &str, helper: &str) {
+        if !store.has_split_authority() {
+            return;
+        }
+        let key = (sid.to_owned(), helper.to_owned());
+        if self.turn_registry.lock().unwrap().lanes.contains_key(&key) {
+            return;
+        }
+        match crate::daemon::chat_history::resume(store, sid, helper).await {
+            Ok(Some(turn)) => {
+                let mut registry = self.turn_registry.lock().unwrap();
+                let lane = registry.lanes.entry(key).or_default();
+                lane.active.get_or_insert_with(|| ActiveLaneTurn {
+                    turn_id: turn.id,
+                    next_piece_seq: turn.next,
+                    producer_turn_id: turn.producer,
+                    accepted_client_message_ids: turn.clients,
+                    client_message_id: turn.client,
+                    stop_requested: false,
+                    incomplete_continuation: turn.incomplete,
+                });
+            }
+            Ok(None) => (),
+            Err(error) => tracing::error!(%error,"could not restore open chat"),
+        }
+    }
+
+    async fn admit_chat(
+        &self,
+        store: &Store,
+        sid: &str,
+        helper: &str,
+        kind: nexus_contracts::AgentUpdateKind,
+        data: &mut serde_json::Value,
+    ) -> TurnAdmission {
+        if store.has_split_authority() && kind == nexus_contracts::AgentUpdateKind::ToolCall {
+            match crate::daemon::chat_history::sealed_tool(store, sid, helper, data).await {
+                Ok(Some(id)) => {
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.insert("turnId".into(), id.into());
+                        obj.insert("lateAfterEnd".into(), true.into());
+                        for field in [
+                            "pieceSeq",
+                            "pieceCount",
+                            "piece_seq",
+                            "piece_count",
+                            "standaloneSettlement",
+                        ] {
+                            obj.remove(field);
+                        }
+                    }
+                    return TurnAdmission::LateAfterEnd;
+                }
+                Err(error) => {
+                    tracing::error!(%error,"cannot resolve tool owner");
+                    return TurnAdmission::Drop;
+                }
+                Ok(None) => (),
+            }
+        }
+        self.turn_registry
+            .lock()
+            .expect("turn registry poisoned")
+            .admit_and_stamp(sid, helper, kind, data)
+    }
+
+    async fn record_chat(
+        &self,
+        store: &Store,
+        sid: &nexus_contracts::SessionId,
+        kind: nexus_contracts::AgentUpdateKind,
+        data: &serde_json::Value,
+        created: i64,
+    ) -> Destination {
+        let mut destination = Destination::Pact;
+        if store.has_split_authority()
+            && (data.get("pieceSeq").is_some()
+                || data["lateAfterEnd"] == true
+                || data["scopedAfterEnd"] == true)
+        {
+            let hook = self
+                .gateway_stream
+                .as_ref()
+                .is_some_and(|g| g.has_recording_hook());
+            destination = match crate::daemon::chat_history::record(
+                store, sid, kind, data, created, hook,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::error!(%error,"could not establish chat ownership or persist piece");
+                    Destination::Incomplete
+                }
+            };
+        }
+        if let Some(gateway) = &self.gateway_stream {
+            gateway
+                .observe_agent_output(store, sid, kind, data, destination != Destination::Pact)
+                .await;
+        }
+        destination
+    }
+
+    fn plain_receipt(
+        hub: &crate::daemon::core_events::CoreEventHub,
+        destination: Destination,
+        sid: &str,
+        agent_id: Option<String>,
+        helper_id: Option<String>,
+        data: &serde_json::Value,
+        at: i64,
+    ) {
+        let complete = destination == Destination::Plain;
+        let field = |key: &str| data[key].as_str().map(str::to_string);
+        hub.publish_turn_recorded_receipt(crate::daemon::core_events::TurnRecordedReceipt {
+            agent_id,
+            session_id: sid.into(),
+            helper_id,
+            step: data["stepNumber"].as_u64(),
+            step_id: field("stepId"),
+            turn_id: field("turnId"),
+            client_message_id: field("clientMessageId"),
+            complete,
+            expected_pieces: data["pieceCount"].as_u64(),
+            recorded_pieces: if complete {
+                data["pieceCount"].as_u64()
+            } else {
+                None
+            },
+            missing_pieces: Vec::new(),
+            dropped: data["dropped"] == true,
+            reason: if complete {
+                "complete_1_to_n"
+            } else {
+                "marked_incomplete"
+            }
+            .into(),
+            occurred_at: at,
+        });
     }
 
     fn lane_mutex(&self, session_id: &str, helper_key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1982,6 +2125,15 @@ impl EventSink for WsSink {
         client_message_id: &str,
         producer_turn_id: &str,
     ) {
+        if let Some(store) = self
+            .store
+            .as_ref()
+            .filter(|store| store.has_split_authority())
+        {
+            let lane = self.lane_mutex(&session.0, "");
+            let _guard = lane.lock().await;
+            self.resume_chat(store, &session.0, "").await;
+        }
         let stale_tid = self
             .turn_registry
             .lock()
@@ -2093,8 +2245,10 @@ impl EventSink for WsSink {
         {
             let lane_lock = self.lane_mutex(&session_id.0, child.locator.as_str());
             let _lane_guard = lane_lock.lock().await;
-            let event_created_at = extract_agent_update_created_at_ms(data)
-                .unwrap_or_else(nexus_common::now);
+            self.resume_chat(store, &session_id.0, child.locator.as_str())
+                .await;
+            let event_created_at =
+                extract_agent_update_created_at_ms(data).unwrap_or_else(nexus_common::now);
             let parent_turn = data
                 .get("parentTurnId")
                 .or_else(|| data.get("parent_turn_id"))
@@ -2118,10 +2272,8 @@ impl EventSink for WsSink {
                 }
             }
             let admission = self
-                .turn_registry
-                .lock()
-                .expect("turn registry poisoned")
-                .admit_and_stamp(&session_id.0, child.locator.as_str(), *kind, data);
+                .admit_chat(store, &session_id.0, child.locator.as_str(), *kind, data)
+                .await;
             if matches!(admission, TurnAdmission::Drop) {
                 return;
             }
@@ -2140,11 +2292,9 @@ impl EventSink for WsSink {
             }
             // Observe stamped child pieces on the recorder hook as well so child/helper turns
             // receive durable recording + receipts under their own `(sessionId, helperId, turnId)`.
-            if let Some(gateway_stream) = &self.gateway_stream {
-                gateway_stream
-                    .observe_agent_output(store, session_id, *kind, data)
-                    .await;
-            }
+            let destination = self
+                .record_chat(store, session_id, *kind, data, event_created_at)
+                .await;
             let kind_str = serde_json::to_value(*kind)
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_string))
@@ -2172,19 +2322,32 @@ impl EventSink for WsSink {
                         .map(str::to_string)
                         .or(self.resolve_agent_id(session_id).await);
                     hub.publish_live_piece(
-                        resolved_agent_id,
+                        resolved_agent_id.clone(),
                         &session_id.0,
                         Some(child.locator.clone()),
                         parent_turn.clone(),
                         Some(child.harness.clone()),
                         &kind_str,
                         step_number,
-                        step_id,
-                        turn_id,
+                        step_id.clone(),
+                        turn_id.clone(),
                         None,
                         event_created_at,
                         data.clone(),
                     );
+                    if destination != Destination::Pact
+                        && *kind == nexus_contracts::AgentUpdateKind::TurnEnd
+                    {
+                        Self::plain_receipt(
+                            &hub,
+                            destination,
+                            &session_id.0,
+                            resolved_agent_id,
+                            Some(child.locator.clone()),
+                            data,
+                            event_created_at,
+                        );
+                    }
                 }
             }
             match self.captured_boot_epoch(store).await {
@@ -2281,6 +2444,11 @@ impl EventSink for WsSink {
                 .map(str::to_string);
             let helper_key = helper_id.as_deref().unwrap_or("");
 
+            if store.has_split_authority() {
+                let lock = self.lane_mutex(&session_id.0, helper_key);
+                let _guard = lock.lock().await;
+                self.resume_chat(store, &session_id.0, helper_key).await;
+            }
             // 0. If a UserInput carries (or has a pre-bound clientMessageId mapping to) an
             //    explicit producerTurnId different from the open turn's producerTurnId, emit a
             //    real numbered TurnEnd (incomplete) for the old turn BEFORE acquiring `lane_lock`
@@ -2380,10 +2548,8 @@ impl EventSink for WsSink {
 
             // 1. Authoritative Core turn identity + `1..=n` piece numbering BEFORE every sink.
             let admission = self
-                .turn_registry
-                .lock()
-                .expect("turn registry poisoned")
-                .admit_and_stamp(&session_id.0, helper_key, *kind, &mut stamped_data);
+                .admit_chat(store, &session_id.0, helper_key, *kind, &mut stamped_data)
+                .await;
             if matches!(admission, TurnAdmission::Drop) {
                 return;
             }
@@ -2413,11 +2579,9 @@ impl EventSink for WsSink {
 
             // 3. Observe the ALREADY-STAMPED piece on the Gateway recorder hook so `turnId`,
             //    `pieceSeq`, and `turn_end.pieceCount` match live stream & openTurns verbatim.
-            if let Some(gateway_stream) = &self.gateway_stream {
-                gateway_stream
-                    .observe_agent_output(store, session_id, *kind, &stamped_data)
-                    .await;
-            }
+            let destination = self
+                .record_chat(store, session_id, *kind, &stamped_data, event_created_at)
+                .await;
 
             // 4. Volatile stream append + CoreEventHub live fanout + Gateway live stream.
             //    Mark standalone settlements in stream_events only so a deferred foreground fold
@@ -2468,7 +2632,7 @@ impl EventSink for WsSink {
                                 .and_then(serde_json::Value::as_str)
                                 .map(str::to_string);
                             hub.publish_live_piece(
-                                agent_id,
+                                agent_id.clone(),
                                 &session_id.0,
                                 helper_id.clone(),
                                 parent_turn_id.clone(),
@@ -2481,6 +2645,20 @@ impl EventSink for WsSink {
                                 event_created_at,
                                 stamped_data.clone(),
                             );
+                            if destination != Destination::Pact
+                                && *kind == nexus_contracts::AgentUpdateKind::TurnEnd
+                                && !matches!(admission, TurnAdmission::LateAfterEnd)
+                            {
+                                Self::plain_receipt(
+                                    &hub,
+                                    destination,
+                                    &session_id.0,
+                                    agent_id,
+                                    helper_id.clone(),
+                                    &stamped_data,
+                                    event_created_at,
+                                );
+                            }
                         }
                     }
                     if let Some(gateway_stream) = &self.gateway_stream {

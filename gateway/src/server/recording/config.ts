@@ -325,26 +325,36 @@ async function discoverBundledRecordingConfig(
   return null;
 }
 
-export async function recordingRootSetting(home: string): Promise<string | undefined> {
+async function recordingSettings(home: string): Promise<{ enabled?: boolean; root?: string }> {
   let text: string;
   try {
     text = await readFile(join(home, "nexus.toml"), "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new RecordingError("recording_settings_unreadable");
   }
   try {
     const section = parseToml(text).recording;
-    if (section === undefined) return undefined;
+    if (section === undefined) return {};
     if (!section || typeof section !== "object" || Array.isArray(section)) throw new Error();
-    if (!("root" in section)) return undefined;
+    const enabled = "enabled" in section ? section.enabled : undefined;
+    if (enabled !== undefined && typeof enabled !== "boolean") throw new Error();
+    if (!("root" in section)) return { enabled };
     if (typeof section.root !== "string" || !isAbsolute(section.root) || resolve(section.root) !== section.root) {
       throw new Error();
     }
-    return section.root;
+    return { enabled, root: section.root };
   } catch {
     throw new RecordingError("recording_settings_invalid");
   }
+}
+
+/** Reserve agent.output only for an enabled recorder. A historical archive alone
+ * does not consume the hook. This probe never initializes a recording root. */
+export async function recorderOwnsAgentHook(home: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (env.NEXUS_RECORDING_ENABLED?.trim() === "0" || (await recordingSettings(home)).enabled === false) return false;
+  if (env.NEXUS_RECORDING_BINARY?.trim() || env.NEXUS_RECORDING_PYTHON?.trim()) return true;
+  return Boolean(await discoverBundledRecordingConfig({ ...env, NEXUS_HOME: home }));
 }
 
 export async function recordingConfig(
@@ -355,8 +365,10 @@ export async function recordingConfig(
   let binary = env.NEXUS_RECORDING_BINARY?.trim();
   const userHome = env.HOME?.trim() || env.USERPROFILE?.trim();
   const home = env.NEXUS_HOME?.trim() || (userHome && join(userHome, ".nexus"));
-  if (env.NEXUS_RECORDING_ENABLED?.trim() === "0" && !python && !binary) return null;
-  const configured = home ? await recordingRootSetting(home) : undefined;
+  if (env.NEXUS_RECORDING_ENABLED?.trim() === "0") return null;
+  const settings = home ? await recordingSettings(home) : {};
+  if (settings.enabled === false) return null;
+  const configured = settings.root;
   let root = configured;
   const tokenFile = env.NEXUS_RECORDING_TOKEN_FILE?.trim();
   const gatewayUrl = env.NEXUS_RECORDING_GATEWAY_URL;

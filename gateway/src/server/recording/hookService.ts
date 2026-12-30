@@ -1220,7 +1220,7 @@ export async function createHookRecordingService(
     reader = await createDirectRecordingReader(deriveVerifiedRecordingConfig(config, { gatewayUrl: gateway }),
       { identity: "nexus-agent-hook", generation }, binding => health!.status(binding), { mode: "hook", maxReaders: 4 });
     health.resumePending();
-    detach = connection.registerAgentHook(event => health!.enqueue(event), error => health!.report(error), () => health!.ready());
+    detach = connection.registerAgentHook(event => health!.enqueue(event), error => health!.report(error), () => health!.ready(), "recorder");
     void owner.lost.then(() => { health?.disconnected(new Error("agent_hook_owner_lost")); void stop().catch(() => undefined); });
     return { gateway, hotCache, status: binding => reader!.status(binding),
       history: (binding, query, signal) => reader!.history(binding, query, signal), stop };

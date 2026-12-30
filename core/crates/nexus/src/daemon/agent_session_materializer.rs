@@ -1112,3 +1112,55 @@ fn display_json(value: &Value) -> String {
 #[cfg(test)]
 #[path = "../../tests/unit/agent_session_materializer.rs"]
 mod tests;
+
+/// Read the same stamped input as the legacy materializer, but never depend on
+/// the volatile stream cursor for retained history.
+pub(super) fn plain_turn(
+    id: &str,
+    helper: &str,
+    started: i64,
+    finished: i64,
+    incomplete: bool,
+    events: &[StreamEventRow],
+    normalize: impl Fn(Value, &str) -> Value,
+) -> Result<Value, NexusError> {
+    let mut user = MaterializedLane::new();
+    let mut assistant = MaterializedLane::new();
+    let mut aborted = false;
+    for event in events {
+        aborted |= replay_stream_event(event, &mut user, &mut assistant)?;
+    }
+    let mut messages = Vec::new();
+    let mut steps = Vec::new();
+    for (role, lane) in [("user", user), ("assistant", assistant)] {
+        if lane.is_empty() {
+            continue;
+        }
+        let ordinal = messages.len();
+        let mid = format!("plain:{id}:{ordinal}");
+        let blocks = lane
+            .content
+            .blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let b = normalize(b, &format!("{mid}:{i}"));
+                if helper.is_empty() {
+                    if let Some(n) = b["stepNumber"].as_u64() {
+                        steps.push(n);
+                    }
+                }
+                b
+            })
+            .collect::<Vec<_>>();
+        let client = blocks.iter().find_map(|b| b["clientMessageId"].as_str());
+        messages.push(json!({"id":mid,"ordinal":ordinal,"role":role,"author":null,
+            "clientMessageId":client,"createdAt":lane.first_created_at.unwrap_or(started),
+            "finalizedAt":finished,"blocks":blocks}));
+    }
+    Ok(
+        json!({"turnId":id,"helperId":if helper.is_empty(){None}else{Some(helper)},
+        "incomplete":incomplete,"status":if incomplete {"incomplete"}else if aborted {"aborted"}else{"final"},"startedAt":started,"finalizedAt":finished,
+        "firstStep":steps.iter().min(),"lastStep":steps.iter().max(),"messages":messages}),
+    )
+}

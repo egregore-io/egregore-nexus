@@ -18,8 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::daemon::pact_history::{
     fetch_pact_history_block, fetch_pact_turns_page, merge_k_way_page, resolve_pact_reader_config,
-    trim_seam_vecs_to_budget, trim_vec_back_quarter, MergeStreamEntry, PactPageCursor,
-    PactTurnItem, SeamContext,
+    trim_seam_vecs_to_budget, trim_vec_back_quarter, MergeStreamEntry, PactPageCursor, SeamContext,
 };
 use crate::daemon::AppState;
 
@@ -457,7 +456,59 @@ pub async fn handle_session_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT_TURNS)
         .clamp(1, MAX_HISTORY_LIMIT_TURNS);
 
-    let before_cursor = match req.before.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let ((boot_id, live_seq), open_turn, open_steps) = state
+        .core_events
+        .open_turn_snapshot_for_session(&session_id);
+    if let Some(page) = super::chat_history::page(
+        &state.store,
+        Path::new(state.nexus_home()),
+        &session_id,
+        agent_id.as_deref(),
+        req.before.as_deref(),
+        limit_turns,
+    )
+    .await?
+    {
+        let mut finished = Vec::new();
+        let mut unfinished = open_steps.clone();
+        for turn in &page.turns {
+            for msg in turn["messages"].as_array().into_iter().flatten() {
+                for block in msg["blocks"].as_array().into_iter().flatten() {
+                    if block["helperId"].as_str().is_some() {
+                        continue;
+                    }
+                    if let Some(n) = block["stepNumber"].as_u64() {
+                        if block["finished"] == true {
+                            finished.push(n);
+                        } else {
+                            unfinished.push(n);
+                        }
+                    }
+                }
+            }
+        }
+        let recording = if page.source == "sqlite" && req.before.is_none() {
+            json!({"recording":true,"mode":"sqlite","reason":null,"message":null})
+        } else {
+            compute_recording_state_for_history(state, &session_id, agent_id.as_deref()).await
+        };
+        return Ok(json!({
+            "daemonBootId":boot_id,"sessionId":session_id,"agentId":agent_id,
+            "livePosition":{"bootId":boot_id,"liveSeq":live_seq},
+            "contiguousFinishedStep":compute_contiguous_finished_step(&finished,&unfinished),
+            "recordingState":recording,"recordingSourceVersion":1,"recordingSource":page.source,
+            "recordingSegmentId":page.segment,"turns":page.turns,
+            "openTurn":if req.before.is_none(){open_turn}else{None},
+            "hasMore":page.next.is_some(),"nextBefore":page.next,"nextCursor":page.next,
+        }));
+    }
+
+    let before_cursor = match req
+        .before
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(decode_history_cursor(raw).ok_or_else(|| RpcError {
             code: nexus_contracts::codes::INVALID_PARAMS,
             message: "invalid session.history before cursor".to_string(),
@@ -465,11 +516,6 @@ pub async fn handle_session_history(
         })?),
         None => None,
     };
-
-    // Capture livePosition + openTurn BEFORE reading SQLite / PACT so live events emitted
-    // concurrently carry liveSeq > livePosition.liveSeq and never slip through a hole.
-    let ((boot_id, live_seq), open_turn, open_steps) =
-        state.core_events.open_turn_snapshot_for_session(&session_id);
 
     let mut finished_main_steps: Vec<u64> = Vec::new();
     let mut unfinished_main_steps: Vec<u64> = open_steps.clone();
@@ -844,6 +890,10 @@ pub async fn handle_session_history_block(
         "session.history.block",
     )?;
 
+    if req.block_id.starts_with("plain:") && state.store.has_split_authority() {
+        let block = super::chat_history::block(&state.store, sid, &req.block_id).await?;
+        return Ok(json!({"sessionId":sid,"blockId":req.block_id,"block":block}));
+    }
     if req.block_id.starts_with("pact:") {
         let cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?.ok_or_else(|| {
             RpcError {
@@ -1090,7 +1140,7 @@ pub fn compute_session_recording_state(
     if state
         .ws
         .gateway_stream_publisher()
-        .is_some_and(|gw| gw.has_agent_hook_owner())
+        .is_some_and(|gw| gw.has_recording_hook())
     {
         return json!({
             "recording": true,
@@ -1454,6 +1504,7 @@ async fn load_sql_turns_page(
                 turn_is_finalized || (msg.status != "streaming" && msg.finalized_at.is_some());
             let raw_blocks = parse_content_blocks(&msg.content_json);
             let mut block_values = Vec::with_capacity(raw_blocks.len());
+            let mut client_message_id = None;
 
             for (idx, raw_block) in raw_blocks.into_iter().enumerate() {
                 let block_id = format!("{}:{idx}", msg.id);
@@ -1467,6 +1518,19 @@ async fn load_sql_turns_page(
                     .get("helperId")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty());
+                // Use the same lane as PACT even when no step ID or number exists.
+                // The wire ID remains the original value from the first matching block.
+                if let Some(cid) = normalized["clientMessageId"]
+                    .as_str()
+                    .or_else(|| normalized["client_message_id"].as_str())
+                    .filter(|id| !id.trim().is_empty())
+                {
+                    client_message_id.get_or_insert_with(|| cid.to_owned());
+                    client_message_ids.push(super::pact_history::lineage_key(
+                        helper_id.map(str::trim).filter(|id| !id.is_empty()),
+                        cid.trim().to_owned(),
+                    ));
+                }
                 let helper_key = helper_id.unwrap_or("").to_string();
                 let is_finished = normalized
                     .get("finished")
@@ -1489,16 +1553,6 @@ async fn load_sql_turns_page(
                     }
                 }
                 block_values.push(normalized);
-            }
-
-            let client_message_id = block_values.iter().find_map(|b| {
-                b.get("clientMessageId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            if let Some(ref cid) = client_message_id {
-                client_message_ids.push(cid.clone());
             }
 
             msg_values.push(json!({
