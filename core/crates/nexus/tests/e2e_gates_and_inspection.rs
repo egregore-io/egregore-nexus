@@ -217,11 +217,15 @@ async fn seed_agent_session(
 
 #[tokio::test]
 async fn log_only_inventory_parity_gate() {
-    // Default policy MUST keep all 3 T-1917 enforce switches OFF.
+    // Default policy keeps all 3 mint/succession/fork enforce switches ON; log_only() turns them OFF.
     let default_policy = ProcessIdentityPolicy::default();
-    assert!(!default_policy.enforce_session_mint);
-    assert!(!default_policy.enforce_session_succession);
-    assert!(!default_policy.enforce_fork_isolation);
+    assert!(default_policy.enforce_session_mint);
+    assert!(default_policy.enforce_session_succession);
+    assert!(default_policy.enforce_fork_isolation);
+    let log_only = ProcessIdentityPolicy::log_only();
+    assert!(!log_only.enforce_session_mint);
+    assert!(!log_only.enforce_session_succession);
+    assert!(!log_only.enforce_fork_isolation);
 
     let (_dir, state) = test_state().await;
     seed_agent_session(

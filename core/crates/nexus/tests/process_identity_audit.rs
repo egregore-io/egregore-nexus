@@ -130,8 +130,8 @@ async fn test_state() -> AppState {
         .wait_for_runtime_identity_ready()
         .await
         .expect("runtime identity ready");
-    // Ensure clean default all-OFF policy regardless of host environment.
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    // Ensure clean log-only policy regardless of host environment.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     state
 }
 
@@ -263,7 +263,7 @@ async fn seed_agent_session(
 async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
     let state = test_state().await;
     let default_policy = *state.process_identity_policy.read().unwrap();
-    assert_eq!(default_policy, ProcessIdentityPolicy::default());
+    assert_eq!(default_policy, ProcessIdentityPolicy::log_only());
 
     // Register `build-queue` as an env-key service (from T-1225 inventory, no spawned runtime).
     seed_agent_session(
@@ -1816,4 +1816,243 @@ async fn standalone_gateway_bootstrap_requires_enabled_privileged_sha_verified_e
     write_registry("enabled", "privileged", &"0".repeat(64));
     let bad_sha_resp = probe_call(911, "req-gw-boot-badsha").await;
     assert_eq!(bad_sha_resp.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
+}
+
+#[tokio::test]
+async fn anonymous_whoami_resolves_bound_agent_with_ed25519_proof_and_fails_closed() {
+    let state = test_state().await;
+    seed_agent_session(&state, "a_alpha", "s_alpha", "alpha", "ck_alpha_anon", Some((600, Some(6000), true))).await;
+    seed_agent_session(&state, "a_beta", "s_beta", "beta", "ck_beta_anon", Some((610, Some(6100), true))).await;
+
+    let seed_alpha = [11u8; 32];
+    let sk_alpha = SigningKey::from_bytes(&seed_alpha);
+    state
+        .session_key_proofs
+        .register_verifying_key("s_alpha", "ck_alpha_anon", sk_alpha.verifying_key());
+    state
+        .session_key_proofs
+        .record_root_process("s_alpha", 600, Some(6000));
+
+    let seed_beta = [22u8; 32];
+    let sk_beta = SigningKey::from_bytes(&seed_beta);
+    state
+        .session_key_proofs
+        .register_verifying_key("s_beta", "ck_beta_anon", sk_beta.verifying_key());
+    state
+        .session_key_proofs
+        .record_root_process("s_beta", 610, Some(6100));
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        600,
+        Some(1),
+        "claude",
+        vec!["claude".into()],
+        Some("0::/user.slice/user-1000.slice/session-alpha.scope\n".into()),
+        Some("/usr/bin/claude"),
+        Some(6000),
+        None,
+    );
+    probe.add_proc(
+        601,
+        Some(600),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-alpha.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6001),
+        None,
+    );
+    // Child nested beneath both s_alpha (600) and s_beta (610) -> ambiguous!
+    probe.add_proc(
+        610,
+        Some(600),
+        "claude",
+        vec!["claude".into()],
+        Some("0::/user.slice/user-1000.slice/session-beta.scope\n".into()),
+        Some("/usr/bin/claude"),
+        Some(6100),
+        None,
+    );
+    probe.add_proc(
+        611,
+        Some(610),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-beta.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6101),
+        None,
+    );
+    // Interactive TTY under an interactive shell outside any bound session tree -> local-operator.
+    probe.add_proc(
+        619,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
+        Some("/bin/bash"),
+        Some(6199),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 620,
+            tpgid: 620,
+        }),
+    );
+    probe.add_proc(
+        620,
+        Some(619),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-op.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6200),
+        Some(ProcessTtyInfo {
+            tty_nr: 1,
+            pgrp: 620,
+            tpgid: 620,
+        }),
+    );
+    // Non-TTY outside any bound session tree -> refused (never defaults to operator).
+    probe.add_proc(
+        630,
+        Some(1),
+        "nexus-identities",
+        vec!["nexus-identities".into(), "inbox".into(), "list".into()],
+        Some("0::/user.slice/user-1000.slice/session-cron.scope\n".into()),
+        Some("/usr/local/bin/nexus-identities"),
+        Some(6300),
+        Some(ProcessTtyInfo {
+            tty_nr: 0,
+            pgrp: 630,
+            tpgid: -1,
+        }),
+    );
+
+    let anon_req = |req_id: &str| DaemonIpcRequest {
+        version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+        token: TEST_IPC_TOKEN.to_string(),
+        request_id: req_id.to_string(),
+        caller: None,
+        call: DaemonIpcCall::Query {
+            method: "whoami".to_string(),
+            params: json!({}),
+        },
+    };
+
+    // 1. Valid fresh Ed25519 proof (empty client_key) resolves the exact bound agent session.
+    let ok_proof = sign_with_seed(&seed_alpha, "anon-ok-1", TEST_BOOT_ID, "", now());
+    let ok_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ok-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ok_proof),
+    )
+    .await;
+    assert!(ok_resp.error.is_none(), "anonymous whoami with valid proof must succeed: {ok_resp:?}");
+    let who = ok_resp.result.expect("whoami result");
+    assert_eq!(who["agentId"], "a_alpha");
+    assert_eq!(who["sessionId"], "s_alpha");
+    assert_eq!(who["tier"], "agent");
+
+    // 2. Missing proof refused (no ancestry-only bypass).
+    let no_proof = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-missing-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(no_proof.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 3. Proof signed with wrong session key refused.
+    let wrong_proof = sign_with_seed(&seed_beta, "anon-wrong-1", TEST_BOOT_ID, "", now());
+    let wrong_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-wrong-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&wrong_proof),
+    )
+    .await;
+    assert_eq!(wrong_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 4. Replayed request_id refused.
+    let replay_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ok-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ok_proof),
+    )
+    .await;
+    assert_eq!(replay_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 5. Ambiguous ancestry (nested under two live bound sessions) refused.
+    let ambig_proof = sign_with_seed(&seed_beta, "anon-ambig-1", TEST_BOOT_ID, "", now());
+    let ambig_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-ambig-1"),
+        &PeerProvenance::UnixSocket { pid: Some(611), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&ambig_proof),
+    )
+    .await;
+    assert_eq!(ambig_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 6. Interactive foreground TTY outside any bound session resolves to local-operator.
+    let op_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-op-1"),
+        &PeerProvenance::UnixSocket { pid: Some(620), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(op_resp.error.is_none(), "interactive TTY outside agent tree must resolve to local-operator: {op_resp:?}");
+    let op_who = op_resp.result.expect("operator whoami");
+    assert!(op_who["agentId"].is_null());
+    assert_eq!(op_who["sessionId"], "local-operator");
+    assert_eq!(op_who["tier"], "admin");
+
+    // 7. Non-TTY outside any bound session refused (never defaults to operator).
+    let nontty_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-nontty-1"),
+        &PeerProvenance::UnixSocket { pid: Some(630), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(nontty_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 8. Different UID refused even with valid proof and matching ancestry.
+    let diff_uid_proof = sign_with_seed(&seed_alpha, "anon-uid-1", TEST_BOOT_ID, "", now());
+    let diff_uid_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-uid-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(9999) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&diff_uid_proof),
+    )
+    .await;
+    assert_eq!(diff_uid_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 }

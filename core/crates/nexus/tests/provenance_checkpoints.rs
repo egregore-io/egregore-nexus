@@ -111,7 +111,7 @@ async fn test_state() -> AppState {
     store.migrate().await.unwrap();
     let state = AppState::wire(store, &Config::default());
     state.wait_for_runtime_identity_ready().await.unwrap();
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     state
 }
 
@@ -780,10 +780,13 @@ async fn security_invariants_head_never_archived_archive_uniqueness_retired_repl
         );
     }
 
-    // 6. Log-only posture: default policy enforces nothing new.
+    // 6. Default posture enforces all identity switches; log_only() preserves legacy mode.
     let policy = ProcessIdentityPolicy::default();
-    assert!(!policy.enforce_session_mint);
-    assert!(!policy.enforce_session_succession);
+    assert!(policy.enforce_session_mint);
+    assert!(policy.enforce_session_succession);
+    let log_only = ProcessIdentityPolicy::log_only();
+    assert!(!log_only.enforce_session_mint);
+    assert!(!log_only.enforce_session_succession);
 }
 
 #[tokio::test]

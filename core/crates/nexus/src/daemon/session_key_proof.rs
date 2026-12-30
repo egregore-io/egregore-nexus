@@ -287,6 +287,123 @@ impl SessionKeyProofRegistry {
         Some(key_path)
     }
 
+    /// Look up the unique live session whose primary or auxiliary root process is an ancestor of
+    /// `peer_pid` (verifying `start_ticks` to defeat PID reuse). Returns `Ok(None)` if no live
+    /// bound session contains `peer_pid`, `Ok(Some(session_id))` if exactly one does, or
+    /// `Err("ambiguous_session_ancestry")` if multiple live sessions match.
+    pub fn find_unique_session_by_peer_ancestry(
+        &self,
+        peer_pid: u32,
+        probe: &dyn crate::operator_provenance::ProcessProvenanceProbe,
+    ) -> Result<Option<String>, &'static str> {
+        let mut matched = HashSet::new();
+        {
+            let roots = self
+                .root_processes
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (session_id, &(root_pid, expected_start_ticks)) in roots.iter() {
+                if super::handle_binding::verify_single_live_root(
+                    peer_pid,
+                    root_pid,
+                    expected_start_ticks,
+                    probe,
+                )
+                .is_ok()
+                {
+                    matched.insert(session_id.clone());
+                }
+            }
+        }
+        {
+            let aux = self
+                .auxiliary_roots
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (session_id, entries) in aux.iter() {
+                if matched.contains(session_id) {
+                    continue;
+                }
+                if entries.iter().any(|&(aux_pid, aux_start_ticks)| {
+                    super::handle_binding::verify_single_live_root(
+                        peer_pid,
+                        aux_pid,
+                        aux_start_ticks,
+                        probe,
+                    )
+                    .is_ok()
+                }) {
+                    matched.insert(session_id.clone());
+                }
+            }
+        }
+        match matched.len() {
+            0 => Ok(None),
+            1 => Ok(matched.into_iter().next()),
+            _ => Err("ambiguous_session_ancestry"),
+        }
+    }
+
+    /// Verify an Ed25519 session key proof for an anonymous (client-key-less) `whoami` request
+    /// bound by OS peer ancestry. Always fails closed when no key is registered, `daemon_boot_id`
+    /// is empty, or the proof is missing, expired, invalid, or replayed.
+    pub fn verify_proof_by_session(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        daemon_boot_id: &str,
+        proof: Option<&SessionKeyProof>,
+        now_ms: i64,
+    ) -> Result<(), HandleBindingDenied> {
+        if daemon_boot_id.is_empty() {
+            return Err(HandleBindingDenied::KeyProofInvalid);
+        }
+        let mut guard = self.records.write().unwrap_or_else(|e| e.into_inner());
+        let Some(record) = guard.get_mut(session_id) else {
+            return Err(HandleBindingDenied::KeyProofMissing);
+        };
+        let Some(proof) = proof else {
+            return Err(HandleBindingDenied::KeyProofMissing);
+        };
+        if (now_ms.saturating_sub(proof.ts_ms)).abs() > PROOF_FRESHNESS_WINDOW_MS {
+            return Err(HandleBindingDenied::KeyProofExpired);
+        }
+        let sig_bytes = decode_base64url_nopad(&proof.signature)
+            .ok_or(HandleBindingDenied::KeyProofInvalid)?;
+        let sig_arr: [u8; 64] = sig_bytes
+            .try_into()
+            .map_err(|_| HandleBindingDenied::KeyProofInvalid)?;
+        let signature = Signature::from_bytes(&sig_arr);
+        let payload = build_signing_payload(request_id, daemon_boot_id, "", proof.ts_ms);
+        record
+            .verifying_key
+            .verify(&payload, &signature)
+            .map_err(|_| HandleBindingDenied::KeyProofInvalid)?;
+
+        let cutoff = now_ms.saturating_sub(PROOF_FRESHNESS_WINDOW_MS);
+        while record
+            .seen_request_ids
+            .front()
+            .is_some_and(|(_, ts)| *ts < cutoff)
+        {
+            record.seen_request_ids.pop_front();
+        }
+        if record
+            .seen_request_ids
+            .iter()
+            .any(|(seen_id, _)| seen_id == request_id)
+        {
+            return Err(HandleBindingDenied::KeyProofReplayed);
+        }
+        if record.seen_request_ids.len() >= MAX_REPLAY_ENTRIES_PER_SESSION {
+            record.seen_request_ids.pop_front();
+        }
+        record
+            .seen_request_ids
+            .push_back((request_id.to_string(), proof.ts_ms));
+        Ok(())
+    }
+
     /// Returns `true` when this daemon boot minted/registered an Ed25519 key for `session_id`.
     pub fn has_registered_key(&self, session_id: &str) -> bool {
         let guard = self.records.read().unwrap_or_else(|e| e.into_inner());

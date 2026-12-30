@@ -133,6 +133,7 @@ async fn wired_state_in(home: &std::path::Path) -> AppState {
 async fn system_identity_os_fingerprint_verifies_matching_script_and_blocks_spoofed_binary() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
+    ProcessIdentityPolicy::log_only().save_atomic(home).unwrap();
     let state = wired_state_in(home).await;
 
     // Create a real script file + a second spoofed script file on disk.
@@ -242,7 +243,7 @@ async fn system_identity_os_fingerprint_verifies_matching_script_and_blocks_spoo
         enforce_session_key_proof: true,
         enforce_operator_tty: false,
         enforce_provenance_kind: false,
-        ..ProcessIdentityPolicy::default()
+        ..ProcessIdentityPolicy::log_only()
     };
 
     // 1. Legitimate script matching OS SHA-256 fingerprint MUST SUCCEED even with no Ed25519
@@ -308,7 +309,7 @@ async fn system_identity_os_fingerprint_verifies_matching_script_and_blocks_spoo
 
     // 3. Under default log-only policy (all switches false), spoofed call logs would_deny
     //    without locking out unmigrated callers.
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     let logonly_res = daemon_ipc::handle_request_with_key_proof(
         &state,
         "tok",
@@ -346,6 +347,7 @@ async fn system_identity_os_fingerprint_verifies_matching_script_and_blocks_spoo
 async fn policy_set_requires_lens_gateway_to_enable_allows_emergency_off_and_persists_0600() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
+    ProcessIdentityPolicy::log_only().save_atomic(home).unwrap();
     let state = wired_state_in(home).await;
 
     let mut probe = FakeProbe::default();
@@ -529,6 +531,9 @@ fn real_nexus_binary_cli_identity_audit_and_policy_lens_gate() {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let mut env = native_fixture::ScratchEnv::new();
+    ProcessIdentityPolicy::log_only()
+        .save_atomic(&env.nexus_home)
+        .unwrap();
     fs::write(
         env.nexus_home.join("nexus.toml"),
         "revive_on_startup = false\n",
@@ -621,6 +626,7 @@ fn real_nexus_binary_cli_identity_audit_and_policy_lens_gate() {
 async fn system_identity_unit_path_unregistered_and_timer_resolution_matrix() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
+    ProcessIdentityPolicy::log_only().save_atomic(home).unwrap();
     let state = wired_state_in(home).await;
 
     let path_only_script = home.join("path_only.py");
@@ -775,7 +781,7 @@ async fn system_identity_unit_path_unregistered_and_timer_resolution_matrix() {
 
     // 1. Enforcement OFF: path-only service in unit, spoofed binary, unit-a, unit-b, unregistered,
     //    and timer job all pass without any "revoked or retired" failure.
-    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::log_only();
     let r_path_off = call_whoami(6001, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-path-off").await;
     assert!(r_path_off.error.is_none(), "path-only off failed: {:?}", r_path_off.error);
     let r_spoof_off = call_whoami(6002, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-spoof-off").await;
@@ -842,7 +848,7 @@ async fn system_identity_unit_path_unregistered_and_timer_resolution_matrix() {
         enforce_session_key_proof: true,
         enforce_operator_tty: false,
         enforce_provenance_kind: false,
-        ..ProcessIdentityPolicy::default()
+        ..ProcessIdentityPolicy::log_only()
     };
     let r_path_on = call_whoami(6001, mk_caller("s_path_only", Some(path_agent_id.clone()), "path-only-svc", "ck_path_only"), "m-path-on").await;
     assert!(r_path_on.error.is_none(), "path-only on failed: {:?}", r_path_on.error);

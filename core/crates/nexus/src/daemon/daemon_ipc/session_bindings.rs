@@ -212,18 +212,22 @@ pub(super) async fn handle_query(
                 .mark_archived_for_agent(&binding.agent_id, ts)
                 .await
                 .unwrap_or(0);
-            // Best-effort revoke live MCP Hub tokens for the archived identity.
-            crate::daemon::mcp_hub_client::revoke_tokens_best_effort(
+            // Revoke live MCP Hub tokens for the archived identity; fail closed if a running hub
+            // cannot be reached or rejects the revocation.
+            if let Err(err) = crate::daemon::mcp_hub_client::revoke_agent_tokens_required(
                 Path::new(state.nexus_home()),
-                &crate::daemon::mcp_hub_client::HubTokenRevokeParams {
-                    token: None,
-                    session_id: None,
-                    agent_id: Some(binding.agent_id.clone()),
-                    incarnation_id: None,
-                    key_id: None,
-                },
+                &binding.agent_id,
             )
-            .await;
+            .await
+            {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!(
+                        "session binding archived, but live MCP Hub token revocation failed: {err}"
+                    ),
+                );
+            }
             let enriched = enrich_binding_snapshot(state, binding).await;
             DaemonIpcResponse::success(
                 request_id,
@@ -264,41 +268,66 @@ pub(super) async fn handle_query(
                 revoked_key_ids: req.revoked_key_ids,
                 signed_tier: req.signed_tier,
             };
-            let outcome = match SessionBindings::new(&state.store)
+            let mut outcome = match SessionBindings::new(&state.store)
                 .update_auth(&update, &operator_pub, now())
                 .await
             {
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            // Synchronize live session row tier to the mapped effective tier so next-request
-            // daemon authorization sees the updated tier immediately.
-            let effective_tier = match outcome.binding.effective_tier() {
-                Tier::Admin => "admin",
-                Tier::System => "system",
-                Tier::Agent => "agent",
-            };
-            let _ = state
-                .store
-                .conn
-                .execute(
-                    "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                    libsql::params![effective_tier, outcome.binding.agent_id.clone()],
-                )
-                .await;
-            // Sync live MCP Hub tokens on any tier change (upgrade or downgrade) or key revocation.
-            if outcome.previous_tier != Some(outcome.binding.tier)
-                || !outcome.newly_revoked_keys.is_empty()
+            // `SessionBindings::update_auth` persists `pending_hub_reset_version` atomically
+            // inside the binding transaction alongside `sessions.tier` (direction-ordered in
+            // split-authority mode). Only clear that marker by exact confirmed version once the
+            // live MCP Hub actually confirms `grantsReset: true`.
+            let pending_reset_version = outcome.binding.pending_hub_reset_version;
+            let needs_reset = pending_reset_version.is_some();
+            let confirmed = match crate::daemon::mcp_hub_client::sync_agent_auth_required(
+                Path::new(state.nexus_home()),
+                &outcome.binding.agent_id,
+                outcome.binding.tier.as_str(),
+                outcome.binding.tier_version.max(0) as u64,
+                &outcome.binding.revoked_key_ids,
+                needs_reset,
+            )
+            .await
             {
-                crate::daemon::mcp_hub_client::sync_agent_auth_best_effort(
-                    Path::new(state.nexus_home()),
-                    &outcome.binding.agent_id,
-                    outcome.binding.tier.as_str(),
-                    outcome.binding.tier_version.max(0) as u64,
-                    &outcome.newly_revoked_keys,
-                    outcome.tier_downgraded,
-                )
-                .await;
+                Ok(confirmed) => confirmed,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INTERNAL_ERROR,
+                        format!(
+                            "session binding updated, but live MCP Hub auth sync failed: {err}"
+                        ),
+                    );
+                }
+            };
+            if let (true, Some(reset_version)) = (confirmed, pending_reset_version) {
+                match SessionBindings::new(&state.store)
+                    .clear_pending_hub_reset_if_version(&outcome.binding.agent_id, reset_version)
+                    .await
+                {
+                    Ok(true) => outcome.binding.pending_hub_reset_version = None,
+                    Ok(false) => {
+                        // A newer downgrade already replaced pending_hub_reset_version; keep it.
+                        if let Ok(Some(fresh)) = SessionBindings::new(&state.store)
+                            .get(&outcome.binding.agent_id)
+                            .await
+                        {
+                            outcome.binding.pending_hub_reset_version =
+                                fresh.pending_hub_reset_version;
+                        }
+                    }
+                    Err(err) => {
+                        return failure(
+                            request_id,
+                            codes::INTERNAL_ERROR,
+                            format!(
+                                "hub downgrade reset succeeded, but failed to clear pending marker: {err}"
+                            ),
+                        );
+                    }
+                }
             }
             let enriched = enrich_binding_snapshot(state, outcome.binding).await;
             DaemonIpcResponse::success(

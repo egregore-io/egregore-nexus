@@ -507,7 +507,7 @@ async fn unminted_session_starts_at_lowest_tier() {
 
     *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy {
         enforce_fork_isolation: true,
-        ..ProcessIdentityPolicy::default()
+        ..ProcessIdentityPolicy::log_only()
     };
     let peer = PeerProvenance::UnixSocket {
         pid: Some(200),
