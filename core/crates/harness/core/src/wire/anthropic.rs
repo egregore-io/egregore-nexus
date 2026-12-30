@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::sse::{safe_json, StreamFramer};
@@ -466,13 +467,171 @@ pub struct AnthropicStreamReader {
     had_malformed_data: bool,
 }
 
+/// Incremental live-preview event emitted per SSE chunk before a tool call completes.
+///
+/// Unlike [`NormalizedEvent::ToolCall`], which is emitted once on `content_block_stop` for
+/// durable recording, these events let live UIs show Claude thinking notes and tool commands
+/// from the first streamed byte without duplicating finished tool calls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AnthropicLiveBlockEvent {
+    TextDelta {
+        value: String,
+    },
+    ThinkingDelta {
+        value: String,
+    },
+    ToolUseStart {
+        index: usize,
+        id: String,
+        tool: String,
+        initial_input: String,
+    },
+    ToolUseInputDelta {
+        index: usize,
+        id: String,
+        tool: String,
+        partial_json: String,
+    },
+    ToolUseStop {
+        index: usize,
+        id: String,
+        tool: String,
+        input: Value,
+    },
+    /// Emitted at EOF for a tool block that started without a matching `content_block_stop`.
+    ToolUseInterrupted {
+        index: usize,
+        id: String,
+        tool: String,
+    },
+}
+
 impl AnthropicStreamReader {
     /// Create a fresh Anthropic stream reader.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Feed a chunk of response bytes and return incremental live-preview events (including
+    /// `tool_use` start and `partial_json` deltas) while updating the same internal state.
+    ///
+    /// Live (`push_live_bytes` / `finish_live`) and durable (`push_bytes` / `finish`) methods
+    /// consume the same internal `StreamFramer`; callers needing both should use separate readers.
+    pub fn push_live_bytes(&mut self, chunk: &[u8]) -> Vec<AnthropicLiveBlockEvent> {
+        let mut out = Vec::new();
+        for item in self.framer.push_bytes(chunk) {
+            self.handle_live_payload(&item.payload, &mut out);
+        }
+        out
+    }
+
+    /// Flush buffered stream data as live-preview events.
+    ///
+    /// [`AnthropicLiveBlockEvent::ToolUseStop`] is emitted strictly for real `content_block_stop`
+    /// events (including one flushed from the buffer on EOF). Any tool block still open without a
+    /// matching `content_block_stop` emits [`AnthropicLiveBlockEvent::ToolUseInterrupted`] instead.
+    pub fn finish_live(&mut self) -> Vec<AnthropicLiveBlockEvent> {
+        let mut out = Vec::new();
+        for item in self.framer.finish() {
+            self.handle_live_payload(&item.payload, &mut out);
+        }
+        let open_tools = std::mem::take(&mut self.tools);
+        for (index, tool) in open_tools {
+            out.push(AnthropicLiveBlockEvent::ToolUseInterrupted {
+                index,
+                id: tool.id,
+                tool: tool.tool,
+            });
+        }
+        out
+    }
+
+    fn handle_live_payload(&mut self, payload: &Value, out: &mut Vec<AnthropicLiveBlockEvent>) {
+        let Some(obj) = payload.as_object() else {
+            self.had_malformed_data = true;
+            return;
+        };
+        let event_type = obj.get("type").and_then(Value::as_str);
+        match event_type {
+            Some("content_block_start") => {
+                let is_tool_use = obj
+                    .get("content_block")
+                    .and_then(Value::as_object)
+                    .and_then(|b| b.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("tool_use");
+                let index = obj.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let _ = self.handle_payload(payload);
+                if is_tool_use {
+                    if let Some(index) = index {
+                        if let Some(tool) = self.tools.get(&index) {
+                            out.push(AnthropicLiveBlockEvent::ToolUseStart {
+                                index,
+                                id: tool.id.clone(),
+                                tool: tool.tool.clone(),
+                                initial_input: tool.input.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            Some("content_block_delta") => {
+                let index = obj.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                let partial_json = obj
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("partial_json"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                for ev in self.handle_payload(payload) {
+                    match ev {
+                        NormalizedEvent::Text { value } => {
+                            out.push(AnthropicLiveBlockEvent::TextDelta { value });
+                        }
+                        NormalizedEvent::Thinking { value } => {
+                            out.push(AnthropicLiveBlockEvent::ThinkingDelta { value });
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(index), Some(partial_json)) = (index, partial_json) {
+                    if let Some(tool) = self.tools.get(&index) {
+                        out.push(AnthropicLiveBlockEvent::ToolUseInputDelta {
+                            index,
+                            id: tool.id.clone(),
+                            tool: tool.tool.clone(),
+                            partial_json,
+                        });
+                    }
+                }
+            }
+            Some("content_block_stop") => {
+                let index = obj.get("index").and_then(Value::as_u64).map(|i| i as usize);
+                for ev in self.handle_payload(payload) {
+                    if let (Some(index), NormalizedEvent::ToolCall { id, tool, input, .. }) =
+                        (index, ev)
+                    {
+                        out.push(AnthropicLiveBlockEvent::ToolUseStop {
+                            index,
+                            id,
+                            tool,
+                            input,
+                        });
+                    }
+                }
+            }
+            _ => {
+                let _ = self.handle_payload(payload);
+            }
+        }
+    }
+
     /// Feed a chunk of response bytes and return any normalized events produced so far.
+    ///
+    /// Live (`push_live_bytes` / `finish_live`) and durable (`push_bytes` / `finish`) methods
+    /// consume the same internal `StreamFramer`; callers needing both should use separate readers.
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<(NormalizedEvent, Option<Value>)> {
         let mut out = Vec::new();
         for item in self.framer.push_bytes(chunk) {
@@ -913,5 +1072,139 @@ mod tests {
         let sb = summarize_anthropic_request(&blank_only).unwrap();
         assert!(sb.last_message_is_tool_result);
         assert!(sb.trailing_tool_results.is_empty());
+    }
+
+    #[test]
+    fn live_stream_emits_thinking_and_tool_use_from_first_word_without_duplicating_stop() {
+        let mut reader = AnthropicStreamReader::new();
+        let evs1 = reader.push_live_bytes(
+            br#"event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking logs"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_1","name":"Bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"git "}}
+
+"#,
+        );
+        assert_eq!(
+            evs1,
+            vec![
+                AnthropicLiveBlockEvent::ThinkingDelta {
+                    value: "Checking logs".into()
+                },
+                AnthropicLiveBlockEvent::ToolUseStart {
+                    index: 1,
+                    id: "tu_1".into(),
+                    tool: "Bash".into(),
+                    initial_input: String::new(),
+                },
+                AnthropicLiveBlockEvent::ToolUseInputDelta {
+                    index: 1,
+                    id: "tu_1".into(),
+                    tool: "Bash".into(),
+                    partial_json: "{\"command\":\"git ".into(),
+                },
+            ]
+        );
+
+        let evs2 = reader.push_live_bytes(
+            br#"event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"status\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+"#,
+        );
+        assert_eq!(
+            evs2,
+            vec![
+                AnthropicLiveBlockEvent::ToolUseInputDelta {
+                    index: 1,
+                    id: "tu_1".into(),
+                    tool: "Bash".into(),
+                    partial_json: "status\"}".into(),
+                },
+                AnthropicLiveBlockEvent::ToolUseStop {
+                    index: 1,
+                    id: "tu_1".into(),
+                    tool: "Bash".into(),
+                    input: json!({ "command": "git status" }),
+                },
+            ]
+        );
+        assert!(reader.finish_live().is_empty());
+    }
+
+    #[test]
+    fn live_finish_distinguishes_missing_stop_truncated_eof_and_buffered_real_stop() {
+        // 1. Complete JSON followed by EOF without content_block_stop -> ToolUseInterrupted.
+        let mut complete_no_stop = AnthropicStreamReader::new();
+        let _ = complete_no_stop.push_live_bytes(
+            br#"event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_complete","name":"Bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}
+
+"#,
+        );
+        assert_eq!(
+            complete_no_stop.finish_live(),
+            vec![AnthropicLiveBlockEvent::ToolUseInterrupted {
+                index: 0,
+                id: "tu_complete".into(),
+                tool: "Bash".into(),
+            }]
+        );
+
+        // 2. Truncated partial JSON followed by EOF -> ToolUseInterrupted.
+        let mut truncated = AnthropicStreamReader::new();
+        let _ = truncated.push_live_bytes(
+            br#"event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tu_trunc","name":"Bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"echo hi"}}
+
+"#,
+        );
+        assert_eq!(
+            truncated.finish_live(),
+            vec![AnthropicLiveBlockEvent::ToolUseInterrupted {
+                index: 2,
+                id: "tu_trunc".into(),
+                tool: "Bash".into(),
+            }]
+        );
+
+        // 3. Buffered real content_block_stop without trailing blank line -> ToolUseStop once.
+        let mut buffered_stop = AnthropicStreamReader::new();
+        let _ = buffered_stop.push_live_bytes(
+            br#"event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_ok","name":"Bash","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"pwd\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}"#,
+        );
+        assert_eq!(
+            buffered_stop.finish_live(),
+            vec![AnthropicLiveBlockEvent::ToolUseStop {
+                index: 1,
+                id: "tu_ok".into(),
+                tool: "Bash".into(),
+                input: json!({ "command": "pwd" }),
+            }]
+        );
+        assert!(buffered_stop.finish_live().is_empty());
     }
 }
