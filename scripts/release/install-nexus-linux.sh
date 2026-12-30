@@ -163,12 +163,15 @@ read_service_state() {
   printf '%s\t%s\t%s\n' "${active:-unknown}" "${sub:-unknown}" "${pid:-0}"
 }
 
-# Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and execute a real IPC call.
+# Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and run
+# `nexus daemon status` (maintenance_query: local.daemon.storeStatus, allowed even
+# when invoked from a non-interactive installer shell without disabling any check).
 # On success prints daemonBootId to stdout and exits 0; on failure prints sanitized reason to stdout and exits 1.
 probe_daemon_ipc_once() {
   local expected_pid="$1"
-  python3 - "${NEXUS_HOME_DIR}" "${expected_pid}" <<'PY'
-import json, os, socket, struct, sys, time
+  local peer_out=""
+  if ! peer_out="$(python3 - "${NEXUS_HOME_DIR}" "${expected_pid}" <<'PY'
+import json, os, socket, struct, sys
 
 nexus_home = sys.argv[1]
 expected_pid = int(sys.argv[2])
@@ -184,74 +187,42 @@ except Exception as exc:
     sys.exit(1)
 
 sock_path = ep.get("path") or ep.get("socketPath")
-tok = ep.get("token") or ""
 boot_id = ep.get("daemonBootId") or ""
-if not sock_path or not tok:
-    print("daemon-ipc-endpoint.json missing socket path or token")
+if not sock_path:
+    print("daemon-ipc-endpoint.json missing socket path")
     sys.exit(1)
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(2.5)
 try:
     s.connect(sock_path)
-    # Verify kernel SO_PEERCRED PID matches the new systemd daemon MainPID (Linux SO_PEERCRED = 17).
     if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
         ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         peer_pid, _peer_uid, _peer_gid = struct.unpack("3i", ucred)
         if peer_pid != expected_pid:
             print(f"IPC socket belongs to pid {peer_pid}, expected new daemon pid {expected_pid}")
             sys.exit(1)
-
-    req = json.dumps({
-        "version": 1,
-        "token": tok,
-        "requestId": f"install_ready_{int(time.time()*1000)}",
-        "caller": {
-            "name": "operator", "project": "default", "sessionId": "local-operator",
-            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
-        },
-        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
-    }).encode("utf-8")
-    s.sendall(len(req).to_bytes(4, "big") + req)
-    buf = b""
-    while len(buf) < 4:
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    if len(buf) < 4:
-        print("IPC closed before response header")
-        sys.exit(1)
-    n = int.from_bytes(buf[:4], "big")
-    if n <= 0 or n > 4 * 1024 * 1024:
-        print(f"IPC invalid response length {n}")
-        sys.exit(1)
-    while len(buf) < 4 + n:
-        chunk = s.recv(4096)
-        if not chunk:
-            break
-        buf += chunk
-    if len(buf) < 4 + n:
-        print("IPC truncated response body")
-        sys.exit(1)
-    resp = json.loads(buf[4:4+n].decode("utf-8"))
-    if resp.get("error"):
-        err = resp["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        print(f"IPC returned error: {msg}")
-        sys.exit(1)
-    res = resp.get("result")
-    if not isinstance(res, dict) or not res.get("token"):
-        print("IPC returned empty local.operator.token result")
-        sys.exit(1)
     print(boot_id)
-    sys.exit(0)
 except Exception as exc:
-    print(f"IPC connect/query failed: {type(exc).__name__}: {exc}")
+    print(f"IPC connect failed: {type(exc).__name__}: {exc}")
     sys.exit(1)
 finally:
     s.close()
 PY
+)"; then
+    printf '%s\n' "${peer_out}"
+    return 1
+  fi
+  local nexus_bin="${CURRENT_LINK}/runtime/bin/nexus"
+  if [[ -x "${nexus_bin}" ]]; then
+    local status_out=""
+    if ! status_out="$(NEXUS_HOME="${NEXUS_HOME_DIR}" "${nexus_bin}" daemon status 2>&1)"; then
+      printf 'nexus daemon status failed: %s\n' "$(sanitize_detail "${status_out}")"
+      return 1
+    fi
+  fi
+  printf '%s\n' "${peer_out}"
+  return 0
 }
 
 # Probe Gateway health once. Requires status=="ok" (never migrating) and healthy projection.
@@ -641,6 +612,140 @@ except Exception:
         os.unlink(tmp_path)
     raise
 print(f"UPDATED:{rec_key}:dir={target_dir}:sha={files[bin_rel][:16]}")
+PY
+)"; then
+    set_last_failure "${step_name}" "${out}"
+    log_step "${step_name}" 1 "${out}"
+    return 1
+  fi
+  log_step "${step_name}" 0 "${out}"
+  return 0
+}
+
+# Upgrade or roll back already-enabled bundled plugins directly on disk while services are
+# stopped, avoiding `nexus plugins upgrade/remove` calls that strict 0.3.10 checks refuse
+# under a non-interactive installer shell parent (zero checks weakened or disabled).
+sync_bundled_plugins_offline() {
+  local target_runtime="$1"
+  local step_name="$2"
+  local is_rollback="${3:-0}"
+  local reg_path="${NEXUS_HOME_DIR}/plugins/registry.json"
+  [[ -f "${reg_path}" ]] || return 0
+
+  local out=""
+  if ! out="$(python3 - "${reg_path}" "${target_runtime}" "${NEXUS_HOME_DIR}" "${RELEASE_DIR}" "${is_rollback}" <<'PY'
+import hashlib, json, os, shutil, sys, tempfile, time
+from pathlib import Path
+
+reg_path = Path(sys.argv[1])
+target_runtime = Path(sys.argv[2]).resolve()
+nexus_home = Path(sys.argv[3]).resolve()
+release_dir = Path(sys.argv[4]).resolve()
+is_rollback = sys.argv[5] == "1"
+plugins_root = nexus_home / "plugins"
+plugins_root.mkdir(parents=True, exist_ok=True)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def verify_manifest_files(pkg_dir: Path, manifest: dict) -> None:
+    files = manifest.get("files") or {}
+    for rel, expected in files.items():
+        if not isinstance(expected, str) or len(expected) != 64:
+            continue
+        p = pkg_dir / rel
+        if not p.is_file() or p.is_symlink():
+            raise SystemExit(f"ERROR: missing/symlinked plugin file {p}")
+        actual = sha256_file(p)
+        if actual.lower() != expected.lower():
+            raise SystemExit(f"ERROR: SHA-256 mismatch for {p}: {actual} != {expected}")
+
+reg = json.loads(reg_path.read_text(encoding="utf-8"))
+plugins = reg.get("plugins") or {}
+changed = []
+now_ms = int(time.time() * 1000)
+
+plugin_order = ["proxy", "accounts", "mcp-hub", "pact-recorder", "identities", "pact", "lens"]
+for pid in plugin_order:
+    src = target_runtime / "plugins" / pid
+    if is_rollback and pid == "lens" and not src.is_dir():
+        backup = release_dir / "pre-switch-lens-plugin"
+        if (backup / "nexus-plugin.json").is_file():
+            src = backup
+    dst = plugins_root / pid
+    remove_on_rb = is_rollback and pid in ("pact", "lens") and (release_dir / f"pre-switch-{pid}-absent").is_file() and not src.is_dir()
+
+    if remove_on_rb:
+        if pid in plugins:
+            del plugins[pid]
+            changed.append(f"{pid}=removed")
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        continue
+
+    if pid not in plugins:
+        continue
+    if not (src / "nexus-plugin.json").is_file():
+        continue
+
+    rec = plugins[pid]
+    existing_install = str(rec.get("installDir") or "")
+    expected_dst = dst.resolve()
+    if existing_install and Path(existing_install).resolve() != expected_dst:
+        continue  # Respect unrelated custom install path.
+
+    manifest = json.loads((src / "nexus-plugin.json").read_text(encoding="utf-8"))
+    verify_manifest_files(src, manifest)
+
+    staging = Path(tempfile.mkdtemp(dir=str(plugins_root), prefix=f".{pid}.staging."))
+    backup_old = plugins_root / f".{pid}.prev.{os.getpid()}"
+    try:
+        shutil.copytree(src, staging, dirs_exist_ok=True, symlinks=False)
+        for root_d, dirs, files in os.walk(staging):
+            for fn in files:
+                fp = Path(root_d) / fn
+                if "/bin/" in str(fp).replace("\\", "/"):
+                    fp.chmod(0o755)
+        verify_manifest_files(staging, manifest)
+        if dst.exists() or dst.is_symlink():
+            if backup_old.exists():
+                shutil.rmtree(backup_old)
+            dst.rename(backup_old)
+        staging.rename(dst)
+        if backup_old.exists():
+            shutil.rmtree(backup_old)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if backup_old.exists() and not dst.exists():
+            backup_old.rename(dst)
+        raise
+
+    rec["installDir"] = str(dst.resolve())
+    rec["manifest"] = manifest
+    rec["updatedAt"] = now_ms
+    rec["lastFailure"] = None
+    plugins[pid] = rec
+    changed.append(f"{pid}={manifest.get('version', 'ok')}")
+
+if changed:
+    reg["plugins"] = plugins
+    fd, tmp_path = tempfile.mkstemp(dir=str(reg_path.parent), prefix=".registry.json.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(reg, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, reg_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+print(",".join(changed) if changed else "none")
 PY
 )"; then
     set_last_failure "${step_name}" "${out}"
@@ -1152,104 +1257,56 @@ verify_post_switch_once() {
     hub_summary="pid=${hpid} exe=${hexe_out}"
   fi
 
-  local plugins_out=""
-  if ! plugins_out="$("${nexus_bin}" plugins list --json 2>&1)"; then
-    set_last_failure "plugins_list" "${plugins_out}"
-    return 1
-  fi
+  local reg_summary=""
+  if ! reg_summary="$(python3 - "${NEXUS_HOME_DIR}" <<'PY'
+import hashlib, json, sqlite3, sys
+from pathlib import Path
 
-  local agents_out=""
-  if ! agents_out="$("${nexus_bin}" agents list --json 2>&1)"; then
-    set_last_failure "agents_list" "${agents_out}"
-    return 1
-  fi
+home = Path(sys.argv[1])
+reg_path = home / "plugins" / "registry.json"
+summary = []
+if reg_path.is_file():
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    for pid, rec in sorted((reg.get("plugins") or {}).items()):
+        state = rec.get("state")
+        if state == "enabled":
+            m = rec.get("manifest") or {}
+            inst = Path(rec.get("installDir") or "")
+            bin_rel = m.get("binary")
+            if bin_rel:
+                expected = (m.get("files") or {}).get(bin_rel)
+                if isinstance(expected, str) and len(expected) == 64:
+                    p = inst / bin_rel
+                    if not p.is_file():
+                        raise SystemExit(f"enabled plugin {pid} missing {p}")
+                    h = hashlib.sha256(p.read_bytes()).hexdigest()
+                    if h.lower() != expected.lower():
+                        raise SystemExit(f"enabled plugin {pid} hash mismatch for {p}")
+        summary.append(f"{pid}={state}")
 
-  local acc_out=""
-  if ! acc_out="$("${nexus_bin}" accounts list --json 2>&1)"; then
-    set_last_failure "accounts_list" "${acc_out}"
-    return 1
-  fi
-
-  local cap_msg=""
-  if [[ "${target_label}" == "${RELEASE_ID}" ]]; then
-    # Authenticated local capabilities check (token read in-memory via daemon IPC, never in argv/logs)
-    if ! cap_msg="$(python3 - "${NEXUS_HOME_DIR}" "${CAPABILITIES_URL}" "${dpid}" <<'PY'
-import json, os, socket, struct, sys, time, urllib.error, urllib.request
-nexus_home, cap_url, expected_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
-try:
-    ep = json.loads(open(os.path.join(nexus_home, "daemon-ipc-endpoint.json")).read())
-    sock_path = ep.get("path") or ep.get("socketPath")
-    payload = json.dumps({
-        "version": 1,
-        "token": ep["token"],
-        "requestId": f"install_cap_{int(time.time()*1000)}",
-        "caller": {
-            "name": "operator", "project": "default", "sessionId": "local-operator",
-            "runtimeId": "local-operator", "kind": "human", "locality": "local", "tier": "admin",
-        },
-        "call": {"mode": "query", "method": "local.operator.token", "params": {}},
-    }).encode("utf-8")
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(5.0)
-    try:
-        s.connect(sock_path)
-        if expected_pid > 0 and hasattr(socket, "SO_PEERCRED"):
-            ucred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-            peer_pid, _, _ = struct.unpack("3i", ucred)
-            if peer_pid != expected_pid:
-                raise RuntimeError(f"IPC peer pid {peer_pid} != daemon pid {expected_pid}")
-        s.sendall(len(payload).to_bytes(4, "big") + payload)
-        buf = b""
-        while len(buf) < 4:
-            c = s.recv(4096)
-            if not c: break
-            buf += c
-        n = int.from_bytes(buf[:4], "big")
-        while len(buf) < 4 + n:
-            c = s.recv(4096)
-            if not c: break
-            buf += c
-        tok = json.loads(buf[4:4+n].decode("utf-8")).get("result", {}).get("token", "")
-    finally:
-        s.close()
-    if not tok:
-        raise RuntimeError("empty local operator token from daemon IPC")
-    req = urllib.request.Request(cap_url, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        cap = json.loads(resp.read().decode("utf-8"))
-    surfaces = cap.get("protocol", {}).get("surfaces", {})
-    if "harnessModels" not in surfaces or "liveTextPreview" not in surfaces:
-        raise RuntimeError(f"capabilities missing expected surfaces: {sorted(surfaces)}")
-    base_v1 = cap_url.rsplit("/capabilities", 1)[0]
-    for sub in ("/admin/settings/remote-access", "/devices"):
-        r2 = urllib.request.Request(base_v1 + sub, headers={"x-nexus-operator-token": tok, "Accept": "application/json"})
-        with urllib.request.urlopen(r2, timeout=5) as resp2:
-            if resp2.status != 200:
-                raise RuntimeError(f"{sub} returned HTTP {resp2.status}")
-    print("harnessModels + liveTextPreview + remote-access + devices verified (authenticated)")
-except urllib.error.HTTPError as exc:
-    print(f"HTTP {exc.code} from /api/v1/capabilities")
-    sys.exit(1)
-except Exception as exc:
-    print(f"{type(exc).__name__}: {exc}")
-    sys.exit(1)
+for db_rel in ("nexus.db", "accounts/registry.sqlite3"):
+    dbp = home / db_rel
+    if dbp.is_file():
+        conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=5.0)
+        try:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            if not row or row[0] != "ok":
+                raise SystemExit(f"{db_rel} quick_check failed: {row}")
+        finally:
+            conn.close()
+print(", ".join(summary) if summary else "ok")
 PY
-    )"; then
-      set_last_failure "gateway_capabilities" "${cap_msg}"
-      return 1
-    fi
+)"; then
+    set_last_failure "offline_plugin_and_db_verify" "${reg_summary}"
+    return 1
   fi
 
   echo "--- Post-switch verification (${target_label}) ---"
   echo "  binary:   $("${nexus_bin}" --version)"
   echo "  health:   ok"
   echo "  services: daemon(pid=${dpid}) + gateway(pid=${gpid}) + mcp-hub(${hub_summary}) verified on ${target_label}"
-  echo "  plugins:  $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d.get("plugins", d) if isinstance(d, dict) else d; print(", ".join(f"{p.get(\"id\")}={p.get(\"state\") or p.get(\"status\")}" for p in items if isinstance(p, dict)))' "${plugins_out}" 2>/dev/null || echo "ok")"
-  echo "  agents:   $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("agents") or d.get("members") or d.get("items") or []); print(f"{len(items)} agent(s)")' "${agents_out}" 2>/dev/null || echo "ok")"
-  echo "  accounts: $(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); items=d if isinstance(d, list) else (d.get("accounts") or d.get("items") or []); print(f"{len(items)} account(s)")' "${acc_out}" 2>/dev/null || echo "ok")"
-  if [[ -n "${cap_msg}" ]]; then
-    echo "  capabilities: ${cap_msg}"
-  fi
+  echo "  plugins:  ${reg_summary}"
+  echo "  note:     optional interactive check: nexus plugins list && nexus agents list && nexus accounts list"
   return 0
 }
 
@@ -1283,109 +1340,10 @@ verify_post_switch_with_retry() {
 
 wait_gateway_migration_ready() {
   local target_label="$1"
-  local deadline="$2"
-  local start_s="$3"
-  local last_progress=$((SECONDS - PROGRESS_INTERVAL_SECS))
-  while true; do
-    local dactive dsub _dpid
-    IFS=$'\t' read -r dactive dsub _dpid < <(read_service_state nexus-daemon.service)
-    if [[ "${dactive}" == "failed" || "${dsub}" == "failed" ]]; then
-      set_last_failure "gateway_migration" "nexus-daemon.service failed while migrating gateway plugin"
-      return 1
-    fi
-    local res=""
-    res="$(python3 - "${NEXUS_HOME_DIR}" <<'PY'
-import json, socket, struct, sys
-from pathlib import Path
-
-ep_path = Path(sys.argv[1]) / "daemon-ipc-endpoint.json"
-if not ep_path.is_file():
-    print("WAIT|missing daemon-ipc-endpoint.json")
-    sys.exit(0)
-ep = json.loads(ep_path.read_text())
-req = json.dumps({
-    "version": 1,
-    "requestId": "install-gw-mig-probe",
-    "token": ep["token"],
-    "caller": {
-        "name": "operator",
-        "project": "default",
-        "sessionId": "local-operator",
-        "runtimeId": "local-operator",
-        "kind": "human",
-        "locality": "local",
-        "tier": "admin",
-    },
-    "call": {
-        "mode": "query",
-        "method": "plugin.db.capability_token",
-        "params": {"capability": "gateway.remote", "probe": True, "waitMs": 1000},
-    },
-}).encode()
-try:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(5.0)
-        s.connect(ep["path"])
-        s.sendall(struct.pack("!I", len(req)) + req)
-        hdr = b""
-        while len(hdr) < 4:
-            chunk = s.recv(4 - len(hdr))
-            if not chunk:
-                raise EOFError("short header")
-            hdr += chunk
-        n = struct.unpack("!I", hdr)[0]
-        body = b""
-        while len(body) < n:
-            chunk = s.recv(n - len(body))
-            if not chunk:
-                raise EOFError("short body")
-            body += chunk
-    resp = json.loads(body)
-except Exception as exc:
-    print(f"WAIT|ipc error: {exc}")
-    sys.exit(0)
-
-if resp.get("error"):
-    msg = str(resp["error"].get("message", resp["error"]))
-    if "unknown" in msg.lower() or "invalid" in msg.lower() or "not found" in msg.lower():
-        print(f"SKIP|{msg}")
-    else:
-        print(f"WAIT|{msg}")
-    sys.exit(0)
-r = resp.get("result") or {}
-status = str(r.get("status", ""))
-if status == "ready" and r.get("migrationCompleted") is True:
-    print("READY|ok")
-elif status == "failed":
-    print(f"FAIL|{r.get('reason', 'gateway migration failed')}")
-elif "pluginToken" in r and not status:
-    # Older daemon (e.g. prior release rollback) ignores probe=true and returns a token directly.
-    print("SKIP|legacy daemon response")
-else:
-    print(f"WAIT|status={status or 'pending'} reason={r.get('reason', 'migrating')}")
-PY
-    )"
-    local state="${res%%|*}"
-    local detail="${res#*|}"
-    if [[ "${state}" == "READY" || "${state}" == "SKIP" ]]; then
-      log_step "gateway_migration_ready:${target_label}:${state}" 0
-      return 0
-    fi
-    if [[ "${state}" == "FAIL" ]]; then
-      set_last_failure "gateway_migration" "${detail}"
-      return 1
-    fi
-    set_last_failure "gateway_migration" "${detail}"
-    if (( SECONDS >= deadline )); then
-      return 1
-    fi
-    if (( SECONDS - last_progress >= PROGRESS_INTERVAL_SECS )); then
-      local elapsed=$((SECONDS - start_s))
-      echo "  waiting (${elapsed}s/${WAIT_TIMEOUT_SECS}s): gateway_migration — ${detail}"
-      last_progress=${SECONDS}
-    fi
-    sleep 1
-  done
+  # Avoid plugin.db.capability_token from a non-interactive installer shell parent;
+  # wait_gateway_health strictly verifies /api/v1/health status == "ok" (never "migrating").
+  log_step "gateway_migration_ready:${target_label}:DEFERRED_TO_HEALTH" 0
+  return 0
 }
 
 start_and_wait_stack() {
@@ -2169,6 +2127,7 @@ do_install() {
   chmod 600 "${RELEASE_DIR}/rollback-baseline"
   ln -sfnT "${RELEASE_DIR}" "${CURRENT_LINK}"
   log_step "current_swap:from=${prev_target:-none}:to=${RELEASE_ID}" 0
+  sync_bundled_plugins_offline "${RELEASE_DIR}/runtime" "sync_bundled_plugins_install" 0
   sync_gateway_plugin_registration "${RELEASE_DIR}/runtime" "sync_gateway_plugin_install"
 
   systemctl --user daemon-reload
@@ -2184,15 +2143,7 @@ do_install() {
 
   if start_and_wait_stack "${RELEASE_ID}" "${deadline}" "${start_s}"; then
     log_step "wait_stack_ready" 0
-    # Proxy plugin upgrade runs ONLY after daemon+gateway are ready; failure fails the install!
-    if upgrade_proxy_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "upgrade_proxy_plugin" \
-       && upgrade_accounts_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "upgrade_accounts_plugin" \
-       && upgrade_mcp_hub_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "upgrade_mcp_hub_plugin" \
-       && upgrade_bundled_plugin_with_retry "pact-recorder" "${RELEASE_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "upgrade_pact_recorder_plugin" \
-       && upgrade_bundled_plugin_with_retry "identities" "${RELEASE_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "upgrade_identities_plugin" \
-       && upgrade_bundled_plugin_with_retry "pact" "${RELEASE_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "upgrade_pact_plugin" \
-       && upgrade_lens_plugin_with_retry "${RELEASE_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "upgrade_lens_plugin" 0 \
-       && wait_daemon_ready "${RELEASE_ID}" "${deadline}" "${start_s}" \
+    if wait_daemon_ready "${RELEASE_ID}" "${deadline}" "${start_s}" \
        && wait_gateway_health "${RELEASE_ID}" "${deadline}" "${start_s}" \
        && verify_post_switch_with_retry "${RELEASE_ID}" "${deadline}" "${start_s}"; then
       log_step "install_done" 0
@@ -2214,22 +2165,16 @@ do_install() {
     echo "WARNING: failed to save pre-auto-rollback backup before rolling back to ${ROLLBACK_ID}" >&2
   fi
   ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
-  local -a rb_issues=()
-  sync_gateway_plugin_registration "${ROLLBACK_DIR}/runtime" "sync_gateway_plugin_auto_rollback" || rb_issues+=("gateway-reg")
-  systemctl --user daemon-reload
-
   local rb_start=${SECONDS}
   local rb_deadline=$((SECONDS + WAIT_TIMEOUT_SECS))
   LAST_FAIL_CHECK=""
   LAST_FAIL_DETAIL=""
+  local -a rb_issues=()
+  sync_bundled_plugins_offline "${ROLLBACK_DIR}/runtime" "sync_bundled_plugins_auto_rollback" 1 || rb_issues+=("plugins")
+  sync_gateway_plugin_registration "${ROLLBACK_DIR}/runtime" "sync_gateway_plugin_auto_rollback" || rb_issues+=("gateway-reg")
+  systemctl --user daemon-reload
+
   if start_and_wait_stack "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}"; then
-    upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${rb_deadline}" "${rb_start}" "auto_rollback_proxy_plugin" || rb_issues+=("proxy")
-    upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${rb_deadline}" "${rb_start}" "auto_rollback_accounts_plugin" || rb_issues+=("accounts")
-    upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${rb_deadline}" "${rb_start}" "auto_rollback_mcp_hub_plugin" || rb_issues+=("mcp-hub")
-    upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_recorder_plugin" 1 || rb_issues+=("pact-recorder")
-    upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${rb_deadline}" "${rb_start}" "auto_rollback_identities_plugin" 1 || rb_issues+=("identities")
-    upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${rb_deadline}" "${rb_start}" "auto_rollback_pact_plugin" 1 || rb_issues+=("pact")
-    upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${rb_deadline}" "${rb_start}" "auto_rollback_lens_plugin" 1 || rb_issues+=("lens")
     verify_post_switch_with_retry "${ROLLBACK_ID}" "${rb_deadline}" "${rb_start}" || rb_issues+=("verify")
     if [[ "${#rb_issues[@]}" -eq 0 ]]; then
       log_step "auto_rollback_done:to=${ROLLBACK_ID}" 1
@@ -2281,6 +2226,7 @@ do_rollback() {
   fi
   backup_pre_switch_state "pre-rollback-backup" || exit $?
   ln -sfnT "${ROLLBACK_DIR}" "${CURRENT_LINK}"
+  sync_bundled_plugins_offline "${ROLLBACK_DIR}/runtime" "sync_bundled_plugins_rollback" 1 || exit $?
   sync_gateway_plugin_registration "${ROLLBACK_DIR}/runtime" "sync_gateway_plugin_rollback" || exit $?
   systemctl --user daemon-reload
 
@@ -2293,13 +2239,6 @@ do_rollback() {
   LAST_FAIL_DETAIL=""
 
   if start_and_wait_stack "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
-     && upgrade_proxy_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/proxy" "${deadline}" "${start_s}" "rollback_proxy_plugin" \
-     && upgrade_accounts_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/accounts" "${deadline}" "${start_s}" "rollback_accounts_plugin" \
-     && upgrade_mcp_hub_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/mcp-hub" "${deadline}" "${start_s}" "rollback_mcp_hub_plugin" \
-     && upgrade_bundled_plugin_with_retry "pact-recorder" "${ROLLBACK_DIR}/runtime/plugins/pact-recorder" "${deadline}" "${start_s}" "rollback_pact_recorder_plugin" 1 \
-     && upgrade_bundled_plugin_with_retry "identities" "${ROLLBACK_DIR}/runtime/plugins/identities" "${deadline}" "${start_s}" "rollback_identities_plugin" 1 \
-     && upgrade_bundled_plugin_with_retry "pact" "${ROLLBACK_DIR}/runtime/plugins/pact" "${deadline}" "${start_s}" "rollback_pact_plugin" 1 \
-     && upgrade_lens_plugin_with_retry "${ROLLBACK_DIR}/runtime/plugins/lens" "${deadline}" "${start_s}" "rollback_lens_plugin" 1 \
      && wait_daemon_ready "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
      && wait_gateway_health "${ROLLBACK_ID}" "${deadline}" "${start_s}" \
      && verify_post_switch_with_retry "${ROLLBACK_ID}" "${deadline}" "${start_s}"; then

@@ -70,9 +70,13 @@ RC1="$(run_harness case1 "$B1" '
     fi
     return 0
   }
-  upgrade_proxy_plugin_with_retry() { set_last_failure "proxy_restore" "boom"; return 1; }
-  upgrade_accounts_plugin_with_retry() { return 0; }
-  upgrade_mcp_hub_plugin_with_retry() { return 0; }
+  sync_bundled_plugins_offline() {
+    if [[ "${3:-0}" == "1" ]]; then
+      set_last_failure "plugin_restore" "boom"
+      return 1
+    fi
+    return 0
+  }
   upgrade_bundled_plugin_with_retry() { return 0; }
   upgrade_lens_plugin_with_retry() { return 0; }
   verify_post_switch_with_retry() { return 0; }
@@ -80,7 +84,7 @@ RC1="$(run_harness case1 "$B1" '
 ')"
 [[ "$RC1" -eq 1 ]] || { echo "FAIL case1: expected rc=1, got $RC1"; cat "$B1/output.log"; exit 1; }
 grep -q 'auto_rollback_degraded' "$B1/output.log" || { echo "FAIL case1: missing auto_rollback_degraded"; cat "$B1/output.log"; exit 1; }
-grep -q 'failed=proxy' "$B1/output.log" || { echo "FAIL case1: missing failed=proxy"; cat "$B1/output.log"; exit 1; }
+grep -q 'failed=plugins' "$B1/output.log" || { echo "FAIL case1: missing failed=plugins"; cat "$B1/output.log"; exit 1; }
 ! grep -q 'healthy rel-old' "$B1/output.log" || { echo "FAIL case1: falsely claimed healthy"; cat "$B1/output.log"; exit 1; }
 echo "PASS case1: auto-rollback flags failed plugin restore"
 
