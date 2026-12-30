@@ -490,9 +490,8 @@ export function permitsAccount(call: unknown, scope?: AccountPermitScope): boole
     return exact(call.params, 'id') && text(call.params.id);
   }
   if (call.method === Account.loginStatusMethod) {
-    if (!exact(call.params, 'loginId') || !text(call.params.loginId) || !scope) return false;
-    const loginId = call.params.loginId.trim();
-    return scope.lookup('AccountLogin', loginId)?.loginId === loginId;
+    if (!exact(call.params, 'loginId') || !text(call.params.loginId) || call.params.loginId !== call.params.loginId.trim() || !scope) return false;
+    return scope.lookup('AccountLogin', call.params.loginId)?.loginId === call.params.loginId;
   }
   if (call.method === Account.proxyGetMethod) {
     return exact(call.params, 'agentId') && text(call.params.agentId);
@@ -510,60 +509,72 @@ export function permitsAccount(call: unknown, scope?: AccountPermitScope): boole
   if (!record(p)) return false;
 
   if (innerMethod === Account.renameMethod) {
-    if (!exact(p, 'id', 'label') || !text(p.id) || !text(p.label)) return false;
-    const id = p.id.trim();
-    return scope.lookup('Account', id)?.id === id;
+    if (!exact(p, 'id', 'label') || !text(p.id) || p.id !== p.id.trim() || !text(p.label)) return false;
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (
     innerMethod === Account.pauseMethod ||
     innerMethod === Account.resumeMethod ||
     innerMethod === Account.refreshUsageMethod
   ) {
-    if (!exact(p, 'id') || !text(p.id)) return false;
-    const id = p.id.trim();
-    return scope.lookup('Account', id)?.id === id;
+    if (!exact(p, 'id') || !text(p.id) || p.id !== p.id.trim()) return false;
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (innerMethod === Account.removeMethod) {
-    if (!exact(p, 'id', 'revision') || !text(p.id) || !text(p.revision)) return false;
-    const id = p.id.trim();
-    const revision = p.revision.trim();
-    const account = scope.lookup('Account', id);
-    const removal = scope.lookup('AccountRemoval', id);
-    return account?.id === id && removal?.id === id && removal.revision === revision;
-  }
-  if (innerMethod === Account.proxySetMethod) {
-    if (!exact(p, 'id', 'proxyUrl') || !text(p.id) || !(p.proxyUrl === null || text(p.proxyUrl))) {
+    if (
+      !exact(p, 'id', 'revision') ||
+      !text(p.id) ||
+      p.id !== p.id.trim() ||
+      !text(p.revision) ||
+      p.revision !== p.revision.trim()
+    ) {
       return false;
     }
-    const id = p.id.trim();
-    return scope.lookup('Account', id)?.id === id;
+    const account = scope.lookup('Account', p.id);
+    const removal = scope.lookup('AccountRemoval', p.id);
+    return account?.id === p.id && removal?.id === p.id && removal.revision === p.revision;
+  }
+  if (innerMethod === Account.proxySetMethod) {
+    if (
+      !exact(p, 'id', 'proxyUrl') ||
+      !text(p.id) ||
+      p.id !== p.id.trim() ||
+      !(p.proxyUrl === null || text(p.proxyUrl))
+    ) {
+      return false;
+    }
+    return scope.lookup('Account', p.id)?.id === p.id;
   }
   if (innerMethod === Account.attachMethod) {
-    if (!hasOnlyKeys(p, ['agentId', 'accountId', 'own', 'harness', 'replace']) || !text(p.agentId)) return false;
-    const agentId = p.agentId.trim();
+    if (
+      !hasOnlyKeys(p, ['agentId', 'accountId', 'own', 'harness', 'replace']) ||
+      !text(p.agentId) ||
+      p.agentId !== p.agentId.trim()
+    ) {
+      return false;
+    }
     if (p.own === true) {
       if (p.accountId !== undefined || p.replace !== undefined || (p.harness !== undefined && !text(p.harness))) {
         return false;
       }
-      return scope.lookup('Agent', agentId)?.agentId === agentId;
+      return scope.lookup('Agent', p.agentId)?.agentId === p.agentId;
     }
     if (
       p.own !== undefined ||
       p.harness !== undefined ||
       !text(p.accountId) ||
+      p.accountId !== p.accountId.trim() ||
       (p.replace !== undefined && typeof p.replace !== 'boolean')
     ) {
       return false;
     }
-    const accountId = p.accountId.trim();
-    const agent = scope.lookup('Agent', agentId);
-    const account = scope.lookup('Account', accountId);
-    return agent?.agentId === agentId && account?.id === accountId;
+    const agent = scope.lookup('Agent', p.agentId);
+    const account = scope.lookup('Account', p.accountId);
+    return agent?.agentId === p.agentId && account?.id === p.accountId;
   }
   if (innerMethod === Account.detachMethod) {
-    if (!exact(p, 'agentId', 'harness') || !text(p.agentId) || !text(p.harness)) return false;
-    const agentId = p.agentId.trim();
-    return scope.lookup('Agent', agentId)?.agentId === agentId;
+    if (!exact(p, 'agentId', 'harness') || !text(p.agentId) || p.agentId !== p.agentId.trim() || !text(p.harness)) return false;
+    return scope.lookup('Agent', p.agentId)?.agentId === p.agentId;
   }
   if (innerMethod === Account.loginStartMethod) {
     if (!hasOnlyKeys(p, ['harness', 'label', 'accountId', 'proxyUrl', 'preferDeviceCode']) || !text(p.harness)) {
@@ -571,7 +582,7 @@ export function permitsAccount(call: unknown, scope?: AccountPermitScope): boole
     }
     if (
       (p.label !== undefined && !text(p.label)) ||
-      (p.accountId !== undefined && !text(p.accountId)) ||
+      (p.accountId !== undefined && (!text(p.accountId) || p.accountId !== p.accountId.trim())) ||
       (p.proxyUrl !== undefined && p.proxyUrl !== null && !text(p.proxyUrl)) ||
       (p.preferDeviceCode !== undefined && typeof p.preferDeviceCode !== 'boolean')
     ) {
@@ -582,15 +593,13 @@ export function permitsAccount(call: unknown, scope?: AccountPermitScope): boole
     const offered = scope.lookup('LoginHarness', canonical);
     if (offered?.harness !== canonical) return false;
     if (p.accountId !== undefined) {
-      const accountId = p.accountId.trim();
-      return scope.lookup('Account', accountId)?.id === accountId;
+      return scope.lookup('Account', p.accountId)?.id === p.accountId;
     }
     return true;
   }
   if (innerMethod === Account.loginCancelMethod) {
-    if (!exact(p, 'loginId') || !text(p.loginId)) return false;
-    const loginId = p.loginId.trim();
-    return scope.lookup('AccountLogin', loginId)?.loginId === loginId;
+    if (!exact(p, 'loginId') || !text(p.loginId) || p.loginId !== p.loginId.trim()) return false;
+    return scope.lookup('AccountLogin', p.loginId)?.loginId === p.loginId;
   }
   return false;
 }

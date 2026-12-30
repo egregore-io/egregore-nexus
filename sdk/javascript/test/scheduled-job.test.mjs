@@ -332,6 +332,40 @@ describe('ScheduledJob SDK object', () => {
       params: { callId: 'c2b', method: 'jobs.update', params: { id: 'job_1', enabled: false } },
     }, boundScope), true);
 
+    // Executable fields (program, args, cwd) are rejected from renderer permits even for a bound ScheduledJob.
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-prog', method: 'jobs.update', params: { id: 'job_1', program: '/bin/sh' } },
+    }, boundScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-args', method: 'jobs.update', params: { id: 'job_1', args: ['-c', 'id'] } },
+    }, boundScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-cwd', method: 'jobs.update', params: { id: 'job_1', cwd: '/tmp' } },
+    }, boundScope), false);
+
+    // Padded job IDs are rejected before signing even when the trimmed ID exists in scope.
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-pad-upd', method: 'jobs.update', params: { id: ' job_1 ', enabled: false } },
+    }, boundScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-pad-pause', method: 'jobs.pause', params: { id: 'job_1 ' } },
+    }, boundScope), false);
+    assert.equal(permits({
+      mode: 'query',
+      method: 'live.command',
+      params: { callId: 'c2-pad-mute', method: 'jobs.set_muted', params: { source: ' job_1', agentId: 'a_1', enabled: false } },
+    }, boundScope), false);
+
     // jobs.create stays disabled until one-use main confirmation exists.
     assert.equal(permits({
       mode: 'query',

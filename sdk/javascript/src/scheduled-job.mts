@@ -467,6 +467,10 @@ const UPDATE_PATCH_KEYS = [
 ] as const;
 
 const UPDATE_KEYS = ['id', ...UPDATE_PATCH_KEYS] as const;
+// Executable fields (program, args, cwd) require explicit one-use main confirmation
+// rather than a listed ScheduledJob ID grant alone; exclude them from renderer permits.
+const EXECUTABLE_UPDATE_KEYS = new Set<string>(['program', 'args', 'cwd']);
+const PERMITTED_UPDATE_KEYS = UPDATE_KEYS.filter(key => !EXECUTABLE_UPDATE_KEYS.has(key));
 const CREATE_KEY_SET = new Set<string>(CREATE_KEYS);
 const UPDATE_PATCH_KEY_SET = new Set<string>(UPDATE_PATCH_KEYS);
 const EXPLICIT_EMPTY_UPDATE_FIELDS = new Set<string>(['message', 'target']);
@@ -896,15 +900,15 @@ export function permitsJob(call: unknown, scope?: JobPermitScope): boolean {
   }
   if (innerMethod === ScheduledJob.updateMethod) {
     if (
-      !hasOnlyKeys(p, UPDATE_KEYS) ||
+      !hasOnlyKeys(p, PERMITTED_UPDATE_KEYS) ||
       !text(p.id, 256) ||
+      p.id !== p.id.trim() ||
       Object.keys(p).length <= 1 ||
       !validOptionalJobFields(p)
     ) {
       return false;
     }
-    const id = p.id.trim();
-    return scope.lookup('ScheduledJob', id)?.id === id;
+    return scope.lookup('ScheduledJob', p.id)?.id === p.id;
   }
   if (
     innerMethod === ScheduledJob.pauseMethod ||
@@ -912,24 +916,23 @@ export function permitsJob(call: unknown, scope?: JobPermitScope): boolean {
     innerMethod === ScheduledJob.deleteMethod ||
     innerMethod === ScheduledJob.runNowMethod
   ) {
-    if (!exact(p, 'id') || !text(p.id, 256)) return false;
-    const id = p.id.trim();
-    return scope.lookup('ScheduledJob', id)?.id === id;
+    if (!exact(p, 'id') || !text(p.id, 256) || p.id !== p.id.trim()) return false;
+    return scope.lookup('ScheduledJob', p.id)?.id === p.id;
   }
   if (innerMethod === ScheduledJob.setMutedMethod) {
     if (
       !exact(p, 'source', 'agentId', 'enabled') ||
       !text(p.source, 256) ||
       !text(p.agentId, 256) ||
+      p.source !== p.source.trim() ||
+      p.agentId !== p.agentId.trim() ||
       typeof p.enabled !== 'boolean'
     ) {
       return false;
     }
-    const source = p.source.trim();
-    const agentId = p.agentId.trim();
-    const agent = scope.lookup('Agent', agentId);
-    const pair = scope.lookup('JobSource', `${agentId}\0${source}`);
-    return agent?.agentId === agentId && pair?.agentId === agentId && pair.source === source;
+    const agent = scope.lookup('Agent', p.agentId);
+    const pair = scope.lookup('JobSource', `${p.agentId}\0${p.source}`);
+    return agent?.agentId === p.agentId && pair?.agentId === p.agentId && pair.source === p.source;
   }
   return false;
 }
