@@ -70,7 +70,7 @@ mod daemon_pact_recorder_tests {
     use std::time::Duration;
 
     use nexus::daemon::core_events::{
-        CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_PIECE,
+        CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_PIECE, EVENT_LIVE_UNREAD,
     };
     use nexus::daemon::gateway_agent_hook::AgentHookBinding;
     use nexus::daemon::gateway_stream_socket::GatewayStreamPublisher;
@@ -158,9 +158,17 @@ def run_hook_runner(args):
                     "protocol": proto,
                     "requestId": req_id,
                     "generation": generation,
-                    "error": {{"code": "unavailable"}},
+                    "error": {{"code": "invalid_request"}},
                 }}), flush=True)
                 continue
+            delay_file = root / ".delay-batch-ms"
+            if delay_file.exists():
+                try:
+                    ms = int(delay_file.read_text(encoding="utf-8").strip())
+                    if ms > 0:
+                        time.sleep(ms / 1000.0)
+                except Exception:
+                    pass
             if req_id == "req-drop-ack":
                 sys.exit(1)
             if req_id == "req-slow-timeout":
@@ -222,6 +230,28 @@ def run_hook_runner(args):
                     }},
                 }}), flush=True)
             log_event(f"batch:{{req_id}}:{{len(events)}}:{{req.get('checkpoint')}}")
+            with open(root / "committed_batches.jsonl", "a", encoding="utf-8") as cb:
+                cb.write(json.dumps({{
+                    "requestId": req_id,
+                    "checkpoint": req.get("checkpoint"),
+                    "agentId": events[0]["binding"]["agentId"] if events else None,
+                    "sessionId": events[0]["binding"]["sessionId"] if events else None,
+                    "invocationIds": [ev["invocationId"] for ev in events],
+                    "events": events,
+                }}) + "\n")
+                cb.flush()
+            drop_ack_always = root / ".drop-ack-always"
+            if drop_ack_always.exists():
+                log_event(f"dropped_ack:{{req_id}}")
+                sys.exit(1)
+            drop_ack_file = root / ".drop-ack-once"
+            if drop_ack_file.exists():
+                try:
+                    drop_ack_file.unlink()
+                except OSError:
+                    pass
+                log_event(f"dropped_ack:{{req_id}}")
+                sys.exit(1)
             print(json.dumps({{
                 "protocol": proto,
                 "requestId": req_id,
@@ -1536,9 +1566,14 @@ else:
         assert!(!feeder.is_healthy());
 
         // While fence is still held, send a 64 KiB burst past a small cap on a dedicated feeder
-        // to prove queued_bytes never exceeds max_queued_bytes.
+        // with its own isolated spool home to prove queued_bytes never exceeds max_queued_bytes
+        // and fallback notice emits at most once.
+        let small_cap_home = dir.path().join("small-cap-home");
+        make_private_dir(&small_cap_home);
+        let mut small_cap_cfg = cfg.clone();
+        small_cap_cfg.nexus_home = small_cap_home;
         let small_cap_feeder = PactRecorderFeeder::start_or_reacquire_with_limits(
-            cfg.clone(),
+            small_cap_cfg,
             Duration::from_secs(5),
             96 * 1024,
         )
@@ -1560,8 +1595,16 @@ else:
             "queued_bytes must stay <= cap (got {})",
             small_cap_feeder.queued_bytes()
         );
+        assert!(
+            small_cap_feeder.queued_bytes() > 0,
+            "durable spool must retain accepted pieces while stalled"
+        );
+        assert_eq!(
+            small_cap_feeder.fallback_notice_count(),
+            1,
+            "cap overflow must emit at most one visible fallback notice"
+        );
         small_cap_feeder.shutdown().await;
-        assert_eq!(small_cap_feeder.queued_bytes(), 0);
 
         // Now release the outgoing fence AFTER the first feeder's initial 120ms window expired.
         outgoing.release().await;
@@ -1661,5 +1704,2247 @@ else:
             !cfg.hooks_root.join("late_unfenced_write.txt").exists(),
             "runner must be killed on fence loss BEFORE performing any late unfenced write"
         );
+    }
+
+    async fn seed_agent_session(store: &Store, aid: &str, sid: &SessionId, name: &str) {
+        let _ = Agents::new(store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await;
+        Sessions::new(store)
+            .create(NewSession {
+                session_id: sid.clone(),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some(format!("key-{name}-{}", sid.0)),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .expect("create session");
+        Sessions::new(store)
+            .set_agent_id(sid, aid)
+            .await
+            .expect("set agent id");
+        AgentRuntimes::new(store)
+            .create(NewAgentRuntime {
+                runtime_id: sid.0.clone(),
+                agent_id: aid.into(),
+                harness: "claude".into(),
+                cwd: None,
+                transport: None,
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .expect("create runtime");
+    }
+
+    fn read_committed_batches(hooks_root: &Path) -> Vec<serde_json::Value> {
+        let path = hooks_root.join("committed_batches.jsonl");
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("parse committed batch json"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn pact_spool_lost_ack_retries_exact_batch_across_restart_settles_owner_and_shrinks() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_lost_ack_restart".to_string());
+        let aid = "a_lost_ack_restart";
+        seed_agent_session(&store, aid, &sid, "lost-ack-agent").await;
+
+        // Drop ACK on every attempt while `.drop-ack-always` is present AFTER committing [A, B],
+        // so [A, B] stays durably unresolved across shutdown while C is spooled behind it.
+        fs::write(cfg.hooks_root.join(".drop-ack-always"), "1").unwrap();
+
+        // Hold the fence briefly while pieces A and B enter the spool so prepare_next_batch claims
+        // [A, B] together as one immutable batch, then release so the recorder commits [A, B] and
+        // loses the ACK before piece C arrives.
+        let hold_fence = RootFenceHandle::acquire(
+            &cfg.binary,
+            &cfg.hooks_root,
+            &cfg.gateway_origin,
+            &cfg.nexus_home,
+        )
+        .await
+        .expect("hold fence to batch A and B");
+
+        let hub = Arc::new(CoreEventHub::new());
+        let publisher = GatewayStreamPublisher::new(64);
+        publisher.attach_core_events(hub.clone());
+        let feeder = PactRecorderFeeder::start_or_reacquire_with_timeout(
+            cfg.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("start feeder in reacquire");
+        feeder.attach_store(store.clone());
+        publisher.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+        sink.attach_core_events(hub.clone());
+
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "turnId": "turn-lost-ack", "text": "piece-A" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: json!({ "turnId": "turn-lost-ack", "text": "piece-B" }),
+        })
+        .await;
+
+        // Verify chat_turn_owners pre-marked this PACT turn incomplete=1 before ACK.
+        let pre_row = store
+            .identity_conn()
+            .query(
+                "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .expect("owner row committed at seq 1");
+        let turn_id_from_db: String = store
+            .identity_conn()
+            .query(
+                "SELECT turn_id FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(pre_row.get::<String>(0).unwrap(), "pact");
+        assert_eq!(pre_row.get::<i64>(1).unwrap(), 1);
+
+        // Release fence so [A, B] is sent, committed by hook-runner, and ACK is dropped.
+        hold_fence.release().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .contains("dropped_ack:")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("first batch [A, B] must commit and lose ACK");
+
+        // Enqueue C (TurnEnd) while [A, B] is unresolved, then shut down to simulate restart.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({ "turnId": turn_id_from_db }),
+        })
+        .await;
+        feeder.shutdown().await;
+
+        // Verify durable pre-restart state: [A, B] unresolved in pending_batches and [C] in pieces.
+        let pre_restart_stats = feeder.spool().stats().await.expect("spool stats before restart");
+        assert_eq!(pre_restart_stats.pending_batches, 1);
+        assert_eq!(pre_restart_stats.pending_pieces, 1);
+
+        // Allow ACKs again, then restart a fresh feeder with store & hub pre-attached before spawn.
+        fs::remove_file(cfg.hooks_root.join(".drop-ack-always")).unwrap();
+        let hub_after = Arc::new(CoreEventHub::new());
+        let (sub_after, _snap) = hub_after.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let restarted = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub_after.clone()),
+        )
+        .await
+        .expect("restart feeder");
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub_after.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("restarted feeder must replay [A, B], commit [C], and emit turn_recorded");
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(receipt["expectedPieces"], 3);
+        assert_eq!(receipt["recordedPieces"], 3);
+
+        // Verify the exact immutable batch [A, B] was retried verbatim (NOT split, NOT regrouped
+        // with C), and then C committed in a separate batch.
+        let committed = read_committed_batches(&cfg.hooks_root);
+        assert!(
+            committed.len() >= 3,
+            "expected initial [A,B], exact replay [A,B], and [C]; got {committed:?}"
+        );
+        let first_attempt = &committed[0];
+        let last_ab_idx = committed
+            .iter()
+            .rposition(|b| b["requestId"] == first_attempt["requestId"])
+            .expect("replayed [A, B] batch");
+        assert!(
+            last_ab_idx >= 1,
+            "lost-ACK retry must replay exact [A, B] batch after restart"
+        );
+        for attempt in &committed[..=last_ab_idx] {
+            assert_eq!(
+                first_attempt["requestId"], attempt["requestId"],
+                "lost-ACK retry must reuse exact immutable requestId"
+            );
+            assert_eq!(
+                first_attempt["checkpoint"], attempt["checkpoint"],
+                "lost-ACK retry must reuse exact immutable checkpoint"
+            );
+            assert_eq!(
+                first_attempt["invocationIds"], attempt["invocationIds"],
+                "lost-ACK retry must send exact identical ordered invocationIds without splitting or regrouping C"
+            );
+            assert_eq!(attempt["invocationIds"].as_array().unwrap().len(), 2);
+        }
+        let c_batch = &committed[last_ab_idx + 1];
+        assert_eq!(c_batch["invocationIds"].as_array().unwrap().len(), 1);
+
+        // Verify chat_turn_owners.incomplete transitioned 1 -> 0 after verified ACK.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let row = store
+                    .identity_conn()
+                    .query(
+                        "SELECT incomplete FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                        libsql::params![sid.0.as_str()],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if row.get::<i64>(0).unwrap() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("chat_turn_owners.incomplete must clear 1 -> 0 after verified ACK");
+
+        // Verify the way-station spool shrinks back down after a multi-MiB burst drains.
+        restarted.shutdown().await;
+        let spool = nexus::daemon::pact_spool::PactWaystationSpool::open(
+            &nexus_home.join("pact-spool.db"),
+        )
+        .await
+        .expect("reopen spool");
+        let payload_64k = "s".repeat(64 * 1024);
+        for idx in 0..24u64 {
+            spool
+                .enqueue(nexus::daemon::pact_spool::SpoolPieceInput {
+                    source: nexus::daemon::pact_spool::RecorderPieceSource::Reported,
+                    exchange_id: None,
+                    step_number: None,
+                    invocation_id: format!("shrink-inv-{idx}"),
+                    binding: AgentHookBinding {
+                        agent_id: aid.to_string(),
+                        runtime_id: sid.0.clone(),
+                        session_id: sid.0.clone(),
+                    },
+                    helper_id: None,
+                    turn_id: Some(format!("turn-shrink-{idx}")),
+                    client_message_id: None,
+                    piece_seq: Some(1),
+                    piece_count: Some(1),
+                    late_after_end: false,
+                    kind: AgentUpdateKind::TurnEnd,
+                    data: json!({ "turnId": format!("turn-shrink-{idx}"), "pieceSeq": 1, "pieceCount": 1, "text": payload_64k }),
+                    created_at: 1000 + idx as i64,
+                })
+                .await
+                .expect("enqueue shrink burst");
+        }
+        let peak_bytes = fs::metadata(&nexus_home.join("pact-spool.db"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+            + fs::metadata(&nexus_home.join("pact-spool.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        while let Some(batch) = spool.prepare_next_batch(32, 4 * 1024 * 1024).await.unwrap() {
+            spool.ack_batch(&batch).await.unwrap();
+        }
+        let drained_bytes = fs::metadata(&nexus_home.join("pact-spool.db"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+            + fs::metadata(&nexus_home.join("pact-spool.db-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+        assert!(
+            drained_bytes < peak_bytes / 2,
+            "pact-spool.db must shrink after drain (peak={peak_bytes}, drained={drained_bytes})"
+        );
+    }
+
+    #[tokio::test]
+    async fn pact_spool_preserves_per_agent_order_across_session_rotation_and_stalled_recorder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        // Slow recorder down so >16 pieces build up cleanly in the durable spool.
+        fs::write(cfg.hooks_root.join(".delay-batch-ms"), "25").unwrap();
+
+        let store = Arc::new(Store::open(":memory:").await.expect("open store"));
+        store.migrate().await.expect("migrate store");
+        let aid = "a_session_rotate";
+        let sid_old = SessionId("s_rotate_1".to_string());
+        let sid_new = SessionId("s_rotate_2".to_string());
+        seed_agent_session(&store, aid, &sid_old, "rotate-old").await;
+        seed_agent_session(&store, aid, &sid_new, "rotate-new").await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let feeder = PactRecorderFeeder::start(cfg.clone())
+            .await
+            .expect("start feeder");
+        feeder.attach_core_events(hub.clone());
+
+        // Enqueue 12 pieces on session-1 then 12 pieces on session-2 (24 total > old 16-frame cap).
+        let enqueue_start = std::time::Instant::now();
+        for seq in 1..=12u64 {
+            let kind = if seq == 12 {
+                AgentUpdateKind::TurnEnd
+            } else {
+                AgentUpdateKind::Text
+            };
+            feeder
+                .observe(
+                    &store,
+                    &sid_old,
+                    kind,
+                    &json!({ "turnId": "turn-s1", "pieceSeq": seq, "pieceCount": 12, "text": format!("s1-{seq}") }),
+                )
+                .await;
+        }
+        for seq in 1..=12u64 {
+            let kind = if seq == 12 {
+                AgentUpdateKind::TurnEnd
+            } else {
+                AgentUpdateKind::Text
+            };
+            feeder
+                .observe(
+                    &store,
+                    &sid_new,
+                    kind,
+                    &json!({ "turnId": "turn-s2", "pieceSeq": seq, "pieceCount": 12, "text": format!("s2-{seq}") }),
+                )
+                .await;
+        }
+        assert!(
+            enqueue_start.elapsed() < Duration::from_secs(2),
+            "spooling 24 pieces against a stalled recorder must stay non-blocking"
+        );
+
+        let mut receipts: Vec<(Option<String>, serde_json::Value)> = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while receipts.len() < 2 {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        receipts.push((frame.session_id.clone(), frame.data));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both session-1 and session-2 turns must commit without drops");
+        assert!(receipts.iter().all(|(_, r)| r["complete"] == true));
+        assert_eq!(receipts[0].0.as_deref(), Some(sid_old.0.as_str()));
+        assert_eq!(receipts[1].0.as_deref(), Some(sid_new.0.as_str()));
+
+        let committed = read_committed_batches(&cfg.hooks_root);
+        let session_order: Vec<String> = committed
+            .iter()
+            .flat_map(|b| b["events"].as_array().into_iter().flatten())
+            .map(|ev| ev["binding"]["sessionId"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(session_order.len(), 24);
+        assert!(
+            session_order[..12].iter().all(|s| s == &sid_old.0)
+                && session_order[12..].iter().all(|s| s == &sid_new.0),
+            "all session-1 pieces must commit strictly before session-2 pieces for the same agent"
+        );
+
+        feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pact_spool_two_sources_enforce_single_owner_per_turn_and_dedupe_pieces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let store = Arc::new(Store::open(":memory:").await.expect("open store"));
+        store.migrate().await.expect("migrate store");
+        let aid = "a_two_sources";
+        let sid = SessionId("s_two_sources".to_string());
+        seed_agent_session(&store, aid, &sid, "two-sources-agent").await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let feeder = PactRecorderFeeder::start(cfg.clone())
+            .await
+            .expect("start feeder");
+        feeder.attach_core_events(hub.clone());
+
+        // Turn 1: owned by proxy ("seen", exchange_id + step_number).
+        feeder
+            .observe_seen(
+                &store,
+                &sid,
+                AgentUpdateKind::UserInput,
+                &json!({ "turnId": "turn-seen-owned", "pieceSeq": 1, "text": "from proxy" }),
+                "exch-proxy-1",
+                Some(42),
+            )
+            .await;
+        // Duplicate pieceSeq=1 from "seen" AND competing pieceSeq=2 from "reported" must both be ignored.
+        feeder
+            .observe_seen(
+                &store,
+                &sid,
+                AgentUpdateKind::UserInput,
+                &json!({ "turnId": "turn-seen-owned", "pieceSeq": 1, "text": "duplicate seen" }),
+                "exch-proxy-1",
+                Some(42),
+            )
+            .await;
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::Text,
+                &json!({ "turnId": "turn-seen-owned", "pieceSeq": 2, "text": "competing hook piece" }),
+            )
+            .await;
+        feeder
+            .observe_seen(
+                &store,
+                &sid,
+                AgentUpdateKind::TurnEnd,
+                &json!({ "turnId": "turn-seen-owned", "pieceSeq": 2, "pieceCount": 2 }),
+                "exch-proxy-1",
+                Some(42),
+            )
+            .await;
+
+        // Turn 2: owned by hooks ("reported"). Competing "seen" piece mid-turn must be ignored.
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::UserInput,
+                &json!({ "turnId": "turn-reported-owned", "pieceSeq": 1, "text": "from hook" }),
+            )
+            .await;
+        feeder
+            .observe_seen(
+                &store,
+                &sid,
+                AgentUpdateKind::Text,
+                &json!({ "turnId": "turn-reported-owned", "pieceSeq": 2, "text": "competing proxy piece" }),
+                "exch-proxy-2",
+                Some(43),
+            )
+            .await;
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::TurnEnd,
+                &json!({ "turnId": "turn-reported-owned", "pieceSeq": 2, "pieceCount": 2 }),
+            )
+            .await;
+
+        let mut receipts: Vec<(Option<u64>, serde_json::Value)> = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while receipts.len() < 2 {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        receipts.push((frame.step, frame.data));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("both seen-owned and reported-owned turns must emit complete receipts");
+
+        let (seen_step, seen_receipt) = receipts
+            .iter()
+            .find(|(_, r)| r["turnId"] == "turn-seen-owned")
+            .expect("seen receipt");
+        assert_eq!(seen_receipt["complete"], true);
+        assert_eq!(*seen_step, Some(42));
+        let (_, reported_receipt) = receipts
+            .iter()
+            .find(|(_, r)| r["turnId"] == "turn-reported-owned")
+            .expect("reported receipt");
+        assert_eq!(reported_receipt["complete"], true);
+
+        let committed_events: Vec<serde_json::Value> = read_committed_batches(&cfg.hooks_root)
+            .into_iter()
+            .flat_map(|b| b["events"].as_array().cloned().unwrap_or_default())
+            .collect();
+        let seen_events: Vec<&serde_json::Value> = committed_events
+            .iter()
+            .filter(|ev| ev["document"]["data"]["turnId"] == "turn-seen-owned")
+            .collect();
+        assert_eq!(
+            seen_events.len(),
+            2,
+            "seen-owned turn must contain exact 2 pieces (no duplicate, no hook hijack)"
+        );
+        assert!(seen_events.iter().all(|ev| {
+            ev["document"]["data"]["recordingSource"] == "seen"
+                && ev["document"]["data"]["exchangeId"] == "exch-proxy-1"
+                && ev["document"]["data"]["stepNumber"] == 42
+        }));
+        let reported_events: Vec<&serde_json::Value> = committed_events
+            .iter()
+            .filter(|ev| ev["document"]["data"]["turnId"] == "turn-reported-owned")
+            .collect();
+        assert_eq!(
+            reported_events.len(),
+            2,
+            "reported-owned turn must contain exact 2 pieces (no proxy hijack)"
+        );
+        assert!(reported_events
+            .iter()
+            .all(|ev| ev["document"]["data"]["recordingSource"] == "reported"));
+
+        feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pact_spool_logical_cap_and_enospc_keep_active_turn_incomplete_and_route_new_turns_to_plain() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        // Case 1: Logical spool cap (64 KiB) while stalled.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let nexus_home = dir.path().join("nexus-home");
+            make_private_dir(&nexus_home);
+            let fake_bin = dir.path().join("nexus-pact-recorder");
+            let log_path = dir.path().join("events.log");
+            write_fake_recorder_binary(&fake_bin, &log_path);
+
+            let cfg = resolve_pact_writer_config_with_explicit_binary(
+                &nexus_home,
+                Some(fake_bin),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            let daemon_store = DaemonStore::open_with_transport(
+                &nexus_home.join("nexus.db").to_string_lossy(),
+                &nexus_home.join("transport.db").to_string_lossy(),
+            )
+            .await
+            .expect("open split DaemonStore");
+            let store = Arc::new(daemon_store.compatibility_store());
+            let aid = "a_cap_fallback";
+            let sid = SessionId("s_cap_fallback".to_string());
+            seed_agent_session(&store, aid, &sid, "cap-fallback").await;
+
+            // Hold fence so spool fills to its logical 64 KiB cap without draining.
+            let hold_fence = RootFenceHandle::acquire(
+                &cfg.binary,
+                &cfg.hooks_root,
+                &cfg.gateway_origin,
+                &cfg.nexus_home,
+            )
+            .await
+            .expect("hold fence");
+
+            let hub = Arc::new(CoreEventHub::new());
+            let (notice_sub, _snap) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            let publisher = GatewayStreamPublisher::new(64);
+            publisher.attach_core_events(hub.clone());
+            let feeder = PactRecorderFeeder::start_or_reacquire_with_limits(
+                cfg.clone(),
+                Duration::from_secs(10),
+                64 * 1024,
+            )
+            .await
+            .expect("start small-cap feeder");
+            feeder.attach_store(store.clone());
+            publisher.attach_daemon_pact_recorder(feeder.clone());
+            let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+            sink.attach_core_events(hub.clone());
+
+            // Active PACT turn claims owner='pact', incomplete=1 at piece 1 (~40 KiB), then piece 2
+            // (~40 KiB) overflows the 64 KiB logical cap.
+            let chunk_40k = "c".repeat(40 * 1024);
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": chunk_40k }),
+            })
+            .await;
+            assert!(feeder.accepts_new_turns());
+
+            // Fill remaining headroom so next piece exceeds 64 KiB cap.
+            let chunk_24k = "x".repeat(24 * 1024);
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": chunk_24k }),
+            })
+            .await;
+            // Overflow active PACT turn — must stay owner='pact', incomplete=1 (never switch mid-turn).
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": chunk_40k }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+            assert_eq!(
+                feeder.fallback_notice_count(),
+                1,
+                "logical cap overflow must emit exactly one visible notice"
+            );
+            assert!(
+                !feeder.accepts_new_turns(),
+                "logical cap overflow must immediately switch new turns to SQLite fallback"
+            );
+            // Verify one real operator-visible notice arrived on CoreEventHub (EVENT_LIVE_UNREAD)
+            // and persisted in the notifications audit table, with no second notice on repeats.
+            let cap_notice = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let SubscriberDelivery::Frame { frame, .. } = notice_sub.next().await {
+                        if frame.data["action"] == "recording_fallback_notice" {
+                            return frame.data;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("logical cap must emit one operator-visible EVENT_LIVE_UNREAD notice");
+            assert_eq!(cap_notice["reason"], "spool_cap_exceeded");
+            assert_eq!(cap_notice["fallbackOwner"], "sqlite");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), notice_sub.next())
+                    .await
+                    .is_err(),
+                "subsequent rejected pieces in the same cap episode must not emit a duplicate notice"
+            );
+            // A reconnecting client subscribing after the fallback also sees the notice once in
+            // its initial live snapshot (`channel_heads`).
+            let (_reconnect_sub, reconnect_snap) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            assert!(
+                reconnect_snap.channel_heads.iter().any(|h| {
+                    h["action"] == "recording_fallback_notice"
+                        && h["reason"] == "spool_cap_exceeded"
+                        && h["fallbackOwner"] == "sqlite"
+                }),
+                "reconnecting operator subscriber must see fallback notice in initial snapshot"
+            );
+
+            // Brand new turn after logical cap claims owner='sqlite' and writes all 3 pieces to
+            // chat_plain_pieces cleanly (while active turn 1 remains owner='pact', incomplete=1).
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "cap fallback plain prompt" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "cap fallback plain reply" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+            // Verify turn 1 stayed owner='pact', incomplete=1 (never switched mid-turn to SQLite)
+            // and turn 2 claimed owner='sqlite', incomplete=0 with all 3 plain pieces saved.
+            let mut owner_rows = store
+                .identity_conn()
+                .query(
+                    "SELECT position, owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 ORDER BY position ASC",
+                    libsql::params![sid.0.as_str()],
+                )
+                .await
+                .unwrap();
+            let active_row = owner_rows.next().await.unwrap().expect("active turn row");
+            let active_pos: i64 = active_row.get(0).unwrap();
+            assert_eq!(active_row.get::<String>(1).unwrap(), "pact");
+            assert_eq!(active_row.get::<i64>(2).unwrap(), 1);
+            let fallback_row = owner_rows.next().await.unwrap().expect("fallback turn row");
+            let fallback_pos: i64 = fallback_row.get(0).unwrap();
+            assert_eq!(fallback_row.get::<String>(1).unwrap(), "sqlite");
+            assert_eq!(fallback_row.get::<i64>(2).unwrap(), 0);
+            let fallback_plain_count: i64 = store
+                .identity_conn()
+                .query(
+                    "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position = ?1",
+                    libsql::params![fallback_pos],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(fallback_plain_count, 3);
+            let active_plain_count: i64 = store
+                .identity_conn()
+                .query(
+                    "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position = ?1",
+                    libsql::params![active_pos],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(
+                active_plain_count, 0,
+                "active PACT turn must never switch mid-turn to SQLite"
+            );
+
+            feeder.shutdown().await;
+            hold_fence.release().await;
+
+            // Even after releasing the fence and restarting, the dropped active turn must remain
+            // durably incomplete=1 in chat_turn_owners.
+            let restarted = PactRecorderFeeder::start(cfg.clone())
+                .await
+                .expect("restart after cap");
+            restarted.attach_store(store.clone());
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let after_incomplete: i64 = store
+                .identity_conn()
+                .query(
+                    "SELECT incomplete FROM chat_turn_owners WHERE position = ?1",
+                    libsql::params![active_pos],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(
+                after_incomplete, 1,
+                "dropped active PACT turn must stay incomplete=1 across restart"
+            );
+            restarted.shutdown().await;
+        }
+
+        // Case 2: Real ENOSPC / SQLITE_FULL (independent of logical 256 MiB cap).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let nexus_home = dir.path().join("nexus-home");
+            make_private_dir(&nexus_home);
+            let fake_bin = dir.path().join("nexus-pact-recorder");
+            let log_path = dir.path().join("events.log");
+            write_fake_recorder_binary(&fake_bin, &log_path);
+
+            let cfg = resolve_pact_writer_config_with_explicit_binary(
+                &nexus_home,
+                Some(fake_bin),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+
+            let daemon_store = DaemonStore::open_with_transport(
+                &nexus_home.join("nexus.db").to_string_lossy(),
+                &nexus_home.join("transport.db").to_string_lossy(),
+            )
+            .await
+            .expect("open split DaemonStore");
+            let store = Arc::new(daemon_store.compatibility_store());
+            let aid = "a_enospc_fallback";
+            let sid = SessionId("s_enospc_fallback".to_string());
+            seed_agent_session(&store, aid, &sid, "enospc-fallback").await;
+
+            let hub = Arc::new(CoreEventHub::new());
+            let (notice_sub, _snap) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            let publisher = GatewayStreamPublisher::new(64);
+            publisher.attach_core_events(hub.clone());
+            let feeder = PactRecorderFeeder::start(cfg.clone())
+                .await
+                .expect("start feeder with full 256 MiB cap");
+            feeder.attach_store(store.clone());
+            publisher.attach_daemon_pact_recorder(feeder.clone());
+            let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+            sink.attach_core_events(hub.clone());
+
+            // Piece 1 enters PACT normally, then OS ENOSPC triggers mid-turn.
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "active before enospc" }),
+            })
+            .await;
+            feeder.spool().set_simulated_enospc(true);
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "hits enospc" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+            assert!(
+                !feeder.accepts_new_turns(),
+                "simulated ENOSPC must mark spool degraded so new turns switch to SQLite"
+            );
+            assert_eq!(
+                feeder.fallback_notice_count(),
+                1,
+                "ENOSPC episode must emit exactly one visible notice"
+            );
+            let enospc_notice = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let SubscriberDelivery::Frame { frame, .. } = notice_sub.next().await {
+                        if frame.data["action"] == "recording_fallback_notice" {
+                            return frame.data;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("ENOSPC must emit one operator-visible EVENT_LIVE_UNREAD notice");
+            assert_eq!(enospc_notice["reason"], "spool_disk_full");
+            assert_eq!(enospc_notice["fallbackOwner"], "sqlite");
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), notice_sub.next())
+                    .await
+                    .is_err(),
+                "subsequent rejected pieces in the same ENOSPC episode must not duplicate notice"
+            );
+
+            // Brand new turn claims owner='sqlite' and writes to chat_plain_pieces cleanly.
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "fallback plain prompt" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::Text,
+                data: json!({ "text": "fallback plain reply" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+            let mut rows = store
+                .identity_conn()
+                .query(
+                    "SELECT position, owner, incomplete, finished FROM chat_turn_owners WHERE session_id = ?1 ORDER BY position ASC",
+                    libsql::params![sid.0.as_str()],
+                )
+                .await
+                .unwrap();
+            let first = rows.next().await.unwrap().expect("first turn");
+            assert_eq!(first.get::<String>(1).unwrap(), "pact");
+            assert_eq!(first.get::<i64>(2).unwrap(), 1);
+
+            let second = rows.next().await.unwrap().expect("second fallback turn");
+            let second_pos: i64 = second.get(0).unwrap();
+            assert_eq!(second.get::<String>(1).unwrap(), "sqlite");
+            assert_eq!(second.get::<i64>(2).unwrap(), 0);
+            assert!(second.get::<Option<i64>>(3).unwrap().is_some());
+
+            let plain_pieces: i64 = store
+                .identity_conn()
+                .query(
+                    "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position = ?1",
+                    libsql::params![second_pos],
+                )
+                .await
+                .unwrap()
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get(0)
+                .unwrap();
+            assert_eq!(
+                plain_pieces, 3,
+                "new turn during ENOSPC fallback must persist all 3 pieces to plain SQLite"
+            );
+
+            // Case 3: If SQLite itself cannot commit either (e.g. disk full on identity.db),
+            // surface an explicit write failure (`complete=false`, `dropped=true`,
+            // `reason="sqlite_write_failed"`) rather than silently claiming the turn was saved.
+            let (err_sub, _snap) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            store
+                .identity_conn()
+                .execute(
+                    "CREATE TRIGGER fail_plain_owner_insert
+                     BEFORE INSERT ON chat_turn_owners
+                     BEGIN
+                         SELECT RAISE(ABORT, 'database or disk is full');
+                     END;",
+                    (),
+                )
+                .await
+                .expect("install sqlite full trigger");
+
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::UserInput,
+                data: json!({ "text": "sqlite fails too prompt" }),
+            })
+            .await;
+            sink.emit(WsEvent::AgentUpdate {
+                session_id: sid.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({}),
+            })
+            .await;
+
+            let failed_receipt = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let SubscriberDelivery::Frame { frame, .. } = err_sub.next().await {
+                        if frame.data.get("pieceKind").and_then(|v| v.as_str())
+                            == Some("turn_recorded")
+                        {
+                            return frame.data;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("SQLite write failure must emit explicit failed turn_recorded receipt");
+            assert_eq!(failed_receipt["complete"], false);
+            assert_eq!(failed_receipt["dropped"], true);
+            assert_eq!(failed_receipt["reason"], "sqlite_write_failed");
+
+            feeder.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn pact_recorder_external_root_30_files_upgrade_rollback_and_stray_gateway() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let external_root = dir.path().join("external-recordings");
+        let external_hooks = external_root.join("hooks");
+        make_private_dir(&external_root);
+        make_private_dir(&external_hooks);
+
+        // Pre-populate 30 existing agent PACT files + manifest outside NEXUS_HOME.
+        let mut expected_hashes = Vec::new();
+        for idx in 0..30usize {
+            let agent_dir = external_hooks.join(format!("agent-{idx:02}"));
+            make_private_dir(&agent_dir);
+            let pact_file = agent_dir.join("agent.pact");
+            let content = format!("existing-pact-archive-file-{idx:02}\n").repeat(64);
+            fs::write(&pact_file, &content).expect("write existing pact file");
+            expected_hashes.push((pact_file, content));
+        }
+        let manifest_path = external_hooks.join(ROOT_MANIFEST_FILE);
+        fs::write(
+            &manifest_path,
+            r#"{"version":1,"gateway":"http://127.0.0.1:4100"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            nexus_home.join("nexus.toml"),
+            format!("[recording]\nroot = \"{}\"\n", external_root.display()),
+        )
+        .unwrap();
+
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.root, external_root);
+        assert_eq!(cfg.hooks_root, external_hooks);
+
+        let store = Arc::new(Store::open(":memory:").await.expect("open store"));
+        store.migrate().await.expect("migrate store");
+        let aid = "a_ext_upgrade";
+        let sid = SessionId("s_ext_upgrade".to_string());
+        seed_agent_session(&store, aid, &sid, "ext-upgrade").await;
+
+        // 1. Stray old Gateway holds `.gateway-owner.fence` on the external root during upgrade.
+        let stray_gateway = RootFenceHandle::acquire(
+            &cfg.binary,
+            &cfg.hooks_root,
+            &cfg.gateway_origin,
+            &cfg.nexus_home,
+        )
+        .await
+        .expect("stray old Gateway holds fence");
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let feeder = PactRecorderFeeder::start_or_reacquire_with_timeout(
+            cfg.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("daemon enters bounded reacquisition on external root");
+        feeder.attach_core_events(hub.clone());
+        assert!(!feeder.is_healthy());
+
+        // Buffer a turn while stray Gateway still holds the fence, then stray Gateway yields.
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::UserInput,
+                &json!({ "turnId": "turn-ext-1", "pieceSeq": 1, "text": "external upgrade" }),
+            )
+            .await;
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::TurnEnd,
+                &json!({ "turnId": "turn-ext-1", "pieceSeq": 2, "pieceCount": 2 }),
+            )
+            .await;
+        stray_gateway.release().await;
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                        && frame.data["turnId"] == "turn-ext-1"
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("external-root turn must commit cleanly after stray Gateway yields");
+        assert_eq!(receipt["complete"], true);
+
+        // 2. Rollback: daemon shuts down, drains spool, and releases `.gateway-owner.fence` so
+        //    an older Gateway can immediately reacquire the exact same external root.
+        feeder.shutdown().await;
+        let rolled_back_gateway = RootFenceHandle::acquire(
+            &cfg.binary,
+            &cfg.hooks_root,
+            &cfg.gateway_origin,
+            &cfg.nexus_home,
+        )
+        .await
+        .expect("rollback Gateway must reacquire external root cleanly after daemon shutdown");
+        rolled_back_gateway.release().await;
+
+        // 3. All 30 pre-existing archive files remain intact byte-for-byte.
+        for (path, expected) in expected_hashes {
+            let actual = fs::read_to_string(&path).expect("read preserved archive");
+            assert_eq!(actual, expected, "archive {} must remain untouched", path.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn pact_spool_write_cost_benchmark_1000_finished_pieces() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool_path = dir.path().join("pact-spool.db");
+        let spool = nexus::daemon::pact_spool::PactWaystationSpool::open(&spool_path)
+            .await
+            .expect("open benchmark spool");
+
+        let read_proc_io = || -> (u64, u64) {
+            let Ok(raw) = fs::read_to_string("/proc/self/io") else {
+                return (0, 0);
+            };
+            let mut wchar = 0u64;
+            let mut write_bytes = 0u64;
+            for line in raw.lines() {
+                if let Some(v) = line.strip_prefix("wchar:") {
+                    wchar = v.trim().parse().unwrap_or(0);
+                } else if let Some(v) = line.strip_prefix("write_bytes:") {
+                    write_bytes = v.trim().parse().unwrap_or(0);
+                }
+            }
+            (wchar, write_bytes)
+        };
+
+        let pieces: u64 = 1_000;
+        let payload_1k = "b".repeat(1024);
+        let (wchar_before, disk_before) = read_proc_io();
+        let wall_start = std::time::Instant::now();
+
+        for idx in 1..=pieces {
+            let turn_idx = (idx - 1) / 4;
+            let piece_seq = ((idx - 1) % 4) + 1;
+            let kind = if piece_seq == 4 {
+                AgentUpdateKind::TurnEnd
+            } else {
+                AgentUpdateKind::Text
+            };
+            spool
+                .enqueue(nexus::daemon::pact_spool::SpoolPieceInput {
+                    source: nexus::daemon::pact_spool::RecorderPieceSource::Reported,
+                    exchange_id: None,
+                    step_number: None,
+                    invocation_id: format!("bench-inv-{idx}"),
+                    binding: AgentHookBinding {
+                        agent_id: "a_bench".to_string(),
+                        runtime_id: "s_bench".to_string(),
+                        session_id: "s_bench".to_string(),
+                    },
+                    helper_id: None,
+                    turn_id: Some(format!("turn-bench-{turn_idx}")),
+                    client_message_id: None,
+                    piece_seq: Some(piece_seq),
+                    piece_count: Some(4),
+                    late_after_end: false,
+                    kind,
+                    data: json!({
+                        "turnId": format!("turn-bench-{turn_idx}"),
+                        "pieceSeq": piece_seq,
+                        "pieceCount": 4,
+                        "text": payload_1k
+                    }),
+                    created_at: 10_000 + idx as i64,
+                })
+                .await
+                .expect("benchmark enqueue");
+            // Drain in realistic batches of 16 pieces.
+            if idx % 16 == 0 || idx == pieces {
+                while let Some(batch) = spool.prepare_next_batch(32, 4 * 1024 * 1024).await.unwrap() {
+                    spool.ack_batch(&batch).await.unwrap();
+                }
+            }
+        }
+
+        let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
+        let (wchar_after, disk_after) = read_proc_io();
+        let wchar_delta = wchar_after.saturating_sub(wchar_before);
+        let disk_delta = disk_after.saturating_sub(disk_before);
+        let per_piece_ms = wall_ms / pieces as f64;
+        let per_piece_wchar = wchar_delta as f64 / pieces as f64;
+        let per_piece_disk = disk_delta as f64 / pieces as f64;
+        let busy_day_pieces = 50_000.0;
+        let day_wall_s = (per_piece_ms * busy_day_pieces) / 1000.0;
+        let day_wchar_mib = (per_piece_wchar * busy_day_pieces) / (1024.0 * 1024.0);
+        let day_disk_mib = (per_piece_disk * busy_day_pieces) / (1024.0 * 1024.0);
+        let final_db_bytes = fs::metadata(&spool_path).map(|m| m.len()).unwrap_or(0);
+
+        eprintln!(
+            "PACT_SPOOL_BENCH|pieces={pieces}|wall_ms={wall_ms:.1}|ms_per_piece={per_piece_ms:.3}|wchar_per_piece={per_piece_wchar:.0}|disk_write_per_piece={per_piece_disk:.0}|busy_day_50k_wall_s={day_wall_s:.2}|busy_day_50k_wchar_mib={day_wchar_mib:.1}|busy_day_50k_disk_mib={day_disk_mib:.1}|final_db_bytes={final_db_bytes}"
+        );
+            let stats = spool.stats().await.expect("spool stats");
+        assert_eq!(stats.pending_pieces, 0);
+        assert_eq!(stats.pending_batches, 0);
+        assert_eq!(stats.total_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn pact_spool_failed_reacquire_after_fence_loss_preserves_pending_and_queued_batches_for_reopen() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin.clone()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_reacquire_preserve".to_string());
+        let aid = "a_reacquire_preserve";
+        seed_agent_session(&store, aid, &sid, "reacquire-preserve").await;
+
+        fs::write(cfg.hooks_root.join(".drop-ack-always"), "1").unwrap();
+        let hold_fence = RootFenceHandle::acquire(
+            &cfg.binary,
+            &cfg.hooks_root,
+            &cfg.gateway_origin,
+            &cfg.nexus_home,
+        )
+        .await
+        .expect("hold fence to batch A and B");
+
+        let hub = Arc::new(CoreEventHub::new());
+        let publisher = GatewayStreamPublisher::new(64);
+        publisher.attach_core_events(hub.clone());
+        let feeder = PactRecorderFeeder::start_or_reacquire_with_timeout(
+            cfg.clone(),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("start feeder");
+        feeder.attach_store(store.clone());
+        publisher.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+        sink.attach_core_events(hub.clone());
+
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "preserve-A" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::Text,
+            data: json!({ "text": "preserve-B" }),
+        })
+        .await;
+
+        // Release fence so [A, B] is claimed, committed, and loses ACK.
+        hold_fence.release().await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .contains("dropped_ack:")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("[A, B] must commit and lose ACK");
+
+        // Enqueue C (TurnEnd) behind unresolved [A, B], then simulate FenceLost + broken recorder
+        // binary so reacquisition fails repeatedly with a non-RootOwned error.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o600)).unwrap();
+        if let Some(sup) = feeder.supervisor() {
+            sup.shutdown().await;
+        }
+
+        // Wait until failed reacquisition marks the feeder degraded (accepts_new_turns == false).
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while feeder.accepts_new_turns() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed reacquire after fence loss must degrade new-turn admission");
+        // Allow multiple retry ticks to prove failed reacquire NEVER discards pending/queued rows.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let preserved = feeder.spool().stats().await.expect("spool stats");
+        assert_eq!(
+            preserved.pending_batches, 1,
+            "failed reacquire must preserve unresolved [A, B] batch"
+        );
+        assert_eq!(
+            preserved.pending_pieces, 1,
+            "failed reacquire must preserve queued piece [C]"
+        );
+
+        feeder.shutdown().await;
+
+        // Restore executable permissions and allow ACKs, then reopen: [A, B] must replay verbatim
+        // and [C] must commit cleanly, clearing chat_turn_owners.incomplete 1 -> 0.
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(cfg.hooks_root.join(".drop-ack-always")).unwrap();
+        let hub_reopen = Arc::new(CoreEventHub::new());
+        let (sub_reopen, _snap) = hub_reopen.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let reopened = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub_reopen.clone()),
+        )
+        .await
+        .expect("reopen feeder after binary repair");
+
+        let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub_reopen.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reopened feeder must replay preserved [A, B] and commit [C]");
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(receipt["expectedPieces"], 3);
+        assert_eq!(receipt["recordedPieces"], 3);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let inc: i64 = store
+                    .identity_conn()
+                    .query(
+                        "SELECT incomplete FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                        libsql::params![sid.0.as_str()],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get(0)
+                    .unwrap();
+                if inc == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("reopened replay must settle chat_turn_owners.incomplete 1 -> 0");
+        reopened.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pact_spool_explicit_incomplete_and_synthetic_turn_end_flags_never_clear_incomplete() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_explicit_incomplete".to_string());
+        let aid = "a_explicit_incomplete";
+        seed_agent_session(&store, aid, &sid, "explicit-incomplete").await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let publisher = GatewayStreamPublisher::new(64);
+        publisher.attach_core_events(hub.clone());
+        let feeder = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub.clone()),
+        )
+        .await
+        .expect("start feeder");
+        publisher.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+        sink.attach_core_events(hub.clone());
+
+        // Case A: Early piece carries `incomplete: true` in batch 1, followed later by a normal
+        // TurnEnd in batch 2. Full 1..=2 seq coverage must NOT clear incomplete=1.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "early incomplete piece", "incomplete": true }),
+        })
+        .await;
+        // Wait for batch 1 to commit before sending TurnEnd so flags must persist across batches.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while feeder.queued_bytes() > 0 || read_committed_batches(&cfg.hooks_root).is_empty() {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("batch 1 must commit before batch 2");
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+
+        let receipt_a = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("turn A receipt");
+        assert_eq!(receipt_a["complete"], false);
+        assert_eq!(receipt_a["dropped"], true);
+        assert_eq!(receipt_a["reason"], "marked_incomplete");
+
+        // Case B: Normal piece 1, followed by a synthetic TurnEnd carrying
+        // `incompleteContinuation: true`. Full 1..=2 seq coverage must NOT clear incomplete=1.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "synthetic incomplete end" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({ "incompleteContinuation": true, "status": "stopped" }),
+        })
+        .await;
+
+        let receipt_b = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("turn B receipt");
+        assert_eq!(receipt_b["complete"], false);
+        assert_eq!(receipt_b["dropped"], true);
+        assert_eq!(receipt_b["reason"], "marked_incomplete");
+
+        // Verify BOTH turns remain durably incomplete=1 in chat_turn_owners.
+        let mut rows = store
+            .identity_conn()
+            .query(
+                "SELECT owner, incomplete FROM chat_turn_owners WHERE session_id = ?1 ORDER BY position ASC",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap();
+        let row_a = rows.next().await.unwrap().expect("turn A owner row");
+        assert_eq!(row_a.get::<String>(0).unwrap(), "pact");
+        assert_eq!(row_a.get::<i64>(1).unwrap(), 1);
+        let row_b = rows.next().await.unwrap().expect("turn B owner row");
+        assert_eq!(row_b.get::<String>(0).unwrap(), "pact");
+        assert_eq!(row_b.get::<i64>(1).unwrap(), 1);
+
+        feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pact_spool_idle_disk_recovery_probe_and_idle_outbox_retry_heal_without_new_traffic() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_idle_recovery".to_string());
+        let aid = "a_idle_recovery";
+        seed_agent_session(&store, aid, &sid, "idle-recovery").await;
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let publisher = GatewayStreamPublisher::new(64);
+        publisher.attach_core_events(hub.clone());
+        let feeder = PactRecorderFeeder::start_with_sinks(
+            cfg.clone(),
+            Some(store.clone()),
+            Some(hub.clone()),
+        )
+        .await
+        .expect("start feeder");
+        publisher.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+        sink.attach_core_events(hub.clone());
+
+        // Part A: Independent idle disk recovery probe.
+        feeder.spool().set_simulated_enospc(true);
+        feeder
+            .observe(
+                &store,
+                &sid,
+                AgentUpdateKind::Text,
+                &json!({ "turnId": "turn-idle-enospc", "pieceSeq": 1, "text": "hits enospc" }),
+            )
+            .await;
+        assert!(
+            !feeder.accepts_new_turns(),
+            "disk-full error must latch accepts_new_turns=false"
+        );
+        // Clear simulated ENOSPC (does NOT clear disk_full_degraded directly): background probe
+        // must recover accepts_new_turns=true at idle with ZERO new traffic.
+        feeder.spool().set_simulated_enospc(false);
+        assert!(
+            !feeder.accepts_new_turns(),
+            "clearing fault alone must still require real probe_disk_recovery commit"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !feeder.accepts_new_turns() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("independent idle disk recovery probe must restore accepts_new_turns=true with zero traffic");
+
+        // Part B: Independent idle completion-outbox settlement retry.
+        // Block `UPDATE chat_turn_owners` while a full PACT turn commits and ACKs so
+        // `pact_spool_completed_turns` retains an unsettled entry, then drop the trigger with ZERO
+        // new traffic and verify the timed retry clears `incomplete = 0` at idle.
+        store
+            .identity_conn()
+            .execute(
+                "CREATE TRIGGER block_pact_settle
+                 BEFORE UPDATE ON chat_turn_owners
+                 WHEN NEW.incomplete = 0 AND OLD.incomplete = 1
+                 BEGIN
+                     SELECT RAISE(ABORT, 'transient identity db busy');
+                 END;",
+                (),
+            )
+            .await
+            .expect("install settle blocker trigger");
+
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "outbox retry prompt" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+
+        let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("PACT turn must ACK even while identity.db settlement is blocked");
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(
+            feeder.spool().pending_completed_turns().await.unwrap().len(),
+            1,
+            "failed settlement must remain in pact_spool_completed_turns outbox"
+        );
+        let still_incomplete: i64 = store
+            .identity_conn()
+            .query(
+                "SELECT incomplete FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                libsql::params![sid.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(still_incomplete, 1);
+
+        // Drop blocker trigger with ZERO new traffic; timed idle retry must settle identity.db.
+        store
+            .identity_conn()
+            .execute("DROP TRIGGER block_pact_settle", ())
+            .await
+            .expect("drop settle blocker trigger");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let inc: i64 = store
+                    .identity_conn()
+                    .query(
+                        "SELECT incomplete FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+                        libsql::params![sid.0.as_str()],
+                    )
+                    .await
+                    .unwrap()
+                    .next()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .get(0)
+                    .unwrap();
+                let pending = feeder.spool().pending_completed_turns().await.unwrap().len();
+                if inc == 0 && pending == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("idle outbox retry must clear chat_turn_owners.incomplete=0 with zero new traffic");
+
+        feeder.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pact_spool_active_turn_incomplete_flag_survives_1024_dropped_turns_and_restart() {
+        use nexus::daemon::pact_spool::{
+            PactWaystationSpool, RecorderPieceSource, SpoolEnqueueOutcome, SpoolPieceInput,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spool_path = dir.path().join("pact-spool.db");
+
+        // Seed a POPULATED pre-upgrade pact-spool.db:
+        //  - `pact_spool_pieces` lacks `explicit_incomplete` column and holds a legacy queued seq1
+        //    piece whose `data_json` carries `{"incomplete": true}`.
+        //  - `pact_spool_pending_batches` holds a legacy pending seq1 batch whose `turn_meta_json`
+        //    lacks `explicit_incomplete` while `payload_json` carries `{"incompleteContinuation": true}`.
+        let legacy_pending_payload = json!([
+            {
+                "invocationId": "legacy-inv-pending-1",
+                "binding": {
+                    "agentId": "a_flag_survive",
+                    "runtimeId": "rt_flag_survive",
+                    "sessionId": "s_flag_survive"
+                },
+                "kind": "user_input",
+                "data": {
+                    "turnId": "turn-legacy-pending",
+                    "pieceSeq": 1,
+                    "text": "legacy pending seq1",
+                    "incompleteContinuation": true
+                }
+            }
+        ]);
+        let legacy_pending_meta = json!([
+            {
+                "source": "reported",
+                "exchangeId": null,
+                "stepNumber": 1,
+                "agentId": "a_flag_survive",
+                "sessionId": "s_flag_survive",
+                "helperId": null,
+                "turnId": "turn-legacy-pending",
+                "clientMessageId": "cm-legacy-pending",
+                "pieceSeq": 1,
+                "pieceCount": null,
+                "lateAfterEnd": false,
+                "kind": "user_input"
+            }
+        ]);
+        let legacy_queued_data = json!({
+            "turnId": "turn-legacy-queued",
+            "pieceSeq": 1,
+            "text": "legacy queued seq1",
+            "incomplete": true
+        });
+        {
+            let legacy_db = libsql::Builder::new_local(&spool_path)
+                .build()
+                .await
+                .expect("create legacy spool db");
+            let legacy_conn = legacy_db.connect().expect("connect legacy spool db");
+            legacy_conn
+                .execute_batch(
+                    r#"
+                    CREATE TABLE pact_spool_pieces (
+                        spool_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        source TEXT NOT NULL DEFAULT 'reported',
+                        exchange_id TEXT,
+                        step_number INTEGER,
+                        agent_id TEXT NOT NULL,
+                        runtime_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        helper_id TEXT NOT NULL,
+                        turn_id TEXT,
+                        client_message_id TEXT,
+                        piece_seq INTEGER,
+                        piece_count INTEGER,
+                        late_after_end INTEGER NOT NULL DEFAULT 0,
+                        invocation_id TEXT NOT NULL UNIQUE,
+                        kind TEXT NOT NULL,
+                        data_json TEXT NOT NULL,
+                        approx_bytes INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );
+                    CREATE TABLE pact_spool_pending_batches (
+                        agent_id TEXT PRIMARY KEY,
+                        request_id TEXT NOT NULL UNIQUE,
+                        checkpoint TEXT NOT NULL,
+                        runtime_id TEXT NOT NULL,
+                        session_id TEXT NOT NULL,
+                        invocation_ids_json TEXT NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        turn_meta_json TEXT NOT NULL,
+                        approx_bytes INTEGER NOT NULL,
+                        created_at INTEGER NOT NULL
+                    );
+                    "#,
+                )
+                .await
+                .expect("seed legacy spool schema");
+            legacy_conn
+                .execute(
+                    "INSERT INTO pact_spool_pending_batches (
+                        agent_id, request_id, checkpoint, runtime_id, session_id,
+                        invocation_ids_json, payload_json, turn_meta_json, approx_bytes, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    libsql::params![
+                        "a_flag_survive",
+                        "legacy-req-1",
+                        "legacy-ckpt-1",
+                        "rt_flag_survive",
+                        "s_flag_survive",
+                        r#"["legacy-inv-pending-1"]"#,
+                        legacy_pending_payload.to_string(),
+                        legacy_pending_meta.to_string(),
+                        256i64,
+                        500i64,
+                    ],
+                )
+                .await
+                .expect("seed legacy pending batch");
+            legacy_conn
+                .execute(
+                    "INSERT INTO pact_spool_pieces (
+                        source, exchange_id, step_number, agent_id, runtime_id, session_id,
+                        helper_id, turn_id, client_message_id, piece_seq, piece_count,
+                        late_after_end, invocation_id, kind, data_json, approx_bytes, created_at
+                     ) VALUES ('reported', NULL, 1, ?1, ?2, ?3, '', ?4, ?5, 1, NULL, 0, ?6, 'user_input', ?7, 128, 600)",
+                    libsql::params![
+                        "a_flag_survive",
+                        "rt_flag_survive",
+                        "s_flag_survive",
+                        "turn-legacy-queued",
+                        "cm-legacy-queued",
+                        "legacy-inv-queued-1",
+                        legacy_queued_data.to_string(),
+                    ],
+                )
+                .await
+                .expect("seed legacy queued piece");
+        }
+
+        let spool = PactWaystationSpool::open(&spool_path)
+            .await
+            .expect("open and upgrade populated legacy pact-spool.db");
+
+        let binding = AgentHookBinding {
+            agent_id: "a_flag_survive".to_string(),
+            runtime_id: "rt_flag_survive".to_string(),
+            session_id: "s_flag_survive".to_string(),
+        };
+
+        // 1. Legacy pending batch replays with exact original request_id/checkpoint/invocation_ids
+        //    and payload untouched while recovering `explicit_incomplete = true`.
+        let legacy_pending = spool
+            .prepare_next_batch(16, 4 * 1024 * 1024)
+            .await
+            .expect("prepare legacy pending batch")
+            .expect("legacy pending batch present");
+        let expected_legacy_events: Vec<nexus::daemon::pact_recorder::RecorderBatchEvent> =
+            serde_json::from_value(legacy_pending_payload.clone())
+                .expect("decode expected legacy pending events");
+        assert_eq!(legacy_pending.request_id, "legacy-req-1");
+        assert_eq!(legacy_pending.checkpoint, "legacy-ckpt-1");
+        assert_eq!(legacy_pending.invocation_ids, vec!["legacy-inv-pending-1"]);
+        assert_eq!(
+            legacy_pending.events, expected_legacy_events,
+            "migrated legacy pending batch must preserve exact full event payload"
+        );
+        assert!(legacy_pending.turn_meta[0].explicit_incomplete);
+        spool
+            .ack_batch(&legacy_pending)
+            .await
+            .expect("ack legacy pending batch");
+
+        // 2. Legacy queued piece claims with exact original invocation_id and payload untouched
+        //    while recovering `explicit_incomplete = true` from `data_json`.
+        let legacy_queued = spool
+            .prepare_next_batch(16, 4 * 1024 * 1024)
+            .await
+            .expect("prepare legacy queued batch")
+            .expect("legacy queued batch present");
+        assert_eq!(legacy_queued.invocation_ids, vec!["legacy-inv-queued-1"]);
+        assert_eq!(legacy_queued.events[0].data, legacy_queued_data);
+        assert!(legacy_queued.turn_meta[0].explicit_incomplete);
+        spool
+            .ack_batch(&legacy_queued)
+            .await
+            .expect("ack legacy queued batch");
+
+        // 3. Normal TurnEnd 2/2 for BOTH migrated legacy turns MUST NOT certify complete or enqueue
+        //    any entry into `pact_spool_completed_turns`.
+        for (turn_id, inv_id) in [
+            ("turn-legacy-pending", "inv-legacy-pending-2"),
+            ("turn-legacy-queued", "inv-legacy-queued-2"),
+        ] {
+            assert!(matches!(
+                spool
+                    .enqueue(SpoolPieceInput {
+                        source: RecorderPieceSource::Reported,
+                        exchange_id: None,
+                        step_number: Some(2),
+                        invocation_id: inv_id.to_string(),
+                        binding: binding.clone(),
+                        helper_id: None,
+                        turn_id: Some(turn_id.to_string()),
+                        client_message_id: None,
+                        piece_seq: Some(2),
+                        piece_count: Some(2),
+                        late_after_end: false,
+                        kind: AgentUpdateKind::TurnEnd,
+                        data: json!({
+                            "turnId": turn_id,
+                            "pieceSeq": 2,
+                            "pieceCount": 2
+                        }),
+                        created_at: 900,
+                    })
+                    .await
+                    .expect("enqueue legacy turn end"),
+                SpoolEnqueueOutcome::Enqueued { .. }
+            ));
+        }
+        let legacy_ends = spool
+            .prepare_next_batch(16, 4 * 1024 * 1024)
+            .await
+            .expect("prepare legacy turn ends")
+            .expect("legacy turn ends present");
+        let legacy_end_ack = spool
+            .ack_batch(&legacy_ends)
+            .await
+            .expect("ack legacy turn ends");
+        assert_eq!(legacy_end_ack.receipts.len(), 2);
+        for receipt in &legacy_end_ack.receipts {
+            assert!(
+                !receipt.complete,
+                "migrated legacy incomplete turn {:?} must never certify complete",
+                receipt.turn_id
+            );
+            assert!(receipt.dropped);
+            assert_eq!(receipt.reason, "marked_incomplete");
+        }
+        assert!(legacy_end_ack.completed_turns.is_empty());
+        assert!(spool.pending_completed_turns().await.unwrap().is_empty());
+
+        // Turn A: seq 1 carries explicit `incomplete: true` and is ACKed in batch 1.
+        assert!(matches!(
+            spool
+                .enqueue(SpoolPieceInput {
+                    source: RecorderPieceSource::Reported,
+                    exchange_id: None,
+                    step_number: Some(1),
+                    invocation_id: "inv-A-1".to_string(),
+                    binding: binding.clone(),
+                    helper_id: None,
+                    turn_id: Some("turn-active-A".to_string()),
+                    client_message_id: Some("cm-active-A".to_string()),
+                    piece_seq: Some(1),
+                    piece_count: None,
+                    late_after_end: false,
+                    kind: AgentUpdateKind::UserInput,
+                    data: json!({
+                        "turnId": "turn-active-A",
+                        "pieceSeq": 1,
+                        "text": "flagged first piece",
+                        "incomplete": true
+                    }),
+                    created_at: 1_000,
+                })
+                .await
+                .expect("enqueue A seq 1"),
+            SpoolEnqueueOutcome::Enqueued { .. }
+        ));
+        let batch_a1 = spool
+            .prepare_next_batch(16, 4 * 1024 * 1024)
+            .await
+            .expect("prepare batch A1")
+            .expect("batch A1 present");
+        let ack_a1 = spool.ack_batch(&batch_a1).await.expect("ack batch A1");
+        assert!(ack_a1.receipts.is_empty());
+
+        // Record 1,050 newer dropped turns (exceeding MAX_TRACKED_SPOOL_OPEN_TURNS = 1,024) to
+        // exercise `prune_open_turn_flags`. Turn A's durable flag MUST survive because Turn A is
+        // still active (present in pact_spool_turn_coverage & unsealed pact_spool_turn_source).
+        for idx in 0..1_050u32 {
+            spool
+                .mark_turn_dropped(
+                    "s_flag_survive",
+                    None,
+                    &format!("turn-dropped-{idx}"),
+                    "spool_cap_exceeded",
+                )
+                .await
+                .expect("mark newer turn dropped");
+        }
+        drop(spool);
+
+        // Reopen the spool from disk (simulating daemon restart) and ACK Turn A's normal seq 2
+        // TurnEnd (pieceCount = 2). Full 1..=2 seq coverage MUST NOT certify complete!
+        let reopened = PactWaystationSpool::open(&spool_path)
+            .await
+            .expect("reopen pact-spool.db");
+        assert!(matches!(
+            reopened
+                .enqueue(SpoolPieceInput {
+                    source: RecorderPieceSource::Reported,
+                    exchange_id: None,
+                    step_number: Some(2),
+                    invocation_id: "inv-A-2".to_string(),
+                    binding: binding.clone(),
+                    helper_id: None,
+                    turn_id: Some("turn-active-A".to_string()),
+                    client_message_id: Some("cm-active-A".to_string()),
+                    piece_seq: Some(2),
+                    piece_count: Some(2),
+                    late_after_end: false,
+                    kind: AgentUpdateKind::TurnEnd,
+                    data: json!({
+                        "turnId": "turn-active-A",
+                        "pieceSeq": 2,
+                        "pieceCount": 2
+                    }),
+                    created_at: 2_000,
+                })
+                .await
+                .expect("enqueue A seq 2"),
+            SpoolEnqueueOutcome::Enqueued { .. }
+        ));
+        let batch_a2 = reopened
+            .prepare_next_batch(16, 4 * 1024 * 1024)
+            .await
+            .expect("prepare batch A2")
+            .expect("batch A2 present");
+        let ack_a2 = reopened.ack_batch(&batch_a2).await.expect("ack batch A2");
+        assert_eq!(ack_a2.receipts.len(), 1);
+        assert!(
+            !ack_a2.receipts[0].complete,
+            "active turn's incomplete flag must survive 1,050 newer dropped turns and restart"
+        );
+        assert!(ack_a2.receipts[0].dropped);
+        assert_eq!(ack_a2.receipts[0].reason, "marked_incomplete");
+        assert!(
+            ack_a2.completed_turns.is_empty(),
+            "incomplete turn must never enter pact_spool_completed_turns"
+        );
+    }
+
+    #[tokio::test]
+    async fn pact_recorder_startup_root_owned_then_spawn_failure_retries_at_idle_without_backlog() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path().join("nexus-home");
+        make_private_dir(&nexus_home);
+        let fake_bin = dir.path().join("nexus-pact-recorder");
+        let log_path = dir.path().join("events.log");
+        write_fake_recorder_binary(&fake_bin, &log_path);
+
+        let cfg = resolve_pact_writer_config_with_explicit_binary(
+            &nexus_home,
+            Some(fake_bin.clone()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let daemon_store = DaemonStore::open_with_transport(
+            &nexus_home.join("nexus.db").to_string_lossy(),
+            &nexus_home.join("transport.db").to_string_lossy(),
+        )
+        .await
+        .expect("open split DaemonStore");
+        let store = Arc::new(daemon_store.compatibility_store());
+        let sid = SessionId("s_idle_reacquire".to_string());
+        let aid = "a_idle_reacquire";
+        seed_agent_session(&store, aid, &sid, "idle-reacquire").await;
+
+        // Hold the root fence at startup so `start_or_reacquire_with_timeout` enters background
+        // reacquisition with an empty spool (zero backlog).
+        let hold_fence = RootFenceHandle::acquire(
+            &cfg.binary,
+            &cfg.hooks_root,
+            &cfg.gateway_origin,
+            &cfg.nexus_home,
+        )
+        .await
+        .expect("hold root fence at startup");
+
+        let hub = Arc::new(CoreEventHub::new());
+        let (sub, _snap) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let publisher = GatewayStreamPublisher::new(64);
+        publisher.attach_core_events(hub.clone());
+        let feeder = PactRecorderFeeder::start_or_reacquire_with_timeout(
+            cfg.clone(),
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("start feeder while root fence is held");
+        feeder.attach_store(store.clone());
+        feeder.attach_core_events(hub.clone());
+        publisher.attach_daemon_pact_recorder(feeder.clone());
+        let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher.clone());
+        sink.attach_core_events(hub.clone());
+
+        // Break recorder binary permissions and release fence so the background reacquire hits a
+        // spawn failure (`reacquire_terminal_failed = true`, `accepts_new_turns() == false`) with
+        // ZERO backlog on the spool.
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o600)).unwrap();
+        hold_fence.release().await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while feeder.accepts_new_turns() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("spawn failure on empty spool must flip accepts_new_turns to false");
+        assert!(!feeder.is_healthy());
+        assert_eq!(feeder.queued_bytes(), 0);
+
+        // Repair the binary with ZERO new traffic; the independent idle backoff timer MUST
+        // reacquire the supervisor and restore both `is_healthy()` and `accepts_new_turns()`.
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !feeder.is_healthy() || !feeder.accepts_new_turns() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("idle backoff retry must reacquire supervisor and restore accepts_new_turns with zero traffic");
+
+        // Now send a real turn and verify it claims owner='pact' and settles incomplete=0.
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "after-idle-reacquire" }),
+        })
+        .await;
+        sink.emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+
+        let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                    if frame.data.get("pieceKind").and_then(|v| v.as_str()) == Some("turn_recorded")
+                    {
+                        return frame.data;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("turn after idle reacquire must record into PACT");
+        assert_eq!(receipt["complete"], true);
+
+        feeder.shutdown().await;
     }
 }

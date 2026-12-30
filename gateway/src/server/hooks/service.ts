@@ -115,6 +115,13 @@ export interface GatewayHookServiceOptions {
   verdictStore?: HookVerdictStore;
   /** Optional explicit `processing_owner` SQLite lock path for cutover fence enforcement. */
   ownerLockPath?: string;
+  /** Explicit override for whether Gateway recording currently reserves `agent.output`. */
+  recorderOwnsAgentHook?: boolean;
+  /** Optional lazy resolver for the shared daemon push connection when the endpoint manifest
+   * appears after Gateway boot. */
+  resolveConnection?: () => GatewayHookConnection | undefined;
+  /** Initial retry delay in ms when waiting for the live daemon push connector (default: 250). */
+  toolCallsAttachRetryMs?: number;
 }
 
 export class GatewayHookService {
@@ -123,6 +130,8 @@ export class GatewayHookService {
   #closed = false;
   #closeAgentHook?: () => void;
   #closeToolCallsAgentHook?: () => void;
+  #toolCallsRetryTimer?: ReturnType<typeof setTimeout>;
+  #toolCallsRetryAttempt = 0;
   #receiptRetry: Promise<number> = Promise.resolve(0);
   #outboundFanout?: SessionFanoutHub;
   #outboundStart?: Promise<void>;
@@ -141,7 +150,9 @@ export class GatewayHookService {
     readonly toolCallsDispatcher?: ToolCallsHookDispatcher,
     private readonly db?: Client,
     private readonly ownerLockPath?: string,
-    private readonly recorderOwnsAgentHook = false,
+    private recorderOwnsAgentHook = false,
+    private readonly resolveConnection?: () => GatewayHookConnection | undefined,
+    private readonly toolCallsAttachRetryMs = 250,
   ) {}
 
   async start(): Promise<void> {
@@ -324,6 +335,7 @@ export class GatewayHookService {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#clearToolCallsRetryTimer();
     const failures: unknown[] = [];
     const attempt = async (run: () => unknown | Promise<unknown>) => {
       try { await run(); } catch (error) { failures.push(error); }
@@ -405,25 +417,75 @@ export class GatewayHookService {
     return budgets;
   }
 
+  /** Release Gateway recorder reservation of `agent.output` (for example once daemon takeover
+   * yields Gateway recording to read-only after probe release) so direct `tool_calls`
+   * observation can attach without competing with the ownership probe. */
+  releaseRecorderAgentHookOwnership(): void {
+    this.recorderOwnsAgentHook = false;
+    this.#clearToolCallsRetryTimer();
+    this.#syncToolCallsAgentHook();
+  }
+
+  #clearToolCallsRetryTimer(): void {
+    if (this.#toolCallsRetryTimer) {
+      clearTimeout(this.#toolCallsRetryTimer);
+      this.#toolCallsRetryTimer = undefined;
+    }
+    this.#toolCallsRetryAttempt = 0;
+  }
+
+  #scheduleToolCallsAttachRetry(): void {
+    if (this.#closed || this.#toolCallsRetryTimer) return;
+    const baseMs = Math.max(10, this.toolCallsAttachRetryMs);
+    const delayMs = Math.min(baseMs * 2 ** Math.min(this.#toolCallsRetryAttempt, 3), baseMs * 8);
+    this.#toolCallsRetryAttempt += 1;
+    this.#toolCallsRetryTimer = setTimeout(() => {
+      this.#toolCallsRetryTimer = undefined;
+      this.#syncToolCallsAgentHook();
+    }, delayMs);
+    this.#toolCallsRetryTimer.unref?.();
+  }
+
   #syncToolCallsAgentHook(): void {
-    if (this.#closed || !this.toolCallsDispatcher) return;
+    if (this.#closed || !this.toolCallsDispatcher) {
+      this.#clearToolCallsRetryTimer();
+      return;
+    }
     const wantsDirect =
       !this.agentOutput &&
       !this.recorderOwnsAgentHook &&
       this.toolCallsDispatcher.hasEnabledHooks();
-    if (wantsDirect && !this.#closeToolCallsAgentHook && this.connection?.registerAgentHook) {
-      try {
-        this.#closeToolCallsAgentHook = this.connection.registerAgentHook(
-          (event) => this.toolCallsDispatcher!.observeAgentHookEvent(event),
-          () => {},
-        );
-      } catch {
-        // Another consumer (e.g. PACT recording) already owns registerAgentHook;
-        // ToolCallsHookDispatcher will receive events via the shared HotCacheStore.
+    if (!wantsDirect) {
+      this.#clearToolCallsRetryTimer();
+      if (this.#closeToolCallsAgentHook) {
+        this.#closeToolCallsAgentHook();
+        this.#closeToolCallsAgentHook = undefined;
       }
-    } else if (!wantsDirect && this.#closeToolCallsAgentHook) {
-      this.#closeToolCallsAgentHook();
-      this.#closeToolCallsAgentHook = undefined;
+      return;
+    }
+    if (this.#closeToolCallsAgentHook) {
+      this.#clearToolCallsRetryTimer();
+      return;
+    }
+    const conn = this.resolveConnection?.() ?? this.connection;
+    if (!conn?.registerAgentHook) {
+      if (this.resolveConnection) {
+        this.#scheduleToolCallsAttachRetry();
+      }
+      return;
+    }
+    try {
+      this.#closeToolCallsAgentHook = conn.registerAgentHook(
+        (event) => this.toolCallsDispatcher!.observeAgentHookEvent(event),
+        () => {},
+      );
+      this.#clearToolCallsRetryTimer();
+    } catch {
+      // Another consumer (e.g. PACT recording or an in-flight probe) currently holds the slot;
+      // retry while a live connector resolver is configured so direct observation attaches once free.
+      if (this.resolveConnection) {
+        this.#scheduleToolCallsAttachRetry();
+      }
     }
   }
 }
@@ -575,7 +637,9 @@ export async function createGatewayHookService(
     toolCallsDispatcher,
     options.db,
     options.ownerLockPath,
-    await recorderOwnsAgentHook(options.nexusHome),
+    options.recorderOwnsAgentHook ?? (await recorderOwnsAgentHook(options.nexusHome)),
+    options.resolveConnection,
+    options.toolCallsAttachRetryMs,
   );
   try {
     await service.start();
@@ -863,6 +927,7 @@ function resolveNexusHome(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 let processService: Promise<GatewayHookService> | undefined;
+let recorderAgentHookReleased = false;
 
 export function startGatewayHookService(): Promise<GatewayHookService> {
   if (!processService) {
@@ -884,9 +949,25 @@ export async function getActiveGatewayHookService(): Promise<GatewayHookService 
   }
 }
 
+/** Notify the active Gateway hook service that Gateway recording has yielded to read-only and
+ * released its ownership probe / writer registration on `agent.output`. */
+export async function releaseGatewayRecorderAgentHookOwnership(): Promise<void> {
+  recorderAgentHookReleased = true;
+  const target = processService;
+  if (!target) return;
+  try {
+    const active = await target;
+    if (processService !== target || !recorderAgentHookReleased) return;
+    active.releaseRecorderAgentHookOwnership();
+  } catch {
+    // Hook service failed to start; nothing to release.
+  }
+}
+
 export async function stopGatewayHookService(): Promise<void> {
   const pending = processService;
   processService = undefined;
+  recorderAgentHookReleased = false;
   setGatewayHookDiagnostics(undefined);
   setGatewayBlockingGateStatus(undefined);
   setGatewayBeforeSendEvaluator(undefined);
@@ -909,16 +990,25 @@ export async function startGatewayOutboundFanout(
 
 async function startProcessHookService(): Promise<GatewayHookService> {
   if (process.env.NEXUS_OUTBOUND_HOOKS !== undefined) sessionFanout.requireOutboundGate();
-  const connection = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
+  const resolveConnection = (): GatewayHookConnection | undefined => {
+    const live = sharedDaemonPushConnector() as DaemonPushConnection | undefined;
+    return live?.registerHooks || live?.registerAgentHook
+      ? (live as GatewayHookConnection)
+      : undefined;
+  };
+  const connection = resolveConnection();
   const agentOutput = agentHookConfig();
   const hotCache = getGatewayHotCache();
   const db = await getGatewayStore();
+  const nexusHome = resolveNexusHome();
   const service = await createGatewayHookService({
     db,
-    nexusHome: resolveNexusHome(),
+    nexusHome,
     ...(hotCache ? { hotCache } : {}),
     ...(agentOutput ? { agentOutput } : {}),
-    ...(connection?.registerHooks ? { connection: connection as GatewayHookConnection } : {}),
+    ...(connection ? { connection } : {}),
+    resolveConnection,
+    recorderOwnsAgentHook: !recorderAgentHookReleased && (await recorderOwnsAgentHook(nexusHome)),
   });
   try {
     if (process.env.NEXUS_OUTBOUND_HOOKS !== undefined && !hotCache) {

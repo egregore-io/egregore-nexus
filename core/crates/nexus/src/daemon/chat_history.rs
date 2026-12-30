@@ -119,6 +119,7 @@ pub(super) async fn record(
     data: &Value,
     created: i64,
     hook: bool,
+    premark_pact_incomplete: bool,
 ) -> Result<Destination, NexusError> {
     use Destination::*;
     let Some(turn) = data["turnId"].as_str() else {
@@ -153,11 +154,16 @@ pub(super) async fn record(
     };
     let txn = store.begin_identity_write_txn("chat_piece").await?;
     if let Some(owner) = proposed {
-        txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started)
+        let initial_incomplete = if owner == "pact" && premark_pact_incomplete {
+            1i64
+        } else {
+            0i64
+        };
+        txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,incomplete)
           VALUES(?1,?2,?3,?4,COALESCE((SELECT CASE WHEN owner=?4 THEN segment END
-          FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7)
+          FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7,?8)
           ON CONFLICT(session_id,helper_id,turn_id) DO NOTHING",
-          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),data["clientMessageId"].as_str(),created]).await?;
+          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),data["clientMessageId"].as_str(),created,initial_incomplete]).await?;
     }
     let row = txn
         .query(
@@ -205,7 +211,7 @@ pub(super) async fn record(
         .iter()
         .any(|k| data[*k] == true);
     let incomplete = row.get::<i64>(3).map_err(error)? != 0 || flagged;
-    if local && flagged {
+    if flagged {
         txn.execute(
             "UPDATE chat_turn_owners SET incomplete=1 WHERE position=?",
             params![pos],
@@ -263,6 +269,30 @@ pub(super) async fn record(
     } else {
         Plain
     })
+}
+
+/// Clear `chat_turn_owners.incomplete = 0` for a daemon-owned PACT turn only after the durable
+/// way-station spool has verified full `1..=pieceCount` acknowledgement from `hook-runner`.
+pub(crate) async fn settle_pact_turn_complete(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    turn_id: &str,
+    finished_at: i64,
+) -> Result<(), NexusError> {
+    if !store.has_split_authority() {
+        return Ok(());
+    }
+    let txn = store.begin_identity_write_txn("chat_pact_settle").await?;
+    txn.execute(
+        "UPDATE chat_turn_owners
+         SET finished = COALESCE(finished, ?1), incomplete = 0
+         WHERE session_id = ?2 AND helper_id = ?3 AND turn_id = ?4 AND owner = 'pact'",
+        params![finished_at, session_id, helper_id, turn_id],
+    )
+    .await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 use super::pact_history::{

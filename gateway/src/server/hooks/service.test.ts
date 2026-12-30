@@ -1,11 +1,18 @@
 // @vitest-environment node
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createSocketServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
+import {
+  resetSharedDaemonPushConnectorForTests,
+  sharedDaemonPushConnector,
+} from "../agui/daemonPushRelay.mjs";
+import { recorderOwnsAgentHook } from "../recording/config";
 import { createGatewayStore } from "../store/client";
 import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import type {
@@ -689,6 +696,352 @@ describe("Gateway hook service", () => {
     } finally {
       db.close();
       await removeTempPath(root, { recursive: true });
+    }
+  });
+
+  it("enables direct tool_calls observation on read-only startup and after daemon takeover releases probe ownership", async () => {
+    const root = await mkdtemp(join(tmpdir(), "gateway-hooks-readonly-tool-"));
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
+    try {
+      const hooksDir = join(root, "gateway", "hooks.d");
+      await mkdir(hooksDir, { recursive: true });
+      const logFile = join(root, "tool-calls.log");
+      await writeFile(
+        join(hooksDir, "observe.mjs"),
+        [
+          "import { appendFileSync } from 'node:fs';",
+          "let raw = '';",
+          "for await (const chunk of process.stdin) raw += chunk;",
+          "const parsed = JSON.parse(raw);",
+          `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(parsed.toolCall ?? parsed) + '\\n');`,
+          "process.stdout.write(JSON.stringify({ ok: true }));",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(hooksDir, "observe.toml"),
+        [
+          "version = 1",
+          'id = "observe-tools"',
+          'event = "tool_calls"',
+          "timeout_ms = 5000",
+          'on_failure = "continue"',
+          "[handler]",
+          'kind = "local"',
+          'entry = "observe.mjs"',
+          'run = ["node", "{entry}"]',
+        ].join("\n"),
+      );
+
+      let registeredHandler: ((event: unknown) => Promise<void> | void) | undefined;
+      let registerCalls = 0;
+      let detachCalls = 0;
+      const connection: GatewayHookConnection = {
+        ready: Promise.resolve(),
+        close() {},
+        registerHooks() {
+          return () => {};
+        },
+        registerAgentHook(onEvent) {
+          registerCalls += 1;
+          registeredHandler = onEvent;
+          return () => {
+            detachCalls += 1;
+            registeredHandler = undefined;
+          };
+        },
+      };
+
+      // Case 1: Dynamic takeover — while Gateway recording probes ownership, hook service stays
+      // off the shared registerAgentHook slot; after releaseRecorderAgentHookOwnership() it
+      // attaches directly and delivers exactly once.
+      const takeoverSvc = await createGatewayHookService({
+        db,
+        nexusHome: root,
+        connection,
+        recorderOwnsAgentHook: true,
+      });
+      try {
+        expect(registerCalls).toBe(0);
+        expect(registeredHandler).toBeUndefined();
+
+        takeoverSvc.releaseRecorderAgentHookOwnership();
+        expect(registerCalls).toBe(1);
+        expect(registeredHandler).toBeDefined();
+
+        // Idempotent second call must not register twice.
+        takeoverSvc.releaseRecorderAgentHookOwnership();
+        expect(registerCalls).toBe(1);
+
+        await registeredHandler!({
+          protocol: "nexus.agent-hook/v1",
+          invocationId: "inv_tool_1",
+          binding: { agentId: "a_1", runtimeId: "rt_1", sessionId: "s_1" },
+          document: {
+            kind: "tool_call",
+            data: { id: "tc_1", tool: "Bash", status: "completed", input: { command: "ls" } },
+          },
+        });
+      } finally {
+        await takeoverSvc.close();
+      }
+      expect(detachCalls).toBe(1);
+      const deliveredLines = (await readFile(logFile, "utf8")).trim().split("\n").filter(Boolean);
+      expect(deliveredLines).toHaveLength(1);
+
+      // Case 2: Read-only startup (`recorderOwnsAgentHook: false`) attaches immediately on start.
+      const readonlySvc = await createGatewayHookService({
+        db,
+        nexusHome: root,
+        connection,
+        recorderOwnsAgentHook: false,
+      });
+      try {
+        expect(registerCalls).toBe(2);
+        expect(registeredHandler).toBeDefined();
+      } finally {
+        await readonlySvc.close();
+      }
+      expect(detachCalls).toBe(2);
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
+
+  it("retries live connector resolution after missing manifest at boot and cancels retries on close", async () => {
+    const encodeFrame = (value: unknown) => {
+      const data = Buffer.from(JSON.stringify(value));
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(data.length);
+      return Buffer.concat([header, data]);
+    };
+    const waitFor = async (predicate: () => boolean | Promise<boolean>, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error("timed out waiting for condition");
+    };
+    const readDeliveredLines = async (path: string) => {
+      try {
+        return (await readFile(path, "utf8")).trim().split("\n").filter(Boolean);
+      } catch {
+        return [];
+      }
+    };
+
+    const startMockDaemon = async (nexusHome: string) => {
+      const sockPath =
+        process.platform === "win32"
+          ? `\\\\.\\pipe\\nexus-hook-svc-test-${randomUUID()}`
+          : join(nexusHome, "core.sock");
+      const sockets = new Set<Socket>();
+      const hellos: Array<Record<string, any>> = [];
+      let hookPeer: Socket | undefined;
+      const server = createSocketServer((socket) => {
+        sockets.add(socket);
+        socket.on("close", () => sockets.delete(socket));
+        let buffer: Buffer = Buffer.alloc(0);
+        socket.on("data", (chunk) => {
+          buffer = Buffer.concat([buffer, chunk]);
+          while (buffer.length >= 4 && buffer.length >= 4 + buffer.readUInt32BE(0)) {
+            const len = buffer.readUInt32BE(0);
+            const frame = JSON.parse(buffer.subarray(4, 4 + len).toString());
+            buffer = buffer.subarray(4 + len);
+            if (frame.t === "hello") {
+              hellos.push(frame);
+              socket.write(encodeFrame({ t: "ready", version: 1, daemonBootId: "late-daemon" }));
+              if (frame.hooks?.events?.includes("agent.output")) {
+                hookPeer = socket;
+                socket.write(encodeFrame({ t: "agent.hook.ready", protocol: "nexus.agent-hook/v1" }));
+              }
+            }
+          }
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+      await writeFile(
+        join(nexusHome, "gateway-stream-endpoint.json"),
+        JSON.stringify({ path: sockPath, token: "late-token", daemonBootId: "late-daemon" }),
+        { mode: 0o600 },
+      );
+      return {
+        hellos,
+        hasObserver: () =>
+          Boolean(
+            hookPeer &&
+              !hookPeer.destroyed &&
+              hellos.some(
+                (h) =>
+                  h.hooks?.events?.includes("agent.output") &&
+                  h.hooks?.events?.includes("agent.output.observeOnly") &&
+                  !h.hooks?.events?.includes("agent.output.probeOwner"),
+              ),
+          ),
+        emitToolCall: (id: string) => {
+          expect(hookPeer?.destroyed).toBe(false);
+          hookPeer!.write(
+            encodeFrame({
+              t: "agent.hook",
+              event: {
+                protocol: "nexus.agent-hook/v1",
+                invocationId: `inv_${id}`,
+                binding: { agentId: "a_1", runtimeId: "rt_1", sessionId: "s_1" },
+                document: {
+                  kind: "tool_call",
+                  data: { id, tool: "Bash", status: "completed", input: { command: "pwd" } },
+                },
+              },
+            }),
+          );
+        },
+        close: async () => {
+          resetSharedDaemonPushConnectorForTests();
+          for (const socket of sockets) socket.destroy();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        },
+      };
+    };
+
+    const writeToolHook = async (nexusHome: string, logFile: string) => {
+      const hooksDir = join(nexusHome, "gateway", "hooks.d");
+      await mkdir(hooksDir, { recursive: true });
+      await writeFile(
+        join(hooksDir, "observe.mjs"),
+        [
+          "import { appendFileSync } from 'node:fs';",
+          "let raw = '';",
+          "for await (const chunk of process.stdin) raw += chunk;",
+          "const parsed = JSON.parse(raw);",
+          `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(parsed.toolCall ?? parsed) + '\\n');`,
+          "process.stdout.write(JSON.stringify({ ok: true }));",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(hooksDir, "observe.toml"),
+        [
+          "version = 1",
+          'id = "observe-tools"',
+          'event = "tool_calls"',
+          "timeout_ms = 5000",
+          'on_failure = "continue"',
+          "[handler]",
+          'kind = "local"',
+          'entry = "observe.mjs"',
+          'run = ["node", "{entry}"]',
+        ].join("\n"),
+      );
+    };
+
+    const prevHome = process.env.NEXUS_HOME;
+    try {
+      // Sub-case 1: Probe takeover after missing manifest at boot -> daemon appears ->
+      // releaseRecorderAgentHookOwnership() resolves live connector and delivers once.
+      const takeoverHome = await mkdtemp(join(tmpdir(), "gw-hooks-late-takeover-"));
+      const takeoverDb = await createGatewayStore({ url: `file:${join(takeoverHome, "gateway.db")}` });
+      await applyDurableHooksTestSchema(takeoverDb);
+      const takeoverLog = join(takeoverHome, "tool-calls.log");
+      await writeToolHook(takeoverHome, takeoverLog);
+      process.env.NEXUS_HOME = takeoverHome;
+      resetSharedDaemonPushConnectorForTests();
+      expect(sharedDaemonPushConnector()).toBeUndefined();
+
+      const liveResolve = () =>
+        sharedDaemonPushConnector() as unknown as GatewayHookConnection | undefined;
+      const takeoverSvc = await createGatewayHookService({
+        db: takeoverDb,
+        nexusHome: takeoverHome,
+        resolveConnection: liveResolve,
+        recorderOwnsAgentHook: true,
+        toolCallsAttachRetryMs: 20,
+      });
+      let takeoverDaemon: Awaited<ReturnType<typeof startMockDaemon>> | undefined;
+      try {
+        takeoverDaemon = await startMockDaemon(takeoverHome);
+        await new Promise((r) => setTimeout(r, 50));
+        expect(takeoverDaemon.hellos).toHaveLength(0);
+
+        takeoverSvc.releaseRecorderAgentHookOwnership();
+        await waitFor(() => takeoverDaemon!.hasObserver());
+        takeoverDaemon.emitToolCall("tc_late_takeover");
+        await waitFor(async () => (await readDeliveredLines(takeoverLog)).length === 1);
+        await new Promise((r) => setTimeout(r, 60));
+        expect(await readDeliveredLines(takeoverLog)).toHaveLength(1);
+      } finally {
+        await takeoverSvc.close();
+        await takeoverDaemon?.close();
+        takeoverDb.close();
+        await removeTempPath(takeoverHome, { recursive: true });
+      }
+
+      // Sub-case 2: Explicit read-only (NEXUS_DAEMON_PACT_RECORDER=1) with missing manifest at
+      // boot -> daemon appears later -> retry loop attaches automatically and delivers once.
+      const explicitHome = await mkdtemp(join(tmpdir(), "gw-hooks-late-explicit-"));
+      const explicitDb = await createGatewayStore({ url: `file:${join(explicitHome, "gateway.db")}` });
+      await applyDurableHooksTestSchema(explicitDb);
+      const explicitLog = join(explicitHome, "tool-calls.log");
+      await writeToolHook(explicitHome, explicitLog);
+      process.env.NEXUS_HOME = explicitHome;
+      resetSharedDaemonPushConnectorForTests();
+      expect(sharedDaemonPushConnector()).toBeUndefined();
+      const owns = await recorderOwnsAgentHook(explicitHome, { NEXUS_DAEMON_PACT_RECORDER: "1" });
+      expect(owns).toBe(false);
+
+      const explicitSvc = await createGatewayHookService({
+        db: explicitDb,
+        nexusHome: explicitHome,
+        resolveConnection: liveResolve,
+        recorderOwnsAgentHook: owns,
+        toolCallsAttachRetryMs: 20,
+      });
+      let explicitDaemon: Awaited<ReturnType<typeof startMockDaemon>> | undefined;
+      try {
+        await new Promise((r) => setTimeout(r, 60));
+        explicitDaemon = await startMockDaemon(explicitHome);
+        await waitFor(() => explicitDaemon!.hasObserver());
+        explicitDaemon.emitToolCall("tc_late_explicit");
+        await waitFor(async () => (await readDeliveredLines(explicitLog)).length === 1);
+        await new Promise((r) => setTimeout(r, 60));
+        expect(await readDeliveredLines(explicitLog)).toHaveLength(1);
+      } finally {
+        await explicitSvc.close();
+        await explicitDaemon?.close();
+        explicitDb.close();
+        await removeTempPath(explicitHome, { recursive: true });
+      }
+
+      // Sub-case 3: Retry timer cancels cleanly on close() with zero post-close polls.
+      const cancelHome = await mkdtemp(join(tmpdir(), "gw-hooks-cancel-retry-"));
+      const cancelDb = await createGatewayStore({ url: `file:${join(cancelHome, "gateway.db")}` });
+      await applyDurableHooksTestSchema(cancelDb);
+      await writeToolHook(cancelHome, join(cancelHome, "tool-calls.log"));
+      let resolveCalls = 0;
+      const cancelSvc = await createGatewayHookService({
+        db: cancelDb,
+        nexusHome: cancelHome,
+        resolveConnection: () => {
+          resolveCalls += 1;
+          return undefined;
+        },
+        recorderOwnsAgentHook: false,
+        toolCallsAttachRetryMs: 20,
+      });
+      try {
+        await waitFor(() => resolveCalls >= 2);
+        await cancelSvc.close();
+        const countAtClose = resolveCalls;
+        await new Promise((r) => setTimeout(r, 100));
+        expect(resolveCalls).toBe(countAtClose);
+      } finally {
+        cancelDb.close();
+        await removeTempPath(cancelHome, { recursive: true });
+      }
+    } finally {
+      resetSharedDaemonPushConnectorForTests();
+      if (prevHome === undefined) delete process.env.NEXUS_HOME;
+      else process.env.NEXUS_HOME = prevHome;
     }
   });
 });

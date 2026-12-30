@@ -354,6 +354,7 @@ async fn run_daemon(
                 .await
                 {
                     Ok(feeder) => {
+                        feeder.attach_store(store.clone());
                         tracing::info!(
                             root = %feeder.config().root.display(),
                             acquired = feeder.is_healthy(),

@@ -1707,3 +1707,141 @@ async fn oversized_observer_frame_cannot_downgrade_a_committed_plain_turn() {
     .unwrap();
     assert_eq!(frame.data["complete"], true, "{:?}", frame.data);
 }
+
+#[tokio::test]
+async fn daemon_supersession_preserves_tool_observer_refuses_probe_and_writer_and_keeps_probe_non_recording() {
+    let home = tempfile::tempdir().unwrap();
+    let db = nexus_store::DaemonStore::open(home.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let store = Arc::new(db.compatibility_store());
+    let fixture = Fixture::with_store(store.clone()).await;
+
+    // 1. Before daemon supersession: an ownership probe (`agent.output.probeOwner`) connects
+    //    cleanly as non-recording so turns emitted during Gateway setup persist to plain SQLite.
+    let mut probe_before = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &[
+                    "agent.output",
+                    "agent.output.observeOnly",
+                    "agent.output.probeOwner",
+                ],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    probe_before.ready().await;
+    fixture.emit(json!({"text": "during-probe-setup"})).await;
+    fixture
+        .emit_kind(AgentUpdateKind::TurnEnd, json!({"ok": true}))
+        .await;
+    assert_eq!(
+        probe_before.frame().await["event"]["document"]["data"]["text"],
+        "during-probe-setup"
+    );
+    assert_eq!(
+        probe_before.frame().await["event"]["document"]["kind"],
+        "turn_end"
+    );
+    let setup_owner: String = store
+        .identity_conn()
+        .query(
+            "SELECT owner FROM chat_turn_owners WHERE session_id = ?1 LIMIT 1",
+            libsql::params![SESSION],
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .expect("turn during probe setup must claim owner")
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        setup_owner, "sqlite",
+        "probe during setup must remain non-recording so turns persist to plain SQLite"
+    );
+    drop(probe_before);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 2. Enable daemon supersession: a genuine `observeOnly` tool observer connects and receives
+    //    actual emitted frames while probes and legacy writers are refused BEFORE `ready`, even
+    //    while the genuine tool observer holds the lane.
+    fixture.publisher.set_agent_hook_superseded_by_daemon(true);
+
+    let mut tool = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &["agent.output", "agent.output.observeOnly"],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    tool.ready().await;
+
+    // Probe refused with `agent_hook_owned_by_daemon` before `ready` while tool holds the lane.
+    let mut refused_probe = fixture
+        .connect(
+            Some(capabilities(
+                1,
+                &[
+                    "agent.output",
+                    "agent.output.observeOnly",
+                    "agent.output.probeOwner",
+                ],
+            )),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    let probe_err = refused_probe.frame().await;
+    assert_eq!(probe_err["t"], "error");
+    assert_eq!(probe_err["code"], "agent_hook_owned_by_daemon");
+
+    // Legacy recorder writer refused with `agent_hook_owned_by_daemon` before `ready`.
+    let mut refused_writer = fixture
+        .connect(
+            Some(capabilities(1, &["agent.output"])),
+            "private-token",
+            vec![],
+            16384,
+        )
+        .await;
+    let writer_err = refused_writer.frame().await;
+    assert_eq!(writer_err["t"], "error");
+    assert_eq!(writer_err["code"], "agent_hook_owned_by_daemon");
+
+    // Genuine tool observer stays connected and receives live emitted frames (both plain and
+    // daemon-PACT-owned `plain == false` frames)!
+    fixture
+        .emit(json!({"text": "observed-under-daemon-recording"}))
+        .await;
+    let delivered = tool.frame().await;
+    assert_eq!(
+        delivered["event"]["document"]["data"]["text"],
+        "observed-under-daemon-recording"
+    );
+    fixture
+        .publisher
+        .observe_agent_output(
+            &store,
+            &SessionId(SESSION.into()),
+            AgentUpdateKind::Text,
+            &json!({"text": "observed-pact-owned-piece"}),
+            false,
+        )
+        .await;
+    let pact_delivered = tool.frame().await;
+    assert_eq!(
+        pact_delivered["event"]["document"]["data"]["text"],
+        "observed-pact-owned-piece"
+    );
+}

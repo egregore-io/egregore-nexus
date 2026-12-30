@@ -129,8 +129,15 @@ impl AgentHookFrame {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentHookAttachError {
+    OwnedByDaemon,
+    AlreadyOwned,
+}
+
 struct Owner {
     observer_only: bool,
+    is_probe: bool,
     id: Uuid,
     sender: mpsc::Sender<AgentHookFrame>,
 }
@@ -189,16 +196,26 @@ impl GatewayAgentHook {
         }
     }
 
-    /// Mark legacy Gateway agent-hook intake as superseded by the daemon-owned PACT recorder.
-    /// While active, legacy Gateway hook attachments are refused and any existing legacy owner
-    /// is disconnected so two writers never overlap.
+    /// Mark legacy Gateway agent-hook recording intake as superseded by the daemon-owned PACT
+    /// recorder. While active, legacy Gateway recorder attachments (`observer_only == false`) and
+    /// ownership probes (`is_probe == true`) are refused with `OwnedByDaemon`, and any existing
+    /// legacy recorder or ownership probe is disconnected under the lane lock so two writers never
+    /// overlap, while genuine read-only tool observers (`observer_only && !is_probe`) stay open.
     pub fn set_superseded_by_daemon(&self, active: bool) {
-        self.superseded_by_daemon.store(active, Ordering::Release);
-        if active {
-            if let Ok(mut lane) = self.lane.lock() {
-                lane.owner = None;
+        if let Ok(mut lane) = self.lane.lock() {
+            self.superseded_by_daemon.store(active, Ordering::Release);
+            if active {
+                if lane
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| !o.observer_only || o.is_probe)
+                {
+                    lane.owner = None;
+                }
                 lane.waiting.clear();
             }
+        } else {
+            self.superseded_by_daemon.store(active, Ordering::Release);
         }
     }
 
@@ -226,20 +243,30 @@ impl GatewayAgentHook {
             .unwrap_or(false)
     }
 
-    /// Refuse a second observer or any legacy Gateway observer once daemon recording owns the root.
+    /// Attach a socket to `agent.output`, checking daemon supersession and lane occupancy
+    /// atomically under the lane lock:
+    /// - When daemon owns recording (`superseded_by_daemon == true`), both legacy recorders
+    ///   (`!observer_only`) and ownership probes (`is_probe`) receive `OwnedByDaemon` before
+    ///   `ready`, even if a genuine tool observer currently holds the lane.
+    /// - Genuine read-only tool observers (`observer_only && !is_probe`) remain allowed.
+    /// - When daemon does not own recording, probes attach as non-recording (`observer_only`).
     pub(crate) fn connect(
         &self,
         observer_only: bool,
-    ) -> Option<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>)> {
-        if self.superseded_by_daemon.load(Ordering::Acquire) {
-            return None;
-        }
+        is_probe: bool,
+    ) -> Result<(AgentHookOwner, mpsc::Receiver<AgentHookFrame>), AgentHookAttachError> {
+        let effective_observer_only = observer_only || is_probe;
         let mut lane = self.lane.lock().expect("agent hook owner poisoned");
+        if (!effective_observer_only || is_probe)
+            && self.superseded_by_daemon.load(Ordering::Acquire)
+        {
+            return Err(AgentHookAttachError::OwnedByDaemon);
+        }
         if lane.owner.is_some() {
-            return None;
+            return Err(AgentHookAttachError::AlreadyOwned);
         }
         let (sender, receiver) = mpsc::channel(MAX_OBSERVATIONS + MAX_WAITING_OBSERVATIONS);
-        if !observer_only {
+        if !effective_observer_only {
             for frame in lane.waiting.drain(..) {
                 // The budgets keep the number of frames within the channel's capacity.
                 let _ = sender.try_send(frame);
@@ -249,9 +276,10 @@ impl GatewayAgentHook {
         lane.owner = Some(Owner {
             id,
             sender,
-            observer_only,
+            observer_only: effective_observer_only,
+            is_probe,
         });
-        Some((
+        Ok((
             AgentHookOwner {
                 hook: self.clone(),
                 id,
@@ -268,18 +296,24 @@ impl GatewayAgentHook {
         data: &Value,
         plain: bool,
     ) {
-        if self.superseded_by_daemon.load(Ordering::Acquire) {
-            return;
-        }
         let incoming_turn_id = extract_str(data, &["turnId", "turn_id"]);
         let incoming_helper_id = extract_str(data, &["helperId", "helper_id"]);
         let incoming_agent_id = extract_str(data, &["agentId", "agent_id"]);
 
-        // Capture this owner before any await. A disconnected/replaced owner cannot hand an
-        // in-flight observation to its successor. No owner for long means no identity reads,
-        // and every turn whose pieces were dropped is explicitly marked incomplete/dropped.
-        let (sender, timed_out_drops) = {
+        // Capture supersession state and owner atomically before any await.
+        let (superseded, sender, timed_out_drops) = {
             let mut lane = self.lane.lock().expect("agent hook owner poisoned");
+            let superseded = self.superseded_by_daemon.load(Ordering::Acquire);
+            // When daemon recording supersedes legacy Gateway recording, never buffer for a
+            // legacy recorder; only forward live frames to an attached genuine `observer_only` tool.
+            if superseded
+                && !lane
+                    .owner
+                    .as_ref()
+                    .is_some_and(|o| o.observer_only && !o.is_probe)
+            {
+                return;
+            }
             // Never buffer plain-owned input for a later recorder. A tool observer
             // may still consume it on this exact connection.
             if plain && !lane.owner.as_ref().is_some_and(|o| o.observer_only) {
@@ -288,7 +322,13 @@ impl GatewayAgentHook {
             let target = lane
                 .owner
                 .as_ref()
-                .filter(|o| o.observer_only == plain)
+                .filter(|o| {
+                    if superseded {
+                        o.observer_only && !o.is_probe
+                    } else {
+                        o.observer_only == plain
+                    }
+                })
                 .map(|o| o.sender.clone());
             if target.is_none() && lane.absent_since.elapsed() >= OWNER_ABSENCE {
                 let drained = std::mem::take(&mut lane.waiting);
@@ -310,9 +350,9 @@ impl GatewayAgentHook {
                         ));
                     }
                 }
-                (None, Some(dropped))
+                (superseded, None, Some(dropped))
             } else {
-                (target, None)
+                (superseded, target, None)
             }
         };
         if let Some(dropped_turns) = timed_out_drops {
@@ -337,11 +377,15 @@ impl GatewayAgentHook {
                 Some(sender) => send(&sender, frame),
                 None => {
                     let mut lane = self.lane.lock().expect("agent hook owner poisoned");
-                    match lane.owner.as_ref().filter(|o| !o.observer_only) {
-                        Some(owner) => send(&owner.sender, frame),
-                        None => {
-                            lane.waiting.push_back(frame);
-                            Ok(())
+                    if self.superseded_by_daemon.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        match lane.owner.as_ref().filter(|o| !o.observer_only) {
+                            Some(owner) => send(&owner.sender, frame),
+                            None => {
+                                lane.waiting.push_back(frame);
+                                Ok(())
+                            }
                         }
                     }
                 }
@@ -349,7 +393,7 @@ impl GatewayAgentHook {
             Err(reason) => Err(reason),
         };
         if let Err(reason) = sent {
-            if !plain {
+            if !plain && !superseded {
                 self.notify_turn_dropped(
                     incoming_agent_id,
                     &session_id.0,
@@ -497,7 +541,9 @@ mod tests {
     #[test]
     fn superseded_by_daemon_disconnects_legacy_owner_and_refuses_new_attach() {
         let hook = GatewayAgentHook::default();
-        let (_owner, mut rx) = hook.connect(false).expect("initial legacy attach succeeds");
+        let (_owner, mut rx) = hook
+            .connect(false, false)
+            .expect("initial legacy attach succeeds");
         assert!(hook.has_owner());
 
         hook.set_superseded_by_daemon(true);
@@ -507,9 +553,44 @@ mod tests {
             matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
             "existing legacy receiver must disconnect when daemon takes ownership"
         );
+        assert_eq!(
+            hook.connect(false, false).err(),
+            Some(AgentHookAttachError::OwnedByDaemon),
+            "subsequent legacy Gateway recorder attach must be refused while superseded"
+        );
+        assert_eq!(
+            hook.connect(true, true).err(),
+            Some(AgentHookAttachError::OwnedByDaemon),
+            "ownership probe must be refused with OwnedByDaemon while superseded"
+        );
+        // Genuine read-only tool observers (`observer_only && !is_probe`) remain allowed and do
+        // not count as a recorder while daemon owns PACT recording.
+        let (_obs_owner, mut obs_rx) = hook
+            .connect(true, false)
+            .expect("genuine observer_only attach must remain allowed while superseded");
+        assert!(hook.has_owner());
+        assert!(!hook.has_recorder());
+        // Even while a genuine tool observer holds the lane, probes and recorders MUST receive
+        // `OwnedByDaemon` rather than `AlreadyOwned`.
+        assert_eq!(
+            hook.connect(true, true).err(),
+            Some(AgentHookAttachError::OwnedByDaemon),
+            "probe must receive OwnedByDaemon even while genuine tool observer holds the lane"
+        );
+        assert_eq!(
+            hook.connect(false, false).err(),
+            Some(AgentHookAttachError::OwnedByDaemon),
+            "recorder must receive OwnedByDaemon even while genuine tool observer holds the lane"
+        );
+        assert_eq!(
+            hook.connect(true, false).err(),
+            Some(AgentHookAttachError::AlreadyOwned),
+            "second genuine tool observer receives AlreadyOwned"
+        );
+        hook.set_superseded_by_daemon(true);
         assert!(
-            hook.connect(false).is_none(),
-            "subsequent legacy Gateway attach must be refused while superseded"
+            matches!(obs_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "re-asserting daemon supersession must not disconnect a genuine observer_only socket"
         );
     }
 }

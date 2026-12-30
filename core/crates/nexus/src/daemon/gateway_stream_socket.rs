@@ -410,13 +410,13 @@ impl GatewayStreamPublisher {
     }
 
     pub(crate) fn has_recording_hook(&self) -> bool {
-        if self
+        if let Some(feeder) = self
             .daemon_pact_feeder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+            .as_ref()
         {
-            return true;
+            return feeder.accepts_new_turns();
         }
         self.agent_hook.has_recorder()
     }
@@ -442,6 +442,20 @@ impl GatewayStreamPublisher {
             .daemon_pact_feeder
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(feeder);
+    }
+
+    pub(crate) fn has_daemon_pact_recorder(&self) -> bool {
+        self.daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub fn daemon_pact_feeder(&self) -> Option<crate::daemon::pact_recorder::PactRecorderFeeder> {
+        self.daemon_pact_feeder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn has_agent_hook_owner(&self) -> bool {
@@ -484,7 +498,6 @@ impl GatewayStreamPublisher {
             if !plain {
                 feeder.observe(store, session_id, kind, data).await;
             }
-            return;
         }
         self.agent_hook
             .observe(store, session_id, kind, data, plain)
@@ -991,22 +1004,25 @@ where
                     .any(|event| event == "agent.output")
         });
     let (_agent_hook_owner, mut agent_observations) = if wants_agent_hook {
-        let observer_only = hook_capabilities
+        let is_probe = hook_capabilities
             .as_ref()
-            .is_some_and(|hooks| hooks.events.iter().any(|e| e == "agent.output.observeOnly"));
-        match publisher.agent_hook.connect(observer_only) {
-            Some((owner, observations)) => (Some(owner), Some(observations)),
-            None => {
-                let (code, message) = if publisher.agent_hook.is_superseded_by_daemon() {
-                    (
+            .is_some_and(|hooks| hooks.events.iter().any(|e| e == "agent.output.probeOwner"));
+        let observer_only = is_probe
+            || hook_capabilities
+                .as_ref()
+                .is_some_and(|hooks| hooks.events.iter().any(|e| e == "agent.output.observeOnly"));
+        match publisher.agent_hook.connect(observer_only, is_probe) {
+            Ok((owner, observations)) => (Some(owner), Some(observations)),
+            Err(err) => {
+                let (code, message) = match err {
+                    crate::daemon::gateway_agent_hook::AgentHookAttachError::OwnedByDaemon => (
                         "agent_hook_owned_by_daemon",
                         "agent hook recording is owned by nexus daemon",
-                    )
-                } else {
-                    (
+                    ),
+                    crate::daemon::gateway_agent_hook::AgentHookAttachError::AlreadyOwned => (
                         "agent_hook_owned",
                         "an agent hook observer is already connected",
-                    )
+                    ),
                 };
                 write_gateway_stream_frame(
                     &mut writer,

@@ -30,6 +30,12 @@ describe("bundled recording-worker auto-discovery and disabled diagnostics", () 
     await writeFile(workerPython, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
     expect(await recorderOwnsAgentHook(nexusHome, { NEXUS_RECORDING_BUNDLE_ROOT: bundleRoot })).toBe(true);
+    expect(
+      await recorderOwnsAgentHook(nexusHome, {
+        NEXUS_RECORDING_BUNDLE_ROOT: bundleRoot,
+        NEXUS_DAEMON_PACT_RECORDER: "1",
+      }),
+    ).toBe(false);
     await expect(lstat(join(nexusHome, "recordings"))).rejects.toMatchObject({ code: "ENOENT" });
     const cfg = await recordingConfig({
       NEXUS_HOME: nexusHome,
