@@ -30,6 +30,8 @@ function genericRefusal(reason, status = 403) {
   };
 }
 
+const PROXY_ONLY_EVENT_KINDS = new Set(['usage', 'limit']);
+
 export class Nexus {
   #listeners = [];
   #formats;
@@ -43,7 +45,9 @@ export class Nexus {
   #proxyHooks = [];
   #path = 'seen';
   #onPathChange = undefined;
+  #onLog = undefined;
   #eventSource = 'seen';
+  #reportedMissingEventNotices = new Set();
 
   constructor(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
@@ -54,6 +58,7 @@ export class Nexus {
     if (opts.proxyStatus !== undefined) this.#proxyStatusSource = opts.proxyStatus;
     if (typeof opts.checkProxy === 'function') this.#checkProxy = opts.checkProxy;
     if (typeof opts.onPathChange === 'function') this.#onPathChange = opts.onPathChange;
+    if (typeof opts.onLog === 'function') this.#onLog = opts.onLog;
     if (opts.labels && typeof opts.labels === 'object') {
       for (const [k, v] of Object.entries(opts.labels)) {
         if (typeof k === 'string' && k && typeof v === 'string') this.#labels[k] = v;
@@ -98,6 +103,9 @@ export class Nexus {
     this.#path = nextPath;
     this.#eventSource = nextPath;
     this.#lastProxyUnavailable = Boolean(err);
+    if (nextPath === 'seen') {
+      this.#reportedMissingEventNotices.clear();
+    }
     if (emitTransition && changed && this.#onPathChange) {
       try {
         this.#onPathChange({ path: nextPath, reason: err?.reason ?? null });
@@ -195,11 +203,53 @@ export class Nexus {
     return event;
   }
 
+  #logEvent(entry) {
+    if (!this.#onLog) return;
+    try {
+      this.#onLog(entry);
+    } catch {
+      // Logging must never block or fail registration or delivery.
+    }
+  }
+
+  #noticeUnavailableEventWithoutProxy(name, scope = '') {
+    if (this.#path !== 'reported' || !PROXY_ONLY_EVENT_KINDS.has(name)) return;
+    const key = `${scope}:${name}`;
+    if (this.#reportedMissingEventNotices.has(key)) return;
+    this.#reportedMissingEventNotices.add(key);
+    const subject = scope ? `program '${scope}'` : 'this agent';
+    const message = `Event '${name}' is not available for ${subject} without the proxy; listener stays registered and will receive events once the proxy is active.`;
+    this.#logEvent({
+      event: 'sdk.listener.unavailable_without_proxy',
+      listenerEvent: name,
+      program: scope || null,
+      path: 'reported',
+      reason: message,
+    });
+    this.#availabilitySeq += 1;
+    const ev = makeEvent(
+      {
+        kind: 'error',
+        reason: message,
+        errorKind: 'event_unavailable_without_proxy',
+        unavailableEvent: name,
+      },
+      {
+        number: this.#availabilitySeq,
+        caller: normalizeCaller(scope ? { program: scope } : undefined, this.#labels),
+        source: 'reported',
+        original: { event: name, program: scope || null, path: 'reported' },
+      },
+    );
+    this.#tell('error', ev);
+  }
+
   /** Register a listener for any one-shape event or tool-role event. Never throws ProxyNotAvailable. */
   on(name, run) {
     if (typeof name === 'string' && typeof run === 'function') {
       this.#syncPathFromStatus(false);
       this.#listeners.push({ name, run });
+      this.#noticeUnavailableEventWithoutProxy(name);
     }
     return this;
   }
@@ -212,6 +262,7 @@ export class Nexus {
         if (typeof name === 'string' && typeof run === 'function') {
           this.#syncPathFromStatus(false);
           this.#listeners.push({ name, program: target, run });
+          this.#noticeUnavailableEventWithoutProxy(name, target);
         }
         return scope;
       },

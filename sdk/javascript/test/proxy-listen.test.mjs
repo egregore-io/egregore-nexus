@@ -266,3 +266,65 @@ test('proxy outage delivers ProxyNotAvailable as an error event, names agents wi
 
   assert.deepEqual(texts, ['Back online']);
 });
+
+test('on("usage") and on("limit") without the proxy stay registered, emit one notice and log line, and hear when proxy returns', async () => {
+  const notices = [];
+  const logs = [];
+  const usages = [];
+  const limits = [];
+
+  const nexus = new Nexus({
+    proxyStatus: { installed: true, enabled: false, running: false },
+    onLog: (entry) => logs.push(entry),
+  });
+  nexus.on('error', (e) => notices.push(e));
+  nexus.on('usage', (u) => usages.push(u));
+  nexus.on('usage', (u) => usages.push(u)); // duplicate registration must emit only one notice
+  nexus.on('limit', (l) => limits.push(l));
+
+  assert.equal(nexus.path, 'reported');
+  assert.equal(notices.length, 2, 'one notice for usage and one for limit');
+  assert.match(notices[0].reason, /usage.*not available.*without the proxy/i);
+  assert.match(notices[1].reason, /limit.*not available.*without the proxy/i);
+  assert.equal(logs.length, 2);
+  assert.equal(logs[0].event, 'sdk.listener.unavailable_without_proxy');
+  assert.equal(logs[0].listenerEvent, 'usage');
+  assert.equal(logs[1].listenerEvent, 'limit');
+
+  // Once the proxy is active, the same listeners hear immediately without re-registering.
+  nexus.setProxyStatus({ installed: true, enabled: true, running: true, capabilities: { rawStream: true } });
+  assert.equal(nexus.path, 'seen');
+
+  const consumer = createRawStreamConsumer(nexus);
+  await consumer.feedRecord({
+    kind: 'start',
+    number: 1,
+    exchangeId: 'u_1',
+    path: '/v1/messages',
+    caller: { agent: 'a1', session: 's1', program: 'claude' },
+  });
+  await consumer.feedRecord({
+    kind: 'response_head',
+    number: 2,
+    exchangeId: 'u_1',
+    status: 200,
+    headers: [['anthropic-ratelimit-unified-5h-utilization', '0.25']],
+  });
+  await consumer.feedRecord({
+    kind: 'response_piece',
+    number: 3,
+    exchangeId: 'u_1',
+    data: Buffer.from(
+      'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n'
+      + 'data: {"type":"message_delta","usage":{"output_tokens":5}}\n\n',
+    ).toString('base64'),
+  });
+  await consumer.feedRecord({ kind: 'end', number: 4, exchangeId: 'u_1', ok: true, status: 200 });
+
+  assert.equal(usages.length, 2);
+  assert.equal(usages[0].source, 'seen');
+  assert.equal(usages[0].input + usages[0].output, 15);
+  assert.equal(limits.length, 1);
+  assert.equal(limits[0].source, 'seen');
+  assert.equal(limits[0].windows[0]?.usedPercent, 25);
+});

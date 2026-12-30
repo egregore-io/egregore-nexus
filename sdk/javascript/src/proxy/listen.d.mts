@@ -111,6 +111,7 @@ export interface NexusOptions {
   proxyStatus?: ProxyAvailabilityStatus | (() => ProxyAvailabilityStatus | null | undefined);
   checkProxy?: () => Promise<ProxyAvailabilityStatus | null | undefined>;
   onPathChange?: (change: { path: EventSource; reason: ProxyUnavailableReason | null }) => void;
+  onLog?: (entry: Record<string, unknown>) => void;
 }
 
 export interface NexusProxyHooks {
