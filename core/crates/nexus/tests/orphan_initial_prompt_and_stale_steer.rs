@@ -471,3 +471,168 @@ async fn undeliverable_prompts_steers_and_orphans_move_to_existing_dlq_with_retr
         after_entry.discrepancies
     );
 }
+
+use nexus_store::repos::{
+    DaemonState, PromptCommandOutcome, StartupReviveCandidate,
+    StartupReviveCandidateState as Recovery, StartupReviveState,
+};
+
+async fn recovery(state: &AppState, phase: Recovery) {
+    let daemon = DaemonState::new(&state.store);
+    daemon.set_boot_epoch("boot_test", now()).await.unwrap();
+    daemon
+        .update_startup_revive_state("recover", now(), |plan| {
+            *plan = Some(StartupReviveState {
+                boot_epoch: "boot_test".into(),
+                candidates: vec![StartupReviveCandidate {
+                    runtime_id: "s_runner".into(),
+                    session_id: "s_runner".into(),
+                    agent_id: "a_runner".into(),
+                    harness: "agy".into(),
+                    transport: "acp".into(),
+                    state: phase,
+                    attempts: 0,
+                    notice_status: Default::default(),
+                    reason_code: None,
+                    supervision: None,
+                }],
+            });
+        })
+        .await
+        .unwrap();
+}
+
+async fn reopen(dir: &tempfile::TempDir) -> AppState {
+    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    store.migrate().await.unwrap();
+    AppState::wire(Arc::new(store), &Config::default())
+}
+
+async fn accept_once(dir: &tempfile::TempDir, state: AppState) {
+    let repo = CommandIntents::new(&state.store);
+    let claim = repo
+        .claim_next_ready_harness_prompt(now(), 30000, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.command_id, "cmd_recover");
+    assert!(repo
+        .mark_prompt_started_for_claim(&claim, now())
+        .await
+        .unwrap());
+    assert!(repo
+        .settle_prompt_claim(
+            &claim,
+            PromptCommandOutcome::AcceptedByTransport("{}"),
+            now()
+        )
+        .await
+        .unwrap());
+    drop(state);
+    let restarted = reopen(dir).await;
+    assert!(CommandIntents::new(&restarted.store)
+        .claim_next_ready_harness_prompt(now() + 60000, 30000, &[])
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn startup_recovery_preserves_prompt_until_runtime_returns_once() {
+    let (dir, state) = test_state().await;
+    seed_runtime_and_session(&state, "a_runner", "s_runner", "runner", false, "offline").await;
+    recovery(&state, Recovery::Pending).await;
+    insert_turn_intent(
+        &state,
+        "cmd_recover",
+        command_kinds::harness::PROMPT,
+        "a_runner",
+        "s_runner",
+        "hello",
+        now(),
+    )
+    .await;
+    drop(state);
+    let state = reopen(&dir).await;
+    let repo = CommandIntents::new(&state.store);
+    for phase in [Recovery::Pending, Recovery::InProgress] {
+        recovery(&state, phase).await;
+        assert!(repo
+            .dead_letter_undeliverable_prompt_steers(now(), PROMPT_STEER_DLQ_TTL_MS)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(repo
+            .claim_next_ready_harness_prompt(now(), 30000, &[])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo.claim_next(now(), 30000).await.unwrap().is_none());
+        assert!(repo
+            .dead_letter_undeliverable_prompt_steers(
+                now() + PROMPT_STEER_DLQ_TTL_MS + 1,
+                PROMPT_STEER_DLQ_TTL_MS
+            )
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    AgentRuntimes::new(&state.store)
+        .set_active("s_runner", true)
+        .await
+        .unwrap();
+    recovery(&state, Recovery::Respawned).await;
+    accept_once(&dir, state).await;
+}
+
+#[tokio::test]
+async fn failed_recovery_keeps_retry_visible_until_a_live_target_exists() {
+    let (dir, state) = test_state().await;
+    seed_runtime_and_session(&state, "a_runner", "s_runner", "runner", false, "offline").await;
+    recovery(&state, Recovery::Failed).await;
+    insert_turn_intent(
+        &state,
+        "cmd_recover",
+        command_kinds::harness::PROMPT,
+        "a_runner",
+        "s_runner",
+        "hello",
+        now(),
+    )
+    .await;
+    let moved = CommandIntents::new(&state.store)
+        .dead_letter_undeliverable_prompt_steers(now(), PROMPT_STEER_DLQ_TTL_MS)
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0]
+        .error_json
+        .as_deref()
+        .unwrap()
+        .contains("runtime_stopped"));
+    let selector = || DeadLetterSelector::InFlightId("dlq_cmd_recover".into());
+    assert!(Inbox::new(&state.store)
+        .requeue_dead_letters(selector())
+        .await
+        .is_err());
+    drop(state);
+    let state = reopen(&dir).await;
+    AgentRuntimes::new(&state.store)
+        .set_active("s_runner", true)
+        .await
+        .unwrap();
+    recovery(&state, Recovery::Respawned).await;
+    let inbox = Inbox::new(&state.store);
+    assert_eq!(
+        inbox.requeue_dead_letters(selector()).await.unwrap().count,
+        1
+    );
+    assert_eq!(
+        inbox.requeue_dead_letters(selector()).await.unwrap().count,
+        0
+    );
+    drop(state);
+    accept_once(&dir, reopen(&dir).await).await;
+}
