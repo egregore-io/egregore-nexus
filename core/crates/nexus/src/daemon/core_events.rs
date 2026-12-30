@@ -346,6 +346,13 @@ pub struct RecordedTurnSnapshot {
 
 impl RecordedTurnSnapshot {
     fn to_json(&self) -> Value {
+        let client_message_ids: Vec<&str> = self
+            .client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
         json!({
             "agentId": self.agent_id,
             "sessionId": self.session_id,
@@ -354,6 +361,7 @@ impl RecordedTurnSnapshot {
             "step": self.step,
             "stepId": self.step_id,
             "clientMessageId": self.client_message_id,
+            "clientMessageIds": client_message_ids,
             "complete": self.complete,
             "expectedPieces": self.expected_pieces,
             "recordedPieces": self.recorded_pieces,
@@ -1839,12 +1847,19 @@ impl CoreEventHub {
         if self.subscriber_count.load(Ordering::Acquire) == 0 {
             return;
         }
+        let client_message_ids: Vec<&str> = client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .into_iter()
+            .collect();
         let payload = json!({
             "pieceKind": "turn_recorded",
             "program": Value::Null,
             "turnId": normalized_turn_id,
             "stepId": step_id,
             "clientMessageId": client_message_id,
+            "clientMessageIds": client_message_ids,
             "complete": effective_complete,
             "expectedPieces": expected_pieces,
             "recordedPieces": recorded_pieces,
@@ -1859,6 +1874,8 @@ impl CoreEventHub {
                 "missingPieces": missing_pieces,
                 "dropped": effective_dropped,
                 "reason": effective_reason,
+                "clientMessageIds": client_message_ids,
+                "recordedAtMs": occurred_at,
             },
         });
         let approx_bytes = payload.to_string().len() + 128;

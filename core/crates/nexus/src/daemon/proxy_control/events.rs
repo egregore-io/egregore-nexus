@@ -1664,6 +1664,11 @@ pub async fn ingest_proxy_event(
             .or(proxy_error_requeued_client_message_id.as_deref())
         {
             map.insert("clientMessageId".into(), json!(cid));
+            map.insert("clientMessageIds".into(), json!([cid]));
+        }
+        if kind == "pact_recorded" {
+            map.insert("stage".into(), json!("recorded"));
+            map.insert("recordedAtMs".into(), json!(ts));
         }
         if let Some(provider) = event.provider.as_deref().filter(|s| !s.is_empty()) {
             map.insert("provider".into(), json!(provider));

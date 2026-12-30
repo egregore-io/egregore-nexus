@@ -98,6 +98,19 @@ pub struct DeliveryConfirmationInput<'a> {
     pub transcript_seen: Option<NativeDeliveryPosition>,
 }
 
+/// Per-message delivery lifecycle metadata attached to `delivery_status` updates
+/// (exchange-scoped stages and strictly separate display timestamps).
+#[derive(Clone, Debug)]
+pub(crate) struct DeliveryLifecycleMeta<'a> {
+    pub stage: &'a str,
+    pub exchange_id: Option<&'a str>,
+    pub client_message_ids: &'a [String],
+    pub sent_at_ms: Option<i64>,
+    pub seen_by_proxy_at_ms: Option<i64>,
+    pub step_number: Option<u64>,
+    pub step_id: Option<&'a str>,
+}
+
 /// Canonical confirmation decision produced by [`decide_delivery_confirmation`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveryConfirmation {
@@ -654,6 +667,7 @@ pub struct DeliveryConfirmationTracker {
     pact_recorded_keys: Mutex<HashSet<String>>,
     accepting: Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>,
     dispatches: Mutex<std::collections::VecDeque<correlation::Dispatch>>,
+    branch_history: Mutex<HashMap<String, correlation::SessionBranchHistory>>,
     proxy_positions: Mutex<HashMap<String, SessionProxySequenceState>>,
     transcript_line_counts: Mutex<HashMap<PathBuf, TranscriptLineCountCacheEntry>>,
 }
@@ -945,8 +959,123 @@ impl DeliveryConfirmationTracker {
     ) -> Option<DeliveryConfirmation> {
         let provider = harness_order_provider(input.harness);
         let decision = provider.resolve_order_key(input)?;
-        self.emit_confirmed_with_trace(ws, input, decision, trace)
+        self.emit_confirmed_with_trace(ws, input, decision, trace, None)
             .await
+    }
+
+    pub(crate) async fn confirm_with_lifecycle(
+        &self,
+        ws: &WsSink,
+        input: &DeliveryConfirmationInput<'_>,
+        trace: Option<&str>,
+        lifecycle: DeliveryLifecycleMeta<'_>,
+    ) -> Option<DeliveryConfirmation> {
+        let provider = harness_order_provider(input.harness);
+        let decision = provider.resolve_order_key(input)?;
+        self.emit_confirmed_with_trace(ws, input, decision, trace, Some(lifecycle))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_exchange_answered(
+        &self,
+        ws: &WsSink,
+        session_id: &str,
+        agent_id: Option<&str>,
+        exchange_id: &str,
+        client_message_ids: &[String],
+        answer_begun_at_ms: Option<i64>,
+        answer_ended_at_ms: Option<i64>,
+        stop_reason: Option<&str>,
+        step_number: Option<u64>,
+        step_id: Option<&str>,
+    ) {
+        if client_message_ids.is_empty() {
+            return;
+        }
+        let ts = answer_ended_at_ms
+            .or(answer_begun_at_ms)
+            .unwrap_or_else(nexus_common::now);
+        let mut data = json!({
+            "kind": "delivery_stage",
+            "stage": "answered",
+            "tier": "proxy",
+            "state": "answered",
+            "sessionId": session_id,
+            "exchangeId": exchange_id,
+            "clientMessageIds": client_message_ids,
+            "ts": ts,
+        });
+        if let Some(map) = data.as_object_mut() {
+            if let Some(aid) = agent_id.filter(|s| !s.is_empty()) {
+                map.insert("agentId".into(), json!(aid));
+            }
+            if client_message_ids.len() == 1 {
+                map.insert("clientMessageId".into(), json!(client_message_ids[0]));
+            }
+            if let Some(v) = answer_begun_at_ms {
+                map.insert("answerBegunAtMs".into(), json!(v));
+            }
+            if let Some(v) = answer_ended_at_ms {
+                map.insert("answerEndedAtMs".into(), json!(v));
+            }
+            if let Some(r) = stop_reason.filter(|s| !s.is_empty()) {
+                map.insert("stopReason".into(), json!(r));
+            }
+            if let Some(n) = step_number {
+                map.insert("stepNumber".into(), json!(n));
+            }
+            if let Some(sid) = step_id.filter(|s| !s.is_empty()) {
+                map.insert("stepId".into(), json!(sid));
+            }
+        }
+        ws.emit(WsEvent::AgentUpdate {
+            session_id: SessionId(session_id.to_string()),
+            kind: AgentUpdateKind::DeliveryStatus,
+            data,
+        })
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn emit_exchange_failed(
+        &self,
+        ws: &WsSink,
+        session_id: &str,
+        agent_id: Option<&str>,
+        exchange_id: &str,
+        client_message_ids: &[String],
+        reason: &str,
+        ts_ms: i64,
+    ) {
+        if client_message_ids.is_empty() {
+            return;
+        }
+        let mut data = json!({
+            "kind": "delivery_stage",
+            "stage": "failed",
+            "tier": "proxy",
+            "state": "failed",
+            "sessionId": session_id,
+            "exchangeId": exchange_id,
+            "clientMessageIds": client_message_ids,
+            "reason": reason,
+            "ts": ts_ms,
+        });
+        if let Some(map) = data.as_object_mut() {
+            if let Some(aid) = agent_id.filter(|s| !s.is_empty()) {
+                map.insert("agentId".into(), json!(aid));
+            }
+            if client_message_ids.len() == 1 {
+                map.insert("clientMessageId".into(), json!(client_message_ids[0]));
+            }
+        }
+        ws.emit(WsEvent::AgentUpdate {
+            session_id: SessionId(session_id.to_string()),
+            kind: AgentUpdateKind::DeliveryStatus,
+            data,
+        })
+        .await;
     }
 
     async fn emit_confirmed_with_trace(
@@ -955,6 +1084,7 @@ impl DeliveryConfirmationTracker {
         input: &DeliveryConfirmationInput<'_>,
         decision: DeliveryConfirmation,
         trace: Option<&str>,
+        lifecycle: Option<DeliveryLifecycleMeta<'_>>,
     ) -> Option<DeliveryConfirmation> {
         if !self.mark_confirmed_once(
             input.session_id,
@@ -964,6 +1094,7 @@ impl DeliveryConfirmationTracker {
             return Some(decision);
         }
         let mut trace_id = trace.filter(|id| !id.is_empty()).map(str::to_owned);
+        let mut dispatched_sent_at_ms = None;
         if let Some(id) = input.client_message_id {
             let dispatched = {
                 let mut queue = self.dispatches.lock().unwrap_or_else(|e| e.into_inner());
@@ -974,12 +1105,47 @@ impl DeliveryConfirmationTracker {
             };
             if let Some(dispatched) = dispatched {
                 trace_id.get_or_insert_with(|| dispatched.command.clone());
+                dispatched_sent_at_ms = Some(dispatched.sent_at_ms());
                 dispatched.settle().await;
             }
         }
         let trace_id = trace_id.unwrap_or_else(nexus_common::new_trace_id);
         let mut data = build_delivery_status_payload(input, &decision);
         data["traceId"] = json!(trace_id);
+        if let Some(map) = data.as_object_mut() {
+            if let Some(cid) = input.client_message_id.filter(|s| !s.is_empty()) {
+                map.insert("clientMessageIds".into(), json!([cid]));
+            }
+            if let Some(sent_at) = dispatched_sent_at_ms {
+                map.insert("sentAtMs".into(), json!(sent_at));
+            }
+            if let Some(meta) = lifecycle {
+                map.insert("stage".into(), json!(meta.stage));
+                if let Some(ex_id) = meta.exchange_id.filter(|s| !s.is_empty()) {
+                    map.insert("exchangeId".into(), json!(ex_id));
+                }
+                if !meta.client_message_ids.is_empty() {
+                    map.insert("clientMessageIds".into(), json!(meta.client_message_ids));
+                }
+                if let Some(sent_at) = meta.sent_at_ms {
+                    map.insert("sentAtMs".into(), json!(sent_at));
+                }
+                if let Some(seen_at) = meta.seen_by_proxy_at_ms {
+                    map.insert("seenByProxyAtMs".into(), json!(seen_at));
+                }
+                if let Some(step_num) = meta.step_number {
+                    map.insert("stepNumber".into(), json!(step_num));
+                }
+                if let Some(step_id) = meta.step_id.filter(|s| !s.is_empty()) {
+                    map.insert("stepId".into(), json!(step_id));
+                }
+            } else if decision.confirmed_by == DeliveryConfirmationSource::Proxy {
+                map.insert("stage".into(), json!("in_request"));
+                if let Some(ts_ms) = decision.native_position.ts_ms {
+                    map.insert("seenByProxyAtMs".into(), json!(ts_ms));
+                }
+            }
+        }
         let confirm_duration_ms = decision
             .native_position
             .ts_ms
@@ -1165,7 +1331,7 @@ impl DeliveryConfirmationTracker {
                         harness_order_provider(&harness).resolve_order_key(&input)
                     {
                         let _ = tracker
-                            .emit_confirmed_with_trace(&ws, &input, decision, None)
+                            .emit_confirmed_with_trace(&ws, &input, decision, None, None)
                             .await;
                         return;
                     }
@@ -1208,7 +1374,7 @@ impl DeliveryConfirmationTracker {
                                 "headless proxy-routed session missed proxy confirmation; confirming via transcript fallback"
                             );
                             let _ = tracker
-                                .emit_confirmed_with_trace(&ws, &input, decision, None)
+                                .emit_confirmed_with_trace(&ws, &input, decision, None, None)
                                 .await;
                             return;
                         }
