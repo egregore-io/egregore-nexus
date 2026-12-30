@@ -170,6 +170,52 @@ function isValidProviderFilter(value: unknown): value is string {
   return text(value) && !value.includes('/') && !value.includes('*') && !value.includes('__');
 }
 
+function isValidTargetSegment(value: string): boolean {
+  return (
+    value.length > 0 &&
+    value.length <= 256 &&
+    !/[\x00-\x1f\x7f\s]/.test(value) &&
+    !value.includes('*') &&
+    !value.includes('/') &&
+    !value.includes('__')
+  );
+}
+
+/** Parse and canonicalize `*`, `<provider>`, `<provider>/<tool>`, or `<provider>__<tool>`
+ * matching Nexus `GrantTarget::parse`. */
+export function canonicalToolRightTarget(raw: string): string {
+  if (!text(raw)) throw new TypeError('Missing tool right target');
+  const trimmed = raw.trim();
+  if (trimmed === '*') return '*';
+  if (trimmed.includes('/')) {
+    const parts = trimmed.split('/');
+    if (parts.length !== 2 || !isValidTargetSegment(parts[0]) || !isValidTargetSegment(parts[1])) {
+      throw new TypeError(`Invalid tool right target '${trimmed}'`);
+    }
+    return `${parts[0]}/${parts[1]}`;
+  }
+  if (trimmed.includes('__')) {
+    const parts = trimmed.split('__');
+    if (parts.length !== 2 || !isValidTargetSegment(parts[0]) || !isValidTargetSegment(parts[1])) {
+      throw new TypeError(`Invalid tool right target '${trimmed}'`);
+    }
+    return `${parts[0]}/${parts[1]}`;
+  }
+  if (!isValidTargetSegment(trimmed)) {
+    throw new TypeError(`Invalid tool right target '${trimmed}'`);
+  }
+  return trimmed;
+}
+
+function tryCanonicalToolRightTarget(value: unknown): string | null {
+  if (!text(value)) return null;
+  try {
+    return canonicalToolRightTarget(value);
+  } catch {
+    return null;
+  }
+}
+
 function decodeEffect(value: unknown): ToolRightEffect {
   if (typeof value !== 'string' || !EFFECTS.has(value as ToolRightEffect)) {
     throw new TypeError('Invalid tool right effect');
@@ -577,7 +623,7 @@ export class ToolRight extends NexusObject {
     target: string,
     options?: { note?: string; expectedRevision?: number; callId?: string },
   ): Promise<Answer<ToolRightMutationResult>> {
-    if (!text(target)) throw new TypeError('Missing tool right target');
+    const expectedTarget = canonicalToolRightTarget(target);
     const params: Record<string, unknown> = { agent: this.id, target: target.trim() };
     const note = assertOptionalNote(options?.note);
     if (note !== undefined) params.note = note;
@@ -598,13 +644,16 @@ export class ToolRight extends NexusObject {
         if (entry.effect !== expectedEffect) {
           throw new TypeError(`Unexpected effect in ${method} reply`);
         }
+        if (entry.target !== expectedTarget) {
+          throw new TypeError(`Target mismatch in ${method} reply`);
+        }
         return Object.freeze({
           revision: value.revision,
           entry,
           changed: value.changed,
         });
       },
-      { callId: options?.callId },
+      { command: true, callId: options?.callId },
     );
   }
 
@@ -627,7 +676,7 @@ export class ToolRight extends NexusObject {
   ): Promise<Answer<ToolRightResetResult>> {
     const params: Record<string, unknown> = { agent: this.id };
     if (options?.target !== undefined) {
-      if (!text(options.target)) throw new TypeError('Invalid reset target');
+      canonicalToolRightTarget(options.target);
       params.target = options.target.trim();
     }
     const rev = assertOptionalRevision(options?.expectedRevision);
@@ -652,7 +701,7 @@ export class ToolRight extends NexusObject {
           removedCount: value.removedCount,
         });
       },
-      { callId: options?.callId },
+      { command: true, callId: options?.callId },
     );
   }
 
@@ -662,7 +711,8 @@ export class ToolRight extends NexusObject {
     enabled: boolean,
     options?: { note?: string; expectedRevision?: number; callId?: string },
   ): Promise<Answer<ToolRightSetGlobalResult>> {
-    if (!text(target) || target.trim() === '*') {
+    const expectedTarget = canonicalToolRightTarget(target);
+    if (expectedTarget === '*') {
       throw new TypeError('Global tool right target must be a provider or provider/tool');
     }
     if (typeof enabled !== 'boolean') {
@@ -682,6 +732,7 @@ export class ToolRight extends NexusObject {
           !record(value) ||
           !nonNegInt(value.revision) ||
           !text(value.target) ||
+          value.target.trim() !== expectedTarget ||
           typeof value.enabled !== 'boolean' ||
           value.enabled !== enabled ||
           typeof value.changed !== 'boolean' ||
@@ -691,13 +742,13 @@ export class ToolRight extends NexusObject {
         }
         return Object.freeze({
           revision: value.revision,
-          target: value.target.trim(),
+          target: expectedTarget,
           enabled: value.enabled,
           changed: value.changed,
           notifiedSessions: value.notifiedSessions,
         });
       },
-      { callId: options?.callId },
+      { command: true, callId: options?.callId },
     );
   }
 }
@@ -708,70 +759,75 @@ function hasOnlyKeys(obj: Data, allowed: readonly string[]): boolean {
 }
 
 export function permitsToolRight(call: unknown, scope?: ToolRightPermitScope): boolean {
-  if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
-  const params = call.params;
-  if (!record(params)) return false;
+  if (!record(call)) return false;
 
-  if (call.method === ToolRight.globalMethod) {
-    return exact(params);
-  }
-  if (call.method === ToolRight.listMethod) {
-    if (!hasOnlyKeys(params, ['agent', 'provider'])) return false;
-    return (
-      (params.agent === undefined || text(params.agent)) &&
-      (params.provider === undefined || isValidProviderFilter(params.provider))
-    );
-  }
-  if (call.method === ToolRight.effectiveMethod) {
-    return exact(params, 'agent') && text(params.agent);
-  }
-  if (call.method === ToolRight.auditMethod) {
-    if (exact(params)) return true;
-    return (
-      exact(params, 'limit') &&
-      nonNegInt(params.limit) &&
-      params.limit >= 1 &&
-      params.limit <= MAX_AUDIT_LIMIT
-    );
+  if (call.mode === 'query') {
+    if (!exact(call, 'mode', 'method', 'params') || !record(call.params)) return false;
+    const params = call.params;
+    if (call.method === ToolRight.globalMethod) {
+      return exact(params);
+    }
+    if (call.method === ToolRight.listMethod) {
+      if (!hasOnlyKeys(params, ['agent', 'provider'])) return false;
+      return (
+        (params.agent === undefined || text(params.agent)) &&
+        (params.provider === undefined || isValidProviderFilter(params.provider))
+      );
+    }
+    if (call.method === ToolRight.effectiveMethod) {
+      return exact(params, 'agent') && text(params.agent);
+    }
+    if (call.method === ToolRight.auditMethod) {
+      if (exact(params)) return true;
+      return (
+        exact(params, 'limit') &&
+        nonNegInt(params.limit) &&
+        params.limit >= 1 &&
+        params.limit <= MAX_AUDIT_LIMIT
+      );
+    }
+    return false;
   }
 
   if (
-    call.method !== 'live.command' ||
-    !exact(params, 'callId', 'method', 'params') ||
-    !text(params.callId) ||
+    call.mode !== 'command' ||
+    !exact(call, 'mode', 'kind', 'commandId', 'idempotencyKey', 'params') ||
+    !text(call.commandId) ||
+    call.idempotencyKey !== call.commandId ||
+    !record(call.params) ||
     !scope
   ) {
     return false;
   }
-  const innerMethod = params.method;
-  const p = params.params;
-  if (!record(p)) return false;
+  const kind = call.kind;
+  const p = call.params;
 
-  if (innerMethod === ToolRight.grantMethod || innerMethod === ToolRight.revokeMethod) {
+  if (kind === ToolRight.grantMethod || kind === ToolRight.revokeMethod) {
     if (!hasOnlyKeys(p, ['agent', 'target', 'note', 'expectedRevision'])) return false;
-    if (!text(p.agent) || !text(p.target)) return false;
+    if (!text(p.agent) || tryCanonicalToolRightTarget(p.target) === null) return false;
     if (p.note !== undefined && !text(p.note)) return false;
     if (p.expectedRevision !== undefined && !nonNegInt(p.expectedRevision)) return false;
     const agent = scope.lookup('Agent', p.agent);
     return agent?.agentId === p.agent;
   }
 
-  if (innerMethod === ToolRight.resetMethod) {
+  if (kind === ToolRight.resetMethod) {
     if (!hasOnlyKeys(p, ['agent', 'target', 'expectedRevision'])) return false;
     if (!text(p.agent)) return false;
-    if (p.target !== undefined && !text(p.target)) return false;
+    if (p.target !== undefined && tryCanonicalToolRightTarget(p.target) === null) return false;
     if (p.expectedRevision !== undefined && !nonNegInt(p.expectedRevision)) return false;
     const agent = scope.lookup('Agent', p.agent);
     return agent?.agentId === p.agent;
   }
 
-  if (innerMethod === ToolRight.setGlobalMethod) {
+  if (kind === ToolRight.setGlobalMethod) {
     if (!hasOnlyKeys(p, ['target', 'enabled', 'note', 'expectedRevision'])) return false;
-    if (!text(p.target) || p.target.trim() === '*' || typeof p.enabled !== 'boolean') return false;
+    const canonical = tryCanonicalToolRightTarget(p.target);
+    if (canonical === null || canonical === '*' || typeof p.enabled !== 'boolean') return false;
     if (p.note !== undefined && !text(p.note)) return false;
     if (p.expectedRevision !== undefined && !nonNegInt(p.expectedRevision)) return false;
-    const targetRow = scope.lookup('ToolRightGlobal', p.target);
-    return targetRow?.target === p.target;
+    const targetRow = scope.lookup('ToolRightGlobal', canonical);
+    return targetRow?.target === canonical;
   }
 
   return false;

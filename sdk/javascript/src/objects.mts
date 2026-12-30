@@ -15,6 +15,7 @@ import { Program, permitsProgram } from './harness.mjs';
 import { ToolRight, permitsToolRight } from './tool-right.mjs';
 export {
   ToolRight,
+  canonicalToolRightTarget,
   permitsToolRight,
   type ToolRightAuditEntry,
   type ToolRightAuditResult,
