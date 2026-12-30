@@ -56,6 +56,7 @@ impl AppState {
         caller: &Caller,
     ) -> Result<(), ContractError> {
         if require_local_human_operator(caller).is_ok()
+            || crate::daemon::system_identities::is_delegated_full_operator_caller(caller)
             || self.caller_is_admin_agent(caller).await?
         {
             return Ok(());

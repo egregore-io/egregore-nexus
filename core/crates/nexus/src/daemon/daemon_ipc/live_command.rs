@@ -61,7 +61,7 @@ pub(crate) fn current_live_spawn_outcome_ctx() -> Option<(String, String)> {
         .ok()
 }
 
-const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
+const ALLOWED_LIVE_COMMAND_METHODS: [&str; 46] = [
     "chat.prompt",
     "chat.send",
     "chat.stop",
@@ -98,6 +98,16 @@ const ALLOWED_LIVE_COMMAND_METHODS: [&str; 36] = [
     "settings.agentMemory.set",
     "settings.agentMemory.setAgent",
     "settings.agentMemory.deleteAgent",
+    "mcp_hub.grant",
+    "mcp_hub.revoke",
+    "mcp_hub.reset",
+    "mcp_hub.set_global",
+    "owner.profile.update",
+    "metadata.set",
+    "admin.dlq.requeue",
+    "admin.dlq.purge",
+    "permissions.autoApprove.set",
+    "notification.mark_read",
 ];
 
 pub fn all_live_command_methods() -> Vec<&'static str> {
@@ -126,7 +136,7 @@ fn proof_failure(request_id: String, err: OperatorProofError) -> DaemonIpcRespon
     failure(request_id, codes::FORBIDDEN, err.message())
 }
 
-fn operator_caller(state: &AppState) -> Caller {
+pub(super) fn operator_caller(state: &AppState) -> Caller {
     Caller {
         agent_id: None,
         session: SessionId(LOCAL_OPERATOR_SESSION_ID.to_string()),
@@ -745,7 +755,15 @@ pub(super) async fn handle_live_command(
         | "jobs.resume"
         | "jobs.delete"
         | "jobs.runNow"
-        | "jobs.set_muted" => {
+        | "jobs.set_muted"
+        | "mcp_hub.grant"
+        | "mcp_hub.revoke"
+        | "mcp_hub.reset"
+        | "mcp_hub.set_global"
+        | "owner.profile.update"
+        | "metadata.set"
+        | "admin.dlq.requeue"
+        | "admin.dlq.purge" => {
             Box::pin(dispatch_routed_command(
                 state,
                 request_id,
@@ -756,6 +774,48 @@ pub(super) async fn handle_live_command(
                 req.params,
             ))
             .await
+        }
+        "permissions.autoApprove.set" | "notification.mark_read" => {
+            let res = if method == "permissions.autoApprove.set" {
+                crate::daemon::local_gaps::handle_auto_approve_set(state, &op_caller, &req.params)
+                    .await
+            } else {
+                crate::daemon::local_gaps::handle_notification_mark_read(
+                    state,
+                    &op_caller,
+                    &req.params,
+                )
+                .await
+            };
+            match res {
+                Ok(val) => {
+                    let outcome = json!({
+                        "ok": true,
+                        "callId": call_id,
+                        "status": "done",
+                        "result": val,
+                    });
+                    state.operator_proofs.record_command_outcome(
+                        call_id,
+                        expected_digest,
+                        outcome.clone(),
+                    );
+                    DaemonIpcResponse::success(request_id, outcome)
+                }
+                Err(err) => {
+                    let outcome = json!({
+                        "ok": false,
+                        "callId": call_id,
+                        "status": "failed",
+                        "code": err.code,
+                        "message": err.message,
+                    });
+                    state
+                        .operator_proofs
+                        .record_command_outcome(call_id, expected_digest, outcome);
+                    failure(request_id, err.code, err.message)
+                }
+            }
         }
         "settings.agentMemory.set"
         | "settings.agentMemory.setAgent"

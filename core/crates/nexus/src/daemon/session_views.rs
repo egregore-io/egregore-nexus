@@ -59,7 +59,9 @@ struct SessionHistoryBlockRequest {
 }
 
 fn require_operator_or_admin(caller: &Caller, method: &str) -> Result<(), RpcError> {
-    if caller.tier == Tier::Admin {
+    if caller.tier == Tier::Admin
+        || crate::daemon::system_identities::is_local_program_read_caller(caller)
+    {
         return Ok(());
     }
     Err(RpcError {
