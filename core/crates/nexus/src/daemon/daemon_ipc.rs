@@ -1800,6 +1800,14 @@ async fn verify_request_process_identity(
                             let needs_envelope = policy.enforce_script_envelope
                                 && (!manually_registered || content_changed);
                             if policy.enforce_script_identity {
+                                if content_changed {
+                                    return Err((
+                                        codes::FORBIDDEN,
+                                        format!(
+                                            "registered script '{name}' content changed; re-approve it before calling Nexus"
+                                        ),
+                                    ));
+                                }
                                 if let Some(caller) = request.caller.as_mut() {
                                     caller.name = Some(name.clone());
                                     caller.agent_id = Some(agent_id.clone());
@@ -2071,11 +2079,12 @@ async fn verify_request_process_identity(
                                 agent_id,
                                 &peer_creds,
                                 probe,
+                                policy.enforce_script_identity,
                             )
                             .await
                             {
-                                Some(v) => Some(v),
-                                None => registered_system_fingerprint.as_ref().map(
+                                Ok(Some(v)) => Some(v),
+                                Ok(None) => registered_system_fingerprint.as_ref().map(
                                     |(expected_path, expected_sha256)| {
                                         super::process_identity::verify_peer_system_fingerprint(
                                             expected_path,
@@ -2085,6 +2094,14 @@ async fn verify_request_process_identity(
                                         )
                                     },
                                 ),
+                                Err(err) => {
+                                    return Err((
+                                        codes::INTERNAL_ERROR,
+                                        format!(
+                                            "failed to verify or persist registered script identity: {err}"
+                                        ),
+                                    ));
+                                }
                             }
                         }
                         None => None,
@@ -2116,6 +2133,21 @@ async fn verify_request_process_identity(
                                             "system identity process fingerprint mismatch ({reason})"
                                         ),
                                     ));
+                                }
+                                if policy.enforce_script_identity
+                                    && matches!(
+                                        reason,
+                                        "peer_sha256_mismatch"
+                                            | "content_changed"
+                                            | "peer_file_unreadable"
+                                    )
+                                {
+                                    let message = if reason == "peer_file_unreadable" {
+                                        "registered script could not be read for verification (peer_file_unreadable); re-approve it before calling Nexus"
+                                    } else {
+                                        "registered script content changed; re-approve it before calling Nexus"
+                                    };
+                                    return Err((codes::FORBIDDEN, message.to_string()));
                                 }
                             }
                         }
@@ -2236,7 +2268,13 @@ async fn verify_request_process_identity(
                             }
                         }
                     }
-                    let _ = system_service_content_changed;
+                    if policy.enforce_script_identity && system_service_content_changed {
+                        return Err((
+                            codes::FORBIDDEN,
+                            "registered script content changed; re-approve it before calling Nexus"
+                                .to_string(),
+                        ));
+                    }
                 }
             }
             if session_is_system {
