@@ -4368,6 +4368,9 @@ async fn route_request_inner(
         "thread.rename" => {
             let c = require_user_reach(caller)?;
             let id = extract_expected_thread_id(p.as_ref())?;
+            if p.as_ref().and_then(|v| v.get("expectedThreadId")).is_some_and(Value::is_null) {
+                return Err(invalid_params("expectedThreadId cannot be null"));
+            }
             let r: RenameThreadRequest = parse(p)?;
             let (old, new) = (r.name.clone(), r.new_name.clone());
             state.bus.rename_thread_checked(c, r, id.clone()).await.map_err(|e| contract_to_rpc(&e))?;

@@ -1426,7 +1426,7 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
             const binding = { ...await Nexus.connect(), observe: () => () => {}, current: () => true,
                 signal: new AbortController().signal };
             const ids = [];
-            for (const [threadId, name, next] of [['original','before','after'], ['stale','after','wrong']]) {
+            for (const [threadId, name, next] of [['original','before','after'], ['original','before','wrong']]) {
                 const thread = new Thread(binding, { threadId, name });
                 const answer = await thread.rename(next);
                 if (answer.state !== 'accepted') throw Error(JSON.stringify(answer));
@@ -1460,7 +1460,14 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
     let ack = frame(&mut socket).await;
     assert!(ack["error"].is_null(), "{ack}");
     assert_eq!(frame(&mut socket).await["event"], "live.snapshot");
-    for (call, event, target) in [(&calls[0], "command.done", "original"), (&calls[1], "command.refused", "stale")] {
+    let replacement = ThreadId("replacement".into());
+    let threads = Threads::new(&store);
+    for (call, event) in [(&calls[0], "command.done"), (&calls[1], "command.refused")] {
+        // Both commands were valid at admission. Reuse the released name
+        // after the first commit, before the worker claims the second.
+        if event == "command.refused" {
+            threads.create(&replacement, "before", "default", "operator").await.unwrap();
+        }
         let row = CommandIntents::new(&store).get(&format!("object:{call}")).await.unwrap().unwrap();
         assert_eq!(row.status, "pending");
         assert!(command_worker::process_next(&state).await.unwrap());
@@ -1475,9 +1482,14 @@ async fn guarded_rename_survives_restart_before_worker_and_refuses_reused_name()
         assert_eq!(result["event"], event, "{result}");
         assert_eq!(result["data"]["callId"], call.as_str());
         assert_eq!(result["data"]["generation"], "first");
-        assert_eq!(result["data"]["target"], target);
+        assert_eq!(result["data"]["target"], id.0);
     }
-    assert_eq!(Threads::new(&store).find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
+    assert_eq!(threads.find_any_by_name("after").await.unwrap().unwrap().thread_id, id);
+    assert_eq!(threads.find_any_by_name("before").await.unwrap().unwrap().thread_id, replacement);
+    assert!(threads.find_any_by_name("wrong").await.unwrap().is_none());
+    let routes = nexus_store::repos::RoutingThreads::new(&store);
+    assert_eq!(routes.find_by_name("before").await.unwrap().unwrap().thread_id, replacement);
+    assert!(routes.find_by_name("wrong").await.unwrap().is_none());
     drop(socket);
     ipc.shutdown().await;
 }
