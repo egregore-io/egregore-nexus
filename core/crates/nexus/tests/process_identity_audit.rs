@@ -2027,4 +2027,18 @@ async fn anonymous_whoami_resolves_bound_agent_with_ed25519_proof_and_fails_clos
     )
     .await;
     assert_eq!(nontty_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // 8. Different UID refused even with valid proof and matching ancestry.
+    let diff_uid_proof = sign_with_seed(&seed_alpha, "anon-uid-1", TEST_BOOT_ID, "", now());
+    let diff_uid_resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        anon_req("anon-uid-1"),
+        &PeerProvenance::UnixSocket { pid: Some(601), uid: Some(9999) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&diff_uid_proof),
+    )
+    .await;
+    assert_eq!(diff_uid_resp.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
 }

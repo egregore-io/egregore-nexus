@@ -2672,23 +2672,33 @@ async fn verify_request_process_identity(
                 "anonymous whoami is not permitted from a forwarder principal".to_string(),
             ));
         }
-        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
-            return Err((codes::UNAUTHORIZED, denial.message()));
-        }
-        if !matches!(
-            provenance,
-            PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
-        ) {
-            return Err((
-                codes::UNAUTHORIZED,
-                "anonymous whoami requires a direct OS socket or named pipe peer".to_string(),
-            ));
-        }
-        let Some(peer_pid) = peer_creds.pid else {
-            return Err((
-                codes::UNAUTHORIZED,
-                "anonymous whoami refused: unable to verify calling process PID".to_string(),
-            ));
+        let peer_pid = match provenance {
+            PeerProvenance::UnixSocket { pid: Some(pid), uid: Some(peer_uid) } => {
+                if let Some(daemon_uid) = probe.current_euid() {
+                    if *peer_uid != daemon_uid {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "anonymous whoami refused: peer uid {peer_uid} does not match daemon uid {daemon_uid}"
+                            ),
+                        ));
+                    }
+                }
+                *pid
+            }
+            PeerProvenance::WindowsNamedPipe { pid: Some(pid) } => *pid,
+            PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. } => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    "anonymous whoami refused: unable to verify calling process PID/UID".to_string(),
+                ));
+            }
+            _ => {
+                return Err((
+                    codes::UNAUTHORIZED,
+                    "anonymous whoami requires a direct OS socket or named pipe peer".to_string(),
+                ));
+            }
         };
         match state
             .session_key_proofs
@@ -2755,6 +2765,12 @@ async fn verify_request_process_identity(
                 return Ok(ctx);
             }
             Ok(None) => {
+                // Only after confirming the caller is NOT inside a bound agent session do we
+                // apply full operator provenance (rejecting unbound AI harness processes/cgroups)
+                // and require an interactive foreground TTY.
+                if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+                    return Err((codes::UNAUTHORIZED, denial.message()));
+                }
                 if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
                     return Err((
                         codes::UNAUTHORIZED,
