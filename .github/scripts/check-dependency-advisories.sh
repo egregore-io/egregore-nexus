@@ -42,6 +42,18 @@ check_report_non_empty() {
   echo "summary: lockfile=$lock tool=$tool exit=$rc bytes=$bytes report=$report"
 }
 
+check_report_collision() {
+  local lock="$1"
+  local report="$2"
+  if [ -n "${REPORT_FOR[$report]:-}" ]; then
+    echo "::error::report path collision for $lock and ${REPORT_FOR[$report]} ($report)"
+    failed=1
+    return 1
+  fi
+  REPORT_FOR["$report"]="$lock"
+  return 0
+}
+
 for lock in "${LOCKFILES[@]}"; do
   dir="$(dirname "$lock")"
   base="$(basename "$lock")"
@@ -57,9 +69,23 @@ for lock in "${LOCKFILES[@]}"; do
       if [ "$dir" != "." ]; then
         manifest="$dir/Cargo.toml"
       fi
-      if [ -f "$manifest" ] && cargo metadata --manifest-path "$manifest" --locked --format-version 1 >/dev/null 2>&1; then
+      use_deny=0
+      if [ -f "$manifest" ]; then
+        if ws_root="$(cargo metadata --manifest-path "$manifest" --locked --format-version 1 2>/dev/null | python3 -c 'import json, os, sys; print(os.path.realpath(json.load(sys.stdin)["workspace_root"]))' 2>/dev/null)" && [ -n "$ws_root" ]; then
+          canon_lock="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$lock")"
+          canon_ws_lock="$(python3 -c 'import os, sys; print(os.path.realpath(os.path.join(sys.argv[1], "Cargo.lock")))' "$ws_root")"
+          if [ "$canon_ws_lock" = "$canon_lock" ]; then
+            use_deny=1
+          fi
+        fi
+      fi
+      if [ "$use_deny" -eq 1 ]; then
         tool="cargo-deny"
         report="$REPORT_DIR/cargo-deny-${slug}.txt"
+        if ! check_report_collision "$lock" "$report"; then
+          printf "%s\t%s\t%s\t%s\t%s\n" "$lock" "$tool" "1" "$report" "0" >> "$SUMMARY_FILE"
+          continue
+        fi
         echo "::group::cargo-deny $manifest"
         cargo deny --manifest-path "$manifest" --locked --config deny.toml check advisories > "$report" 2>&1
         rc=$?
@@ -68,6 +94,10 @@ for lock in "${LOCKFILES[@]}"; do
         tool="cargo-audit"
         report="$REPORT_DIR/cargo-audit-${slug}.json"
         err_file="$REPORT_DIR/cargo-audit-${slug}.err"
+        if ! check_report_collision "$lock" "$report"; then
+          printf "%s\t%s\t%s\t%s\t%s\n" "$lock" "$tool" "1" "$report" "0" >> "$SUMMARY_FILE"
+          continue
+        fi
         echo "::warning::falling back to lockfile-only cargo-audit for $lock"
         echo "::group::cargo-audit $lock"
         cargo audit --file "$lock" --json > "$report" 2> "$err_file"
@@ -79,6 +109,10 @@ for lock in "${LOCKFILES[@]}"; do
       tool="pnpm-audit"
       report="$REPORT_DIR/pnpm-${slug}.json"
       err_file="$REPORT_DIR/pnpm-${slug}.err"
+      if ! check_report_collision "$lock" "$report"; then
+        printf "%s\t%s\t%s\t%s\t%s\n" "$lock" "$tool" "1" "$report" "0" >> "$SUMMARY_FILE"
+        continue
+      fi
       echo "::group::pnpm audit $dir"
       pnpm --dir "$dir" audit --audit-level=moderate --json > "$report" 2> "$err_file"
       rc=$?
@@ -88,6 +122,10 @@ for lock in "${LOCKFILES[@]}"; do
       tool="npm-audit"
       report="$REPORT_DIR/npm-${slug}.json"
       err_file="$REPORT_DIR/npm-${slug}.err"
+      if ! check_report_collision "$lock" "$report"; then
+        printf "%s\t%s\t%s\t%s\t%s\n" "$lock" "$tool" "1" "$report" "0" >> "$SUMMARY_FILE"
+        continue
+      fi
       echo "::group::npm audit $dir"
       npm --prefix "$dir" audit --package-lock-only --audit-level=moderate --json > "$report" 2> "$err_file"
       rc=$?
@@ -100,12 +138,6 @@ for lock in "${LOCKFILES[@]}"; do
       continue
       ;;
   esac
-
-  if [ -n "${REPORT_FOR[$report]:-}" ]; then
-    echo "::error::report path collision for $lock and ${REPORT_FOR[$report]} ($report)"
-    failed=1
-  fi
-  REPORT_FOR["$report"]="$lock"
 
   if [ "$rc" -ne 0 ]; then
     echo "::error::$tool reported advisories or failed for $lock (exit $rc)"
