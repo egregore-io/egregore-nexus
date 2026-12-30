@@ -1408,17 +1408,33 @@ impl ReadClient {
     }
 }
 
-/// Attach descriptor for a `nexus-mux` headed runtime. Resolves the stable `nexus` launcher in
-/// the attaching operator's environment; liveness is carried by the terminal endpoint manifest.
-fn mux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
+/// Attach descriptor for a `nexus-mux` headed runtime. Uses the running `nexus` executable path
+/// when available so callers never depend on `PATH` or accidentally launch a different version;
+/// `exec_pty_attach` also re-resolves the viewer to its own running executable (including Linux
+/// `/proc/self/exe` after an in-place replacement).
+pub(crate) fn mux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
+    let bin = std::env::current_exe()
+        .ok()
+        .filter(|path| {
+            #[cfg(target_os = "linux")]
+            {
+                !path
+                    .as_os_str()
+                    .to_string_lossy()
+                    .ends_with(" (deleted)")
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = path;
+                true
+            }
+        })
+        .and_then(|path| path.to_str().map(str::to_string))
+        .unwrap_or_else(|| "nexus".to_string());
     PtyAttachDescriptor {
         session_id: session.clone(),
         backend: "mux".to_string(),
-        argv: vec![
-            "nexus".to_string(),
-            "terminal-client".to_string(),
-            session.0.clone(),
-        ],
+        argv: vec![bin, "terminal-client".to_string(), session.0.clone()],
         liveness_argv: None,
     }
 }
