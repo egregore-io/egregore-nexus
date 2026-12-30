@@ -1,5 +1,15 @@
 import { NexusObject, type Answer, type ObjectBinding } from '../src/object.mjs';
+import { Me, permitsMe } from './me.mjs';
+import { ScriptIdentity, permitsScriptIdentity } from './job.mjs';
 export { NexusObject, type Answer, type Completion, type ObjectBinding } from '../src/object.mjs';
+export { Me, permitsMe, type OwnerMetadata, type OwnerProfileSnapshot, type OwnerProfileSummary } from './me.mjs';
+export {
+  ScriptIdentity,
+  permitsScriptIdentity,
+  type ScriptFingerprint,
+  type ScriptIdentityActivity,
+  type ScriptIdentitySnapshot,
+} from './job.mjs';
 
 type Data = Record<string, unknown>;
 const record = (v: unknown): v is Data => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -60,6 +70,7 @@ export class Agent extends NexusObject {
 
 type Scope = { capabilities: readonly string[]; lookup(kind: string, id: string): Data | undefined };
 export function permits(call: unknown, scope: Scope): boolean {
+  if (permitsMe(call) || permitsScriptIdentity(call)) return true;
   if (!exact(call, 'mode', 'method', 'params') || call.mode !== 'query') return false;
   const target = call.params;
   if (call.method === Agent.roster) return exact(target);
