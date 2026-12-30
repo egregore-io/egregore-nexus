@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Self-test for scripts/nexus-rust-fmt-diff-gate."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+
+GATE_PATH = pathlib.Path(__file__).resolve().parent / "nexus-rust-fmt-diff-gate"
+loader = importlib.machinery.SourceFileLoader("rust_fmt_diff_gate", str(GATE_PATH))
+spec = importlib.util.spec_from_loader("rust_fmt_diff_gate", loader)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def main() -> int:
+    diff = """\
+diff --git a/core/crates/nexus/src/demo.rs b/core/crates/nexus/src/demo.rs
+index 1111111..2222222 100644
+--- a/core/crates/nexus/src/demo.rs
++++ b/core/crates/nexus/src/demo.rs
+@@ -10,0 +11,2 @@
++let x=1;
++let y=2;
+@@ -20 +22,0 @@
+-old deleted line
+diff --git a/core/vendor/libsql/src/lib.rs b/core/vendor/libsql/src/lib.rs
+@@ -1 +1 @@
++let v=1;
+"""
+    changed = mod.parse_changed_lines(diff)
+    assert changed["core/crates/nexus/src/demo.rs"] == {11, 12}
+    filtered = {p: ls for p, ls in changed.items() if mod.is_checked_rust_path(p) and ls}
+    assert list(filtered) == ["core/crates/nexus/src/demo.rs"]
+
+    # Untouched pre-existing unformatted hunk (line 3) must be ignored.
+    untouched = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:2:
+ fn old() {
+-    let   a = 1;
++    let a = 1;
+ }
+"""
+    assert mod.parse_rustfmt_overlapping_hunks(untouched, {11, 12}) == []
+
+    # Unformatted hunk touching changed line 11 must be caught.
+    touched = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:10:
+ fn new_fn() {
+-let x=1;
++    let x = 1;
+ }
+"""
+    hits = mod.parse_rustfmt_overlapping_hunks(touched, {11, 12})
+    assert len(hits) == 1 and "let x=1;" in hits[0], hits
+
+    # Pure insertion (e.g. missing blank line) strictly between two changed lines is caught.
+    pure_insert_hit = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:11:
+ let x = 1;
++
+ let y = 2;
+"""
+    assert len(mod.parse_rustfmt_overlapping_hunks(pure_insert_hit, {11, 12})) == 1
+
+    # Pure insertion between untouched lines is ignored.
+    assert mod.parse_rustfmt_overlapping_hunks(pure_insert_hit, {50}) == []
+
+    print("test-nexus-rust-fmt-diff-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

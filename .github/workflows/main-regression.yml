@@ -63,6 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Free disk space
         # The full-workspace Rust build (target/ + registry) overflows the stock
         # ~14GB runner -> "No space left on device". Drop preinstalled SDKs we
@@ -105,7 +107,11 @@ jobs:
       - name: Acceptance gate
         run: scripts/check acceptance
       - name: Rust formatting gate
-        run: scripts/check rust-fmt
+        env:
+          RUST_FMT_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: |
+          python3 scripts/test-nexus-rust-fmt-diff-gate
+          scripts/check rust-fmt
 
   keyring-secret-service:
     name: Secret Service keyring boot
