@@ -597,6 +597,24 @@ impl AppState {
                 continue;
             };
             if state == "active" && !changed && !has_mint {
+                // Boot and unlock must respect the bound owner just as keyed IPC does.
+                // A colliding service has a separate storage name, so use its display name.
+                if entry["registrationMode"] == "auto" {
+                    let Some(name) = entry["name"].as_str() else {
+                        continue;
+                    };
+                    let Some(service) = Agents::new(&self.store).find_by_id(agent_id).await? else {
+                        continue;
+                    };
+                    if Sessions::new(&self.store)
+                        .find_by_name(&service.project, name)
+                        .await?
+                        .and_then(|session| session.agent_id)
+                        .is_some_and(|owner| owner != agent_id)
+                    {
+                        continue;
+                    }
+                }
                 if self
                     .ensure_signed_session_mint(
                         &format!("sys:{agent_id}"),
