@@ -192,7 +192,12 @@ async fn setup_isolated_daemon() -> (tempfile::TempDir, DaemonStore, AppState, d
     let id_db = temp.path().join("nexus.db");
     let daemon_store = DaemonStore::open(id_db.to_str().unwrap()).await.unwrap();
     let store = Arc::new(daemon_store.compatibility_store());
-    let mut state = AppState::wire(store, &Config::default())
+    let mut registry = nexus_agent::AdapterRegistry::new();
+    registry.register(
+        &nexus_contracts::HarnessId::new("claude").unwrap(),
+        Arc::new(|_| Arc::new(nexus_agent::MockAdapter::new())),
+    );
+    let mut state = AppState::wire_with_registry(store, &Config::default(), registry)
         .with_nexus_home(temp.path().to_string_lossy().to_string());
     state.wait_for_runtime_identity_ready().await.unwrap();
     // The isolated daemon owns its own signing keys, independent of the desktop keyring.
@@ -934,6 +939,17 @@ async fn live_session_enforces_archive_unarchive_rank_and_key_rotation() {
             native_resume_key: None,
             client_key: Some("ck_live_1".into()),
         }).await.unwrap();
+    let missing = ipc_query(
+        temp.path(), local_operator_caller(), "session_binding.unarchive",
+        json!({ "agentId": sender_id, "coreAgentId": core }),
+    ).await;
+    assert_eq!(missing.error.unwrap().code, codes::INVALID_PARAMS);
+    assert_eq!(nexus_store::repos::SessionBindings::new(&state.store).get(core).await.unwrap().unwrap().status,
+        nexus_store::repos::SessionBindingStatus::Archived);
+    nexus_store::repos::IdentitySessions::new(&state.store)
+        .set_native_resume_key("s_live_1", "thread_live").await.unwrap();
+    Sessions::new(&state.store)
+        .set_harness_session_id(&SessionId("s_live_1".into()), "thread_live").await.unwrap();
     state.store.conn.execute("UPDATE sessions SET name = NULL WHERE session_id = 's_live_1'", ()).await.unwrap();
     let failed = ipc_query(
         temp.path(), local_operator_caller(), "session_binding.unarchive",

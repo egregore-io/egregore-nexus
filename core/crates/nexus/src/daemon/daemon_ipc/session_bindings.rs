@@ -320,7 +320,16 @@ pub(super) async fn handle_query(
             };
             let resume = match resume {
                 Some(row) => match nexus_store::repos::IdentitySessions::new(&state.store).find(&row.session_id.0).await {
-                    Ok(Some(descriptor)) if descriptor.agent_id == runtime_id => Some(row),
+                    Ok(Some(descriptor)) if descriptor.agent_id == runtime_id => {
+                        if row.transport.as_deref() == Some("acp")
+                            && row.harness_session_id.as_deref().is_none_or(str::is_empty)
+                            && descriptor.native_resume_key.as_deref().is_none_or(str::is_empty)
+                        {
+                            return failure(request_id, codes::INVALID_PARAMS,
+                                "This agent has no saved ACP conversation to resume. It remains archived.");
+                        }
+                        Some(row)
+                    }
                     Ok(Some(_)) => return failure(request_id, codes::FORBIDDEN, "Stored runtime belongs to another identity"),
                     Ok(None) => None,
                     Err(e) => return store_failure(request_id, e.to_contract_error()),
