@@ -82,10 +82,15 @@ pub(super) async fn resume(
     }))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Destination {
     Pact,
     Plain,
+    /// Turn was durably committed to local plain SQLite (`chat_plain_pieces`) with `incomplete=1`
+    /// (for example truncated upstream response or dropped flag). Terminal for spool ACK, never
+    /// certified as complete.
+    PlainIncomplete,
+    /// Write failed / could not be durably committed (caller must withhold ACK and retry).
     Incomplete,
 }
 
@@ -221,39 +226,67 @@ pub(crate) async fn record(
     if late && local {
         txn.execute("INSERT INTO chat_plain_pieces SELECT ?1,COALESCE(MAX(seq),0)+1,?2,?3,?4 FROM chat_plain_pieces WHERE turn_position=?1",
             params![pos,serde_json::to_value(kind).map_err(error)?.as_str().unwrap_or_default(),data.to_string(),created]).await?;
-    } else if !late && row.get::<Option<i64>>(2).map_err(error)?.is_none() {
+    } else if !late {
+        let already_finished = row.get::<Option<i64>>(2).map_err(error)?.is_some();
         if local {
-            if kind == AgentUpdateKind::TurnEnd {
-                let prior = txn
-                    .query(
-                        "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
-                        params![pos],
+            let name = serde_json::to_value(kind).map_err(error)?;
+            let kind_str = name.as_str().ok_or_else(|| error("invalid kind"))?;
+            let data_str = data.to_string();
+            let existing = txn
+                .query(
+                    "SELECT kind, data FROM chat_plain_pieces WHERE turn_position=?1 AND seq=?2",
+                    params![pos, seq],
+                )
+                .await?
+                .next()
+                .await
+                .map_err(error)?;
+            let is_identical_replay = if let Some(ex_row) = existing {
+                let ex_kind: String = ex_row.get(0).map_err(error)?;
+                let ex_data: String = ex_row.get(1).map_err(error)?;
+                if ex_kind != kind_str || ex_data != data_str {
+                    return Err(error("conflicting replay piece at existing plain seq"));
+                }
+                true
+            } else {
+                false
+            };
+
+            if !already_finished {
+                if kind == AgentUpdateKind::TurnEnd && !incomplete {
+                    let prior = txn
+                        .query(
+                            "SELECT COUNT(*) FROM chat_plain_pieces WHERE turn_position=?",
+                            params![pos],
+                        )
+                        .await?
+                        .next()
+                        .await
+                        .map_err(error)?
+                        .ok_or_else(|| error("missing pieces"))?
+                        .get::<i64>(0)
+                        .map_err(error)?;
+                    let expected_prior = if is_identical_replay { seq } else { seq - 1 };
+                    if prior != expected_prior || data["pieceCount"].as_i64() != Some(seq) {
+                        return Err(error("cannot finalize incomplete plain turn"));
+                    }
+                }
+                if !is_identical_replay {
+                    txn.execute(
+                        "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
+                        params![pos, seq, kind_str, data_str, created],
                     )
-                    .await?
-                    .next()
-                    .await
-                    .map_err(error)?
-                    .ok_or_else(|| error("missing pieces"))?
-                    .get::<i64>(0)
-                    .map_err(error)?;
-                if prior + 1 != seq || data["pieceCount"].as_i64() != Some(seq) {
-                    return Err(error("cannot finalize incomplete plain turn"));
+                    .await?;
+                }
+                if kind == AgentUpdateKind::TurnEnd {
+                    txn.execute(
+                        "UPDATE chat_turn_owners SET finished=? WHERE position=?",
+                        params![created, pos],
+                    )
+                    .await?;
                 }
             }
-            let name = serde_json::to_value(kind).map_err(error)?;
-            txn.execute(
-                "INSERT INTO chat_plain_pieces VALUES(?,?,?,?,?)",
-                params![
-                    pos,
-                    seq,
-                    name.as_str().ok_or_else(|| error("invalid kind"))?,
-                    data.to_string(),
-                    created
-                ],
-            )
-            .await?;
-        }
-        if kind == AgentUpdateKind::TurnEnd {
+        } else if !already_finished && kind == AgentUpdateKind::TurnEnd {
             txn.execute(
                 "UPDATE chat_turn_owners SET finished=? WHERE position=?",
                 params![created, pos],
@@ -265,7 +298,7 @@ pub(crate) async fn record(
     Ok(if !local {
         Pact
     } else if incomplete {
-        Incomplete
+        PlainIncomplete
     } else {
         Plain
     })

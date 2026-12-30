@@ -427,12 +427,15 @@ async fn run_daemon(
             .iter()
             .map(|a| a.program().to_string())
             .collect();
+        let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         gateway_stream.attach_proxy_seen_ownership(
             state.session_proxy_slots_handle(),
             adapted_programs,
+            Arc::clone(&feed_ready),
         );
         let handler = Arc::new(
-            nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::new(
+            nexus::daemon::proxy_control::recorder_feed::AdapterRegistryExchangeHandler::open(
+                &lifecycle_paths.home,
                 adapters,
             ),
         );
@@ -443,6 +446,7 @@ async fn run_daemon(
                 feeder: feeder.clone(),
                 handler,
                 core_events: Some(state.core_events.clone()),
+                feed_ready,
                 shutdown: proxy_recorder_feed_shutdown.clone(),
             },
         )

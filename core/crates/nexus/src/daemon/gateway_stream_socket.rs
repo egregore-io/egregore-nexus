@@ -308,6 +308,7 @@ struct ProxySeenOwnership {
         std::sync::Mutex<HashMap<SessionId, crate::daemon::proxy_control::lifecycle::ProxySlot>>,
     >,
     adapted_programs: Arc<std::collections::HashSet<String>>,
+    feed_ready: Arc<std::sync::atomic::AtomicBool>,
     session_program_cache: Arc<std::sync::Mutex<HashMap<SessionId, String>>>,
 }
 
@@ -481,6 +482,7 @@ impl GatewayStreamPublisher {
             >,
         >,
         adapted_programs: impl IntoIterator<Item = String>,
+        feed_ready: Arc<std::sync::atomic::AtomicBool>,
     ) {
         let programs: std::collections::HashSet<String> = adapted_programs
             .into_iter()
@@ -493,12 +495,15 @@ impl GatewayStreamPublisher {
             .unwrap_or_else(|e| e.into_inner()) = Some(ProxySeenOwnership {
             session_proxy_slots,
             adapted_programs: Arc::new(programs),
+            feed_ready,
             session_program_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         });
     }
 
     /// True when `session_id` is currently recorded directly from `ProxySlot::Generic` via a
-    /// registered model-exchange adapter (single-owner `"seen"` path).
+    /// live, authenticated recorder-feed connection and a registered model-exchange adapter
+    /// (single-owner `"seen"` path). Returns `false` whenever the proxy feed is unavailable,
+    /// disconnected, or incompatible so native `"reported"` hooks take over without loss.
     pub(crate) async fn is_session_proxy_seen_owned(
         &self,
         store: &Store,
@@ -515,6 +520,12 @@ impl GatewayStreamPublisher {
         else {
             return false;
         };
+        if !ownership
+            .feed_ready
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
         let is_generic_slot = ownership
             .session_proxy_slots
             .lock()

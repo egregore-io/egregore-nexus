@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,9 +37,16 @@ pub const RECORDER_FEED_ENDPOINT_FILENAME: &str = "proxy-recorder-feed-endpoint.
 /// acknowledged `spoolSeq` for the current proxy instance.
 pub const RECORDER_FEED_CURSOR_FILENAME: &str = "proxy-recorder-feed-cursor.json";
 
+/// Durable adapter lane & replay-dedup state written atomically with mode `0600` before
+/// acknowledging `spoolSeq` so a Core daemon restart mid-turn resumes `pending_tool_call_ids`,
+/// `active_turn_id`, `active_turn_client_message_id`, `active_turn_piece_seq`, and
+/// `consumed_client_message_ids` without losing continuity.
+pub const RECORDER_FEED_STATE_FILENAME: &str = "proxy-recorder-feed-state.json";
+
 const PROTOCOL_VERSION: u64 = 1;
 const MAX_WIRE_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENDPOINT_FILE_BYTES: u64 = 16 * 1024;
+const MAX_STATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOKEN_FILE_BYTES: u64 = 512;
 const MAX_PENDING_EXCHANGES: usize = 256;
 const MAX_EXCHANGE_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -135,6 +143,19 @@ impl CapturedProxyExchange {
             .map(str::trim)
             .filter(|s| !s.is_empty())
     }
+
+    /// Extract the binding's helper ID (if this exchange belongs to a labeled helper/subagent
+    /// lane rather than the main session).
+    pub fn helper_id(&self) -> Option<&str> {
+        self.binding
+            .pointer("/labels/helperId")
+            .or_else(|| self.binding.pointer("/labels/helper_id"))
+            .or_else(|| self.binding.get("helperId"))
+            .or_else(|| self.binding.get("helper_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// One finished piece produced by a [`ProxyExchangeHandler`] ready for [`PactRecorderFeeder::observe_seen_durable`].
@@ -150,6 +171,15 @@ pub struct FeedPieceEmission {
 const MAX_TRACKED_ADAPTER_LANES: usize = 512;
 const MAX_COMMITTED_EXCHANGES: usize = 2_048;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAdapterHandlerState {
+    version: u32,
+    next_use_seq: u64,
+    lanes: HashMap<String, (u64, AdapterLaneState)>,
+    committed_exchanges: Vec<String>,
+}
+
 #[derive(Default)]
 struct AdapterHandlerState {
     lanes: HashMap<String, (u64, AdapterLaneState)>,
@@ -159,24 +189,58 @@ struct AdapterHandlerState {
 }
 
 impl AdapterHandlerState {
+    fn from_persisted(persisted: PersistedAdapterHandlerState) -> Self {
+        let mut committed_order = VecDeque::with_capacity(persisted.committed_exchanges.len());
+        let mut committed_set = HashSet::with_capacity(persisted.committed_exchanges.len());
+        for ex_id in persisted.committed_exchanges {
+            if committed_set.insert(ex_id.clone()) {
+                committed_order.push_back(ex_id);
+            }
+        }
+        while committed_order.len() > MAX_COMMITTED_EXCHANGES {
+            if let Some(evicted) = committed_order.pop_front() {
+                committed_set.remove(&evicted);
+            }
+        }
+        Self {
+            lanes: persisted.lanes,
+            next_use_seq: persisted.next_use_seq,
+            committed_order,
+            committed_set,
+        }
+    }
+
+    fn to_persisted(&self) -> PersistedAdapterHandlerState {
+        PersistedAdapterHandlerState {
+            version: PROTOCOL_VERSION as u32,
+            next_use_seq: self.next_use_seq,
+            lanes: self.lanes.clone(),
+            committed_exchanges: self.committed_order.iter().cloned().collect(),
+        }
+    }
+
     fn is_committed(&self, exchange_id: &str) -> bool {
         self.committed_set.contains(exchange_id)
     }
 
-    fn record_commit(&mut self, session_id: String, state: AdapterLaneState, exchange_id: String) {
+    fn record_commit(&mut self, lane_key: String, state: AdapterLaneState, exchange_id: String) {
         self.next_use_seq = self.next_use_seq.wrapping_add(1);
         let seq = self.next_use_seq;
-        if self.lanes.len() >= MAX_TRACKED_ADAPTER_LANES && !self.lanes.contains_key(&session_id) {
-            if let Some(oldest_key) = self
+        if self.lanes.len() >= MAX_TRACKED_ADAPTER_LANES && !self.lanes.contains_key(&lane_key) {
+            // Prefer evicting the oldest idle lane so active multi-exchange turns (pending tool
+            // calls, open turnId, pieceSeq) are never evicted while idle lanes exist.
+            let evict_key = self
                 .lanes
                 .iter()
+                .filter(|(_, (_, st))| !st.has_active_turn())
                 .min_by_key(|(_, (used, _))| *used)
-                .map(|(k, _)| k.clone())
-            {
+                .or_else(|| self.lanes.iter().min_by_key(|(_, (used, _))| *used))
+                .map(|(k, _)| k.clone());
+            if let Some(oldest_key) = evict_key {
                 self.lanes.remove(&oldest_key);
             }
         }
-        self.lanes.insert(session_id, (seq, state));
+        self.lanes.insert(lane_key, (seq, state));
         if self.committed_set.insert(exchange_id.clone()) {
             self.committed_order.push_back(exchange_id);
             while self.committed_order.len() > MAX_COMMITTED_EXCHANGES {
@@ -186,6 +250,44 @@ impl AdapterHandlerState {
             }
         }
     }
+}
+
+fn adapter_lane_key(session_id: &SessionId, helper_id: Option<&str>) -> String {
+    format!("{}\0{}", session_id.0, helper_id.unwrap_or(""))
+}
+
+fn load_adapter_handler_state(path: &Path) -> AdapterHandlerState {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return AdapterHandlerState::default();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
+        return AdapterHandlerState::default();
+    }
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<PersistedAdapterHandlerState>(&b).ok())
+        .map(AdapterHandlerState::from_persisted)
+        .unwrap_or_default()
+}
+
+fn save_adapter_handler_state(path: &Path, state: &AdapterHandlerState) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{RECORDER_FEED_STATE_FILENAME}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    let bytes = serde_json::to_vec(&state.to_persisted())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Transactional dispatch result returned by [`ProxyExchangeHandler`].
@@ -219,6 +321,12 @@ impl ExchangeDispatchPlan {
 /// so their native hooks remain the `"reported"` source).
 pub trait ProxyExchangeHandler: Send + Sync {
     fn plan_exchange(&self, exchange: &CapturedProxyExchange) -> ExchangeDispatchPlan;
+
+    /// Durably persist per-lane adapter & replay-dedup state BEFORE acknowledging `spoolSeq` to
+    /// the proxy. Returning `Err` withholds the proxy ACK.
+    fn persist_state(&self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// No-op handler used when no program exchange adapter is attached yet.
@@ -232,11 +340,13 @@ impl ProxyExchangeHandler for PassThroughExchangeHandler {
 }
 
 /// Harness-blind registry handler that decompresses raw HTTP bodies, dispatches to the
-/// registered [`ModelExchangeAdapter`] for `exchange.binding.program`, and commits per-session
-/// [`AdapterLaneState`] only after every emitted piece is durably spooled.
+/// registered [`ModelExchangeAdapter`] for `exchange.binding.program`, and commits per-lane
+/// `(session_id, helper_id)` [`AdapterLaneState`] only after every emitted piece is durably
+/// persisted.
 pub struct AdapterRegistryExchangeHandler {
     adapters: HashMap<String, Arc<dyn ModelExchangeAdapter>>,
     state: Arc<Mutex<AdapterHandlerState>>,
+    state_path: Option<PathBuf>,
 }
 
 impl AdapterRegistryExchangeHandler {
@@ -248,6 +358,27 @@ impl AdapterRegistryExchangeHandler {
         Self {
             adapters: by_program,
             state: Arc::new(Mutex::new(AdapterHandlerState::default())),
+            state_path: None,
+        }
+    }
+
+    /// Open a persistent adapter registry backed by `<NEXUS_HOME>/runtime/proxy-recorder-feed-state.json`
+    /// so active multi-exchange turns (`pending_tool_call_ids`, `active_turn_id`, `pieceSeq`,
+    /// `clientMessageId`, `consumed_client_message_ids`) and replay identities survive Core
+    /// daemon restarts across acknowledged exchanges.
+    pub fn open(nexus_home: &Path, adapters: Vec<Arc<dyn ModelExchangeAdapter>>) -> Self {
+        let mut by_program = HashMap::new();
+        for adapter in adapters {
+            by_program.insert(adapter.program().to_ascii_lowercase(), adapter);
+        }
+        let state_path = nexus_home
+            .join("runtime")
+            .join(RECORDER_FEED_STATE_FILENAME);
+        let initial = load_adapter_handler_state(&state_path);
+        Self {
+            adapters: by_program,
+            state: Arc::new(Mutex::new(initial)),
+            state_path: Some(state_path),
         }
     }
 
@@ -401,6 +532,14 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             format!("{}?{}", exchange.path, exchange.query)
         };
         let step_number = exchange.step_number();
+        let helper_id = exchange.helper_id().map(ToOwned::to_owned);
+        let lane_key = adapter_lane_key(&session_id, helper_id.as_deref());
+        let prompt_refs = if helper_id.is_some() {
+            // Never attribute main-session user prompts onto labeled helper/subagent lanes.
+            Vec::new()
+        } else {
+            parse_prompt_origin_refs(&exchange.prompt_refs)
+        };
         let raw = RawProxyExchange {
             exchange_id: exchange.exchange_id.clone(),
             attempt: exchange.attempt,
@@ -414,7 +553,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             response_chunks,
             request_blob_ref: None,
             response_blob_ref: None,
-            prompt_refs: parse_prompt_origin_refs(&exchange.prompt_refs),
+            prompt_refs,
             caller: caller_from_binding(&exchange.binding, &session_id, program),
             occurred_at_ms: exchange.ts_ms,
             truncated,
@@ -430,7 +569,7 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             }
             guard
                 .lanes
-                .get(&session_id.0)
+                .get(&lane_key)
                 .map(|(_, st)| st.clone())
                 .unwrap_or_default()
         };
@@ -438,25 +577,40 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
         let pieces: Vec<FeedPieceEmission> = normalized
             .recorder_pieces
             .into_iter()
-            .map(|piece| FeedPieceEmission {
-                session_id: session_id.clone(),
-                kind: piece.kind,
-                data: piece.data,
-                exchange_id: exchange.exchange_id.clone(),
-                step_number,
+            .map(|mut piece| {
+                if let Some(ref hid) = helper_id {
+                    if let Some(obj) = piece.data.as_object_mut() {
+                        obj.entry("helperId".to_string())
+                            .or_insert_with(|| json!(hid));
+                    }
+                }
+                FeedPieceEmission {
+                    session_id: session_id.clone(),
+                    kind: piece.kind,
+                    data: piece.data,
+                    exchange_id: exchange.exchange_id.clone(),
+                    step_number,
+                }
             })
             .collect();
 
         let state = Arc::clone(&self.state);
-        let sid_key = session_id.0;
         let exchange_id = exchange.exchange_id.clone();
         ExchangeDispatchPlan {
             pieces,
             commit_state: Some(Box::new(move || {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.record_commit(sid_key, staged_state, exchange_id);
+                guard.record_commit(lane_key, staged_state, exchange_id);
             })),
         }
+    }
+
+    fn persist_state(&self) -> io::Result<()> {
+        let Some(ref path) = self.state_path else {
+            return Ok(());
+        };
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        save_adapter_handler_state(path, &guard)
     }
 }
 
@@ -596,11 +750,31 @@ impl ExchangeFrameAssembler {
     }
 
     /// Evict exchanges that have been open longer than `ORPHAN_EXCHANGE_TIMEOUT` or exceed
-    /// `MAX_PENDING_EXCHANGES` so an abandoned exchange cannot pin the proxy spool forever.
-    pub fn prune_orphans(&mut self) {
+    /// `MAX_PENDING_EXCHANGES` as explicit truncated incomplete exchanges (NEVER silently
+    /// discarded!) so every evicted exchange receives a durable incomplete/dropped outcome before
+    /// `safe_ack_seq()` advances past its `first_seq`.
+    pub fn drain_orphans(&mut self) -> Vec<CapturedProxyExchange> {
         let now = Instant::now();
-        self.pending
-            .retain(|_, ex| now.duration_since(ex.opened_at) <= ORPHAN_EXCHANGE_TIMEOUT);
+        let mut evicted = Vec::new();
+        let timed_out_ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, ex)| now.duration_since(ex.opened_at) > ORPHAN_EXCHANGE_TIMEOUT)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in timed_out_ids {
+            if let Some(mut ex) = self.pending.remove(&id) {
+                ex.truncated = true;
+                let last_seq = ex.last_seq;
+                evicted.push(ex.into_captured(
+                    false,
+                    None,
+                    Some("orphan_timeout".to_string()),
+                    false,
+                    last_seq,
+                ));
+            }
+        }
         if self.pending.len() > MAX_PENDING_EXCHANGES {
             let mut order: BTreeMap<u64, String> = BTreeMap::new();
             for (id, ex) in &self.pending {
@@ -608,13 +782,26 @@ impl ExchangeFrameAssembler {
             }
             let excess = self.pending.len().saturating_sub(MAX_PENDING_EXCHANGES);
             for (_seq, id) in order.into_iter().take(excess) {
-                self.pending.remove(&id);
+                if let Some(mut ex) = self.pending.remove(&id) {
+                    ex.truncated = true;
+                    let last_seq = ex.last_seq;
+                    evicted.push(ex.into_captured(
+                        false,
+                        None,
+                        Some("pending_capacity_evicted".to_string()),
+                        false,
+                        last_seq,
+                    ));
+                }
             }
         }
+        evicted
     }
 
     /// Ingest one decoded JSON spool record from `nexus-proxy` and return a completed exchange
-    /// when `exchange_end` or `request_stopped` closes it.
+    /// when `exchange_end` or `request_stopped` closes it. Call [`Self::drain_orphans`] after
+    /// ingestion to flush any aged/overflow open exchanges as explicit truncated exchanges before
+    /// advancing the safe-ack watermark.
     pub fn ingest_frame(&mut self, frame: &Value) -> Option<CapturedProxyExchange> {
         let seq = frame.get("spoolSeq").and_then(Value::as_u64).unwrap_or(0);
         if seq > self.latest_seq {
@@ -658,20 +845,46 @@ impl ExchangeFrameAssembler {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        let frame_attempt = frame.get("attempt").and_then(Value::as_u64).map(|a| a as u32);
 
         match kind {
             "request_start" => {
                 let binding = frame.get("binding").cloned().unwrap_or(Value::Null);
+                let is_existing = self.pending.contains_key(&exchange_id);
                 let ex = self
                     .pending
                     .entry(exchange_id.clone())
                     .or_insert_with(|| PendingExchange::new(seq, exchange_id, binding_id, binding.clone(), ts_ms));
+                let incoming_attempt = frame_attempt.unwrap_or(ex.attempt);
+                if is_existing && incoming_attempt < ex.attempt {
+                    // Ignore stale earlier-attempt frames arriving after a retry started.
+                    return None;
+                }
+                if is_existing
+                    && (incoming_attempt > ex.attempt
+                        || !ex.request_body.is_empty()
+                        || !ex.request_headers.is_empty()
+                        || !ex.response_chunks.is_empty())
+                {
+                    // Proxy replays full request frames under the same exchangeId on upstream
+                    // retry: reset ALL per-attempt buffers while preserving `first_seq`,
+                    // `opened_at`, and `failed_attempts`.
+                    ex.request_body.clear();
+                    ex.request_headers.clear();
+                    ex.before_headers = None;
+                    ex.before_body = None;
+                    ex.hook_changes.clear();
+                    ex.status = None;
+                    ex.response_headers.clear();
+                    ex.response_chunks.clear();
+                    ex.response_bytes_total = 0;
+                    ex.response_hook_outcomes.clear();
+                    ex.truncated = false;
+                }
+                ex.attempt = incoming_attempt;
                 ex.last_seq = ex.last_seq.max(seq);
                 if !binding.is_null() {
                     ex.binding = binding;
-                }
-                if let Some(a) = frame.get("attempt").and_then(Value::as_u64) {
-                    ex.attempt = a as u32;
                 }
                 if let Some(m) = frame.get("method").and_then(Value::as_str) {
                     ex.method = m.to_string();
@@ -700,7 +913,6 @@ impl ExchangeFrameAssembler {
                         ex.before_body = Some(decoded);
                     }
                 }
-                self.prune_orphans();
                 None
             }
             "request_piece" => {
@@ -708,6 +920,9 @@ impl ExchangeFrameAssembler {
                     .pending
                     .entry(exchange_id.clone())
                     .or_insert_with(|| PendingExchange::new(seq, exchange_id, binding_id, Value::Null, ts_ms));
+                if frame_attempt.is_some_and(|a| a < ex.attempt) {
+                    return None;
+                }
                 ex.last_seq = ex.last_seq.max(seq);
                 if let Some(b64) = frame.get("data").and_then(Value::as_str) {
                     match BASE64.decode(b64) {
@@ -758,7 +973,7 @@ impl ExchangeFrameAssembler {
                 if let Some(ex) = self.pending.get_mut(&exchange_id) {
                     ex.last_seq = ex.last_seq.max(seq);
                     ex.failed_attempts.push(CapturedFailedAttempt {
-                        attempt: frame.get("attempt").and_then(Value::as_u64).unwrap_or(1) as u32,
+                        attempt: frame_attempt.unwrap_or(ex.attempt),
                         status: frame.get("status").and_then(Value::as_u64).unwrap_or(0) as u16,
                         reason: frame
                             .get("reason")
@@ -780,9 +995,12 @@ impl ExchangeFrameAssembler {
                     .pending
                     .entry(exchange_id.clone())
                     .or_insert_with(|| PendingExchange::new(seq, exchange_id, binding_id, Value::Null, ts_ms));
+                if frame_attempt.is_some_and(|a| a < ex.attempt) {
+                    return None;
+                }
                 ex.last_seq = ex.last_seq.max(seq);
-                if let Some(a) = frame.get("attempt").and_then(Value::as_u64) {
-                    ex.attempt = a as u32;
+                if let Some(a) = frame_attempt {
+                    ex.attempt = a;
                 }
                 ex.status = frame.get("status").and_then(Value::as_u64).map(|s| s as u16);
                 ex.response_headers = parse_headers_value(frame.get("headers"));
@@ -793,6 +1011,9 @@ impl ExchangeFrameAssembler {
                     .pending
                     .entry(exchange_id.clone())
                     .or_insert_with(|| PendingExchange::new(seq, exchange_id, binding_id, Value::Null, ts_ms));
+                if frame_attempt.is_some_and(|a| a < ex.attempt) {
+                    return None;
+                }
                 ex.last_seq = ex.last_seq.max(seq);
                 if let Some(b64) = frame.get("data").and_then(Value::as_str) {
                     match BASE64.decode(b64) {
@@ -974,6 +1195,9 @@ pub struct ProxyRecorderFeedClientConfig {
     pub feeder: PactRecorderFeeder,
     pub handler: Arc<dyn ProxyExchangeHandler>,
     pub core_events: Option<Arc<crate::daemon::core_events::CoreEventHub>>,
+    /// Shared liveness flag set `true` ONLY while an authenticated `{ ok: true }` feed stream is
+    /// actively connected to a feed-capable proxy, and cleared on disconnect/rejection/shutdown.
+    pub feed_ready: Arc<AtomicBool>,
     pub shutdown: CancellationToken,
 }
 
@@ -1164,13 +1388,34 @@ where
         cursor.instance_id = instance_id;
     }
     if oldest_available > cursor.acked_seq.saturating_add(1) {
+        let msg = format!(
+            "proxy recorder spool evicted unacked records before reconnect (cursor={}, oldestAvailableSeq={oldest_available})",
+            cursor.acked_seq
+        );
         tracing::warn!(
             target: "nexus::proxy_recorder_feed",
             cursor = cursor.acked_seq,
             oldest_available,
-            "proxy recorder spool evicted unacked records before reconnect"
+            "{msg}"
         );
+        if let Some(hub) = cfg.core_events.as_ref() {
+            hub.publish_recording_fallback_notice(
+                "proxy_recorder_feed",
+                "proxy_spool_evicted_gap",
+                &msg,
+                nexus_common::now(),
+            );
+        }
     }
+
+    struct FeedReadyGuard(Arc<AtomicBool>);
+    impl Drop for FeedReadyGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    cfg.feed_ready.store(true, Ordering::Release);
+    let _feed_ready_guard = FeedReadyGuard(Arc::clone(&cfg.feed_ready));
 
     let mut assembler = ExchangeFrameAssembler::new();
     let mut progressed = false;
@@ -1188,114 +1433,50 @@ where
             continue;
         };
 
-        if let Some(completed) = assembler.ingest_frame(&frame) {
-            let plan = cfg.handler.plan_exchange(&completed);
-            let created = completed.ts_ms;
-            for emission in plan.pieces {
-                let mut destination = crate::daemon::chat_history::Destination::Pact;
-                if cfg.store.has_split_authority()
-                    && (emission.data.get("pieceSeq").is_some()
-                        || emission.data["lateAfterEnd"] == true
-                        || emission.data["scopedAfterEnd"] == true)
-                {
-                    destination = match crate::daemon::chat_history::record(
-                        &cfg.store,
-                        &emission.session_id,
-                        emission.kind,
-                        &emission.data,
-                        created,
-                        cfg.feeder.accepts_new_turns(),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(dest) => dest,
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "nexus::proxy_recorder_feed",
-                                exchange_id = %completed.exchange_id,
-                                %err,
-                                "withholding proxy recorder feed ack after chat_history record failure"
-                            );
-                            return SessionOutcome::Disconnected { progressed: false };
-                        }
-                    };
-                }
-                match destination {
-                    crate::daemon::chat_history::Destination::Pact => {
-                        if let Err(reason) = cfg
-                            .feeder
-                            .observe_seen_durable(
-                                &cfg.store,
-                                &emission.session_id,
-                                emission.kind,
-                                &emission.data,
-                                &emission.exchange_id,
-                                emission.step_number,
-                            )
-                            .await
-                        {
-                            // NEVER acknowledge the proxy spool or commit adapter lane state when
-                            // durable spool commit failed! Reconnecting replays from the unacked
-                            // watermark.
-                            tracing::warn!(
-                                target: "nexus::proxy_recorder_feed",
-                                exchange_id = %completed.exchange_id,
-                                reason,
-                                "withholding proxy recorder feed ack after durable spool commit failure"
-                            );
-                            return SessionOutcome::Disconnected { progressed: false };
-                        }
-                    }
-                    crate::daemon::chat_history::Destination::Plain => {
-                        if emission.kind == AgentUpdateKind::TurnEnd {
-                            if let Some(hub) = cfg.core_events.as_ref() {
-                                let field = |key: &str| {
-                                    emission.data[key].as_str().map(str::to_string)
-                                };
-                                hub.publish_turn_recorded_receipt(
-                                    crate::daemon::core_events::TurnRecordedReceipt {
-                                        agent_id: field("agentId")
-                                            .or_else(|| field("agent_id")),
-                                        session_id: emission.session_id.0.clone(),
-                                        helper_id: field("helperId")
-                                            .or_else(|| field("helper_id")),
-                                        step: emission
-                                            .data["stepNumber"]
-                                            .as_u64()
-                                            .or(emission.step_number),
-                                        step_id: field("stepId"),
-                                        turn_id: field("turnId"),
-                                        client_message_id: field("clientMessageId"),
-                                        complete: true,
-                                        expected_pieces: emission.data["pieceCount"].as_u64(),
-                                        recorded_pieces: emission.data["pieceCount"].as_u64(),
-                                        missing_pieces: Vec::new(),
-                                        dropped: emission.data["dropped"] == true,
-                                        reason: "complete_1_to_n".into(),
-                                        occurred_at: created,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    crate::daemon::chat_history::Destination::Incomplete => {
-                        tracing::warn!(
-                            target: "nexus::proxy_recorder_feed",
-                            exchange_id = %completed.exchange_id,
-                            "withholding proxy recorder feed ack after incomplete chat_history destination"
-                        );
-                        return SessionOutcome::Disconnected { progressed: false };
-                    }
-                }
+        if frame.get("kind").and_then(Value::as_str) == Some("recorder_gap") {
+            let reason = frame
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("recorder_gap");
+            let dropped_count = frame
+                .get("droppedCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let msg = format!(
+                "proxy recorder feed reported a capture gap (reason={reason}, droppedCount={dropped_count}); affected open exchanges marked truncated"
+            );
+            if let Some(hub) = cfg.core_events.as_ref() {
+                hub.publish_recording_fallback_notice(
+                    "proxy_recorder_feed",
+                    "proxy_recorder_gap",
+                    &msg,
+                    nexus_common::now(),
+                );
             }
-            if let Some(commit) = plan.commit_state {
-                commit();
+        }
+
+        let mut to_persist = Vec::new();
+        if let Some(completed) = assembler.ingest_frame(&frame) {
+            to_persist.push(completed);
+        }
+        to_persist.extend(assembler.drain_orphans());
+
+        for completed in to_persist {
+            if persist_completed_exchange(cfg, &completed).await.is_err() {
+                return SessionOutcome::Disconnected { progressed: false };
             }
         }
 
         let safe_ack = assembler.safe_ack_seq();
         if safe_ack > cursor.acked_seq {
+            if let Err(err) = cfg.handler.persist_state() {
+                tracing::warn!(
+                    target: "nexus::proxy_recorder_feed",
+                    %err,
+                    "failed to persist adapter lane state; withholding proxy ack"
+                );
+                return SessionOutcome::Disconnected { progressed: false };
+            }
             let next_cursor = RecorderFeedCursor {
                 version: PROTOCOL_VERSION as u32,
                 instance_id: cursor.instance_id.clone(),
@@ -1322,6 +1503,131 @@ where
             progressed = true;
         }
     }
+}
+
+async fn persist_completed_exchange(
+    cfg: &ProxyRecorderFeedClientConfig,
+    completed: &CapturedProxyExchange,
+) -> Result<(), ()> {
+    let plan = cfg.handler.plan_exchange(completed);
+    let created = completed.ts_ms;
+    for emission in plan.pieces {
+        let mut destination = crate::daemon::chat_history::Destination::Pact;
+        if cfg.store.has_split_authority()
+            && (emission.data.get("pieceSeq").is_some()
+                || emission.data["lateAfterEnd"] == true
+                || emission.data["scopedAfterEnd"] == true)
+        {
+            destination = match crate::daemon::chat_history::record(
+                &cfg.store,
+                &emission.session_id,
+                emission.kind,
+                &emission.data,
+                created,
+                cfg.feeder.accepts_new_turns(),
+                true,
+            )
+            .await
+            {
+                Ok(dest) => dest,
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::proxy_recorder_feed",
+                        exchange_id = %completed.exchange_id,
+                        %err,
+                        "withholding proxy recorder feed ack after chat_history record failure"
+                    );
+                    return Err(());
+                }
+            };
+        }
+        match destination {
+            crate::daemon::chat_history::Destination::Pact => {
+                match cfg
+                    .feeder
+                    .observe_seen_durable(
+                        &cfg.store,
+                        &emission.session_id,
+                        emission.kind,
+                        &emission.data,
+                        &emission.exchange_id,
+                        emission.step_number,
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(
+                            target: "nexus::proxy_recorder_feed",
+                            exchange_id = %completed.exchange_id,
+                            "withholding proxy recorder feed ack after non-durable observe_seen_durable(false)"
+                        );
+                        return Err(());
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            target: "nexus::proxy_recorder_feed",
+                            exchange_id = %completed.exchange_id,
+                            reason,
+                            "withholding proxy recorder feed ack after durable spool commit failure"
+                        );
+                        return Err(());
+                    }
+                }
+            }
+            crate::daemon::chat_history::Destination::Plain
+            | crate::daemon::chat_history::Destination::PlainIncomplete => {
+                let complete = destination == crate::daemon::chat_history::Destination::Plain;
+                if emission.kind == AgentUpdateKind::TurnEnd {
+                    if let Some(hub) = cfg.core_events.as_ref() {
+                        let field = |key: &str| emission.data[key].as_str().map(str::to_string);
+                        hub.publish_turn_recorded_receipt(
+                            crate::daemon::core_events::TurnRecordedReceipt {
+                                agent_id: field("agentId").or_else(|| field("agent_id")),
+                                session_id: emission.session_id.0.clone(),
+                                helper_id: field("helperId").or_else(|| field("helper_id")),
+                                step: emission
+                                    .data["stepNumber"]
+                                    .as_u64()
+                                    .or(emission.step_number),
+                                step_id: field("stepId"),
+                                turn_id: field("turnId"),
+                                client_message_id: field("clientMessageId"),
+                                complete,
+                                expected_pieces: emission.data["pieceCount"].as_u64(),
+                                recorded_pieces: if complete {
+                                    emission.data["pieceCount"].as_u64()
+                                } else {
+                                    None
+                                },
+                                missing_pieces: Vec::new(),
+                                dropped: emission.data["dropped"] == true,
+                                reason: if complete {
+                                    "complete_1_to_n"
+                                } else {
+                                    "marked_incomplete"
+                                }
+                                .into(),
+                                occurred_at: created,
+                            },
+                        );
+                    }
+                }
+            }
+            crate::daemon::chat_history::Destination::Incomplete => {
+                tracing::warn!(
+                    target: "nexus::proxy_recorder_feed",
+                    exchange_id = %completed.exchange_id,
+                    "withholding proxy recorder feed ack after uncommitted chat_history failure"
+                );
+                return Err(());
+            }
+        }
+    }
+    if let Some(commit) = plan.commit_state {
+        commit();
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1683,6 +1989,7 @@ for line in sys.stdin:
             feeder: feeder.clone(),
             handler: Arc::new(TestTurnHandler),
             core_events: None,
+            feed_ready: Arc::new(AtomicBool::new(false)),
             shutdown: shutdown.clone(),
         });
 
@@ -1711,5 +2018,108 @@ for line in sys.stdin:
         let _ = client.await;
         let _ = server_task.await;
         feeder.shutdown().await;
+    }
+
+    #[test]
+    fn retry_resets_per_attempt_request_body_and_preserves_first_seq_and_failures() {
+        let mut asm = ExchangeFrameAssembler::new();
+        let body1 = br#"{"messages":[{"role":"user","content":"attempt one"}]}"#;
+        let body2 = br#"{"messages":[{"role":"user","content":"attempt two"}]}"#;
+
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 1, "kind": "request_start", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "binding": { "sessionId": "s1", "program": "sample-program" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]], "ts": 100
+            }))
+            .is_none());
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 2, "kind": "request_piece", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(body1), "ts": 101
+            }))
+            .is_none());
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 3, "kind": "attempt_failed", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 1, "status": 502, "reason": "bad_gateway", "ts": 102
+            }))
+            .is_none());
+        // Proxy sends full request again under the same exchangeId for attempt 2.
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 4, "kind": "request_start", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "binding": { "sessionId": "s1", "program": "sample-program" },
+                "attempt": 2, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]], "ts": 103
+            }))
+            .is_none());
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 5, "kind": "request_piece", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 2, "data": BASE64.encode(body2), "ts": 104
+            }))
+            .is_none());
+        // Stale attempt-1 piece arriving late must be ignored.
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 6, "kind": "request_piece", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(b"stale"), "ts": 105
+            }))
+            .is_none());
+        assert!(asm
+            .ingest_frame(&json!({
+                "spoolSeq": 7, "kind": "response_head", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 2, "status": 200, "headers": [], "ts": 106
+            }))
+            .is_none());
+        let cap = asm
+            .ingest_frame(&json!({
+                "spoolSeq": 8, "kind": "exchange_end", "exchangeId": "ex-retry",
+                "bindingId": "b-1", "attempt": 2, "ok": true, "status": 200, "ts": 107
+            }))
+            .expect("completed retry exchange");
+
+        assert_eq!(cap.first_seq, 1, "must preserve first_seq across retry");
+        assert_eq!(cap.attempt, 2);
+        assert_eq!(cap.failed_attempts.len(), 1);
+        assert_eq!(cap.failed_attempts[0].status, 502);
+        assert_eq!(
+            cap.request_body, body2,
+            "retry request_body must contain only attempt 2 bytes (never concatenated JSON)"
+        );
+    }
+
+    #[test]
+    fn drain_orphans_evicts_capacity_overflow_as_explicit_truncated_exchanges() {
+        let mut asm = ExchangeFrameAssembler::new();
+        for i in 1..=(MAX_PENDING_EXCHANGES + 1) {
+            assert!(asm
+                .ingest_frame(&json!({
+                    "spoolSeq": i as u64,
+                    "kind": "request_start",
+                    "exchangeId": format!("ex-cap-{i}"),
+                    "bindingId": "b-1",
+                    "binding": { "sessionId": "s1", "program": "sample-program" },
+                    "attempt": 1,
+                    "method": "POST",
+                    "path": "/v1/messages",
+                    "query": "",
+                    "headers": [],
+                    "ts": 1000 + i as i64
+                }))
+                .is_none());
+        }
+        let evicted = asm.drain_orphans();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].exchange_id, "ex-cap-1");
+        assert!(!evicted[0].ok);
+        assert!(evicted[0].truncated);
+        assert_eq!(
+            evicted[0].end_reason.as_deref(),
+            Some("pending_capacity_evicted")
+        );
+        assert_eq!(asm.open_exchange_count(), MAX_PENDING_EXCHANGES);
     }
 }

@@ -1139,8 +1139,10 @@ pub(super) async fn handle_query(
                     }
                     if !decision.need_body {
                         if let Some(sid) = step_session_id.as_deref() {
-                            decision.prompt_refs =
-                                state.delivery_confirmation.recent_prompt_refs(sid);
+                            if step_helper_id.is_none() {
+                                decision.prompt_refs =
+                                    state.delivery_confirmation.recent_prompt_refs(sid);
+                            }
                         }
                         if let (Some(sid), Some(ex_id)) =
                             (step_session_id.as_deref(), step_exchange_id.as_deref())

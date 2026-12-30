@@ -416,9 +416,48 @@ pub struct AdapterLaneState {
     pub saw_recent_compaction: bool,
     pub next_event_number: u64,
     pub next_turn_ordinal: u64,
+    /// Ordered ring of `clientMessageId`s already consumed by non-error primary turns on this lane.
+    #[serde(default)]
+    pub consumed_client_message_ids: Vec<String>,
 }
 
+const MAX_CONSUMED_CLIENT_MESSAGE_IDS: usize = 512;
+
 impl AdapterLaneState {
+    /// True when this lane currently holds an open multi-exchange turn (must not be evicted ahead
+    /// of idle lanes).
+    pub fn has_active_turn(&self) -> bool {
+        self.active_turn_id.is_some()
+            || !self.pending_tool_call_ids.is_empty()
+            || self.main_awaiting_tool_result
+    }
+
+    /// True if `client_message_id` has already been consumed by a prior non-error turn on this lane.
+    pub fn is_client_message_consumed(&self, client_message_id: &str) -> bool {
+        let cid = client_message_id.trim();
+        !cid.is_empty()
+            && self
+                .consumed_client_message_ids
+                .iter()
+                .any(|existing| existing == cid)
+    }
+
+    /// Record `client_message_id` as consumed once so equal-text subsequent prompts certify their
+    /// own newly added `clientMessageId` in send order without wall clocks.
+    pub fn consume_client_message_id(&mut self, client_message_id: &str) {
+        let cid = client_message_id.trim();
+        if cid.is_empty() || self.is_client_message_consumed(cid) {
+            return;
+        }
+        self.consumed_client_message_ids.push(cid.to_string());
+        if self.consumed_client_message_ids.len() > MAX_CONSUMED_CLIENT_MESSAGE_IDS {
+            let excess = self
+                .consumed_client_message_ids
+                .len()
+                .saturating_sub(MAX_CONSUMED_CLIENT_MESSAGE_IDS);
+            self.consumed_client_message_ids.drain(..excess);
+        }
+    }
     /// Allocate the next monotonic per-lane event number (1-indexed).
     pub fn next_number(&mut self) -> u64 {
         self.next_event_number = self.next_event_number.saturating_add(1);
@@ -529,6 +568,38 @@ pub fn prompt_text_sha256(text: &str) -> String {
     hex
 }
 
+/// Match the originating Nexus prompt ref for an exchange:
+/// 1. Explicit `clientMessageId` label on the caller (if unconsumed) takes highest priority.
+/// 2. Otherwise match by `last_user_sha256` across `prompt_refs` in send order (oldest first),
+///    skipping any `client_message_id` already consumed on this lane so equal-text prompts `A`
+///    then `B` certify `A` on turn 1 and `B` on turn 2 without wall clocks.
+pub fn match_prompt_origin_ref(
+    prompt_refs: &[PromptOriginRef],
+    last_user_sha256: Option<&str>,
+    caller: &ExchangeCaller,
+    state: &AdapterLaneState,
+) -> Option<PromptOriginRef> {
+    let explicit_cid = caller
+        .labels
+        .get("clientMessageId")
+        .or_else(|| caller.labels.get("client_message_id"))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = explicit_cid {
+        if !state.is_client_message_consumed(cid) {
+            if let Some(found) = prompt_refs.iter().find(|r| r.client_message_id == cid) {
+                return Some(found.clone());
+            }
+        }
+    }
+    let hash = last_user_sha256?;
+    prompt_refs
+        .iter()
+        .find(|r| r.text_sha256 == hash && !state.is_client_message_consumed(&r.client_message_id))
+        .cloned()
+}
+
 /// Remove balanced `<system-reminder>...</system-reminder>` blocks injected inside user or system
 /// text. Unclosed tags are preserved verbatim so real text is never dropped.
 pub fn strip_system_reminders(text: &str) -> String {
@@ -620,13 +691,12 @@ impl ModelExchangeAdapter for FallbackExchangeAdapter {
             let req_summary = req_json.as_ref().and_then(summarize_anthropic_request);
             if let Some(ref s) = req_summary {
                 caller = caller.with_resolved_model(s.model.as_deref());
-                if let Some(ref hash) = s.last_user_sha256 {
-                    matched_prompt = exchange
-                        .prompt_refs
-                        .iter()
-                        .find(|r| r.text_sha256 == *hash)
-                        .cloned();
-                }
+                matched_prompt = match_prompt_origin_ref(
+                    &exchange.prompt_refs,
+                    s.last_user_sha256.as_deref(),
+                    &caller,
+                    state,
+                );
             }
             for ev in anthropic_limits_from_headers(&exchange.response_headers, exchange.occurred_at_ms)
             {

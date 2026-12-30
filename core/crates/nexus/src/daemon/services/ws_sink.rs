@@ -942,6 +942,11 @@ pub struct WsSink {
     /// Per-`(sessionId, helperId)` async mutex serializing turn admission, piece numbering,
     /// recorder observation, stream append, and live fanout before presence effects.
     lane_locks: Arc<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
+    /// Per-turn single-owner decision (`turn_id -> true` when delegated to live proxy `"seen"`
+    /// feed, `false` when owned by native `"reported"` hooks), locked on `pieceSeq == 1` and
+    /// retired on `TurnEnd` so mid-turn feed reconnects/disconnects never split a turn across
+    /// two owners.
+    proxy_turn_decisions: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl WsSink {
@@ -966,6 +971,7 @@ impl WsSink {
             settled_listeners: Arc::new(Mutex::new(None)),
             turn_registry: Arc::new(Mutex::new(TurnLaneRegistry::default())),
             lane_locks: Arc::new(Mutex::new(HashMap::new())),
+            proxy_turn_decisions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1044,7 +1050,46 @@ impl WsSink {
         created: i64,
     ) -> Destination {
         if let Some(gateway) = &self.gateway_stream {
-            if gateway.is_session_proxy_seen_owned(store, sid).await {
+            let turn_key = data
+                .get("turnId")
+                .or_else(|| data.get("turn_id"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|tid| format!("{}\0{}", sid.0, tid));
+            let existing_decision = turn_key.as_ref().and_then(|k| {
+                self.proxy_turn_decisions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(k)
+                    .copied()
+            });
+            let delegated_to_proxy = match existing_decision {
+                Some(decided) => decided,
+                None => {
+                    let decided = gateway.is_session_proxy_seen_owned(store, sid).await;
+                    if let Some(ref k) = turn_key {
+                        let mut map = self
+                            .proxy_turn_decisions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if map.len() >= 1_024 && !map.contains_key(k) {
+                            map.clear();
+                        }
+                        map.insert(k.clone(), decided);
+                    }
+                    decided
+                }
+            };
+            if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
+                if let Some(ref k) = turn_key {
+                    self.proxy_turn_decisions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(k);
+                }
+            }
+            if delegated_to_proxy {
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;

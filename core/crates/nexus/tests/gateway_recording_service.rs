@@ -4182,76 +4182,108 @@ else:
         let release_exchange2 = Arc::new(tokio::sync::Notify::new());
         let release_exchange2_srv = release_exchange2.clone();
         let server_task = tokio::spawn(async move {
-            let Ok((stream, _)) = listener.accept().await else {
+            // Connection 1: stream Exchange 1 + interleaved probe (spoolSeq 1..=10) until ack=10.
+            let Ok((stream1, _)) = listener.accept().await else {
                 return;
             };
-            let (mut r, mut w) = tokio::io::split(stream);
-            let len = r.read_u32().await.unwrap() as usize;
-            let mut hs = vec![0u8; len];
-            r.read_exact(&mut hs).await.unwrap();
-            let hs_val: serde_json::Value = serde_json::from_slice(&hs).unwrap();
-            assert_eq!(hs_val["token"], expected_token);
+            let (mut r1, mut w1) = tokio::io::split(stream1);
+            let len1 = r1.read_u32().await.unwrap() as usize;
+            let mut hs1 = vec![0u8; len1];
+            r1.read_exact(&mut hs1).await.unwrap();
+            let hs1_val: serde_json::Value = serde_json::from_slice(&hs1).unwrap();
+            assert_eq!(hs1_val["token"], expected_token);
+            assert_eq!(hs1_val["afterSeq"], 0);
 
-            let ready = json!({
+            let ready1 = json!({
                 "version": 1, "ok": true, "instanceId": "proxy-join-1",
                 "oldestAvailableSeq": 1, "lastAckedSeq": 0
             })
             .to_string();
-            w.write_all(&(ready.len() as u32).to_be_bytes()).await.unwrap();
-            w.write_all(ready.as_bytes()).await.unwrap();
-            w.flush().await.unwrap();
-
-            // Stream Exchange 1 + interleaved probe (spoolSeq 1..=10).
+            w1.write_all(&(ready1.len() as u32).to_be_bytes()).await.unwrap();
+            w1.write_all(ready1.as_bytes()).await.unwrap();
             for f in &frames[..10] {
                 let bytes = f.to_string().into_bytes();
-                w.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
-                w.write_all(&bytes).await.unwrap();
+                w1.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                w1.write_all(&bytes).await.unwrap();
             }
-            w.flush().await.unwrap();
-
-            // Spawn background ack reader so ack=10 is observed before Exchange 2 streams.
-            let max_ack_reader = max_ack_srv.clone();
-            let ack_reader = tokio::spawn(async move {
-                while let Ok(Ok(ack_len)) =
-                    tokio::time::timeout(Duration::from_secs(10), r.read_u32()).await
-                {
-                    let mut buf = vec![0u8; ack_len as usize];
-                    if r.read_exact(&mut buf).await.is_err() {
-                        break;
-                    }
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                        if let Some(seq) = v["ack"].as_u64() {
-                            max_ack_reader.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
-                            if seq >= 15 {
-                                break;
-                            }
+            w1.flush().await.unwrap();
+            while let Ok(Ok(ack_len)) =
+                tokio::time::timeout(Duration::from_secs(10), r1.read_u32()).await
+            {
+                let mut buf = vec![0u8; ack_len as usize];
+                if r1.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                    if let Some(seq) = v["ack"].as_u64() {
+                        max_ack_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                        if seq >= 10 {
+                            break;
                         }
                     }
                 }
-            });
+            }
+            drop((r1, w1));
 
-            // Wait until the test kills the recorder mid-turn, then stream Exchange 2 (11..=15).
+            // Wait until the test restarts BOTH the Core handler AND child hook-runner mid-turn,
+            // then accept Connection 2 with `afterSeq == 10` and stream Exchange 2 (11..=15).
             release_exchange2_srv.notified().await;
+            let Ok((stream2, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut r2, mut w2) = tokio::io::split(stream2);
+            let len2 = r2.read_u32().await.unwrap() as usize;
+            let mut hs2 = vec![0u8; len2];
+            r2.read_exact(&mut hs2).await.unwrap();
+            let hs2_val: serde_json::Value = serde_json::from_slice(&hs2).unwrap();
+            assert_eq!(hs2_val["token"], expected_token);
+            assert_eq!(hs2_val["afterSeq"], 10);
+
+            let ready2 = json!({
+                "version": 1, "ok": true, "instanceId": "proxy-join-1",
+                "oldestAvailableSeq": 1, "lastAckedSeq": 10
+            })
+            .to_string();
+            w2.write_all(&(ready2.len() as u32).to_be_bytes()).await.unwrap();
+            w2.write_all(ready2.as_bytes()).await.unwrap();
             for f in &frames[10..] {
                 let bytes = f.to_string().into_bytes();
-                w.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
-                w.write_all(&bytes).await.unwrap();
+                w2.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                w2.write_all(&bytes).await.unwrap();
             }
-            w.flush().await.unwrap();
-            let _ = ack_reader.await;
+            w2.flush().await.unwrap();
+            while let Ok(Ok(ack_len)) =
+                tokio::time::timeout(Duration::from_secs(10), r2.read_u32()).await
+            {
+                let mut buf = vec![0u8; ack_len as usize];
+                if r2.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                    if let Some(seq) = v["ack"].as_u64() {
+                        max_ack_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                        if seq >= 15 {
+                            break;
+                        }
+                    }
+                }
+            }
         });
 
-        let shutdown = CancellationToken::new();
-        let handler = Arc::new(AdapterRegistryExchangeHandler::new(
+        let shutdown1 = CancellationToken::new();
+        let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler1 = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
             nexus::harness_registry::builtin_model_exchange_adapters(),
         ));
-        let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+        let client_task1 = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
             nexus_home: nexus_home.clone(),
             store: store.clone(),
             feeder: feeder.clone(),
-            handler,
+            handler: handler1,
             core_events: Some(hub.clone()),
-            shutdown: shutdown.clone(),
+            feed_ready: Arc::clone(&feed_ready),
+            shutdown: shutdown1.clone(),
         });
 
         // Wait for Exchange 1 (3 pieces) to commit and proxy ack to reach seq 10.
@@ -4270,11 +4302,34 @@ else:
         .await
         .expect("Exchange 1 must commit 3 pieces and ack seq 10 before mid-turn kill");
 
-        // Kill the recorder mid-turn (tearing down hook-runner) BEFORE Exchange 2 arrives.
+        // Simulate FULL Core restart + child recorder kill mid-turn AFTER ack=10:
+        // drop the entire feed client & handler AND shut down hook-runner, then construct a
+        // brand-new persistent AdapterRegistryExchangeHandler::open(&nexus_home, ...) and reconnect!
+        shutdown1.cancel();
+        let _ = client_task1.await;
+        assert!(
+            !feed_ready.load(std::sync::atomic::Ordering::Acquire),
+            "feed_ready must reset to false on client shutdown"
+        );
         if let Some(sup) = feeder.supervisor() {
             sup.shutdown().await;
         }
         release_exchange2.notify_one();
+
+        let shutdown = CancellationToken::new();
+        let handler2 = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            nexus_home: nexus_home.clone(),
+            store: store.clone(),
+            feeder: feeder.clone(),
+            handler: handler2,
+            core_events: Some(hub.clone()),
+            feed_ready: Arc::clone(&feed_ready),
+            shutdown: shutdown.clone(),
+        });
 
         // Wait for the certifying `turn_recorded` receipt after recorder respawn & replay!
         let receipt = tokio::time::timeout(Duration::from_secs(10), async {
@@ -4340,7 +4395,11 @@ else:
             sid.clone(),
             nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
         )])));
-        gw.attach_proxy_seen_ownership(proxy_slots, vec!["claude".to_string()]);
+        gw.attach_proxy_seen_ownership(
+            proxy_slots,
+            vec!["claude".to_string()],
+            Arc::clone(&feed_ready),
+        );
         use nexus_contracts::EventSink as _;
         let sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
             .with_gateway_stream(gw);
@@ -4399,6 +4458,544 @@ else:
             owner_count, 1,
             "native hooks on a ProxySlot::Generic adapted session must not create dangling owner rows"
         );
+
+        shutdown.cancel();
+        let _ = client_task.await;
+        let _ = server_task.await;
+        feeder.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_feed_handles_sqlite_fallback_incomplete_replay_helper_isolation_and_unavailable_feed()
+    {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine as _;
+        use nexus::daemon::core_events::{
+            CoreEventFilter, CoreEventHub, SubscriberDelivery, EVENT_LIVE_PIECE, EVENT_LIVE_UNREAD,
+        };
+        use nexus::daemon::proxy_control::recorder_feed::{
+            load_recorder_feed_cursor, spawn_proxy_recorder_feed_client,
+            AdapterRegistryExchangeHandler, CapturedProxyExchange, ProxyExchangeHandler,
+            ProxyRecorderFeedClientConfig, RecorderFeedEndpoint, RECORDER_FEED_ENDPOINT_FILENAME,
+        };
+        use nexus_contracts::EventSink as _;
+        use nexus_harness_core::wire::prompt_text_sha256;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+
+        // 1. Helper isolation on Codex: main tool_use -> same-session labeled helper chat ->
+        //    main tool_result must keep main pending tool_call_ids and turnId intact, while
+        //    isolating helper pieces under helperId with zero main prompt_refs.
+        let handler_iso = AdapterRegistryExchangeHandler::new(
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        );
+        let main_prompt = "Check repo status.";
+        let main_hash = prompt_text_sha256(main_prompt);
+        let main_req1 = serde_json::to_vec(&json!({
+            "model": "gpt-5-codex",
+            "stream": true,
+            "input": [{ "role": "user", "content": main_prompt }]
+        }))
+        .unwrap();
+        let main_resp1 = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_m1\",\"model\":\"gpt-5-codex\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_main_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"git status\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m1\",\"status\":\"completed\"}}\n\n",
+        );
+        let ex_main1 = CapturedProxyExchange {
+            first_seq: 1,
+            last_seq: 3,
+            exchange_id: "ex-codex-main-1".into(),
+            binding_id: "b-codex".into(),
+            binding: json!({ "sessionId": "s_codex_iso", "agentId": "a_codex_iso", "program": "codex" }),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            query: String::new(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: main_req1,
+            step: Some(json!({ "stepNumber": 1 })),
+            prompt_refs: json!([{ "clientMessageId": "cm_main_1", "textSha256": main_hash }]),
+            hook_changes: Vec::new(),
+            before_headers: None,
+            before_body: None,
+            failed_attempts: Vec::new(),
+            status: Some(200),
+            response_headers: vec![("content-type".into(), "text/event-stream".into())],
+            response_chunks: vec![main_resp1.as_bytes().to_vec()],
+            response_hook_outcomes: Vec::new(),
+            ok: true,
+            end_reason: None,
+            stopped_by_hook: false,
+            truncated: false,
+            ts_ms: 1_798_600_100_000,
+        };
+        let plan_m1 = handler_iso.plan_exchange(&ex_main1);
+        assert!(plan_m1.pieces.iter().all(|p| p.data.get("helperId").is_none()));
+        let main_turn_id = plan_m1.pieces[0].data["turnId"].as_str().unwrap().to_string();
+        plan_m1.commit_state.unwrap()();
+
+        // Interleaved labeled helper chat on the SAME session!
+        let helper_req = serde_json::to_vec(&json!({
+            "model": "gpt-5-codex",
+            "stream": true,
+            "input": [{ "role": "user", "content": main_prompt }]
+        }))
+        .unwrap();
+        let helper_resp = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_h1\",\"model\":\"gpt-5-codex\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"helper reply\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_h1\",\"status\":\"completed\"}}\n\n",
+        );
+        let ex_helper = CapturedProxyExchange {
+            first_seq: 4,
+            last_seq: 6,
+            exchange_id: "ex-codex-helper-1".into(),
+            binding_id: "b-codex".into(),
+            binding: json!({
+                "sessionId": "s_codex_iso",
+                "agentId": "a_codex_iso",
+                "program": "codex",
+                "labels": { "helperId": "helper-sub-1" }
+            }),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            query: String::new(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: helper_req,
+            step: Some(json!({ "stepNumber": 2 })),
+            prompt_refs: json!([{ "clientMessageId": "cm_main_1", "textSha256": main_hash }]),
+            hook_changes: Vec::new(),
+            before_headers: None,
+            before_body: None,
+            failed_attempts: Vec::new(),
+            status: Some(200),
+            response_headers: vec![("content-type".into(), "text/event-stream".into())],
+            response_chunks: vec![helper_resp.as_bytes().to_vec()],
+            response_hook_outcomes: Vec::new(),
+            ok: true,
+            end_reason: None,
+            stopped_by_hook: false,
+            truncated: false,
+            ts_ms: 1_798_600_101_000,
+        };
+        let plan_h = handler_iso.plan_exchange(&ex_helper);
+        assert!(
+            plan_h
+                .pieces
+                .iter()
+                .all(|p| p.data["helperId"] == "helper-sub-1" && p.data.get("clientMessageId").is_none()),
+            "helper chat must be isolated under helperId with zero main-session clientMessageId"
+        );
+        plan_h.commit_state.unwrap()();
+
+        // Main tool_result resumes the exact original main turn!
+        let main_req2 = serde_json::to_vec(&json!({
+            "model": "gpt-5-codex",
+            "stream": true,
+            "input": [
+                { "type": "function_call_output", "call_id": "call_main_1", "output": "clean" }
+            ]
+        }))
+        .unwrap();
+        let main_resp2 = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_m2\",\"model\":\"gpt-5-codex\"}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Tree is clean.\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_m2\",\"status\":\"completed\"}}\n\n",
+        );
+        let ex_main2 = CapturedProxyExchange {
+            first_seq: 7,
+            last_seq: 9,
+            exchange_id: "ex-codex-main-2".into(),
+            binding_id: "b-codex".into(),
+            binding: json!({ "sessionId": "s_codex_iso", "agentId": "a_codex_iso", "program": "codex" }),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/responses".into(),
+            query: String::new(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: main_req2,
+            step: Some(json!({ "stepNumber": 3 })),
+            prompt_refs: json!([]),
+            hook_changes: Vec::new(),
+            before_headers: None,
+            before_body: None,
+            failed_attempts: Vec::new(),
+            status: Some(200),
+            response_headers: vec![("content-type".into(), "text/event-stream".into())],
+            response_chunks: vec![main_resp2.as_bytes().to_vec()],
+            response_hook_outcomes: Vec::new(),
+            ok: true,
+            end_reason: None,
+            stopped_by_hook: false,
+            truncated: false,
+            ts_ms: 1_798_600_102_000,
+        };
+        let plan_m2 = handler_iso.plan_exchange(&ex_main2);
+        let end_m2 = plan_m2.pieces.last().expect("main TurnEnd");
+        assert_eq!(end_m2.kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(end_m2.data["turnId"], main_turn_id);
+        assert_eq!(end_m2.data["clientMessageId"], "cm_main_1");
+        assert!(end_m2.data.get("helperId").is_none());
+
+        // 2. SQLite fallback partial replay + incomplete TurnEnd + next session drains +
+        //    unavailable feed native fallback + mid-turn stability + explicit recorder_gap notice.
+        let tmp = tempfile::tempdir().unwrap();
+        let nexus_home = tmp.path().join("nexus-home");
+        let runtime_dir = nexus_home.join("runtime");
+        fs::create_dir_all(&runtime_dir).unwrap();
+        let fake_bin = write_fake_pact_recorder(&tmp.path().join("fake-pact-recorder.py"), false);
+        let cfg = resolve_pact_writer_config_with_explicit_binary(&nexus_home, Some(fake_bin), None)
+            .unwrap()
+            .unwrap();
+        let db = nexus_store::DaemonStore::open(nexus_home.join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let sid1 = seed_test_session(&store, "a_fb_1", "s_fb_1", "claude").await;
+        let sid2 = seed_test_session(&store, "a_fb_2", "s_fb_2", "claude").await;
+        let hub = Arc::new(CoreEventHub::new());
+        let (piece_sub, _) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let (notice_sub, _) = hub.subscribe(CoreEventFilter {
+            events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+            ..Default::default()
+        });
+        let feeder = PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store.clone()), Some(hub.clone()))
+            .await
+            .expect("start feeder");
+
+        // Unavailable feed (`feed_ready == false`): native hook turn MUST NOT be suppressed, AND
+        // flipping `feed_ready = true` mid-turn must keep the open native turn on native hooks.
+        let feed_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gw = nexus::daemon::gateway_stream_socket::GatewayStreamPublisher::new(64);
+        gw.attach_core_events(hub.clone());
+        gw.attach_daemon_pact_recorder(feeder.clone());
+        let proxy_slots = Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+            sid2.clone(),
+            nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
+        )])));
+        gw.attach_proxy_seen_ownership(
+            proxy_slots,
+            vec!["claude".to_string()],
+            Arc::clone(&feed_ready),
+        );
+        let sink = nexus::daemon::services::ws_sink::WsSink::new(64, Some(store.clone()))
+            .with_gateway_stream(gw);
+        sink.attach_core_events(hub.clone());
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid2.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "native while feed down" }),
+        })
+        .await;
+        // Feed becomes ready mid-turn: remaining pieces of this native turn stay on native hooks!
+        feed_ready.store(true, std::sync::atomic::Ordering::Release);
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid2.clone(),
+            kind: AgentUpdateKind::Text,
+            data: json!({ "text": "native reply after feed up" }),
+        })
+        .await;
+        sink.emit(nexus_contracts::WsEvent::AgentUpdate {
+            session_id: sid2.clone(),
+            kind: AgentUpdateKind::TurnEnd,
+            data: json!({}),
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let committed: usize = read_committed_batches(&cfg.hooks_root)
+                    .iter()
+                    .map(|b| b["events"].as_array().map_or(0, Vec::len))
+                    .sum();
+                if committed >= 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("native turn started while feed unavailable must commit cleanly to PACT");
+        feed_ready.store(false, std::sync::atomic::Ordering::Release);
+
+        // Now force PACT spool into ENOSPC so proxy-seen turns fall back to SQLite plain pieces,
+        // pre-insert piece 1 (simulating partial replay before disconnect), stream a recorder_gap
+        // + truncated incomplete exchange on sid1 followed by a healthy exchange on sid2.
+        feeder.spool().set_simulated_enospc(true);
+        let pre_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [{ "role": "user", "content": "incomplete fallback prompt" }]
+        }))
+        .unwrap();
+        let sock_path = runtime_dir.join("proxy-recorder-feed.sock");
+        let token_path = runtime_dir.join("recorder-feed.token");
+        fs::write(&token_path, "fallback-tok").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            runtime_dir.join(RECORDER_FEED_ENDPOINT_FILENAME),
+            serde_json::to_vec(&RecorderFeedEndpoint {
+                version: 1,
+                transport: "unix".into(),
+                address: sock_path.to_string_lossy().into_owned(),
+                token_path: token_path.to_string_lossy().into_owned(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ok_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [{ "role": "user", "content": "next session drains" }]
+        }))
+        .unwrap();
+        let ok_sse = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok2\",\"model\":\"claude-sonnet-4-6\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"drained\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let frames = vec![
+            // Explicit recorder_gap frame -> must publish visible gap notice.
+            json!({ "spoolSeq": 1, "kind": "recorder_gap", "reason": "queue_overflow", "droppedCount": 2, "ts": 2000 }),
+            // Incomplete exchange on sid1 (status 500 -> incomplete TurnEnd in SQLite fallback).
+            json!({
+                "spoolSeq": 2, "kind": "request_start", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "binding": { "sessionId": sid1.0, "agentId": "a_fb_1", "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]], "ts": 2001
+            }),
+            json!({
+                "spoolSeq": 3, "kind": "request_piece", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&pre_req), "ts": 2002
+            }),
+            json!({
+                "spoolSeq": 4, "kind": "response_head", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "status": 500, "headers": [], "ts": 2003
+            }),
+            json!({
+                "spoolSeq": 5, "kind": "exchange_end", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "ok": false, "status": 500, "ts": 2004
+            }),
+            // Next session (sid2) healthy exchange -> must drain and certify complete in SQLite fallback!
+            json!({
+                "spoolSeq": 6, "kind": "request_start", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "binding": { "sessionId": sid2.0, "agentId": "a_fb_2", "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]], "ts": 2005
+            }),
+            json!({
+                "spoolSeq": 7, "kind": "request_piece", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(&ok_req), "ts": 2006
+            }),
+            json!({
+                "spoolSeq": 8, "kind": "response_head", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "status": 200,
+                "headers": [["content-type", "text/event-stream"]], "ts": 2007
+            }),
+            json!({
+                "spoolSeq": 9, "kind": "response_piece", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(ok_sse.as_bytes()), "ts": 2008
+            }),
+            json!({
+                "spoolSeq": 10, "kind": "exchange_end", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "ok": true, "status": 200, "ts": 2009
+            }),
+        ];
+
+        // Pre-seed piece 1 of `seen-turn-ex-fb-inc` in SQLite plain history to prove identical
+        // partial replay does NOT fail with UNIQUE(turn_position, seq)!
+        let pre_handler = AdapterRegistryExchangeHandler::new(
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        );
+        let pre_plan = pre_handler.plan_exchange(&CapturedProxyExchange {
+            first_seq: 2,
+            last_seq: 5,
+            exchange_id: "ex-fb-inc".into(),
+            binding_id: "b-1".into(),
+            binding: json!({ "sessionId": sid1.0, "agentId": "a_fb_1", "program": "claude" }),
+            attempt: 1,
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            query: String::new(),
+            request_headers: vec![("content-type".into(), "application/json".into())],
+            request_body: pre_req.clone(),
+            step: None,
+            prompt_refs: json!([]),
+            hook_changes: Vec::new(),
+            before_headers: None,
+            before_body: None,
+            failed_attempts: Vec::new(),
+            status: Some(500),
+            response_headers: Vec::new(),
+            response_chunks: Vec::new(),
+            response_hook_outcomes: Vec::new(),
+            ok: false,
+            end_reason: None,
+            stopped_by_hook: false,
+            truncated: false,
+            ts_ms: 2001,
+        });
+        let piece1 = &pre_plan.pieces[0];
+        let dest1 = nexus::daemon::chat_history::record(
+            &store,
+            &piece1.session_id,
+            piece1.kind,
+            &piece1.data,
+            2001,
+            false,
+            true,
+        )
+        .await
+        .expect("pre-seed piece 1 in plain sqlite");
+        assert_eq!(dest1, nexus::daemon::chat_history::Destination::Plain);
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+        let max_ack = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let max_ack_srv = Arc::clone(&max_ack);
+        let server_task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (mut r, mut w) = tokio::io::split(stream);
+            let len = r.read_u32().await.unwrap() as usize;
+            let mut hs = vec![0u8; len];
+            r.read_exact(&mut hs).await.unwrap();
+            let ready = json!({
+                "version": 1, "ok": true, "instanceId": "proxy-fb-1",
+                "oldestAvailableSeq": 1, "lastAckedSeq": 0
+            })
+            .to_string();
+            w.write_all(&(ready.len() as u32).to_be_bytes()).await.unwrap();
+            w.write_all(ready.as_bytes()).await.unwrap();
+            for f in &frames {
+                let bytes = f.to_string().into_bytes();
+                w.write_all(&(bytes.len() as u32).to_be_bytes()).await.unwrap();
+                w.write_all(&bytes).await.unwrap();
+            }
+            w.flush().await.unwrap();
+            while let Ok(Ok(ack_len)) =
+                tokio::time::timeout(Duration::from_secs(10), r.read_u32()).await
+            {
+                let mut buf = vec![0u8; ack_len as usize];
+                if r.read_exact(&mut buf).await.is_err() {
+                    break;
+                }
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                    if let Some(seq) = v["ack"].as_u64() {
+                        max_ack_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
+                        if seq >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let shutdown = CancellationToken::new();
+        let handler = Arc::new(AdapterRegistryExchangeHandler::open(
+            &nexus_home,
+            nexus::harness_registry::builtin_model_exchange_adapters(),
+        ));
+        let client_task = spawn_proxy_recorder_feed_client(ProxyRecorderFeedClientConfig {
+            nexus_home: nexus_home.clone(),
+            store: store.clone(),
+            feeder: feeder.clone(),
+            handler,
+            core_events: Some(hub.clone()),
+            feed_ready: Arc::clone(&feed_ready),
+            shutdown: shutdown.clone(),
+        });
+
+        // Wait for proxy ACK to reach 10 (proving incomplete TurnEnd did NOT disconnect forever
+        // AND next session drained cleanly!).
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while max_ack.load(std::sync::atomic::Ordering::Acquire) < 10 {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("SQLite fallback incomplete replay must advance ACK and drain next session");
+        assert_eq!(load_recorder_feed_cursor(&nexus_home).acked_seq, 10);
+
+        // Verify explicit recorder_gap notice was published on CoreEventHub.
+        let saw_gap_notice = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let SubscriberDelivery::Frame { frame, .. } = notice_sub.next().await {
+                    if frame.data["reason"] == "proxy_recorder_gap" {
+                        return true;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(saw_gap_notice, "recorder_gap must emit explicit operator notice");
+
+        // Verify receipts: sid1 incomplete TurnEnd MUST have complete=false; sid2 MUST have complete=true.
+        let mut saw_sid1_incomplete = false;
+        let mut saw_sid2_complete = false;
+        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_sid1_incomplete || !saw_sid2_complete {
+                if let SubscriberDelivery::Frame { frame, .. } = piece_sub.next().await {
+                    if frame.data["pieceKind"] == "turn_recorded" {
+                        if frame.data["sessionId"] == sid1.0 && frame.data["turnId"] == "seen-turn-ex-fb-inc" {
+                            assert_eq!(frame.data["complete"], false);
+                            saw_sid1_incomplete = true;
+                        }
+                        if frame.data["sessionId"] == sid2.0 && frame.data["turnId"] == "seen-turn-ex-fb-ok" {
+                            assert_eq!(frame.data["complete"], true);
+                            saw_sid2_complete = true;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(saw_sid1_incomplete, "incomplete SQLite fallback turn must emit non-certifying receipt");
+        assert!(saw_sid2_complete, "subsequent session turn must drain and certify complete");
+
+        // Verify sid1 row in chat_turn_owners has owner='sqlite', incomplete=1, finished IS NOT NULL.
+        let row1 = store
+            .identity_conn()
+            .query(
+                "SELECT owner, incomplete, finished FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = 'seen-turn-ex-fb-inc'",
+                libsql::params![sid1.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .expect("sid1 fallback row");
+        assert_eq!(row1.get::<String>(0).unwrap(), "sqlite");
+        assert_eq!(row1.get::<i64>(1).unwrap(), 1);
+        assert!(row1.get::<Option<i64>>(2).unwrap().is_some());
 
         shutdown.cancel();
         let _ = client_task.await;

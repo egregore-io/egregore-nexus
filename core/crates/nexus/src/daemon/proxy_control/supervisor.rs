@@ -2659,6 +2659,37 @@ async fn run_supervisor_loop(
             drop(child_stdin);
             terminate_child_gracefully(&mut child, Duration::from_secs(2)).await;
             clear_managed_proxy_lease_if_pid(state.nexus_home_path(), slot, child_pid);
+            // Compatibility fallback: older generic proxy builds reject unknown `"recorderFeed"`
+            // config keys on startup. Strip `"recorderFeed"` from `proxy.json` and remove the
+            // stale feed endpoint descriptor so the proxy starts cleanly and native `"reported"`
+            // hooks remain the single PACT owner until a feed-capable proxy is installed.
+            if slot == ProxySlot::Generic && detail.contains("recorderFeed") {
+                if let Ok(raw) = std::fs::read_to_string(&provisioned.proxy_config_path) {
+                    if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if let Some(obj) = doc.as_object_mut() {
+                            if obj.remove("recorderFeed").is_some() {
+                                if let Ok(updated) = serde_json::to_vec_pretty(&doc) {
+                                    let _ = std::fs::write(&provisioned.proxy_config_path, updated);
+                                }
+                                let _ = std::fs::remove_file(
+                                    state
+                                        .nexus_home_path()
+                                        .join("runtime")
+                                        .join(super::recorder_feed::RECORDER_FEED_ENDPOINT_FILENAME),
+                                );
+                                tracing::warn!(
+                                    target: "nexus::proxy",
+                                    event = "proxy.supervisor.recorder_feed_unsupported",
+                                    proxy_slot = slot.as_str(),
+                                    "installed generic proxy rejected recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
+                                );
+                                is_restart = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(tx) = initial_ready_tx.take() {
                 // SAFE-IGNORE: caller may have dropped wait_initial_ready receiver after timeout.
                 let _ = tx.send(Err(detail));

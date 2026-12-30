@@ -2157,12 +2157,14 @@ impl PactRecorderFeeder {
         let agent_id = binding.agent_id.clone();
         let approx_bytes = data.to_string().len().saturating_add(512);
         if approx_bytes > MAX_SINGLE_EVENT_BYTES {
-            if let Some(ref tid) = turn_id {
-                let _ = self
-                    .spool
+            let durable_drop_recorded = if let Some(ref tid) = turn_id {
+                self.spool
                     .mark_turn_dropped(&session_id.0, helper_id.as_deref(), tid, "frame_too_large")
-                    .await;
-            }
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
             self.notify_turn_dropped(
                 Some(agent_id),
                 &session_id.0,
@@ -2175,9 +2177,14 @@ impl PactRecorderFeeder {
                 session = %session_id,
                 approx_bytes,
                 limit = MAX_SINGLE_EVENT_BYTES,
+                durable_drop_recorded,
                 "daemon PACT feeder rejected oversized event exceeding singleton frame limit"
             );
-            return Ok(false);
+            return if durable_drop_recorded {
+                Ok(true)
+            } else {
+                Err("frame_too_large_drop_not_persisted")
+            };
         }
 
         let piece = SpoolPieceInput {

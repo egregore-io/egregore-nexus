@@ -85,16 +85,13 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
             caller = caller.with_resolved_model(s.model.as_deref());
         }
 
-        let matched_prompt: Option<PromptOriginRef> = req_summary
-            .as_ref()
-            .and_then(|s| s.last_user_sha256.as_deref())
-            .and_then(|hash| {
-                exchange
-                    .prompt_refs
-                    .iter()
-                    .find(|r| r.text_sha256 == hash)
-                    .cloned()
-            });
+        let matched_prompt: Option<PromptOriginRef> =
+            nexus_harness_core::wire::match_prompt_origin_ref(
+                &exchange.prompt_refs,
+                req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
+                &caller,
+                state,
+            );
 
         let classification_kind = if !is_openai {
             RequestKind::Unknown
@@ -462,6 +459,11 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                         obj.insert("pieceSeq".into(), json!(state.next_turn_piece_seq()));
                     }
                 }
+                if !http_error && !saw_error_event {
+                    if let Some(cid) = state.active_turn_client_message_id.clone() {
+                        state.consume_client_message_id(&cid);
+                    }
+                }
                 state.main_awaiting_tool_result = true;
             } else if let Some(ref tid) = turn_id {
                 for piece in &mut recorder_pieces {
@@ -487,6 +489,11 @@ impl ModelExchangeAdapter for CodexExchangeAdapter {
                     kind: AgentUpdateKind::TurnEnd,
                     data: Value::Object(obj),
                 });
+                if !http_error && !saw_error_event {
+                    if let Some(cid) = state.active_turn_client_message_id.clone() {
+                        state.consume_client_message_id(&cid);
+                    }
+                }
                 state.finish_active_turn();
             }
         }
