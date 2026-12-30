@@ -274,6 +274,7 @@ fn start_fake_read_server(
     hooks_root: &Path,
     kill_mid_read: Arc<AtomicBool>,
     read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    read_started: Option<Arc<AtomicBool>>,
     disconnect_observed: Option<Arc<AtomicBool>>,
 ) -> FakeReadServerGuard {
     use std::os::unix::fs::PermissionsExt;
@@ -317,6 +318,7 @@ fn start_fake_read_server(
                     let shut_w = Arc::clone(&shut_bg);
                     let kill_w = Arc::clone(&kill_mid_read);
                     let delay_w = Arc::clone(&read_delay_ms);
+                    let started_w = read_started.clone();
                     let disc_w = disconnect_observed.clone();
                     std::thread::spawn(move || {
                         let mut writer = stream.try_clone().unwrap();
@@ -332,6 +334,9 @@ fn start_fake_read_server(
                             };
                             if n == 0 {
                                 break;
+                            }
+                            if let Some(ref flag) = started_w {
+                                flag.store(true, Ordering::Release);
                             }
                             if kill_w.load(Ordering::Acquire) {
                                 // Simulate recorder killed during an in-flight read: drop socket!
@@ -446,6 +451,7 @@ impl PactTestFixture {
             Arc::clone(&kill_mid_read),
             Arc::clone(&read_delay_ms),
             None,
+            None,
         ));
         #[cfg(not(unix))]
         let read_server = None;
@@ -503,11 +509,16 @@ impl PactTestFixture {
     }
 
     #[cfg(unix)]
-    fn restart_read_server(&mut self, disconnect_observed: Option<Arc<AtomicBool>>) {
+    fn restart_read_server(
+        &mut self,
+        read_started: Option<Arc<AtomicBool>>,
+        disconnect_observed: Option<Arc<AtomicBool>>,
+    ) {
         self.read_server = Some(start_fake_read_server(
             &self.hooks_root,
             Arc::clone(&self.kill_mid_read),
             Arc::clone(&self.read_delay_ms),
+            read_started,
             disconnect_observed,
         ));
     }
@@ -598,7 +609,7 @@ async fn insert_session(store: &Store, session_id: &str, agent_id: &str, name: &
 
 #[tokio::test]
 async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates() {
-    let fx = PactTestFixture::create();
+    let mut fx = PactTestFixture::create();
     let store = migrated().await;
     insert_session(&store, "sess_long", "ag_long", "longchat").await;
 
@@ -641,7 +652,11 @@ async fn pact_history_paginates_back_to_first_turn_with_zero_drops_or_duplicates
 
     // Upgrade leaves the original recordings in place, outside the default tree.
     let custom = fx.nexus_home.join("existing chat archive");
+    fx.stop_read_server();
     fs::rename(fx.hooks_root.parent().unwrap(), &custom).unwrap();
+    fx.hooks_root = custom.join("hooks");
+    #[cfg(unix)]
+    fx.restart_read_server(None, None);
     fs::write(fx.nexus_home.join("nexus.toml"),
         format!("[recording]\nroot = {}\n", json!(custom))).unwrap();
     let state = fx.state_with(store);
@@ -4036,15 +4051,7 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
 
     let mut fx = PactTestFixture::create();
     let settings = fx.nexus_home.join("nexus.toml");
-    let db_path = fx.nexus_home.join("nexus.db");
-    let tx_path = fx.nexus_home.join("transport.db");
-    let daemon_store = nexus_store::DaemonStore::open_with_transport(
-        &db_path.to_string_lossy(),
-        &tx_path.to_string_lossy(),
-    )
-    .await
-    .unwrap();
-    let store = Arc::new(daemon_store.compatibility_store());
+    let store = migrated().await;
     let sid = SessionId("sess_toggle_live".into());
     insert_session(&store, &sid.0, "ag_toggle", "togglechat").await;
 
@@ -4163,7 +4170,7 @@ async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mi
     //    record turn 3 via recorder -> newest page serves turn 3 from recorder, and older page
     //    still loads plain turn 2 cleanly!
     fx.set_plugin_enabled(true);
-    fx.restart_read_server(None);
+    fx.restart_read_server(None, None);
     fs::write(&settings, "[recording]\nenabled=true\n").unwrap();
     let turn_id_3 = emit_turn(&state, &sid, "recorded back on", "recorder reply three").await;
     let mut rec_rows_3 = rec_rows_1;
@@ -4234,9 +4241,13 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
     };
 
     let mut fx = PactTestFixture::create();
+    let read_started = Arc::new(AtomicBool::new(false));
     let disconnect_observed = Arc::new(AtomicBool::new(false));
     fx.read_delay_ms.store(5_000, Ordering::Release);
-    fx.restart_read_server(Some(Arc::clone(&disconnect_observed)));
+    fx.restart_read_server(
+        Some(Arc::clone(&read_started)),
+        Some(Arc::clone(&disconnect_observed)),
+    );
 
     let store = migrated().await;
     insert_session(&store, "sess_cancel", "ag_cancel", "cancelchat").await;
@@ -4296,8 +4307,15 @@ async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
         .await
         .unwrap();
 
-    // Let Nexus open the slow read on the recorder, then cancel by closing the IPC socket.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait until Nexus has actually dispatched the slow read to the recorder, then cancel by
+    // closing the IPC client socket.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !read_started.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("session.history IPC query must reach the recorder read server");
     drop(stream);
 
     // Nexus must drop the in-flight `session.history` future and close the recorder read socket

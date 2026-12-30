@@ -3016,33 +3016,9 @@ async fn fetch_pact_turns_page_single_origin(
         }
 
         let oldest_starts_with_user = chunk_starts_clean_turn_boundary(&page.records);
-        let single_unfinished_turn_chunk = !oldest_starts_with_user
-            && (page
-                .records
-                .first()
-                .and_then(extract_stamped_turn_id)
-                .is_some_and(|first_tid| {
-                    !combined_seam.seen_turn_ids.contains(&first_tid)
-                        && page.records.iter().all(|r| {
-                            extract_stamped_turn_id(r).as_deref() == Some(first_tid.as_str())
-                        })
-                })
-                || (page
-                    .records
-                    .iter()
-                    .all(|r| extract_stamped_turn_id(r).is_none() && !is_user_input_row(r))
-                    && combined_seam.seen_step_ids.is_empty()
-                    && combined_seam.seen_step_nums.is_empty()));
         chunks_newest_to_oldest.push(page.records);
 
         if !file_has_before {
-            break;
-        }
-
-        // Fast exit for a very long turn (e.g. thousands of records): the first chunk already
-        // gives the newest slice of this turn, so return it right away with `continuesBefore: true`
-        // instead of scanning backwards to `pieceSeq == 1`.
-        if chunks_newest_to_oldest.len() == 1 && single_unfinished_turn_chunk {
             break;
         }
 
