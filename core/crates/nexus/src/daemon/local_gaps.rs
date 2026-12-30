@@ -417,7 +417,7 @@ pub(crate) async fn handle_notification_feed(
     let mut read_map: HashMap<String, i64> = HashMap::new();
     match state
         .store
-        .conn
+        .identity_conn()
         .query(
             "SELECT item_id, read_at FROM gateway_notification_reads WHERE reader_scope = ?1",
             params![OPERATOR_READER_SCOPE],
@@ -478,7 +478,7 @@ pub(crate) async fn handle_notification_feed(
     let mut notif_message_ids: HashSet<String> = HashSet::new();
     match state
         .store
-        .conn
+        .identity_conn()
         .query(
             "SELECT notification_id, message_id, source, target_json, summary, body, created_at \
              FROM gateway_notifications \
@@ -1007,7 +1007,7 @@ pub(crate) async fn handle_notification_mark_read(
     } else {
         let txn = state
             .store
-            .begin_write_txn("notification.mark_read")
+            .begin_identity_write_txn("notification.mark_read")
             .await
             .map_err(|e| e.to_contract_error())?;
         let res: Result<(), nexus_common::NexusError> = async {

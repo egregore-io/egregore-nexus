@@ -2157,15 +2157,10 @@ async fn verify_request_process_identity(
                         ));
                     }
                     // Stamp `system:full_operator` or `system:local_program_read` ONLY when
-                    // forwarded by trusted Gateway, OS peer fingerprint matched, or explicit
-                    // `InProcessTest` provenance (never `PeerProvenance::Missing` or bare
-                    // stolen `clientKey` on a direct OS socket).
-                    let verified_in_process_test =
-                        matches!(provenance, PeerProvenance::InProcessTest);
-                    if verified_in_process_test
-                        || is_trusted_forwarder
-                        || system_fingerprint_verified
-                    {
+                    // forwarded by trusted Gateway or OS peer fingerprint matched (never
+                    // `PeerProvenance::Missing`, `InProcessTest`, or bare stolen `clientKey` on
+                    // a direct OS socket).
+                    if is_trusted_forwarder || system_fingerprint_verified {
                         if super::system_identities::active_delegation_scope_for_agent(
                             state,
                             agent_id,

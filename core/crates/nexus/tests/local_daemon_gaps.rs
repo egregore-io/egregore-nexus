@@ -16,7 +16,10 @@ use nexus::daemon::operator_proof::{
     canonical_target_digest, OperatorKeyAttestation, SignedOperatorProof,
 };
 use nexus::daemon::AppState;
-use nexus::operator_provenance::{OsProcessProvenanceProbe, PeerProvenance};
+use nexus::operator_provenance::{
+    compute_file_sha256, OsProcessProvenanceProbe, PeerProvenance, ProcessProvenanceProbe,
+    ProcessSnapshot,
+};
 use nexus_common::{now, Config};
 use nexus_contracts::enums::Scope;
 use nexus_contracts::message::{Message, Provenance};
@@ -144,6 +147,90 @@ fn agent_ipc_caller(agent_id: &str, name: &str) -> DaemonIpcCaller {
         tier: Tier::Agent,
         device_authority: None,
     }
+}
+
+struct ProgramProbe {
+    euid: u32,
+    pid: u32,
+    exe: std::path::PathBuf,
+}
+
+impl ProcessProvenanceProbe for ProgramProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(self.euid)
+    }
+
+    fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+        if pid == self.pid {
+            Ok(ProcessSnapshot {
+                pid,
+                ppid: Some(1),
+                comm: Some("program".into()),
+                cmdline: vec![self.exe.to_string_lossy().into_owned()],
+                cgroup_text: None,
+            })
+        } else {
+            Err(format!("unknown pid {pid}"))
+        }
+    }
+
+    fn process_exe(&self, pid: u32) -> Option<std::path::PathBuf> {
+        (pid == self.pid).then(|| self.exe.clone())
+    }
+}
+
+fn write_program_file(
+    dir: &std::path::Path,
+    file_name: &str,
+    body: &[u8],
+) -> (std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(file_name);
+    std::fs::write(&path, body).expect("write program file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod program file");
+    let canonical = std::fs::canonicalize(&path).expect("canonicalize program file");
+    let sha = compute_file_sha256(&canonical).expect("sha256 program file");
+    (canonical, sha)
+}
+
+async fn call_query_as_verified_program(
+    state: &AppState,
+    caller: DaemonIpcCaller,
+    exe: &std::path::Path,
+    pid: u32,
+    method: &str,
+    params: Value,
+) -> nexus_contracts::DaemonIpcResponse {
+    let euid = unsafe { libc::geteuid() };
+    let probe = ProgramProbe {
+        euid,
+        pid,
+        exe: exe.to_path_buf(),
+    };
+    let req = DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: TEST_TOKEN.into(),
+        request_id: format!("req-{method}"),
+        caller: Some(caller),
+        call: DaemonIpcCall::Query {
+            method: method.into(),
+            params,
+        },
+    };
+    daemon_ipc::handle_request_with_key_proof(
+        state,
+        TEST_TOKEN,
+        req,
+        &PeerProvenance::UnixSocket {
+            pid: Some(pid),
+            uid: Some(euid),
+        },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await
 }
 
 async fn call_query(
@@ -302,7 +389,7 @@ async fn seed_agent(store: &Store, agent_id: &str, name: &str) {
 
 #[tokio::test]
 async fn auto_approve_get_and_set_enforce_operator_authority() {
-    let (_dir, state) = setup_state().await;
+    let (dir, state) = setup_state().await;
     seed_agent(&state.store, "a_worker", "worker").await;
 
     // Default is true with explicit=null.
@@ -375,18 +462,22 @@ async fn auto_approve_get_and_set_enforce_operator_authority() {
     assert_eq!(updated["ok"], true);
     assert_eq!(updated["autoApprove"], false);
 
-    // Subsequent read reflects false with explicit=false via real registered delegated program.
+    // Subsequent read reflects false with explicit=false via real OS-verified delegated program.
+    let (lens_full_path, lens_full_sha) =
+        write_program_file(dir.path(), "lens-full-bin", b"#!/bin/sh\necho full\n");
     let lens_full = register_manual_program(
         &state,
         "lens-full",
-        "/opt/lens/lens-bin",
-        "1111111111111111111111111111111111111111111111111111111111111111",
+        &lens_full_path.to_string_lossy(),
+        &lens_full_sha,
         false,
     )
     .await;
-    let get_after = call_query(
+    let get_after = call_query_as_verified_program(
         &state,
-        Some(lens_full),
+        lens_full,
+        &lens_full_path,
+        4201,
         "permissions.autoApprove.get",
         json!({ "agentId": "worker" }),
     )
@@ -579,10 +670,10 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     assert_eq!(empty_val["items"], json!([]));
     assert_eq!(empty_val["counts"]["unread"], 0);
 
-    // Seed gateway_notifications and one failed delivery obligation.
+    // Seed gateway_notifications and one failed delivery obligation on nexus.db (identity_conn).
     state
         .store
-        .conn
+        .identity_conn()
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS gateway_notifications (
                 notification_id TEXT PRIMARY KEY,
@@ -599,7 +690,7 @@ async fn notification_feed_and_mark_read_match_shape_and_preserve_earliest_read_
     let t0 = now();
     state
         .store
-        .conn
+        .identity_conn()
         .execute(
             "INSERT INTO gateway_notifications \
              (notification_id, message_id, source, target_json, summary, body, created_at) \
@@ -828,41 +919,92 @@ async fn delegated_system_caller_allowed_on_owner_profile_and_agents_refused() {
 
 #[tokio::test]
 async fn registered_local_program_reads_roster_and_system_list_only() {
-    let (_dir, state) = setup_state().await;
+    let (dir, state) = setup_state().await;
     seed_agent(&state.store, "a_worker", "worker").await;
+
+    let (lens_read_path, lens_read_sha) =
+        write_program_file(dir.path(), "lens-read-bin", b"#!/bin/sh\necho read\n");
+    let (lens_full_path, lens_full_sha) = write_program_file(
+        dir.path(),
+        "lens-full-roster-bin",
+        b"#!/bin/sh\necho full\n",
+    );
 
     let lens_read = register_manual_program(
         &state,
         "lens-read",
-        "/opt/lens/read-bin",
-        "2222222222222222222222222222222222222222222222222222222222222222",
+        &lens_read_path.to_string_lossy(),
+        &lens_read_sha,
         true,
     )
     .await;
     let lens_full = register_manual_program(
         &state,
         "lens-full-roster",
-        "/opt/lens/full-bin",
-        "3333333333333333333333333333333333333333333333333333333333333333",
+        &lens_full_path.to_string_lossy(),
+        &lens_full_sha,
         false,
     )
     .await;
 
-    // Both delegated and non-delegated manually registered local programs can read agents.roster and local.system.list.
-    for (label, caller) in [("read-only", lens_read.clone()), ("full", lens_full)] {
-        let roster = call_query(&state, Some(caller.clone()), "agents.roster", json!({})).await;
+    // Confirm refresh(clearDelegation: true) actually cleared delegationScope in persistent metadata.
+    let show_read = call_query(
+        &state,
+        Some(local_operator_caller()),
+        "local.system.show",
+        json!({ "name": "lens-read" }),
+    )
+    .await;
+    assert!(show_read.error.is_none(), "{:?}", show_read.error);
+    assert!(
+        show_read.result.unwrap()["delegationScope"].is_null(),
+        "clearDelegation must delete delegation_scope from merge-patched metadata"
+    );
+
+    // Both delegated and non-delegated manually registered local programs can read agents.roster
+    // and local.system.list when verified by OS peer fingerprint.
+    for (label, caller, exe, pid) in [
+        ("read-only", lens_read.clone(), &lens_read_path, 4301),
+        ("full", lens_full, &lens_full_path, 4302),
+    ] {
+        let roster = call_query_as_verified_program(
+            &state,
+            caller.clone(),
+            exe,
+            pid,
+            "agents.roster",
+            json!({}),
+        )
+        .await;
         assert!(
             roster.error.is_none(),
             "{label} registered program must read agents.roster: {:?}",
             roster.error
         );
-        let list = call_query(&state, Some(caller), "local.system.list", Value::Null).await;
+        let list = call_query_as_verified_program(
+            &state,
+            caller,
+            exe,
+            pid,
+            "local.system.list",
+            Value::Null,
+        )
+        .await;
         assert!(
             list.error.is_none(),
             "{label} registered program must read local.system.list: {:?}",
             list.error
         );
     }
+
+    // Without OS peer verification (InProcessTest), read-only local program marker is NOT stamped.
+    let unverified = call_query(&state, Some(lens_read.clone()), "agents.roster", json!({})).await;
+    assert_eq!(
+        unverified.error.as_ref().map(|e| e.code),
+        Some(nexus_contracts::codes::FORBIDDEN),
+        "unverified InProcessTest caller must not receive system:local_program_read: {:?}",
+        unverified.error
+    );
 
     // Non-delegated registered program MUST remain refused on everything else.
     for (method, params) in [
@@ -874,7 +1016,15 @@ async fn registered_local_program_reads_roster_and_system_list_only() {
         ),
         ("local.daemon.shutdown", Value::Null),
     ] {
-        let refused = call_query(&state, Some(lens_read.clone()), method, params).await;
+        let refused = call_query_as_verified_program(
+            &state,
+            lens_read.clone(),
+            &lens_read_path,
+            4301,
+            method,
+            params,
+        )
+        .await;
         assert_eq!(
             refused.error.as_ref().map(|e| e.code),
             Some(nexus_contracts::codes::FORBIDDEN),

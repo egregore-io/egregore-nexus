@@ -295,10 +295,12 @@ struct SystemRecord {
     registered_by: Option<String>,
     /// Delegated operator authority scope (`"full_operator"` by default for manually registered
     /// programs; `None` for auto-registered open-broker scripts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     delegation_scope: Option<String>,
     /// Staged next-release fingerprint written by a managed installer right before atomic switch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     pending_fingerprint: Option<PendingFingerprint>,
     /// Active desktop operator login epoch under which the current delegated session mint was bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,7 +315,8 @@ struct SystemRecord {
     content_changed: bool,
     /// Explicit reason why delegated operator authority was dropped (e.g. `"content_changed"`,
     /// `"edited_by_parent"`), surfaced in `local.system.list` / `local.system.show`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     delegation_drop_reason: Option<String>,
     #[serde(default)]
     activity: Vec<Value>,
