@@ -35,6 +35,10 @@
     },
     "./provider-limit-recovery": {
       "import": "./src/provider-limit-recovery.mjs"
+    },
+    "./proxy": {
+      "types": "./src/proxy/listen.d.mts",
+      "import": "./src/proxy/listen.mjs"
     }
   },
   "files": [

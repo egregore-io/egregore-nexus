@@ -42,6 +42,8 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "bus_receipts",
     "bus_audit",
     "bus_dead",
+    "chat_turn_owners",
+    "chat_plain_pieces",
     "command_intent_events",
     "command_intents",
     "command_queue_mutations",
@@ -402,6 +404,13 @@ impl DaemonStore {
             }
         }
         identity.migrate().await?;
+        identity
+            .conn
+            .execute_batch(include_str!(
+                "../../../migrations/identity/chat_history.sql"
+            ))
+            .await
+            .map_err(store_error)?;
         // Replace destructive unknown-table pruning with explicit core-authority cleanup:
         // drop only known misplaced transport/gateway tables, NEVER plugin-prefixed tables!
         prune_known_non_authoritative(

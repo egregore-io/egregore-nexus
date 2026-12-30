@@ -1347,7 +1347,232 @@ async fn every_live_command_executes_with_real_parameters_through_real_dispatche
     )
     .await;
 
-    // 46-47. Remaining agent teardown: agent.evict, agent.delete
+    // 46-55. Newly exposed live commands: permissions.autoApprove.set, notification.mark_read,
+    // metadata.set, owner.profile.update, admin.dlq.requeue, admin.dlq.purge, mcp_hub.*.
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "permissions.autoApprove.set",
+        json!({ "agentId": worker_aid, "autoApprove": false }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "notification.mark_read",
+        json!({ "ids": ["n_deep_1"] }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "metadata.set",
+        json!({
+            "entity": "agent",
+            "id": worker_aid,
+            "metadata": { "deepDispatchTag": "ok" },
+        }),
+    )
+    .await;
+
+    nexus_store::repos::Agents::new(&store)
+        .create(nexus_store::repos::NewAgent {
+            agent_id: "h_deep_owner".into(),
+            project: "default".into(),
+            name: Some("Deep Owner".into()),
+            default_harness: None,
+            role: Some("human".into()),
+            tier: Some("admin".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "owner.profile.update",
+        json!({ "email": "deep@example.test", "shareEmailWithPeers": false }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "admin.dlq.requeue",
+        json!({ "for": "deep-worker" }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "admin.dlq.purge",
+        json!({ "for": "deep-worker", "yes": true }),
+    )
+    .await;
+
+    // Seed a fake mcp.hub plugin + hub.sock so mcp_hub.{grant,revoke,reset,set_global} run end-to-end.
+    let hub_install = home.join("plugins").join("mcp-hub-deep");
+    let hub_bin_dir = hub_install.join("bin");
+    std::fs::create_dir_all(&hub_bin_dir).unwrap();
+    let hub_bin = hub_bin_dir.join("nexus-mcp-hub");
+    let hub_bin_bytes = b"#!/bin/sh\nexit 0\n";
+    std::fs::write(&hub_bin, hub_bin_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hub_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let hub_digest = format!("{:x}", Sha256::digest(hub_bin_bytes));
+    let hub_state_dir = home.join("mcp-hub-deep-state");
+    std::fs::create_dir_all(&hub_state_dir).unwrap();
+    let hub_registry = json!({
+        "schemaVersion": 1,
+        "plugins": {
+            "mcp-hub-deep": {
+                "id": "mcp-hub-deep",
+                "state": "enabled",
+                "installDir": hub_install.display().to_string(),
+                "stateDir": "mcp-hub-deep-state",
+                "installedAt": 1,
+                "updatedAt": 1,
+                "manifest": {
+                    "schemaVersion": 2,
+                    "id": "mcp-hub-deep",
+                    "package": "@egregore/nexus-mcp-hub",
+                    "version": "0.3.0",
+                    "binary": "bin/nexus-mcp-hub",
+                    "stateDir": "mcp-hub-deep-state",
+                    "capabilities": ["mcp.hub"],
+                    "files": { "bin/nexus-mcp-hub": hub_digest }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        home.join("plugins").join("registry.json"),
+        serde_json::to_string_pretty(&hub_registry).unwrap(),
+    )
+    .unwrap();
+    let hub_sock = hub_state_dir.join("hub.sock");
+    let hub_listener = tokio::net::UnixListener::bind(&hub_sock).unwrap();
+    let _hub_srv = tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        while let Ok((stream, _)) = hub_listener.accept().await {
+            tokio::spawn(async move {
+                let (r, mut w) = stream.into_split();
+                let mut lines = tokio::io::BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let id = req["id"].as_str().unwrap_or("1").to_string();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = req["params"].clone();
+                    let result = match method {
+                        "grants.set" => json!({
+                            "revision": 2,
+                            "changed": true,
+                            "entry": {
+                                "agentId": params["agentId"],
+                                "target": params["target"],
+                                "effect": params["effect"],
+                                "updatedAt": 1234,
+                                "updatedBy": params["actor"],
+                                "note": params["note"],
+                            }
+                        }),
+                        "grants.reset" => json!({ "revision": 3, "removedCount": 1 }),
+                        "grants.set_global" => json!({
+                            "revision": 4,
+                            "changed": true,
+                            "target": params["target"],
+                            "enabled": params["enabled"],
+                            "notifiedSessions": 0,
+                        }),
+                        _ => json!({ "revision": 1 }),
+                    };
+                    let reply = json!({ "id": id, "ok": true, "result": result });
+                    let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                }
+            });
+        }
+    });
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "mcp_hub.grant",
+        json!({ "agent": worker_aid, "target": "demo_provider" }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "mcp_hub.revoke",
+        json!({ "agent": worker_aid, "target": "demo_provider" }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "mcp_hub.reset",
+        json!({ "agent": worker_aid }),
+    )
+    .await;
+
+    call_signed_live_command(
+        &sock,
+        &token,
+        &key,
+        &att,
+        boot_id,
+        &mut covered,
+        "mcp_hub.set_global",
+        json!({ "target": "demo_provider", "enabled": true }),
+    )
+    .await;
+
+    // 56-57. Remaining agent teardown: agent.evict, agent.delete
     call_signed_live_command(
         &sock,
         &token,

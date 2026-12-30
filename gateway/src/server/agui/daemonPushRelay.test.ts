@@ -977,7 +977,7 @@ describe("daemon push relay", () => {
       expect(hellos[1]!.frame).toMatchObject({
         hooks: {
           protocolVersion: 1,
-          events: expect.arrayContaining(["agent.output"]),
+          events: expect.arrayContaining(["agent.output", "agent.output.observeOnly"]),
         },
       });
 

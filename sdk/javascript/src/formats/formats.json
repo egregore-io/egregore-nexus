@@ -1,0 +1,24 @@
+{
+  "formats": {
+    "anthropic": {
+      "pathSuffixes": ["/v1/messages", "/messages", "/api/oauth/usage"],
+      "pathPatterns": []
+    },
+    "openai": {
+      "pathSuffixes": ["/responses", "/chat/completions"],
+      "pathPatterns": []
+    },
+    "google": {
+      "pathSuffixes": [],
+      "pathPatterns": [":(stream)?generateContent$"]
+    }
+  },
+  "statusErrorKinds": {
+    "401": "auth",
+    "403": "auth",
+    "408": "timeout",
+    "429": "rate_limit",
+    "503": "overload",
+    "529": "overload"
+  }
+}

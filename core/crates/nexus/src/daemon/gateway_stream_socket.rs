@@ -404,8 +404,8 @@ impl GatewayStreamPublisher {
         self.hook_bridge.clone()
     }
 
-    pub(crate) fn has_agent_hook_owner(&self) -> bool {
-        self.agent_hook.has_owner()
+    pub(crate) fn has_recording_hook(&self) -> bool {
+        self.agent_hook.has_recorder()
     }
 
     pub(crate) fn attach_core_events(
@@ -421,8 +421,11 @@ impl GatewayStreamPublisher {
         session_id: &SessionId,
         kind: AgentUpdateKind,
         data: &Value,
+        plain: bool,
     ) {
-        self.agent_hook.observe(store, session_id, kind, data).await;
+        self.agent_hook
+            .observe(store, session_id, kind, data, plain)
+            .await;
     }
 
     /// Publish a canonical fact without ever blocking the transport path on Gateway availability.
@@ -925,7 +928,10 @@ where
                     .any(|event| event == "agent.output")
         });
     let (_agent_hook_owner, mut agent_observations) = if wants_agent_hook {
-        match publisher.agent_hook.connect() {
+        let observer_only = hook_capabilities
+            .as_ref()
+            .is_some_and(|hooks| hooks.events.iter().any(|e| e == "agent.output.observeOnly"));
+        match publisher.agent_hook.connect(observer_only) {
             Some((owner, observations)) => (Some(owner), Some(observations)),
             None => {
                 write_gateway_stream_frame(

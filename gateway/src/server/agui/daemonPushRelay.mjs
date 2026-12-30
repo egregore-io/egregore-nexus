@@ -381,10 +381,10 @@ class DaemonPushConnection {
     };
   }
 
-  registerAgentHook(handler, onError, onReady = () => {}) {
+  registerAgentHook(handler, onError, onReady = () => {}, purpose = "observer") {
     if (this.#closed || this.#agentHook || typeof handler !== "function" || typeof onError !== "function"
       || typeof onReady !== "function") throw new Error("agent_hook_registration_invalid");
-    const registration = { handler, onError, onReady, pending: 0, bytes: 0 };
+    const registration = { handler, onError, onReady, purpose, pending: 0, bytes: 0 };
     this.#agentHook = registration;
     // Re-negotiate the existing authenticated connection. This never subscribes
     // to a session or asks for retained events; the Core owns the identity.
@@ -501,7 +501,8 @@ class DaemonPushConnection {
             ...(hooks ?? {}),
             protocolVersion: 1,
             generation: hooks?.generation ?? "agent-hook",
-            events: [...new Set([...(hooks?.events ?? []), "agent.output"])],
+            events: [...new Set([...(hooks?.events ?? []), "agent.output",
+              ...(helloAgentHook.purpose === "observer" ? ["agent.output.observeOnly"] : [])])],
           } } : hooks ? { hooks } : {}),
         });
       });

@@ -1,0 +1,27 @@
+{
+  "claude": {
+    "shell": ["Bash"],
+    "subagent": ["Agent", "Task"],
+    "edit": ["Edit", "Write"]
+  },
+  "codex": {
+    "shell": ["shell", "exec_command"],
+    "subagent": ["spawn_agent"],
+    "edit": ["apply_patch"]
+  },
+  "antigravity": {
+    "shell": ["run_command"],
+    "subagent": ["invoke_subagent"],
+    "edit": ["edit_file", "write_file"]
+  },
+  "opencode": {
+    "shell": ["bash"],
+    "subagent": ["task"],
+    "edit": ["edit", "write"]
+  },
+  "hermes": {
+    "shell": ["shell", "bash", "exec_command"],
+    "subagent": ["spawn_agent", "subagent"],
+    "edit": ["edit", "write", "apply_patch"]
+  }
+}

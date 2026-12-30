@@ -139,6 +139,7 @@ export interface DaemonPushConnection {
     handler: (event: unknown) => void | Promise<void>,
     onError: (error: unknown) => void,
     onReady?: () => void,
+    purpose?: "observer" | "recorder",
   ): () => void;
   close(): void;
 }

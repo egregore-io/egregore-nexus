@@ -66,6 +66,33 @@ pub(crate) const DELEGATION_SCOPE_FULL_OPERATOR: &str = "full_operator";
 /// an active delegated system mint (stripped from incoming wire requests).
 pub(crate) const DELEGATED_FULL_OPERATOR_ACCESS: &str = "system:full_operator";
 
+/// Narrow server-derived `Caller.access` / `DaemonIpcCaller.access` marker stamped for an active
+/// manually registered local program (stripped from incoming wire requests). Grants read-only
+/// access to `agents.roster` and `local.system.list` ONLY; nothing else is widened.
+pub(crate) const DELEGATED_LOCAL_PROGRAM_READ_ACCESS: &str = "system:local_program_read";
+
+/// Returns `true` when `caller` carries the daemon-verified delegated full-operator marker on a
+/// local system identity (never an ordinary agent, remote caller, or unverified wire claim).
+pub(crate) fn is_delegated_full_operator_caller(caller: &nexus_contracts::Caller) -> bool {
+    caller.locality == nexus_contracts::Locality::Local
+        && caller.tier == nexus_contracts::Tier::System
+        && caller.agent_id.is_some()
+        && caller.access.as_deref() == Some(DELEGATED_FULL_OPERATOR_ACCESS)
+}
+
+/// Returns `true` when `caller` carries either daemon-verified marker for a manually registered
+/// local program (`system:full_operator` or `system:local_program_read`). Used strictly for
+/// read-only list endpoints (`agents.roster` and `local.system.list`).
+pub(crate) fn is_local_program_read_caller(caller: &nexus_contracts::Caller) -> bool {
+    caller.locality == nexus_contracts::Locality::Local
+        && caller.tier == nexus_contracts::Tier::System
+        && caller.agent_id.is_some()
+        && matches!(
+            caller.access.as_deref(),
+            Some(DELEGATED_FULL_OPERATOR_ACCESS | DELEGATED_LOCAL_PROGRAM_READ_ACCESS)
+        )
+}
+
 /// Prefix for daemon-minted short-lived Gateway program bootstrap tokens.
 pub(crate) const SYSTEM_GATEWAY_TOKEN_PREFIX: &str = "nx_sys_";
 
@@ -268,10 +295,12 @@ struct SystemRecord {
     registered_by: Option<String>,
     /// Delegated operator authority scope (`"full_operator"` by default for manually registered
     /// programs; `None` for auto-registered open-broker scripts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     delegation_scope: Option<String>,
     /// Staged next-release fingerprint written by a managed installer right before atomic switch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     pending_fingerprint: Option<PendingFingerprint>,
     /// Active desktop operator login epoch under which the current delegated session mint was bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,7 +315,8 @@ struct SystemRecord {
     content_changed: bool,
     /// Explicit reason why delegated operator authority was dropped (e.g. `"content_changed"`,
     /// `"edited_by_parent"`), surfaced in `local.system.list` / `local.system.show`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Serialized as null when clear: the record is applied as a merge patch, where null deletes.
+    #[serde(default)]
     delegation_drop_reason: Option<String>,
     #[serde(default)]
     activity: Vec<Value>,
@@ -1607,6 +1637,11 @@ async fn refresh_fingerprint(
             "local.system.refresh requires fingerprint or pendingFingerprint".into(),
         ));
     }
+    if params.clear_delegation && params.fingerprint.is_none() {
+        return Err(NexusError::Invalid(
+            "local.system.refresh with clearDelegation requires fingerprint".into(),
+        ));
+    }
     if let Some(fp) = params.fingerprint {
         validate_fingerprint(&fp).map_err(|e| NexusError::Invalid(e.message))?;
         let prev = std::mem::replace(&mut record.fingerprint, fp.clone());
@@ -2688,12 +2723,11 @@ pub(crate) async fn handle_verify_gateway_token(
     }))
 }
 
-/// Live server-side delegation scope check for an authenticated system caller.
-pub(crate) async fn active_delegation_scope_for_agent(
+async fn active_manual_program_record(
     state: &AppState,
     agent_id: &str,
     session_id: Option<&str>,
-) -> Option<String> {
+) -> Option<SystemRecord> {
     let row = Agents::new(&state.store).find_by_id(agent_id).await.ok().flatten()?;
     let record = owned_record(&row).ok().flatten()?;
     if record.revoked() || record.registration_mode != REG_MODE_MANUAL || record.content_changed {
@@ -2706,13 +2740,43 @@ pub(crate) async fn active_delegation_scope_for_agent(
         return None;
     }
     if let Some(sid) = session_id {
-        if let Ok(Some(mint)) = SessionMints::new(&state.store).find_by_session_id(sid).await {
-            if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
-                return None;
+        match SessionMints::new(&state.store)
+            .find_by_session_id(sid)
+            .await
+        {
+            Ok(Some(mint)) => {
+                if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
+                    return None;
+                }
             }
+            Ok(None) => {}
+            Err(_) => return None,
         }
     }
-    record.delegation_scope
+    Some(record)
+}
+
+/// Live server-side check whether an authenticated system caller belongs to an active manually
+/// registered local program (never auto-registered scripts, revoked entries, or modified files).
+pub(crate) async fn is_active_manual_local_program(
+    state: &AppState,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> bool {
+    active_manual_program_record(state, agent_id, session_id)
+        .await
+        .is_some()
+}
+
+/// Live server-side delegation scope check for an authenticated system caller.
+pub(crate) async fn active_delegation_scope_for_agent(
+    state: &AppState,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> Option<String> {
+    active_manual_program_record(state, agent_id, session_id)
+        .await
+        .and_then(|record| record.delegation_scope)
 }
 
 /// Check whether `agent_id` has an active non-revoked system identity record and (when `session_id`
@@ -2731,16 +2795,23 @@ pub(crate) async fn system_identity_session_is_active(
     if record.revoked() {
         return false;
     }
-    if matches!(
-        parent_authority_status(store, &record).await.ok(),
-        Some(ParentAuthorityStatus::Revoked(_))
+    if !matches!(
+        parent_authority_status(store, &record).await,
+        Ok(ParentAuthorityStatus::Active)
     ) {
         return false;
     }
-    if let Ok(Some(mint)) = SessionMints::new(store).find_by_session_id(session_id).await {
-        if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
-            return false;
+    match SessionMints::new(store)
+        .find_by_session_id(session_id)
+        .await
+    {
+        Ok(Some(mint)) => {
+            if mint.retired_at_ms.is_some() || mint.agent_id != agent_id {
+                return false;
+            }
         }
+        Ok(None) => {}
+        Err(_) => return false,
     }
     true
 }

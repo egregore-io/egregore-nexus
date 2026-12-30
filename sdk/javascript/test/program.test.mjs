@@ -284,7 +284,7 @@ test('Lens store uses the minted program, preserves conflicts and stops at boot 
 });
 
 test('a local connection binds its boot, correlates replies and never replays an uncertain write', async t => {
-  const { Nexus } = await import('../src/connection.mjs');
+  const { Nexus } = await import('@egregore/nexus-sdk');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-wire-'));
   const calls = [];
   const daemon = await startFakeDaemon(dir, req => {

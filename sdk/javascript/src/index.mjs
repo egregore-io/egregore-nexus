@@ -359,5 +359,39 @@ export {
   normalizeProviderRefusalEvent,
   parseResetDelayMs,
 } from './provider-limit-recovery.mjs';
-export { Nexus } from './connection.mjs';
+import { Nexus as LocalConnection } from './connection.mjs';
+import { Nexus as ProxyListener } from './proxy/listen.mjs';
+
+export class Nexus extends ProxyListener {
+  static connect = LocalConnection.connect;
+}
+
 export { NexusObject } from './object.mjs';
+
+export {
+  PROXY_UNAVAILABLE_REASONS,
+  ProxyNotAvailable,
+  UnsupportedStopError,
+  classifyProxyAvailability,
+  DEFAULT_FORMATS,
+  DEFAULT_HARNESSES,
+  EVENT_KINDS,
+  UNKNOWN,
+  makeEvent,
+  normalizeCaller,
+  createStreamFramer,
+  safeJson,
+  anthropic,
+  openai,
+  google,
+  findHarnessTools,
+  toolHasRole,
+  createNdjsonParser,
+  createRawStreamConsumer,
+  SUPPORTED_ENCODINGS,
+  normalizeEncoding,
+  createStreamDecoder,
+  decodeBody,
+  encodeBody,
+  encodeModifiedRequest,
+} from './proxy/listen.mjs';

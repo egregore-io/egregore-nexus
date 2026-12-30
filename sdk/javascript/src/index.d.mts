@@ -582,5 +582,14 @@ export class Notifications {
   feed(options?: NotificationFeedOptions): Promise<NotificationFeedResponse>;
   markRead(ids: readonly string[], options?: RequestOptions): Promise<JsonObject>;
 }
-export { Nexus, type Transport } from './connection.mjs';
+import type { Nexus as LocalConnection } from './connection.mjs';
+import { Nexus as ProxyListener } from './proxy/listen.mjs';
+
+export declare class Nexus extends ProxyListener {
+  static connect: typeof LocalConnection.connect;
+}
+
+export type { Transport } from './connection.mjs';
 export { NexusObject, type Answer, type ObjectBinding } from './object.mjs';
+
+export * from './proxy/listen.mjs';
