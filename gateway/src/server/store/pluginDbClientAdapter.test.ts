@@ -943,6 +943,260 @@ describe("PluginDbClientAdapter over daemon plugin.db.* IPC", () => {
     }
   });
 
+  it("waits for a late daemon without opening stream.db and keeps answering HTTP polls every 50ms during activation", async () => {
+    let daemonUp = false;
+    let activationEntered = false;
+    const probeResults: string[] = [];
+
+    const server = await createMigrationAwareHeadlessGatewayServer({
+      retryIntervalMs: 50,
+      probe: async () => {
+        if (!daemonUp) {
+          probeResults.push("migrating");
+          return {
+            status: "migrating",
+            pluginId: "gateway",
+            migrationCompleted: false,
+            reason: "waiting for daemon IPC endpoint",
+          };
+        }
+        probeResults.push("ready");
+        return {
+          status: "ready",
+          pluginId: "gateway",
+          pluginToken: "nx_plg_late_ready",
+          migrationCompleted: true,
+        };
+      },
+      createFullServer: async (existingServer) => {
+        activationEntered = true;
+        // Simulate async startup work (e.g., startHotCache / DB checks) before attaching full handlers.
+        await new Promise((r) => setTimeout(r, 300));
+        existingServer.removeAllListeners("request");
+        existingServer.on("request", (_req, res) => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ status: "ok", history: [] }));
+        });
+        return {
+          async shutdown() {
+            if (existingServer.listening) {
+              await new Promise<void>((resolve) => existingServer.close(() => resolve()));
+            }
+          },
+        };
+      },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("failed to bind test server");
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const seenStatuses: number[] = [];
+      let timedOut = 0;
+      let sawReady = false;
+      const start = Date.now();
+      const daemonTimer = setTimeout(() => {
+        daemonUp = true;
+      }, 250);
+      try {
+        while (Date.now() - start < 3_000 && !sawReady) {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 500);
+          try {
+            const res = await fetch(`${base}/api/v1/history`, { signal: ctrl.signal });
+            seenStatuses.push(res.status);
+            if (res.status === 200) {
+              const body = (await res.json()) as { status?: string };
+              if (body.status === "ok") {
+                sawReady = true;
+                break;
+              }
+            }
+          } catch {
+            timedOut += 1;
+          } finally {
+            clearTimeout(timer);
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      } finally {
+        clearTimeout(daemonTimer);
+      }
+      expect(activationEntered).toBe(true);
+      expect(probeResults).toContain("migrating");
+      expect(probeResults).toContain("ready");
+      expect(timedOut).toBe(0);
+      expect(seenStatuses).toContain(503);
+      expect(sawReady).toBe(true);
+    } finally {
+      await server.shutdown();
+    }
+  });
+
+  it("restores migrating HTTP and upgrade handlers synchronously on slow cleanup failure and during delayed ACP init", async () => {
+    let failFirstAttach = true;
+    let releaseSlowCleanup!: () => void;
+    let cleanupEntered!: () => void;
+    const cleanupStarted = new Promise<void>((r) => {
+      cleanupEntered = r;
+    });
+    const cleanupGate = new Promise<void>((r) => {
+      releaseSlowCleanup = r;
+    });
+    let acpDelayEntered!: () => void;
+    let releaseAcpDelay!: () => void;
+    const acpStarted = new Promise<void>((r) => {
+      acpDelayEntered = r;
+    });
+    const acpGate = new Promise<void>((r) => {
+      releaseAcpDelay = r;
+    });
+
+    let probeCount = 0;
+    const okJson = async () =>
+      new Response(JSON.stringify({ status: "ok" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    const server = await createMigrationAwareHeadlessGatewayServer({
+      retryIntervalMs: 50,
+      probe: async () => {
+        probeCount += 1;
+        if (probeCount === 1) {
+          return {
+            status: "migrating",
+            pluginId: "gateway",
+            migrationCompleted: false,
+            reason: "waiting for daemon IPC endpoint",
+          };
+        }
+        return {
+          status: "ready",
+          pluginId: "gateway",
+          pluginToken: "nx_plg_retry_ready",
+          migrationCompleted: true,
+        };
+      },
+      dispatchers: {
+        aguiObserve: okJson,
+        apiV1: okJson,
+        networkMcp: okJson,
+        webuiApi: okJson,
+        acp: async () => {
+          acpDelayEntered();
+          await acpGate;
+          return {
+            authorize: async () => {
+              throw new Error("unused");
+            },
+            open: async () => {
+              throw new Error("unused");
+            },
+          };
+        },
+      },
+      lifecycle: {
+        startHotCache: async () => undefined,
+        stopHotCache: async () => {
+          if (!failFirstAttach) return;
+          cleanupEntered();
+          await cleanupGate;
+        },
+        startHooks: async () => undefined,
+        stopHooks: async () => undefined,
+        startProjection: async () => undefined,
+        stopProjection: async () => undefined,
+        attachRecording: () => {
+          if (failFirstAttach) {
+            throw new Error("simulated attachRecording failure");
+          }
+          return { stop: async () => undefined };
+        },
+      },
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("failed to bind test server");
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const rawUpgradeStatus = (port: number) =>
+      new Promise<string>((resolve, reject) => {
+        import("node:net").then(({ connect }) => {
+          const sock = connect(port, "127.0.0.1");
+          let buf = "";
+          const timer = setTimeout(() => {
+            sock.destroy();
+            reject(new Error("upgrade timed out"));
+          }, 500);
+          sock.once("connect", () => {
+            sock.write(
+              "GET /api/v1/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            );
+          });
+          sock.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("\r\n")) {
+              clearTimeout(timer);
+              sock.destroy();
+              resolve(buf.split("\r\n")[0] ?? "");
+            }
+          });
+          sock.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+        }, reject);
+      });
+
+    try {
+      // Wait until the first activation enters delayed dispatchers.acp(), and confirm WS upgrade
+      // still receives 503 migrating instead of hanging.
+      await acpStarted;
+      expect(await rawUpgradeStatus(addr.port)).toContain("503");
+      releaseAcpDelay();
+
+      // Wait until attachRecording throws and stopHotCache stalls cleanup; HTTP polls must still
+      // receive migrating responses immediately (never hanging behind cleanup).
+      await cleanupStarted;
+      const healthDuringCleanup = await fetch(`${base}/api/v1/health`, {
+        signal: AbortSignal.timeout(500),
+      });
+      expect(healthDuringCleanup.status).toBe(200);
+      expect((await healthDuringCleanup.json()) as { status?: string }).toMatchObject({
+        status: "migrating",
+      });
+      expect(await rawUpgradeStatus(addr.port)).toContain("503");
+
+      // Let cleanup finish and allow the next activation attempt to succeed.
+      failFirstAttach = false;
+      releaseSlowCleanup();
+
+      const deadline = Date.now() + 3_000;
+      let ok = false;
+      while (Date.now() < deadline) {
+        const res = await fetch(`${base}/api/v1/health`, {
+          signal: AbortSignal.timeout(500),
+        });
+        if (res.status === 200) {
+          const body = (await res.json()) as { status?: string; migrating?: boolean };
+          if (body.status === "ok" && !body.migrating) {
+            ok = true;
+            break;
+          }
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(ok).toBe(true);
+    } finally {
+      releaseAcpDelay();
+      releaseSlowCleanup();
+      await server.shutdown();
+    }
+  });
+
   it("imports .71-window gateway_* shadow tables (credentials, sessions, devices) from legacy gateway.db without clobbering .70 singletons or backfilling .71 devices", async () => {
     const legacyDir = mkdtempSync(path.join(os.tmpdir(), "gw-legacy-71window-"));
     const legacyPath = path.join(legacyDir, "gateway.db");

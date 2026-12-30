@@ -364,6 +364,7 @@ export interface HeadlessGatewayWsOptions {
   peerRelay?: PeerRelay;
   tunnelRelay?: TunnelRelay;
   nowStore?: GatewayNowStore;
+  beforeAttachUpgrade?: () => void;
 }
 
 let pendingDefaultShutdown: Promise<void> | undefined;
@@ -637,7 +638,12 @@ export function guardGatewayBrowserRequest(
 export async function createHeadlessGatewayServer(
   dispatchers: HeadlessGatewayDispatchers = DEFAULT_DISPATCHERS,
   lifecycle: HeadlessGatewayLifecycle = DEFAULT_LIFECYCLE,
-  options?: { existingServer?: ReturnType<typeof createServer> },
+  options?: {
+    existingServer?: ReturnType<typeof createServer>;
+    beforeAttachHandlers?: () => void;
+    beforeAttachUpgrade?: () => void;
+    onAttachFailed?: () => void;
+  },
 ) {
   await lifecycle.startHotCache?.();
   let hooks:
@@ -727,6 +733,9 @@ export async function createHeadlessGatewayServer(
     })();
   };
   const server = options?.existingServer ?? createServer();
+  // Detach any migrating listeners synchronously right before attaching the full request handler
+  // so HTTP polls never hit a listener-less server during async startup work above.
+  options?.beforeAttachHandlers?.();
   server.on("request", requestHandler);
   let sockets: Awaited<ReturnType<typeof attachHeadlessGatewayWs>> | undefined;
   let recording: { stop(): Promise<void> } | undefined;
@@ -740,6 +749,7 @@ export async function createHeadlessGatewayServer(
       peerLinkManager,
       peerRelay,
       tunnelRelay,
+      beforeAttachUpgrade: options?.beforeAttachUpgrade,
     });
     tunnelClient = await lifecycle.startTunnelClient?.({
       fetchHandler: tunneledFetchHandler,
@@ -752,6 +762,10 @@ export async function createHeadlessGatewayServer(
     }
     recording = lifecycle.attachRecording?.(server);
   } catch (error) {
+    if (options?.existingServer) {
+      server.off("request", requestHandler);
+      options.onAttachFailed?.();
+    }
     unpublishTunnelClient?.();
     await lifecycle.stopTunnelClient?.(tunnelClient).catch(() => undefined);
     await sockets?.shutdown().catch(() => undefined);
@@ -1001,25 +1015,51 @@ export async function createMigrationAwareHeadlessGatewayServer(
       probe = await probeFn();
       if (probe.status === "ready") {
         phase = "activating";
+        let requestDetached = false;
+        let upgradeDetached = false;
+        const detachMigratingRequest = () => {
+          if (requestDetached) return;
+          requestDetached = true;
+          server.off("request", migratingRequestHandler);
+        };
+        const detachMigratingUpgrade = () => {
+          if (upgradeDetached) return;
+          upgradeDetached = true;
+          server.off("upgrade", migratingUpgradeHandler);
+        };
+        const restoreMigrating = () => {
+          if (requestDetached) {
+            requestDetached = false;
+            server.on("request", migratingRequestHandler);
+          }
+          if (upgradeDetached) {
+            upgradeDetached = false;
+            // Clear any partial WS upgrade handler before restoring synchronously.
+            server.removeAllListeners("upgrade");
+            server.on("upgrade", migratingUpgradeHandler);
+          }
+        };
         try {
           const factory =
             deps.createFullServer ??
             ((existingServer: ReturnType<typeof createServer>) =>
-              createHeadlessGatewayServer(dispatchers, lifecycle, { existingServer }));
-          // Remove migrating listeners right before attaching full handlers so requests transition
-          // cleanly with zero double-responses.
-          server.off("request", migratingRequestHandler);
-          server.off("upgrade", migratingUpgradeHandler);
+              createHeadlessGatewayServer(dispatchers, lifecycle, {
+                existingServer,
+                beforeAttachHandlers: detachMigratingRequest,
+                beforeAttachUpgrade: detachMigratingUpgrade,
+                onAttachFailed: restoreMigrating,
+              }));
           fullServerHandle = await factory(server);
+          detachMigratingRequest();
+          detachMigratingUpgrade();
           ready = true;
           process.stderr.write(
             `[gateway:migration] plugin.migration.completed.gateway verified; Gateway serving normally\n`,
           );
           return;
         } catch (err) {
-          // Restore migrating listeners if activation transiently failed so we never serve 500s.
-          server.on("request", migratingRequestHandler);
-          server.on("upgrade", migratingUpgradeHandler);
+          // Restore migrating listeners synchronously if not already restored by onAttachFailed.
+          restoreMigrating();
           phase = "retrying";
           lastReason = err instanceof Error ? err.message : String(err);
         }
@@ -1222,6 +1262,7 @@ export async function attachHeadlessGatewayWs(
       peerRelay: options.peerRelay,
       tunnelRelay: options.tunnelRelay,
       publicOrigin: publicOrigin || undefined,
+      beforeAttachUpgrade: options.beforeAttachUpgrade,
     });
     if ((wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub) {
       activeCommandQueueHub = (wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub;
