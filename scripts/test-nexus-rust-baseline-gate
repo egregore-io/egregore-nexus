@@ -216,6 +216,63 @@ test gamma_bad ... FAILED
         except ValueError as exc:
             assert "too many unsteady entries" in str(exc), exc
 
+    # Verify cargo JSON executable extraction filters by test profile and target kind.
+    cargo_json = "\n".join(
+        [
+            "not json",
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "nexus", "kind": ["lib"]},
+                    "profile": {"test": False},
+                    "executable": "/tmp/not-a-test",
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "nexus", "kind": ["lib"]},
+                    "profile": {"test": True},
+                    "executable": "/tmp/nexus-lib-test",
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "nexus_tray", "kind": ["bin"]},
+                    "profile": {"test": True},
+                    "executable": "/tmp/nexus_tray-bin-test",
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "nexus", "kind": ["bin"]},
+                    "profile": {"test": True},
+                    "executable": "/tmp/nexus-bin-test",
+                }
+            ),
+            json.dumps(
+                {
+                    "reason": "compiler-artifact",
+                    "target": {"name": "mode_switch", "kind": ["test"]},
+                    "profile": {"test": True},
+                    "executable": "/tmp/mode_switch-test",
+                }
+            ),
+        ]
+    )
+    assert mod.extract_test_executables(cargo_json, {"lib", "rlib"}) == [
+        ("nexus", "/tmp/nexus-lib-test")
+    ]
+    assert mod.extract_test_executables(cargo_json, {"bin"}) == [
+        ("nexus", "/tmp/nexus-bin-test"),
+        ("nexus_tray", "/tmp/nexus_tray-bin-test"),
+    ]
+    assert mod.extract_test_executables(cargo_json, {"test"}) == [
+        ("mode_switch", "/tmp/mode_switch-test")
+    ]
+
     # Verify run_bounded_command captures stdout/stderr via files and cleans up temp logs.
     with tempfile.TemporaryDirectory(prefix="nx-gate-test-") as td:
         logs = pathlib.Path(td)
@@ -228,6 +285,7 @@ test gamma_bad ... FAILED
         )
         assert rc == 0 and not to, (rc, to)
         assert "hello-out" in out and "hello-err" in out, out
+        assert out.index("hello-err") < out.index("hello-out"), out
         assert list(logs.iterdir()) == [], list(logs.iterdir())
 
         # Timeout with a leaked grandchild holding stdout/stderr open must return promptly,
