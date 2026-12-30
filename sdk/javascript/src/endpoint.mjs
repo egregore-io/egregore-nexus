@@ -69,8 +69,9 @@ export async function* daemonFrames(endpoint, payload, timeoutMs, signal, before
   const timer = setTimeout(() => socket.destroy(new Error('Nexus timed out')), timeoutMs);
   try {
     await once(socket, 'connect', { signal });
+    const data = packet(payload);
     beforeWrite?.();
-    socket.write(packet(payload));
+    socket.write(data);
     for await (const frame of frames(socket)) {
       clearTimeout(timer);
       yield frame;

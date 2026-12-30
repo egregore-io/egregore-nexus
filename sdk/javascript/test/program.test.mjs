@@ -471,7 +471,7 @@ test('parallel commands share one socket, correlate reversed replies and never r
   assert.equal(registrations, 1);
   assert.equal(new Set(calls.map(c => c.operatorProof.nonce)).size, 50);
   for (const [round, first] of [50, 52, 54].entries()) {
-    await Promise.all([first, first + 1].map(id => assert.rejects(send(id), { state: 'not_reached' })));
+    await Promise.all([first, first + 1].map(id => assert.rejects(send(id), { state: 'unknown' })));
     assert.equal(daemon.connections, round + 1);
   }
   assert.equal(await send(56), '56');
@@ -561,6 +561,7 @@ test('durable commands use the supplied delivery key and require verified local 
     if (call.method === 'local.operator.session.status') return result({ enforceOperatorLoginProof: policy });
     assert.equal(caller.sessionId, 'local-operator');
     seen.push(call);
+    if (call.commandId === 'lost') return [];
     return result({ delivered: true });
   });
   t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -572,6 +573,11 @@ test('durable commands use the supplied delivery key and require verified local 
   for (policy of [true, undefined]) assert.equal((await send()).state, 'refused');
   assert.deepEqual(seen, [{ mode: 'command', kind: 'notification.send', params: { message: 'test' },
     commandId: 'delivery-key', idempotencyKey: 'delivery-key' }]);
+  policy = false;
+  const lost = await target.call('notification.send', { message: 'test' }, row => row.delivered,
+    { command: true, callId: 'lost' });
+  assert.deepEqual(lost, { state: 'unknown', callId: 'lost' });
+  assert.deepEqual(seen.map(call => call.commandId), ['delivery-key', 'lost']);
 });
 
 test('a correlated negative answer is refused and a mismatched reply is unknown', async () => {

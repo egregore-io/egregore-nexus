@@ -95,8 +95,7 @@ export class Nexus {
         if (first) throw new Error('Missing Nexus acknowledgement');
       } catch (error) {
         if (error?.state === 'refused') throw error;
-        const lost = ['disconnected', 'ECONNRESET', 'EPIPE', 'ERR_STREAM_PREMATURE_CLOSE'].includes(error?.code);
-        throw fault(sent && !lost ? 'unknown' : 'not_reached', 'Nexus did not confirm delivery');
+        throw fault(sent ? 'unknown' : 'not_reached', 'Nexus did not confirm delivery');
       }
     }
     return Object.freeze({ daemonBootId, capabilities, nodeId: endpoint.nodeId ?? null,
