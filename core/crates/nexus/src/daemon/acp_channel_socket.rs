@@ -1,8 +1,8 @@
 //! A bounded ephemeral protocol bridge. Reader, dispatcher, and single writer are independent;
 //! a partially written output frame never prevents ingress of a native callback answer.
 use super::services::acp_channel::{
-    handle_session_queue_request, is_session_queue_method, Authority, FRAME_BYTES, INFLIGHT,
-    QUEUE_BYTES, QUEUE_FRAMES, QUEUE_SNAPSHOT_METHOD,
+    handle_session_queue_request, is_session_queue_method, Authority, PromptClaim, FRAME_BYTES,
+    INFLIGHT, QUEUE_BYTES, QUEUE_FRAMES, QUEUE_SNAPSHOT_METHOD,
 };
 use futures::{stream::FuturesUnordered, FutureExt, StreamExt};
 use nexus_contracts::{
@@ -70,6 +70,7 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, message: &AcpMessage) -> i
 struct Pending {
     original: Arc<Original>,
     promoting: bool,
+    keyed: bool,
 }
 struct Original {
     message: AcpMessage,
@@ -142,7 +143,17 @@ fn enqueue_settlement(
         })
         .map_err(|_| invalid())
 }
+fn written(request: &AcpMessage) -> io::Result<AcpMessage> {
+    let receipt = serde_json::json!({
+        "jsonrpc":"2.0","method":"_nexus/session/reception",
+        "params":{"sessionId":request.value()["params"]["sessionId"],
+                  "requestId":request.id(),"stage":"terminal_received","admission":"written"}
+    });
+    AcpMessage::parse(1, &receipt.to_string()).map_err(|_| invalid())
+}
+
 enum Done {
+    Replay(String, bool),
     Send(String, AcpPortResult<()>),
     Local(String, io::Result<AcpMessage>),
     Answer(AcpPortResult<()>),
@@ -299,6 +310,11 @@ where
                 }
                 done=operations.next(),if !operations.is_empty()=>{
                     match done.expect("nonempty operations") {
+                        Done::Replay(key,accepted)=>{
+                            let origin=pending.remove(&key).ok_or_else(invalid)?;
+                            let reply=if accepted {written(&origin.original)?} else {rejection(&origin.original,-32603)?};
+                            enqueue(&egress,&egress_bytes,reply)?;
+                        }
                         Done::Send(key,result)=>{
                             if let Some(owner)=prompt_owner.as_mut().filter(|owner|owner.key==key) {
                                 owner.admission.send_replace(Some(result.is_ok()));
@@ -306,7 +322,9 @@ where
                             }
                             release_finished(&mut prompt_owner);
                             if let Some(origin)=pending.get_mut(&key) {
-                                if result.is_err() {
+                                if result.is_ok() && origin.keyed {
+                                    enqueue(&egress,&egress_bytes,written(&origin.original)?)?;
+                                } else if result.is_err() {
                                     if origin.promoting {return Err(invalid());}
                                     if authority.bootstrap && origin.original.method()==Some("_nexus/resume_initial_launch") {
                                         origin.promoting=true;
@@ -430,7 +448,7 @@ where
                         let bytes=charge(&admission_bytes,&message)?;
                         let retained=charge(&outbound_bytes,&message)?;
                         let original=Arc::new(Original {message,_bytes:retained});
-                        pending.insert(key.clone(),Pending {original,promoting:false});
+                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:false});
                         let authority=authority.clone();
                         operations.push(async move {
                             let _bytes=bytes;
@@ -461,14 +479,39 @@ where
                         }.boxed());
                         continue;
                     }
+                    let mut receipt=None;
                     if message.kind()==AcpMessageKind::Request {
                         let retained=charge(&outbound_bytes,&message)?;
                         let original=Arc::new(Original {message,_bytes:retained});
+                        if prompt && attachment.profile().backend==nexus_contracts::AcpSessionBackend::NativeAcp {
+                            let params=&original.value()["params"];
+                            if let Some(id)=params.pointer("/_meta/nexus/clientMessageId") {
+                                let gate=live_boundary(&authority,&retired,true).await?;
+                                let claim=authority.claim_prompt(id.as_str().unwrap_or_default(),params);
+                                drop(gate);
+                                match claim {
+                                    PromptClaim::Refuse=>{
+                                        enqueue(&egress,&egress_bytes,rejection(&original,-32602)?)?;
+                                        continue;
+                                    }
+                                    PromptClaim::Replay(mut rx)=>{
+                                        // A retry never owns the original turn or its cancellation.
+                                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:false});
+                                        operations.push(async move {
+                                            let accepted=rx.wait_for(Option::is_some).await.is_ok_and(|v|*v==Some(true));
+                                            Done::Replay(key,accepted)
+                                        }.boxed());
+                                        continue;
+                                    }
+                                    PromptClaim::First(tx)=>receipt=Some(tx),
+                                }
+                            }
+                        }
                         if prompt {
                             let (admission,_)=tokio::sync::watch::channel(None);
                             prompt_owner=Some(PromptOwner {key:key.clone(),original:original.clone(),admission,finished:false,dependents:0});
                         }
-                        pending.insert(key.clone(),Pending {original,promoting:false});
+                        pending.insert(key.clone(),Pending {original,promoting:false,keyed:receipt.is_some()});
                     }
                     let authority=authority.clone();let sender=sender.clone();
                     operations.push(async move {
@@ -478,6 +521,9 @@ where
                         let first=futures::poll!(send.as_mut());
                         drop(gate);
                         let result=match first {std::task::Poll::Ready(result)=>result,std::task::Poll::Pending=>send.await};
+                        // Native send completes after stdin write and flush. Record it
+                        // before egress, even if the phone has already disconnected.
+                        if let Some(tx)=receipt {tx.send_replace(Some(result.is_ok()));}
                         Done::Send(key,result)
                     }.boxed());
                 }
