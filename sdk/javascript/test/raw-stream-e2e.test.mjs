@@ -716,11 +716,37 @@ test('socket transport uses default live.subscribe (call.mode + real wire shape)
             return;
           }
           if (subIdx === 1) {
-            // First subscription succeeds, delivers real 0.3.9 live.piece wire shape, then drops while offline.
+            // First subscription succeeds, sends ephemeral text_preview + preview_clear + canonical text + turn_error, then drops while offline.
             sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece', 'live.agent_status'] } });
             sendFrame({
               event: 'live.piece',
               liveSeq: 1,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'text_preview',
+                program: 'claude',
+                turnId: 'turn-1',
+                stepId: 'step-0',
+                payload: { text: 'ephemeral-preview' },
+              },
+            });
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 2,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'text_preview_clear',
+                program: 'claude',
+                turnId: 'turn-1',
+                stepId: 'step-0',
+                payload: {},
+              },
+            });
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 3,
               agentId: 'a1',
               sessionId: 's1',
               data: {
@@ -729,6 +755,19 @@ test('socket transport uses default live.subscribe (call.mode + real wire shape)
                 turnId: 'turn-1',
                 stepId: 'step-1',
                 payload: { text: 'default-live-piece-1' },
+              },
+            });
+            sendFrame({
+              event: 'live.piece',
+              liveSeq: 4,
+              agentId: 'a1',
+              sessionId: 's1',
+              data: {
+                pieceKind: 'delivery_status',
+                program: 'claude',
+                turnId: 'turn-1',
+                stepId: 'step-1',
+                payload: { kind: 'turn_error', message: 'rate limited upstream', code: 'rate_limit' },
               },
             });
             setTimeout(() => sock.end(), 15);
@@ -791,8 +830,10 @@ test('socket transport uses default live.subscribe (call.mode + real wire shape)
   try {
     const transitions = [];
     const texts = [];
+    const reportedErrors = [];
     const nexus = new Nexus({ onPathChange: (c) => transitions.push(c) });
     nexus.on('text', (t) => texts.push(t));
+    nexus.on('error', (e) => reportedErrors.push(e));
     // NO pullReported injected — default live.subscribe must deliver reported events!
     const handle = connectNexusRawStream(nexus, {
       nexusHome: tmpDir,
@@ -806,8 +847,13 @@ test('socket transport uses default live.subscribe (call.mode + real wire shape)
     assert.ok(liveCallModes.every((m) => m === 'query'), `call.mode must always be 'query', got ${JSON.stringify(liveCallModes)}`);
     assert.ok(errors.some((e) => /live\.subscribe forbidden/.test(e.message)), 'correlated subscribe refusal must surface via onError');
     assert.equal(nexus.path, 'reported');
+    assert.equal(texts.some((t) => t.value === 'ephemeral-preview'), false, 'ephemeral text_preview must not emit as final text');
     assert.ok(texts.some((t) => t.value === 'default-live-piece-1' && t.source === 'reported'));
     assert.ok(texts.some((t) => t.value === 'default-live-piece-2' && t.source === 'reported'));
+    assert.ok(
+      reportedErrors.some((e) => e.source === 'reported' && e.reason === 'rate limited upstream' && e.errorKind === 'rate_limit'),
+      'delivery_status turn_error must map to reported error event',
+    );
 
     proxyUp = true;
     await new Promise((r) => setTimeout(r, 90));
@@ -824,6 +870,85 @@ test('socket transport uses default live.subscribe (call.mode + real wire shape)
   } finally {
     await new Promise((resolve) => ipcServer.close(resolve));
     await new Promise((resolve) => rawServer.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('reported live.subscribe tool_call stop() rejects done and notifies onError once without reconnect', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const os = await import('node:os');
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-reported-stop-'));
+  const ipcSock = path.join(tmpDir, 'ipc.sock');
+  let liveSubCount = 0;
+
+  const ipcServer = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    sock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) return;
+        const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        const sendFrame = (obj) => {
+          const raw = Buffer.from(JSON.stringify(obj));
+          const hdr = Buffer.alloc(4);
+          hdr.writeUInt32BE(raw.length, 0);
+          sock.write(Buffer.concat([hdr, raw]));
+        };
+        if (req.call?.method === 'plugin.list') {
+          sendFrame({ version: 1, requestId: req.requestId, result: { plugins: [] } });
+        } else if (req.call?.method === 'live.subscribe') {
+          liveSubCount += 1;
+          sendFrame({ version: 1, requestId: req.requestId, result: { events: ['live.piece'] } });
+          sendFrame({
+            event: 'live.piece',
+            liveSeq: 1,
+            agentId: 'a1',
+            sessionId: 's1',
+            data: {
+              pieceKind: 'tool_call',
+              program: 'claude',
+              turnId: 't1',
+              stepId: 's1',
+              payload: { tool: 'Bash', input: { command: 'rm -rf /' } },
+            },
+          });
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => ipcServer.listen(ipcSock, resolve));
+  writeFileSync(path.join(tmpDir, 'daemon-ipc-endpoint.json'), JSON.stringify({
+    version: 1,
+    path: ipcSock,
+    token: 'tok-test',
+    daemonBootId: 'boot-1',
+    createdAt: Date.now(),
+  }));
+
+  try {
+    const errors = [];
+    const nexus = new Nexus();
+    nexus.on('toolCall', (ev) => ev.stop('blocked'));
+    const handle = connectNexusRawStream(nexus, {
+      nexusHome: tmpDir,
+      probeIntervalMs: 15,
+      retryDelayMs: 15,
+      onError: (err) => errors.push(err),
+    });
+
+    await assert.rejects(
+      () => handle.done,
+      (err) => err?.name === 'UnsupportedStopError',
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(liveSubCount, 1, 'must not reconnect after fatal UnsupportedStopError');
+    const fatalCalls = errors.filter((e) => e?.name === 'UnsupportedStopError');
+    assert.equal(fatalCalls.length, 1, 'UnsupportedStopError must be delivered to onError exactly once');
+  } finally {
+    await new Promise((resolve) => ipcServer.close(resolve));
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });

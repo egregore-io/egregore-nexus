@@ -721,7 +721,7 @@ function mapLivePieceToReported(frame) {
   const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
   const text = textFromPayload(payload);
   let bare = null;
-  if (pieceKind === 'text' || pieceKind === 'text_preview') {
+  if (pieceKind === 'text') {
     bare = { kind: 'text', value: text };
   } else if (pieceKind === 'thinking') {
     bare = { kind: 'thinking', value: text };
@@ -735,6 +735,21 @@ function mapLivePieceToReported(frame) {
     };
   } else if (pieceKind === 'user_input') {
     bare = { kind: 'message', role: 'user', text };
+  } else if (pieceKind === 'delivery_status' && payload.kind === 'turn_error') {
+    const reason = typeof payload.message === 'string' && payload.message
+      ? payload.message
+      : (typeof payload.error === 'string' && payload.error
+        ? payload.error
+        : (typeof payload.reason === 'string' && payload.reason
+          ? payload.reason
+          : (typeof payload.detail === 'string' && payload.detail ? payload.detail : text)));
+    if (reason) {
+      bare = {
+        kind: 'error',
+        reason,
+        ...(typeof payload.code === 'string' && payload.code ? { errorKind: payload.code } : {}),
+      };
+    }
   } else if (pieceKind === 'error' || (pieceKind === 'unknown' && typeof data.rawKind === 'string' && data.rawKind.toLowerCase() === 'error')) {
     bare = {
       kind: 'error',
@@ -767,18 +782,25 @@ function subscribeNexusLiveReported(nexus, options = {}) {
   if (!socketPath) return null;
   const signal = options.signal;
   const onError = typeof options.onError === 'function' ? options.onError : undefined;
+  const onFatal = typeof options.onFatal === 'function' ? options.onFatal : undefined;
   const onClose = typeof options.onClose === 'function' ? options.onClose : undefined;
   const agentId = typeof options.agentId === 'string' && options.agentId.trim() ? options.agentId.trim() : undefined;
   const requestId = `live-reported-${++liveSubSeq}`;
   let sock = null;
   let closed = false;
   let acked = false;
-  const finish = (err) => {
+  const finish = (err, fatal = false) => {
     if (closed) return;
     closed = true;
     signal?.removeEventListener('abort', onAbort);
     try { sock?.destroy(); } catch {}
-    if (err && onError && !signal?.aborted) {
+    if (fatal && err) {
+      if (onFatal) {
+        try { onFatal(err); } catch {}
+      } else if (onError) {
+        try { onError(err); } catch {}
+      }
+    } else if (err && onError && !signal?.aborted) {
       try { onError(err); } catch {}
     }
     if (onClose) {
@@ -863,7 +885,15 @@ function subscribeNexusLiveReported(nexus, options = {}) {
       }
       const mapped = mapLivePieceToReported(frame);
       if (mapped) {
-        nexus.emitReported?.(mapped.bare, mapped.meta);
+        try {
+          nexus.emitReported?.(mapped.bare, mapped.meta);
+        } catch (err) {
+          if (err instanceof UnsupportedStopError) {
+            finish(err, true);
+            return;
+          }
+          // Ordinary listener faults never break the fallback stream.
+        }
       }
     }
   });
@@ -913,6 +943,20 @@ export function connectNexusRawStream(nexus, options = {}) {
   let cursor = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
   let activeSocket = null;
   let activeReportedSub = null;
+  let fatalError = null;
+  let fatalNotified = false;
+
+  function triggerFatal(err) {
+    if (fatalError) return;
+    fatalError = err;
+    if (!fatalNotified && onError) {
+      fatalNotified = true;
+      try { onError(err); } catch {}
+    }
+    controller.abort();
+    stopReportedSub();
+    activeSocket?.stop();
+  }
 
   function stopReportedSub() {
     if (activeReportedSub) {
@@ -977,7 +1021,10 @@ export function connectNexusRawStream(nexus, options = {}) {
             }
           }
         } catch (err) {
-          if (err instanceof UnsupportedStopError) throw err;
+          if (err instanceof UnsupportedStopError) {
+            triggerFatal(err);
+            throw err;
+          }
           // Reported fallback poll errors never stop recovery probing.
         }
       } else if (useDefaultReported && (!activeReportedSub || activeReportedSub.closed)) {
@@ -990,6 +1037,7 @@ export function connectNexusRawStream(nexus, options = {}) {
           agentId: opts.agentId,
           signal: controller.signal,
           onError,
+          onFatal: triggerFatal,
           onClose: () => {
             if (activeReportedSub === sub) activeReportedSub = null;
           },
@@ -1003,8 +1051,9 @@ export function connectNexusRawStream(nexus, options = {}) {
 
   const loop = (async () => {
     try {
-      while (!controller.signal.aborted) {
+      while (!controller.signal.aborted && !fatalError) {
         await waitForProxyReady();
+        if (fatalError) throw fatalError;
         if (controller.signal.aborted) return;
 
         if (streamAddr) {
@@ -1017,27 +1066,27 @@ export function connectNexusRawStream(nexus, options = {}) {
           await activeSocket.done;
           cursor = Math.max(cursor, activeSocket.lastNumber);
           activeSocket = null;
+          if (fatalError) throw fatalError;
           if (controller.signal.aborted) return;
           // Socket closed or proxy_unavailable arrived: re-enter fallback and re-probe until recovery.
           await sleepWithAbort(retryDelayMs, controller.signal);
           continue;
         }
 
-        while (!controller.signal.aborted) {
+        while (!controller.signal.aborted && !fatalError) {
           try {
             await pullOnce();
+            if (fatalError) throw fatalError;
             if (nexus.path === 'reported') {
               // proxy_unavailable flipped path to reported: stop raw reads, re-enter fallback & recovery probe.
               break;
             }
           } catch (err) {
             if (err instanceof UnsupportedStopError) {
-              if (onError) {
-                try { onError(err); } catch {}
-              }
-              controller.abort();
+              triggerFatal(err);
               throw err;
             }
+            if (fatalError) throw fatalError;
             if (controller.signal.aborted) return;
             if (onError) {
               try { onError(err); } catch {}
@@ -1047,6 +1096,7 @@ export function connectNexusRawStream(nexus, options = {}) {
           }
         }
       }
+      if (fatalError) throw fatalError;
     } finally {
       stopReportedSub();
       activeSocket?.stop();
