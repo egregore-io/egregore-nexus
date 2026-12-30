@@ -21,23 +21,16 @@ use sha2::{Digest, Sha256};
 use super::daemon_ipc::fill_csprng_bytes;
 use super::handle_binding::HandleBindingDenied;
 
-/// Environment variable carrying the path to the session's ephemeral mode-0600 Ed25519 seed file.
-pub const NEXUS_SESSION_KEY_FILE_ENV: &str = "NEXUS_SESSION_KEY_FILE";
+pub use nexus_transport::signing::{
+    sign_session_proof_from_env as sign_from_env,
+    sign_session_proof_from_key_file as sign_from_key_file,
+    sign_session_proof_with_seed as sign_with_seed, SessionKeyProof, NEXUS_SESSION_KEY_FILE_ENV,
+};
 
 const PROOF_DOMAIN_PREFIX: &[u8] = b"nexus-session-proof-v1\0";
 const PROOF_FRESHNESS_WINDOW_MS: i64 = 60_000;
 const MAX_REPLAY_ENTRIES_PER_SESSION: usize = 256;
 const MAX_KEY_FILE_BYTES: usize = 128;
-
-/// Wire proof attached alongside `DaemonIpcRequest` on local socket/pipe frames.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionKeyProof {
-    /// Base64url-unpadded 64-byte Ed25519 signature.
-    pub signature: String,
-    /// Epoch milliseconds when the proof was signed.
-    pub ts_ms: i64,
-}
 
 struct SessionKeyRecord {
     verifying_key: VerifyingKey,
@@ -462,52 +455,6 @@ impl SessionKeyProofRegistry {
     }
 }
 
-/// Sign a daemon IPC proof using a raw 32-byte Ed25519 seed.
-pub fn sign_with_seed(
-    seed: &[u8; 32],
-    request_id: &str,
-    daemon_boot_id: &str,
-    client_key: &str,
-    ts_ms: i64,
-) -> SessionKeyProof {
-    let signing_key = SigningKey::from_bytes(seed);
-    let payload = build_signing_payload(request_id, daemon_boot_id, client_key, ts_ms);
-    let sig = signing_key.sign(&payload);
-    SessionKeyProof {
-        signature: encode_base64url_nopad(&sig.to_bytes()),
-        ts_ms,
-    }
-}
-
-/// Read the session's ephemeral Ed25519 seed file (`O_NOFOLLOW`, bounded to 128 bytes) and sign a
-/// proof for `(request_id, daemon_boot_id, client_key, ts_ms)`.
-pub fn sign_from_key_file(
-    key_file: &Path,
-    request_id: &str,
-    daemon_boot_id: &str,
-    client_key: &str,
-    ts_ms: i64,
-) -> Option<SessionKeyProof> {
-    let mut seed = read_private_key_seed(key_file)?;
-    let proof = sign_with_seed(&seed, request_id, daemon_boot_id, client_key, ts_ms);
-    seed.fill(0);
-    Some(proof)
-}
-
-/// Sign a daemon IPC proof from `NEXUS_SESSION_KEY_FILE` in the process environment if present.
-pub fn sign_from_env(
-    request_id: &str,
-    daemon_boot_id: &str,
-    client_key: &str,
-    ts_ms: i64,
-) -> Option<SessionKeyProof> {
-    let path = std::env::var_os(NEXUS_SESSION_KEY_FILE_ENV)?;
-    if path.is_empty() {
-        return None;
-    }
-    sign_from_key_file(Path::new(&path), request_id, daemon_boot_id, client_key, ts_ms)
-}
-
 fn build_signing_payload(
     request_id: &str,
     daemon_boot_id: &str,
@@ -566,24 +513,7 @@ fn write_private_key_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
 }
 
 fn read_private_key_seed(path: &Path) -> Option<[u8; 32]> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_KEY_FILE_BYTES as u64 {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf).ok()?;
-    let trimmed = std::str::from_utf8(&buf).ok()?.trim();
-    let decoded = hex_decode_32(trimmed);
-    buf.fill(0);
-    decoded
+    nexus_transport::signing::read_private_key_seed(path).map(|s| s.0)
 }
 
 fn parse_stored_client_key_sha256(stored: &str) -> Option<[u8; 32]> {

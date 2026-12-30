@@ -25,6 +25,7 @@ path = "src/lib.rs"
 semver = "=1.0.28"
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
+nexus-transport = { workspace = true }
 nexus-store = { workspace = true }
 nexus-dispatch = { workspace = true }
 nexus-identity = { workspace = true }

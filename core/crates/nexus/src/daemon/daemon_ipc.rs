@@ -199,11 +199,10 @@ struct DaemonIpcWireRequest {
     key_proof: Option<SessionKeyProof>,
 }
 
-/// Maximum encoded local IPC frame. Accommodates a 16 MiB raw request body
-/// encoded as base64 (~21.3 MiB) plus envelope metadata for opting `proxy.request` hooks.
-pub const MAX_DAEMON_IPC_FRAME_LEN: usize = 24 * 1024 * 1024;
+/// Maximum encoded local IPC frame. Shared with `nexus-transport` so client and daemon server
+/// enforce the exact same limit from one constant.
+pub use nexus_transport::MAX_FRAME_LEN as MAX_DAEMON_IPC_FRAME_LEN;
 const MAX_PENDING_SESSION_PROMPTS: i64 = 100;
-const ENDPOINT_MANIFEST: &str = "daemon-ipc-endpoint.json";
 const OPERATOR_SECRET_PREFIX: &str = "nx_op_";
 
 #[derive(Clone)]
@@ -283,18 +282,12 @@ fn encode_base64url_nopad(bytes: &[u8]) -> String {
     out
 }
 
-/// Boot-scoped local endpoint published for CLI, MCP, and gateway producers.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonIpcEndpoint {
-    pub version: u32,
-    pub path: PathBuf,
-    pub token: String,
-    pub daemon_boot_id: String,
-    pub created_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_id: Option<String>,
-}
+/// Boot-scoped local endpoint published for CLI, MCP, gateway, and SDK callers.
+pub use nexus_transport::{
+    call_daemon_endpoint, daemon_ipc_endpoint_manifest_path, endpoint_path_for_platform,
+    fnv_hash_64, normalize_windows_pipe_path, read_daemon_ipc_endpoint, read_json_frame,
+    should_retry_windows_pipe_busy, write_json_frame, DaemonIpcEndpoint,
+};
 
 /// Store-backed diagnostics returned to the local lifecycle CLI without opening a second DB
 /// connection outside the daemon.
@@ -531,10 +524,6 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
     })
 }
 
-pub fn daemon_ipc_endpoint_manifest_path(nexus_home: &Path) -> PathBuf {
-    nexus_home.join(ENDPOINT_MANIFEST)
-}
-
 #[cfg(test)]
 pub(crate) struct MockOperatorIpcGuard {
     task: JoinHandle<()>,
@@ -636,11 +625,6 @@ pub(crate) fn spawn_mock_operator_token_ipc(
     }
 }
 
-pub fn read_daemon_ipc_endpoint(nexus_home: &Path) -> Option<DaemonIpcEndpoint> {
-    let raw = std::fs::read_to_string(daemon_ipc_endpoint_manifest_path(nexus_home)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
 /// Execute one producer call against the endpoint currently published by the daemon.
 ///
 /// The boot token is always taken from the mode-0600 manifest, not from the caller's frame. A
@@ -691,69 +675,6 @@ pub async fn call_daemon_ipc(
         })?
 }
 
-#[cfg(unix)]
-async fn call_daemon_endpoint(
-    endpoint: &DaemonIpcEndpoint,
-    request: &DaemonIpcWireRequest,
-) -> std::io::Result<DaemonIpcResponse> {
-    let mut stream = tokio::net::UnixStream::connect(&endpoint.path).await?;
-    write_json_frame(&mut stream, request).await?;
-    read_response_frame(&mut stream).await
-}
-
-#[allow(dead_code)]
-const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
-#[allow(dead_code)]
-const WINDOWS_PIPE_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-#[allow(dead_code)]
-const WINDOWS_PIPE_BUSY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
-
-#[allow(dead_code)]
-fn should_retry_windows_pipe_busy(
-    raw_os_error: Option<i32>,
-    elapsed: std::time::Duration,
-    budget: std::time::Duration,
-) -> bool {
-    raw_os_error == Some(WINDOWS_ERROR_PIPE_BUSY) && elapsed < budget
-}
-
-#[cfg(windows)]
-async fn call_daemon_endpoint(
-    endpoint: &DaemonIpcEndpoint,
-    request: &DaemonIpcWireRequest,
-) -> std::io::Result<DaemonIpcResponse> {
-    use tokio::net::windows::named_pipe::ClientOptions;
-    let started = tokio::time::Instant::now();
-    let mut pipe = loop {
-        match ClientOptions::new().open(&endpoint.path) {
-            Ok(client) => break client,
-            Err(err)
-                if should_retry_windows_pipe_busy(
-                    err.raw_os_error(),
-                    started.elapsed(),
-                    WINDOWS_PIPE_BUSY_RETRY_BUDGET,
-                ) =>
-            {
-                tokio::time::sleep(WINDOWS_PIPE_BUSY_RETRY_INTERVAL).await;
-            }
-            Err(err) => return Err(err),
-        }
-    };
-    write_json_frame(&mut pipe, request).await?;
-    read_response_frame(&mut pipe).await
-}
-
-#[cfg(not(any(unix, windows)))]
-async fn call_daemon_endpoint(
-    _endpoint: &DaemonIpcEndpoint,
-    _request: &DaemonIpcWireRequest,
-) -> std::io::Result<DaemonIpcResponse> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "daemon IPC requires Unix sockets or Windows named pipes",
-    ))
-}
-
 fn write_daemon_ipc_endpoint(
     manifest_path: &Path,
     endpoint: &DaemonIpcEndpoint,
@@ -779,38 +700,6 @@ fn write_daemon_ipc_endpoint(
 
 fn daemon_ipc_socket_path(nexus_home: &Path) -> PathBuf {
     endpoint_path_for_platform(nexus_home, cfg!(windows))
-}
-
-/// Pure platform contract kept executable on every CI host. macOS and Linux share the Unix
-/// filesystem socket shape; Windows uses a stable named pipe derived from the Nexus home.
-fn endpoint_path_for_platform(nexus_home: &Path, windows: bool) -> PathBuf {
-    if windows {
-        let normalized = normalize_windows_pipe_path(nexus_home);
-        let key = fnv_hash_64(normalized.as_bytes());
-        return PathBuf::from(format!(r"\\.\pipe\nexus-daemon-ipc-{key:016x}"));
-    }
-    nexus_home.join("daemon-ipc.sock")
-}
-
-fn normalize_windows_pipe_path(nexus_home: &Path) -> String {
-    let mut normalized = nexus_home.to_string_lossy().replace('/', "\\");
-    if let Some(stripped) = normalized.strip_prefix(r"\\?\") {
-        normalized = stripped.to_string();
-    }
-    while normalized.len() > 1 && normalized.ends_with('\\') && !normalized.ends_with(":\\") {
-        normalized.pop();
-    }
-    normalized.to_ascii_lowercase()
-}
-
-#[allow(dead_code)]
-fn fnv_hash_64(bytes: &[u8]) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 #[cfg(unix)]
@@ -1295,40 +1184,6 @@ where
     R: AsyncRead + Unpin,
 {
     read_json_frame(reader).await
-}
-
-async fn write_json_frame<W, T>(writer: &mut W, value: &T) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-    T: serde::Serialize,
-{
-    let payload = serde_json::to_vec(value).map_err(invalid_data)?;
-    if payload.len() > MAX_DAEMON_IPC_FRAME_LEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("daemon IPC frame too large: {}", payload.len()),
-        ));
-    }
-    writer.write_u32(payload.len() as u32).await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await
-}
-
-async fn read_json_frame<R, T>(reader: &mut R) -> std::io::Result<T>
-where
-    R: AsyncRead + Unpin,
-    T: serde::de::DeserializeOwned,
-{
-    let len = reader.read_u32().await? as usize;
-    if len > MAX_DAEMON_IPC_FRAME_LEN {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("daemon IPC frame too large: {len}"),
-        ));
-    }
-    let mut payload = vec![0_u8; len];
-    reader.read_exact(&mut payload).await?;
-    serde_json::from_slice(&payload).map_err(invalid_data)
 }
 
 fn invalid_data(error: serde_json::Error) -> std::io::Error {
@@ -7684,19 +7539,19 @@ mod ipc_log_summary_tests {
 
     #[test]
     fn windows_pipe_busy_retry_predicate_respects_error_code_and_budget() {
-        let budget = WINDOWS_PIPE_BUSY_RETRY_BUDGET;
+        let budget = nexus_transport::WINDOWS_PIPE_BUSY_RETRY_BUDGET;
         assert!(should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             std::time::Duration::from_millis(0),
             budget,
         ));
         assert!(should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             budget - std::time::Duration::from_millis(1),
             budget,
         ));
         assert!(!should_retry_windows_pipe_busy(
-            Some(WINDOWS_ERROR_PIPE_BUSY),
+            Some(nexus_transport::WINDOWS_ERROR_PIPE_BUSY),
             budget,
             budget,
         ));

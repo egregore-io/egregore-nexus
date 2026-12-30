@@ -1002,6 +1002,7 @@ dependencies = [
  "nexus-search",
  "nexus-store",
  "nexus-transcript",
+ "nexus-transport",
  "portable-pty",
  "regex",
  "rustix 1.1.4",
@@ -2406,6 +2407,23 @@ version = "0.3.9"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nexus-transport"
+version = "0.3.9"
+dependencies = [
+ "base64",
+ "ed25519-dalek",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
