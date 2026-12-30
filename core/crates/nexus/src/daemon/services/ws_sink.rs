@@ -1143,22 +1143,9 @@ impl WsSink {
                 }
             }
             if delegated_to_proxy {
-                let backup_spool_path =
-                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
-                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
-                    if let Some(owned_store) = self.store.clone() {
-                        self.schedule_open_proxy_turn_check(
-                            gateway.clone(),
-                            owned_store,
-                            sid.clone(),
-                            data,
-                            backup_spool_path,
-                        );
-                    }
-                }
                 return Destination::Pact;
             }
         }
@@ -1248,22 +1235,9 @@ impl WsSink {
                 }
             }
             if let Some(gateway) = &self.gateway_stream {
-                let backup_spool_path =
-                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
-                if kind == nexus_contracts::AgentUpdateKind::TurnEnd {
-                    if let Some(owned_store) = self.store.clone() {
-                        self.schedule_open_proxy_turn_check(
-                            gateway.clone(),
-                            owned_store,
-                            sid.clone(),
-                            data,
-                            backup_spool_path,
-                        );
-                    }
-                }
             }
             return Destination::Pact;
         }
@@ -1273,141 +1247,6 @@ impl WsSink {
                 .await;
         }
         destination
-    }
-
-    fn schedule_open_proxy_turn_check(
-        &self,
-        gateway: crate::daemon::gateway_stream_socket::GatewayStreamPublisher,
-        store: Arc<Store>,
-        sid: nexus_contracts::SessionId,
-        data: &serde_json::Value,
-        backup_spool_path: Option<std::path::PathBuf>,
-    ) {
-        if !store.has_split_authority() {
-            return;
-        }
-        let agent_id = self
-            .session_agent_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&sid.0)
-            .cloned()
-            .or_else(|| {
-                data.get("agentId")
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToOwned::to_owned)
-            });
-        let helper_id = data
-            .get("helperId")
-            .or_else(|| data.get("helper_id"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let native_turn_id = data
-            .get("turnId")
-            .or_else(|| data.get("turn_id"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let client_message_id = data
-            .get("clientMessageId")
-            .or_else(|| data.get("client_message_id"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        let core_events = self
-            .core_events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        tokio::spawn(async move {
-            // Capture the exact proxy turn linked to this closing turn immediately (before any
-            // subsequent turn B starts on the same session).
-            let exact_proxy_turn_id = match client_message_id.as_deref() {
-                Some(cid) => crate::daemon::chat_history::owner_turn_for_client_message(
-                    &store,
-                    &sid.0,
-                    &helper_id,
-                    cid,
-                )
-                .await
-                .ok()
-                .flatten(),
-                None => None,
-            }
-            .or_else(|| native_turn_id.clone());
-            let Some(proxy_turn_id) = exact_proxy_turn_id else {
-                // Without an exact turn identity, keep spool entries untouched rather than
-                // mislabeling or pruning another turn.
-                return;
-            };
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            let state = match crate::daemon::chat_history::seen_turn_completion_state(
-                &store,
-                &sid.0,
-                &proxy_turn_id,
-            )
-            .await
-            {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-            match state {
-                crate::daemon::chat_history::TurnCompletionState::Completed => {
-                    if let Some(ref nt) = native_turn_id {
-                        gateway.prune_proxy_backup_spool(&sid, nt);
-                    }
-                }
-                crate::daemon::chat_history::TurnCompletionState::Open
-                | crate::daemon::chat_history::TurnCompletionState::Missing => {
-                    let reason = if state == crate::daemon::chat_history::TurnCompletionState::Open
-                    {
-                        "proxy_turn_left_open"
-                    } else {
-                        "proxy_turn_missing_in_pact"
-                    };
-                    let spool_str = backup_spool_path.as_ref().map(|p| p.display().to_string());
-                    let detected_at_ms = nexus_common::now();
-                    let msg = format!(
-                        "turn {proxy_turn_id} did not finish in PACT ({reason}, agent={}, session={}); backup output kept in {}",
-                        agent_id.as_deref().unwrap_or("unknown"),
-                        sid.0,
-                        spool_str.as_deref().unwrap_or("spool unavailable")
-                    );
-                    tracing::warn!(
-                        target: "nexus::pact_recorder",
-                        event = "pact.proxy_turn_left_open",
-                        reason,
-                        agent_id = agent_id.as_deref().unwrap_or("unknown"),
-                        session_id = %sid.0,
-                        turn_id = %proxy_turn_id,
-                        native_turn_id = native_turn_id.as_deref().unwrap_or(""),
-                        backup_spool_path = spool_str.as_deref().unwrap_or(""),
-                        "{msg}"
-                    );
-                    gateway.record_open_proxy_turn_warning(
-                        crate::daemon::pact_recorder::OpenProxyTurnWarning {
-                            agent_id,
-                            session_id: sid.0.clone(),
-                            turn_id: proxy_turn_id,
-                            native_turn_id,
-                            backup_spool_path: spool_str,
-                            detected_at_ms,
-                        },
-                    );
-                    if let Some(ref hub) = core_events {
-                        hub.publish_recording_fallback_notice(
-                            &sid.0,
-                            reason,
-                            &msg,
-                            detected_at_ms,
-                        );
-                    }
-                }
-            }
-        });
     }
 
     fn plain_receipt(

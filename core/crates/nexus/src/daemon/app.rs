@@ -1256,18 +1256,19 @@ impl AppState {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        if let Some(gw) = self.ws.gateway_stream_publisher() {
-            status.open_proxy_turns = gw.open_proxy_turn_warnings();
-            if let Some(feeder) = gw.daemon_pact_feeder() {
-                let acquired = feeder.is_healthy();
-                status.acquired = acquired;
-                status.state = if acquired {
-                    "running".to_string()
-                } else {
-                    "acquiring".to_string()
-                };
-                status.root = Some(feeder.config().root.display().to_string());
-            }
+        if let Some(feeder) = self
+            .ws
+            .gateway_stream_publisher()
+            .and_then(|gw| gw.daemon_pact_feeder())
+        {
+            let acquired = feeder.is_healthy();
+            status.acquired = acquired;
+            status.state = if acquired {
+                "running".to_string()
+            } else {
+                "acquiring".to_string()
+            };
+            status.root = Some(feeder.config().root.display().to_string());
         }
         status
     }
@@ -1310,7 +1311,6 @@ impl AppState {
                 ),
                 root: None,
                 acquired: false,
-                open_proxy_turns: Vec::new(),
             };
             let _ = self.update_pact_recorder_status(status.clone());
             return status;
@@ -1345,7 +1345,6 @@ impl AppState {
                     message: None,
                     root: Some(active_root.clone()),
                     acquired,
-                    open_proxy_turns: Vec::new(),
                 }
             } else {
                 DaemonPactRecorderStatus {
@@ -1357,7 +1356,6 @@ impl AppState {
                     ),
                     root: Some(active_root.clone()),
                     acquired,
-                    open_proxy_turns: Vec::new(),
                 }
             };
             if self.update_pact_recorder_status(status.clone()) && !still_matches {
@@ -1379,7 +1377,6 @@ impl AppState {
                 message: Some(reason.message().to_string()),
                 root: None,
                 acquired: false,
-                open_proxy_turns: Vec::new(),
             };
             if self.update_pact_recorder_status(status.clone()) {
                 tracing::info!(
@@ -1411,7 +1408,6 @@ impl AppState {
                             message: None,
                             root: Some(root_str.clone()),
                             acquired,
-                            open_proxy_turns: Vec::new(),
                         };
                         let _ = self.update_pact_recorder_status(status.clone());
                         tracing::info!(
@@ -1435,7 +1431,6 @@ impl AppState {
                             message: Some(err_msg.clone()),
                             root: Some(writer_cfg.root.display().to_string()),
                             acquired: false,
-                            open_proxy_turns: Vec::new(),
                         };
                         let _ = self.update_pact_recorder_status(status.clone());
                         tracing::error!(
@@ -1456,7 +1451,6 @@ impl AppState {
                     message: Some(reason.message().to_string()),
                     root: None,
                     acquired: false,
-                    open_proxy_turns: Vec::new(),
                 };
                 if self.update_pact_recorder_status(status.clone()) {
                     match reason {
@@ -1490,7 +1484,6 @@ impl AppState {
                     message: Some(err_msg.clone()),
                     root: None,
                     acquired: false,
-                    open_proxy_turns: Vec::new(),
                 };
                 if self.update_pact_recorder_status(status.clone()) {
                     tracing::error!(
