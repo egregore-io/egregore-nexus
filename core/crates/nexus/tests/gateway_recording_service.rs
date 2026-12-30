@@ -4073,6 +4073,7 @@ else:
             gateway_retention: None,
             unlinked_agents: vec![],
             failed_plugins: vec![],
+            owner_locked: false,
             pact_recorder: Some(before_reg.clone()),
             store_error: None,
         });

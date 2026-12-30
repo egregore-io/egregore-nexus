@@ -426,7 +426,7 @@ impl AppState {
                 }
             } else {
                 Err(NexusError::Invalid(
-                    "owner keyring is locked; cannot mint unattested session or session without complete root evidence".into(),
+                    crate::daemon::lifecycle::OWNER_LOCKED_NOTICE.into(),
                 ))
             }
         } else {

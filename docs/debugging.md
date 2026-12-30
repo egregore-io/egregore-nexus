@@ -219,6 +219,15 @@ scripts/nexus-rollback <sha>
 Never point disposable test scripts at an operator's live `NEXUS_HOME`. Use the bounded Docker
 validator described in [Release regression](release-regression.md).
 
+### Owner signing and the login keyring
+
+Automatic login or an SSH session can leave the desktop keyring locked. The daemon
+can still start, but Nexus cannot sign new sessions until the keyring opens.
+Run `nexus daemon status` or `nexus doctor` to check. Unlock the login keyring
+in the desktop key manager or sign in to the desktop with your password.
+Retry the launch once the warning clears. Keep the existing keyring and Nexus
+home directory. Your saved agents and messages are still there.
+
 ### Linux AGY waits for the login keyring
 
 At desktop boot, the user daemon can start before GNOME has unlocked the login collection.

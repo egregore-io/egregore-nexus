@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Daemon startup, status and doctor explain how to unlock the login keyring when owner signing is unavailable.
 - The local Nexus CLI can check daemon readiness and proxy health without a controlling terminal. A noninteractive maintenance caller receives no administrator proof.
 - Plugins can name hooks in their manifest: `message.accepted` after a message and `data.saved` after another plugin has saved. Nexus calls them itself, also while the Gateway is off. See [Hooks for plugins](docs/hooks.md#hooks-for-plugins).
 - Hooks after a message say which message a reply answers.

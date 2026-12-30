@@ -231,6 +231,10 @@ nexus gateway logs --follow  # Follow the Gateway's logs
 nexus gateway restart        # Restart the Gateway; on Linux, its running console restarts too
 ```
 
+If Nexus reports a locked login keyring, your saved agents and messages are still there.
+Unlock the keyring or sign in to the desktop with your password, then retry the launch.
+See [owner signing](docs/debugging.md#owner-signing-and-the-login-keyring).
+
 Check for an update or update the installation:
 
 ```bash

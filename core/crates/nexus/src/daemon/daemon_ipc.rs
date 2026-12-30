@@ -301,6 +301,9 @@ pub struct DaemonIpcEndpoint {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonStoreStatusSnapshot {
+    /// Only report lock state. Detailed identity evidence stays in the operator audit.
+    #[serde(default)]
+    pub owner_locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
     pub lane_depths: Vec<DaemonLaneDepth>,
@@ -5773,6 +5776,7 @@ async fn handle_local_daemon_status_query(
     let pact_recorder = Some(state.daemon_pact_recorder_status());
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
+        owner_locked: state.session_mints.is_owner_key_locked(),
         node_id,
         lane_depths,
         wedged_intents,

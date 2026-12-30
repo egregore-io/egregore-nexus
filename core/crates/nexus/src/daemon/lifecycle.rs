@@ -377,6 +377,9 @@ async fn start_with_announcement(args: StartArgs, announce: bool) -> Result<(), 
         .map(|p| p.to_string())
         .unwrap_or_else(|| "unknown".into());
     if announce {
+        if status.owner_locked {
+            eprintln!("{OWNER_LOCKED_NOTICE}");
+        }
         println!(
             "nexus daemon started pid={} supervisor={} log={}",
             pid,
@@ -1818,6 +1821,7 @@ pub struct FailedPluginDiagnostic {
 /// Collected `nexus daemon status` state.
 #[derive(Debug, Clone)]
 pub struct DaemonStatus {
+    pub owner_locked: bool,
     pub paths: DaemonPaths,
     pub node_id: Option<String>,
     pub supervisor: String,
@@ -1912,6 +1916,7 @@ enum StoreStatusOutcome {
 }
 
 struct StoreStatusProbe {
+    owner_locked: bool,
     outcome: StoreStatusOutcome,
     node_id: Option<String>,
     lane_depths: Vec<nexus_store::repos::CommandIntentDepth>,
@@ -1937,6 +1942,7 @@ impl StoreStatusProbe {
             startup_revive: None,
             memory: None,
             unlinked_agents: Vec::new(),
+            owner_locked: false,
             pact_recorder: None,
             store_error: Some(message),
         }
@@ -2003,6 +2009,7 @@ async fn collect_status() -> DaemonStatus {
         gateway_retention,
         unlinked_agents,
         failed_plugins,
+        owner_locked: probe.owner_locked,
         pact_recorder,
         store_error,
     }
@@ -2175,12 +2182,19 @@ async fn collect_store_status() -> StoreStatusProbe {
         startup_revive: snapshot.startup_revive,
         memory: snapshot.memory,
         unlinked_agents: snapshot.unlinked_agents,
+        owner_locked: snapshot.owner_locked,
         pact_recorder: snapshot.pact_recorder,
         store_error: None,
     }
 }
 
+pub(crate) const OWNER_LOCKED_NOTICE: &str =
+    "The login keyring is locked. Your saved agents and messages are still there. Unlock the keyring or sign in to the desktop with your password, then retry.";
+
 fn print_status(status: &DaemonStatus) {
+    if status.owner_locked {
+        println!("{OWNER_LOCKED_NOTICE}");
+    }
     println!(
         "daemon: {}",
         if status.running { "running" } else { "down" }
@@ -2320,6 +2334,9 @@ fn print_status(status: &DaemonStatus) {
 
 pub fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     let mut findings = Vec::new();
+    if status.owner_locked {
+        findings.push(OWNER_LOCKED_NOTICE.into());
+    }
     if !status.running {
         findings.push("daemon is down; run `nexus daemon start`".into());
     }
