@@ -4663,7 +4663,7 @@ else:
         let cfg = resolve_pact_writer_config_with_explicit_binary(&nexus_home, Some(fake_bin), None)
             .unwrap()
             .unwrap();
-        let db = DaemonStore::open_with_transport(
+        let db = nexus_store::DaemonStore::open_with_transport(
             &nexus_home.join("nexus.db").to_string_lossy(),
             &nexus_home.join("transport.db").to_string_lossy(),
         )
@@ -4708,7 +4708,10 @@ else:
         sink.emit(nexus_contracts::WsEvent::AgentUpdate {
             session_id: sid2.clone(),
             kind: AgentUpdateKind::UserInput,
-            data: json!({ "text": "native while feed down" }),
+            data: json!({
+                "text": "native while feed down",
+                "clientMessageId": "cm_native_while_down"
+            }),
         })
         .await;
         // Feed becomes ready mid-turn: remaining pieces of this native turn stay on native hooks!
@@ -4722,7 +4725,7 @@ else:
         sink.emit(nexus_contracts::WsEvent::AgentUpdate {
             session_id: sid2.clone(),
             kind: AgentUpdateKind::TurnEnd,
-            data: json!({}),
+            data: json!({ "clientMessageId": "cm_native_while_down" }),
         })
         .await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -4739,12 +4742,30 @@ else:
         })
         .await
         .expect("native turn started while feed unavailable must commit cleanly to PACT");
+        let pact_events_after_native: usize = read_committed_batches(&cfg.hooks_root)
+            .iter()
+            .map(|b| b["events"].as_array().map_or(0, Vec::len))
+            .sum();
+        assert_eq!(pact_events_after_native, 3);
         feed_ready.store(false, std::sync::atomic::Ordering::Release);
 
         // Now force PACT spool into ENOSPC so proxy-seen turns fall back to SQLite plain pieces,
-        // pre-insert piece 1 (simulating partial replay before disconnect), stream a recorder_gap
-        // + truncated incomplete exchange on sid1 followed by a healthy exchange on sid2.
+        // pre-insert piece 1 (simulating partial replay before disconnect), stream:
+        // - explicit recorder_gap (seq 1)
+        // - buffered proxy replay of `cm_native_while_down` on sid2 (seq 2..6): MUST be deduped
+        //   against the durable native `chat_turn_owners` row (zero duplicate writes/receipts!)
+        // - incomplete exchange on sid1 (seq 7..10)
+        // - healthy exchange on sid2 (seq 11..15)
         feeder.spool().set_simulated_enospc(true);
+        let native_replay_req = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "stream": true,
+            "tools": [{ "name": "Bash", "input_schema": {} }],
+            "messages": [{ "role": "user", "content": "native while feed down" }]
+        }))
+        .unwrap();
+        let native_replay_hash = nexus_harness_core::wire::prompt_text_sha256("native while feed down");
         let pre_req = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
             "max_tokens": 1024,
@@ -4774,7 +4795,11 @@ else:
             "max_tokens": 1024,
             "stream": true,
             "tools": [{ "name": "Bash", "input_schema": {} }],
-            "messages": [{ "role": "user", "content": "next session drains" }]
+            "messages": [
+                { "role": "user", "content": "native while feed down" },
+                { "role": "assistant", "content": "native reply after feed up" },
+                { "role": "user", "content": "next session drains" }
+            ]
         }))
         .unwrap();
         let ok_sse = concat!(
@@ -4791,48 +4816,74 @@ else:
         let frames = vec![
             // Explicit recorder_gap frame -> must publish visible gap notice.
             json!({ "spoolSeq": 1, "kind": "recorder_gap", "reason": "queue_overflow", "droppedCount": 2, "ts": 2000 }),
+            // Buffered proxy replay of the prompt already durably recorded natively while disconnected.
+            json!({
+                "spoolSeq": 2, "kind": "request_start", "exchangeId": "ex-replay-native",
+                "bindingId": "b-2", "binding": { "sessionId": sid2.0, "agentId": "a_fb_2", "program": "claude" },
+                "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
+                "headers": [["content-type", "application/json"]],
+                "promptRefs": [{ "clientMessageId": "cm_native_while_down", "textSha256": native_replay_hash }],
+                "ts": 2001
+            }),
+            json!({
+                "spoolSeq": 3, "kind": "request_piece", "exchangeId": "ex-replay-native",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(&native_replay_req), "ts": 2002
+            }),
+            json!({
+                "spoolSeq": 4, "kind": "response_head", "exchangeId": "ex-replay-native",
+                "bindingId": "b-2", "attempt": 1, "status": 200,
+                "headers": [["content-type", "text/event-stream"]], "ts": 2003
+            }),
+            json!({
+                "spoolSeq": 5, "kind": "response_piece", "exchangeId": "ex-replay-native",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(ok_sse.as_bytes()), "ts": 2004
+            }),
+            json!({
+                "spoolSeq": 6, "kind": "exchange_end", "exchangeId": "ex-replay-native",
+                "bindingId": "b-2", "attempt": 1, "ok": true, "status": 200, "ts": 2005
+            }),
             // Incomplete exchange on sid1 (status 500 -> incomplete TurnEnd in SQLite fallback).
             json!({
-                "spoolSeq": 2, "kind": "request_start", "exchangeId": "ex-fb-inc",
+                "spoolSeq": 7, "kind": "request_start", "exchangeId": "ex-fb-inc",
                 "bindingId": "b-1", "binding": { "sessionId": sid1.0, "agentId": "a_fb_1", "program": "claude" },
                 "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
-                "headers": [["content-type", "application/json"]], "ts": 2001
+                "headers": [["content-type", "application/json"]], "ts": 2006
             }),
             json!({
-                "spoolSeq": 3, "kind": "request_piece", "exchangeId": "ex-fb-inc",
-                "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&pre_req), "ts": 2002
+                "spoolSeq": 8, "kind": "request_piece", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "data": BASE64.encode(&pre_req), "ts": 2007
             }),
             json!({
-                "spoolSeq": 4, "kind": "response_head", "exchangeId": "ex-fb-inc",
-                "bindingId": "b-1", "attempt": 1, "status": 500, "headers": [], "ts": 2003
+                "spoolSeq": 9, "kind": "response_head", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "status": 500, "headers": [], "ts": 2008
             }),
             json!({
-                "spoolSeq": 5, "kind": "exchange_end", "exchangeId": "ex-fb-inc",
-                "bindingId": "b-1", "attempt": 1, "ok": false, "status": 500, "ts": 2004
+                "spoolSeq": 10, "kind": "exchange_end", "exchangeId": "ex-fb-inc",
+                "bindingId": "b-1", "attempt": 1, "ok": false, "status": 500, "ts": 2009
             }),
             // Next session (sid2) healthy exchange -> must drain and certify complete in SQLite fallback!
             json!({
-                "spoolSeq": 6, "kind": "request_start", "exchangeId": "ex-fb-ok",
+                "spoolSeq": 11, "kind": "request_start", "exchangeId": "ex-fb-ok",
                 "bindingId": "b-2", "binding": { "sessionId": sid2.0, "agentId": "a_fb_2", "program": "claude" },
                 "attempt": 1, "method": "POST", "path": "/v1/messages", "query": "",
-                "headers": [["content-type", "application/json"]], "ts": 2005
+                "headers": [["content-type", "application/json"]], "ts": 2010
             }),
             json!({
-                "spoolSeq": 7, "kind": "request_piece", "exchangeId": "ex-fb-ok",
-                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(&ok_req), "ts": 2006
+                "spoolSeq": 12, "kind": "request_piece", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(&ok_req), "ts": 2011
             }),
             json!({
-                "spoolSeq": 8, "kind": "response_head", "exchangeId": "ex-fb-ok",
+                "spoolSeq": 13, "kind": "response_head", "exchangeId": "ex-fb-ok",
                 "bindingId": "b-2", "attempt": 1, "status": 200,
-                "headers": [["content-type", "text/event-stream"]], "ts": 2007
+                "headers": [["content-type", "text/event-stream"]], "ts": 2012
             }),
             json!({
-                "spoolSeq": 9, "kind": "response_piece", "exchangeId": "ex-fb-ok",
-                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(ok_sse.as_bytes()), "ts": 2008
+                "spoolSeq": 14, "kind": "response_piece", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "data": BASE64.encode(ok_sse.as_bytes()), "ts": 2013
             }),
             json!({
-                "spoolSeq": 10, "kind": "exchange_end", "exchangeId": "ex-fb-ok",
-                "bindingId": "b-2", "attempt": 1, "ok": true, "status": 200, "ts": 2009
+                "spoolSeq": 15, "kind": "exchange_end", "exchangeId": "ex-fb-ok",
+                "bindingId": "b-2", "attempt": 1, "ok": true, "status": 2014, "ts": 2014
             }),
         ];
 
@@ -4917,7 +4968,7 @@ else:
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&buf) {
                     if let Some(seq) = v["ack"].as_u64() {
                         max_ack_srv.fetch_max(seq, std::sync::atomic::Ordering::AcqRel);
-                        if seq >= 10 {
+                        if seq >= 15 {
                             break;
                         }
                     }
@@ -4940,16 +4991,53 @@ else:
             shutdown: shutdown.clone(),
         });
 
-        // Wait for proxy ACK to reach 10 (proving incomplete TurnEnd did NOT disconnect forever
-        // AND next session drained cleanly!).
+        // Wait for proxy ACK to reach 15 (proving native replay deduped, incomplete TurnEnd did
+        // NOT disconnect forever, AND next session drained cleanly!).
         tokio::time::timeout(Duration::from_secs(10), async {
-            while max_ack.load(std::sync::atomic::Ordering::Acquire) < 10 {
+            while max_ack.load(std::sync::atomic::Ordering::Acquire) < 15 {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
         .await
         .expect("SQLite fallback incomplete replay must advance ACK and drain next session");
-        assert_eq!(load_recorder_feed_cursor(&nexus_home).acked_seq, 10);
+        assert_eq!(load_recorder_feed_cursor(&nexus_home).acked_seq, 15);
+
+        // Verify buffered proxy replay of `cm_native_while_down` produced ZERO duplicate
+        // `chat_turn_owners` rows (`seen-turn-ex-replay-native` was skipped!) and ZERO second
+        // receipt for `cm_native_while_down`.
+        let native_owner_count: i64 = store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM chat_turn_owners WHERE session_id = ?1 AND client = 'cm_native_while_down'",
+                libsql::params![sid2.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            native_owner_count, 1,
+            "buffered proxy replay must not create a second owner row for native-recorded prompt"
+        );
+        let replay_row = store
+            .identity_conn()
+            .query(
+                "SELECT 1 FROM chat_turn_owners WHERE session_id = ?1 AND turn_id = 'seen-turn-ex-replay-native'",
+                libsql::params![sid2.0.as_str()],
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap();
+        assert!(
+            replay_row.is_none(),
+            "seen-turn-ex-replay-native must be suppressed after native recording"
+        );
 
         // Verify explicit recorder_gap notice was published on CoreEventHub.
         let saw_gap_notice = tokio::time::timeout(Duration::from_secs(3), async {
@@ -4965,13 +5053,23 @@ else:
         .unwrap_or(false);
         assert!(saw_gap_notice, "recorder_gap must emit explicit operator notice");
 
-        // Verify receipts: sid1 incomplete TurnEnd MUST have complete=false; sid2 MUST have complete=true.
+        // Verify receipts: sid1 incomplete TurnEnd MUST have complete=false; sid2 MUST have
+        // complete=true for ex-fb-ok; and `cm_native_while_down` MUST have at most 1 receipt
+        // (zero duplicate receipt from `seen-turn-ex-replay-native`).
         let mut saw_sid1_incomplete = false;
         let mut saw_sid2_complete = false;
+        let mut native_prompt_receipts = 0usize;
         let _ = tokio::time::timeout(Duration::from_secs(3), async {
             while !saw_sid1_incomplete || !saw_sid2_complete {
                 if let SubscriberDelivery::Frame { frame, .. } = piece_sub.next().await {
                     if frame.data["pieceKind"] == "turn_recorded" {
+                        if frame.data["clientMessageId"] == "cm_native_while_down" {
+                            assert_ne!(
+                                frame.data["turnId"], "seen-turn-ex-replay-native",
+                                "replayed proxy exchange must not emit a duplicate receipt"
+                            );
+                            native_prompt_receipts += 1;
+                        }
                         if frame.data["sessionId"] == sid1.0 && frame.data["turnId"] == "seen-turn-ex-fb-inc" {
                             assert_eq!(frame.data["complete"], false);
                             saw_sid1_incomplete = true;
@@ -4985,6 +5083,7 @@ else:
             }
         })
         .await;
+        assert!(native_prompt_receipts <= 1);
         assert!(saw_sid1_incomplete, "incomplete SQLite fallback turn must emit non-certifying receipt");
         assert!(saw_sid2_complete, "subsequent session turn must drain and certify complete");
 

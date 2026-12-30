@@ -419,9 +419,17 @@ pub struct AdapterLaneState {
     /// Ordered ring of `clientMessageId`s already consumed by non-error primary turns on this lane.
     #[serde(default)]
     pub consumed_client_message_ids: Vec<String>,
+    /// Total user-message count observed in the last committed primary request on this lane.
+    #[serde(default)]
+    pub last_observed_user_count: usize,
+    /// Ordered tail of user-message SHA-256 digests from the last committed primary request so
+    /// historical replays without a newly introduced user prompt never consume pending same-text refs.
+    #[serde(default)]
+    pub last_observed_user_tail: Vec<String>,
 }
 
 const MAX_CONSUMED_CLIENT_MESSAGE_IDS: usize = 512;
+const MAX_OBSERVED_USER_TAIL: usize = 128;
 
 impl AdapterLaneState {
     /// True when this lane currently holds an open multi-exchange turn (must not be evicted ahead
@@ -457,6 +465,46 @@ impl AdapterLaneState {
                 .saturating_sub(MAX_CONSUMED_CLIENT_MESSAGE_IDS);
             self.consumed_client_message_ids.drain(..excess);
         }
+    }
+
+    /// True when `current_user_digests` introduces a new user prompt occurrence rather than
+    /// replaying the exact (or prefix) user history already committed on this lane.
+    pub fn has_new_user_prompt_occurrence(&self, current_user_digests: &[String]) -> bool {
+        if current_user_digests.is_empty() {
+            return false;
+        }
+        if self.last_observed_user_count == 0 {
+            return true;
+        }
+        if current_user_digests.len() > self.last_observed_user_count {
+            return true;
+        }
+        if current_user_digests.len() == self.last_observed_user_count {
+            let tail_start = current_user_digests
+                .len()
+                .saturating_sub(MAX_OBSERVED_USER_TAIL);
+            return current_user_digests[tail_start..] != self.last_observed_user_tail.as_slice();
+        }
+        // Shorter history: reject exact prefix rewinds of previously observed history, while
+        // allowing genuinely compacted/new conversations whose prefix changed.
+        if current_user_digests.len() <= self.last_observed_user_tail.len()
+            && self.last_observed_user_tail.starts_with(current_user_digests)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Record the user-message digest history after a non-error primary turn commit.
+    pub fn record_observed_user_digests(&mut self, current_user_digests: &[String]) {
+        if current_user_digests.is_empty() {
+            return;
+        }
+        self.last_observed_user_count = current_user_digests.len();
+        let tail_start = current_user_digests
+            .len()
+            .saturating_sub(MAX_OBSERVED_USER_TAIL);
+        self.last_observed_user_tail = current_user_digests[tail_start..].to_vec();
     }
     /// Allocate the next monotonic per-lane event number (1-indexed).
     pub fn next_number(&mut self) -> u64 {
@@ -569,12 +617,14 @@ pub fn prompt_text_sha256(text: &str) -> String {
 }
 
 /// Match the originating Nexus prompt ref for an exchange:
-/// 1. Explicit `clientMessageId` label on the caller (if unconsumed) takes highest priority.
-/// 2. Otherwise match by `last_user_sha256` across `prompt_refs` in send order (oldest first),
-///    skipping any `client_message_id` already consumed on this lane so equal-text prompts `A`
-///    then `B` certify `A` on turn 1 and `B` on turn 2 without wall clocks.
+/// 1. Explicit `clientMessageId` label on the caller is authoritative: if consumed or absent from
+///    `prompt_refs`, return `None` without ever falling through to another same-text pending ref.
+/// 2. Otherwise require a newly introduced user prompt occurrence (rejecting historical replays of
+///    previously committed user history), then match `last_user_sha256` in send order skipping
+///    consumed IDs.
 pub fn match_prompt_origin_ref(
     prompt_refs: &[PromptOriginRef],
+    user_message_digests: &[String],
     last_user_sha256: Option<&str>,
     caller: &ExchangeCaller,
     state: &AdapterLaneState,
@@ -587,11 +637,16 @@ pub fn match_prompt_origin_ref(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(cid) = explicit_cid {
-        if !state.is_client_message_consumed(cid) {
-            if let Some(found) = prompt_refs.iter().find(|r| r.client_message_id == cid) {
-                return Some(found.clone());
-            }
+        if state.is_client_message_consumed(cid) {
+            return None;
         }
+        return prompt_refs
+            .iter()
+            .find(|r| r.client_message_id == cid)
+            .cloned();
+    }
+    if !state.has_new_user_prompt_occurrence(user_message_digests) {
+        return None;
     }
     let hash = last_user_sha256?;
     prompt_refs
@@ -693,6 +748,7 @@ impl ModelExchangeAdapter for FallbackExchangeAdapter {
                 caller = caller.with_resolved_model(s.model.as_deref());
                 matched_prompt = match_prompt_origin_ref(
                     &exchange.prompt_refs,
+                    &s.user_message_digests,
                     s.last_user_sha256.as_deref(),
                     &caller,
                     state,

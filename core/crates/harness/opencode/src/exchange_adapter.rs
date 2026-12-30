@@ -31,6 +31,7 @@ struct CommonToolResult {
 
 struct CommonRequestSummary {
     model: Option<String>,
+    user_message_digests: Vec<String>,
     last_user_text: Option<String>,
     last_user_sha256: Option<String>,
     last_message_is_tool_result: bool,
@@ -82,6 +83,7 @@ fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSum
             let s = summarize_anthropic_request(&val)?;
             Some(CommonRequestSummary {
                 model: s.model,
+                user_message_digests: s.user_message_digests,
                 last_user_text: s.last_user_text,
                 last_user_sha256: s.last_user_sha256,
                 last_message_is_tool_result: s.last_message_is_tool_result,
@@ -100,6 +102,7 @@ fn summarize_request(format: WireFormat, body: &[u8]) -> Option<CommonRequestSum
             let s = summarize_openai_request(&val)?;
             Some(CommonRequestSummary {
                 model: s.model,
+                user_message_digests: s.user_message_digests,
                 last_user_text: s.last_user_text,
                 last_user_sha256: s.last_user_sha256,
                 last_message_is_tool_result: s.last_message_is_tool_result,
@@ -222,6 +225,9 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
         let matched_prompt: Option<PromptOriginRef> =
             nexus_harness_core::wire::match_prompt_origin_ref(
                 &exchange.prompt_refs,
+                req_summary
+                    .as_ref()
+                    .map_or(&[][..], |s| s.user_message_digests.as_slice()),
                 req_summary.as_ref().and_then(|s| s.last_user_sha256.as_deref()),
                 &caller,
                 state,
@@ -608,6 +614,9 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                     if let Some(cid) = state.active_turn_client_message_id.clone() {
                         state.consume_client_message_id(&cid);
                     }
+                    if let Some(ref s) = req_summary {
+                        state.record_observed_user_digests(&s.user_message_digests);
+                    }
                 }
                 state.main_awaiting_tool_result = true;
             } else if let Some(ref tid) = turn_id {
@@ -637,6 +646,9 @@ impl ModelExchangeAdapter for OpenCodeExchangeAdapter {
                 if !http_error && !saw_error_event {
                     if let Some(cid) = state.active_turn_client_message_id.clone() {
                         state.consume_client_message_id(&cid);
+                    }
+                    if let Some(ref s) = req_summary {
+                        state.record_observed_user_digests(&s.user_message_digests);
                     }
                 }
                 state.finish_active_turn();

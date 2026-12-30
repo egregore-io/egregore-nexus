@@ -83,7 +83,7 @@ pub(super) async fn resume(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Destination {
+pub enum Destination {
     Pact,
     Plain,
     /// Turn was durably committed to local plain SQLite (`chat_plain_pieces`) with `incomplete=1`
@@ -116,8 +116,44 @@ pub(super) async fn sealed_tool(
     row.map(|r| r.get::<String>(0).map_err(error)).transpose()
 }
 
+/// Consult durable turn ownership for `(session_id, helper_id, client_message_id)` across both
+/// native (`"reported"`) and proxy (`"seen"`) paths so disconnect/reconnect replays never
+/// double-record the same prompt under a second `turn_id`.
+pub(crate) async fn owner_turn_for_client_message(
+    store: &Store,
+    session_id: &str,
+    helper_id: &str,
+    client_message_id: &str,
+) -> Result<Option<String>, NexusError> {
+    let cid = client_message_id.trim();
+    if cid.is_empty() {
+        return Ok(None);
+    }
+    let row = store
+        .identity_conn()
+        .query(
+            "SELECT t.turn_id FROM chat_turn_owners t
+             WHERE t.session_id = ?1 AND t.helper_id = ?2
+               AND (
+                 t.client = ?3
+                 OR EXISTS (
+                   SELECT 1 FROM chat_prompt_links l
+                   WHERE l.turn_position = t.position AND l.relation = 'client' AND l.id = ?3
+                 )
+               )
+             ORDER BY t.position DESC LIMIT 1",
+            params![session_id, helper_id, cid],
+        )
+        .await
+        .map_err(error)?
+        .next()
+        .await
+        .map_err(error)?;
+    row.map(|r| r.get::<String>(0).map_err(error)).transpose()
+}
+
 /// Called under the lane lock, before offering any piece to the recorder.
-pub(crate) async fn record(
+pub async fn record(
     store: &Store,
     session: &SessionId,
     kind: AgentUpdateKind,
@@ -164,11 +200,16 @@ pub(crate) async fn record(
         } else {
             0i64
         };
+        let client_id = data["clientMessageId"]
+            .as_str()
+            .or_else(|| data["client_message_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         txn.execute("INSERT INTO chat_turn_owners(session_id,helper_id,turn_id,owner,segment,producer,client,started,incomplete)
           VALUES(?1,?2,?3,?4,COALESCE((SELECT CASE WHEN owner=?4 THEN segment END
           FROM chat_turn_owners WHERE session_id=?1 ORDER BY position DESC LIMIT 1),?3),?5,?6,?7,?8)
           ON CONFLICT(session_id,helper_id,turn_id) DO NOTHING",
-          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),data["clientMessageId"].as_str(),created,initial_incomplete]).await?;
+          params![sid,helper,turn,owner,data["producerTurnId"].as_str(),client_id,created,initial_incomplete]).await?;
     }
     let row = txn
         .query(

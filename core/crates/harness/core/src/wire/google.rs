@@ -33,6 +33,7 @@ pub struct GoogleToolResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoogleRequestSummary {
     pub model: Option<String>,
+    pub user_message_digests: Vec<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
     pub last_message_is_tool_result: bool,
@@ -169,7 +170,7 @@ pub fn summarize_google_request(body: &Value, path: Option<&str>) -> Option<Goog
         summary.trailing_tool_results.extend(group);
     }
 
-    for content in contents.iter().rev() {
+    for content in contents {
         let Some(cobj) = content.as_object() else {
             continue;
         };
@@ -190,9 +191,10 @@ pub fn summarize_google_request(body: &Value, path: Option<&str>) -> Option<Goog
         if !texts.is_empty() {
             let joined = texts.join("\n");
             if !joined.trim().is_empty() {
-                summary.last_user_sha256 = Some(prompt_text_sha256(&joined));
+                let digest = prompt_text_sha256(&joined);
+                summary.user_message_digests.push(digest.clone());
+                summary.last_user_sha256 = Some(digest);
                 summary.last_user_text = Some(joined);
-                break;
             }
         }
     }

@@ -227,14 +227,22 @@ impl AdapterHandlerState {
         self.next_use_seq = self.next_use_seq.wrapping_add(1);
         let seq = self.next_use_seq;
         if self.lanes.len() >= MAX_TRACKED_ADAPTER_LANES && !self.lanes.contains_key(&lane_key) {
-            // Prefer evicting the oldest idle lane so active multi-exchange turns (pending tool
-            // calls, open turnId, pieceSeq) are never evicted while idle lanes exist.
+            // Never evict an active lane (pending tool calls, open turnId, pieceSeq). Among idle
+            // lanes, prefer evicting those without consumed prompt IDs first so replay identities
+            // survive while prompt rings remain live.
             let evict_key = self
                 .lanes
                 .iter()
-                .filter(|(_, (_, st))| !st.has_active_turn())
+                .filter(|(_, (_, st))| {
+                    !st.has_active_turn() && st.consumed_client_message_ids.is_empty()
+                })
                 .min_by_key(|(_, (used, _))| *used)
-                .or_else(|| self.lanes.iter().min_by_key(|(_, (used, _))| *used))
+                .or_else(|| {
+                    self.lanes
+                        .iter()
+                        .filter(|(_, (_, st))| !st.has_active_turn())
+                        .min_by_key(|(_, (used, _))| *used)
+                })
                 .map(|(k, _)| k.clone());
             if let Some(oldest_key) = evict_key {
                 self.lanes.remove(&oldest_key);
@@ -261,6 +269,12 @@ fn load_adapter_handler_state(path: &Path) -> AdapterHandlerState {
         return AdapterHandlerState::default();
     };
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_FILE_BYTES {
+        tracing::error!(
+            target: "nexus::proxy_recorder_feed",
+            path = %path.display(),
+            len = meta.len(),
+            "refusing to load invalid or oversized proxy recorder feed state file"
+        );
         return AdapterHandlerState::default();
     }
     std::fs::read(path)
@@ -270,17 +284,60 @@ fn load_adapter_handler_state(path: &Path) -> AdapterHandlerState {
         .unwrap_or_default()
 }
 
+fn serialize_bounded_adapter_state(state: &AdapterHandlerState) -> io::Result<Vec<u8>> {
+    let mut persisted = state.to_persisted();
+    let mut bytes = serde_json::to_vec(&persisted)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    while bytes.len() > MAX_STATE_FILE_BYTES as usize {
+        // Compact oldest idle lanes first; never discard active lanes with open multi-exchange
+        // turns or pending tool calls.
+        let evict_key = persisted
+            .lanes
+            .iter()
+            .filter(|(_, (_, st))| {
+                !st.has_active_turn() && st.consumed_client_message_ids.is_empty()
+            })
+            .min_by_key(|(_, (used, _))| *used)
+            .or_else(|| {
+                persisted
+                    .lanes
+                    .iter()
+                    .filter(|(_, (_, st))| !st.has_active_turn())
+                    .min_by_key(|(_, (used, _))| *used)
+            })
+            .map(|(k, _)| k.clone());
+        let Some(key) = evict_key else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "adapter handler state ({} bytes) exceeds maximum persisted snapshot size ({} bytes) with active lanes only",
+                    bytes.len(),
+                    MAX_STATE_FILE_BYTES
+                ),
+            ));
+        };
+        persisted.lanes.remove(&key);
+        bytes = serde_json::to_vec(&persisted)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    }
+    Ok(bytes)
+}
+
 fn save_adapter_handler_state(path: &Path, state: &AdapterHandlerState) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let bytes = serialize_bounded_adapter_state(state)?;
     let tmp = path.with_file_name(format!(
         ".{RECORDER_FEED_STATE_FILENAME}.{}.tmp",
         uuid::Uuid::new_v4()
     ));
-    let bytes = serde_json::to_vec(&state.to_persisted())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, &bytes)?;
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -298,6 +355,15 @@ fn save_adapter_handler_state(path: &Path, state: &AdapterHandlerState) -> io::R
 pub struct ExchangeDispatchPlan {
     pub pieces: Vec<FeedPieceEmission>,
     pub commit_state: Option<Box<dyn FnOnce() + Send>>,
+    /// Session / helper / turn / clientMessageId metadata for shared durable ownership checks
+    /// against native (`"reported"`) turns written while the proxy feed was disconnected.
+    pub session_id: Option<SessionId>,
+    pub helper_id: String,
+    pub turn_id: Option<String>,
+    pub turn_client_message_id: Option<String>,
+    /// Explicit operator-visible loss notice `(session_id, reason, message)` emitted when an
+    /// evicted/truncated exchange could not recover any model-turn body.
+    pub loss_notice: Option<(String, String, String)>,
 }
 
 impl ExchangeDispatchPlan {
@@ -305,6 +371,11 @@ impl ExchangeDispatchPlan {
         Self {
             pieces: Vec::new(),
             commit_state: None,
+            session_id: None,
+            helper_id: String::new(),
+            turn_id: None,
+            turn_client_message_id: None,
+            loss_notice: None,
         }
     }
 
@@ -312,6 +383,11 @@ impl ExchangeDispatchPlan {
         Self {
             pieces,
             commit_state: None,
+            session_id: None,
+            helper_id: String::new(),
+            turn_id: None,
+            turn_client_message_id: None,
+            loss_notice: None,
         }
     }
 }
@@ -471,6 +547,22 @@ fn caller_from_binding(binding: &Value, session_id: &SessionId, program: &str) -
 impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
     fn plan_exchange(&self, exchange: &CapturedProxyExchange) -> ExchangeDispatchPlan {
         let Some(session_id) = exchange.session_id() else {
+            if exchange.truncated || !exchange.ok || exchange.end_reason.is_some() {
+                let reason = exchange
+                    .end_reason
+                    .as_deref()
+                    .unwrap_or("proxy_exchange_truncated");
+                let mut plan = ExchangeDispatchPlan::empty();
+                plan.loss_notice = Some((
+                    "system".to_string(),
+                    "proxy_exchange_dropped".to_string(),
+                    format!(
+                        "Proxy exchange {} ended without session attribution ({}); marked dropped.",
+                        exchange.exchange_id, reason
+                    ),
+                ));
+                return plan;
+            }
             return ExchangeDispatchPlan::empty();
         };
         let Some(program) = exchange.program() else {
@@ -573,8 +665,9 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                 .map(|(_, st)| st.clone())
                 .unwrap_or_default()
         };
+        let prior_active_cid = staged_state.active_turn_client_message_id.clone();
         let normalized = adapter.translate_exchange(&raw, &mut staged_state);
-        let pieces: Vec<FeedPieceEmission> = normalized
+        let mut pieces: Vec<FeedPieceEmission> = normalized
             .recorder_pieces
             .into_iter()
             .map(|mut piece| {
@@ -594,6 +687,101 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
             })
             .collect();
 
+        let mut loss_notice = None;
+        let mut synthesized_turn_id = None;
+        if pieces.is_empty() && (truncated || !exchange.ok || exchange.end_reason.is_some()) {
+            // Evicted header-only / malformed / empty-body exchanges MUST NOT silently advance ACK
+            // with zero durable outcome. Persist an explicit incomplete+dropped terminal piece
+            // (never certifying delivery) and emit an operator-visible loss notice.
+            let had_active = staged_state.active_turn_id.is_some();
+            let turn_id = staged_state
+                .active_turn_id
+                .clone()
+                .unwrap_or_else(|| staged_state.mint_turn_id(&exchange.exchange_id));
+            let piece_seq = if had_active {
+                staged_state.next_turn_piece_seq()
+            } else {
+                1
+            };
+            let reason = exchange
+                .end_reason
+                .as_deref()
+                .unwrap_or(if truncated {
+                    "proxy_exchange_truncated"
+                } else {
+                    "proxy_exchange_incomplete"
+                });
+            let mut obj = serde_json::Map::new();
+            obj.insert("turnId".into(), json!(turn_id));
+            obj.insert("pieceSeq".into(), json!(piece_seq));
+            obj.insert("pieceCount".into(), json!(piece_seq));
+            obj.insert("incomplete".into(), json!(true));
+            obj.insert("dropped".into(), json!(true));
+            obj.insert("incompleteReason".into(), json!(reason));
+            obj.insert("exchangeId".into(), json!(exchange.exchange_id));
+            obj.insert("attempt".into(), json!(exchange.attempt));
+            obj.insert("source".into(), json!("seen"));
+            if let Some(step) = step_number {
+                obj.insert("stepNumber".into(), json!(step));
+            }
+            if let Some(ref hid) = helper_id {
+                obj.insert("helperId".into(), json!(hid));
+            }
+            if let Some(aid) = exchange
+                .binding
+                .get("agentId")
+                .or_else(|| exchange.binding.get("agent_id"))
+                .and_then(Value::as_str)
+            {
+                obj.insert("agentId".into(), json!(aid));
+            }
+            if had_active {
+                if let Some(ref cid) = staged_state.active_turn_client_message_id {
+                    obj.insert("clientMessageId".into(), json!(cid));
+                }
+                staged_state.finish_active_turn();
+            }
+            synthesized_turn_id = Some(turn_id);
+            pieces.push(FeedPieceEmission {
+                session_id: session_id.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: Value::Object(obj),
+                exchange_id: exchange.exchange_id.clone(),
+                step_number,
+            });
+            loss_notice = Some((
+                session_id.0.clone(),
+                "proxy_exchange_dropped".to_string(),
+                format!(
+                    "Proxy exchange {} ended without recoverable body ({}); recorded as incomplete.",
+                    exchange.exchange_id, reason
+                ),
+            ));
+        }
+
+        let turn_id = normalized
+            .turn_id
+            .clone()
+            .or(synthesized_turn_id)
+            .or_else(|| {
+                pieces
+                    .first()
+                    .and_then(|p| p.data["turnId"].as_str().map(ToOwned::to_owned))
+            });
+        let turn_client_message_id = normalized
+            .matched_prompt
+            .as_ref()
+            .map(|p| p.client_message_id.clone())
+            .or_else(|| staged_state.active_turn_client_message_id.clone())
+            .or(prior_active_cid)
+            .or_else(|| {
+                pieces.iter().find_map(|p| {
+                    p.data["clientMessageId"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                })
+            });
+
         let state = Arc::clone(&self.state);
         let exchange_id = exchange.exchange_id.clone();
         ExchangeDispatchPlan {
@@ -602,6 +790,11 @@ impl ProxyExchangeHandler for AdapterRegistryExchangeHandler {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.record_commit(lane_key, staged_state, exchange_id);
             })),
+            session_id: Some(session_id),
+            helper_id: helper_id.unwrap_or_default(),
+            turn_id,
+            turn_client_message_id,
+            loss_notice,
         }
     }
 
@@ -1511,6 +1704,54 @@ async fn persist_completed_exchange(
 ) -> Result<(), ()> {
     let plan = cfg.handler.plan_exchange(completed);
     let created = completed.ts_ms;
+
+    // Shared durable ownership check across native ("reported") and proxy ("seen") paths:
+    // if the feed was disconnected while native hooks durably recorded this prompt under a native
+    // turnId, reconnecting and replaying the buffered proxy exchange MUST NOT write a second copy
+    // or emit a second receipt under `seen-turn-{exchange}`.
+    if cfg.store.has_split_authority() {
+        if let (Some(ref sid), Some(ref turn_id), Some(ref cid)) = (
+            &plan.session_id,
+            &plan.turn_id,
+            &plan.turn_client_message_id,
+        ) {
+            match crate::daemon::chat_history::owner_turn_for_client_message(
+                &cfg.store,
+                &sid.0,
+                &plan.helper_id,
+                cid,
+            )
+            .await
+            {
+                Ok(Some(existing_turn_id)) if existing_turn_id != *turn_id => {
+                    tracing::info!(
+                        target: "nexus::proxy_recorder_feed",
+                        session_id = %sid.0,
+                        client_message_id = %cid,
+                        existing_turn_id = %existing_turn_id,
+                        proxy_turn_id = %turn_id,
+                        exchange_id = %completed.exchange_id,
+                        "skipping duplicate proxy replay for prompt already durably owned by native turn"
+                    );
+                    if let Some(commit) = plan.commit_state {
+                        commit();
+                    }
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        target: "nexus::proxy_recorder_feed",
+                        exchange_id = %completed.exchange_id,
+                        %err,
+                        "withholding proxy recorder feed ack after durable ownership lookup failure"
+                    );
+                    return Err(());
+                }
+            }
+        }
+    }
+
     for emission in plan.pieces {
         let mut destination = crate::daemon::chat_history::Destination::Pact;
         if cfg.store.has_split_authority()
@@ -1622,6 +1863,11 @@ async fn persist_completed_exchange(
                 );
                 return Err(());
             }
+        }
+    }
+    if let Some((notice_sid, reason, message)) = plan.loss_notice {
+        if let Some(hub) = cfg.core_events.as_ref() {
+            hub.publish_recording_fallback_notice(&notice_sid, &reason, &message, created);
         }
     }
     if let Some(commit) = plan.commit_state {
@@ -2121,5 +2367,102 @@ for line in sys.stdin:
             Some("pending_capacity_evicted")
         );
         assert_eq!(asm.open_exchange_count(), MAX_PENDING_EXCHANGES);
+
+        // Feeding an evicted header-only exchange (empty body) into AdapterRegistryExchangeHandler
+        // MUST emit an explicit durable incomplete+dropped TurnEnd piece and operator loss notice
+        // (never 0 pieces advancing ACK silently).
+        struct EmptyBodyAdapter;
+        impl ModelExchangeAdapter for EmptyBodyAdapter {
+            fn program(&self) -> &'static str {
+                "sample-program"
+            }
+            fn supports_wire_format(&self, _format: nexus_harness_core::wire::WireFormat) -> bool {
+                true
+            }
+            fn translate_exchange(
+                &self,
+                exchange: &nexus_harness_core::wire::RawProxyExchange,
+                _state: &mut AdapterLaneState,
+            ) -> nexus_harness_core::wire::NormalizedExchange {
+                nexus_harness_core::wire::NormalizedExchange {
+                    exchange_id: exchange.exchange_id.clone(),
+                    attempt: exchange.attempt,
+                    step_number: exchange.step_number,
+                    wire_format: nexus_harness_core::wire::WireFormat::Unknown,
+                    turn_id: None,
+                    request_kind: nexus_harness_core::wire::RequestKind::Unknown,
+                    classification_reason: "empty_body".into(),
+                    caller: exchange.caller.clone(),
+                    matched_prompt: None,
+                    stop_reason: None,
+                    awaiting_tool_result: false,
+                    incomplete: true,
+                    events: Vec::new(),
+                    recorder_pieces: Vec::new(),
+                }
+            }
+        }
+        let mut evicted_ex = evicted[0].clone();
+        evicted_ex.binding = json!({ "sessionId": "s1", "agentId": "a1", "program": "sample-program" });
+        let handler = AdapterRegistryExchangeHandler::new(vec![Arc::new(EmptyBodyAdapter)]);
+        let plan = handler.plan_exchange(&evicted_ex);
+        assert_eq!(plan.pieces.len(), 1);
+        assert_eq!(plan.pieces[0].kind, AgentUpdateKind::TurnEnd);
+        assert_eq!(plan.pieces[0].data["incomplete"], true);
+        assert_eq!(plan.pieces[0].data["dropped"], true);
+        assert_eq!(plan.pieces[0].data["incompleteReason"], "pending_capacity_evicted");
+        assert!(plan.loss_notice.is_some());
+    }
+
+    #[test]
+    fn adapter_handler_state_protects_active_lanes_and_refuses_oversized_active_snapshot() {
+        // 1. Active lanes are never evicted when lane count reaches capacity.
+        let mut state = AdapterHandlerState::default();
+        let mut active_lane = AdapterLaneState::default();
+        active_lane.active_turn_id = Some("seen-turn-active".into());
+        active_lane.pending_tool_call_ids.insert("toolu_keep".into());
+        active_lane.consume_client_message_id("cm_keep");
+        state.record_commit("s_active\0".into(), active_lane, "ex-active".into());
+
+        for i in 0..=MAX_TRACKED_ADAPTER_LANES {
+            let mut idle = AdapterLaneState::default();
+            if i % 2 == 0 {
+                idle.consume_client_message_id(&format!("cm_idle_{i}"));
+            }
+            state.record_commit(format!("s_idle_{i}\0"), idle, format!("ex-idle-{i}"));
+        }
+        assert!(
+            state.lanes.contains_key("s_active\0"),
+            "active lane must never be evicted at lane capacity"
+        );
+        let kept = &state.lanes.get("s_active\0").unwrap().1;
+        assert!(kept.is_client_message_consumed("cm_keep"));
+        assert!(kept.pending_tool_call_ids.contains("toolu_keep"));
+
+        // 2. Rejected send guard removes provisional prompt ref on drop; accepted send commits.
+        let tracker = Arc::new(crate::daemon::delivery_confirmation::DeliveryConfirmationTracker::new());
+        {
+            let _rejected_guard = tracker.arm_delivered_prompt("s_rej", "cm_rejected_a", "same text");
+            // dropped without commit() -> must be removed
+        }
+        assert!(tracker.recent_prompt_refs("s_rej").is_empty());
+        let accepted_guard = tracker.arm_delivered_prompt("s_rej", "cm_accepted_b", "same text");
+        accepted_guard.commit();
+        let refs = tracker.recent_prompt_refs("s_rej");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].client_message_id, "cm_accepted_b");
+
+        // 3. Snapshot exceeding MAX_STATE_FILE_BYTES with active lanes only must return Err
+        //    (withholding proxy ACK rather than writing an unloadable snapshot).
+        let mut huge_state = AdapterHandlerState::default();
+        let big_pad = "x".repeat(512 * 1024);
+        for i in 0..40 {
+            let mut active = AdapterLaneState::default();
+            active.active_turn_id = Some(format!("seen-turn-{i}-{big_pad}"));
+            huge_state.record_commit(format!("s_huge_{i}\0"), active, format!("ex-huge-{i}"));
+        }
+        let err = serialize_bounded_adapter_state(&huge_state)
+            .expect_err("oversized active-only snapshot must fail instead of writing & ACKing");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

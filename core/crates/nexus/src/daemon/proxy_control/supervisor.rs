@@ -2659,11 +2659,13 @@ async fn run_supervisor_loop(
             drop(child_stdin);
             terminate_child_gracefully(&mut child, Duration::from_secs(2)).await;
             clear_managed_proxy_lease_if_pid(state.nexus_home_path(), slot, child_pid);
-            // Compatibility fallback: older generic proxy builds reject unknown `"recorderFeed"`
-            // config keys on startup. Strip `"recorderFeed"` from `proxy.json` and remove the
-            // stale feed endpoint descriptor so the proxy starts cleanly and native `"reported"`
+            // Compatibility fallback: older generic proxy builds (both JS and pre-feed Rust
+            // binaries that report only a generic startup error such as `UNAVAILABLE`) reject
+            // unknown `"recorderFeed"` config keys on startup. Whenever initial startup with
+            // `"recorderFeed"` in `proxy.json` fails, strip `"recorderFeed"` and remove the stale
+            // feed endpoint descriptor once so the proxy starts cleanly and native `"reported"`
             // hooks remain the single PACT owner until a feed-capable proxy is installed.
-            if slot == ProxySlot::Generic && detail.contains("recorderFeed") {
+            if slot == ProxySlot::Generic {
                 if let Ok(raw) = std::fs::read_to_string(&provisioned.proxy_config_path) {
                     if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
                         if let Some(obj) = doc.as_object_mut() {
@@ -2681,7 +2683,8 @@ async fn run_supervisor_loop(
                                     target: "nexus::proxy",
                                     event = "proxy.supervisor.recorder_feed_unsupported",
                                     proxy_slot = slot.as_str(),
-                                    "installed generic proxy rejected recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
+                                    startup_error = %detail,
+                                    "installed generic proxy failed startup with recorderFeed config; retrying without recorderFeed so native hooks stay authoritative"
                                 );
                                 is_restart = true;
                                 continue;

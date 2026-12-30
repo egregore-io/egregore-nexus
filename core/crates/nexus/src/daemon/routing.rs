@@ -2186,9 +2186,6 @@ async fn route_prompt(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("nexus_prompt_{}", uuid::Uuid::new_v4().simple()));
-    state
-        .delivery_confirmation
-        .note_delivered_prompt(&session.0, &prompt_client_message_id, &r.text);
     let accepted_event = WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::UserInput,
@@ -2233,6 +2230,11 @@ async fn route_prompt(
         && row.transport.as_deref() == Some("acp")
     {
         let accepting = state.delivery_confirmation.begin_acceptance(&session.0);
+        let prompt_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+            &session.0,
+            &prompt_client_message_id,
+            &watch_text,
+        );
         if let Err(error) = state
             .submit_prompt_for_acceptance(
                 attempt,
@@ -2248,6 +2250,7 @@ async fn route_prompt(
             }
             return Err(contract_to_rpc(&error));
         }
+        prompt_ref_guard.commit();
         state
             .delivery_confirmation
             .register_dispatch(
@@ -2443,6 +2446,11 @@ async fn route_prompt(
     }
     let _acceptance =
         headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
+    let prompt_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+        &session.0,
+        &prompt_client_message_id,
+        &watch_text,
+    );
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
             if restart_fence_deferred() {
@@ -2562,6 +2570,7 @@ async fn route_prompt(
             return Err(contract_to_rpc(&error));
         }
     };
+    prompt_ref_guard.commit();
     if receipt.is_some() {
         // Serialize registration with receipt and interrupt callbacks, including early ones.
         let _guard = if let Some(t) = &tracked {
@@ -2710,9 +2719,11 @@ async fn route_steer(
         steer_watch_harness_sid.as_deref(),
     );
     let steer_watch_text = r.text.clone();
-    state
-        .delivery_confirmation
-        .note_delivered_prompt(&session.0, &steer_client_message_id, &r.text);
+    let steer_ref_guard = state.delivery_confirmation.arm_delivered_prompt(
+        &session.0,
+        &steer_client_message_id,
+        &r.text,
+    );
     let mut response = match state
         .prompt_entry_before_shutdown(
             attempt,
@@ -2787,6 +2798,7 @@ async fn route_steer(
             return Err(rpc_error_with_action_outcome(rpc, outcome));
         }
     };
+    steer_ref_guard.commit();
     state
         .delivery_confirmation
         .spawn_transcript_watch_if_needed(

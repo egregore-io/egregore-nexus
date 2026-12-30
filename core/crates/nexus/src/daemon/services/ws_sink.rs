@@ -1067,7 +1067,39 @@ impl WsSink {
             let delegated_to_proxy = match existing_decision {
                 Some(decided) => decided,
                 None => {
-                    let decided = gateway.is_session_proxy_seen_owned(store, sid).await;
+                    let mut decided = gateway.is_session_proxy_seen_owned(store, sid).await;
+                    if !decided && store.has_split_authority() {
+                        let helper_id = data
+                            .get("helperId")
+                            .or_else(|| data.get("helper_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let client_id = data
+                            .get("clientMessageId")
+                            .or_else(|| data.get("client_message_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let native_turn_id = data
+                            .get("turnId")
+                            .or_else(|| data.get("turn_id"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(cid) = client_id {
+                            if let Ok(Some(existing_turn_id)) =
+                                crate::daemon::chat_history::owner_turn_for_client_message(
+                                    store, &sid.0, helper_id, cid,
+                                )
+                                .await
+                            {
+                                if native_turn_id != Some(existing_turn_id.as_str()) {
+                                    decided = true;
+                                }
+                            }
+                        }
+                    }
                     if let Some(ref k) = turn_key {
                         let mut map = self
                             .proxy_turn_decisions

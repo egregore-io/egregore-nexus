@@ -22,6 +22,7 @@ pub struct AnthropicRequestSummary {
     pub tool_count: usize,
     pub has_any_messages: bool,
     pub user_texts: Vec<String>,
+    pub user_message_digests: Vec<String>,
     pub first_user_sha256: Option<String>,
     pub last_user_text: Option<String>,
     pub last_user_sha256: Option<String>,
@@ -243,6 +244,7 @@ pub fn summarize_anthropic_request(req_json: &Value) -> Option<AnthropicRequestS
                 if let Some(content) = mobj.get("content") {
                     let cleaned = extract_clean_user_text(content);
                     if !cleaned.is_empty() {
+                        summary.user_message_digests.push(prompt_text_sha256(&cleaned));
                         summary.user_texts.push(cleaned);
                     }
                 }

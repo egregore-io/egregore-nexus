@@ -656,6 +656,30 @@ pub struct DeliveredPromptRef {
 /// assignment, explicit transcript path hints, confirmation deduplication, and bounded
 /// direct-session transcript confirmation watches.
 #[derive(Default)]
+/// RAII guard for a provisional `recent_prompts` entry during prompt/steer admission.
+/// Automatically removes the entry if dispatch is rejected or returns an error before acceptance.
+pub struct DeliveredPromptGuard {
+    tracker: Arc<DeliveryConfirmationTracker>,
+    session_id: String,
+    client_message_id: String,
+    committed: bool,
+}
+
+impl DeliveredPromptGuard {
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DeliveredPromptGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.tracker
+                .forget_delivered_prompt(&self.session_id, &self.client_message_id);
+        }
+    }
+}
+
 pub struct DeliveryConfirmationTracker {
     proxy_routed: Mutex<HashMap<String, bool>>,
     transcript_paths: Mutex<HashMap<String, PathBuf>>,
@@ -734,6 +758,41 @@ impl DeliveryConfirmationTracker {
             client_message_id: cid.to_string(),
             text_sha256: digest,
         });
+    }
+
+    /// Remove a previously noted prompt ref (for example when prompt/steer dispatch is rejected
+    /// before acceptance) so a rejected send can never poison subsequent same-text attribution.
+    pub fn forget_delivered_prompt(&self, session_id: &str, client_message_id: &str) {
+        let sid = session_id.trim();
+        let cid = client_message_id.trim();
+        if sid.is_empty() || cid.is_empty() {
+            return;
+        }
+        if let Ok(mut sessions) = self.recent_prompts.lock() {
+            if let Some(ring) = sessions.get_mut(sid) {
+                ring.retain(|entry| entry.client_message_id != cid);
+                if ring.is_empty() {
+                    sessions.remove(sid);
+                }
+            }
+        }
+    }
+
+    /// Arm a provisional prompt ref for an in-flight dispatch; automatically forgets the ref on
+    /// drop unless [`DeliveredPromptGuard::commit`] is called after acceptance succeeds.
+    pub fn arm_delivered_prompt(
+        self: &Arc<Self>,
+        session_id: &str,
+        client_message_id: &str,
+        text: &str,
+    ) -> DeliveredPromptGuard {
+        self.note_delivered_prompt(session_id, client_message_id, text);
+        DeliveredPromptGuard {
+            tracker: Arc::clone(self),
+            session_id: session_id.to_string(),
+            client_message_id: client_message_id.to_string(),
+            committed: false,
+        }
     }
 
     /// Return recent Nexus-admitted prompt correlation refs (newest last) for `session_id`.
