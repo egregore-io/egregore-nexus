@@ -13,7 +13,7 @@ description = "Nexus wire contracts — serde types shared by daemon, CLI, and (
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
-jsonschema = { version = "=0.58.6", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "=0.65.0", default-features = false, features = ["arbitrary-precision"] }
 strum = { version = "0.27", features = ["derive"] }
 typeshare = "1"
 

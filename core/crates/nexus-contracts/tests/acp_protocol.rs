@@ -441,41 +441,47 @@ fn diagnostics_never_echo_native_content_or_object_keys() {
 
 #[test]
 fn opaque_objects_cannot_be_confused_with_serde_internal_number_or_raw_tokens() {
-    for (key, payload) in [
-        ("$serde_json::private::Number", "12345678901234567890"),
-        ("$serde_json::private::RawValue", "null"),
+    let key = "$serde_json::private::Number";
+    let payload = "12345678901234567890";
+    let params = serde_json::json!({key: payload});
+    let wire = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{params}}}"#);
+    let message = AcpMessage::parse(1, &wire).expect("ordinary opaque object");
+    assert_eq!(
+        message.value()["params"].get(key),
+        Some(&Value::String(payload.into()))
+    );
+    assert_eq!(message.raw_json(), wire);
+    for params in [
+        format!(r#"{{"{key}":"{payload}","sibling":{{"big":18446744073709551616000001}}}}"#),
+        format!(r#"{{"sibling":false,"{key}":"{payload}"}}"#),
+        format!(
+            r#"[{{"nested":{{"{key}":"{payload}"}}}},{{"n":0.123456789012345678901234567890}}]"#
+        ),
     ] {
-        let params = serde_json::json!({key: payload});
         let wire = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{params}}}"#);
-        let message = AcpMessage::parse(1, &wire).expect("ordinary opaque object");
-        assert_eq!(
-            message.value()["params"].get(key),
-            Some(&Value::String(payload.into()))
-        );
+        let message = AcpMessage::parse(1, &wire).expect("opaque object with siblings");
+        let object = if message.value()["params"].is_array() {
+            &message.value()["params"][0]["nested"]
+        } else {
+            &message.value()["params"]
+        };
+        assert_eq!(object.get(key), Some(&Value::String(payload.into())));
         assert_eq!(message.raw_json(), wire);
-        for params in [
-            format!(r#"{{"{key}":"{payload}","sibling":{{"big":18446744073709551616000001}}}}"#),
-            format!(r#"{{"sibling":false,"{key}":"{payload}"}}"#),
-            format!(
-                r#"[{{"nested":{{"{key}":"{payload}"}}}},{{"n":0.123456789012345678901234567890}}]"#
-            ),
-        ] {
-            let wire =
-                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{params}}}"#);
-            let message = AcpMessage::parse(1, &wire).expect("opaque object with siblings");
-            let object = if message.value()["params"].is_array() {
-                &message.value()["params"][0]["nested"]
-            } else {
-                &message.value()["params"]
-            };
-            assert_eq!(object.get(key), Some(&Value::String(payload.into())));
-            assert_eq!(message.raw_json(), wire);
-        }
-        let duplicate = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{{"{key}":"{payload}","{key}":"other"}}}}"#
-        );
-        assert!(AcpMessage::parse(1, &duplicate).is_err());
     }
+    let duplicate = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{{"{key}":"{payload}","{key}":"other"}}}}"#
+    );
+    assert!(AcpMessage::parse(1, &duplicate).is_err());
+
+    // serde_json 1.0.157 rejects raw-value marker keys inside RawValue parsing.
+    let raw_key = "$serde_json::private::RawValue";
+    let raw_params = serde_json::json!({raw_key: "null"});
+    let raw_wire =
+        format!(r#"{{"jsonrpc":"2.0","id":1,"method":"_extension","params":{raw_params}}}"#);
+    assert_eq!(
+        AcpMessage::parse(1, &raw_wire).unwrap_err(),
+        AcpValidationError::InvalidJson
+    );
 }
 
 #[test]
