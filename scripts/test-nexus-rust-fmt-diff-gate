@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Self-test (unit + real temporary git/rustfmt regressions) for nexus-rust-fmt-diff-gate."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import pathlib
+import subprocess
+import tempfile
+
+GATE_PATH = pathlib.Path(__file__).resolve().parent / "nexus-rust-fmt-diff-gate"
+loader = importlib.machinery.SourceFileLoader("rust_fmt_diff_gate", str(GATE_PATH))
+spec = importlib.util.spec_from_loader("rust_fmt_diff_gate", loader)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+
+def _git(repo: pathlib.Path, *args: str) -> None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stderr}"
+
+
+def _run_gate(repo: pathlib.Path, base: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["python3", str(GATE_PATH), "--repo", str(repo), "--base", base],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _init_repo(root: pathlib.Path) -> None:
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "user.email", "test@example.com")
+
+
+def _commit_all(root: pathlib.Path, msg: str) -> None:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-m", msg)
+
+
+def main() -> int:
+    # 1. Pure parser unit checks.
+    diff = """\
+diff --git a/core/crates/nexus/src/demo.rs b/core/crates/nexus/src/demo.rs
+index 1111111..2222222 100644
+--- a/core/crates/nexus/src/demo.rs
++++ b/core/crates/nexus/src/demo.rs
+@@ -10,0 +11,2 @@
++let x=1;
++let y=2;
+@@ -20 +22,0 @@
+-old deleted line
+diff --git a/core/vendor/libsql/src/lib.rs b/core/vendor/libsql/src/lib.rs
+@@ -1 +1 @@
++let v=1;
+"""
+    changed = mod.parse_changed_lines(diff)
+    assert changed["core/crates/nexus/src/demo.rs"] == {11, 12}
+    filtered = {p: ls for p, ls in changed.items() if mod.is_checked_rust_path(p) and ls}
+    assert list(filtered) == ["core/crates/nexus/src/demo.rs"]
+
+    untouched = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:2:
+ fn old() {
+-    let   a = 1;
++    let a = 1;
+ }
+"""
+    assert mod.parse_rustfmt_overlapping_hunks(untouched, {11, 12}) == []
+
+    touched = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:10:
+ fn new_fn() {
+-let x=1;
++    let x = 1;
+ }
+"""
+    assert len(mod.parse_rustfmt_overlapping_hunks(touched, {11, 12})) == 1
+
+    pure_insert_hit = """\
+Diff in /repo/core/crates/nexus/src/demo.rs:11:
+ let x = 1;
++
+ let y = 2;
+"""
+    assert len(mod.parse_rustfmt_overlapping_hunks(pure_insert_hit, {11, 12})) == 1
+    assert mod.parse_rustfmt_overlapping_hunks(pure_insert_hit, {50}) == []
+
+    child_mod_diff = """\
+Diff in /repo/core/crates/nexus/src/other_child.rs:10:
+ fn child() {
+-let x=1;
++    let x = 1;
+ }
+"""
+    assert (
+        mod.parse_rustfmt_overlapping_hunks(
+            child_mod_diff,
+            {11},
+            target_path=pathlib.Path("/repo/core/crates/nexus/src/mod.rs"),
+        )
+        == []
+    )
+
+    # 2. Real git + rustfmt regressions.
+    with tempfile.TemporaryDirectory(prefix="nx-fmt-gate-") as td:
+        repo = pathlib.Path(td)
+        _init_repo(repo)
+        (repo / "core" / "crates" / "demo" / "src").mkdir(parents=True)
+        (repo / "core" / "crates" / "demo" / "src" / "child.rs").write_text(
+            "pub fn bad( ){}\n", encoding="utf-8"
+        )
+        (repo / "core" / "crates" / "demo" / "src" / "lib.rs").write_text(
+            "// base\n", encoding="utf-8"
+        )
+        _commit_all(repo, "base")
+        _git(repo, "tag", "base")
+
+        # (a) Clean lib.rs declaring untouched unformatted child.rs must PASS.
+        (repo / "core" / "crates" / "demo" / "src" / "lib.rs").write_text(
+            "pub mod child;\n", encoding="utf-8"
+        )
+        _commit_all(repo, "add mod child")
+        res = _run_gate(repo, "base")
+        assert res.returncode == 0, f"expected clean mod child PASS: {res.stdout} {res.stderr}"
+
+        # (b) Dirty working tree must NOT hide or shift committed HEAD check.
+        (repo / "core" / "crates" / "demo" / "src" / "lib.rs").write_text(
+            "pub fn dirty( ){}\n", encoding="utf-8"
+        )
+        res = _run_gate(repo, "base")
+        assert res.returncode == 0, f"expected HEAD snapshot check PASS: {res.stdout} {res.stderr}"
+        _git(repo, "checkout", "--", "core/crates/demo/src/lib.rs")
+
+        # (c) Syntax error (`rc=1`, stderr unclosed delimiter) must FAIL loudly.
+        (repo / "core" / "crates" / "demo" / "src" / "syntax.rs").write_text(
+            "fn unclosed( {\n", encoding="utf-8"
+        )
+        _commit_all(repo, "syntax error")
+        res = _run_gate(repo, "base")
+        assert res.returncode != 0 and "rustfmt error" in res.stderr, (res.returncode, res.stderr)
+        _git(repo, "reset", "--hard", "HEAD~1")
+
+        # (d) Unicode filename must be detected and rejected when unformatted.
+        uni = repo / "core" / "crates" / "demo" / "src" / "tést.rs"
+        uni.write_text("pub fn bad( ){}\n", encoding="utf-8")
+        _commit_all(repo, "unicode bad")
+        res = _run_gate(repo, "base")
+        assert res.returncode != 0 and "tést.rs" in res.stderr, (res.returncode, res.stderr)
+        _git(repo, "reset", "--hard", "HEAD~1")
+
+        # (e) Direct child under core/ (core/bad.rs) must be matched by :(glob)core/**/*.rs.
+        (repo / "core" / "bad.rs").write_text("pub fn bad( ){}\n", encoding="utf-8")
+        _commit_all(repo, "direct child bad")
+        res = _run_gate(repo, "base")
+        assert res.returncode != 0 and "core/bad.rs" in res.stderr, (res.returncode, res.stderr)
+
+    print("test-nexus-rust-fmt-diff-gate: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

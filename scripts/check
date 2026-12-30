@@ -36,8 +36,12 @@ MODE="${1:-all}"
 shift || true
 
 rust_fmt_gate() {
-  echo "── rust: fmt ─────────────────────────────"
-  (cd core && cargo fmt --all -- --check)
+  echo "── rust: fmt (changed lines) ─────────────"
+  if [[ "${1:-}" == "--all" ]]; then
+    (cd core && cargo fmt --all -- --check)
+  else
+    python3 scripts/nexus-rust-fmt-diff-gate "$@"
+  fi
 }
 
 rust_test_gate() {
@@ -134,7 +138,7 @@ model_reporting_gate() (
 
 case "$MODE" in
   rust)           rust_gate "$@" ;;
-  rust-fmt)       rust_fmt_gate ;;
+  rust-fmt)       rust_fmt_gate "$@" ;;
   rust-test)      rust_test_gate "$@" ;;
   rust-workspace) rust_workspace_compile_gate ;;
   acceptance)     acceptance_gate ;;
