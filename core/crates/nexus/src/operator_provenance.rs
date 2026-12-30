@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
-const MAX_SCRIPT_HASH_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SCRIPT_HASH_BYTES: u64 = 512 * 1024 * 1024;
+const FILE_HASH_CACHE_MAX_ENTRIES: usize = 256;
 
 const INTERACTIVE_SHELL_NAMES: &[&str] = &[
     "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
@@ -240,15 +241,137 @@ pub trait ProcessProvenanceProbe: Send + Sync {
     }
 }
 
-/// Compute lowercase 64-hex SHA-256 for a regular file (bounded to 16 MiB).
+/// Compute lowercase 64-hex SHA-256 for a regular file by streaming (no symlink follow on Unix).
+///
+/// Bounded to 512 MiB so large host binaries such as Electron or native runtimes verify cleanly
+/// without buffering the entire file in memory. On Unix, repeated calls for an unchanged inode
+/// (`dev`, `ino`, `len`, `mtime`, `ctime`) reuse a bounded in-memory digest cache.
 pub fn compute_file_sha256(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > MAX_SCRIPT_HASH_BYTES {
+    compute_file_sha256_with_cap(path, MAX_SCRIPT_HASH_BYTES)
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileHashCacheKey {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+impl FileHashCacheKey {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<FileHashCacheKey, String>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<FileHashCacheKey, String>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(unix)]
+fn cached_file_sha256(key: FileHashCacheKey) -> Option<String> {
+    file_hash_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+#[cfg(unix)]
+fn store_file_sha256(key: FileHashCacheKey, digest: String) {
+    let mut guard = file_hash_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= FILE_HASH_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        if let Some(evict) = guard.keys().next().copied() {
+            guard.remove(&evict);
+        }
+    }
+    guard.insert(key, digest);
+}
+
+#[cfg(test)]
+static TEST_FILE_HASH_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn compute_file_sha256_with_cap(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // `O_NONBLOCK` ensures opening a FIFO cannot stall before `meta.is_file()` rejects it.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    let digest = Sha256::digest(&bytes);
-    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+    let expected_len = meta.len();
+    #[cfg(unix)]
+    let cache_key = FileHashCacheKey::from_metadata(&meta);
+    #[cfg(unix)]
+    if let Some(hit) = cached_file_sha256(cache_key) {
+        return Some(hit);
+    }
+    #[cfg(test)]
+    TEST_FILE_HASH_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.checked_add(n as u64)?;
+        if total_read > max_bytes || total_read > expected_len {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total_read != expected_len {
+        return None;
+    }
+    let after = file.metadata().ok()?;
+    if !after.is_file() || after.len() != expected_len {
+        return None;
+    }
+    #[cfg(unix)]
+    if FileHashCacheKey::from_metadata(&after) != cache_key {
+        return None;
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    #[cfg(unix)]
+    store_file_sha256(cache_key, hex.clone());
+    Some(hex)
 }
 
 /// Default OS-backed provenance probe (`/proc` on Linux, `ps` on macOS, Toolhelp32 on Windows).
@@ -2061,5 +2184,134 @@ mod tests {
             verify_pid_operator_eligibility_with_probe(50, &probe),
             Ok(())
         );
+    }
+
+    #[test]
+    fn compute_file_sha256_streams_enforces_cap_and_refreshes_on_change() {
+        use std::io::Write as _;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("bin");
+        let first = b"first-binary-payload";
+        std::fs::write(&file_path, first).expect("write first");
+        let expected_first: String = Sha256::digest(first)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let reads_before = TEST_FILE_HASH_READS.load(Ordering::SeqCst);
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_first.clone()));
+        let reads_after_first = TEST_FILE_HASH_READS.load(Ordering::SeqCst);
+        assert_eq!(reads_after_first - reads_before, 1);
+
+        // Cache hit on unchanged file must perform zero additional reads.
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_first.clone()));
+        #[cfg(unix)]
+        assert_eq!(TEST_FILE_HASH_READS.load(Ordering::SeqCst), reads_after_first);
+
+        // Over-cap file returns None instead of allocating/reading.
+        assert_eq!(compute_file_sha256_with_cap(&file_path, 4), None);
+
+        // Same-length edit must invalidate the cache, produce the new digest, and cause
+        // `verify_peer_system_fingerprint` to refuse the changed binary/script.
+        let peer_exe = PeerCredentialsSummary {
+            pid: None,
+            uid: None,
+            exe: Some(file_path.to_string_lossy().into_owned()),
+            comm: None,
+            systemd_unit: None,
+            cgroup_scope: None,
+            harness_ancestor: None,
+            has_tty: None,
+            is_foreground_tty: None,
+            parent_pid: None,
+            parent_comm: None,
+            parent_is_interactive_shell: None,
+            script_path: None,
+            script_sha256: None,
+            ancestry_pids: Vec::new(),
+        };
+        let empty_probe = MockProbe {
+            euid: Some(1000),
+            procs: Default::default(),
+        };
+        assert_eq!(
+            crate::daemon::process_identity::verify_peer_system_fingerprint(
+                &file_path.to_string_lossy(),
+                &expected_first,
+                &peer_exe,
+                &empty_probe,
+            ),
+            crate::daemon::process_identity::SystemFingerprintVerification::Matched,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let same_len = b"OTHER-binary-payload";
+        assert_eq!(same_len.len(), first.len());
+        std::fs::write(&file_path, same_len).expect("write same-len edit");
+        let expected_same_len: String = Sha256::digest(same_len)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_same_len));
+        #[cfg(unix)]
+        assert_eq!(TEST_FILE_HASH_READS.load(Ordering::SeqCst), reads_after_first + 1);
+        assert_eq!(
+            crate::daemon::process_identity::verify_peer_system_fingerprint(
+                &file_path.to_string_lossy(),
+                &expected_first,
+                &peer_exe,
+                &empty_probe,
+            ),
+            crate::daemon::process_identity::SystemFingerprintVerification::Mismatch {
+                reason: "peer_sha256_mismatch",
+            },
+        );
+
+        // Modified length invalidates cache as well.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let second = b"second-binary-payload-updated";
+        std::fs::write(&file_path, second).expect("write second");
+        let expected_second: String = Sha256::digest(second)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(compute_file_sha256(&file_path), Some(expected_second));
+
+        // >64 MiB fixture (exceeds prior 64 MiB and 16 MiB caps) hashes cleanly and caches.
+        let large_path = dir.path().join("large-bin");
+        let chunk = vec![0x5a_u8; 1024 * 1024];
+        let mut expected_hasher = Sha256::new();
+        {
+            let mut f = std::fs::File::create(&large_path).expect("create large");
+            for _ in 0..65 {
+                f.write_all(&chunk).expect("write chunk");
+                expected_hasher.update(&chunk);
+            }
+            f.flush().expect("flush large");
+        }
+        let expected_large: String = expected_hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let reads_before_large = TEST_FILE_HASH_READS.load(Ordering::SeqCst);
+        assert_eq!(compute_file_sha256(&large_path), Some(expected_large.clone()));
+        assert_eq!(compute_file_sha256(&large_path), Some(expected_large));
+        #[cfg(unix)]
+        assert_eq!(TEST_FILE_HASH_READS.load(Ordering::SeqCst), reads_before_large + 1);
+
+        // Symlinks and FIFOs are rejected without blocking on Unix.
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("bin-link");
+            std::os::unix::fs::symlink(&file_path, &link_path).expect("symlink");
+            assert_eq!(compute_file_sha256(&link_path), None);
+
+            let fifo_path = dir.path().join("bin-fifo");
+            let c_fifo = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            assert_eq!(compute_file_sha256(&fifo_path), None);
+        }
     }
 }

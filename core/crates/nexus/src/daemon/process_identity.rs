@@ -11,20 +11,17 @@
 //!   happens one gap at a time with independent off-switches.
 
 use std::collections::VecDeque;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use nexus_common::now;
 use nexus_contracts::enums::Kind;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::operator_provenance::{PeerCredentialsSummary, ProcessProvenanceProbe};
 
 const MAX_AUDIT_RING_EVENTS: usize = 512;
 const POLICY_FILENAME: &str = "process_identity_policy.json";
-const MAX_SYSTEM_FINGERPRINT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Per-gap enforcement switches for T-1241 / T-1225 / T-940. Every switch defaults to `false` (log-only).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,7 +285,7 @@ pub fn verify_peer_system_fingerprint(
             reason: "peer_path_mismatch",
         };
     };
-    match sha256_regular_file(&candidate) {
+    match crate::operator_provenance::compute_file_sha256(&candidate) {
         Some(actual_hex) if actual_hex == expected_hex => SystemFingerprintVerification::Matched,
         Some(_) => SystemFingerprintVerification::Mismatch {
             reason: "peer_sha256_mismatch",
@@ -297,37 +294,6 @@ pub fn verify_peer_system_fingerprint(
             reason: "peer_file_unreadable",
         },
     }
-}
-
-fn sha256_regular_file(path: &Path) -> Option<String> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX_SYSTEM_FINGERPRINT_FILE_BYTES {
-        return None;
-    }
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = file.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Some(hex)
 }
 
 /// Daemon-verified sender kind derived strictly from OS proof & daemon state (never caller wire).
