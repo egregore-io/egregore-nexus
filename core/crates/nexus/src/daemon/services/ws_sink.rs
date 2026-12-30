@@ -1148,7 +1148,8 @@ impl WsSink {
                 let captured_client_id =
                     self.remember_or_capture_client_message_id(sid, kind, data);
                 let backup_spool_path =
-                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created,
+                        self.session_agent_ids.lock().unwrap_or_else(|e| e.into_inner()).get(&sid.0).cloned());
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
@@ -1256,7 +1257,8 @@ impl WsSink {
                 let captured_client_id =
                     self.remember_or_capture_client_message_id(sid, kind, data);
                 let backup_spool_path =
-                    gateway.spool_proxy_backup_piece(sid, kind, data, created);
+                    gateway.spool_proxy_backup_piece(sid, kind, data, created,
+                        self.session_agent_ids.lock().unwrap_or_else(|e| e.into_inner()).get(&sid.0).cloned());
                 gateway
                     .observe_agent_output_tools_only(store, sid, kind, data)
                     .await;
@@ -2812,6 +2814,11 @@ impl EventSink for WsSink {
                 cache.insert(session_id.0.clone(), *presence);
             }
             if *presence == nexus_contracts::Presence::Offline {
+                if let (Some(gw), Some(store)) = (&self.gateway_stream, &self.store) {
+                    if let Some(home) = store.identity_home() {
+                        gw.warn_pending_backups(store,home,Some(session_id),"agent_stopped").await;
+                    }
+                }
                 if let Ok(mut active_map) = self.foreground_turn_active.lock() {
                     active_map.insert(session_id.0.clone(), false);
                 }

@@ -1801,6 +1801,207 @@ else:
     }
 
     #[tokio::test]
+    async fn routed_without_exchanges_keeps_both_answers_once_after_restart() {
+        use nexus::daemon::services::ws_sink::WsSink;
+        use nexus_contracts::{EventSink, WsEvent};
+        use nexus_store::DaemonStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("nexus-home");
+        make_private_dir(&home);
+        let fake = dir.path().join("nexus-pact-recorder");
+        write_fake_recorder_binary(&fake, &dir.path().join("events.log"));
+        let cfg = resolve_pact_writer_config_with_explicit_binary(&home, Some(fake), None)
+            .unwrap()
+            .unwrap();
+        let sid = SessionId("s_route_unused".into());
+        let aid = "a_route_unused";
+        let identity = home.join("nexus.db");
+        let transport = home.join("transport.db");
+        let routes = home.join("runtime/claude-proxy-routes");
+        make_private_dir(&routes);
+        // A provisioned route with no request witness. No exchange is ever fed.
+        let route = routes.join(format!("{}.json", nexus_common::sha256_hex(sid.0.as_bytes())));
+        fs::write(
+            &route,
+            json!({
+                "sessionId":sid.0,"agentId":aid,"runtimeId":sid.0,"instanceId":"instance",
+                "bindingId":"binding","incarnation":1,"launchGeneration":1,
+                "routeToken":uuid::Uuid::new_v4().simple().to_string(),
+                "nativeInstanceDigest":"standin","coreEpoch":1,"ownershipRevision":1,
+                "firstRequestWitnessId":null,"baseUrl":"http://127.0.0.1:1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let prompts = ["early", "followup"];
+        {
+            let db = DaemonStore::open_with_transport(
+                &identity.to_string_lossy(),
+                &transport.to_string_lossy(),
+            )
+            .await
+            .unwrap();
+            let store = Arc::new(db.compatibility_store());
+            seed_agent_session(&store, aid, &sid, "route-unused").await;
+            assert!(
+                nexus::daemon::proxy_control::claude_route::has_persisted_claude_proxy_route(
+                    &home.to_string_lossy(),
+                    &sid.0
+                )
+            );
+            let hub = Arc::new(CoreEventHub::new());
+            let (sub, _) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_PIECE.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            let feeder = PactRecorderFeeder::start_with_sinks(
+                cfg.clone(),
+                Some(store.clone()),
+                Some(hub.clone()),
+            )
+            .await
+            .unwrap();
+            let gw = GatewayStreamPublisher::new(64);
+            gw.attach_core_events(hub.clone());
+            gw.attach_daemon_pact_recorder(feeder.clone());
+            gw.attach_proxy_seen_ownership(
+                Arc::new(std::sync::Mutex::new(std::collections::HashMap::from([(
+                    sid.clone(),
+                    nexus::daemon::proxy_control::lifecycle::ProxySlot::Generic,
+                )]))),
+                vec!["claude".to_owned()],
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            );
+            let sink = WsSink::new(64, Some(store.clone())).with_gateway_stream(gw);
+            sink.attach_core_events(hub.clone());
+            for prompt in prompts {
+                for (kind, data) in [
+                    (
+                        AgentUpdateKind::UserInput,
+                        json!({"text":prompt,"clientMessageId":format!("msg_{prompt}")}),
+                    ),
+                    (
+                        AgentUpdateKind::Text,
+                        json!({"text":format!("standin-ack:{prompt}")}),
+                    ),
+                    (AgentUpdateKind::TurnEnd, json!({"ok":true})),
+                ] {
+                    sink.emit(WsEvent::AgentUpdate {
+                        session_id: sid.clone(),
+                        kind,
+                        data,
+                    })
+                    .await;
+                }
+                let receipt = tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if let SubscriberDelivery::Frame { frame, .. } = sub.next().await {
+                            if frame.data["pieceKind"] == "turn_recorded" {
+                                break frame.data;
+                            }
+                        }
+                    }
+                })
+                .await
+                .expect("missing durable answer");
+                assert_eq!(receipt["complete"], true);
+                assert_eq!(receipt["recordedPieces"], 3);
+            }
+            // Receipt delivery and private-file pruning use separate queues.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while home.join("runtime/proxy-backup-spool/s_route_unused.jsonl").exists() {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.expect("both acknowledged turns should be pruned");
+            // Neither an unnumbered lifecycle event nor an interrupted helper has
+            // enough evidence for automatic recovery. Keep both and report counts.
+            let (notice, _) = hub.subscribe(CoreEventFilter {
+                events: [EVENT_LIVE_UNREAD.to_string()].into_iter().collect(),
+                ..Default::default()
+            });
+            for (kind, data) in [
+                (AgentUpdateKind::Compaction, json!({"phase":"started"})),
+                (
+                    AgentUpdateKind::Text,
+                    json!({"helperId":"helper","text":"interrupted"}),
+                ),
+            ] {
+                sink.emit(WsEvent::AgentUpdate {
+                    session_id: sid.clone(),
+                    kind,
+                    data,
+                })
+                .await;
+            }
+            sink.emit(WsEvent::AgentStatus {
+                session_id: sid.clone(),
+                presence: nexus_contracts::Presence::Offline,
+                paused: false,
+            })
+            .await;
+            let warning = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let SubscriberDelivery::Frame { frame, .. } = notice.next().await {
+                        if frame.data["reason"] == "proxy_backup_pending" {
+                            break frame.data;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(warning["agentId"], aid);
+            assert_eq!(warning["turnCount"], 1);
+            assert_eq!(warning["unassignedPieces"], 1);
+            feeder.shutdown().await;
+        }
+        let db =
+            DaemonStore::open_with_transport(&identity.to_string_lossy(), &transport.to_string_lossy())
+                .await
+                .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let restarted = PactRecorderFeeder::start_with_sinks(cfg.clone(), Some(store.clone()), None)
+            .await
+            .unwrap();
+        restarted.shutdown().await;
+        let docs = fs::read_to_string(cfg.hooks_root.join("pact_records.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                serde_json::from_str::<serde_json::Value>(record["canonicalDoc"].as_str().unwrap())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(docs.len(), 6);
+        for prompt in prompts {
+            let cid = format!("msg_{prompt}");
+            let mut rows=store.identity_conn().query("SELECT turn_id FROM chat_turn_owners WHERE session_id=? AND helper_id='' AND client=? AND owner='pact' AND finished IS NOT NULL AND incomplete=0",libsql::params![sid.0.as_str(),cid]).await.unwrap();
+            let turn = rows
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap();
+            assert!(rows.next().await.unwrap().is_none());
+            let events = docs
+                .iter()
+                .filter(|doc| doc["data"]["turnId"] == turn)
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0]["data"]["text"], prompt);
+            assert_eq!(events[1]["data"]["text"], format!("standin-ack:{prompt}"));
+            assert_eq!(events[1]["data"]["source"], "reported");
+            assert_eq!(events[2]["kind"], "turn_end");
+        }
+        let backup =
+            fs::read_to_string(home.join("runtime/proxy-backup-spool/s_route_unused.jsonl")).unwrap();
+        assert!(backup.contains("interrupted") && backup.contains("Compaction"));
+    }
+
+    #[tokio::test]
     async fn pact_spool_lost_ack_retries_exact_batch_across_restart_settles_owner_and_shrinks() {
         use nexus::daemon::services::ws_sink::WsSink;
         use nexus_contracts::{EventSink, WsEvent};

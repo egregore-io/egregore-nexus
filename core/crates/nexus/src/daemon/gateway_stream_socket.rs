@@ -666,9 +666,50 @@ impl GatewayStreamPublisher {
         if let Some(writer) = guard.as_ref() {
             return writer.clone();
         }
-        let writer = BackupSpoolWriter::spawn();
+        let writer = BackupSpoolWriter::with_events(self.core_events.clone());
         *guard = Some(writer.clone());
         writer
+    }
+
+    /// Flush the FIFO before taking a lifecycle snapshot, including rows that
+    /// have no end and therefore will never schedule a turn completion check.
+    pub(crate) async fn warn_pending_backups(
+        &self, store: &Store, home: &Path, stopped: Option<&SessionId>, reason: &str,
+    ) {
+        let dir = home.join("runtime/proxy-backup-spool");
+        let writer = self.backup_spool_writer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let session = stopped.map(|s| s.0.clone());
+        let snapshot = tokio::task::spawn_blocking(move || {
+            if let Some(writer) = writer {
+                // A FIFO barrier, independent of individual turns' write results.
+                let _ = writer.flush_turn_error(Default::default());
+            }
+            pending_backups(&dir, session.as_deref())
+        }).await;
+        let Ok(pending) = snapshot else {
+            tracing::error!("Could not inventory private proxy backups");
+            return;
+        };
+        let mut agents = HashMap::<String, (usize,usize)>::new();
+        for (sid, counts) in pending {
+            let agent = nexus_store::repos::sessions::Sessions::new(store)
+                .find_by_session_id(&SessionId(sid.clone())).await.ok().flatten()
+                .and_then(|s|s.agent_id).or(counts.agent).unwrap_or(sid);
+            let totals = agents.entry(agent).or_default();
+            totals.0 += counts.turns.len();
+            totals.1 += counts.unassigned;
+        }
+        for (agent,(turns,pieces)) in agents {
+            let message = format!("Private chat backup for {agent} holds {turns} unconfirmed turns and {pieces} unassigned pieces.");
+            tracing::warn!(target:"nexus::pact_recorder", event="pact.backup_pending", agent_id=%agent, reason, turns, pieces, "{message}");
+            if let Some(hub) = self.core_events.lock().unwrap_or_else(|e|e.into_inner()).as_ref() {
+                hub.publish_unread_event("system","recording",json!({
+                    "action":"recording_fallback_notice", "severity":"warning",
+                    "reason":"proxy_backup_pending", "lifecycle":reason, "agentId":agent,
+                    "turnCount":turns, "unassignedPieces":pieces, "message":message
+                }), now());
+            }
+        }
     }
 
     /// Append a backup-reported piece (suppressed while proxy `"seen"` owns the session) to a
@@ -679,8 +720,12 @@ impl GatewayStreamPublisher {
         kind: AgentUpdateKind,
         data: &Value,
         created_at_ms: i64,
+        agent_id: Option<String>,
     ) -> Option<PathBuf> {
-        let path = self.proxy_backup_spool_path(session_id)?;
+        let Some(path) = self.proxy_backup_spool_path(session_id) else {
+            tracing::error!(session_id=%session_id.0, "Cannot save private chat backup without a recorder home");
+            return None;
+        };
         let helper_id = data
             .get("helperId")
             .or_else(|| data.get("helper_id"))
@@ -697,6 +742,7 @@ impl GatewayStreamPublisher {
         let key = (session_id.0.clone(), helper_id.clone(), turn_id.clone());
         let line = match serde_json::to_string(&serde_json::json!({
             "sessionId": session_id.0,
+            "agentId": agent_id.as_deref().or_else(|| data["agentId"].as_str()),
             "helperId": helper_id,
             "turnId": if turn_id.is_empty() { Value::Null } else { Value::String(turn_id) },
             "clientMessageId": data.get("clientMessageId").or_else(|| data.get("client_message_id")),
@@ -2147,7 +2193,12 @@ struct BackupSpoolWriter {
 }
 
 impl BackupSpoolWriter {
+    #[cfg(test)]
     fn spawn() -> Self {
+        Self::with_events(Default::default())
+    }
+
+    fn with_events(hub: Arc<std::sync::Mutex<Option<Arc<crate::daemon::core_events::CoreEventHub>>>>) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<BackupSpoolCmd>();
         let errors: Arc<std::sync::Mutex<HashMap<BackupSpoolKey, String>>> =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -2169,6 +2220,13 @@ impl BackupSpoolWriter {
                                     %err,
                                     "failed writing backup piece to proxy backup spool"
                                 );
+                                if let Some(hub) = hub.lock().unwrap_or_else(|e|e.into_inner()).as_ref() {
+                                    hub.publish_unread_event("system","recording",json!({
+                                        "action":"recording_fallback_notice","severity":"error",
+                                        "reason":"proxy_backup_write_failed","sessionId":key.0,
+                                        "message":format!("Chat backup write failed for {}: {err}",key.0)
+                                    }),now());
+                                }
                                 worker_errors
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
@@ -2231,6 +2289,7 @@ impl BackupSpoolWriter {
     }
 
     fn record_error(&self, key: BackupSpoolKey, err: String) {
+        tracing::error!(event="pact.backup_spool_write_failed",session_id=%key.0,%err,"Private backup writer failed");
         self.errors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2342,6 +2401,49 @@ fn append_backup_spool_line(path: &Path, line: &str) -> std::result::Result<(), 
     writeln!(file, "{line}").map_err(|e| format!("write spool line: {e}"))
 }
 
+#[derive(Default)]
+struct PendingBackup {
+    agent: Option<String>,
+    turns: std::collections::HashSet<(String,String)>,
+    unassigned: usize,
+}
+
+fn pending_backups(dir: &Path, session: Option<&str>) -> HashMap<String,PendingBackup> {
+    let mut pending = HashMap::<String,PendingBackup>::new();
+    let files = match std::fs::read_dir(dir) {
+        Ok(files) => files,
+        Err(err) => {
+            if err.kind()!=std::io::ErrorKind::NotFound { tracing::error!(%err,"Cannot list chat backups"); }
+            return pending;
+        }
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().and_then(|ext|ext.to_str())!=Some("jsonl")
+            || !file.file_type().is_ok_and(|ty|ty.is_file())
+            || session.is_some_and(|sid| path.file_stem().and_then(|s|s.to_str())!=Some(sanitize_backup_spool_session_id(sid).as_str())) {
+            continue;
+        }
+        let contents = match read_backup_spool(&path) {
+            Ok(Some(body)) => body,
+            Ok(None) => continue,
+            Err(err) => { tracing::error!(%err,path=%path.display(),"Could not count pending chat backup"); continue; }
+        };
+        for line in contents.lines() {
+            let row = serde_json::from_str::<Value>(line).unwrap_or_default();
+            let sid = row["sessionId"].as_str().unwrap_or_else(||path.file_stem().and_then(|s|s.to_str()).unwrap_or("unknown"));
+            if session.is_some_and(|s|s!=sid) {continue}
+            let pending = pending.entry(sid.to_owned()).or_default();
+            if pending.agent.is_none() {pending.agent=row["agentId"].as_str().map(str::to_owned);}
+            match (row["helperId"].as_str(), row["turnId"].as_str()) {
+                (Some(helper),Some(turn)) if !turn.is_empty()=>{pending.turns.insert((helper.into(),turn.into()));}
+                _=>pending.unassigned+=1,
+            }
+        }
+    }
+    pending
+}
+
 fn prune_backup_spool_file(
     path: &Path,
     completed_session_id: &str,
@@ -2374,6 +2476,10 @@ fn prune_backup_spool_file(
             let Some(row_turn) = val.get("turnId").and_then(serde_json::Value::as_str) else {
                 return true;
             };
+            // A delayed scoped event is outside the acknowledged numbered range.
+            if val["data"]["lateAfterEnd"] == true || val["data"]["scopedAfterEnd"] == true {
+                return true;
+            }
             !(val["sessionId"] == completed_session_id
                 && row_helper == completed_helper
                 && row_turn == completed_turn)

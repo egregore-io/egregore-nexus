@@ -1513,6 +1513,13 @@ impl AppState {
         }
     }
 
+    /// Report retained chat pieces once per agent at a daemon lifecycle boundary.
+    pub async fn warn_pending_chat_backups(&self, reason: &str) {
+        if let Some(gw) = self.ws.gateway_stream_publisher() {
+            gw.warn_pending_backups(&self.store, self.nexus_home_path(), None, reason).await;
+        }
+    }
+
     /// Gracefully detach and shut down any running daemon-owned PACT recorder on daemon exit.
     pub async fn shutdown_daemon_pact_recorder(&self) {
         self.pact_recorder_shutting_down
@@ -1529,6 +1536,7 @@ impl AppState {
         {
             feeder.shutdown().await;
         }
+        self.warn_pending_chat_backups("daemon_stopped").await;
     }
 
     /// Override the upper bound on the pre-handover initial-prompt bus-delivery hold (tests).

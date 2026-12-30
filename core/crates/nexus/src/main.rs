@@ -584,6 +584,7 @@ async fn run_daemon(
     // Reconcile the daemon-owned PACT recorder AFTER bundled plugins are registered on a fresh
     // home (and before Gateway or agents start) so the very first agent turn records into PACT
     // without requiring a daemon restart.
+    state.warn_pending_chat_backups("daemon_started").await;
     state.reconcile_daemon_pact_recorder().await;
     let mut proxy_recorder_feed_task = gateway_stream.daemon_pact_feeder().map(spawn_proxy_feed);
     let pact_recorder_watch_shutdown = tokio_util::sync::CancellationToken::new();
