@@ -1173,11 +1173,27 @@ impl Admissions {
     }
 }
 
-async fn serve_rpc<W: AsyncWrite + Unpin>(
-    writer: &mut W, state: &AppState, expected_token: &str, provenance: &PeerProvenance,
+async fn wait_for_peer_disconnect<R: AsyncRead + Unpin>(reader: &mut R) {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => continue,
+        }
+    }
+}
+
+async fn serve_rpc<S: AsyncRead + AsyncWrite + Unpin>(
+    writer: &mut S, state: &AppState, expected_token: &str, provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe, boot_secrets: Option<&DaemonIpcBootSecrets>, wire: DaemonIpcWireRequest,
     admissions: &mut Admissions,
 ) -> std::io::Result<()> {
+    let cancel_on_peer_close = !wire.persistent
+        && matches!(
+            &wire.request.call,
+            DaemonIpcCall::Query { method, .. }
+                if matches!(method.as_str(), "session.history" | "session.history.block")
+        );
     let DaemonIpcWireRequest { request, key_proof, .. } = wire;
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
@@ -1221,12 +1237,23 @@ async fn serve_rpc<W: AsyncWrite + Unpin>(
     let mut pending = None;
     let response = {
         use tracing::Instrument as _;
-        tokio::select! {
-            response = boxed_dispatch(|| handle_request_inner(
-                state, expected_token, request, provenance, probe, boot_secrets,
-                key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
-            )).instrument(ipc_span.clone()) => response,
-            _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+        if cancel_on_peer_close {
+            tokio::select! {
+                response = boxed_dispatch(|| handle_request_inner(
+                    state, expected_token, request, provenance, probe, boot_secrets,
+                    key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                )).instrument(ipc_span.clone()) => response,
+                _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
+                _ = wait_for_peer_disconnect(writer) => return Ok(()),
+            }
+        } else {
+            tokio::select! {
+                response = boxed_dispatch(|| handle_request_inner(
+                    state, expected_token, request, provenance, probe, boot_secrets,
+                    key_proof.as_ref(), boot_secrets.map(|_| &mut pending),
+                )).instrument(ipc_span.clone()) => response,
+                _ = state.acp_channel_shutdown.cancelled() => return Ok(()),
+            }
         }
     };
     if let Some(row) = pending {

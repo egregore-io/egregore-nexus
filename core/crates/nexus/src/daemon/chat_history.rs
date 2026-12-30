@@ -296,7 +296,8 @@ pub(crate) async fn settle_pact_turn_complete(
 }
 
 use super::pact_history::{
-    fetch_pact_turns_page, resolve_pact_reader_config, PactPageCursor, SeamContext,
+    fetch_pact_turns_page, is_recorder_unavailable_error, resolve_pact_reader_config,
+    PactPageCursor, SeamContext,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use nexus_contracts::{codes, RpcError};
@@ -317,6 +318,8 @@ pub(super) struct Page {
     pub segment: String,
     pub turns: Vec<Value>,
     pub next: Option<String>,
+    pub history_source: &'static str,
+    pub history_source_reason: Option<String>,
 }
 
 fn unavailable(reason: impl std::fmt::Display) -> RpcError {
@@ -495,7 +498,7 @@ pub(super) async fn page(
     while let Some(row) = rows.next().await.map_err(unavailable)? {
         batch.push(SavedTurn::read(&row)?);
     }
-    let (source, segment) = if let Some(first) = batch.first() {
+    let (mut source, mut segment) = if let Some(first) = batch.first() {
         (first.source.clone(), first.segment.clone())
     } else if cursor.archive {
         ("pact".into(), "archive".into())
@@ -510,6 +513,8 @@ pub(super) async fn page(
     };
     let mut turns = Vec::new();
     let mut more = false;
+    let mut history_source: &'static str = if source == "sqlite" { "plain" } else { "recorder" };
+    let mut history_source_reason: Option<String> = None;
     if source == "sqlite" {
         for row in &batch {
             if turns.len() == limit || row.segment != segment {
@@ -532,124 +537,233 @@ pub(super) async fn page(
             more = true;
         }
     } else {
-        let cfg = resolve_pact_reader_config(home)
-            .map_err(|_| boundary())?
-            .ok_or_else(boundary)?;
-        let aid = aid.ok_or_else(boundary)?;
-        // Ownership positions, not a count of PACT rows, delimit an interval.
-        // Rewinds can remove multiple turns. A cursor issued while PACT was
-        // offline must also skip newer commits when the archive returns.
-        let ceiling = cursor.before.unwrap_or(i64::MAX);
-        let lower = conn
-            .query(
-                "SELECT max(position) FROM chat_active_turns WHERE session_id=? AND owner='sqlite'
-            AND finished IS NOT NULL AND position<?",
-                params![sid, ceiling],
-            )
-            .await
-            .map_err(unavailable)?
-            .next()
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(boundary)?
-            .get::<Option<i64>>(0)
-            .map_err(unavailable)?;
-        let mut reached_boundary = cursor.pact_exhausted;
-        for _ in 0..32 {
-            if reached_boundary {
-                break;
+        let fallback_plain = |reason: &str| -> Result<(Option<String>, &'static str), RpcError> {
+            Ok((Some(reason.to_string()), "plain"))
+        };
+        let cfg_res = resolve_pact_reader_config(home);
+        let cfg_opt = match cfg_res {
+            Ok(Some(c)) => Ok(Some(c)),
+            Ok(None) => {
+                let (r, hs) = fallback_plain("recorder_not_installed")?;
+                history_source_reason = r;
+                history_source = hs;
+                Ok(None)
             }
-            let page = fetch_pact_turns_page(
-                &cfg,
-                aid,
-                sid,
-                limit.max(20),
-                cursor.pact.as_ref(),
-                &SeamContext::default(),
-            )
-            .await
-            .map_err(|_| boundary())?;
-            for item in page.turn_items {
-                let id = item
-                    .canonical_turn_id
-                    .as_deref()
-                    .or_else(|| item.turn_json["turnId"].as_str())
-                    .unwrap_or("");
-                let mut owners=conn.query("SELECT position,owner FROM chat_turn_owners WHERE session_id=? AND turn_id=?",
-                    params![sid,id]).await.map_err(unavailable)?;
-                let position = if let Some(row) = owners.next().await.map_err(unavailable)? {
-                    if row.get::<String>(1).map_err(unavailable)? != "pact" {
-                        continue;
-                    }
-                    row.get::<i64>(0).map_err(unavailable)?
+            Err(err) => {
+                if let Some(reason) = is_recorder_unavailable_error(&err) {
+                    let (r, hs) = fallback_plain(reason)?;
+                    history_source_reason = r;
+                    history_source = hs;
+                    Ok(None)
                 } else {
-                    0
-                }; // The archive can predate the ownership index.
-                if position != 0 && position >= ceiling {
-                    continue;
+                    Err(boundary())
                 }
-                if lower.is_some_and(|n| position < n) {
-                    reached_boundary = true;
+            }
+        }?;
+        if let Some(cfg) = cfg_opt {
+            let aid = aid.ok_or_else(boundary)?;
+            // Ownership positions, not a count of PACT rows, delimit an interval.
+            // Rewinds can remove multiple turns. A cursor issued while PACT was
+            // offline must also skip newer commits when the archive returns.
+            let ceiling = cursor.before.unwrap_or(i64::MAX);
+            let lower = conn
+                .query(
+                    "SELECT max(position) FROM chat_active_turns WHERE session_id=? AND owner='sqlite'
+            AND finished IS NOT NULL AND position<?",
+                    params![sid, ceiling],
+                )
+                .await
+                .map_err(unavailable)?
+                .next()
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(boundary)?
+                .get::<Option<i64>>(0)
+                .map_err(unavailable)?;
+            let mut reached_boundary = cursor.pact_exhausted;
+            let mut hit_sliced_turn = false;
+            let mut fell_back_to_plain = false;
+            for _ in 0..32 {
+                if reached_boundary {
                     break;
                 }
-                // A hidden PACT turn can have been replaced by a plain prompt.
-                if position > 0 {
-                    if conn
-                        .query(
-                            "SELECT 1 FROM chat_active_turns WHERE position=?",
-                            params![position],
-                        )
-                        .await
-                        .map_err(unavailable)?
-                        .next()
-                        .await
-                        .map_err(unavailable)?
-                        .is_none()
-                    {
+                let page = match fetch_pact_turns_page(
+                    &cfg,
+                    aid,
+                    sid,
+                    limit.max(20),
+                    cursor.pact.as_ref(),
+                    &SeamContext::default(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(reason) = is_recorder_unavailable_error(&err) {
+                            history_source = "plain";
+                            history_source_reason = Some(reason.to_string());
+                            fell_back_to_plain = true;
+                            break;
+                        }
+                        return Err(boundary());
+                    }
+                };
+                for item in page.turn_items {
+                    let id = item
+                        .canonical_turn_id
+                        .as_deref()
+                        .or_else(|| item.turn_json["turnId"].as_str())
+                        .unwrap_or("");
+                    let mut owners=conn.query("SELECT position,owner FROM chat_turn_owners WHERE session_id=? AND turn_id=?",
+                        params![sid,id]).await.map_err(unavailable)?;
+                    let position = if let Some(row) = owners.next().await.map_err(unavailable)? {
+                        if row.get::<String>(1).map_err(unavailable)? != "pact" {
+                            continue;
+                        }
+                        row.get::<i64>(0).map_err(unavailable)?
+                    } else {
+                        0
+                    }; // The archive can predate the ownership index.
+                    if position != 0 && position >= ceiling {
                         continue;
                     }
-                } else if legacy_replaced(store, sid, &item.turn_json).await? {
-                    continue;
+                    if lower.is_some_and(|n| position < n) {
+                        reached_boundary = true;
+                        break;
+                    }
+                    // A hidden PACT turn can have been replaced by a plain prompt.
+                    if position > 0 {
+                        if conn
+                            .query(
+                                "SELECT 1 FROM chat_active_turns WHERE position=?",
+                                params![position],
+                            )
+                            .await
+                            .map_err(unavailable)?
+                            .next()
+                            .await
+                            .map_err(unavailable)?
+                            .is_none()
+                        {
+                            continue;
+                        }
+                    } else if legacy_replaced(store, sid, &item.turn_json).await? {
+                        continue;
+                    }
+                    if turns.len() == limit {
+                        break;
+                    }
+                    let is_sliced = item.continues_before;
+                    cursor.pact = item.before_cursor;
+                    turns.push(item.turn_json);
+                    if is_sliced {
+                        hit_sliced_turn = true;
+                        break;
+                    }
+                    // A full page can end exactly on the source boundary. Commit that
+                    // transition now so the next read does not depend on PACT.
+                    if turns.len()==limit && lower.is_some() && conn.query(
+                        "SELECT 1 FROM chat_active_turns WHERE session_id=? AND position>? AND position<? LIMIT 1",
+                        params![sid,lower,position]).await.map_err(unavailable)?.next().await.map_err(unavailable)?.is_none(){
+                        cursor.pact_exhausted=!item.has_older;
+                        reached_boundary=true;
+                        break;
+                    }
+                    if turns.len() == limit && !item.has_older {
+                        cursor.pact_exhausted = true;
+                        reached_boundary = cursor.pact_exhausted;
+                        break;
+                    }
                 }
-                if turns.len() == limit {
+                if reached_boundary || hit_sliced_turn || turns.len() == limit {
                     break;
                 }
-                cursor.pact = item.before_cursor;
-                turns.push(item.turn_json);
-                // A full page can end exactly on the source boundary. Commit that
-                // transition now so the next read does not depend on PACT.
-                if turns.len()==limit && lower.is_some() && conn.query(
-                    "SELECT 1 FROM chat_active_turns WHERE session_id=? AND position>? AND position<? LIMIT 1",
-                    params![sid,lower,position]).await.map_err(unavailable)?.next().await.map_err(unavailable)?.is_none(){
-                    cursor.pact_exhausted=!item.has_older;
-                    reached_boundary=true;
-                    break;
-                }
-                if turns.len() == limit && !item.has_older {
-                    cursor.pact_exhausted = true;
-                    reached_boundary = cursor.pact_exhausted;
-                    break;
+                cursor.pact = page.next_cursor;
+                cursor.pact_exhausted = !page.has_more;
+                reached_boundary = cursor.pact_exhausted;
+                if !reached_boundary && cursor.pact.is_none() {
+                    return Err(boundary());
                 }
             }
-            if reached_boundary || turns.len() == limit {
-                break;
+            if fell_back_to_plain {
+                source = "sqlite".into();
+                segment = "plain".into();
+                turns.clear();
+                let mut plain_rows = conn
+                    .query(
+                        "SELECT position,owner,segment,turn_id,helper_id,started,finished,incomplete
+                         FROM chat_active_turns
+                         WHERE session_id=?1 AND owner='sqlite' AND position<?2
+                         ORDER BY position DESC LIMIT ?3",
+                        params![sid, ceiling, limit as i64 + 1],
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                let mut plain_batch = Vec::new();
+                while let Some(row) = plain_rows.next().await.map_err(unavailable)? {
+                    plain_batch.push(SavedTurn::read(&row)?);
+                }
+                if let Some(first_plain) = plain_batch.first() {
+                    segment = first_plain.segment.clone();
+                }
+                for row in &plain_batch {
+                    if turns.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    turns.push(read_plain(store, sid, row, true).await?);
+                    cursor.before = Some(row.position);
+                }
+                if before.is_some() && turns.is_empty() {
+                    return Err(boundary());
+                }
+                cursor.archive = false;
+                cursor.pact = None;
+            } else if reached_boundary {
+                more = lower.is_some();
+                cursor.before = lower.map(|pos| pos + 1);
+                cursor.archive = false;
+            } else {
+                if cursor.pact.is_none() {
+                    return Err(boundary());
+                }
+                more = true;
             }
-            cursor.pact = page.next_cursor;
-            cursor.pact_exhausted = !page.has_more;
-            reached_boundary = cursor.pact_exhausted;
-            if !reached_boundary && cursor.pact.is_none() {
-                return Err(boundary());
-            }
-        }
-        if reached_boundary {
-            more = lower.is_some();
-            cursor.before = lower.map(|pos| pos + 1);
-            cursor.archive = false;
         } else {
-            if cursor.pact.is_none() {
+            // Recorder plugin disabled or not installed: serve plain SQLite turns immediately.
+            let ceiling = cursor.before.unwrap_or(i64::MAX);
+            source = "sqlite".into();
+            segment = "plain".into();
+            let mut plain_rows = conn
+                .query(
+                    "SELECT position,owner,segment,turn_id,helper_id,started,finished,incomplete
+                     FROM chat_active_turns
+                     WHERE session_id=?1 AND owner='sqlite' AND position<?2
+                     ORDER BY position DESC LIMIT ?3",
+                    params![sid, ceiling, limit as i64 + 1],
+                )
+                .await
+                .map_err(unavailable)?;
+            let mut plain_batch = Vec::new();
+            while let Some(row) = plain_rows.next().await.map_err(unavailable)? {
+                plain_batch.push(SavedTurn::read(&row)?);
+            }
+            if let Some(first_plain) = plain_batch.first() {
+                segment = first_plain.segment.clone();
+            }
+            for row in &plain_batch {
+                if turns.len() == limit {
+                    more = true;
+                    break;
+                }
+                turns.push(read_plain(store, sid, row, true).await?);
+                cursor.before = Some(row.position);
+            }
+            if before.is_some() && turns.is_empty() {
                 return Err(boundary());
             }
-            more = true;
+            cursor.archive = false;
+            cursor.pact = None;
         }
     }
     let next = if more {
@@ -668,6 +782,8 @@ pub(super) async fn page(
         segment,
         turns,
         next,
+        history_source,
+        history_source_reason,
     }))
 }
 

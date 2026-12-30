@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::daemon::pact_history::{
-    fetch_pact_history_block, fetch_pact_turns_page, merge_k_way_page, resolve_pact_reader_config,
-    trim_seam_vecs_to_budget, trim_vec_back_quarter, MergeStreamEntry, PactPageCursor, SeamContext,
+    fetch_pact_history_block, fetch_pact_turns_page, is_recorder_unavailable_error,
+    merge_k_way_page, resolve_pact_reader_config, trim_seam_vecs_to_budget, trim_vec_back_quarter,
+    MergeStreamEntry, PactPageCursor, SeamContext,
 };
 use crate::daemon::AppState;
 
@@ -513,6 +514,7 @@ pub async fn handle_session_history(
             "livePosition":{"bootId":boot_id,"liveSeq":live_seq},
             "contiguousFinishedStep":compute_contiguous_finished_step(&finished,&unfinished),
             "recordingState":recording,"recordingSourceVersion":1,"recordingSource":page.source,
+            "historySource":page.history_source,"historySourceReason":page.history_source_reason,
             "recordingSegmentId":page.segment,"turns":page.turns,
             "openTurn":if req.before.is_none(){open_turn}else{None},
             "hasMore":page.next.is_some(),"nextBefore":page.next,"nextCursor":page.next,
@@ -539,12 +541,29 @@ pub async fn handle_session_history(
     let mut has_more = false;
     let mut next_before: Option<String> = None;
 
-    let pact_cfg = resolve_pact_reader_config(Path::new(state.nexus_home()))?;
+    let mut history_source: &'static str = "plain";
+    let mut history_source_reason: Option<String> = None;
+
+    let pact_cfg = match resolve_pact_reader_config(Path::new(state.nexus_home())) {
+        Ok(Some(cfg)) => Some(cfg),
+        Ok(None) => {
+            history_source_reason = Some("recorder_not_installed".to_string());
+            None
+        }
+        Err(err) => {
+            if let Some(reason) = is_recorder_unavailable_error(&err) {
+                history_source_reason = Some(reason.to_string());
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
 
     if let Some(cfg) = pact_cfg.as_ref() {
         let aid = agent_id.as_deref().ok_or_else(|| RpcError {
             code: nexus_contracts::codes::NOT_FOUND,
-            message: "PACT history unavailable: session has no agent identity".into(),
+            message: "history unavailable: session has no agent identity".into(),
             data: None,
         })?;
         let (
@@ -627,26 +646,42 @@ pub async fn handle_session_history(
             },
         };
 
-        // 1. Read PACT first (canonical durable recording). Propagate reader errors instead of
-        // swallowing them and serving stale legacy SQL turns out of order.
+        // 1. Query the running history recorder plugin first. If it is not running or gets killed
+        // mid-read, fall back immediately to plain SQLite history with an explicit neutral reason.
+        let mut recorder_unavailable_fallback = false;
         let pact_page_opt = if pact_exhausted_in {
             None
         } else {
-            Some(
-                fetch_pact_turns_page(
-                    cfg,
-                    aid,
-                    &session_id,
-                    limit_turns,
-                    pact_cursor_in.as_ref(),
-                    &pact_seam,
-                )
-                .await?,
+            match fetch_pact_turns_page(
+                cfg,
+                aid,
+                &session_id,
+                limit_turns,
+                pact_cursor_in.as_ref(),
+                &pact_seam,
             )
+            .await
+            {
+                Ok(page) => {
+                    history_source = "recorder";
+                    history_source_reason = None;
+                    Some(page)
+                }
+                Err(err) => {
+                    if let Some(reason) = is_recorder_unavailable_error(&err) {
+                        history_source = "plain";
+                        history_source_reason = Some(reason.to_string());
+                        recorder_unavailable_fallback = true;
+                        None
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
         };
 
         // 2. Read legacy SQL rows (read-only; empty on split stores unless pre-existing rows).
-        let (sql_items, sql_has_more) = if sql_exhausted_in {
+        let (sql_items, sql_has_more) = if sql_exhausted_in && !recorder_unavailable_fallback {
             (Vec::new(), false)
         } else {
             let sql_before_ref = sql_cursor_in
@@ -867,7 +902,9 @@ pub async fn handle_session_history(
         },
         "contiguousFinishedStep": contiguous_finished_step,
         "recordingState": recording_state,
-        "recordingSource": if pact_cfg.is_some() { "pact" } else { "sqlite" },
+        "recordingSource": if history_source == "recorder" { "pact" } else { "sqlite" },
+        "historySource": history_source,
+        "historySourceReason": history_source_reason,
         "turns": turn_values,
         "openTurn": open_turn_out,
         "hasMore": has_more,

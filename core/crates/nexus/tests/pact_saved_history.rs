@@ -3,9 +3,14 @@
 //! active-branch rewind pruning, legacy unnumbered chats, and O(1) full-block fetch).
 
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use nexus::daemon::routing::route_request;
 use nexus::daemon::AppState;
 use nexus_common::Config;
@@ -55,22 +60,8 @@ async fn call_rpc(state: &AppState, method: &str, params: Value) -> Value {
     resp.result.expect("rpc result")
 }
 
-/// Stand-in `hook-service` executable implementing the exact `nexus-pact-recorder hook-service`
-/// JSONL protocol (strictly read-only, base64url canonical cursors, `before` and `after` paging)
-/// backed by `<hooks_root>/<agentId>__<sessionId>.json` and appending query telemetry to
-/// `<hooks_root>/queries.jsonl`.
-const FAKE_HOOK_SERVICE_PY: &str = r#"#!/usr/bin/env python3
-import base64, json, os, sys
-
-def b64url_encode(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-def b64url_decode(text: str) -> bytes:
-    pad = "=" * ((4 - len(text) % 4) % 4)
-    return base64.urlsafe_b64decode(text + pad)
-
-def encode_cursor(row, source, identity, snapshot):
-    payload = {
+fn encode_fake_cursor(row: &Value, source: &str, identity: &str, snapshot: u64) -> String {
+    let payload = json!({
         "cursor": {
             "ordinal": row["ordinal"],
             "record_id": row["record"]["record_id"],
@@ -80,181 +71,172 @@ def encode_cursor(row, source, identity, snapshot):
         "snapshot": snapshot,
         "source": source,
         "version": 1,
+    });
+    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+}
+
+fn handle_fake_read_request(hooks_root: &Path, req: &Value) -> Value {
+    let req_id = req["request_id"].as_str().unwrap_or("req");
+    let binding = &req["binding"];
+    let query = &req["query"];
+    let agent_id = binding["agentId"].as_str().unwrap_or("");
+    let session_id = binding["sessionId"].as_str().unwrap_or("");
+    let direction = query["direction"].as_str().unwrap_or("before");
+    let limit = query["limit"].as_u64().unwrap_or(60) as usize;
+    let cursor_str = query["cursor"].as_str();
+
+    let log_path = hooks_root.join("queries.jsonl");
+    if let Ok(mut lf) = fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(
+            lf,
+            "{}",
+            json!({
+                "agentId": agent_id,
+                "sessionId": session_id,
+                "direction": direction,
+                "limit": limit,
+                "hasCursor": cursor_str.is_some(),
+            })
+        );
     }
-    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-    return b64url_encode(raw)
 
-def main():
-    args = sys.argv[1:]
-    if not args or args[0] != "hook-service":
-        sys.exit(2)
-    root = None
-    read_only = False
-    i = 1
-    while i < len(args):
-        if args[i] == "--root" and i + 1 < len(args):
-            root = args[i + 1]
-            i += 2
-        elif args[i] == "--read-only":
-            read_only = True
-            i += 1
-        else:
-            i += 1
-    if not root or not read_only:
-        sys.exit(2)
-
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(1)
-    req = json.loads(line)
-    binding = req["binding"]
-    query = req["query"]
-    agent_id = binding["agentId"]
-    session_id = binding["sessionId"]
-    direction = query["direction"]
-    limit = int(query["limit"])
-    cursor_str = query.get("cursor")
-
-    log_path = os.path.join(root, "queries.jsonl")
-    with open(log_path, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps({
-            "agentId": agent_id,
-            "sessionId": session_id,
-            "direction": direction,
-            "limit": limit,
-            "hasCursor": cursor_str is not None,
-        }) + "\n")
-
-    fixture_path = os.path.join(root, f"{agent_id}__{session_id}.json")
-    if not os.path.exists(fixture_path):
-        resp = {
+    let empty_resp = || {
+        json!({
             "version": 1,
-            "request_id": req["request_id"],
-            "ok": True,
+            "request_id": req_id,
+            "ok": true,
             "result": {
                 "version": 1,
                 "binding": binding,
-                "recordingId": f"rec_{agent_id}_{session_id}",
-                "nativeVersion": None,
+                "recordingId": format!("rec_{agent_id}_{session_id}"),
+                "nativeVersion": Value::Null,
                 "records": [],
-                "before": None,
-                "after": None,
-                "has_before": False,
-                "has_after": False,
-            },
+                "before": Value::Null,
+                "after": Value::Null,
+                "has_before": false,
+                "has_after": false,
+            }
+        })
+    };
+
+    let fixture_path = hooks_root.join(format!("{agent_id}__{session_id}.json"));
+    let Ok(raw) = fs::read(&fixture_path) else {
+        return empty_resp();
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(&raw) else {
+        return empty_resp();
+    };
+    if let Some(obj) = data.as_object() {
+        if obj.get("failRead").and_then(Value::as_bool) == Some(true) {
+            return json!({
+                "version": 1,
+                "request_id": req_id,
+                "ok": false,
+                "error": {
+                    "code": "io_error",
+                    "message": obj
+                        .get("failMessage")
+                        .and_then(Value::as_str)
+                        .unwrap_or("simulated read error"),
+                }
+            });
         }
-        print(json.dumps(resp), flush=True)
-        return
-
-    with open(fixture_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if isinstance(data, dict) and data.get("failRead"):
-        print(json.dumps({
-            "version": 1,
-            "request_id": req["request_id"],
-            "ok": False,
-            "error": {"code": "io_error", "message": str(data.get("failMessage") or "simulated pact read error")},
-        }), flush=True)
-        return
-    if isinstance(data, dict) and "maxLimit" in data and limit > int(data["maxLimit"]):
-        print(json.dumps({
-            "version": 1,
-            "request_id": req["request_id"],
-            "ok": False,
-            "error": {"code": "frame_too_large", "message": "chunk exceeds frame limit"},
-        }), flush=True)
-        return
-    if isinstance(data, dict) and "byGateway" in data:
-        gw = binding.get("gateway") or ""
-        rows = data["byGateway"].get(gw, [])
-        if not rows:
-            resp = {
-                "version": 1,
-                "request_id": req["request_id"],
-                "ok": True,
-                "result": {
+        if let Some(max_limit) = obj.get("maxLimit").and_then(Value::as_u64) {
+            if (limit as u64) > max_limit {
+                return json!({
                     "version": 1,
-                    "binding": binding,
-                    "recordingId": f"rec_{agent_id}_{session_id}",
-                    "nativeVersion": None,
-                    "records": [],
-                    "before": None,
-                    "after": None,
-                    "has_before": False,
-                    "has_after": False,
-                },
+                    "request_id": req_id,
+                    "ok": false,
+                    "error": {
+                        "code": "frame_too_large",
+                        "message": "chunk exceeds frame limit",
+                    }
+                });
             }
-            print(json.dumps(resp), flush=True)
-            return
-    elif isinstance(data, dict) and "requiredGateway" in data:
-        if binding.get("gateway") != data["requiredGateway"]:
-            resp = {
-                "version": 1,
-                "request_id": req["request_id"],
-                "ok": True,
-                "result": {
-                    "version": 1,
-                    "binding": binding,
-                    "recordingId": f"rec_{agent_id}_{session_id}",
-                    "nativeVersion": None,
-                    "records": [],
-                    "before": None,
-                    "after": None,
-                    "has_before": False,
-                    "has_after": False,
-                },
-            }
-            print(json.dumps(resp), flush=True)
-            return
-        rows = data["rows"]
-    elif isinstance(data, dict) and "rows" in data:
-        rows = data["rows"]
-    else:
-        rows = data
+        }
+    }
 
-    source = f"src_{agent_id}"
-    identity = f"fid_{session_id}"
-    snapshot = max((r["revision"] for r in rows), default=0)
+    let rows: Vec<Value> = if let Some(by_gw) = data.get("byGateway").and_then(Value::as_object) {
+        let gw = binding["gateway"].as_str().unwrap_or("");
+        match by_gw.get(gw).and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => arr.clone(),
+            _ => return empty_resp(),
+        }
+    } else if let Some(req_gw) = data.get("requiredGateway").and_then(Value::as_str) {
+        if binding["gateway"].as_str() != Some(req_gw) {
+            return empty_resp();
+        }
+        data.get("rows")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else if let Some(arr) = data.get("rows").and_then(Value::as_array) {
+        arr.clone()
+    } else if let Some(arr) = data.as_array() {
+        arr.clone()
+    } else {
+        Vec::new()
+    };
 
-    def row_key(r):
-        return (int(r["revision"]), int(r["ordinal"]))
+    let source = format!("src_{agent_id}");
+    let identity = format!("fid_{session_id}");
+    let snapshot = rows
+        .iter()
+        .filter_map(|r| r["revision"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let row_key = |r: &Value| -> (u64, u64) {
+        (
+            r["revision"].as_u64().unwrap_or(0),
+            r["ordinal"].as_u64().unwrap_or(0),
+        )
+    };
 
-    if cursor_str is None:
-        if direction == "before":
-            start = max(0, len(rows) - limit)
-            selected = rows[start:]
-            has_before = start > 0
-            has_after = False
-        else:
-            selected = rows[:limit]
-            has_before = False
-            has_after = len(rows) > len(selected)
-    else:
-        dec = json.loads(b64url_decode(cursor_str).decode("utf-8"))
-        c = dec["cursor"]
-        ckey = (int(c["revision"]), int(c["ordinal"]))
-        if direction == "before":
-            older = [r for r in rows if row_key(r) < ckey]
-            start = max(0, len(older) - limit)
-            selected = older[start:]
-            has_before = start > 0
-            has_after = any(row_key(r) >= ckey for r in rows)
-        else:
-            newer = [r for r in rows if row_key(r) > ckey]
-            selected = newer[:limit]
-            has_before = any(row_key(r) <= ckey for r in rows)
-            has_after = len(newer) > len(selected)
+    let (selected, has_before, has_after): (Vec<Value>, bool, bool) = if let Some(cs) = cursor_str {
+        let dec_bytes = URL_SAFE_NO_PAD.decode(cs.as_bytes()).unwrap_or_default();
+        let dec: Value = serde_json::from_slice(&dec_bytes).unwrap_or(Value::Null);
+        let c = &dec["cursor"];
+        let ckey = (
+            c["revision"].as_u64().unwrap_or(0),
+            c["ordinal"].as_u64().unwrap_or(0),
+        );
+        if direction == "before" {
+            let older: Vec<Value> = rows.iter().filter(|r| row_key(r) < ckey).cloned().collect();
+            let start = older.len().saturating_sub(limit);
+            let sel = older[start..].to_vec();
+            let hb = start > 0;
+            let ha = rows.iter().any(|r| row_key(r) >= ckey);
+            (sel, hb, ha)
+        } else {
+            let newer: Vec<Value> = rows.iter().filter(|r| row_key(r) > ckey).cloned().collect();
+            let sel: Vec<Value> = newer.iter().take(limit).cloned().collect();
+            let hb = rows.iter().any(|r| row_key(r) <= ckey);
+            let ha = newer.len() > sel.len();
+            (sel, hb, ha)
+        }
+    } else if direction == "before" {
+        let start = rows.len().saturating_sub(limit);
+        (rows[start..].to_vec(), start > 0, false)
+    } else {
+        let sel: Vec<Value> = rows.iter().take(limit).cloned().collect();
+        let ha = rows.len() > sel.len();
+        (sel, false, ha)
+    };
 
-    before_cur = encode_cursor(selected[0], source, identity, snapshot) if selected else None
-    after_cur = encode_cursor(selected[-1], source, identity, snapshot) if selected else None
-    resp = {
+    let before_cur = selected
+        .first()
+        .map(|r| encode_fake_cursor(r, &source, &identity, snapshot));
+    let after_cur = selected
+        .last()
+        .map(|r| encode_fake_cursor(r, &source, &identity, snapshot));
+    json!({
         "version": 1,
-        "request_id": req["request_id"],
-        "ok": True,
+        "request_id": req_id,
+        "ok": true,
         "result": {
             "version": 1,
             "binding": binding,
-            "recordingId": f"rec_{agent_id}_{session_id}",
+            "recordingId": format!("rec_{agent_id}_{session_id}"),
             "nativeVersion": {
                 "fileIdentity": identity,
                 "branchId": "main",
@@ -265,18 +247,172 @@ def main():
             "after": after_cur,
             "has_before": has_before,
             "has_after": has_after,
-        },
-    }
-    print(json.dumps(resp), flush=True)
+        }
+    })
+}
 
-if __name__ == "__main__":
-    main()
-"#;
+struct FakeReadServerGuard {
+    shutdown: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    sock_path: PathBuf,
+    endpoint_path: PathBuf,
+}
+
+impl Drop for FakeReadServerGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_file(&self.sock_path);
+        let _ = fs::remove_file(&self.endpoint_path);
+    }
+}
+
+#[cfg(unix)]
+fn start_fake_read_server(
+    hooks_root: &Path,
+    kill_mid_read: Arc<AtomicBool>,
+    read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    disconnect_observed: Option<Arc<AtomicBool>>,
+) -> FakeReadServerGuard {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let sock_path = hooks_root.join("recorder-read.sock");
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).expect("bind fake recorder read sock");
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let token = format!("tok-{}", uuid::Uuid::new_v4().simple());
+    let endpoint_path = hooks_root.join(nexus::daemon::pact_history::RECORDER_READ_ENDPOINT_FILENAME);
+    fs::write(
+        &endpoint_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "transport": "unix",
+            "address": sock_path.to_string_lossy(),
+            "token": token,
+            "generation": "gen-fake",
+            "pid": std::process::id(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&endpoint_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shut_bg = Arc::clone(&shutdown);
+    let root_bg = hooks_root.to_path_buf();
+    let tok_bg = token;
+    let handle = std::thread::spawn(move || {
+        while !shut_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let root_w = root_bg.clone();
+                    let tok_w = tok_bg.clone();
+                    let shut_w = Arc::clone(&shut_bg);
+                    let kill_w = Arc::clone(&kill_mid_read);
+                    let delay_w = Arc::clone(&read_delay_ms);
+                    let disc_w = disconnect_observed.clone();
+                    std::thread::spawn(move || {
+                        let mut writer = stream.try_clone().unwrap();
+                        let mut reader = BufReader::new(stream);
+                        let mut line = String::new();
+                        loop {
+                            if shut_w.load(Ordering::Acquire) {
+                                break;
+                            }
+                            line.clear();
+                            let Ok(n) = reader.read_line(&mut line) else {
+                                break;
+                            };
+                            if n == 0 {
+                                break;
+                            }
+                            if kill_w.load(Ordering::Acquire) {
+                                // Simulate recorder killed during an in-flight read: drop socket!
+                                break;
+                            }
+                            let delay = delay_w.load(Ordering::Acquire);
+                            if delay > 0 {
+                                // Sleep in short slices while checking if peer closed the socket.
+                                let started = std::time::Instant::now();
+                                let _ = reader.get_ref().set_nonblocking(true);
+                                let mut probe = [0u8; 1];
+                                while started.elapsed() < Duration::from_millis(delay)
+                                    && !shut_w.load(Ordering::Acquire)
+                                {
+                                    use std::io::Read as _;
+                                    match reader.get_mut().read(&mut probe) {
+                                        Ok(0) => {
+                                            if let Some(ref flag) = disc_w {
+                                                flag.store(true, Ordering::Release);
+                                            }
+                                            return;
+                                        }
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                            std::thread::sleep(Duration::from_millis(10));
+                                        }
+                                        Err(_) => {
+                                            if let Some(ref flag) = disc_w {
+                                                flag.store(true, Ordering::Release);
+                                            }
+                                            return;
+                                        }
+                                        Ok(_) => {}
+                                    }
+                                }
+                                let _ = reader.get_ref().set_nonblocking(false);
+                            }
+                            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                                break;
+                            };
+                            let resp = if req["token"].as_str() != Some(tok_w.as_str()) {
+                                json!({
+                                    "version": 1,
+                                    "request_id": req["request_id"],
+                                    "ok": false,
+                                    "error": { "code": "unauthorized" }
+                                })
+                            } else {
+                                handle_fake_read_request(&root_w, &req)
+                            };
+                            let mut out = serde_json::to_vec(&resp).unwrap();
+                            out.push(b'\n');
+                            if writer.write_all(&out).is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    FakeReadServerGuard {
+        shutdown,
+        handle: Some(handle),
+        sock_path,
+        endpoint_path,
+    }
+}
 
 struct PactTestFixture {
     _temp: tempfile::TempDir,
     nexus_home: PathBuf,
     hooks_root: PathBuf,
+    bin_sha: String,
+    plugin_dir: PathBuf,
+    kill_mid_read: Arc<AtomicBool>,
+    read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    read_server: Option<FakeReadServerGuard>,
 }
 
 impl PactTestFixture {
@@ -288,24 +424,55 @@ impl PactTestFixture {
         let bin_dir = plugin_dir.join("bin");
         fs::create_dir_all(&hooks_root).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hooks_root, fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         let bin_path = bin_dir.join("recorder");
-        fs::write(&bin_path, FAKE_HOOK_SERVICE_PY).unwrap();
+        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let bin_sha = hex_sha256(&bin_path);
+        let kill_mid_read = Arc::new(AtomicBool::new(false));
+        let read_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(unix)]
+        let read_server = Some(start_fake_read_server(
+            &hooks_root,
+            Arc::clone(&kill_mid_read),
+            Arc::clone(&read_delay_ms),
+            None,
+        ));
+        #[cfg(not(unix))]
+        let read_server = None;
 
+        let fx = Self {
+            _temp: temp,
+            nexus_home,
+            hooks_root,
+            bin_sha,
+            plugin_dir,
+            kill_mid_read,
+            read_delay_ms,
+            read_server,
+        };
+        fx.set_plugin_enabled(true);
+        fx
+    }
+
+    fn set_plugin_enabled(&self, enabled: bool) {
         let registry_json = json!({
             "schemaVersion": 1,
             "plugins": {
                 "example-recorder": {
                     "id": "example-recorder",
-                    "state": "enabled",
-                    "stateDir": nexus_home.join("plugin-state").join("example-recorder").to_string_lossy(),
-                    "installDir": plugin_dir.to_string_lossy(),
+                    "state": if enabled { "enabled" } else { "disabled" },
+                    "stateDir": self.nexus_home.join("plugin-state").join("example-recorder").to_string_lossy(),
+                    "installDir": self.plugin_dir.to_string_lossy(),
                     "installedAt": 1000,
                     "updatedAt": 1000,
                     "manifest": {
@@ -316,25 +483,33 @@ impl PactTestFixture {
                         "binary": "bin/recorder",
                         "capabilities": ["recording.pact"],
                         "files": {
-                            "bin/recorder": bin_sha
+                            "bin/recorder": self.bin_sha
                         }
                     }
                 }
             }
         });
-        let reg_path = nexus_home.join("plugins").join("registry.json");
+        let reg_path = self.nexus_home.join("plugins").join("registry.json");
         fs::write(&reg_path, serde_json::to_vec_pretty(&registry_json).unwrap()).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&reg_path, fs::Permissions::from_mode(0o600)).unwrap();
         }
+    }
 
-        Self {
-            _temp: temp,
-            nexus_home,
-            hooks_root,
-        }
+    fn stop_read_server(&mut self) {
+        self.read_server.take();
+    }
+
+    #[cfg(unix)]
+    fn restart_read_server(&mut self, disconnect_observed: Option<Arc<AtomicBool>>) {
+        self.read_server = Some(start_fake_read_server(
+            &self.hooks_root,
+            Arc::clone(&self.kill_mid_read),
+            Arc::clone(&self.read_delay_ms),
+            disconnect_observed,
+        ));
     }
 
     fn write_pact_rows(&self, agent_id: &str, session_id: &str, rows: &[Value]) {
@@ -2071,12 +2246,13 @@ async fn non_contiguous_duplicate_in_sql_never_drops_unemitted_intervening_turn(
 }
 
 #[tokio::test]
-async fn giant_single_turn_over_32x60_records_returns_intact_without_splitting_mid_answer() {
+async fn giant_single_turn_over_32x60_records_returns_newest_slice_immediately_and_pages_back_to_start()
+{
     let fx = PactTestFixture::create();
     let store = migrated().await;
     insert_session(&store, "sess_giant", "ag_giant", "giantchat").await;
 
-    let mut rows = Vec::with_capacity(1925);
+    let mut rows = Vec::with_capacity(1927);
     rows.push(mk_row(
         1,
         0,
@@ -2097,30 +2273,73 @@ async fn giant_single_turn_over_32x60_records_returns_intact_without_splitting_m
     fx.write_pact_rows("ag_giant", "sess_giant", &rows);
 
     let state = fx.state_with(store);
-    let page = call_rpc(
+    let t0 = std::time::Instant::now();
+    let page1 = call_rpc(
         &state,
         "session.history",
         json!({ "sessionId": "sess_giant", "limitTurns": 5 }),
     )
     .await;
-    let turns = page["turns"].as_array().unwrap();
-    assert_eq!(
-        turns.len(),
-        1,
-        "1925-chunk single turn must stay one whole turn, never split mid-answer"
-    );
-    assert_eq!(page["hasMore"], false);
-    assert_eq!(
-        turns[0]["messages"][0]["blocks"][0]["text"],
-        "giant prompt"
-    );
-    let assistant_text = turns[0]["messages"][1]["blocks"][0]["text"]
-        .as_str()
-        .expect("assistant text");
     assert!(
-        assistant_text.starts_with("c1 "),
-        "giant turn must keep beginning of answer"
+        t0.elapsed() < Duration::from_millis(250),
+        "first page of giant turn must return immediately without scanning all chunks"
     );
+    assert_eq!(page1["historySource"], "recorder");
+    assert_eq!(page1["hasMore"], true);
+    let turns1 = page1["turns"].as_array().unwrap();
+    assert_eq!(turns1.len(), 1);
+    let shared_turn_id = turns1[0]["turnId"].as_str().unwrap().to_string();
+    assert_eq!(turns1[0]["continuesBefore"], true);
+    assert_eq!(turns1[0]["status"], "finalized");
+    assert!(turns1[0]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["role"] != "user"));
+
+    // Walk backwards through `nextBefore` slices until reaching the original prompt (`c1 `).
+    let mut cursor = page1["nextBefore"].clone();
+    let mut seen_msg_ids = std::collections::HashSet::new();
+    seen_msg_ids.insert(turns1[0]["messages"][0]["id"].as_str().unwrap().to_string());
+    let mut reached_start = false;
+    for _ in 0..40 {
+        let p = call_rpc(
+            &state,
+            "session.history",
+            json!({ "sessionId": "sess_giant", "limitTurns": 5, "before": cursor }),
+        )
+        .await;
+        let ts = p["turns"].as_array().unwrap();
+        assert_eq!(ts.len(), 1);
+        assert_eq!(
+            ts[0]["turnId"], shared_turn_id,
+            "every slice of a giant turn must share the same turnId"
+        );
+        assert_eq!(ts[0]["continuesAfter"], true);
+        for m in ts[0]["messages"].as_array().unwrap() {
+            assert!(
+                seen_msg_ids.insert(m["id"].as_str().unwrap().to_string()),
+                "slice message IDs must stay distinct"
+            );
+        }
+        if p["hasMore"] == false {
+            assert!(ts[0].get("continuesBefore").is_none());
+            assert_eq!(ts[0]["messages"][0]["role"], "user");
+            assert_eq!(ts[0]["messages"][0]["blocks"][0]["text"], "giant prompt");
+            let assistant_text = ts[0]["messages"][1]["blocks"][0]["text"]
+                .as_str()
+                .expect("assistant text");
+            assert!(
+                assistant_text.starts_with("c1 "),
+                "oldest slice must contain the beginning of the answer"
+            );
+            reached_start = true;
+            break;
+        }
+        assert_eq!(ts[0]["continuesBefore"], true);
+        cursor = p["nextBefore"].clone();
+    }
+    assert!(reached_start, "paging backwards must reach the turn start");
 }
 
 #[tokio::test]
@@ -3808,4 +4027,285 @@ async fn legacy_sql_helper_matches_only_its_own_pact_prompt_without_step_keys() 
         assert!(before.is_null());
         assert_eq!(prompts, ["sibling", "child", "foreground"], "limit={limit}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_history_handles_recorder_on_off_toggle_while_open_and_killed_mid_read() {
+    let mut fx = PactTestFixture::create();
+    let db_path = fx.nexus_home.join("nexus.db");
+    let tx_path = fx.nexus_home.join("transport.db");
+    let daemon_store = nexus_store::DaemonStore::open_with_transport(
+        &db_path.to_string_lossy(),
+        &tx_path.to_string_lossy(),
+    )
+    .await
+    .unwrap();
+    let store = Arc::new(daemon_store.compatibility_store());
+    let sid = SessionId("sess_toggle_live".into());
+    insert_session(&store, &sid.0, "ag_toggle", "togglechat").await;
+
+    // 1. Recorder ON: record turn 1 via recorder & verify `historySource == "recorder"`.
+    let rec_rows_1 = vec![
+        mk_row(
+            1,
+            0,
+            "r_t1_1",
+            "user_input",
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 1, "text": "recorded while on" }),
+        ),
+        mk_row(
+            1,
+            1,
+            "r_t1_2",
+            "text",
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 2, "text": "recorder reply one" }),
+        ),
+        mk_row(
+            1,
+            2,
+            "r_t1_3",
+            "turn_end",
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ),
+    ];
+    fx.write_pact_rows("ag_toggle", &sid.0, &rec_rows_1);
+    for (seq, kind, data) in [
+        (
+            1,
+            nexus_contracts::AgentUpdateKind::UserInput,
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 1, "text": "recorded while on" }),
+        ),
+        (
+            2,
+            nexus_contracts::AgentUpdateKind::Text,
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 2, "text": "recorder reply one" }),
+        ),
+        (
+            3,
+            nexus_contracts::AgentUpdateKind::TurnEnd,
+            json!({ "turnId": "turn-rec-1", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ),
+    ] {
+        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 1000 + seq, true, false)
+            .await
+            .unwrap();
+    }
+
+    let state = fx.state_with(store.clone());
+    let p_on = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": sid.0, "limitTurns": 10 }),
+    )
+    .await;
+    assert_eq!(p_on["historySource"], "recorder");
+    assert!(p_on["historySourceReason"].is_null());
+    assert_eq!(p_on["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(p_on["turns"][0]["turnId"], "turn-rec-1");
+
+    // 2. Switch recorder plugin OFF while chat is open (no restart!):
+    //    `session.history` must NOT error or wait 15s; it answers immediately from plain history
+    //    with `historySource == "plain"` and `historySourceReason == "recorder_disabled"`.
+    fx.set_plugin_enabled(false);
+    fx.stop_read_server();
+    let t_off = std::time::Instant::now();
+    let p_off_before_plain = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": sid.0, "limitTurns": 10 }),
+    )
+    .await;
+    assert!(t_off.elapsed() < Duration::from_millis(250));
+    assert_eq!(p_off_before_plain["historySource"], "plain");
+    assert_eq!(p_off_before_plain["historySourceReason"], "recorder_disabled");
+
+    // Record turn 2 in plain history while recorder is OFF -> served cleanly in the same shape.
+    for (seq, kind, data) in [
+        (
+            1,
+            nexus_contracts::AgentUpdateKind::UserInput,
+            json!({ "turnId": "turn-plain-2", "pieceSeq": 1, "text": "recorded while off" }),
+        ),
+        (
+            2,
+            nexus_contracts::AgentUpdateKind::Text,
+            json!({ "turnId": "turn-plain-2", "pieceSeq": 2, "text": "plain reply two" }),
+        ),
+        (
+            3,
+            nexus_contracts::AgentUpdateKind::TurnEnd,
+            json!({ "turnId": "turn-plain-2", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ),
+    ] {
+        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 2000 + seq, false, false)
+            .await
+            .unwrap();
+    }
+    let p_off_plain = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": sid.0, "limitTurns": 10 }),
+    )
+    .await;
+    assert_eq!(p_off_plain["historySource"], "plain");
+    assert_eq!(p_off_plain["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(p_off_plain["turns"][0]["turnId"], "turn-plain-2");
+
+    // 3. Switch recorder plugin BACK ON while chat is open (no restart!):
+    //    record turn 3 via recorder -> newest page serves turn 3 from recorder, and older page
+    //    still loads plain turn 2 cleanly!
+    fx.set_plugin_enabled(true);
+    fx.restart_read_server(None);
+    let mut rec_rows_3 = rec_rows_1;
+    rec_rows_3.extend([
+        mk_row(
+            2,
+            0,
+            "r_t3_1",
+            "user_input",
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 1, "text": "recorded back on" }),
+        ),
+        mk_row(
+            2,
+            1,
+            "r_t3_2",
+            "text",
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 2, "text": "recorder reply three" }),
+        ),
+        mk_row(
+            2,
+            2,
+            "r_t3_3",
+            "turn_end",
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ),
+    ]);
+    fx.write_pact_rows("ag_toggle", &sid.0, &rec_rows_3);
+    for (seq, kind, data) in [
+        (
+            1,
+            nexus_contracts::AgentUpdateKind::UserInput,
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 1, "text": "recorded back on" }),
+        ),
+        (
+            2,
+            nexus_contracts::AgentUpdateKind::Text,
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 2, "text": "recorder reply three" }),
+        ),
+        (
+            3,
+            nexus_contracts::AgentUpdateKind::TurnEnd,
+            json!({ "turnId": "turn-rec-3", "pieceSeq": 3, "pieceCount": 3, "ok": true }),
+        ),
+    ] {
+        nexus::daemon::chat_history::record(&store, &sid, kind, &data, 3000 + seq, true, false)
+            .await
+            .unwrap();
+    }
+    let p_back_on = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": sid.0, "limitTurns": 10 }),
+    )
+    .await;
+    assert_eq!(p_back_on["historySource"], "recorder");
+    assert!(p_back_on["historySourceReason"].is_null());
+    assert_eq!(p_back_on["turns"][0]["turnId"], "turn-rec-3");
+
+    // 4. Recorder KILLED during an in-flight read: socket drops before replying ->
+    //    `session.history` returns immediately (< 500ms, no 15s wait) from plain history!
+    fx.kill_mid_read.store(true, Ordering::Release);
+    let t_kill = std::time::Instant::now();
+    let p_killed = call_rpc(
+        &state,
+        "session.history",
+        json!({ "sessionId": sid.0, "limitTurns": 10 }),
+    )
+    .await;
+    assert!(
+        t_kill.elapsed() < Duration::from_millis(500),
+        "killed recorder mid-read must fail fast without waiting 15s, took {:?}",
+        t_kill.elapsed()
+    );
+    assert_eq!(p_killed["historySource"], "plain");
+    assert_eq!(p_killed["historySourceReason"], "recorder_unavailable");
+    assert_eq!(
+        p_killed["turns"][0]["turnId"], "turn-plain-2",
+        "plain fallback after recorder kill must still return plain history turns"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_session_history_ipc_request_stops_reading_immediately() {
+    use nexus::daemon::daemon_ipc;
+    use nexus_contracts::{
+        DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    };
+
+    let mut fx = PactTestFixture::create();
+    let disconnect_observed = Arc::new(AtomicBool::new(false));
+    fx.read_delay_ms.store(5_000, Ordering::Release);
+    fx.restart_read_server(Some(Arc::clone(&disconnect_observed)));
+
+    let store = migrated().await;
+    insert_session(&store, "sess_cancel", "ag_cancel", "cancelchat").await;
+    let state = Arc::new(fx.state_with(store));
+
+    let ipc_sock = fx.nexus_home.join("daemon-ipc.sock");
+    let token = "cancel-test-token".to_string();
+    let ipc_server = daemon_ipc::serve_unix(state.clone(), &ipc_sock, token.clone())
+        .await
+        .expect("start daemon ipc");
+
+    let mut stream = tokio::net::UnixStream::connect(&ipc_sock).await.unwrap();
+    let req = DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token,
+        request_id: "req-cancel-hist".into(),
+        caller: Some(DaemonIpcCaller {
+            name: Some("operator".into()),
+            project: "default".into(),
+            session_id: Some("local-operator".into()),
+            agent_id: None,
+            runtime_id: Some("local-operator".into()),
+            client_key: None,
+            kind: Kind::Human,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Admin,
+            device_authority: None,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "session.history".into(),
+            params: json!({ "sessionId": "sess_cancel", "limitTurns": 5 }),
+        },
+    };
+    daemon_ipc::write_request_frame(&mut stream, &req)
+        .await
+        .unwrap();
+
+    // Let Nexus open the slow read on the recorder, then cancel by closing the IPC socket.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(stream);
+
+    // Nexus must drop the in-flight `session.history` future and close the recorder read socket
+    // well before the 5s recorder delay finishes!
+    let t0 = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !disconnect_observed.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("cancelling IPC client must abort in-flight session.history read immediately");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "cancellation propagation took too long: {:?}",
+        t0.elapsed()
+    );
+
+    ipc_server.abort();
 }

@@ -16,9 +16,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -26,19 +25,22 @@ use nexus_contracts::{codes, RpcError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 use crate::cli::plugin_registry::{load_registry, plugins_root, sha256_file, PluginState};
 use crate::daemon::session_views::normalize_history_block;
 
+pub const RECORDER_READ_ENDPOINT_FILENAME: &str = "recorder-read-endpoint.json";
+const MAX_READ_ENDPOINT_FILE_BYTES: u64 = 16 * 1024;
 const MAX_CONCURRENT_PACT_READERS: usize = 4;
 const MAX_CONCURRENT_TURN_SAVED_READERS: usize = 1;
 const TURN_SAVED_MAX_PAGES: usize = 24;
 const PACT_READER_TIMEOUT: Duration = Duration::from_secs(15);
+const RECORDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const POOLED_READ_CONN_IDLE_TTL: Duration = Duration::from_secs(25);
 const PACT_CHUNK_LIMIT: usize = 60;
-const PACT_MAX_CHUNKS_PER_PAGE: usize = 32;
-const PACT_MAX_SCAN_CHUNKS: usize = 256;
+const PACT_MAX_CHUNKS_PER_PAGE: usize = 4;
+const PACT_MAX_SCAN_CHUNKS: usize = 64;
 const MAX_CARRIED_SUPERSEDED: usize = 256;
 const MAX_CARRIED_SEAM_ITEMS: usize = 512;
 const MAX_BLOCK_FETCH_SPAN: usize = 32;
@@ -48,6 +50,51 @@ static PACT_READER_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 static PACT_TURN_SAVED_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 static VERIFIED_BINARY_SHA_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, String)>>> =
     OnceLock::new();
+
+#[cfg(unix)]
+type RecorderReadStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type RecorderReadStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+struct PooledReadConn {
+    address: String,
+    token: String,
+    stream: RecorderReadStream,
+    last_used: Instant,
+}
+
+static RECORDER_READ_POOL: OnceLock<tokio::sync::Mutex<Vec<PooledReadConn>>> = OnceLock::new();
+
+fn read_conn_pool() -> &'static tokio::sync::Mutex<Vec<PooledReadConn>> {
+    RECORDER_READ_POOL.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecorderReadEndpoint {
+    version: u32,
+    transport: String,
+    address: String,
+    token: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    generation: String,
+}
+
+pub(crate) fn recorder_unavailable_error(reason: &str, message: impl Into<String>) -> RpcError {
+    RpcError {
+        code: codes::INTERNAL_ERROR,
+        message: message.into(),
+        data: Some(json!({ "recorderUnavailable": reason })),
+    }
+}
+
+pub(crate) fn is_recorder_unavailable_error(err: &RpcError) -> Option<&str> {
+    err.data
+        .as_ref()
+        .and_then(|d| d.get("recorderUnavailable"))
+        .and_then(Value::as_str)
+}
 
 fn reader_semaphore() -> &'static Semaphore {
     PACT_READER_SEMAPHORE.get_or_init(|| Semaphore::new(MAX_CONCURRENT_PACT_READERS))
@@ -117,6 +164,10 @@ pub(crate) struct PactPageCursor {
     pub sup_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sup_parents: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub continued_turn_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_legacy_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multi_origins: Vec<OriginCursorEntry>,
 }
@@ -283,6 +334,7 @@ pub(crate) struct PactTurnItem {
     pub step_num_keys: Vec<(String, u64)>,
     pub before_cursor: Option<PactPageCursor>,
     pub has_older: bool,
+    pub continues_before: bool,
 }
 
 pub(crate) struct PactHistoryPageResult {
@@ -331,6 +383,8 @@ pub(crate) fn initial_pact_cursor_from_seam(seam: &SeamContext) -> PactPageCurso
             .collect(),
         sup_ids: Vec::new(),
         sup_parents: Vec::new(),
+        continued_turn_ids: Vec::new(),
+        continued_legacy_turn_id: None,
         multi_origins: Vec::new(),
     }
 }
@@ -515,8 +569,12 @@ pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<Pac
     let configured = configured_root(nexus_home)?;
     let registry = load_registry(nexus_home)
         .map_err(|_| recording_error("cannot read the recorder registry"))?;
-    let installed = registry.plugins.values().any(|p|
-        p.manifest.capabilities.iter().any(|c| c == "recording.pact"));
+    let installed = registry.plugins.values().any(|p| {
+        p.manifest
+            .capabilities
+            .iter()
+            .any(|c| c == "recording.pact")
+    });
     let explicit = std::env::var_os("NEXUS_RECORDING_BINARY").map(PathBuf::from);
     if !installed && configured.is_none() && explicit.is_none() {
         return Ok(None);
@@ -527,15 +585,28 @@ pub(crate) fn resolve_pact_reader_config(nexus_home: &Path) -> Result<Option<Pac
         if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
             || std::fs::read_dir(dir).is_err()
         {
-            return Err(recording_error("the recordings folder or its hooks directory is missing or unreadable"));
+            return Err(recorder_unavailable_error(
+                "recorder_not_running",
+                "history recorder directory is missing or unreadable",
+            ));
         }
     }
     let binary = match explicit {
         Some(path) => check_executable_binary(&path).then_some(path),
         None => discover_plugin_recorder_binary(nexus_home, &registry),
-    }.ok_or_else(|| recording_error("the recorder is disabled, missing or failed verification"))?;
+    }
+    .ok_or_else(|| {
+        recorder_unavailable_error(
+            "recorder_disabled",
+            "history recorder plugin is disabled, missing, or failed verification",
+        )
+    })?;
     let gateway_origin = resolve_gateway_origin(&hooks_root);
-    Ok(Some(PactReaderConfig { binary, hooks_root, gateway_origin }))
+    Ok(Some(PactReaderConfig {
+        binary,
+        hooks_root,
+        gateway_origin,
+    }))
 }
 
 fn decode_cursor_meta(cursor_b64: &str) -> Option<CursorMeta> {
@@ -667,6 +738,152 @@ async fn query_hook_service_page(
     .await
 }
 
+fn load_recorder_read_endpoint(hooks_root: &Path) -> Result<RecorderReadEndpoint, RpcError> {
+    let path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(recorder_unavailable_error(
+                "recorder_not_running",
+                "history recorder read endpoint is not active",
+            ));
+        }
+        Err(err) => {
+            return Err(recorder_unavailable_error(
+                "recorder_unavailable",
+                format!("cannot inspect recorder read endpoint: {err}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_READ_ENDPOINT_FILE_BYTES {
+        return Err(recorder_unavailable_error(
+            "recorder_unavailable",
+            "history recorder read endpoint descriptor is invalid",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid || (meta.mode() & 0o077) != 0 {
+            return Err(recorder_unavailable_error(
+                "recorder_unavailable",
+                "history recorder read endpoint permissions are unsafe",
+            ));
+        }
+    }
+    let bytes = std::fs::read(&path).map_err(|err| {
+        recorder_unavailable_error(
+            "recorder_unavailable",
+            format!("cannot read recorder read endpoint: {err}"),
+        )
+    })?;
+    let ep: RecorderReadEndpoint = serde_json::from_slice(&bytes).map_err(|err| {
+        recorder_unavailable_error(
+            "recorder_unavailable",
+            format!("invalid recorder read endpoint JSON: {err}"),
+        )
+    })?;
+    if ep.version != 1 || ep.address.trim().is_empty() || ep.token.trim().is_empty() {
+        return Err(recorder_unavailable_error(
+            "recorder_unavailable",
+            "incomplete recorder read endpoint descriptor",
+        ));
+    }
+    Ok(ep)
+}
+
+#[cfg(unix)]
+async fn connect_recorder_read_stream(ep: &RecorderReadEndpoint) -> Result<RecorderReadStream, RpcError> {
+    if ep.transport != "unix" {
+        return Err(recorder_unavailable_error(
+            "recorder_unavailable",
+            "unsupported recorder read transport",
+        ));
+    }
+    tokio::time::timeout(
+        RECORDER_CONNECT_TIMEOUT,
+        tokio::net::UnixStream::connect(&ep.address),
+    )
+    .await
+    .map_err(|_| {
+        recorder_unavailable_error(
+            "recorder_not_running",
+            "timed out connecting to history recorder",
+        )
+    })?
+    .map_err(|err| {
+        recorder_unavailable_error(
+            "recorder_not_running",
+            format!("history recorder is not accepting connections: {err}"),
+        )
+    })
+}
+
+#[cfg(windows)]
+async fn connect_recorder_read_stream(ep: &RecorderReadEndpoint) -> Result<RecorderReadStream, RpcError> {
+    if ep.transport != "pipe" {
+        return Err(recorder_unavailable_error(
+            "recorder_unavailable",
+            "unsupported recorder read transport",
+        ));
+    }
+    tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(&ep.address)
+        .map_err(|err| {
+            recorder_unavailable_error(
+                "recorder_not_running",
+                format!("history recorder pipe is not accepting connections: {err}"),
+            )
+        })
+}
+
+async fn take_pooled_read_conn(ep: &RecorderReadEndpoint) -> Option<RecorderReadStream> {
+    let mut pool = read_conn_pool().lock().await;
+    let now = Instant::now();
+    pool.retain(|c| now.duration_since(c.last_used) < POOLED_READ_CONN_IDLE_TTL);
+    if let Some(pos) = pool
+        .iter()
+        .position(|c| c.address == ep.address && c.token == ep.token)
+    {
+        Some(pool.swap_remove(pos).stream)
+    } else {
+        None
+    }
+}
+
+async fn return_pooled_read_conn(ep: &RecorderReadEndpoint, stream: RecorderReadStream) {
+    let mut pool = read_conn_pool().lock().await;
+    let now = Instant::now();
+    pool.retain(|c| now.duration_since(c.last_used) < POOLED_READ_CONN_IDLE_TTL);
+    if pool.len() < MAX_CONCURRENT_PACT_READERS {
+        pool.push(PooledReadConn {
+            address: ep.address.clone(),
+            token: ep.token.clone(),
+            stream,
+            last_used: now,
+        });
+    }
+}
+
+async fn send_read_request_on_stream(
+    stream: &mut RecorderReadStream,
+    line: &[u8],
+) -> Result<String, std::io::Error> {
+    stream.write_all(line).await?;
+    stream.flush().await?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    let n = reader.read_line(&mut resp_line).await?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "history recorder closed connection before replying",
+        ));
+    }
+    Ok(resp_line)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn query_hook_service_page_on_semaphore(
     cfg: &PactReaderConfig,
@@ -682,102 +899,90 @@ async fn query_hook_service_page_on_semaphore(
         Some(sem) => Some(
             tokio::time::timeout(PACT_READER_TIMEOUT, sem.acquire())
                 .await
-                .map_err(|_| RpcError {
-                    code: codes::INTERNAL_ERROR,
-                    message: "timed out waiting for PACT history reader slot".to_string(),
-                    data: None,
+                .map_err(|_| {
+                    recorder_unavailable_error(
+                        "recorder_unavailable",
+                        "timed out waiting for history reader slot",
+                    )
                 })?
-                .map_err(|_| RpcError {
-                    code: codes::INTERNAL_ERROR,
-                    message: "PACT history reader semaphore closed".to_string(),
-                    data: None,
+                .map_err(|_| {
+                    recorder_unavailable_error(
+                        "recorder_unavailable",
+                        "history reader semaphore closed",
+                    )
                 })?,
         ),
         None => None,
     };
 
-    let mut cmd = Command::new(&cfg.binary);
-    cmd.arg("hook-service")
-        .arg("--root")
-        .arg(&cfg.hooks_root)
-        .arg("--read-only")
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    for key in ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT", "SystemRoot"] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-
-    let mut child = cmd.spawn().map_err(|e| RpcError {
-        code: codes::INTERNAL_ERROR,
-        message: format!("failed to spawn PACT hook-service reader: {e}"),
-        data: None,
-    })?;
-
     let req_id = format!("core_hist_{}", uuid::Uuid::new_v4().simple());
-    let request = json!({
-        "version": 1,
-        "request_id": req_id,
-        "op": "history",
-        "binding": {
-            "gateway": gateway_origin,
-            "agentId": agent_id,
-            "sessionId": session_id,
-        },
-        "query": {
-            "cursor": cursor,
-            "direction": direction,
-            "limit": limit.clamp(1, 200),
-        }
-    });
-    let mut line = serde_json::to_vec(&request).map_err(|e| RpcError {
-        code: codes::INTERNAL_ERROR,
-        message: format!("failed to encode PACT hook-service query: {e}"),
-        data: None,
-    })?;
-    line.push(b'\n');
+    let build_line = |token: &str| -> Result<Vec<u8>, RpcError> {
+        let request = json!({
+            "version": 1,
+            "request_id": req_id,
+            "token": token,
+            "op": "history",
+            "binding": {
+                "gateway": gateway_origin,
+                "agentId": agent_id,
+                "sessionId": session_id,
+            },
+            "query": {
+                "cursor": cursor,
+                "direction": direction,
+                "limit": limit.clamp(1, 200),
+            }
+        });
+        let mut line = serde_json::to_vec(&request).map_err(|e| RpcError {
+            code: codes::INTERNAL_ERROR,
+            message: format!("failed to encode history query: {e}"),
+            data: None,
+        })?;
+        line.push(b'\n');
+        Ok(line)
+    };
 
     let read_fut = async {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&line).await.map_err(|e| RpcError {
-                code: codes::INTERNAL_ERROR,
-                message: format!("failed writing to PACT hook-service stdin: {e}"),
-                data: None,
-            })?;
-            stdin.shutdown().await.ok();
-        }
-        let stdout = child.stdout.take().ok_or_else(|| RpcError {
-            code: codes::INTERNAL_ERROR,
-            message: "PACT hook-service stdout unavailable".to_string(),
-            data: None,
-        })?;
-        let mut reader = BufReader::new(stdout);
-        let mut resp_line = String::new();
-        reader.read_line(&mut resp_line).await.map_err(|e| RpcError {
-            code: codes::INTERNAL_ERROR,
-            message: format!("failed reading PACT hook-service stdout: {e}"),
-            data: None,
-        })?;
-        let status = child.wait().await.map_err(|e| RpcError {
-            code: codes::INTERNAL_ERROR,
-            message: format!("failed waiting for PACT hook-service: {e}"),
-            data: None,
-        })?;
-        if !status.success() {
-            return Err(RpcError {
-                code: codes::INTERNAL_ERROR,
-                message: format!("PACT hook-service exited with status {status}"),
-                data: None,
-            });
-        }
+        let mut ep = load_recorder_read_endpoint(&cfg.hooks_root)?;
+        let (mut stream, reused) = match take_pooled_read_conn(&ep).await {
+            Some(s) => (s, true),
+            None => (connect_recorder_read_stream(&ep).await?, false),
+        };
+        let line = build_line(&ep.token)?;
+        let resp_line = match send_read_request_on_stream(&mut stream, &line).await {
+            Ok(resp) => {
+                return_pooled_read_conn(&ep, stream).await;
+                resp
+            }
+            Err(_io_err) if reused => {
+                // Reused idle connection went stale (e.g. recorder restarted or idle timeout):
+                // reload descriptor and retry once on a fresh connection.
+                drop(stream);
+                ep = load_recorder_read_endpoint(&cfg.hooks_root)?;
+                let mut fresh = connect_recorder_read_stream(&ep).await?;
+                let fresh_line = build_line(&ep.token)?;
+                let resp = send_read_request_on_stream(&mut fresh, &fresh_line)
+                    .await
+                    .map_err(|e| {
+                        recorder_unavailable_error(
+                            "recorder_unavailable",
+                            format!("history recorder disconnected during read: {e}"),
+                        )
+                    })?;
+                return_pooled_read_conn(&ep, fresh).await;
+                resp
+            }
+            Err(io_err) => {
+                return Err(recorder_unavailable_error(
+                    "recorder_unavailable",
+                    format!("history recorder disconnected during read: {io_err}"),
+                ));
+            }
+        };
+
         let parsed: Value = serde_json::from_str(resp_line.trim()).map_err(|e| RpcError {
             code: codes::INTERNAL_ERROR,
-            message: format!("invalid PACT hook-service response JSON: {e}"),
+            message: format!("invalid history recorder response JSON: {e}"),
             data: None,
         })?;
         if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -785,20 +990,26 @@ async fn query_hook_service_page_on_semaphore(
                 .get("error")
                 .and_then(|e| e.get("code"))
                 .and_then(Value::as_str)
-                .unwrap_or("pact_read_failed");
+                .unwrap_or("read_failed");
+            if err_code == "unauthorized" {
+                return Err(recorder_unavailable_error(
+                    "recorder_unavailable",
+                    "history recorder rejected authentication token",
+                ));
+            }
             return Err(RpcError {
                 code: if err_code == "invalid_cursor" {
                     codes::INVALID_PARAMS
                 } else {
                     codes::INTERNAL_ERROR
                 },
-                message: format!("PACT hook-service error: {err_code}"),
+                message: format!("history recorder error: {err_code}"),
                 data: None,
             });
         }
         let result = parsed.get("result").ok_or_else(|| RpcError {
             code: codes::INTERNAL_ERROR,
-            message: "PACT hook-service missing result".to_string(),
+            message: "history recorder missing result".to_string(),
             data: None,
         })?;
         let records = result
@@ -831,7 +1042,7 @@ async fn query_hook_service_page_on_semaphore(
             if rev == 0 || ord >= 16_384 {
                 return Err(RpcError {
                     code: codes::INTERNAL_ERROR,
-                    message: "PACT history row has invalid revision/ordinal".to_string(),
+                    message: "history row has invalid revision/ordinal".to_string(),
                     data: None,
                 });
             }
@@ -839,7 +1050,7 @@ async fn query_hook_service_page_on_semaphore(
                 if rev < pr || (rev == pr && ord <= po) {
                     return Err(RpcError {
                         code: codes::INTERNAL_ERROR,
-                        message: "PACT history page records are out of order".to_string(),
+                        message: "history page records are out of order".to_string(),
                         data: None,
                     });
                 }
@@ -864,10 +1075,11 @@ async fn query_hook_service_page_on_semaphore(
 
     tokio::time::timeout(PACT_READER_TIMEOUT, read_fut)
         .await
-        .map_err(|_| RpcError {
-            code: codes::INTERNAL_ERROR,
-            message: "PACT hook-service request timed out".to_string(),
-            data: None,
+        .map_err(|_| {
+            recorder_unavailable_error(
+                "recorder_unavailable",
+                "history recorder request timed out",
+            )
         })?
 }
 
@@ -1134,6 +1346,9 @@ struct BuiltPactTurn {
     canonical_turn_id: Option<String>,
     /// True for legacy pre-pieceSeq turns and for stamped turns with complete `1..=n` committed.
     complete: bool,
+    /// True when this turn slice did not reach its beginning (`pieceSeq > 1` or non-user start)
+    /// and earlier records exist in the recorder.
+    continues_before: bool,
     /// First (oldest) raw PACT row belonging to this turn, used to construct the exact `nextBefore`
     /// cursor when this turn is the oldest turn returned on a page.
     first_row: Value,
@@ -1929,6 +2144,7 @@ fn group_pact_rows_into_turns(
         }
 
         if !assistant_blocks.is_empty() {
+            let (first_a_rev, first_a_ord) = row_rev_ord(&raw_rows[assistant_blocks[0].first_raw_idx]);
             let mut normalized_blocks = Vec::with_capacity(assistant_blocks.len());
             for pb in assistant_blocks {
                 let span = pb.last_raw_idx.saturating_sub(pb.first_raw_idx) + 1;
@@ -1966,7 +2182,7 @@ fn group_pact_rows_into_turns(
                 turn_started_at
             };
             messages.push(json!({
-                "id": format!("pact_a_{origin_prefix}{first_rev}_{first_ord}"),
+                "id": format!("pact_a_{origin_prefix}{first_a_rev}_{first_a_ord}"),
                 "ordinal": msg_ordinal,
                 "role": "assistant",
                 "author": Value::Null,
@@ -2010,6 +2226,7 @@ fn group_pact_rows_into_turns(
             turn_json: turn_obj,
             canonical_turn_id,
             complete: turn_complete,
+            continues_before: false,
             first_row,
             last_raw_idx,
             finished_main_steps,
@@ -2635,6 +2852,8 @@ async fn fetch_pact_turns_page_multi_origin(
                     seam_step_nums: ssn.clone(),
                     sup_ids: Vec::new(),
                     sup_parents: Vec::new(),
+                    continued_turn_ids: Vec::new(),
+                    continued_legacy_turn_id: None,
                     multi_origins: snap.clone(),
                 })
             } else {
@@ -2655,6 +2874,8 @@ async fn fetch_pact_turns_page_multi_origin(
             seam_step_nums: seen_step_nums_order,
             sup_ids: Vec::new(),
             sup_parents: Vec::new(),
+            continued_turn_ids: Vec::new(),
+            continued_legacy_turn_id: None,
             multi_origins: origin_states,
         })
     } else {
@@ -2693,6 +2914,8 @@ async fn fetch_pact_turns_page_single_origin(
     let mut combined_seam = seam.clone();
     let mut carried_sup_ids: Vec<String> = Vec::new();
     let mut carried_sup_parents: Vec<String> = Vec::new();
+    let mut incoming_continued_turn_ids: HashSet<String> = HashSet::new();
+    let mut incoming_continued_legacy_turn_id: Option<String> = None;
     let mut next_raw_cursor: Option<String> = None;
 
     if let Some(c) = cursor {
@@ -2700,7 +2923,7 @@ async fn fetch_pact_turns_page_single_origin(
             if raw_c.len() > 4096 {
                 return Err(RpcError {
                     code: codes::INVALID_PARAMS,
-                    message: "PACT history cursor exceeds maximum length".to_string(),
+                    message: "history cursor exceeds maximum length".to_string(),
                     data: None,
                 });
             }
@@ -2730,14 +2953,17 @@ async fn fetch_pact_turns_page_single_origin(
             .take(MAX_CARRIED_SUPERSEDED)
             .cloned()
             .collect();
+        for tid in c.continued_turn_ids.iter().take(MAX_CARRIED_SEAM_ITEMS) {
+            incoming_continued_turn_ids.insert(tid.clone());
+        }
+        incoming_continued_legacy_turn_id = c.continued_legacy_turn_id.clone();
     }
 
     let resolved_gateway = resolved_gateway.to_string();
 
-    // Fetch raw PACT chunks backwards until we have enough active non-overlapping turns
-    // (or reach the start of the `.pact` file). Pure-overlap / pure-superseded windows are
-    // folded into carried lineage and discarded so > 32 * 60 overlapping raw records never
-    // mask older PACT turns while keeping memory bounded to PACT_MAX_CHUNKS_PER_PAGE chunks.
+    // Fetch raw chunks backwards within a tight bounded budget. Never walk back to the start of a
+    // long turn before returning page 1: if a single turn fills the chunk window without reaching
+    // its beginning, stop immediately and return its newest slice with `continuesBefore: true`.
     let mut chunks_newest_to_oldest: Vec<Vec<Value>> = Vec::new();
     let mut cursor_meta: Option<CursorMeta> = None;
     let mut file_has_before = false;
@@ -2789,16 +3015,36 @@ async fn fetch_pact_turns_page_single_origin(
         }
 
         let oldest_starts_with_user = chunk_starts_clean_turn_boundary(&page.records);
+        let single_unfinished_turn_chunk = !oldest_starts_with_user
+            && (page
+                .records
+                .first()
+                .and_then(extract_stamped_turn_id)
+                .is_some_and(|first_tid| {
+                    !combined_seam.seen_turn_ids.contains(&first_tid)
+                        && page.records.iter().all(|r| {
+                            extract_stamped_turn_id(r).as_deref() == Some(first_tid.as_str())
+                        })
+                })
+                || (page
+                    .records
+                    .iter()
+                    .all(|r| extract_stamped_turn_id(r).is_none() && !is_user_input_row(r))
+                    && combined_seam.seen_step_ids.is_empty()
+                    && combined_seam.seen_step_nums.is_empty()));
         chunks_newest_to_oldest.push(page.records);
 
         if !file_has_before {
             break;
         }
 
-        // Check how many usable (pruned + seam-deduped) turns we have accumulated so far.
-        // Stop as soon as we have > limit_turns usable turns AND start cleanly on a user turn.
-        // When we reach PACT_MAX_CHUNKS_PER_PAGE with zero usable turns, fold suppression lineage
-        // from the overlapping/superseded rows and advance past them instead of returning early EOF.
+        // Fast exit for a very long turn (e.g. thousands of records): the first chunk already
+        // gives the newest slice of this turn, so return it right away with `continuesBefore: true`
+        // instead of scanning backwards to `pieceSeq == 1`.
+        if chunks_newest_to_oldest.len() == 1 && single_unfinished_turn_chunk {
+            break;
+        }
+
         let at_window_cap = chunks_newest_to_oldest.len() >= PACT_MAX_CHUNKS_PER_PAGE;
         if oldest_starts_with_user || at_window_cap {
             let mut probe_rows: Vec<Value> = Vec::new();
@@ -2824,31 +3070,14 @@ async fn fetch_pact_turns_page_single_origin(
                 .filter(|t| !turn_overlaps_seam(t, &combined_seam))
                 .collect();
             let usable_count = usable_turns.len();
-            let any_selected_missing_start = usable_turns
-                .iter()
-                .rev()
-                .take(limit_turns)
-                .any(|t| {
-                    t.canonical_turn_id.is_some()
-                        && extract_piece_seq(&t.first_row).is_some_and(|s| s > 1)
-                });
-            if oldest_starts_with_user && usable_count > limit_turns && !any_selected_missing_start
-            {
+            if oldest_starts_with_user && usable_count > limit_turns {
                 break;
             }
             if at_window_cap {
-                if !any_selected_missing_start
-                    && (usable_count > 1 || (usable_count == 1 && oldest_starts_with_user))
-                {
+                if usable_count > 0 {
+                    // Never keep scanning past the page chunk budget waiting for a turn's start;
+                    // any partial oldest turn is emitted with `continuesBefore: true` + cursor.
                     break;
-                }
-                if any_selected_missing_start
-                    || (usable_count == 1 && !oldest_starts_with_user)
-                {
-                    // A turn spans > PACT_MAX_CHUNKS_PER_PAGE chunks (e.g. >1,920 small records
-                    // or a foreground turn split across chunks by intervening helper rows): keep
-                    // scanning backwards until we reach its beginning (bounded by PACT_MAX_SCAN_CHUNKS).
-                    continue;
                 }
                 // All records in this window overlapped SQLite or were superseded by a rewind.
                 // Preserve any leading non-user fragment from the oldest chunk so a split turn
@@ -2968,6 +3197,8 @@ async fn fetch_pact_turns_page_single_origin(
                             .collect(),
                         sup_ids: carried_sup_ids.clone(),
                         sup_parents: carried_sup_parents.clone(),
+                        continued_turn_ids: incoming_continued_turn_ids.iter().cloned().collect(),
+                        continued_legacy_turn_id: incoming_continued_legacy_turn_id.clone(),
                         multi_origins: Vec::new(),
                     });
                 }
@@ -3013,6 +3244,8 @@ async fn fetch_pact_turns_page_single_origin(
                     .collect(),
                 sup_ids: carried_sup_ids,
                 sup_parents: carried_sup_parents,
+                continued_turn_ids: incoming_continued_turn_ids.iter().cloned().collect(),
+                continued_legacy_turn_id: incoming_continued_legacy_turn_id.clone(),
                 multi_origins: Vec::new(),
             })
         } else {
@@ -3051,10 +3284,11 @@ async fn fetch_pact_turns_page_single_origin(
         has_newer_turns,
     );
     // Filter out turns already covered by positive identity / openTurn above the seam.
-    // Also drop any leading incomplete fragment when older chunks still exist and we already have
-    // at least one complete turn, so a giant turn boundary is never split into a headless tail.
+    // Drop a leading incomplete fragment ONLY when we already have > limit_turns complete turns
+    // after it; otherwise keep it and mark `continuesBefore: true` so long turns return their
+    // newest slice immediately and load earlier slices via `nextBefore`.
     let mut grouped_complete = grouped_chronological;
-    if file_has_before && grouped_complete.len() > 1 {
+    if file_has_before && grouped_complete.len() > limit_turns {
         let leading_incomplete = grouped_complete.first().is_some_and(|t| {
             if t.canonical_turn_id.is_some() {
                 extract_piece_seq(&t.first_row).is_some_and(|s| s > 1)
@@ -3066,10 +3300,52 @@ async fn fetch_pact_turns_page_single_origin(
             grouped_complete.remove(0);
         }
     }
-    let deduped_chronological: Vec<BuiltPactTurn> = grouped_complete
+    let mut deduped_chronological: Vec<BuiltPactTurn> = grouped_complete
         .into_iter()
         .filter(|t| !turn_overlaps_seam(t, &combined_seam))
         .collect();
+
+    let last_idx = deduped_chronological.len().saturating_sub(1);
+    for (idx, turn) in deduped_chronological.iter_mut().enumerate() {
+        if idx == last_idx && turn.canonical_turn_id.is_none() {
+            if let Some(ref legacy_tid) = incoming_continued_legacy_turn_id {
+                if let Some(obj) = turn.turn_json.as_object_mut() {
+                    obj.insert("turnId".to_string(), json!(legacy_tid));
+                }
+            }
+        }
+        let is_missing_start = file_has_before
+            && idx == 0
+            && if turn.canonical_turn_id.is_some() {
+                extract_piece_seq(&turn.first_row).is_some_and(|s| s > 1)
+            } else {
+                !is_user_input_row(&turn.first_row)
+            };
+        let turn_id_str = turn
+            .canonical_turn_id
+            .as_deref()
+            .or_else(|| turn.turn_json.get("turnId").and_then(Value::as_str));
+        let continues_after = turn_id_str
+            .is_some_and(|tid| incoming_continued_turn_ids.contains(tid))
+            || (idx == last_idx
+                && turn.canonical_turn_id.is_none()
+                && incoming_continued_legacy_turn_id.is_some());
+        if is_missing_start {
+            turn.continues_before = true;
+            turn.complete = false;
+            if let Some(obj) = turn.turn_json.as_object_mut() {
+                obj.insert("continuesBefore".to_string(), json!(true));
+                obj.insert("complete".to_string(), json!(false));
+                obj.remove("missingPieces");
+            }
+        }
+        if continues_after {
+            if let Some(obj) = turn.turn_json.as_object_mut() {
+                obj.insert("continuesAfter".to_string(), json!(true));
+                obj.remove("missingPieces");
+            }
+        }
+    }
 
     // Reverse to newest-first and take at most `limit_turns`.
     let total_available = deduped_chronological.len();
@@ -3177,8 +3453,18 @@ async fn fetch_pact_turns_page_single_origin(
         let mut next_seam_turn_ids = carried_seam_turn_ids.clone();
         let mut next_seam_turn_set: HashSet<String> =
             next_seam_turn_ids.iter().cloned().collect();
+        let mut next_continued_turn_ids: Vec<String> = Vec::new();
+        let mut next_continued_legacy_turn_id: Option<String> = None;
         for t in emitted_prefix {
-            if let Some(ref tid) = t.canonical_turn_id {
+            if t.continues_before {
+                if let Some(ref tid) = t.canonical_turn_id {
+                    if !next_continued_turn_ids.iter().any(|existing| existing == tid) {
+                        next_continued_turn_ids.push(tid.clone());
+                    }
+                } else if let Some(tid) = t.turn_json.get("turnId").and_then(Value::as_str) {
+                    next_continued_legacy_turn_id = Some(tid.to_string());
+                }
+            } else if let Some(ref tid) = t.canonical_turn_id {
                 push_bounded_recent(
                     &mut next_seam_turn_ids,
                     &mut next_seam_turn_set,
@@ -3198,6 +3484,8 @@ async fn fetch_pact_turns_page_single_origin(
             seam_step_nums: carried_seam_step_nums.clone(),
             sup_ids: next_sup_ids,
             sup_parents: next_sup_parents,
+            continued_turn_ids: next_continued_turn_ids,
+            continued_legacy_turn_id: next_continued_legacy_turn_id,
             multi_origins: Vec::new(),
         })
     };
@@ -3239,6 +3527,7 @@ async fn fetch_pact_turns_page_single_origin(
             step_num_keys: t.step_num_keys.clone(),
             before_cursor: item_before_cursor,
             has_older: item_has_older,
+            continues_before: t.continues_before,
         });
     }
 
@@ -4339,19 +4628,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let hooks_root = dir.path().join("hooks");
         std::fs::create_dir_all(&hooks_root).unwrap();
-
-        // Build a lightweight POSIX /bin/sh fake hook-service serving 300 turns (900 rows across
-        // 5 newest-first pages of 60 turns / 180 rows each) with a 150ms per-page read delay.
-        // Special sessionIds:
-        // - "s_storm": 300 turns (turn_000..turn_299), 5 pages, 150ms delay per page
-        // - "s_bound": infinite pages (> TURN_SAVED_MAX_PAGES) without matching turn
-        // - "s_error": returns a PACT io_error
-        let script_path = dir.path().join("fake-hook-service.sh");
-        let page_dir = dir.path().join("pages");
-        std::fs::create_dir_all(&page_dir).unwrap();
+        std::fs::set_permissions(&hooks_root, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         // Pre-generate 5 newest-first pages for 300 turns (60 turns = 180 rows per page).
         // Page 0 = turns 240..299 (newest), Page 4 = turns 0..59 (oldest).
+        let mut storm_pages: Vec<Value> = Vec::with_capacity(5);
         for page_idx in 0..5usize {
             let start_turn = (4 - page_idx) * 60;
             let end_turn = start_turn + 60;
@@ -4387,7 +4668,7 @@ mod tests {
             } else {
                 Value::Null
             };
-            let resp = json!({
+            storm_pages.push(json!({
                 "ok": true,
                 "result": {
                     "records": records,
@@ -4396,12 +4677,7 @@ mod tests {
                     "has_before": has_before,
                     "has_after": page_idx > 0
                 }
-            });
-            std::fs::write(
-                page_dir.join(format!("p{page_idx}.json")),
-                serde_json::to_string(&resp).unwrap(),
-            )
-            .unwrap();
+            }));
         }
 
         // One-row dummy page for s_bound (always advertises another cursor).
@@ -4412,38 +4688,86 @@ mod tests {
             "text",
             json!({ "turnId": "turn_other", "pieceSeq": 1, "text": "other" }),
         );
-        let script = format!(
-            r#"#!/bin/sh
-IFS= read -r req
-case "$req" in
-  *'"sessionId":"s_error"'*)
-    printf '%s\n' '{{"ok":false,"error":{{"code":"io_error"}}}}'
-    exit 0
-    ;;
-  *'"sessionId":"s_bound"'*)
-    cur=$(printf '%s' "$req" | sed -n 's/.*"cursor":"b\([0-9]*\)".*/\1/p')
-    [ -z "$cur" ] && cur=0
-    next=$((cur + 1))
-    printf '{{"ok":true,"result":{{"records":[{row}],"before":"b%s","after":null,"has_before":true,"has_after":false}}}}\n' "$next"
-    exit 0
-    ;;
-esac
-sleep 0.15
-cur=$(printf '%s' "$req" | sed -n 's/.*"cursor":"p\([0-9]*\)".*/\1/p')
-[ -z "$cur" ] && cur=0
-cat "{page_dir}/p${{cur}}.json"
-printf '\n'
-"#,
-            row = serde_json::to_string(&bound_row).unwrap(),
-            page_dir = page_dir.display(),
-        );
-        std::fs::write(&script_path, script).unwrap();
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let sock_path = hooks_root.join("recorder-read.sock");
+        let token = "test-storm-token-1234567890abcdef".to_string();
+        let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
+        std::fs::write(
+            &ep_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "transport": "unix",
+                "address": sock_path.to_string_lossy(),
+                "token": token,
+                "generation": "gen-storm",
+                "pid": std::process::id(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let storm_pages = std::sync::Arc::new(storm_pages);
+        let bound_row = std::sync::Arc::new(bound_row);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let pages = std::sync::Arc::clone(&storm_pages);
+                let brow = std::sync::Arc::clone(&bound_row);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            break;
+                        };
+                        let sid = req["binding"]["sessionId"].as_str().unwrap_or("");
+                        let cur = req["query"]["cursor"].as_str().unwrap_or("");
+                        let resp = if sid == "s_error" {
+                            json!({"ok": false, "error": {"code": "io_error"}})
+                        } else if sid == "s_bound" {
+                            let idx: u64 = cur
+                                .strip_prefix('b')
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            json!({
+                                "ok": true,
+                                "result": {
+                                    "records": [brow.as_ref()],
+                                    "before": format!("b{}", idx + 1),
+                                    "after": Value::Null,
+                                    "has_before": true,
+                                    "has_after": false
+                                }
+                            })
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            let idx: usize = cur
+                                .strip_prefix('p')
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            pages.get(idx).cloned().unwrap_or_else(|| pages[0].clone())
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
 
         let cfg = PactReaderConfig {
-            binary: script_path,
+            binary: PathBuf::from("/bin/true"),
             hooks_root,
             gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
         };
@@ -4551,5 +4875,274 @@ printf '\n'
         assert_eq!(bound_res.status, "unknown");
         assert!(!bound_res.saved);
         assert_eq!(bound_res.reason, "scan_bound_exceeded");
+        server_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ten_thousand_record_single_turn_returns_newest_slice_under_100ms_and_pages_back_to_start()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_root = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks_root).unwrap();
+        std::fs::set_permissions(&hooks_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let total_records: usize = 10_000;
+        let rows: std::sync::Arc<Vec<Value>> = std::sync::Arc::new(
+            (1..=total_records)
+                .map(|seq| {
+                    let kind = if seq == 1 {
+                        "user_input"
+                    } else if seq == total_records {
+                        "turn_end"
+                    } else {
+                        "text"
+                    };
+                    let data = if seq == 1 {
+                        json!({
+                            "turnId": "turn-giant",
+                            "pieceSeq": seq,
+                            "text": "giant turn initial prompt"
+                        })
+                    } else if seq == total_records {
+                        json!({
+                            "turnId": "turn-giant",
+                            "pieceSeq": seq,
+                            "pieceCount": total_records,
+                            "ok": true
+                        })
+                    } else {
+                        json!({
+                            "turnId": "turn-giant",
+                            "pieceSeq": seq,
+                            "text": format!("segment {seq}")
+                        })
+                    };
+                    mk_hook_row(seq as u64, 0, &format!("rec_{seq:05}"), kind, data)
+                })
+                .collect(),
+        );
+        let encode_test_cursor = |row: &Value| -> String {
+            let payload = json!({
+                "cursor": {
+                    "ordinal": row["ordinal"],
+                    "record_id": row["record"]["record_id"],
+                    "revision": row["revision"],
+                },
+                "identity": "id_giant",
+                "snapshot": total_records as u64,
+                "source": "src_giant",
+                "version": 1,
+            });
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap())
+        };
+
+        let sock_path = hooks_root.join("recorder-read.sock");
+        let token = "giant-turn-read-token-abcdef".to_string();
+        let ep_path = hooks_root.join(RECORDER_READ_ENDPOINT_FILENAME);
+        std::fs::write(
+            &ep_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "transport": "unix",
+                "address": sock_path.to_string_lossy(),
+                "token": token,
+                "generation": "gen-giant",
+                "pid": std::process::id(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ep_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let rows_srv = std::sync::Arc::clone(&rows);
+        let query_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let query_count_srv = std::sync::Arc::clone(&query_count);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let rows_c = std::sync::Arc::clone(&rows_srv);
+                let qc = std::sync::Arc::clone(&query_count_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let Ok(req) = serde_json::from_str::<Value>(line.trim()) else {
+                            break;
+                        };
+                        qc.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let limit = req["query"]["limit"].as_u64().unwrap_or(60) as usize;
+                        let cursor = req["query"]["cursor"].as_str();
+                        let end_idx = match cursor {
+                            None => rows_c.len(),
+                            Some(c_b64) => {
+                                let raw = URL_SAFE_NO_PAD.decode(c_b64.as_bytes()).unwrap();
+                                let v: Value = serde_json::from_slice(&raw).unwrap();
+                                let rev = v["cursor"]["revision"].as_u64().unwrap() as usize;
+                                rev.saturating_sub(1).min(rows_c.len())
+                            }
+                        };
+                        let start_idx = end_idx.saturating_sub(limit);
+                        let slice = &rows_c[start_idx..end_idx];
+                        let before = slice.first().map(|r| encode_test_cursor(r));
+                        let after = slice.last().map(|r| encode_test_cursor(r));
+                        let resp = json!({
+                            "ok": true,
+                            "result": {
+                                "records": slice,
+                                "before": before,
+                                "after": after,
+                                "has_before": start_idx > 0,
+                                "has_after": end_idx < rows_c.len(),
+                            }
+                        });
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        if w.write_all(&out).await.is_err() || w.flush().await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = PactReaderConfig {
+            binary: PathBuf::from("/bin/true"),
+            hooks_root,
+            gateway_origin: DEFAULT_GATEWAY_ORIGIN.to_string(),
+        };
+
+        let t0 = std::time::Instant::now();
+        let page1 = fetch_pact_turns_page(
+            &cfg,
+            "a_giant",
+            "s_giant",
+            20,
+            None,
+            &SeamContext::default(),
+        )
+        .await
+        .expect("page 1 of 10,000-record turn");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "first page of 10,000-record turn must complete in < 100ms, took {:?}",
+            elapsed
+        );
+        assert_eq!(
+            query_count.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "first page of a 10,000-record turn must execute strictly 1 bounded chunk read"
+        );
+        assert_eq!(page1.turns.len(), 1);
+        let t1 = &page1.turns[0];
+        assert_eq!(t1["turnId"], "turn-giant");
+        assert_eq!(t1["status"], "finalized");
+        assert_eq!(t1["continuesBefore"], true);
+        assert!(t1.get("continuesAfter").is_none());
+        assert!(t1.get("missingPieces").is_none());
+        assert!(
+            t1["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["role"] != "user"),
+            "newest slice must not fabricate user input before reaching its actual slice"
+        );
+        assert!(page1.has_more);
+        let cursor1 = page1.next_cursor.as_ref().expect("nextBefore cursor");
+        assert!(
+            !cursor1.seam_turn_ids.iter().any(|id| id == "turn-giant"),
+            "sliced turnId must stay out of seam_turn_ids so older slices load"
+        );
+        assert!(cursor1
+            .continued_turn_ids
+            .iter()
+            .any(|id| id == "turn-giant"));
+
+        // Page 2 loads the next older slice of the SAME turnId with distinct message ID and
+        // both `continuesBefore: true` and `continuesAfter: true`.
+        let page2 = fetch_pact_turns_page(
+            &cfg,
+            "a_giant",
+            "s_giant",
+            20,
+            Some(cursor1),
+            &SeamContext::default(),
+        )
+        .await
+        .expect("page 2 of 10,000-record turn");
+        assert_eq!(page2.turns.len(), 1);
+        let t2 = &page2.turns[0];
+        assert_eq!(t2["turnId"], "turn-giant");
+        assert_eq!(t2["continuesBefore"], true);
+        assert_eq!(t2["continuesAfter"], true);
+        assert!(t2.get("missingPieces").is_none());
+        assert_ne!(
+            t1["messages"][0]["id"], t2["messages"][0]["id"],
+            "distinct slices of the same turn must have distinct stable message IDs"
+        );
+
+        // Jump cursor directly to row 45 so the final oldest slice reaches `pieceSeq == 1`
+        // (`user_input`), verifying user input appears ONLY in its actual slice and
+        // `continuesBefore` clears while `continuesAfter` remains true.
+        let mut near_start = cursor1.clone();
+        near_start.c = Some(encode_test_cursor(&rows[44]));
+        let oldest_page = fetch_pact_turns_page(
+            &cfg,
+            "a_giant",
+            "s_giant",
+            20,
+            Some(&near_start),
+            &SeamContext::default(),
+        )
+        .await
+        .expect("oldest slice of 10,000-record turn");
+        assert_eq!(oldest_page.turns.len(), 1);
+        let t_old = &oldest_page.turns[0];
+        assert_eq!(t_old["turnId"], "turn-giant");
+        assert!(t_old.get("continuesBefore").is_none());
+        assert_eq!(t_old["continuesAfter"], true);
+        assert_eq!(t_old["messages"][0]["role"], "user");
+        assert_eq!(
+            t_old["messages"][0]["blocks"][0]["text"],
+            "giant turn initial prompt"
+        );
+        assert!(!oldest_page.has_more);
+
+        // Killing the recorder server causes subsequent reads to fail fast with recorderUnavailable
+        // (well under 100ms, never waiting 15s).
+        server_task.abort();
+        let _ = std::fs::remove_file(&sock_path);
+        let t_kill = std::time::Instant::now();
+        let err = fetch_pact_turns_page(
+            &cfg,
+            "a_giant",
+            "s_giant",
+            20,
+            None,
+            &SeamContext::default(),
+        )
+        .await
+        .expect_err("killed recorder must return unavailable error immediately");
+        assert!(
+            t_kill.elapsed() < Duration::from_millis(500),
+            "killed recorder must fail fast, took {:?}",
+            t_kill.elapsed()
+        );
+        assert!(
+            is_recorder_unavailable_error(&err).is_some(),
+            "killed recorder error must be tagged recorderUnavailable, got {err:?}"
+        );
     }
 }
