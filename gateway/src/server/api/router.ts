@@ -502,7 +502,7 @@ async function getCapabilities({ deps }: HandlerCtx) {
   ]);
   return ok({
     version: 1,
-    features: { sendNow, agentAvatar },
+    features: { sendNow, agentAvatar, returnWhenStarting: true },
     principle: "REST is a projection of the daemon command/read spine",
     protocol: {
       gateway: "0.1.6",

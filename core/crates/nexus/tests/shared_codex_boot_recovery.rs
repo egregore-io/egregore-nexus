@@ -502,6 +502,7 @@ async fn run_capped_surviving_codex_adoption_case(root: &Path, seed_backoff: boo
                 launch_config: None,
                 model: None,
                 effort: None,
+                return_when_starting: false,
             },
             PROJECT,
             None,

@@ -128,6 +128,7 @@ fn spawn_request(name: &str) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

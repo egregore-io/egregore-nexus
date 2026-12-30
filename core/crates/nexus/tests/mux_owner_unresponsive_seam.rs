@@ -306,6 +306,7 @@ fn hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() {
                         launch_config: None,
                         model: None,
                         effort: None,
+                        return_when_starting: false,
                     },
                     PROJECT,
                     None,

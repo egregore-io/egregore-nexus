@@ -329,6 +329,7 @@ export const spawnSchema = z.object({
   launchConfig: launchConfigSchema.optional(),
   model: z.string().min(1).optional(),
   effort: z.string().min(1).optional(),
+  returnWhenStarting: z.boolean().optional(),
 }).strict();
 
 /** Exact opaque lifecycle identifier: no surrounding space, separators or control characters. */

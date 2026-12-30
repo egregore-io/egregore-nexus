@@ -41,6 +41,8 @@ impl AgentTurnExecutionPort for MockAgent {
         self.launched.fetch_add(1, Ordering::SeqCst);
         Ok(SpawnResponse {
             session_id: SessionId("s_new".into()),
+            agent_id: None,
+            state: None,
         })
     }
 
@@ -186,6 +188,7 @@ fn spawn_req() -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

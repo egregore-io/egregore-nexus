@@ -6848,4 +6848,179 @@ mod supervision_backoff_tests {
         drop(store);
         drop(daemon);
     }
+
+    #[tokio::test]
+    async fn starting_launch_state_transitions_wake_boot_wait_prompts_and_wire_format_roundtrips() {
+        use crate::daemon::app::StartingLaunchState;
+        use nexus_contracts::{AgentId, HarnessId, SpawnRequest, SpawnResponse};
+
+        // Wire roundtrip for returnWhenStarting + canonical agentId + state="starting".
+        let req_json = serde_json::json!({
+            "kind": "other",
+            "headless": true,
+            "returnWhenStarting": true
+        });
+        let req: SpawnRequest = serde_json::from_value(req_json).unwrap();
+        assert!(req.return_when_starting);
+        assert_eq!(req.kind, HarnessId::new("other").unwrap());
+
+        let default_req: SpawnRequest =
+            serde_json::from_value(serde_json::json!({ "kind": "other", "headless": true })).unwrap();
+        assert!(!default_req.return_when_starting);
+
+        let resp = SpawnResponse {
+            session_id: SessionId("s_starting_1".into()),
+            agent_id: Some(AgentId("a_starting_1".into())),
+            state: Some("starting".into()),
+        };
+        let resp_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(resp_val["sessionId"], "s_starting_1");
+        assert_eq!(resp_val["agentId"], "a_starting_1");
+        assert_eq!(resp_val["state"], "starting");
+
+        // Starting -> Ready clears starting state, clears boot-wait hold, and bumps runtime_activated.
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("starting_launch.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let state = AppState::wire_pty(store.clone(), &Config::default());
+
+        let sid_ok = SessionId("s_bg_ok".into());
+        let epoch_before = store.events().runtime_activated().epoch();
+        assert_eq!(
+            state.starting_launch_prompt_wait_window(),
+            Duration::from_secs(120),
+            "default starting-launch prompt wait window must align with 120s slow ACP boot ceiling"
+        );
+        state.mark_launch_starting(&sid_ok, Some("a_bg_ok"), Some("bg-ok"));
+        assert_eq!(
+            state.starting_launch_state(&sid_ok),
+            Some(StartingLaunchState::Starting)
+        );
+        state.hold_boot_wait_prompt(
+            sid_ok.0.clone(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            epoch_before,
+        );
+        state.mark_launch_ready(&sid_ok);
+        assert_eq!(state.starting_launch_state(&sid_ok), None);
+        assert_eq!(
+            state.starting_launch_state_for_target(Some("a_bg_ok"), Some("bg-ok")),
+            None
+        );
+        assert!(store.events().runtime_activated().epoch() > epoch_before);
+        assert!(!state.boot_wait_prompt_holds.lock().unwrap().contains_key(&sid_ok.0));
+
+        // Starting -> Failed stores boot error indexed by session, agent_id, and name so
+        // rolled-back fresh launches still surface the real boot error, and clear_launch_state
+        // (called on resume/restart/recover/delete) unblocks future prompts cleanly.
+        let sid_err = SessionId("s_bg_err".into());
+        let epoch_err = store.events().runtime_activated().epoch();
+        state.mark_launch_starting(&sid_err, Some("a_bg_err"), Some("bg-err"));
+        state.hold_boot_wait_prompt(
+            sid_err.0.clone(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            epoch_err,
+        );
+        state.mark_launch_failed(&sid_err, "harness exited during initialize".into());
+        assert_eq!(
+            state.starting_launch_state(&sid_err),
+            Some(StartingLaunchState::Failed(
+                "harness exited during initialize".into()
+            ))
+        );
+        assert_eq!(
+            state.starting_launch_state_for_target(Some("a_bg_err"), None),
+            Some((
+                sid_err.clone(),
+                StartingLaunchState::Failed("harness exited during initialize".into())
+            ))
+        );
+        assert_eq!(
+            state.starting_launch_state_for_target(None, Some("bg-err")),
+            Some((
+                sid_err.clone(),
+                StartingLaunchState::Failed("harness exited during initialize".into())
+            ))
+        );
+        assert!(store.events().runtime_activated().epoch() > epoch_err);
+        assert!(!state.boot_wait_prompt_holds.lock().unwrap().contains_key(&sid_err.0));
+
+        state.clear_launch_state(&sid_err, Some("a_bg_err"), Some("bg-err"));
+        assert_eq!(state.starting_launch_state(&sid_err), None);
+        assert_eq!(
+            state.starting_launch_state_for_target(Some("a_bg_err"), Some("bg-err")),
+            None
+        );
+
+        // Generation guards: a stale completion/failure from an older launch cannot clear or
+        // overwrite a newer launch on the same session, and failure keeps target aliases intact.
+        let sid_gen = SessionId("s_bg_gen".into());
+        let gen1 = state.mark_launch_starting(&sid_gen, Some("a_bg_gen"), Some("bg-gen"));
+        let gen2 = state.mark_launch_starting(&sid_gen, Some("a_bg_gen"), Some("bg-gen"));
+        assert_ne!(gen1, gen2);
+        assert!(!state.mark_launch_ready_if_gen(&sid_gen, gen1));
+        assert!(!state.mark_launch_failed_if_gen(&sid_gen, gen1, "stale failure".into()));
+        assert!(!state.clear_launch_state_if_gen(&sid_gen, gen1));
+        assert_eq!(
+            state.starting_launch_state(&sid_gen),
+            Some(StartingLaunchState::Starting)
+        );
+        assert!(state.mark_launch_failed_if_gen(&sid_gen, gen2, "current failure".into()));
+        assert_eq!(
+            state.starting_launch_state_for_target(Some("a_bg_gen"), Some("bg-gen")),
+            Some((
+                sid_gen.clone(),
+                StartingLaunchState::Failed("current failure".into()),
+            ))
+        );
+        state.clear_failed_launch_state(&sid_gen, Some("a_bg_gen"), Some("bg-gen"));
+        assert_eq!(state.starting_launch_state(&sid_gen), None);
+
+        // Stale nonzero recover_registered_session during active Starting must return CONFLICT
+        // and leave Starting state, aliases, and queued boot_wait_prompt_holds untouched.
+        let sid_stale = SessionId("s_stale_rec".into());
+        seed_live_acp(&store, "a_stale_rec", "pa-stale", &sid_stale.0).await;
+        let _stale_gen =
+            state.mark_launch_starting(&sid_stale, Some("a_stale_rec"), Some("pa-stale"));
+        let epoch_stale = store.events().runtime_activated().epoch();
+        state.hold_boot_wait_prompt(
+            sid_stale.0.clone(),
+            std::time::Instant::now() + Duration::from_secs(30),
+            epoch_stale,
+        );
+        let stale_err = state
+            .recover_registered_session(nexus_contracts::RecoverRequest {
+                session_id: sid_stale.clone(),
+                expected_revision: 999,
+            })
+            .await
+            .expect_err("stale revision recovery must return CONFLICT");
+        assert_eq!(stale_err.code, nexus_contracts::codes::CONFLICT);
+        assert_eq!(
+            state.starting_launch_state_for_target(Some("a_stale_rec"), Some("pa-stale")),
+            Some((sid_stale.clone(), StartingLaunchState::Starting))
+        );
+        assert!(state
+            .boot_wait_prompt_holds
+            .lock()
+            .unwrap()
+            .contains_key(&sid_stale.0));
+        state.clear_failed_launch_state(&sid_stale, Some("a_stale_rec"), Some("pa-stale"));
+        assert_eq!(
+            state.starting_launch_state(&sid_stale),
+            Some(StartingLaunchState::Starting),
+            "clear_failed_launch_state must never clear an active Starting launch"
+        );
+        assert!(state
+            .boot_wait_prompt_holds
+            .lock()
+            .unwrap()
+            .contains_key(&sid_stale.0));
+
+        drop(state);
+        drop(store);
+        drop(db);
+    }
 }

@@ -6660,6 +6660,8 @@ impl AgentTurnExecutionPort for LaunchBarrierExec {
         let n = self.next_session_num.fetch_add(1, Ordering::SeqCst);
         Ok(SpawnResponse {
             session_id: SessionId(format!("s_launch_barrier_{n}")),
+            agent_id: None,
+            state: None,
         })
     }
 

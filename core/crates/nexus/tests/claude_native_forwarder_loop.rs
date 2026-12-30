@@ -687,6 +687,8 @@ impl AgentTurnExecutionPort for CaptureTurnExec {
                 .name
                 .map(SessionId)
                 .unwrap_or_else(|| SessionId("s_capture".into())),
+                agent_id: None,
+                state: None,
         })
     }
 

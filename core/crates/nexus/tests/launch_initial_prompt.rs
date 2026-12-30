@@ -71,6 +71,8 @@ impl AgentTurnExecutionPort for InitialPromptExec {
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Ok(SpawnResponse {
             session_id: SessionId("s_initial_prompt_launch".into()),
+            agent_id: None,
+            state: None,
         })
     }
 
@@ -154,6 +156,7 @@ fn launch_request(name: &str, initial_prompt: Option<&str>) -> SpawnRequest {
         launch_config: None,
         model: None,
         effort: None,
+        return_when_starting: false,
     }
 }
 

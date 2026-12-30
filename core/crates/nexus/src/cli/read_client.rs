@@ -792,6 +792,7 @@ impl ReadClient {
             launch_config: None,
             model: None,
             effort: None,
+            return_when_starting: false,
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,

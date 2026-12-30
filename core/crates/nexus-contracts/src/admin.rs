@@ -98,6 +98,10 @@ pub struct SpawnRequest {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// When `true`, fresh headless launches return immediately after registering the runtime
+    /// (`state = "starting"`) while the harness opens in the background. Defaults to `false`.
+    #[serde(default)]
+    pub return_when_starting: bool,
 }
 
 impl SpawnRequest {
@@ -118,6 +122,12 @@ impl SpawnRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SpawnResponse {
     pub session_id: SessionId,
+    /// Canonical agent id for the launched runtime (omitted by older/mock producers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// Optional lifecycle state (`"starting"` when `returnWhenStarting` returned before harness open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// Resume one registered canonical Nexus session using only its stored conversation and

@@ -253,6 +253,8 @@ impl AgentTurnExecutionPort for ControllableHealthExec {
                 .name
                 .map(SessionId)
                 .unwrap_or_else(|| SessionId("s_stub".to_string())),
+                agent_id: None,
+                state: None,
         })
     }
 
