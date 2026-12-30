@@ -159,7 +159,12 @@ EOF
 read_service_state() {
   local svc="$1"
   local active="" sub="" pid="" line="" fields
-  if ! fields="$(systemctl --user show -p ActiveState -p SubState -p MainPID "${svc}" 2>/dev/null)"; then
+  local control=unknown group=unknown
+  local -a extra=()
+  if [[ "${2:-}" == stop ]]; then
+    extra=(--all -p ControlPID -p ControlGroup)
+  fi
+  if ! fields="$(systemctl --user show -p ActiveState -p SubState -p MainPID "${extra[@]}" "${svc}" 2>/dev/null)"; then
     fields=""
   fi
   while IFS= read -r line; do
@@ -167,9 +172,15 @@ read_service_state() {
       ActiveState=*) active="${line#ActiveState=}" ;;
       SubState=*)    sub="${line#SubState=}" ;;
       MainPID=*)     pid="${line#MainPID=}" ;;
+      ControlPID=*)  control="${line#ControlPID=}" ;;
+      ControlGroup=*) group="${line#ControlGroup=}" ;;
     esac
   done <<< "$fields"
-  printf '%s\t%s\t%s\n' "${active:-unknown}" "${sub:-unknown}" "${pid:-unknown}"
+  printf '%s\t%s\t%s' "${active:-unknown}" "${sub:-unknown}" "${pid:-unknown}"
+  if [[ "${2:-}" == stop ]]; then
+    printf '\t%s\t%s' "${control:-unknown}" "${group:-none}"
+  fi
+  printf '\n'
 }
 
 # Probe live daemon IPC endpoint: verify SO_PEERCRED pid == daemon MainPID and run
@@ -481,6 +492,15 @@ plugin_present_in_home() {
   return 1
 }
 
+# systemd clears ControlGroup when it releases the unit. On cgroup v2,
+# populated also covers processes in descendant groups.
+unit_group_empty() {
+  local group="$1"
+  [[ "$group" == none ]] && return 0
+  [[ "$group" == /* && "$group" != *..* && -f /sys/fs/cgroup/cgroup.controllers ]] || return 1
+  grep -qx 'populated 0' "/sys/fs/cgroup$group/cgroup.events" 2>/dev/null
+}
+
 # Stop gateway, daemon, and (if active) mcp-hub, then confirm every unit is fully stopped
 # before any offline write touches registry.json, plugins/, or runtime/.
 # Returns 1 without performing any offline write if a stop command fails or a unit remains active.
@@ -504,11 +524,13 @@ stop_services_and_confirm_stopped() {
     # If mcp-hub happens to be active during recovery/re-run, stop it too.
     local ha="" hs="" hp="0"
     IFS=$'\t' read -r ha hs hp < <(read_service_state nexus-mcp-hub.service)
-    if [[ "${ha}" == "active" || "${ha}" == "activating" || "${ha}" == "reloading" || "${ha}" == "deactivating" ]]; then
+    if [[ "${ha}" == "active" || "${ha}" == "activating" || "${ha}" == "reloading" || "${ha}" == "deactivating" || "${ha}/${hs}" == "failed/failed" ]]; then
       to_stop+=("nexus-mcp-hub.service")
     fi
   fi
 
+  local -A stopped=() reset=()
+  echo "Waiting for Gateway recording drain (up to 60s) and systemd service shutdown"
   for svc in "${to_stop[@]}"; do
     if ! stop_out="$(systemctl --user stop "${svc}" 2>&1)"; then
       load_state="$(systemctl --user show -p LoadState --value "${svc}" 2>/dev/null)" || load_state=unknown
@@ -517,6 +539,8 @@ stop_services_and_confirm_stopped() {
         log_step "${step_name}" 1 "failed to stop ${svc}: ${stop_out}"
         return 1
       fi
+    else
+      stopped[$svc]=1
     fi
   done
 
@@ -525,10 +549,27 @@ stop_services_and_confirm_stopped() {
   while true; do
     local busy=""
     for svc in "${svc_list[@]}"; do
-      local act="" sub="" pid="0"
-      IFS=$'\t' read -r act sub pid < <(read_service_state "${svc}")
-      if [[ "$act" != inactive || "$pid" != 0 ]]; then
-        busy="${svc}(${act}/${sub},pid=${pid})"
+      local act sub pid control group
+      IFS=$'\t' read -r act sub pid control group < <(read_service_state "$svc" stop)
+      if [[ "$pid" != 0 || "$control" != 0 ]] || ! unit_group_empty "$group"; then
+        busy="$svc($act/$sub,pid=$pid,control=$control,group=$group)"
+        break
+      fi
+      if [[ "$act/$sub" == failed/failed && -n "${stopped[$svc]:-}" && -z "${reset[$svc]:-}" ]]; then
+        # A crash here re-enters the journalled stop. Never clear a failure
+        # until its stop succeeded and the entire unit is quiescent.
+        log_step "$step_name:failed_exit" 0 "$svc confirmed empty after failed exit"
+        if ! systemctl --user reset-failed "$svc"; then
+          log_step "$step_name:reset-failed" 1 "$svc"
+          return 1
+        fi
+        log_step "$step_name:reset-failed" 0 "$svc"
+        reset[$svc]=1
+        busy="$svc awaiting inactive after reset"
+        break
+      fi
+      if [[ "$act" != inactive ]]; then
+        busy="$svc($act/$sub,pid=$pid)"
         break
       fi
     done

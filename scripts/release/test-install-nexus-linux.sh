@@ -21,7 +21,7 @@ make_fixture() {
   local selected=rel-old
   case "$name" in case3|case4) selected=rel-new ;; esac
   ln -sfnT "$base/state/$selected" "$base/state/current"
-  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nif [[ "$2" == show ]]; then echo ActiveState=inactive; echo MainPID=0; fi\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
+  printf '#!/usr/bin/env bash\necho "%s" >> "%s/systemctl.log"\nif [[ "$2" == show ]]; then echo ActiveState=inactive; echo MainPID=0; echo ControlPID=0; echo ControlGroup=; fi\nexit 0\n' '$*' "$base" > "$base/bin/systemctl"
   chmod +x "$base/bin/systemctl"
   echo "$base"
 }
@@ -863,11 +863,37 @@ rc="$(run_harness unknown "$b" '
 assert_selected "$b" old
 echo "PASS failed show after stop blocks offline writes"
 
+# A failed Gateway exit is safe to clear only after all processes left.
+b="$(trial_fixture failed_exit)"
+failed_setup='
+  systemctl() {
+    local svc="${!#}"
+    case "$2" in
+      stop) return 0 ;;
+      show)
+        if [[ "$svc" == nexus-gateway.service && ! -f "$base/reset" ]]; then
+          echo ActiveState=failed; echo SubState=failed
+          echo MainPID="${main:-0}"; echo ControlPID="${control_pid:-0}"; echo ControlGroup="${unit_group:-}"
+        else
+          echo ActiveState=inactive; echo SubState=dead; echo MainPID=0; echo ControlPID=0; echo ControlGroup=
+        fi ;;
+      reset-failed) [[ "$svc" == nexus-gateway.service ]] && touch "$base/reset" ;;
+    esac
+  }
+'
+for evidence in main=42 control_pid=42 unit_group=/; do
+  rc="$(run_harness busy "$b" "$failed_setup STOP_TIMEOUT_SECS=0 $evidence stop_services_and_confirm_stopped")"
+  [[ "$rc" != 0 && ! -e "$b/reset" ]] || exit 1
+done
+rc="$(run_harness exited "$b" "$failed_setup stop_services_and_confirm_stopped")"
+[[ "$rc" == 0 && -f "$b/reset" ]] || { cat "$b/output.log"; exit 1; }
+echo "PASS reset a failed Gateway only after verified stop and empty cgroup"
+
 b="$(trial_fixture reload)"
 rc="$(run_harness reload "$b" "$trial_setup"'
   systemctl() {
     if [[ "$2" == daemon-reload ]]; then return 1; fi
-    echo ActiveState=inactive; echo MainPID=0
+    echo ActiveState=inactive; echo MainPID=0; echo ControlPID=0; echo ControlGroup=
   }
   do_install
 ')"
