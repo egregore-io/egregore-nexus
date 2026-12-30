@@ -272,13 +272,17 @@ pub async fn record(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         // Atomic cross-path ownership check inside the serialized SQLite write transaction:
-        // if a different `turn_id` already claimed this `clientMessageId` or model `toolCallId`
-        // (e.g., native vs proxy racing on reconnect), refuse to mint a second turn row.
+        // if a peer writer on the opposite path (proxy `seen-turn-*` vs native `turn_*`) already
+        // claimed this `clientMessageId` or model `toolCallId`, refuse to mint a second turn row.
+        // Same-path native splits (e.g. a restarted plain lane settling an interrupted secondary
+        // prompt) share `is_proxy_seen == 0` and are never blocked by their own path.
+        let is_proxy_seen: i64 = i64::from(turn.starts_with("seen-turn-"));
         if let Some(cid) = client_id {
             let peer = txn
                 .query(
                     "SELECT t.turn_id FROM chat_turn_owners t
                      WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
                        AND (
                          t.client = ?4
                          OR EXISTS (
@@ -287,7 +291,7 @@ pub async fn record(
                          )
                        )
                      LIMIT 1",
-                    params![sid, helper, turn, cid],
+                    params![sid, helper, turn, cid, is_proxy_seen],
                 )
                 .await?
                 .next()
@@ -304,8 +308,9 @@ pub async fn record(
                         "SELECT t.turn_id FROM chat_tool_owners o
                          JOIN chat_turn_owners t ON t.position = o.turn_position
                          WHERE o.session_id = ?1 AND o.helper_id = ?2 AND o.tool_id = ?3 AND t.turn_id != ?4
+                           AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
                          LIMIT 1",
-                        params![sid, helper, tid, turn],
+                        params![sid, helper, tid, turn, is_proxy_seen],
                     )
                     .await?
                     .next()
@@ -336,6 +341,7 @@ pub async fn record(
         // Subsequent pieces of a turn whose `seq == 1` was atomically rejected as
         // `AlreadyOwnedByPeer` have no owner row; check whether a peer turn owns this turn's
         // client/tool identity or treat missing owner on seq > 1 safely.
+        let is_proxy_seen: i64 = i64::from(turn.starts_with("seen-turn-"));
         if let Some(cid) = data["clientMessageId"]
             .as_str()
             .or_else(|| data["client_message_id"].as_str())
@@ -346,12 +352,13 @@ pub async fn record(
                 .query(
                     "SELECT 1 FROM chat_turn_owners t
                      WHERE t.session_id = ?1 AND t.helper_id = ?2 AND t.turn_id != ?3
+                       AND (CASE WHEN t.turn_id LIKE 'seen-turn-%' THEN 1 ELSE 0 END) != ?5
                        AND (t.client = ?4 OR EXISTS (
                          SELECT 1 FROM chat_prompt_links l
                          WHERE l.turn_position = t.position AND l.relation = 'client' AND l.identifier = ?4
                        ))
                      LIMIT 1",
-                    params![sid, helper, turn, cid],
+                    params![sid, helper, turn, cid, is_proxy_seen],
                 )
                 .await?
                 .next()
