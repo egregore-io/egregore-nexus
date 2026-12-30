@@ -249,6 +249,24 @@ fn foreign_process_copied_key_is_enforced_on_unix_and_windows_named_pipe() {
     assert!(missing.is_legacy_enforced(&win_prov));
 }
 
+#[test]
+fn recorded_owner_storage_survives_environment_changes() {
+    use OwnerStorageDecision::{File, Keyring, WaitLocked};
+    let locked = KeyringLockState::Locked { reason: "locked".into() };
+    let absent = KeyringLockState::Unavailable { reason: "offline".into() };
+    for state in [&KeyringLockState::Unlocked, &locked, &absent] {
+        for preference in [None, Some("file"), Some(" FILE "), Some("keyring")] {
+            for desktop in [false, true] {
+                let choose = |mode| decide_owner_storage_mode(Some(mode), preference, state, desktop);
+                let expected = if state == &KeyringLockState::Unlocked { Keyring } else { WaitLocked };
+                assert_eq!(choose("keyring"), expected);
+                assert_eq!(choose("file"), File);
+                assert_eq!(choose("unknown"), WaitLocked);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn signing_key_keeps_seed_file_for_rollback_and_handles_owner_key_states() {
     let dir = tempfile::tempdir().unwrap();
