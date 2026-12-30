@@ -751,7 +751,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "gateway" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "gateway.remote")
@@ -911,7 +911,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "identities" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "identities.carrier")
@@ -952,7 +952,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "accounts" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "accounts.provider")
@@ -993,7 +993,7 @@ pub(super) async fn handle_query(
                 match token {
                     Some(tok) => state.plugin_db.as_ref().is_some_and(|db| {
                         db.authenticate(tok).is_ok_and(|p| {
-                            p.in_migration_hook
+                            p.plugin_id == "proxy" && p.in_migration_hook
                                 && state
                                     .plugin_manager
                                     .plugin_has_capability(&p.plugin_id, "proxy.routing")
@@ -2581,11 +2581,12 @@ mod proxy_access_control_tests {
         })).unwrap());
         state.plugin_manager.install_test_active_plugins(BTreeMap::from([
             ("accounts".to_string(), accounts), ("lens".to_string(), lens),
+            ("identities".to_string(), active_plugin("identities", &[], &["identities.carrier"], None)),
             ("proxy".to_string(), active_plugin("proxy", &[], &["proxy.routing"], None)),
         ]));
         let pool = state.plugin_manager.worker_pool();
         let registration = pool.track_worker(&child, "accounts");
-        for method in ["whoami", "account_binding.get", "account_binding.list"] {
+        for method in ["whoami", "account_binding.get", "account_binding.list", "plugin.legacy.export_accounts"] {
             let caller = check(pid, method).await.unwrap();
             assert_eq!(caller.kind, Kind::System);
             assert_eq!(caller.name.as_deref(), Some("plugin accounts"));
@@ -2613,11 +2614,18 @@ mod proxy_access_control_tests {
         assert!(check(pid, "account_binding.get").await.is_err());
         drop(bridge);
         let proxy = pool.track_pinned(pid, "proxy", &path, digest.clone());
-        for method in ["plugin.proxy.evaluate_request", "plugin.proxy.evaluate_response"] {
+        for method in ["whoami", "plugin.legacy.export_proxy_grants", "plugin.proxy.evaluate_request", "plugin.proxy.evaluate_response"] {
             assert_eq!(check(pid, method).await.unwrap().kind, Kind::System);
         }
         assert!(check(pid, "account_binding.list").await.is_err());
+        assert!(check(pid, "plugin.legacy.export_accounts").await.is_err());
+        assert!(check(pid, "plugin.enable").await.is_err());
         drop(proxy);
+        let identity = pool.track_pinned(pid, "identities", &path, digest.clone());
+        assert_eq!(check(pid, "plugin.legacy.export_identities").await.unwrap().kind, Kind::System);
+        assert!(check(pid, "session_binding.set").await.is_err());
+        assert!(check(pid, "plugin.legacy.export_proxy_grants").await.is_err());
+        drop(identity);
         let _migration = pool.track_pinned(pid, "gateway", &path, digest);
         assert_eq!(check(pid, "plugin.legacy.export_gateway_store").await.unwrap().kind, Kind::System);
         assert!(check(pid, "plugin.enable").await.is_err());

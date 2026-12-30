@@ -2610,14 +2610,26 @@ async fn run_supervisor_loop(
             }
             continue;
         }
-        if spawned_plugin_token.is_none() {
-            tracing::warn!(
-                target: "nexus::proxy",
-                event = "proxy.supervisor.missing_plugin_token",
-                proxy_slot = slot.as_str(),
-                is_restart,
-                "spawning proxy without NEXUS_PLUGIN_DB_TOKEN (no active proxy.routing plugin DB credential)"
-            );
+        // A failed storage migration settles the barrier without a token.
+        // Never launch the registered routing plugin as an operator fallback.
+        if spawned_plugin_token.is_none()
+            && state.plugin_manager.plugin_has_capability("proxy", "proxy.routing")
+        {
+            if !logged_waiting_for_token {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    event = "proxy.supervisor.waiting_plugin_token",
+                    proxy_slot = slot.as_str(),
+                    "proxy routing credential unavailable after migration; waiting for activation"
+                );
+                logged_waiting_for_token = true;
+            }
+            if !sleep_or_shutdown_or_disabled(
+                &mut shutdown_rx, &mut global_enabled_rx, preflight_recheck_duration(),
+            ).await {
+                return;
+            }
+            continue;
         }
 
         let started_at = Instant::now();

@@ -1720,13 +1720,19 @@ async fn verify_request_process_identity(
                 _ => return Err((codes::FORBIDDEN, "plugin cannot submit commands".into())),
             };
             let allowed = match id.as_str() {
-                "lens" => method == live_stream::SUBSCRIBE && manager
+                "lens" => matches!(method, live_stream::SUBSCRIBE | "local.operator.proof.verify"
+                    | "live.command" | "live.command.status") && manager
                     .bindings_for(crate::cli::plugin_registry::ExtensionPointKind::LiveStream)
                     .iter().any(|binding| binding.plugin_id == id),
-                "accounts" => matches!(method, "whoami" | "account_binding.get" | "account_binding.list")
+                // The export handlers also require a matching active migration credential.
+                "identities" => method == "plugin.legacy.export_identities"
+                    && manager.plugin_has_capability(&id, "identities.carrier"),
+                "accounts" => matches!(method, "whoami" | "account_binding.get" | "account_binding.list"
+                    | "plugin.legacy.export_accounts")
                     && manager.plugin_has_capability(&id, crate::cli::plugin_registry::ACCOUNTS_PROVIDER_CAPABILITY),
                 // The handler still authenticates the proxy.routing token.
-                "proxy" => matches!(method, "plugin.proxy.evaluate_request" | "plugin.proxy.evaluate_response")
+                "proxy" => matches!(method, "whoami" | "plugin.legacy.export_proxy_grants"
+                    | "plugin.proxy.evaluate_request" | "plugin.proxy.evaluate_response")
                     && manager.plugin_has_capability(&id, "proxy.routing"),
                 // The handler additionally requires an active migration token.
                 "gateway" => method == "plugin.legacy.export_gateway_store",

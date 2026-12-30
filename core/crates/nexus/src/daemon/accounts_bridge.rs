@@ -333,10 +333,36 @@ fn verify_safe_owned_path(path: &Path, expect_dir: bool, label: &str) -> Result<
     Ok(())
 }
 
+// The Linux installer switches the runtime and plugins with one current
+// link. Accept only that exact alias into the running executable's release.
+// Individual plugin directories and every binary component remain unlinked.
+fn verify_plugins_root(root: &Path) -> Result<(), AccountsBridgeError> {
+    #[cfg(target_os = "linux")]
+    if let Ok(link) = fs::read_link(root) {
+        let exe = std::env::current_exe()
+            .map_err(|_| AccountsBridgeError::unavailable("missing daemon image"))?;
+        let release = exe.ancestors().nth(3)
+            .ok_or_else(|| AccountsBridgeError::unavailable("missing daemon release"))?;
+        let expected = release.join("installed/plugins");
+        if let Some(state) = release.parent() {
+            if exe == release.join("runtime/bin/nexus")
+                && link == state.join("current/installed/plugins")
+                && root.canonicalize().ok().as_ref() == Some(&expected)
+            {
+                verify_safe_owned_path(state, true, "release state")?;
+                verify_safe_owned_path(release, true, "selected release")?;
+                verify_safe_owned_path(&release.join("installed"), true, "installation")?;
+                return verify_safe_owned_path(&expected, true, "plugins directory");
+            }
+        }
+    }
+    verify_safe_owned_path(root, true, "plugins directory")
+}
+
 fn find_enabled_plugin_record(nexus_home: &Path, capability: &str) -> Option<PluginRecord> {
     let p_root = plugins_root(nexus_home);
     let reg_path = registry_path(nexus_home);
-    if verify_safe_owned_path(&p_root, true, "plugins directory").is_err() {
+    if verify_plugins_root(&p_root).is_err() {
         return None;
     }
     if reg_path.exists() && verify_safe_owned_path(&reg_path, false, "plugin registry").is_err() {
@@ -363,7 +389,7 @@ pub(crate) fn verify_plugin_binary(
 ) -> Result<PathBuf, AccountsBridgeError> {
     let safe_id = validate_safe_id(&record.id, "plugin id")?;
     let plugins_dir = plugins_root(nexus_home);
-    verify_safe_owned_path(&plugins_dir, true, "plugins directory")?;
+    verify_plugins_root(&plugins_dir)?;
     let plugins_root = fs::canonicalize(&plugins_dir).map_err(|_| {
         AccountsBridgeError::unavailable(format!(
             "plugin '{safe_id}' install root is unavailable"
@@ -938,7 +964,7 @@ async fn exec_bounded_json_rpc(
         .map_err(|_| AccountsBridgeError::unavailable("plugin returned invalid JSON output"))
 }
 
-async fn call_accounts_rpc_raw(
+pub(super) async fn call_accounts_rpc_raw(
     nexus_home: &Path,
     plugin_token: Option<&str>,
     method: &str,
