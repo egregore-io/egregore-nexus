@@ -11,7 +11,12 @@ export interface Transport {
 }
 export class Nexus {
   private constructor();
-  static connect(options?: { nexusHome?: string; timeoutMs?: number }): Promise<{
+  static connect(options?: {
+    nexusHome?: string;
+    timeoutMs?: number;
+    /** Sign each frame and nested live action using the same enrolled peer. */
+    desktopProof?: (action: string, target: unknown, daemonBootId: string) => Promise<object>;
+  }): Promise<{
     readonly daemonBootId: string;
     readonly capabilities: readonly string[];
     readonly nodeId: string | null;

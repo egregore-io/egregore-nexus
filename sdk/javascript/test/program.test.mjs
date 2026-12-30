@@ -638,3 +638,38 @@ test('a correlated negative answer is refused and a mismatched reply is unknown'
   }, { command: true, callId: 'notice' });
   assert.deepEqual(delivery, { state: 'refused', reason: 'muted_for_agent', callId: 'notice' });
 });
+
+test('an enrolled desktop signs exact calls without a second registration or status probe', async t => {
+  const { Nexus } = await import('../src/connection.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nx-desktop-'));
+  const calls = [];
+  const daemon = await startFakeDaemon(dir, req => {
+    calls.push(req);
+    return { version: 1, requestId: req.requestId, result: { ok: true } };
+  });
+  t.after(async () => { await daemon.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const signed = [];
+  const desktopProof = async (action, target, boot) => {
+    signed.push({ action, target, boot });
+    return { nonce: signed.length };
+  };
+  const { transport } = await Nexus.connect({ nexusHome: daemon.home, desktopProof });
+  const send = (method, params, operator = false) => transport.write(
+    Buffer.from(JSON.stringify({ mode: 'query', method, params })), { operator, authorize: () => true });
+  await send('agents.roster', {}, true);
+  await send('live.command', { callId: 'id', method: 'chat.send', params: {} });
+  await send('live.command.status', { callId: 'id' });
+  assert.equal(calls.length, 3);
+  assert.equal(signed.length, 5);
+  for (const [index, nonce] of [1, 3, 5].entries()) {
+    const frame = calls[index];
+    assert.equal(frame.caller, undefined);
+    assert.deepEqual(frame.operatorProof, { nonce });
+    assert.deepEqual(signed[nonce - 1], { action: 'daemon.ipc', target: frame.call, boot: 'boot_js_1' });
+    if (index) {
+      const { operatorProof, ...target } = frame.call.params;
+      assert.deepEqual(operatorProof, { nonce: nonce - 1 });
+      assert.deepEqual(signed[nonce - 2], { action: frame.call.method, target, boot: 'boot_js_1' });
+    }
+  }
+});

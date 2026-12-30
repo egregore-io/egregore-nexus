@@ -6,7 +6,10 @@ const decode = bytes => JSON.parse(new TextDecoder('utf-8', { fatal: true }).dec
 const fault = (state, message) => Object.assign(new Error(message), { state });
 
 export class Nexus {
-  static async connect({ nexusHome, timeoutMs = 15000 } = {}) {
+  static async connect({ nexusHome, timeoutMs = 15000, desktopProof } = {}) {
+    if (desktopProof !== undefined && typeof desktopProof !== 'function') {
+      throw new TypeError('Invalid desktop proof provider');
+    }
     const home = resolveNexusHome(nexusHome);
     let endpoint;
     try { endpoint = readEndpoint(home); }
@@ -43,6 +46,11 @@ export class Nexus {
       const operatorProof = { daemonBootId, action, targetDigest, nonce, issuedAtMs, attestation, sig };
       return { ...call, params: { ...call.params, operatorProof } };
     }
+    async function proof(action, target) {
+      const value = await desktopProof(action, structuredClone(target), daemonBootId);
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error();
+      return value;
+    }
     async function write(bytes, options) {
       for await (const reply of exchange(bytes, options)) return reply;
     }
@@ -57,15 +65,24 @@ export class Nexus {
         const persistent = endpoint.commandEvents === true && (command || unsigned.method === 'local.operator.proof.register');
         const permitted = () => (!authorize && !command) || authorize?.(unsigned, capabilities) === true;
         if ((current && !current()) || !permitted()) throw new Error();
-        if (command && (!attestation || attestation.expiresAtMs <= Date.now() + 5000)) {
+        if (!desktopProof && command && (!attestation || attestation.expiresAtMs <= Date.now() + 5000)) {
           await (registration ??= register().finally(() => { registration = undefined; }));
         }
-        const call = command ? signed(unsigned) : unsigned;
+        let call = unsigned;
+        if (desktopProof && (command || unsigned.method === 'live.command.status')) {
+          if (unsigned.mode !== 'query' || Object.hasOwn(unsigned.params, 'operatorProof')) throw new Error();
+          const operatorProof = await proof(unsigned.method, unsigned.params);
+          call = { ...unsigned, params: { ...unsigned.params, operatorProof } };
+        } else if (command) {
+          call = signed(unsigned);
+        }
         const requestId = randomUUID();
         const envelope = { version: 1, token, requestId, call };
         if (persistent) envelope.persistent = true;
-        if (optionsOperator) {
-          if (command || !authorize || (!durable && unsigned.mode !== 'query')) throw new Error();
+        if (optionsOperator && (command || !authorize || (!durable && unsigned.mode !== 'query'))) throw new Error();
+        if (desktopProof) {
+          envelope.operatorProof = await proof('daemon.ipc', call);
+        } else if (optionsOperator) {
           const status = decode(await write(Buffer.from(JSON.stringify({
             mode: 'query', method: 'local.operator.session.status', params: {},
           })), { current, signal }));
